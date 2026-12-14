@@ -5156,6 +5156,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     let leafACalls = 0;
+    const leafASeenAttempts: number[] = [];
     let leafA4SawBuildDiag = false;
     const baseSandbox = createMockSandbox(
       async (req) => {
@@ -5220,6 +5221,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           const prompt = req.stdin ?? '';
           if (role === 'implementer' && taskId !== 'spine:wide' && taskId !== 'integrate:wide' && prompt.includes('src/a.c')) {
             leafACalls += 1;
+            const parsedAttempt = Number(req.args?.[3] ?? '0');
+            leafASeenAttempts.push(parsedAttempt);
             // Calls 1 and 3: empty completions (`missing aamf-json block` -> schema failure) with zero owned-file edits
             if (leafACalls === 1 || leafACalls === 3) {
               return { exitCode: 0, stdout: '', stderr: '', durationMs: 5, timedOut: false };
@@ -5245,6 +5248,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(res.status).toBe('completed');
     // 2 zero-progress schema retries + 2 semantic attempts = 4 total invocations, all succeeding within maxTaskRetries=1!
     expect(leafACalls).toBe(4);
+    // Semantic attempt count must NOT prematurely escalate across zero-progress retries
+    expect(leafASeenAttempts).toEqual([1, 1, 2, 2]);
     // Call 3 empty completion preserved Call 2's build diagnostic for Call 4
     expect(leafA4SawBuildDiag).toBe(true);
   });
@@ -5454,5 +5459,184 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(seenTestCommands.some((c) => c.includes('cargo test -p gc -- --test-threads=1'))).toBe(true);
     expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- a::'))).toBe(true);
     expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- b::'))).toBe(true);
+  });
+
+  it('composes Step B cross-module task-test deferral with base task-lint deferral while rejecting leaf-introduced lint errors', async () => {
+    const root = await makeTempDir('stepb-test-and-lint-deferral-compose');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'compose-deferrals',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'cargo build --workspace',
+          test: 'cargo test --workspace',
+          unitBuild: 'cargo build -p {unit}',
+          unitTest: 'cargo test -p {unit}',
+          lint: 'cargo clippy --workspace -- -D warnings',
+        },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2, offlineVerify: false },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+    });
+
+    let leafACalls = 0;
+    let leafBCalls = 0;
+    let leafBSawOwnLintError = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-compose-deferrals',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit',
+              outputFiles: [],
+              units: [{ id: 'gc', name: 'GC', targetPath: 'crates/gc', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.taskId === 'spine:gc') {
+              await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', '// BASE_LINT_AND_RACE\npub struct Spine;\n#[test] fn spine_t() {}\n');
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/gc/src/lib.rs'], testFiles: ['crates/gc/src/lib.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'integrate:gc') {
+              const libRs = await readFile(join(req.cwd, 'crates/gc/src/lib.rs'), 'utf-8');
+              await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', libRs.replace('BASE_LINT_AND_RACE', 'CLEAN_SPINE'));
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: ['crates/gc/src/lib.rs'], testFiles: ['crates/gc/src/lib.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/a.c')) {
+              // Leaf A: hits BOTH cross-module parallel test race AND pre-existing base lint debt -> BOTH defer on attempt 1!
+              leafACalls += 1;
+              await writeTargetFile(req.cwd, 'crates/gc/src/a.rs', '// CROSS_RACE_AND_BASE_LINT\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+              return { status: 'completed', summary: 'leaf a', taskId: req.taskId, implementedFiles: ['crates/gc/src/a.rs'], testFiles: ['crates/gc/src/a.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/b.c')) {
+              // Leaf B: defers cross-module test race, then hits its OWN lint error (base lint passes!) -> must NOT defer lint!
+              leafBCalls += 1;
+              if (leafBCalls === 1) {
+                await writeTargetFile(req.cwd, 'crates/gc/src/b.rs', '// CROSS_RACE_AND_OWN_LINT\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+                return { status: 'completed', summary: 'leaf b lint err', taskId: req.taskId, implementedFiles: ['crates/gc/src/b.rs'], testFiles: ['crates/gc/src/b.rs'], dischargedPlaceholders: [] };
+              }
+              if (req.prompt.includes('LEAF_B_OWN_CLIPPY_ERROR')) {
+                leafBSawOwnLintError = true;
+              }
+              await writeTargetFile(req.cwd, 'crates/gc/src/b.rs', '// CLEAN_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+              return { status: 'completed', summary: 'leaf b fixed', taskId: req.taskId, implementedFiles: ['crates/gc/src/b.rs'], testFiles: ['crates/gc/src/b.rs'], dischargedPlaceholders: [] };
+            }
+            await writeTargetFile(req.cwd, 'crates/gc/src/c.rs', 'pub fn fn_c(x: i32) -> i32 { x }\n#[test] fn tc() {}\n');
+            return { status: 'completed', summary: 'leaf c', taskId: req.taskId, implementedFiles: ['crates/gc/src/c.rs'], testFiles: ['crates/gc/src/c.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'auditor') {
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/gc/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          const libRs = await readFile(join(req.cwd, 'crates/gc/src/lib.rs'), 'utf-8').catch(() => '');
+          const aRs = await readFile(join(req.cwd, 'crates/gc/src/a.rs'), 'utf-8').catch(() => '');
+          const bRs = await readFile(join(req.cwd, 'crates/gc/src/b.rs'), 'utf-8').catch(() => '');
+          if (req.command.includes('cargo test')) {
+            const isSerial = req.command.includes('--test-threads=1');
+            const isScoped = req.command.includes('--lib -- ');
+            if (
+              libRs.includes('BASE_LINT_AND_RACE')
+              && (aRs.includes('CROSS_RACE_AND_BASE_LINT') || bRs.includes('CROSS_RACE_AND_OWN_LINT'))
+            ) {
+              if (isSerial || isScoped) {
+                return { exitCode: 0, stdout: 'test result: ok. 2 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+              }
+              return { exitCode: 138, stdout: '', stderr: 'signal: 10, SIGBUS', durationMs: 2, timedOut: false };
+            }
+            return { exitCode: 0, stdout: 'test result: ok. 3 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+          }
+          if (req.command.includes('cargo clippy')) {
+            if (bRs.includes('CROSS_RACE_AND_OWN_LINT')) {
+              return { exitCode: 101, stdout: '', stderr: 'error: LEAF_B_OWN_CLIPPY_ERROR', durationMs: 2, timedOut: false };
+            }
+            // Pre-existing base lint debt ONLY when Leaf A hasn't been merged into base yet (Leaf A's base probe fails too)
+            if (libRs.includes('BASE_LINT_AND_RACE') && !bRs.includes('CLEAN_B') && !aRs.includes('CROSS_RACE_AND_BASE_LINT') && leafACalls === 1 && leafBCalls === 0) {
+              return { exitCode: 101, stdout: '', stderr: 'error: pre-existing base spine clippy debt', durationMs: 2, timedOut: false };
+            }
+            if (libRs.includes('BASE_LINT_AND_RACE') && aRs.includes('CROSS_RACE_AND_BASE_LINT') && leafACalls === 1 && leafBCalls === 0) {
+              return { exitCode: 101, stdout: '', stderr: 'error: pre-existing base spine clippy debt', durationMs: 2, timedOut: false };
+            }
+            return { exitCode: 0, stdout: '', stderr: '', durationMs: 2, timedOut: false };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:gc' });
+    expect(res.status).toBe('completed');
+    // Leaf A deferred BOTH task-test (cross-module race) AND task-lint (base debt) on attempt 1
+    expect(leafACalls).toBe(1);
+    // Leaf B deferred task-test, ran task-lint, did NOT defer its own lint error, and fixed it on attempt 2
+    expect(leafBCalls).toBe(2);
+    expect(leafBSawOwnLintError).toBe(true);
+  });
+
+  it('loads pre-PR-421 unit-wip commits without parallelTestRaceNotes cleanly on resume', async () => {
+    const root = await makeTempDir('wip-resume-backcompat');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(join(targetDir, 'README.md'), 'init\n');
+
+    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-backcompat' });
+    const init = await repo.initIntegration({ planHash: 'plan-abc' });
+    const forkCommit = init.commitOid;
+    const forkTreeOid = init.treeOid;
+
+    // Save a legacy UnitWipState omitting optional `parallelTestRaceNotes`
+    const legacyState = {
+      version: 1 as const,
+      runId: 'run-wip-backcompat',
+      generation: 0,
+      planHash: 'plan-abc',
+      unitId: 'clr-gc',
+      mode: 'wide-unit' as const,
+      forkCommit,
+      forkTreeOid,
+      completedTaskIds: ['leaf-1', 'leaf-2'],
+      spineDone: true,
+      integrateDone: false,
+      wiringDeltas: [],
+      dischargedObligationIds: [],
+      updatedAt: new Date().toISOString(),
+    };
+    const saved = await repo.saveUnitWip({ state: legacyState, treeOid: forkTreeOid });
+    const loaded = await repo.loadUnitWip('clr-gc', { generation: 0, planHash: 'plan-abc' });
+    expect(loaded).toBeDefined();
+    expect(loaded?.commitOid).toBe(saved.commitOid);
+    expect(loaded?.state.completedTaskIds).toEqual(['leaf-1', 'leaf-2']);
+    expect(loaded?.state.parallelTestRaceNotes).toBeUndefined();
   });
 });

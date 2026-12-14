@@ -180,6 +180,32 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(truncatedParsed.failureKind).toBe('transport');
     expect(truncatedParsed.error).toContain('terminated prematurely without a result event');
 
+    // Truncated mid-block aamf-json (opening fence without closing fence, no result event) -> transport failure
+    const midBlockTruncated = JSON.stringify({
+      type: 'assistant.message_delta',
+      data: { messageId: 'm-mid', deltaContent: '```aamf-json\n{"status":"completed","sum' },
+    });
+    const midBlockParsed = adapter.parseOutput(midBlockTruncated, '', 0);
+    expect(midBlockParsed.success).toBe(false);
+    expect(midBlockParsed.failureKind).toBe('transport');
+
+    // Premature JSONL with partial text + session.error preserves diagnostic detail and failureKind
+    const partialWithSessionErr = [
+      JSON.stringify({
+        type: 'assistant.message',
+        data: { messageId: 'm-part', content: 'Starting analysis...' },
+      }),
+      JSON.stringify({
+        type: 'session.error',
+        data: { statusCode: 429, message: 'Too many requests', retryAfter: 3 },
+      }),
+    ].join('\n');
+    const partialErrParsed = adapter.parseOutput(partialWithSessionErr, '', 0);
+    expect(partialErrParsed.success).toBe(false);
+    expect(partialErrParsed.failureKind).toBe('rate-limit');
+    expect(partialErrParsed.retryAfterMs).toBe(3_000);
+    expect(partialErrParsed.error).toContain('Too many requests');
+
     // JSONL without result event that DID emit a complete aamf-json block stays successful
     const completeWithoutResult = JSON.stringify({
       type: 'assistant.message',

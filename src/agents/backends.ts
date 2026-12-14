@@ -24,6 +24,7 @@ import type { AgentCapability, AgentRole } from '../spec/contracts.js';
 import type { AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
+import { hasCompleteAamfJsonBlock } from './role-schemas.js';
 
 // ─── Shared Backend Contracts ────────────────────────────────────────────────
 
@@ -394,7 +395,7 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       && !sessionFailed
       && jsonl.isJsonl
       && jsonl.resultSummary === undefined
-      && !textContent.includes('```aamf-json');
+      && !hasCompleteAamfJsonBlock(textContent);
     const success =
       exitCode === 0
       && !invocationError
@@ -412,21 +413,24 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     }
 
     const transient = classifyFailure(stderr, jsonl.sessionErrors, textContent);
+    const sessionErrMsg = jsonl.sessionErrors
+      .map((e) => e.message)
+      .filter((m): m is string => Boolean(m))
+      .join('; ');
     if (prematureJsonlTermination) {
+      const detail = stderr.trim() || sessionErrMsg;
       return {
         success: false,
         textContent,
         usage,
         failureKind: transient.failureKind ?? 'transport',
-        error: 'Copilot CLI JSONL stream terminated prematurely without a result event',
+        error: detail
+          ? `Copilot CLI JSONL stream terminated prematurely without a result event: ${detail}`
+          : 'Copilot CLI JSONL stream terminated prematurely without a result event',
         ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
         ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
       };
     }
-    const sessionErrMsg = jsonl.sessionErrors
-      .map((e) => e.message)
-      .filter((m): m is string => Boolean(m))
-      .join('; ');
     const error = stderr.trim() || sessionErrMsg || `Copilot CLI exited with code ${exitCode}`;
 
     return {

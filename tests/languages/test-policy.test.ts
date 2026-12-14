@@ -25,10 +25,11 @@ describe('Language Pack test policy', () => {
       );
     });
 
-    it('returns undefined when --test-threads is already specified', () => {
+    it('returns undefined when --test-threads or RUST_TEST_THREADS=1 is already specified', () => {
       expect(buildRustSerialTestCommand('cargo test -p clr-gc -- --test-threads=1')).toBeUndefined();
       expect(buildRustSerialTestCommand('cargo test -p clr-gc -- --test-threads 2')).toBeUndefined();
       expect(buildRustSerialTestCommand('cargo test -p clr-gc -- --nocapture --test-threads=4')).toBeUndefined();
+      expect(buildRustSerialTestCommand('RUST_TEST_THREADS=1 cargo test -p clr-gc')).toBeUndefined();
     });
 
     it('fails safely on non-cargo-test commands and compound shell expressions', () => {
@@ -69,6 +70,18 @@ describe('Language Pack test policy', () => {
           'crates/clr-gc',
         ),
       ).toBe('cargo test -p clr-gc --lib -- a:: heap::');
+
+      expect(
+        buildRustScopedTestCommand(
+          'cargo test -p clr-gc',
+          ['./crates\\clr-gc\\src\\heap\\plan.rs'],
+          './crates/clr-gc/',
+        ),
+      ).toBe('cargo test -p clr-gc --lib -- heap::plan::');
+
+      expect(
+        buildRustScopedTestCommand('cargo test', ['src/a.rs'], '.'),
+      ).toBe('cargo test --lib -- a::');
     });
 
     it('inserts --lib before existing -- and preserves existing target selection flags', () => {
@@ -123,6 +136,31 @@ describe('Language Pack test policy', () => {
       expect(
         buildRustScopedTestCommand('cargo test -p clr-gc', ['crates/clr-gc/src/bad-name.rs'], 'crates/clr-gc'),
       ).toBeUndefined();
+      expect(
+        buildRustScopedTestCommand('cargo test -p clr-gc', ['crates/clr-gc/src/bin/tool.rs'], 'crates/clr-gc'),
+      ).toBeUndefined();
+      for (const kw of ['crate', 'self', 'Self', 'super']) {
+        expect(
+          buildRustScopedTestCommand('cargo test -p clr-gc', [`crates/clr-gc/src/${kw}.rs`], 'crates/clr-gc'),
+        ).toBeUndefined();
+      }
+      for (const nonLibCmd of [
+        'cargo test -p clr-gc --doc',
+        'cargo test -p clr-gc --bins',
+        'cargo test -p clr-gc --bin tool',
+        'cargo test -p clr-gc --bin=tool',
+        'cargo test -p clr-gc --test integration',
+        'cargo test -p clr-gc --test=integration',
+        'cargo test -p clr-gc --examples',
+        'cargo test -p clr-gc --benches',
+        'cargo test -p clr-gc -- --exact',
+        'cargo test -p clr-gc -- --list',
+      ]) {
+        expect(
+          buildRustScopedTestCommand(nonLibCmd, ['crates/clr-gc/src/a.rs'], 'crates/clr-gc'),
+          `command: ${nonLibCmd}`,
+        ).toBeUndefined();
+      }
       expect(
         buildRustScopedTestCommand('pytest tests/', ['crates/clr-gc/src/a.rs'], 'crates/clr-gc'),
       ).toBeUndefined();
