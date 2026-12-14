@@ -388,22 +388,11 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     const invocationError = isCopilotCliInvocationError(stderr);
     const resultFailed = jsonl.resultSummary !== undefined && jsonl.resultSummary.exitCode !== 0;
     const sessionFailed = jsonl.sessionErrors.length > 0 && textContent.trim().length === 0;
+    const baseOk = exitCode === 0 && !invocationError && !resultFailed && !sessionFailed;
     const prematureJsonlTermination =
-      exitCode === 0
-      && !invocationError
-      && !resultFailed
-      && !sessionFailed
-      && jsonl.isJsonl
-      && jsonl.resultSummary === undefined
-      && !hasCompleteAamfJsonBlock(textContent);
-    const success =
-      exitCode === 0
-      && !invocationError
-      && !resultFailed
-      && !sessionFailed
-      && !prematureJsonlTermination;
+      baseOk && jsonl.isJsonl && jsonl.resultSummary === undefined && !hasCompleteAamfJsonBlock(textContent);
 
-    if (success) {
+    if (baseOk && !prematureJsonlTermination) {
       return {
         success: true,
         textContent,
@@ -417,28 +406,20 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       .map((e) => e.message)
       .filter((m): m is string => Boolean(m))
       .join('; ');
-    if (prematureJsonlTermination) {
-      const detail = stderr.trim() || sessionErrMsg;
-      return {
-        success: false,
-        textContent,
-        usage,
-        failureKind: transient.failureKind ?? 'transport',
-        error: detail
-          ? `Copilot CLI JSONL stream terminated prematurely without a result event: ${detail}`
-          : 'Copilot CLI JSONL stream terminated prematurely without a result event',
-        ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
-        ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
-      };
-    }
-    const error = stderr.trim() || sessionErrMsg || `Copilot CLI exited with code ${exitCode}`;
+    const detail = stderr.trim() || sessionErrMsg;
+    const error = prematureJsonlTermination
+      ? `Copilot CLI JSONL stream terminated prematurely without a result event${detail ? `: ${detail}` : ''}`
+      : detail || `Copilot CLI exited with code ${exitCode}`;
+    const failureKind = prematureJsonlTermination
+      ? (transient.failureKind ?? 'transport')
+      : transient.failureKind;
 
     return {
       success: false,
       textContent,
       usage,
       error,
-      ...(transient.failureKind !== undefined ? { failureKind: transient.failureKind } : {}),
+      ...(failureKind !== undefined ? { failureKind } : {}),
       ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
       ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
     };

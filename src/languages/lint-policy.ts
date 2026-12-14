@@ -16,8 +16,8 @@ export interface ShellToken {
   readonly end: number;
 }
 
-export const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-export const CARGO_TOOLCHAIN_RE = /^\+[A-Za-z0-9._-]+$/;
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const CARGO_TOOLCHAIN_RE = /^\+[A-Za-z0-9._-]+$/;
 const FORBIDDEN_UNCONDITIONAL_RE = /[`\r\n\0]|\$\(/;
 const UNQUOTED_COMPOUND_OR_REDIRECT_RE = /[;|&<>()]/;
 
@@ -111,32 +111,24 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
   return tokens.length > 0 ? tokens : undefined;
 }
 
-export function isCargoExecutable(token: string): boolean {
+function isCargoExecutable(token: string): boolean {
   const normalized = token.replaceAll('\\', '/');
   const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
   return base === 'cargo' || base === 'cargo.exe';
 }
 
-function findCargoClippyStructure(
+export function findCargoSubcommand(
   tokens: readonly ShellToken[],
-): { clippyIndex: number; dashDashIndex: number } | undefined {
+  subcommand: string,
+): { readonly cargoIndex: number; readonly subcommandIndex: number; readonly dashDashIndex: number } | undefined {
   let idx = 0;
-  while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx]!.value)) {
-    idx++;
-  }
-  if (idx >= tokens.length || !isCargoExecutable(tokens[idx]!.value)) {
-    return undefined;
-  }
-  idx++;
-  if (idx < tokens.length && CARGO_TOOLCHAIN_RE.test(tokens[idx]!.value)) {
-    idx++;
-  }
-  if (idx >= tokens.length || tokens[idx]!.value !== 'clippy') {
-    return undefined;
-  }
-  const clippyIndex = idx;
-  const dashDashIndex = tokens.findIndex((tok, pos) => pos > clippyIndex && tok.value === '--');
-  return { clippyIndex, dashDashIndex };
+  while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx]!.value)) idx++;
+  if (idx >= tokens.length || !isCargoExecutable(tokens[idx]!.value)) return undefined;
+  const cargoIndex = idx++;
+  if (idx < tokens.length && CARGO_TOOLCHAIN_RE.test(tokens[idx]!.value)) idx++;
+  if (idx >= tokens.length || tokens[idx]!.value !== subcommand) return undefined;
+  const dashDashIndex = tokens.findIndex((tok, pos) => pos > idx && tok.value === '--');
+  return { cargoIndex, subcommandIndex: idx, dashDashIndex };
 }
 
 function normalizeRustLintName(raw: string): string {
@@ -225,7 +217,7 @@ export function relaxRustDeadCodeLintCommand(command: string): string | undefine
   const tokens = parseSimpleShellCommand(trimmed);
   if (!tokens) return undefined;
 
-  const structure = findCargoClippyStructure(tokens);
+  const structure = findCargoSubcommand(tokens, 'clippy');
   if (!structure) return undefined;
 
   const rustcTokens = structure.dashDashIndex >= 0
@@ -263,13 +255,13 @@ export function scopeRustUnitLintCommand(
   const tokens = parseSimpleShellCommand(trimmed);
   if (!tokens) return undefined;
 
-  const structure = findCargoClippyStructure(tokens);
+  const structure = findCargoSubcommand(tokens, 'clippy');
   if (!structure) return undefined;
 
   const cargoArgEnd = structure.dashDashIndex >= 0 ? structure.dashDashIndex : tokens.length;
   let workspaceToken: ShellToken | undefined;
 
-  for (let i = structure.clippyIndex + 1; i < cargoArgEnd; i++) {
+  for (let i = structure.subcommandIndex + 1; i < cargoArgEnd; i++) {
     const tok = tokens[i]!;
     const val = tok.value;
     if (

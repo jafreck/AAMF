@@ -167,97 +167,63 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
   it('classifies truncated Copilot JSONL streams (no result event and no aamf-json) as transport failures retried by AgentLauncher', async () => {
     const adapter = new CopilotBackendAdapter();
+    const jsonl = (...events: Record<string, unknown>[]) => events.map((e) => JSON.stringify(e)).join('\n');
 
-    // Truncated mid-session JSONL (exit 0, no result event, no aamf-json) -> transport failure
-    const truncatedJsonl = [
-      JSON.stringify({
-        type: 'assistant.message',
-        data: { messageId: 'm1', content: 'Let me inspect the source file first...' },
-      }),
-    ].join('\n');
-    const truncatedParsed = adapter.parseOutput(truncatedJsonl, '', 0);
-    expect(truncatedParsed.success).toBe(false);
-    expect(truncatedParsed.failureKind).toBe('transport');
-    expect(truncatedParsed.error).toContain('terminated prematurely without a result event');
+    const truncated = jsonl({ type: 'assistant.message', data: { messageId: 'm1', content: 'Inspecting...' } });
+    expect(adapter.parseOutput(truncated, '', 0)).toMatchObject({
+      success: false,
+      failureKind: 'transport',
+      error: expect.stringContaining('terminated prematurely without a result event'),
+    });
 
-    // Truncated mid-block aamf-json (opening fence without closing fence, no result event) -> transport failure
-    const midBlockTruncated = JSON.stringify({
+    const midBlock = jsonl({
       type: 'assistant.message_delta',
-      data: { messageId: 'm-mid', deltaContent: '```aamf-json\n{"status":"completed","sum' },
+      data: { messageId: 'm2', deltaContent: '```aamf-json\n{"status":"completed","sum' },
     });
-    const midBlockParsed = adapter.parseOutput(midBlockTruncated, '', 0);
-    expect(midBlockParsed.success).toBe(false);
-    expect(midBlockParsed.failureKind).toBe('transport');
+    expect(adapter.parseOutput(midBlock, '', 0)).toMatchObject({ success: false, failureKind: 'transport' });
 
-    // Premature JSONL with partial text + session.error preserves diagnostic detail and failureKind
-    const partialWithSessionErr = [
-      JSON.stringify({
-        type: 'assistant.message',
-        data: { messageId: 'm-part', content: 'Starting analysis...' },
-      }),
-      JSON.stringify({
-        type: 'session.error',
-        data: { statusCode: 429, message: 'Too many requests', retryAfter: 3 },
-      }),
-    ].join('\n');
-    const partialErrParsed = adapter.parseOutput(partialWithSessionErr, '', 0);
-    expect(partialErrParsed.success).toBe(false);
-    expect(partialErrParsed.failureKind).toBe('rate-limit');
-    expect(partialErrParsed.retryAfterMs).toBe(3_000);
-    expect(partialErrParsed.error).toContain('Too many requests');
+    const partialWithErr = jsonl(
+      { type: 'assistant.message', data: { messageId: 'm3', content: 'Starting...' } },
+      { type: 'session.error', data: { statusCode: 429, message: 'Too many requests', retryAfter: 3 } },
+    );
+    expect(adapter.parseOutput(partialWithErr, '', 0)).toMatchObject({
+      success: false,
+      failureKind: 'rate-limit',
+      retryAfterMs: 3_000,
+      error: expect.stringContaining('Too many requests'),
+    });
 
-    // JSONL without result event that DID emit a complete aamf-json block stays successful
-    const completeWithoutResult = JSON.stringify({
+    const completeNoResult = jsonl({
       type: 'assistant.message',
-      data: {
-        messageId: 'm2',
-        content: '```aamf-json\n{"status":"completed","summary":"ok"}\n```',
-      },
+      data: { messageId: 'm4', content: '```aamf-json\n{"status":"completed","summary":"ok"}\n```' },
     });
-    expect(adapter.parseOutput(completeWithoutResult, '', 0).success).toBe(true);
+    expect(adapter.parseOutput(completeNoResult, '', 0).success).toBe(true);
 
-    // AgentLauncher automatically retries the truncated JSONL stream under maxTransportRetries
-    // without incrementing the caller's semantic attempt count.
-    const spec = makeSpec({ runtime: 'copilot' });
-    const prompt = await makePrompt('implementer');
+    const okPayload = JSON.stringify({
+      status: 'completed',
+      summary: 'Recovered',
+      taskId: 't-stream',
+      implementedFiles: ['crates/core/src/lib.rs'],
+      testFiles: [],
+      dischargedPlaceholders: [],
+    });
     let calls = 0;
     const sandbox: SandboxExecutor = {
       confined: true,
       async exec(): Promise<SandboxExecResult> {
         calls += 1;
-        if (calls === 1) {
-          return { exitCode: 0, stdout: truncatedJsonl, stderr: '', durationMs: 10, timedOut: false };
-        }
-        const okJsonl = [
-          JSON.stringify({
-            type: 'assistant.message',
-            data: {
-              messageId: 'm-ok',
-              content: [
-                '```aamf-json',
-                JSON.stringify({
-                  status: 'completed',
-                  summary: 'Recovered after truncated stream',
-                  taskId: 't-stream',
-                  implementedFiles: ['crates/core/src/lib.rs'],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
-                }),
-                '```',
-              ].join('\n'),
-            },
-          }),
-          JSON.stringify({
-            type: 'result',
-            exitCode: 0,
-            usage: { inputTokens: 1000, cachedInputTokens: 500, outputTokens: 200 },
-          }),
-        ].join('\n');
-        return { exitCode: 0, stdout: okJsonl, stderr: '', durationMs: 15, timedOut: false };
+        const stdout =
+          calls === 1
+            ? truncated
+            : jsonl(
+                { type: 'assistant.message', data: { messageId: 'm5', content: `\`\`\`aamf-json\n${okPayload}\n\`\`\`` } },
+                { type: 'result', exitCode: 0, usage: { inputTokens: 1000, cachedInputTokens: 500, outputTokens: 200 } },
+              );
+        return { exitCode: 0, stdout, stderr: '', durationMs: 10, timedOut: false };
       },
     };
     const launcher = new AgentLauncher({
-      spec,
+      spec: makeSpec({ runtime: 'copilot' }),
       sandbox,
       backend: adapter,
       maxTransportRetries: 2,
@@ -267,14 +233,13 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       role: 'implementer',
       stage: 'stage3',
       generation: 0,
-      prompt,
+      prompt: await makePrompt('implementer'),
       cwd: process.cwd(),
       taskId: 't-stream',
       attempt: 1,
     });
-    expect(res.ok).toBe(true);
+    expect(res).toMatchObject({ ok: true, transportRetries: 1 });
     expect(calls).toBe(2);
-    expect(res.transportRetries).toBe(1);
     expect(res.invocation.attempt).toBe(1);
   });
 
