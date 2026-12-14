@@ -73,6 +73,84 @@ export interface SafePointSummary {
   readonly recordedAt: string;
 }
 
+export type Stage4PhaseStatus =
+  | 'verifying'
+  | 'resolving'
+  | 'auditing'
+  | 'finalizing'
+  | 'passed'
+  | 'failed';
+
+export interface Stage4FindingExcerpt {
+  readonly id: string;
+  readonly severity: string;
+  readonly category: string;
+  readonly message: string;
+  readonly filePath?: string;
+  readonly line?: number;
+}
+
+export interface Stage4GateStatus {
+  readonly gateName: string;
+  readonly scopeId: string;
+  readonly passed: boolean;
+  readonly findingCount: number;
+  readonly findings: readonly Stage4FindingExcerpt[];
+  readonly treeOid: string;
+  readonly createdAt: string;
+}
+
+export interface Stage4InvocationSummary {
+  readonly id?: string;
+  readonly role: string;
+  readonly attempt: number;
+  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
+  readonly model?: string;
+  readonly durationMs?: number;
+  readonly costUsd?: number;
+  readonly error?: string;
+  readonly startedAt?: string;
+  readonly createdAt: string;
+}
+
+export interface Stage4RoundView {
+  readonly round: number;
+  readonly scopeId: string;
+  readonly treeOid: string;
+  readonly startedAt: string;
+  readonly passed: boolean;
+  readonly findingCount: number;
+  readonly gates: readonly Stage4GateStatus[];
+  readonly resolver?: Stage4InvocationSummary;
+}
+
+export interface Stage4ObligationBucket {
+  readonly unitId: string;
+  readonly count: number;
+  readonly byKind: Readonly<Record<string, number>>;
+}
+
+export interface Stage4OpenObligationsSummary {
+  readonly total: number;
+  readonly byUnit: readonly Stage4ObligationBucket[];
+  readonly byKind: Readonly<Record<string, number>>;
+}
+
+export interface Stage4ProgressView {
+  readonly status: Stage4PhaseStatus;
+  readonly currentRound: number;
+  readonly maxRounds?: number;
+  readonly totalCostUsd: number;
+  readonly totalDurationMs: number;
+  readonly elapsedMs: number;
+  readonly startedAt?: string;
+  readonly updatedAt?: string;
+  readonly latestGates: readonly Stage4GateStatus[];
+  readonly rounds: readonly Stage4RoundView[];
+  readonly activeInvocation?: Stage4InvocationSummary;
+  readonly openObligations: Stage4OpenObligationsSummary;
+}
+
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
@@ -107,6 +185,7 @@ export interface ProgressSnapshot {
   readonly safePoints: readonly SafePointSummary[];
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
+  readonly stage4?: Stage4ProgressView;
 }
 
 export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;

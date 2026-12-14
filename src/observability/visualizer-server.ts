@@ -43,6 +43,7 @@ import type {
   UnitProgressEntry,
   UnitProgressStatus,
 } from './progress.js';
+import { reconcileStage4Snapshot } from './stage4-progress.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
@@ -70,6 +71,8 @@ export interface MigrationVisualizerServerOptions {
   readonly projectName?: string;
   /** Configured worker concurrency cap displayed alongside active workers. */
   readonly maxWorkers?: number;
+  /** Configured Stage 4 convergence round cap (`spec.verification.maxStage4Rounds`). */
+  readonly maxStage4Rounds?: number;
   /** Bind host (defaults to loopback `127.0.0.1`). */
   readonly host?: string;
   /** Bind port (`0` selects an available OS port; defaults to `4173`). */
@@ -235,7 +238,10 @@ interface LedgerStatusContext {
   readonly flow?: LatestFlowStatus;
 }
 
-export interface LoadSnapshotOptions extends InspectRunLockOptions {}
+export interface LoadSnapshotOptions extends InspectRunLockOptions {
+  /** Configured Stage 4 convergence round cap (`spec.verification.maxStage4Rounds`). */
+  readonly maxStage4Rounds?: number;
+}
 
 function parseFlowError(rawError: unknown): string | undefined {
   if (typeof rawError === 'string' && rawError.trim().length > 0) {
@@ -809,9 +815,24 @@ export async function loadSnapshotFromStateDir(
       }
       if (await fileExists(dbPath)) {
         const enriched = enrichSnapshotFromLedger(normalized, dbPath);
-        return reconcileRunLiveness(enriched.snapshot, lock, enriched.ledgerCtx, baselineUpdatedAt);
+        const reconciled = reconcileRunLiveness(
+          enriched.snapshot,
+          lock,
+          enriched.ledgerCtx,
+          baselineUpdatedAt,
+        );
+        return reconcileStage4Snapshot(reconciled, {
+          stateDir: resolvedDir,
+          dbPath,
+          maxStage4Rounds: options.maxStage4Rounds,
+        });
       }
-      return reconcileRunLiveness(normalized, lock, {}, baselineUpdatedAt);
+      const reconciled = reconcileRunLiveness(normalized, lock, {}, baselineUpdatedAt);
+      return reconcileStage4Snapshot(reconciled, {
+        stateDir: resolvedDir,
+        dbPath,
+        maxStage4Rounds: options.maxStage4Rounds,
+      });
     } catch {
       // Transient partial read during atomic rename — fall through to retry/ledger
     }
@@ -829,7 +850,17 @@ export async function loadSnapshotFromStateDir(
             snap = { ...snap, units: preview.units, unitsTotal: preview.unitsTotal };
           }
         }
-        return reconcileRunLiveness(snap, lock, fromDb.ledgerCtx, fromDb.baselineUpdatedAt);
+        const reconciled = reconcileRunLiveness(
+          snap,
+          lock,
+          fromDb.ledgerCtx,
+          fromDb.baselineUpdatedAt,
+        );
+        return reconcileStage4Snapshot(reconciled, {
+          stateDir: resolvedDir,
+          dbPath,
+          maxStage4Rounds: options.maxStage4Rounds,
+        });
       }
     } catch {
       // Fall through to plan preview files
@@ -895,6 +926,7 @@ export class MigrationVisualizerServer {
   private readonly planPath?: string;
   private readonly projectName: string;
   private readonly maxWorkers?: number;
+  private readonly maxStage4Rounds?: number;
   private readonly host: string;
   private readonly port: number;
   private readonly pollIntervalMs: number;
@@ -920,6 +952,7 @@ export class MigrationVisualizerServer {
     this.planPath = options.planPath ? resolve(options.planPath) : undefined;
     this.projectName = options.projectName ?? 'migration';
     this.maxWorkers = options.maxWorkers;
+    this.maxStage4Rounds = options.maxStage4Rounds;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
     this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
@@ -949,7 +982,13 @@ export class MigrationVisualizerServer {
   }
 
   private async applyPayload(snapshot: ProgressSnapshot, emitSse: boolean): Promise<void> {
-    const normalized = this.withMaxWorkers(snapshot);
+    let normalized = this.withMaxWorkers(snapshot);
+    if (this.reporter && this.stateDir && normalized.stage4 === undefined && normalized.currentStage >= 4) {
+      normalized = await reconcileStage4Snapshot(normalized, {
+        stateDir: this.stateDir,
+        maxStage4Rounds: this.maxStage4Rounds,
+      });
+    }
     const payload = await buildVisualizerPayload(normalized);
     const payloadJson = JSON.stringify(payload);
     if (payloadJson === this.lastPayloadJson) return;
@@ -991,7 +1030,11 @@ export class MigrationVisualizerServer {
     } else if (this.planPath) {
       initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
     } else if (this.stateDir) {
-      initialSnapshot = (await loadSnapshotFromStateDir(this.stateDir, this.projectName)) ?? this.currentSnapshot;
+      initialSnapshot =
+        (await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
+          maxStage4Rounds: this.maxStage4Rounds,
+        }))
+        ?? this.currentSnapshot;
       this.attachStateDirWatch();
     }
     await this.applyPayload(initialSnapshot, false);
@@ -1105,7 +1148,9 @@ export class MigrationVisualizerServer {
     if (!this.stateDir || this.refreshInFlight) return;
     this.refreshInFlight = true;
     try {
-      const next = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
+      const next = await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
+        maxStage4Rounds: this.maxStage4Rounds,
+      });
       if (next) {
         this.broadcast(next);
       }
