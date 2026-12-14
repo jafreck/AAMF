@@ -157,6 +157,29 @@ async function loadNodePlanMetadata(
             unitTaskIds: [nodeId],
           };
         }
+        if (nodeId.startsWith('spine:') || nodeId.startsWith('integrate:')) {
+          const isSpine = nodeId.startsWith('spine:');
+          const unitId = nodeId.slice(isSpine ? 'spine:'.length : 'integrate:'.length);
+          const unit = frozen.units.find((u) => u.id === unitId);
+          if (unit) {
+            return {
+              plan: {
+                description: isSpine
+                  ? `Step A (JIT Unit Spine): Author internal state/dispatch spine for wide unit "${unit.name}" against live compiled upstream APIs so parallel leaf tasks can implement concurrently.`
+                  : `Step C (Final Unit Integration): Wire and clean up all internal seams across "${unit.targetPath}" after parallel leaf merges so the unit builds and passes all unit tests cohesively.`,
+                sourceFiles: unit.sourceFiles.slice(0, 8),
+                ownedPaths: [unit.targetPath],
+                symbolNames: [],
+                acceptanceCriteria: [
+                  isSpine
+                    ? `Unit "${unit.id}" compiles cleanly with internal state/dispatch spine ready for leaf tasks`
+                    : `All leaf modules in "${unit.id}" are wired and pass unit tests`,
+                ],
+              },
+              unitTaskIds: [nodeId],
+            };
+          }
+        }
       } else {
         const unit = frozen.units.find((u) => u.id === nodeId);
         const unitTasks = frozen.tasks.filter((t) => t.unitId === nodeId);
@@ -321,7 +344,7 @@ function queryLedgerDetails(
            ORDER BY created_at DESC LIMIT 25`,
         )
         .all(...taskIds) as Record<string, unknown>[];
-      for (const r of attemptRows.reverse()) {
+      for (const r of attemptRows) {
         let summary: string | undefined;
         let commandOutput: string | undefined;
         let findings: GateFinding[] = [];
@@ -362,7 +385,7 @@ function queryLedgerDetails(
            ORDER BY created_at DESC LIMIT 30`,
         )
         .all(...scopeIds) as Record<string, unknown>[];
-      for (const r of gateRows.reverse()) {
+      for (const r of gateRows) {
         let findings: GateFinding[] = [];
         if (typeof r['findings_json'] === 'string') {
           try {
@@ -444,7 +467,7 @@ export async function loadNodeDetail(
   }
 
   const invocations = [...mergedById.values()].sort((a, b) =>
-    a.startedAt.localeCompare(b.startedAt),
+    b.startedAt.localeCompare(a.startedAt) || b.attempt - a.attempt,
   );
 
   // Pick requested invocation, else latest running invocation with a log, else latest with a log
@@ -453,9 +476,9 @@ export async function loadNodeDetail(
       ? requestedInvocationId
       : undefined;
   if (!selectedId) {
-    const runningWithLog = [...invocations].reverse().find((i) => i.status === 'running' && i.hasLogFile);
-    const latestWithLog = [...invocations].reverse().find((i) => i.hasLogFile);
-    selectedId = runningWithLog?.id ?? latestWithLog?.id ?? invocations[invocations.length - 1]?.id;
+    const runningWithLog = invocations.find((i) => i.status === 'running' && i.hasLogFile);
+    const latestWithLog = invocations.find((i) => i.hasLogFile);
+    selectedId = runningWithLog?.id ?? latestWithLog?.id ?? invocations[0]?.id;
   }
 
   const tail = selectedId && logPathById.has(selectedId)

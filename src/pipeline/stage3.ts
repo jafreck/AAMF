@@ -1124,7 +1124,12 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   const maxAttempts = 1 + ctx.spec.verification.maxTaskRetries;
   const operatorGuidance = ctx.taskGuidanceOverrides?.[task.id];
 
-  ctx.progress.onTaskStarted(task.id, unit.id);
+  ctx.progress.onTaskStarted(task.id, unit.id, {
+    name: task.name,
+    dependsOn: task.dependsOn,
+    difficulty: task.difficulty,
+    estimatedLines: task.estimatedLines,
+  });
   await ctx.progress.writeSnapshot(ctx.stateDir);
   ctx.logger.info(
     `Stage 3 starting task "${task.id}" in unit "${unit.id}" (~${task.estimatedLines} lines, ${task.sourceFiles.length} source file(s))`,
@@ -4117,7 +4122,7 @@ async function executeUnitBranch(
             sourceFiles: unit.sourceFiles.slice(0, 8),
             symbolNames: [],
             ownedPaths: [unit.targetPath],
-            dependsOn: [],
+            dependsOn: unitTasks.map((t) => t.id),
             difficulty: 'medium',
             estimatedLines: 150,
             acceptanceCriteria: [`All leaf modules in "${unit.id}" are wired and pass unit tests`],

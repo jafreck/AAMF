@@ -411,14 +411,25 @@ export class ProgressReporter {
     this.emit();
   }
 
-  onTaskStarted(taskId: string, unitId: string): void {
+  onTaskStarted(
+    taskId: string,
+    unitId: string,
+    meta?: {
+      readonly name?: string;
+      readonly dependsOn?: readonly string[];
+      readonly difficulty?: TaskDifficulty;
+      readonly estimatedLines?: number;
+    },
+  ): void {
     const prev = this.taskStatuses.get(taskId);
+    const difficulty = prev?.difficulty ?? meta?.difficulty;
+    const estimatedLines = prev?.estimatedLines ?? meta?.estimatedLines;
     this.taskStatuses.set(taskId, {
       unitId,
-      name: prev?.name ?? taskId,
-      dependsOn: prev?.dependsOn ?? [],
-      ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
-      ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
+      name: prev?.name ?? meta?.name ?? taskId,
+      dependsOn: prev?.dependsOn ?? (meta?.dependsOn ? [...meta.dependsOn] : []),
+      ...(difficulty !== undefined ? { difficulty } : {}),
+      ...(estimatedLines !== undefined ? { estimatedLines } : {}),
       status: 'running',
     });
     const unitStatus = this.unitStatuses.get(unitId);

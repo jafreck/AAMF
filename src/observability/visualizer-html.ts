@@ -23,6 +23,7 @@ import {
   type TaskGraphNode,
   type UnitGraphLayout,
   type UnitGraphNode,
+  type UnitGroupBox,
 } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
 import type { ProgressSnapshot, RunProcessStatus } from './progress.js';
@@ -214,20 +215,48 @@ function renderEdgesSvg(
     .join('\n');
 }
 
+function renderUnitGroupSvg(group: UnitGroupBox): string {
+  const style = UNIT_STATE_STYLES[group.state];
+  const modeTag = group.executionMode === 'wide-unit' ? 'wide' : 'serial';
+  const maxTitleChars = Math.max(18, Math.floor((group.width - 230) / 7.2));
+  const titleText = escapeHtml(truncateText(`${group.name} (${group.unitId})`, maxTitleChars));
+  const rightMeta = `${group.completedTasks}/${group.totalTasks} · ${modeTag}`;
+
+  return [
+    `<g class="dag-group" data-group-unit="${escapeHtml(group.unitId)}" data-unit-state="${group.state}" transform="translate(${group.x},${group.y})">`,
+    `  <rect class="dag-group-bg" x="0" y="0" width="${group.width}" height="${group.height}" rx="14" ry="14" fill="#0c1424" fill-opacity="0.82" stroke="${style.stroke}" stroke-opacity="0.45" stroke-width="1.4" />`,
+    `  <path d="M 14 0 H ${group.width - 14} Q ${group.width} 0 ${group.width} 14 V ${group.headerHeight} H 0 V 14 Q 0 0 14 0 Z" fill="${style.fill}" fill-opacity="0.72" />`,
+    `  <line x1="0" y1="${group.headerHeight}" x2="${group.width}" y2="${group.headerHeight}" stroke="${style.stroke}" stroke-opacity="0.28" stroke-width="1" />`,
+    `  <rect x="12" y="11" width="76" height="20" rx="10" fill="${style.badgeBg}" />`,
+    `  <text x="50" y="24.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="${style.badgeText}">${style.symbol} ${escapeHtml(style.label)}</text>`,
+    `  <text x="98" y="25" font-size="12.5" font-weight="700" fill="#f1f5f9">${titleText}</text>`,
+    `  <text x="${group.width - 14}" y="25" text-anchor="end" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">${escapeHtml(rightMeta)}</text>`,
+    '</g>',
+  ].join('\n');
+}
+
 function renderTaskNodeSvg(node: TaskGraphNode, animateActive = true): string {
   const style = TASK_STATE_STYLES[node.state];
   const title = escapeHtml(truncateText(node.name, 19));
   const idSub = escapeHtml(truncateText(node.taskId, 26));
-  const unitTag = escapeHtml(truncateText(node.unitId, 16));
-  const metaParts: string[] = [unitTag];
+  const metaParts: string[] = [];
+  if (node.taskKind === 'spine') metaParts.push('SPINE');
+  else if (node.taskKind === 'integrate') metaParts.push('INTEGRATE');
+  else metaParts.push(truncateText(node.unitId, 16));
   if (node.estimatedLines !== undefined) metaParts.push(`~${node.estimatedLines}L`);
   if (node.difficulty !== undefined) metaParts.push(node.difficulty);
-  const metaLine = metaParts.join(' · ');
+  const metaLine = escapeHtml(metaParts.join(' · '));
   const pulseClass = animateActive && node.state === 'running' ? ' dag-node-running' : '';
-  const dashedStroke = node.state === 'blocked' ? ' stroke-dasharray="5 3"' : '';
+  const kindClass = node.taskKind && node.taskKind !== 'task' ? ` dag-node-${node.taskKind}` : '';
+  const dashedStroke =
+    node.state === 'blocked'
+      ? ' stroke-dasharray="5 3"'
+      : node.taskKind === 'spine' || node.taskKind === 'integrate'
+        ? ' stroke-dasharray="7 2.5"'
+        : '';
 
   return [
-    `<g class="dag-node${pulseClass}" data-node-id="${escapeHtml(node.id)}" data-unit-id="${escapeHtml(node.unitId)}" data-state="${node.state}" transform="translate(${node.x},${node.y})" role="button" tabindex="0" aria-label="${escapeHtml(node.taskId)} (${style.label})">`,
+    `<g class="dag-node${kindClass}${pulseClass}" data-node-id="${escapeHtml(node.id)}" data-unit-id="${escapeHtml(node.unitId)}" data-state="${node.state}" transform="translate(${node.x},${node.y})" role="button" tabindex="0" aria-label="${escapeHtml(node.taskId)} (${style.label})">`,
     `  <rect class="dag-node-bg" x="0" y="0" width="${node.width}" height="${node.height}" rx="10" ry="10" fill="${style.fill}" stroke="${style.stroke}" stroke-width="1.6"${dashedStroke} />`,
     `  <rect x="0" y="0" width="6" height="${node.height}" rx="3" fill="${style.accent}" />`,
     `  <rect x="${node.width - 84}" y="9" width="74" height="20" rx="10" fill="${style.badgeBg}" />`,
@@ -274,6 +303,10 @@ export function renderGraphSvg(
   animateActive = true,
 ): string {
   const prefix = `aamf-${mode}`;
+  const groupsSvg =
+    mode === 'tasks' && (layout as TaskGraphLayout).groups.length > 0
+      ? `<g class="dag-groups">${(layout as TaskGraphLayout).groups.map((g) => renderUnitGroupSvg(g)).join('\n')}</g>`
+      : '';
   const nodesSvg =
     mode === 'tasks'
       ? (layout as TaskGraphLayout).nodes.map((n) => renderTaskNodeSvg(n, animateActive)).join('\n')
@@ -282,6 +315,7 @@ export function renderGraphSvg(
   return [
     `<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}" role="img" aria-label="Migration ${mode} dependency graph flowing left to right">`,
     renderSvgDefs(prefix),
+    ...(groupsSvg ? [groupsSvg] : []),
     `<g class="dag-edges">${renderEdgesSvg(layout.edges, prefix, animateActive)}</g>`,
     `<g class="dag-nodes">${nodesSvg}</g>`,
     '</svg>',
@@ -386,16 +420,6 @@ export function renderMigrationVisualizerHtml(
     .map((u) => `<option value="${escapeHtml(u.unitId)}">${escapeHtml(u.name)} (${escapeHtml(u.unitId)})</option>`)
     .join('');
 
-  const safePointsHtml =
-    snapshot.safePoints.length > 0
-      ? snapshot.safePoints
-        .map(
-          (sp) =>
-            `<span class="safepoint-chip" title="${escapeHtml(sp.recordedAt)}">${escapeHtml(sp.name)} <em>${escapeHtml(sp.kind)}</em></span>`,
-        )
-        .join('')
-      : '<span class="muted">No safe points recorded yet</span>';
-
   const embeddedConfig = safeJsonForScript({
     ...payload,
     liveEndpoint: options.liveEndpoint ?? null,
@@ -426,19 +450,21 @@ export function renderMigrationVisualizerHtml(
       --accent: #38bdf8;
     }
     * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; overflow: hidden; }
     body {
-      margin: 0;
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      min-height: 100vh;
+      height: 100vh;
       display: flex;
       flex-direction: column;
+      overflow: hidden;
     }
     header {
+      flex-shrink: 0;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
-      padding: 14px 20px;
+      padding: 12px 20px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -471,12 +497,13 @@ export function renderMigrationVisualizerHtml(
     .pill-run-waiting { background: #1e293b; border-color: #475569; color: #cbd5e1; }
     .pill-run-preview { background: #164e63; border-color: #22d3ee; color: #cffafe; }
     .run-status-banner {
+      flex-shrink: 0;
       display: none;
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 10px;
-      padding: 10px 20px;
+      padding: 9px 20px;
       font-size: 13px;
       border-bottom: 1px solid var(--border);
     }
@@ -517,10 +544,11 @@ export function renderMigrationVisualizerHtml(
     }
     .header-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
     .stages-strip {
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 10px 20px;
+      padding: 8px 20px;
       background: #0e1627;
       border-bottom: 1px solid var(--border);
       overflow-x: auto;
@@ -552,10 +580,11 @@ export function renderMigrationVisualizerHtml(
     .stage-meta span { font-size: 11px; color: var(--muted); }
     .stage-arrow { color: #475569; font-size: 13px; flex-shrink: 0; }
     .kpi-grid {
+      flex-shrink: 0;
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 12px;
-      padding: 12px 20px;
+      gap: 10px;
+      padding: 10px 20px;
       background: var(--bg);
       border-bottom: 1px solid var(--border);
     }
@@ -563,36 +592,26 @@ export function renderMigrationVisualizerHtml(
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 14px;
+      padding: 9px 13px;
     }
     .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-    .kpi-value { font-size: 20px; font-weight: 700; margin-top: 4px; display: flex; align-items: baseline; gap: 8px; }
-    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .kpi-value { font-size: 19px; font-weight: 700; margin-top: 3px; display: flex; align-items: baseline; gap: 8px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
     .progress-track {
-      height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 7px;
+      height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 6px;
       display: flex;
     }
     .progress-seg-ok { background: #10b981; transition: width 0.25s ease; }
     .progress-seg-run { background: #3b82f6; transition: width 0.25s ease; }
     .progress-seg-fail { background: #ef4444; transition: width 0.25s ease; }
-    .safepoints-bar {
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-      padding: 8px 20px; background: #0d1424; border-bottom: 1px solid var(--border);
-      font-size: 12px;
-    }
-    .safepoints-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
-    .safepoint-chip {
-      padding: 2px 8px; border-radius: 6px; background: #172554; border: 1px solid #1e40af;
-      color: #dbeafe; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
-    }
-    .safepoint-chip em { font-style: normal; color: #93c5fd; margin-left: 3px; font-family: inherit; }
     .legend-toolbar {
+      flex-shrink: 0;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 20px;
+      padding: 8px 20px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
     }
@@ -619,6 +638,7 @@ export function renderMigrationVisualizerHtml(
       background: #0f172a; color: #cbd5e1;
     }
     .controls-bar {
+      flex-shrink: 0;
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
       padding: 8px 20px; background: #0e1627; border-bottom: 1px solid var(--border);
     }
@@ -628,36 +648,41 @@ export function renderMigrationVisualizerHtml(
       border: 1px solid var(--border-strong); border-radius: 7px;
       padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
     }
-    .tab-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #ffffff; }
+    .tab-btn.active, .ctrl-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #ffffff; }
     .ctrl-btn:hover, .tab-btn:hover { border-color: var(--accent); }
     .ctrl-input, .ctrl-select {
       background: var(--panel); color: #f8fafc;
       border: 1px solid var(--border-strong); border-radius: 7px;
       padding: 5px 10px; font-size: 12px;
     }
-    .flow-hint { font-size: 11px; color: var(--muted); font-weight: 600; letter-spacing: 0.02em; }
+    #unit-filter { max-width: 240px; text-overflow: ellipsis; }
+    #search-input { width: 170px; }
     main {
-      flex: 1;
+      flex: 1 1 0;
+      min-height: 0;
+      overflow: hidden;
       display: grid;
-      grid-template-columns: 1fr 420px;
-      min-height: 480px;
+      grid-template-columns: minmax(0, 1fr) clamp(340px, 35vw, 440px);
     }
     main.inspector-expanded {
-      grid-template-columns: 1fr 680px;
+      grid-template-columns: minmax(0, 1fr) min(680px, 58vw);
     }
-    @media (max-width: 1080px) {
-      main, main.inspector-expanded { grid-template-columns: 1fr; }
-      aside.inspector { border-left: none; border-top: 1px solid var(--border); }
+    @media (max-width: 780px) {
+      html, body { height: auto; overflow: auto; }
+      main, main.inspector-expanded { grid-template-columns: 1fr; overflow: visible; flex: 1 0 auto; }
+      .canvas-wrap { min-height: 460px; }
+      aside.inspector { border-left: none; border-top: 1px solid var(--border); height: auto; max-height: 70vh; }
     }
     .canvas-wrap {
       position: relative;
       min-width: 0;
+      min-height: 0;
+      height: 100%;
       overflow: hidden;
       background-color: #09101f;
       background-image: radial-gradient(#1e293b 1px, transparent 1px);
       background-size: 22px 22px;
       cursor: grab;
-      min-height: 520px;
     }
     .canvas-wrap.dragging { cursor: grabbing; }
     .canvas-stage {
@@ -666,7 +691,8 @@ export function renderMigrationVisualizerHtml(
       position: relative;
     }
     .dag-svg { display: block; width: 100%; height: 100%; user-select: none; }
-    .dag-edge-hidden { display: none; }
+    .dag-group { transition: opacity 0.15s ease; }
+    .dag-group.dimmed { opacity: 0.22; }
     .dag-node { cursor: pointer; transition: opacity 0.15s ease; }
     .dag-node:hover .dag-node-bg { filter: brightness(1.18); stroke-width: 2.3; }
     .dag-node.selected .dag-node-bg { stroke: #f8fafc; stroke-width: 2.6; filter: drop-shadow(0 0 8px rgba(248,250,252,0.28)); }
@@ -691,108 +717,277 @@ export function renderMigrationVisualizerHtml(
     .empty-graph h3 { margin: 0 0 8px 0; font-size: 16px; }
     .empty-graph p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
     aside.inspector {
+      height: 100%;
+      min-height: 0;
       background: var(--panel);
       border-left: 1px solid var(--border);
-      padding: 16px;
-      overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      overflow: hidden;
     }
-    .inspector h2 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-    .inspector-empty { font-size: 13px; color: var(--muted); line-height: 1.5; }
-    .detail-title { font-size: 16px; font-weight: 700; margin: 0 0 4px 0; word-break: break-word; }
+    .inspector-head {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: #0f172a;
+    }
+    .inspector h2 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .inspector-body {
+      flex: 1 1 0;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .inspector-empty { font-size: 13px; color: var(--muted); line-height: 1.55; }
+    .inspector-node-header {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .detail-title { font-size: 16px; font-weight: 700; margin: 0; line-height: 1.3; word-break: break-word; }
     .detail-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+    .inspector-badge-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
     .detail-badge {
       display: inline-flex; align-items: center; gap: 5px;
-      margin-top: 8px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
     }
-    .detail-kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; font-size: 12px; margin-top: 10px; }
-    .detail-kv dt { color: var(--muted); }
-    .detail-kv dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; }
-    .dep-section h3 { margin: 0 0 6px 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .inspector-tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 12px 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+    .itab-btn {
+      background: var(--panel-2); color: var(--muted);
+      border: 1px solid var(--border-strong); border-radius: 7px;
+      padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .itab-btn:hover { border-color: var(--accent); color: #e2e8f0; }
+    .itab-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #ffffff; }
+    .inspector-tab-content {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .detail-kv {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 8px 14px;
+      font-size: 12px;
+      margin: 0;
+      padding: 12px 14px;
+      background: #0c1424;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .detail-kv dt { color: var(--muted); font-weight: 500; }
+    .detail-kv dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; color: #e2e8f0; }
+    .dep-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .dep-section h3 { margin: 0; font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
     .dep-list { display: flex; flex-wrap: wrap; gap: 6px; }
     .dep-chip {
       background: var(--panel-2); border: 1px solid var(--border-strong); color: #e2e8f0;
-      border-radius: 6px; padding: 3px 8px; font-size: 11px;
+      border-radius: 6px; padding: 4px 9px; font-size: 11px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer;
     }
     .dep-chip:hover { border-color: var(--accent); }
     .error-box {
       background: #381216; border: 1px solid #ef4444; color: #fecaca;
-      border-radius: 8px; padding: 10px; font-size: 12px;
+      border-radius: 8px; padding: 10px 12px; font-size: 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       white-space: pre-wrap; word-break: break-word;
     }
-    .inspector-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    }
-    .inspector-tabs {
-      display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px;
-    }
-    .itab-btn {
-      background: var(--panel-2); color: var(--muted);
-      border: 1px solid var(--border); border-radius: 6px;
-      padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
-    }
-    .itab-btn.active { background: #1d4ed8; border-color: #60a5fa; color: #ffffff; }
     .log-controls {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
     }
     .log-console {
-      margin: 0; padding: 10px; border-radius: 8px;
+      margin: 0; padding: 12px; border-radius: 8px;
       background: #060b16; border: 1px solid var(--border-strong);
-      color: #e2e8f0; font-size: 11.5px; line-height: 1.45;
+      color: #e2e8f0; font-size: 11.5px; line-height: 1.5;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      max-height: 360px; overflow: auto;
+      max-height: 360px; overflow: auto; overscroll-behavior: contain;
       white-space: pre-wrap; word-break: break-word;
     }
     .timeline-list {
-      display: flex; flex-direction: column; gap: 4px;
-      max-height: 220px; overflow-y: auto;
-      background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+      display: flex; flex-direction: column; gap: 5px;
+      max-height: 220px; overflow-y: auto; overscroll-behavior: contain;
+      background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
     }
-    .log-row { display: flex; gap: 6px; line-height: 1.35; }
+    .log-row { display: flex; gap: 8px; line-height: 1.4; }
     .log-ts { color: #64748b; flex-shrink: 0; }
     .log-lvl-info { color: #60a5fa; flex-shrink: 0; }
     .log-lvl-warn { color: #fbbf24; flex-shrink: 0; }
     .log-lvl-error { color: #f87171; flex-shrink: 0; }
     .log-lvl-debug { color: #94a3b8; flex-shrink: 0; }
     .log-msg { color: #e2e8f0; word-break: break-word; }
-    .card-item {
-      background: var(--panel-2); border: 1px solid var(--border-strong);
-      border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px;
+    .collapsible-section {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: #0d1526;
+      overflow: hidden;
+    }
+    .collapsible-section > summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: #131e33;
+      font-size: 12px;
+      font-weight: 700;
+      color: #e2e8f0;
+      user-select: none;
+    }
+    .collapsible-section > summary::-webkit-details-marker { display: none; }
+    .collapsible-section > summary::before {
+      content: '▸';
+      display: inline-block;
+      margin-right: 6px;
+      color: var(--muted);
+      transition: transform 0.15s ease;
+    }
+    .collapsible-section[open] > summary::before { transform: rotate(90deg); }
+    .collapsible-section-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      font-size: 11.5px;
+    }
+    .collapsible-section > summary > .card-meta { white-space: nowrap; flex-shrink: 0; }
+    .collapsible-section-body {
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      border-top: 1px solid var(--border);
+    }
+    .card-details {
+      background: var(--panel-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      overflow: hidden;
       font-size: 12px;
     }
-    .card-item-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    .card-details > summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 11px;
+      user-select: none;
+    }
+    .card-details > summary::-webkit-details-marker { display: none; }
+    .card-details-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      line-height: 1.3;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .card-details-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .card-details-title::before {
+      content: '▸';
+      color: var(--muted);
+      font-size: 10px;
+      flex-shrink: 0;
+      transition: transform 0.15s ease;
+    }
+    .card-details[open] > summary .card-details-title::before { transform: rotate(90deg); }
+    .card-details-body {
+      padding: 0 11px 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      border-top: 1px solid rgba(51, 65, 85, 0.55);
+      padding-top: 9px;
     }
     .card-meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .mini-badge {
       display: inline-flex; align-items: center; gap: 4px;
-      padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+      padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0;
     }
     .mini-ok { background: #065f46; color: #d1fae5; }
     .mini-run { background: #1d4ed8; color: #dbeafe; }
     .mini-fail { background: #991b1b; color: #fee2e2; }
     .finding-row {
-      background: #0c1424; border-left: 3px solid #f59e0b; padding: 6px 8px; border-radius: 4px;
-      font-size: 11.5px; line-height: 1.4;
+      background: #0c1424; border-left: 3px solid #f59e0b; padding: 7px 9px; border-radius: 4px;
+      font-size: 11.5px; line-height: 1.45;
     }
     .finding-row.sev-critical { border-left-color: #ef4444; }
     .path-list {
-      margin: 4px 0 0 0; padding-left: 16px; font-size: 11.5px;
+      margin: 0; padding-left: 18px; font-size: 11.5px; line-height: 1.5;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd5e1;
     }
     .activity-drawer {
-      display: none; background: #0a101d; border-top: 1px solid var(--border-strong);
-      padding: 10px 20px;
+      flex: 0 0 auto;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      background: #0a101d;
+      border-top: 2px solid var(--border-strong);
+      padding: 10px 20px 12px 20px;
+      max-height: 260px;
     }
-    .activity-drawer.open { display: block; }
+    .activity-drawer.open { display: flex; }
     .activity-head {
-      display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
     }
+    .activity-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .activity-title {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #e2e8f0;
+      font-weight: 700;
+    }
+    .activity-sub { font-size: 11.5px; color: var(--muted); }
+    .activity-drawer .timeline-list { flex: 1 1 auto; max-height: 190px; }
     .muted { color: var(--muted); }
   </style>
 </head>
@@ -856,17 +1051,11 @@ export function renderMigrationVisualizerHtml(
     </div>
   </section>
 
-  <section class="safepoints-bar" aria-label="Safe points">
-    <span class="safepoints-title">Safe Points</span>
-    <div id="safepoints-list" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">${safePointsHtml}</div>
-  </section>
-
   <section class="legend-toolbar" aria-label="State color legend">
     <div class="legend-group" id="legend-container">
       <span class="legend-title">State Legend</span>
       ${renderLegendHtml(TASK_STATE_ORDER, TASK_STATE_STYLES, taskLayout.stateCounts)}
     </div>
-    <span class="flow-hint">Flow: Left → Right (Dependencies → Dependents) · Click legend to filter · Click node to inspect</span>
   </section>
 
   <section class="controls-bar" aria-label="Graph controls">
@@ -880,8 +1069,7 @@ export function renderMigrationVisualizerHtml(
       <input class="ctrl-input" id="search-input" type="search" placeholder="Search task or unit…" aria-label="Search tasks or units" />
     </div>
     <div class="controls-group">
-      <button type="button" class="ctrl-btn" id="toggle-activity" title="Toggle live migration activity log">Activity Log</button>
-      <button type="button" class="ctrl-btn active" id="toggle-transitive" title="Hide redundant transitive dependency edges for readability">Direct edges</button>
+      ${liveMode || options.pollEndpoint ? '<button type="button" class="ctrl-btn" id="toggle-activity" title="Open runtime event log (migration.log)">Activity Log</button>' : ''}
       <button type="button" class="ctrl-btn" id="zoom-active" title="Center on running, ready, or failed nodes">Focus Active</button>
       <button type="button" class="ctrl-btn" id="zoom-out" title="Zoom out">−</button>
       <span class="pill pill-mono" id="zoom-readout">100%</span>
@@ -900,16 +1088,22 @@ export function renderMigrationVisualizerHtml(
         <h2>Node Inspector</h2>
         <button type="button" class="ctrl-btn" id="inspector-expand" title="Widen inspector for reading logs">Expand</button>
       </div>
-      <div id="inspector-body" class="inspector-empty">
-        Select any task or compilation unit node in the graph to inspect its state, live running agent output, historical logs, gate findings, and dependencies.
+      <div id="inspector-body" class="inspector-body">
+        <div class="inspector-empty">Select any task or compilation unit node in the graph to inspect its state, live running agent output, historical logs, gate findings, and dependencies.</div>
       </div>
     </aside>
   </main>
 
-  <section class="activity-drawer" id="activity-drawer" aria-label="Live migration activity log">
+  <section class="activity-drawer" id="activity-drawer" aria-label="Runtime activity log">
     <div class="activity-head">
-      <span class="safepoints-title">Live Migration Activity Log (migration.log)</span>
-      <button type="button" class="ctrl-btn" id="activity-close">Close</button>
+      <div class="activity-title-group">
+        <span class="activity-title">Runtime Activity Log</span>
+        <span class="activity-sub" id="activity-subtitle">Recent orchestrator events from migration.log (newest first)</span>
+      </div>
+      <div class="controls-group">
+        <button type="button" class="ctrl-btn" id="activity-filter" title="Toggle between all logs and warnings/errors only">All Levels</button>
+        <button type="button" class="ctrl-btn" id="activity-close">Close</button>
+      </div>
     </div>
     <div class="timeline-list" id="activity-list"><span class="muted">Loading migration log…</span></div>
   </section>
@@ -936,8 +1130,10 @@ export function renderMigrationVisualizerHtml(
     let lastNodeDetailJson = '';
     let nodeDetailTimer = null;
     let activityOpen = false;
+    let activityWarnOnly = false;
+    let activityLogsCache = [];
     let activityTimer = null;
-    let hideTransitive = true;
+    const collapseState = new Map();
     let scale = 1;
     let panX = 0;
     let panY = 0;
@@ -1097,7 +1293,10 @@ export function renderMigrationVisualizerHtml(
     function fitToView() {
       const layout = activeLayout();
       if (!layout || layout.nodes.length === 0) return;
-      fitNodes(layout.nodes, 0.03, 1.1);
+      const items = (mode === 'tasks' && Array.isArray(layout.groups) && layout.groups.length > 0)
+        ? layout.groups
+        : layout.nodes;
+      fitNodes(items, 0.03, 1.1);
     }
 
     function focusActive() {
@@ -1109,20 +1308,15 @@ export function renderMigrationVisualizerHtml(
         targets = layout.nodes.filter((n) => n.column <= 2);
       }
       if (targets.length === 0) targets = layout.nodes;
-      // Include immediate neighbors of active targets for left-to-right context
-      const byId = new Map(layout.nodes.map((n) => [n.id, n]));
-      const expanded = new Map(targets.map((n) => [n.id, n]));
-      for (const n of targets) {
-        for (const d of n.dependsOn) {
-          const dep = byId.get(d);
-          if (dep && n.column - dep.column <= 2) expanded.set(dep.id, dep);
-        }
-        for (const d of n.dependents) {
-          const dep = byId.get(d);
-          if (dep && dep.column - n.column <= 2) expanded.set(dep.id, dep);
+      if (mode === 'tasks' && Array.isArray(layout.groups) && layout.groups.length > 0) {
+        const activeUnitIds = new Set(targets.map((n) => n.unitId));
+        const activeGroups = layout.groups.filter((g) => activeUnitIds.has(g.unitId));
+        if (activeGroups.length > 0) {
+          fitNodes(activeGroups, 0.14, 0.95);
+          return;
         }
       }
-      fitNodes(Array.from(expanded.values()), 0.32, 1.0);
+      fitNodes(targets, 0.32, 1.0);
     }
 
     function initialFit() {
@@ -1169,22 +1363,46 @@ export function renderMigrationVisualizerHtml(
         '<marker id="' + prefix + '-arrow-' + st + '" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="' + col + '" /></marker>'
       ).join('');
       const isRunActive = resolveClientRunStatus(current.snapshot) === 'running';
+      const groups = (mode === 'tasks' && Array.isArray(layout.groups) && layout.groups.length > 0)
+        ? '<g class="dag-groups">' + layout.groups.map((g) => {
+            const ust = CONFIG.unitStyles[g.state] || CONFIG.unitStyles.pending;
+            const modeTag = g.executionMode === 'wide-unit' ? 'wide' : 'serial';
+            const maxChars = Math.max(18, Math.floor((g.width - 230) / 7.2));
+            const titleText = trunc(g.name + ' (' + g.unitId + ')', maxChars);
+            const rightMeta = g.completedTasks + '/' + g.totalTasks + ' · ' + modeTag;
+            return '<g class="dag-group" data-group-unit="' + esc(g.unitId) + '" data-unit-state="' + g.state + '" transform="translate(' + g.x + ',' + g.y + ')">'
+              + '<rect class="dag-group-bg" x="0" y="0" width="' + g.width + '" height="' + g.height + '" rx="14" ry="14" fill="#0c1424" fill-opacity="0.82" stroke="' + ust.stroke + '" stroke-opacity="0.45" stroke-width="1.4" />'
+              + '<path d="M 14 0 H ' + (g.width - 14) + ' Q ' + g.width + ' 0 ' + g.width + ' 14 V ' + g.headerHeight + ' H 0 V 14 Q 0 0 14 0 Z" fill="' + ust.fill + '" fill-opacity="0.72" />'
+              + '<line x1="0" y1="' + g.headerHeight + '" x2="' + g.width + '" y2="' + g.headerHeight + '" stroke="' + ust.stroke + '" stroke-opacity="0.28" stroke-width="1" />'
+              + '<rect x="12" y="11" width="76" height="20" rx="10" fill="' + ust.badgeBg + '" />'
+              + '<text x="50" y="24.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + ust.badgeText + '">' + ust.symbol + ' ' + esc(ust.label) + '</text>'
+              + '<text x="98" y="25" font-size="12.5" font-weight="700" fill="#f1f5f9">' + esc(titleText) + '</text>'
+              + '<text x="' + (g.width - 14) + '" y="25" text-anchor="end" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(rightMeta) + '</text>'
+              + '</g>';
+          }).join('') + '</g>'
+        : '';
       const edges = layout.edges.map((e) => {
         const col = CONFIG.edgeColors[e.state] || '#475569';
         const dash = e.state === 'active' ? ' stroke-dasharray="6 4"' : e.state === 'blocked' ? ' stroke-dasharray="4 4"' : '';
-        const hiddenCls = hideTransitive && e.transitive ? ' dag-edge-hidden' : '';
-        const cls = (isRunActive && e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge') + hiddenCls;
-        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-state="' + e.state + '" data-transitive="' + (e.transitive ? '1' : '0') + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + (e.state === 'active' ? '2.2' : '1.75') + '"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
+        const cls = isRunActive && e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
+        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-state="' + e.state + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + (e.state === 'active' ? '2.2' : '1.75') + '"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
       }).join('');
       const styles = activeStyles();
       const nodes = layout.nodes.map((n) => {
         const st = styles[n.state];
         if (mode === 'tasks') {
-          const meta = [trunc(n.unitId, 16)];
+          const meta = [];
+          if (n.taskKind === 'spine') meta.push('SPINE');
+          else if (n.taskKind === 'integrate') meta.push('INTEGRATE');
+          else meta.push(trunc(n.unitId, 16));
           if (n.estimatedLines !== undefined) meta.push('~' + n.estimatedLines + 'L');
           if (n.difficulty !== undefined) meta.push(n.difficulty);
           const pulse = isRunActive && n.state === 'running' ? ' dag-node-running' : '';
-          const dash = n.state === 'blocked' ? ' stroke-dasharray="5 3"' : '';
+          const dash = n.state === 'blocked'
+            ? ' stroke-dasharray="5 3"'
+            : (n.taskKind === 'spine' || n.taskKind === 'integrate')
+              ? ' stroke-dasharray="7 2.5"'
+              : '';
           return '<g class="dag-node' + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
             + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + st.fill + '" stroke="' + st.stroke + '" stroke-width="1.6"' + dash + ' />'
             + '<rect x="0" y="0" width="6" height="' + n.height + '" rx="3" fill="' + st.accent + '" />'
@@ -1214,6 +1432,7 @@ export function renderMigrationVisualizerHtml(
       return '<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">'
         + '<defs>' + markers + '</defs>'
         + '<g id="dag-viewport" transform="translate(' + panX + ',' + panY + ') scale(' + scale + ')">'
+        + groups
         + '<g class="dag-edges">' + edges + '</g>'
         + '<g class="dag-nodes">' + nodes + '</g>'
         + '</g>'
@@ -1225,6 +1444,7 @@ export function renderMigrationVisualizerHtml(
       const q = searchQuery.trim().toLowerCase();
       const chain = selectedId ? collectChain(layout, selectedId) : null;
       const visible = new Set();
+      const visibleUnits = new Set();
 
       for (const n of layout.nodes) {
         const matchesState = !stateFilter || n.state === stateFilter;
@@ -1233,10 +1453,15 @@ export function renderMigrationVisualizerHtml(
         const matchesChain = !chain || chain.has(n.id);
         if (matchesState && matchesUnit && matchesSearch && matchesChain) {
           visible.add(n.id);
+          visibleUnits.add(n.unitId);
         }
       }
 
       const filtering = Boolean(stateFilter || unitFilter || q || chain);
+      canvasStage.querySelectorAll('.dag-group').forEach((el) => {
+        const uid = el.getAttribute('data-group-unit');
+        el.classList.toggle('dimmed', filtering && !visibleUnits.has(uid));
+      });
       canvasStage.querySelectorAll('.dag-node').forEach((el) => {
         const id = el.getAttribute('data-node-id');
         el.classList.toggle('selected', id === selectedId);
@@ -1245,10 +1470,7 @@ export function renderMigrationVisualizerHtml(
       canvasStage.querySelectorAll('.dag-edge').forEach((el) => {
         const from = el.getAttribute('data-edge-from');
         const to = el.getAttribute('data-edge-to');
-        const isTrans = el.getAttribute('data-transitive') === '1';
         const both = visible.has(from) && visible.has(to);
-        const directSelected = selectedId && (from === selectedId || to === selectedId);
-        el.classList.toggle('dag-edge-hidden', hideTransitive && isTrans && !directSelected);
         el.classList.toggle('dimmed', filtering && !both);
         el.classList.toggle('highlighted', Boolean(chain && both));
       });
@@ -1336,19 +1558,26 @@ export function renderMigrationVisualizerHtml(
       }).join('');
     }
 
+    function isSectionOpen(key, defaultOpen) {
+      return collapseState.has(key) ? collapseState.get(key) : defaultOpen;
+    }
+
+    function sortNewestFirst(list, getTs) {
+      return [...(list || [])].sort((a, b) => String(getTs(b) || '').localeCompare(String(getTs(a) || '')));
+    }
+
     function renderInspector() {
       const body = $('inspector-body');
       const layout = activeLayout();
       const node = selectedId ? layout.nodes.find((n) => n.id === selectedId) : null;
       if (!node) {
-        body.className = 'inspector-empty';
-        body.textContent = 'Select any task or compilation unit node in the graph to inspect its state, live running agent output, historical logs, gate findings, and dependencies.';
+        body.innerHTML = '<div class="inspector-empty">Select any task or compilation unit node in the graph to inspect its state, live running agent output, historical logs, gate findings, and dependencies.</div>';
         return;
       }
+      const prevBodyScrollTop = body.scrollTop;
       const prevConsole = $('agent-output-console');
       const prevScrollTop = prevConsole ? prevConsole.scrollTop : 0;
 
-      body.className = '';
       const st = activeStyles()[node.state];
       const detail = nodeDetail && nodeDetail.nodeId === node.id && nodeDetail.mode === mode ? nodeDetail : null;
       const invCount = detail ? detail.invocations.length : 0;
@@ -1356,10 +1585,10 @@ export function renderMigrationVisualizerHtml(
       const runIsLive = resolveClientRunStatus(current.snapshot) === 'running';
       const hasLiveInv = Boolean(runIsLive && detail && detail.invocations.some((i) => i.status === 'running'));
 
-      const headerHtml = '<div>'
+      const headerHtml = '<div class="inspector-node-header">'
         + '<h3 class="detail-title">' + esc(node.name) + '</h3>'
         + '<div class="detail-id">' + esc(node.id) + '</div>'
-        + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+        + '<div class="inspector-badge-row">'
         + '<div class="detail-badge" style="background:' + st.badgeBg + ';color:' + st.badgeText + '">' + st.symbol + ' ' + esc(st.label) + '</div>'
         + (hasLiveInv ? '<span class="mini-badge mini-run">● AGENT STREAMING</span>' : '')
         + '</div>'
@@ -1383,6 +1612,7 @@ export function renderMigrationVisualizerHtml(
         const kvRows = mode === 'tasks'
           ? '<dt>Unit</dt><dd>' + esc(node.unitName) + ' (' + esc(node.unitId) + ')</dd>'
             + '<dt>Unit Mode</dt><dd>' + esc(modeLabel(node.unitExecutionMode)) + '</dd>'
+            + (node.taskKind && node.taskKind !== 'task' ? '<dt>Lifecycle</dt><dd>' + esc(node.taskKind === 'spine' ? 'Step A — JIT Unit Spine' : 'Step C — Final Unit Integration') + '</dd>' : '')
             + '<dt>Column</dt><dd>Layer ' + (node.column + 1) + ' of ' + layout.columnCount + '</dd>'
             + (node.difficulty ? '<dt>Difficulty</dt><dd>' + esc(node.difficulty) + '</dd>' : '')
             + (node.estimatedLines !== undefined ? '<dt>Est. Lines</dt><dd>' + node.estimatedLines + '</dd>' : '')
@@ -1394,7 +1624,7 @@ export function renderMigrationVisualizerHtml(
 
         const planMeta = detail && detail.plan ? detail.plan : null;
         const planHtml = planMeta
-          ? (planMeta.description ? '<div class="dep-section"><h3>Description</h3><div style="font-size:12px;line-height:1.45;color:#cbd5e1">' + esc(planMeta.description) + '</div></div>' : '')
+          ? (planMeta.description ? '<div class="dep-section"><h3>Description</h3><div style="font-size:12.5px;line-height:1.5;color:#cbd5e1">' + esc(planMeta.description) + '</div></div>' : '')
             + (planMeta.sourceFiles && planMeta.sourceFiles.length > 0
               ? '<div class="dep-section"><h3>Source Files (' + planMeta.sourceFiles.length + ')</h3><ul class="path-list">' + planMeta.sourceFiles.slice(0, 12).map((p) => '<li>' + esc(p) + '</li>').join('') + (planMeta.sourceFiles.length > 12 ? '<li class="muted">+' + (planMeta.sourceFiles.length - 12) + ' more</li>' : '') + '</ul></div>'
               : '')
@@ -1407,18 +1637,21 @@ export function renderMigrationVisualizerHtml(
           ? '<div class="dep-section"><h3>Last Error</h3><div class="error-box">' + esc(node.lastError) + '</div></div>'
           : '';
 
-        tabBodyHtml = '<dl class="detail-kv">' + kvRows + '</dl>'
+        tabBodyHtml = '<div class="inspector-tab-content">'
+          + '<dl class="detail-kv">' + kvRows + '</dl>'
           + planHtml
           + '<div class="dep-section"><h3>Depends On (' + node.dependsOn.length + ')</h3><div class="dep-list">' + depsHtml + '</div></div>'
           + '<div class="dep-section"><h3>Dependents (' + node.dependents.length + ')</h3><div class="dep-list">' + dependentsHtml + '</div></div>'
-          + errHtml;
+          + errHtml
+          + '</div>';
       } else if (inspectorTab === 'output') {
         if (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint) {
           tabBodyHtml = '<div class="inspector-empty">Live &amp; historical agent logs require the visualization server (<code>aamf visualize</code> or <code>aamf run --visualize</code>).</div>';
         } else if (!detail) {
           tabBodyHtml = '<div class="inspector-empty">Loading agent output and logs…</div>';
         } else {
-          const invOpts = detail.invocations.map((inv) => {
+          const sortedInvs = sortNewestFirst(detail.invocations, (i) => i.startedAt);
+          const invOpts = sortedInvs.map((inv) => {
             const sym = inv.status === 'running' ? '● LIVE' : inv.status === 'ok' ? '✓' : '✕';
             const dur = inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '';
             const cost = inv.costUsd > 0 ? ' · ' + fmtCost(inv.costUsd) : '';
@@ -1428,11 +1661,11 @@ export function renderMigrationVisualizerHtml(
               + '</option>';
           }).join('');
 
-          const chosenInv = detail.invocations.find((i) => i.id === (selectedInvocationId || detail.selectedInvocationId));
+          const chosenInv = sortedInvs.find((i) => i.id === (selectedInvocationId || detail.selectedInvocationId));
           const outputText = rawOutputMode ? detail.outputRaw : detail.outputFormatted;
           let consoleContent = outputText;
           if (!consoleContent) {
-            const latestCmdOut = [...detail.attempts].reverse().find((a) => a.commandOutput);
+            const latestCmdOut = sortNewestFirst(detail.attempts, (a) => a.createdAt).find((a) => a.commandOutput);
             if (chosenInv && !chosenInv.hasLogFile) {
               consoleContent = 'No raw stdout log file recorded for this invocation (run started before live agent log streaming was enabled).\\n'
                 + (chosenInv.error ? '\\nInvocation error: ' + chosenInv.error + '\\n' : '')
@@ -1444,8 +1677,10 @@ export function renderMigrationVisualizerHtml(
             }
           }
 
-          tabBodyHtml = '<div class="dep-section"><h3>Agent Output</h3>'
-            + (detail.invocations.length > 0
+          const newestLogs = sortNewestFirst(detail.logs, (l) => l.timestamp);
+          tabBodyHtml = '<div class="inspector-tab-content">'
+            + '<div class="dep-section"><h3>Agent Output</h3>'
+            + (sortedInvs.length > 0
               ? '<div class="log-controls">'
                 + '<select class="ctrl-select" id="inv-select" style="flex:1;min-width:160px">' + invOpts + '</select>'
                 + '<button type="button" class="ctrl-btn" id="toggle-raw">' + (rawOutputMode ? 'Formatted' : 'Raw') + '</button>'
@@ -1453,9 +1688,10 @@ export function renderMigrationVisualizerHtml(
                 + '</div>'
               : '')
             + '<pre class="log-console" id="agent-output-console">' + esc(consoleContent) + '</pre>'
-            + (detail.outputTruncated ? '<div class="card-meta" style="margin-top:4px">Showing latest 64 KB of output.</div>' : '')
+            + (detail.outputTruncated ? '<div class="card-meta">Showing latest 64 KB of output.</div>' : '')
             + '</div>'
-            + '<div class="dep-section"><h3>Task Timeline (migration.log)</h3><div class="timeline-list">' + renderLogRows(detail.logs) + '</div></div>';
+            + '<div class="dep-section"><h3>Task Timeline (newest first)</h3><div class="timeline-list">' + renderLogRows(newestLogs) + '</div></div>'
+            + '</div>';
         }
       } else {
         if (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint) {
@@ -1463,22 +1699,23 @@ export function renderMigrationVisualizerHtml(
         } else if (!detail) {
           tabBodyHtml = '<div class="inspector-empty">Loading invocations, attempts, and gates…</div>';
         } else {
-          const invCards = detail.invocations.length > 0
-            ? detail.invocations.map((inv) => {
-                const badgeCls = inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : 'mini-fail';
-                return '<div class="card-item">'
-                  + '<div class="card-item-head"><strong>' + esc(inv.role) + ' #' + inv.attempt + '</strong><span class="mini-badge ' + badgeCls + '">' + esc(inv.status) + '</span></div>'
-                  + '<div class="card-meta">' + esc(inv.model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · ' + fmtCost(inv.costUsd) + '</div>'
-                  + '<div class="card-meta">' + inv.inputTokens.toLocaleString() + ' in (' + inv.cachedTokens.toLocaleString() + ' cached) / ' + inv.outputTokens.toLocaleString() + ' out</div>'
-                  + (inv.error ? '<div class="error-box" style="padding:6px;font-size:11px">' + esc(inv.error) + '</div>' : '')
-                  + (inv.hasLogFile ? '<div><button type="button" class="dep-chip" data-view-inv="' + esc(inv.id) + '">View Agent Output →</button></div>' : '')
-                  + '</div>';
-              }).join('')
-            : '<div class="muted" style="font-size:12px">No agent invocations recorded yet.</div>';
+          const sortedAttempts = sortNewestFirst(detail.attempts, (a) => a.createdAt);
+          const sortedGates = sortNewestFirst(detail.gates, (g) => g.createdAt);
+          const sortedInvs = sortNewestFirst(detail.invocations, (i) => i.startedAt);
 
-          const gateCards = detail.gates.length > 0
-            ? detail.gates.map((g) => {
-                const findingsHtml = g.findings.map((f) =>
+          const failedGateCount = sortedGates.filter((g) => !g.passed).length;
+          const passedGateCount = sortedGates.length - failedGateCount;
+
+          const attemptsSecKey = node.id + ':sec:attempts';
+          const gatesSecKey = node.id + ':sec:gates';
+          const invsSecKey = node.id + ':sec:invs';
+
+          const attemptCards = sortedAttempts.length > 0
+            ? sortedAttempts.map((a, idx) => {
+                const key = node.id + ':att:' + a.attemptId;
+                const openAttr = isSectionOpen(key, idx === 0 || a.status === 'failed') ? ' open' : '';
+                const ts = a.createdAt ? a.createdAt.slice(11, 19) : '';
+                const findingsHtml = (a.findings || []).map((f) =>
                   '<div class="finding-row sev-' + esc(f.severity) + '">'
                   + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong> '
                   + (f.filePath ? '<code>' + esc(f.filePath) + (f.line ? ':' + f.line : '') + '</code> — ' : '')
@@ -1486,32 +1723,95 @@ export function renderMigrationVisualizerHtml(
                   + (f.suggestedFix ? '<div class="muted" style="margin-top:3px">Fix: ' + esc(f.suggestedFix) + '</div>' : '')
                   + '</div>',
                 ).join('');
-                return '<div class="card-item">'
-                  + '<div class="card-item-head"><strong>' + esc(g.gateName) + '</strong><span class="mini-badge ' + (g.passed ? 'mini-ok' : 'mini-fail') + '">' + (g.passed ? 'PASS' : 'FAIL') + '</span></div>'
+                return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + openAttr + '>'
+                  + '<summary><span class="card-details-title">' + esc(a.attemptId) + '</span>'
+                  + '<span class="card-details-meta">'
+                  + (ts ? '<span class="card-meta">' + esc(ts) + '</span>' : '')
+                  + '<span class="mini-badge ' + (a.status === 'failed' ? 'mini-fail' : 'mini-ok') + '">' + esc(a.status) + '</span>'
+                  + '</span></summary>'
+                  + '<div class="card-details-body">'
+                  + (a.createdAt ? '<div class="card-meta">' + esc(a.createdAt) + '</div>' : '')
+                  + (a.summary ? '<div class="card-meta">' + esc(a.summary) + '</div>' : '')
+                  + findingsHtml
+                  + (a.commandOutput ? '<details><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Build / Test Command Output</summary><pre class="log-console" style="max-height:180px;margin-top:6px">' + esc(a.commandOutput) + '</pre></details>' : '')
+                  + '</div></details>';
+              }).join('')
+            : '<div class="muted" style="font-size:12px">No attempts recorded yet.</div>';
+
+          const gateCards = sortedGates.length > 0
+            ? sortedGates.map((g, idx) => {
+                const key = node.id + ':gate:' + idx + ':' + g.gateName + ':' + g.createdAt;
+                const openAttr = isSectionOpen(key, !g.passed) ? ' open' : '';
+                const ts = g.createdAt ? g.createdAt.slice(11, 19) : '';
+                const findingsHtml = g.findings.length > 0
+                  ? g.findings.map((f) =>
+                      '<div class="finding-row sev-' + esc(f.severity) + '">'
+                      + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong> '
+                      + (f.filePath ? '<code>' + esc(f.filePath) + (f.line ? ':' + f.line : '') + '</code> — ' : '')
+                      + esc(f.message)
+                      + (f.suggestedFix ? '<div class="muted" style="margin-top:3px">Fix: ' + esc(f.suggestedFix) + '</div>' : '')
+                      + '</div>',
+                    ).join('')
+                  : '<div class="muted" style="font-size:11.5px">No findings reported.</div>';
+                return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + openAttr + '>'
+                  + '<summary><span class="card-details-title">' + esc(g.gateName) + '</span>'
+                  + '<span class="card-details-meta">'
+                  + (g.findings.length > 0 ? '<span class="card-meta">' + g.findings.length + ' finding' + (g.findings.length === 1 ? '' : 's') + '</span>' : '')
+                  + (ts ? '<span class="card-meta">' + esc(ts) + '</span>' : '')
+                  + '<span class="mini-badge ' + (g.passed ? 'mini-ok' : 'mini-fail') + '">' + (g.passed ? 'PASS' : 'FAIL') + '</span>'
+                  + '</span></summary>'
+                  + '<div class="card-details-body">'
                   + '<div class="card-meta">' + esc(g.createdAt) + '</div>'
                   + findingsHtml
-                  + '</div>';
+                  + '</div></details>';
               }).join('')
             : '<div class="muted" style="font-size:12px">No verification gate results recorded yet.</div>';
 
-          const attemptCards = detail.attempts.length > 0
-            ? detail.attempts.map((a) =>
-                '<div class="card-item">'
-                + '<div class="card-item-head"><strong>' + esc(a.attemptId) + '</strong><span class="mini-badge ' + (a.status === 'failed' ? 'mini-fail' : 'mini-ok') + '">' + esc(a.status) + '</span></div>'
-                + (a.summary ? '<div class="card-meta">' + esc(a.summary) + '</div>' : '')
-                + (a.commandOutput ? '<details><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Build/Test Output</summary><pre class="log-console" style="max-height:180px;margin-top:6px">' + esc(a.commandOutput) + '</pre></details>' : '')
-                + '</div>',
-              ).join('')
-            : '';
+          const invCards = sortedInvs.length > 0
+            ? sortedInvs.map((inv, idx) => {
+                const key = node.id + ':inv:' + inv.id;
+                const openAttr = isSectionOpen(key, idx === 0 || inv.status === 'running' || inv.status === 'failed') ? ' open' : '';
+                const badgeCls = inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : 'mini-fail';
+                const ts = inv.startedAt ? inv.startedAt.slice(11, 19) : '';
+                return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + openAttr + '>'
+                  + '<summary><span class="card-details-title">' + esc(inv.role) + ' #' + inv.attempt + '</span>'
+                  + '<span class="card-details-meta">'
+                  + (ts ? '<span class="card-meta">' + esc(ts) + '</span>' : '')
+                  + '<span class="mini-badge ' + badgeCls + '">' + esc(inv.status) + '</span>'
+                  + '</span></summary>'
+                  + '<div class="card-details-body">'
+                  + '<div class="card-meta">' + esc(inv.model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · ' + fmtCost(inv.costUsd) + '</div>'
+                  + '<div class="card-meta">' + inv.inputTokens.toLocaleString() + ' in (' + inv.cachedTokens.toLocaleString() + ' cached) / ' + inv.outputTokens.toLocaleString() + ' out</div>'
+                  + (inv.error ? '<div class="error-box" style="padding:6px;font-size:11px">' + esc(inv.error) + '</div>' : '')
+                  + (inv.hasLogFile ? '<div><button type="button" class="dep-chip" data-view-inv="' + esc(inv.id) + '">View Agent Output →</button></div>' : '')
+                  + '</div></details>';
+              }).join('')
+            : '<div class="muted" style="font-size:12px">No agent invocations recorded yet.</div>';
 
-          tabBodyHtml = '<div class="dep-section"><h3>Invocations (' + detail.invocations.length + ')</h3><div style="display:flex;flex-direction:column;gap:8px">' + invCards + '</div></div>'
-            + '<div class="dep-section"><h3>Verification Gates (' + detail.gates.length + ')</h3><div style="display:flex;flex-direction:column;gap:8px">' + gateCards + '</div></div>'
-            + (attemptCards ? '<div class="dep-section"><h3>Recorded Attempts (' + detail.attempts.length + ')</h3><div style="display:flex;flex-direction:column;gap:8px">' + attemptCards + '</div></div>' : '');
+          tabBodyHtml = '<div class="inspector-tab-content">'
+            + '<details class="collapsible-section" data-collapse-key="' + esc(gatesSecKey) + '"' + (isSectionOpen(gatesSecKey, true) ? ' open' : '') + '>'
+            + '<summary><span class="collapsible-section-title">Verification Gates (' + sortedGates.length + ')</span>'
+            + '<span class="card-meta">' + passedGateCount + ' pass · ' + failedGateCount + ' fail</span></summary>'
+            + '<div class="collapsible-section-body">' + gateCards + '</div></details>'
+            + '<details class="collapsible-section" data-collapse-key="' + esc(attemptsSecKey) + '"' + (isSectionOpen(attemptsSecKey, true) ? ' open' : '') + '>'
+            + '<summary><span class="collapsible-section-title">Recorded Attempts (' + sortedAttempts.length + ')</span>'
+            + '<span class="card-meta">newest first</span></summary>'
+            + '<div class="collapsible-section-body">' + attemptCards + '</div></details>'
+            + '<details class="collapsible-section" data-collapse-key="' + esc(invsSecKey) + '"' + (isSectionOpen(invsSecKey, true) ? ' open' : '') + '>'
+            + '<summary><span class="collapsible-section-title">Agent Invocations (' + sortedInvs.length + ')</span>'
+            + '<span class="card-meta">newest first</span></summary>'
+            + '<div class="collapsible-section-body">' + invCards + '</div></details>'
+            + '</div>';
         }
       }
 
       body.innerHTML = headerHtml + tabBodyHtml;
 
+      body.querySelectorAll('details[data-collapse-key]').forEach((det) => {
+        det.addEventListener('toggle', () => {
+          collapseState.set(det.getAttribute('data-collapse-key'), det.open);
+        });
+      });
       body.querySelectorAll('[data-itab]').forEach((btn) => {
         btn.addEventListener('click', () => {
           inspectorTab = btn.getAttribute('data-itab');
@@ -1558,6 +1858,7 @@ export function renderMigrationVisualizerHtml(
       if (newConsole) {
         newConsole.scrollTop = followLiveOutput ? newConsole.scrollHeight : prevScrollTop;
       }
+      body.scrollTop = prevBodyScrollTop;
     }
 
     function renderLegend() {
@@ -1660,10 +1961,6 @@ export function renderMigrationVisualizerHtml(
       $('kpi-workers').textContent = s.maxWorkers !== undefined ? s.activeWorkers + ' / ' + s.maxWorkers : String(s.activeWorkers);
       $('kpi-merge').textContent = 'width: ' + s.effectiveParallelWidth + ' · wait: ' + s.mergeQueueWaitMs + 'ms · rebases: ' + s.rebaseRetries;
 
-      $('safepoints-list').innerHTML = s.safePoints.length > 0
-        ? s.safePoints.map((sp) => '<span class="safepoint-chip" title="' + esc(sp.recordedAt) + '">' + esc(sp.name) + ' <em>' + esc(sp.kind) + '</em></span>').join('')
-        : '<span class="muted">No safe points recorded yet</span>';
-
       $('tab-tasks').textContent = 'Task Graph (' + current.taskLayout.nodes.length + ')';
       $('tab-units').textContent = 'Unit Graph (' + current.unitLayout.nodes.length + ')';
       $('tab-tasks').classList.toggle('active', mode === 'tasks');
@@ -1677,16 +1974,6 @@ export function renderMigrationVisualizerHtml(
       uf.style.display = mode === 'tasks' ? '' : 'none';
 
       renderLegend();
-      const transBtn = $('toggle-transitive');
-      if (transBtn) {
-        const transCount = activeLayout().edges.filter((e) => e.transitive).length;
-        transBtn.style.display = transCount > 0 ? '' : 'none';
-        transBtn.classList.toggle('tab-btn', true);
-        transBtn.classList.toggle('active', hideTransitive);
-        transBtn.textContent = hideTransitive
-          ? 'Direct edges (' + (activeLayout().edges.length - transCount) + ')'
-          : 'All edges (' + activeLayout().edges.length + ')';
-      }
       canvasStage.innerHTML = renderSvgClient(activeLayout());
       bindNodeEvents();
       if (isFirst || (!hasFittedOnce && activeLayout().nodes.length > 0)) {
@@ -1715,17 +2002,32 @@ export function renderMigrationVisualizerHtml(
       });
     }
 
+    function renderActivityDrawerList() {
+      const el = $('activity-list');
+      const sub = $('activity-subtitle');
+      const filtered = activityWarnOnly
+        ? activityLogsCache.filter((l) => {
+            const lvl = (l.level || '').toLowerCase();
+            return lvl === 'warn' || lvl === 'error';
+          })
+        : activityLogsCache;
+      const newest = sortNewestFirst(filtered, (l) => l.timestamp);
+      if (el) {
+        el.innerHTML = renderLogRows(newest);
+      }
+      if (sub) {
+        sub.textContent = 'Showing ' + newest.length + ' event' + (newest.length === 1 ? '' : 's') + ' from migration.log (newest first)';
+      }
+    }
+
     async function refreshActivityLog() {
       if (!activityOpen || (!CONFIG.liveEndpoint && !CONFIG.pollEndpoint)) return;
       try {
         const res = await fetch('/api/logs', { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        const el = $('activity-list');
-        if (el) {
-          el.innerHTML = renderLogRows(data.logs || []);
-          el.scrollTop = el.scrollHeight;
-        }
+        activityLogsCache = Array.isArray(data.logs) ? data.logs : [];
+        renderActivityDrawerList();
       } catch {
         // Ignore transient log poll errors
       }
@@ -1733,23 +2035,49 @@ export function renderMigrationVisualizerHtml(
 
     function setActivityOpen(open) {
       activityOpen = open;
-      $('activity-drawer').classList.toggle('open', open);
-      $('toggle-activity').classList.toggle('tab-btn', true);
-      $('toggle-activity').classList.toggle('active', open);
+      const drawer = $('activity-drawer');
+      if (drawer) drawer.classList.toggle('open', open);
+      const btn = $('toggle-activity');
+      if (btn) btn.classList.toggle('active', open);
       if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
       if (open) {
         void refreshActivityLog();
-        activityTimer = setInterval(() => { void refreshActivityLog(); }, 2000);
+        activityTimer = setInterval(() => {
+          if (resolveClientRunStatus(current.snapshot) === 'running') {
+            void refreshActivityLog();
+          }
+        }, 2000);
       }
     }
 
-    $('toggle-activity').addEventListener('click', () => { setActivityOpen(!activityOpen); });
+    const toggleActivityBtn = $('toggle-activity');
+    if (toggleActivityBtn) {
+      toggleActivityBtn.addEventListener('click', () => { setActivityOpen(!activityOpen); });
+    }
+    const activityFilterBtn = $('activity-filter');
+    if (activityFilterBtn) {
+      activityFilterBtn.addEventListener('click', () => {
+        activityWarnOnly = !activityWarnOnly;
+        activityFilterBtn.classList.toggle('active', activityWarnOnly);
+        activityFilterBtn.textContent = activityWarnOnly ? 'Warn & Error' : 'All Levels';
+        renderActivityDrawerList();
+      });
+    }
     $('activity-close').addEventListener('click', () => { setActivityOpen(false); });
     $('inspector-expand').addEventListener('click', () => {
       const grid = $('main-grid');
       const expanded = grid.classList.toggle('inspector-expanded');
       $('inspector-expand').textContent = expanded ? 'Collapse' : 'Expand';
     });
+
+    const inspectorEl = $('inspector');
+    if (inspectorEl) {
+      inspectorEl.addEventListener('wheel', (ev) => { ev.stopPropagation(); }, { passive: true });
+    }
+    const activityDrawerEl = $('activity-drawer');
+    if (activityDrawerEl) {
+      activityDrawerEl.addEventListener('wheel', (ev) => { ev.stopPropagation(); }, { passive: true });
+    }
 
     $('tab-tasks').addEventListener('click', () => {
       if (mode === 'tasks') return;
@@ -1763,12 +2091,15 @@ export function renderMigrationVisualizerHtml(
       unitFilter = ev.target.value;
       applyHighlights();
       if (unitFilter) {
-        const matching = activeLayout().nodes.filter((n) => n.unitId === unitFilter);
-        if (matching.length > 0) fitNodes(matching, 0.25, 1.0);
+        const layout = activeLayout();
+        const grp = mode === 'tasks' && Array.isArray(layout.groups)
+          ? layout.groups.filter((g) => g.unitId === unitFilter)
+          : [];
+        const matching = grp.length > 0 ? grp : layout.nodes.filter((n) => n.unitId === unitFilter);
+        if (matching.length > 0) fitNodes(matching, 0.2, 1.0);
       }
     });
     $('search-input').addEventListener('input', (ev) => { searchQuery = ev.target.value; applyHighlights(); });
-    $('toggle-transitive').addEventListener('click', () => { hideTransitive = !hideTransitive; renderAll(false); });
     $('zoom-active').addEventListener('click', () => { focusActive(); });
     $('zoom-in').addEventListener('click', () => { scale = Math.min(2.5, scale * 1.15); applyTransform(); });
     $('zoom-out').addEventListener('click', () => { scale = Math.max(0.03, scale / 1.15); applyTransform(); });

@@ -230,10 +230,29 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     const taskSvg = renderGraphSvg(computeTaskGraphLayout(snapshot), 'tasks');
     const unitSvg = renderGraphSvg(computeUnitGraphLayout(snapshot), 'units');
     expect(taskSvg).toContain('data-node-id="t1"');
+    expect(taskSvg).toContain('data-group-unit="core"');
     expect(taskSvg).toContain('data-state="integrated"');
     expect(taskSvg).toContain('data-state="failed"');
     expect(unitSvg).toContain('data-node-id="core"');
     expect(unitSvg).toContain('Provisional');
+
+    // Render wide-unit SVG with spine and integration lifecycle nodes
+    const wideSvg = renderGraphSvg(
+      computeTaskGraphLayout({
+        ...snapshot,
+        units: [{ unitId: 'wide', name: 'Wide', dependsOn: [], status: 'in-progress', totalTasks: 3, completedTasks: 0 }],
+        tasks: [
+          { taskId: 'w1', unitId: 'wide', name: 'W1', dependsOn: [], estimatedLines: 4000, status: 'pending' },
+          { taskId: 'w2', unitId: 'wide', name: 'W2', dependsOn: [], estimatedLines: 4000, status: 'pending' },
+          { taskId: 'w3', unitId: 'wide', name: 'W3', dependsOn: [], estimatedLines: 4000, status: 'pending' },
+        ],
+      }),
+      'tasks',
+    );
+    expect(wideSvg).toContain('data-node-id="spine:wide"');
+    expect(wideSvg).toContain('data-node-id="integrate:wide"');
+    expect(wideSvg).toContain('SPINE');
+    expect(wideSvg).toContain('INTEGRATE');
 
     const staticHtml = renderMigrationVisualizerHtml({ ...snapshot, wallTimeMs: 3_725_000, maxWorkers: 8, costUsd: 5.4299 });
     expect(staticHtml).toContain('STATIC SNAPSHOT');
@@ -245,7 +264,11 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     const scriptMatch = staticHtml.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch?.[1]).toBeTruthy();
     expect(() => new Script(scriptMatch![1]!)).not.toThrow();
-    expect(staticHtml).toContain('Flow: Left → Right');
+    expect(staticHtml).not.toContain('Flow: Left → Right');
+    expect(staticHtml).not.toContain('safepoints-bar');
+    expect(staticHtml).not.toContain('toggle-transitive');
+    expect(staticHtml).toContain('collapsible-section');
+    expect(staticHtml).toContain('overscroll-behavior: contain');
     expect(staticHtml).toContain('safe-&lt;demo&gt;');
     expect(staticHtml).not.toContain('</script><script>alert(1)');
 

@@ -187,6 +187,9 @@ describe('observability/node-inspector', () => {
     expect(taskDetail.plan?.description).toBe('Port core data structures');
     expect(taskDetail.plan?.ownedPaths).toEqual(['crates/core/src/types.rs']);
     expect(taskDetail.invocations).toHaveLength(2);
+    // Invocations are ordered most recent first
+    expect(taskDetail.invocations[0]?.id).toBe('inv-live-2');
+    expect(taskDetail.invocations[1]?.id).toBe('inv-hist-1');
     expect(taskDetail.selectedInvocationId).toBe('inv-live-2');
     expect(taskDetail.outputFormatted).toContain('Fixing missing variable x...');
     expect(taskDetail.attempts).toHaveLength(1);
@@ -194,12 +197,47 @@ describe('observability/node-inspector', () => {
     expect(taskDetail.gates).toHaveLength(1);
     expect(taskDetail.logs).toHaveLength(2);
 
-    // Unit-level detail aggregates unit invocations, attempts, gates, and logs
+    // Synthesized plan metadata for spine: and integrate: lifecycle nodes
+    const spineDetail = await loadNodeDetail(stateDir, 'tasks', 'spine:core');
+    expect(spineDetail.plan?.description).toContain('Step A (JIT Unit Spine)');
+    expect(spineDetail.plan?.ownedPaths).toEqual(['crates/core']);
+    const integrateDetail = await loadNodeDetail(stateDir, 'tasks', 'integrate:core');
+    expect(integrateDetail.plan?.description).toContain('Step C (Final Unit Integration)');
+    expect(integrateDetail.plan?.ownedPaths).toEqual(['crates/core']);
+
+    // Multiple attempts and gates are returned most recent first
+    const ledger2 = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger2.recordAttempt(0, {
+        attemptId: 'core-t1:g0:a2',
+        taskId: 'core-t1',
+        baseCommit: 'a'.repeat(40),
+        status: 'passed',
+        createdAt: '2026-12-12T10:03:00.000Z',
+      });
+      ledger2.recordGateResult(0, {
+        id: 'gate-2',
+        scopeKind: 'task',
+        scopeId: 'core-t1',
+        gateName: 'task-test:core-t1',
+        treeOid: 'c'.repeat(40),
+        passed: true,
+        findings: [],
+        createdAt: '2026-12-12T10:03:00.000Z',
+      });
+    } finally {
+      ledger2.close();
+    }
+    const updatedDetail = await loadNodeDetail(stateDir, 'tasks', 'core-t1');
+    expect(updatedDetail.attempts.map((a) => a.attemptId)).toEqual(['core-t1:g0:a2', 'core-t1:g0:a1']);
+    expect(updatedDetail.gates.map((g) => g.gateName)).toEqual(['task-test:core-t1', 'task-build:core-t1']);
+
+    // Unit-level detail aggregates unit invocations, attempts, gates, and logs (most recent first)
     const unitDetail = await loadNodeDetail(stateDir, 'units', 'core', 'inv-live-2');
     expect(unitDetail.plan?.sourceFiles).toEqual(['src/core.c']);
     expect(unitDetail.invocations).toHaveLength(2);
-    expect(unitDetail.attempts).toHaveLength(1);
-    expect(unitDetail.gates).toHaveLength(1);
+    expect(unitDetail.attempts).toHaveLength(2);
+    expect(unitDetail.gates).toHaveLength(2);
     expect(unitDetail.outputFormatted).toContain('Fixing missing variable x...');
 
     // Global log tail returns all 3 entries
