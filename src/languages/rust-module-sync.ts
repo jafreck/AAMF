@@ -58,204 +58,62 @@ function toRustModuleIdent(segment: string): string | undefined {
   return segment;
 }
 
-const RUST_QUOTED_STRING_PATTERN = String.raw`"(?:\\[\s\S]|[^"\\])*"`;
-const RUST_CHAR_LITERAL_PATTERN =
-  String.raw`'(?:\\(?:['"\\nrt0]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\})|[^'\\\n])'`;
-
-function rustRawStringPattern(hashesGroup: string): string {
-  return String.raw`(?<![A-Za-z0-9_])[bc]?r(?=#*")(?<${hashesGroup}>#*)"[\s\S]*?"\k<${hashesGroup}>`;
-}
-
-function rustStringValuePattern(
-  stdGroup: string,
-  rawHashesGroup: string,
-  rawGroup: string,
-): string {
-  return String.raw`(?:"(?<${stdGroup}>(?:\\[\s\S]|[^"\\])*)"|r(?=#*")(?<${rawHashesGroup}>#*)"(?<${rawGroup}>[\s\S]*?)"\k<${rawHashesGroup}>)`;
-}
-
-const RUST_LITERAL_RE = new RegExp(
-  `${rustRawStringPattern('litHashes')}|${RUST_QUOTED_STRING_PATTERN}|${RUST_CHAR_LITERAL_PATTERN}`,
-  'gu',
-);
-
-const RUST_COMMENT_OR_LITERAL_RE = new RegExp(
-  String.raw`\/\/[^\n]*|\/\*|${rustRawStringPattern('comHashes')}|${RUST_QUOTED_STRING_PATTERN}|${RUST_CHAR_LITERAL_PATTERN}`,
-  'gu',
-);
-
-const RUST_BLOCK_COMMENT_DELIM_RE = /\/\*|\*\//g;
-
-function rustAttrAtom(hashesGroup: string): string {
-  return String.raw`(?:${rustRawStringPattern(hashesGroup)}|${RUST_QUOTED_STRING_PATTERN}|${RUST_CHAR_LITERAL_PATTERN}|[^\]"])`;
-}
-
-const RUST_EXPLICIT_REF_RE = new RegExp(
-  [
-    // Skip standalone string/char literals so embedded code never false-positives
-    rustRawStringPattern('skipHashes'),
-    RUST_QUOTED_STRING_PATTERN,
-    RUST_CHAR_LITERAL_PATTERN,
-    // Outer attribute with `path = "..."` / `path = r#"..."#` (including `cfg_attr(..., path = "...")`)
-    String.raw`#\[${rustAttrAtom('attrPreHashes')}*?\bpath\s*=\s*${rustStringValuePattern('attrPath', 'attrHashes', 'attrRawPath')}${rustAttrAtom('attrPostHashes')}*\]`,
-    // `include!("...")` / `include!["..."]` / `include!{"..."}`
-    String.raw`\binclude\s*!\s*[(\[{]\s*${rustStringValuePattern('incPath', 'incHashes', 'incRawPath')}`,
-    // Inline `mod <ident> {`
-    String.raw`\bmod\s+(?:r#)?(?<inlineMod>[A-Za-z_][A-Za-z0-9_]*)\s*\{`,
-    // External `mod <ident>;`
-    String.raw`\bmod\s+(?:r#)?(?<externMod>[A-Za-z_][A-Za-z0-9_]*)\s*;`,
-    // Braces for tracking inline `mod` nesting
-    String.raw`(?<brace>[{}])`,
-  ].join('|'),
-  'gu',
-);
-
 /**
- * Strip Rust line (`//`) and arbitrarily nested block (`/* ... *\/`) comments
- * while leaving string and char literals untouched.
- */
-function stripRustComments(source: string): string {
-  if (!source.includes('//') && !source.includes('/*')) return source;
-  const parts: string[] = [];
-  let cursor = 0;
-  RUST_COMMENT_OR_LITERAL_RE.lastIndex = 0;
-
-  let match: RegExpExecArray | null;
-  while ((match = RUST_COMMENT_OR_LITERAL_RE.exec(source)) !== null) {
-    const token = match[0];
-    if (token.startsWith('//')) {
-      parts.push(source.slice(cursor, match.index));
-      cursor = match.index + token.length;
-    } else if (token === '/*') {
-      parts.push(source.slice(cursor, match.index), ' ');
-      RUST_BLOCK_COMMENT_DELIM_RE.lastIndex = match.index + 2;
-      let depth = 1;
-      let delim: RegExpExecArray | null;
-      while (depth > 0 && (delim = RUST_BLOCK_COMMENT_DELIM_RE.exec(source)) !== null) {
-        depth += delim[0] === '/*' ? 1 : -1;
-      }
-      cursor = depth === 0 ? RUST_BLOCK_COMMENT_DELIM_RE.lastIndex : source.length;
-      RUST_COMMENT_OR_LITERAL_RE.lastIndex = cursor;
-    }
-  }
-  parts.push(source.slice(cursor));
-  return parts.join('');
-}
-
-/**
- * Strip Rust comments and string/char literals so `mod <ident>` checks
- * do not match commented-out or stringified declarations.
+ * Strip Rust line/block comments and string literals so `mod <ident>` checks
+ * do not match commented-out declarations.
  */
 function stripRustCommentsAndStrings(source: string): string {
-  return stripRustComments(source).replace(RUST_LITERAL_RE, '""');
+  const out: string[] = [];
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i]!;
+    const next = i + 1 < len ? source[i + 1]! : '';
+
+    if (ch === '/' && next === '/') {
+      while (i < len && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (source[i] === '/' && source[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (source[i] === '*' && source[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          if (source[i] === '\n') out.push('\n');
+          i++;
+        }
+      }
+      out.push(' ');
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < len && source[i] !== '"') {
+        if (source[i] === '\\' && i + 1 < len) {
+          i += 2;
+        } else {
+          if (source[i] === '\n') out.push('\n');
+          i++;
+        }
+      }
+      if (i < len) i++;
+      out.push('""');
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join('');
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function unescapeRustString(raw: string): string {
-  return raw.replace(/\\(.)/g, (_, ch: string) =>
-    ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch,
-  );
-}
-
-/**
- * Extract absolute paths of `.rs` files explicitly wired by `filePath` via
- * `#[path = "..."]` / `#[cfg_attr(..., path = "...")]` attributes or
- * `include!("...")` macros, ignoring occurrences inside comments or strings.
- */
-function extractRustExplicitFileRefs(filePath: string, source: string): string[] {
-  const refs: string[] = [];
-  const fileDir = dirname(filePath);
-  const fileName = basename(filePath);
-  const isModRsLike = fileName === 'lib.rs' || fileName === 'main.rs' || fileName === 'mod.rs';
-  const fileStem = fileName.slice(0, -'.rs'.length);
-  const cleaned = stripRustComments(source);
-
-  let braceDepth = 0;
-  const inlineModStack: Array<{ readonly depth: number; readonly dirSegment: string }> = [];
-  let pendingPathAttr: string | undefined;
-
-  const currentModBaseDir = (): string => {
-    if (inlineModStack.length === 0) return fileDir;
-    const segments = inlineModStack.map((entry) => entry.dirSegment);
-    return isModRsLike ? resolve(fileDir, ...segments) : resolve(fileDir, fileStem, ...segments);
-  };
-
-  for (const match of cleaned.matchAll(RUST_EXPLICIT_REF_RE)) {
-    const groups = match.groups;
-    if (!groups) continue;
-
-    if (groups['attrPath'] !== undefined || groups['attrRawPath'] !== undefined) {
-      const attrPath = groups['attrRawPath'] ?? unescapeRustString(groups['attrPath']!);
-      pendingPathAttr = attrPath;
-      if (attrPath.endsWith('.rs')) {
-        refs.push(resolve(currentModBaseDir(), attrPath));
-      }
-      continue;
-    }
-
-    if (groups['incPath'] !== undefined || groups['incRawPath'] !== undefined) {
-      const incPath = groups['incRawPath'] ?? unescapeRustString(groups['incPath']!);
-      refs.push(resolve(fileDir, incPath));
-      continue;
-    }
-
-    if (groups['inlineMod'] !== undefined) {
-      braceDepth++;
-      inlineModStack.push({
-        depth: braceDepth,
-        dirSegment: pendingPathAttr ?? groups['inlineMod'],
-      });
-      pendingPathAttr = undefined;
-      continue;
-    }
-
-    if (groups['externMod'] !== undefined) {
-      if (pendingPathAttr !== undefined) {
-        if (!pendingPathAttr.endsWith('.rs')) {
-          refs.push(resolve(currentModBaseDir(), pendingPathAttr));
-        }
-      } else if (inlineModStack.length > 0) {
-        const base = currentModBaseDir();
-        refs.push(resolve(base, `${groups['externMod']}.rs`));
-        refs.push(resolve(base, groups['externMod'], 'mod.rs'));
-      }
-      pendingPathAttr = undefined;
-      continue;
-    }
-
-    if (groups['brace'] === '{') {
-      braceDepth++;
-      pendingPathAttr = undefined;
-    } else if (groups['brace'] === '}') {
-      if (inlineModStack.length > 0 && inlineModStack[inlineModStack.length - 1]!.depth === braceDepth) {
-        inlineModStack.pop();
-      }
-      if (braceDepth > 0) braceDepth--;
-      pendingPathAttr = undefined;
-    }
-  }
-
-  return refs;
-}
-
-async function collectExplicitlyReferencedRsFiles(rsFiles: readonly string[]): Promise<Set<string>> {
-  const referenced = new Set<string>();
-  for (const filePath of rsFiles) {
-    let source: string;
-    try {
-      source = await readFile(filePath, 'utf-8');
-    } catch {
-      continue;
-    }
-    if (!source.includes('path') && !source.includes('include') && !source.includes('mod')) continue;
-    for (const refPath of extractRustExplicitFileRefs(filePath, source)) {
-      referenced.add(resolve(refPath));
-    }
-  }
-  return referenced;
 }
 
 function hasModuleDeclaration(source: string, ident: string): boolean {
@@ -421,12 +279,9 @@ export async function syncRustModuleTree(
     if (!crateRootFile) continue;
 
     const rsFiles = await collectRsFiles(srcDir, srcDir);
-    const explicitlyReferenced = await collectExplicitlyReferencedRsFiles(rsFiles);
     const resolvedRsFiles = onlyFilesSet ? rsFiles.map(file => resolve(file)) : [];
     for (const filePath of rsFiles) {
-      const resolvedFilePath = resolve(filePath);
-      if (onlyFilesSet && !onlyFilesSet.has(resolvedFilePath)) continue;
-      if (explicitlyReferenced.has(resolvedFilePath)) continue;
+      if (onlyFilesSet && !onlyFilesSet.has(resolve(filePath))) continue;
       const rel = relative(srcDir, filePath).replaceAll('\\', '/');
       if (rel === 'lib.rs' || rel === 'main.rs' || rel === 'mod.rs') continue;
 
@@ -471,22 +326,6 @@ export async function syncRustModuleTree(
           parentFile = (!isCrateRootCollision && await pathExistsAsFile(rust2018Sibling))
             ? rust2018Sibling
             : join(parentDir, 'mod.rs');
-        }
-        // If an intermediate ancestor module is already explicitly wired via
-        // `#[path = "..."]` (its `mod.rs` or Rust 2018 `<dir>.rs` is referenced),
-        // never inject a duplicate `pub mod <ancestor>;` into its parent.
-        if (depth < moduleSegments.length - 1) {
-          const ancestorDir = join(srcDir, ...moduleSegments.slice(0, depth + 1));
-          const ancestorModRs = resolve(join(ancestorDir, 'mod.rs'));
-          const ancestorSiblingRs = resolve(dirname(ancestorDir), `${basename(ancestorDir)}.rs`);
-          const isAncestorRootCollision =
-            ancestorSiblingRs === resolve(libRs) || ancestorSiblingRs === resolve(mainRs);
-          if (
-            explicitlyReferenced.has(ancestorModRs)
-            || (!isAncestorRootCollision && explicitlyReferenced.has(ancestorSiblingRs))
-          ) {
-            continue;
-          }
         }
         if (onlyFilesSet && depth < moduleSegments.length - 1) {
           const parentExists = await pathExistsAsFile(parentFile);

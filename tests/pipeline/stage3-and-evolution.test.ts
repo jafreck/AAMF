@@ -5069,10 +5069,24 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         resolverPrompts.push(req.prompt);
         const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
         await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// FIXED_S1\n${p1}`);
+        // Create a #[cfg(test)]-only file wired via #[path] in a test module; finalizeScopedUnitEdit
+        // must NOT overwrite actions/mod.rs with an unconditional `pub mod parity_tests;`.
+        await writeTargetFile(req.cwd, 'crates/core/src/actions/mod.rs', 'pub fn run() {}\n');
+        await writeTargetFile(req.cwd, 'crates/core/src/actions/parity_tests.rs', '#[test] fn parity() {}\n');
+        await writeTargetFile(
+          req.cwd,
+          'crates/core/src/dispatch_tests.rs',
+          '#[path = "actions/parity_tests.rs"]\nmod action_parity;\n',
+        );
         return {
           status: 'completed',
           summary: 'fixed shard 1 parity bug',
-          modifiedFiles: ['crates/core/src/mod_01.rs'],
+          modifiedFiles: [
+            'crates/core/src/mod_01.rs',
+            'crates/core/src/actions/mod.rs',
+            'crates/core/src/actions/parity_tests.rs',
+            'crates/core/src/dispatch_tests.rs',
+          ],
           resolvedFindingIds: ['parity:s1:bug'],
           unresolvedFindingIds: [],
         };
@@ -5134,5 +5148,13 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // Landed Phase 3B audit chunk MUST be persisted to unit-wip before re-audit
     expect(sawAuditWipCommitDuringReaudit).toBe(true);
+
+    // Resolver-owned module layout must be preserved (no injected `pub mod parity_tests;` in actions/mod.rs)
+    const actionsMod = execFileSync(
+      'git',
+      ['-C', targetDir, 'show', `${cert!.commitOid}:crates/core/src/actions/mod.rs`],
+      { encoding: 'utf-8' },
+    );
+    expect(actionsMod).not.toContain('parity_tests');
   });
 });
