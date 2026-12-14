@@ -2941,7 +2941,7 @@ async function runShardedUnitAuditSweep(
         evidence: { gateKind: 'semantic-audit', status: 'failed' },
       };
       gateResults.push(failedResult);
-      if (isReaudit) {
+      if (isReaudit && activeReauditFindings.length > 0) {
         for (const f of activeReauditFindings) {
           if (!rawInUnitFindings.some((x) => x.id === f.id)) {
             rawInUnitFindings.push(f);
