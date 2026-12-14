@@ -637,7 +637,9 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
         mcpServers: ctx.getMcpServers(),
         signal: ctx.signal,
       });
-      if (!resolved.ok) {
+      const canPreservePartial =
+        !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
+      if (!resolved.ok && !canPreservePartial) {
         throw new Error(`Stage 4 resolver failed on attempt ${attempt}: ${resolved.error}`);
       }
 
@@ -660,6 +662,8 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
           },
           subject: `aamf: stage4 repair attempt ${attempt}`,
         });
+      } else if (!resolved.ok) {
+        throw new Error(`Stage 4 resolver failed on attempt ${attempt}: ${resolved.error}`);
       }
     } finally {
       await repairLease.release();

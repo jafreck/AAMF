@@ -4444,4 +4444,141 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(seenClippyCommands.some((c) => c.includes('-p wide') && c.includes('-A dead_code'))).toBe(true);
     expect(seenClippyCommands.some((c) => c.includes('-p wide') && !c.includes('-A dead_code'))).toBe(true);
   });
+
+  it('preserves partial semantic resolver edits across Phase 3A deterministic gate rounds and persists improved tree to unit-wip across resume', async () => {
+    const root = await makeTempDir('phase3a-partial-resolver');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'phase3a-partial-demo',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build',
+          unitTest: 'mock-test',
+          lint: 'mock-lint',
+        },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxUnitRetries: 1, maxAuditRounds: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]);
+
+    // Run 1 (maxUnitRetries=1): resolver attempt 1 fixes LINT_A (leaving LINT_B) and honestly
+    // reports status="failed" (semantic error). Phase 3A MUST preserve LINT_A_FIXED into the
+    // recheck AND persist it in unit-wip even though the unit blocks on LINT_B.
+    let run1LintSawPartialFix = false;
+    let run1ResolverCalls = 0;
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-phase3a-partial',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: '1 unit',
+              outputFiles: [],
+              units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// LINT_A LINT_B\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'resolver') {
+            run1ResolverCalls += 1;
+            const cur = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', cur.replace('LINT_A', 'LINT_A_FIXED'));
+            return {
+              status: 'failed',
+              summary: 'Fixed LINT_A; LINT_B still remains',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: ['unit-lint:core:command-failed'],
+              modifiedFiles: ['crates/core/src/core.rs'],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-lint')) {
+            const cur = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+            if (cur.includes('LINT_A_FIXED')) run1LintSawPartialFix = true;
+            if (cur.includes('LINT_A ') || cur.includes('LINT_B')) {
+              return {
+                exitCode: 1,
+                stdout: '',
+                stderr: cur.includes('LINT_A_FIXED') ? 'remaining: LINT_B' : 'remaining: LINT_A, LINT_B',
+                durationMs: 2,
+                timedOut: false,
+              };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/blocked on deterministic gate failure/);
+    expect(run1ResolverCalls).toBe(1);
+    expect(run1LintSawPartialFix).toBe(true);
+
+    // Run 2 (resume): MUST hydrate the persisted partial fix (LINT_A_FIXED) from unit-wip,
+    // fix LINT_B in 1 resolver round, and certify `core` without redoing LINT_A!
+    let run2ResolverSawPersistedPartialFix = false;
+    const rt2 = new AamfRuntime(spec, {
+      runId: 'run-phase3a-partial',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'resolver') {
+            const cur = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
+            run2ResolverSawPersistedPartialFix = cur.includes('LINT_A_FIXED') && cur.includes('LINT_B');
+            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', cur.replace('LINT_B', 'LINT_B_FIXED'));
+            return {
+              status: 'completed',
+              summary: 'Fixed remaining LINT_B',
+              resolvedFindingIds: ['unit-lint:core:command-failed'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/core/src/core.rs'],
+            };
+          }
+          if (req.role === 'auditor') {
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('mock-lint')) {
+            const cur = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+            if (cur.includes('LINT_A ') || cur.includes('LINT_B\n') || cur.includes('LINT_B ')) {
+              return { exitCode: 1, stdout: '', stderr: 'remaining lint error', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const resumed = await rt2.resume({ until: 'unit:core' });
+    expect(resumed.status).toBe('completed');
+    expect(run2ResolverSawPersistedPartialFix).toBe(true);
+    expect(resumed.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
+  });
 });
