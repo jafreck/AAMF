@@ -272,6 +272,7 @@ function recordStage4Gates(
       deferralReason: r.deferralReason,
     });
   }
+  ctx.progress.notify();
 }
 
 /**
@@ -539,6 +540,7 @@ async function runCrossUnitAudit(
         extraSections,
       },
     });
+    ctx.progress.notify();
     const launched = await ctx.launcher.launch({
       role: 'auditor',
       stage: 'stage4',
@@ -678,6 +680,7 @@ async function runFinalizationRole(
       },
     });
 
+    ctx.progress.notify();
     const launched = await ctx.launcher.launch({
       role,
       stage: 'stage4',
@@ -736,6 +739,7 @@ async function runFinalizationRole(
  */
 export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
   ctx.progress.setStage(4, 'Stage 4: Finalize & Certify');
+  await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
   ctx.logger.info('Starting Stage 4: Cold-cache full verification, oracle certification, and finalization');
 
   const generation = ctx.getGeneration();
@@ -815,6 +819,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
       if (!verifyOutcome || lastVerifiedTree !== verifiedTree) {
         verifyOutcome = await runColdFullVerification(ctx, verifiedCommit, verifiedTree, 'verified');
         lastVerifiedTree = verifiedTree;
+        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
         if (verifyOutcome.passed) break;
 
         const currentSig = computeStage4FailureSignature(verifyOutcome.results);
@@ -911,6 +916,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
             })),
           },
         });
+        ctx.progress.notify();
         const resolved = await ctx.launcher.launch({
           role: 'resolver',
           stage: 'stage4',
@@ -986,6 +992,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
         }
       } finally {
         await repairLease.release();
+        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
       }
     }
   } finally {
@@ -1065,6 +1072,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
     unitCerts,
   });
   ctx.progress.onSafePointRecorded(verifiedSp.name, verifiedSp.kind);
+  await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
 
   let finalCommit = verifiedCommit;
   let finalTree = verifiedTree;

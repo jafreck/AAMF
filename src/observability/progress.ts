@@ -19,8 +19,9 @@ import type {
 } from '../spec/contracts.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { RunLedger } from '../workspace/run-ledger.js';
-import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
+import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
 import { formatCostUsd } from './node-inspector.js';
+import { reconcileStage4Snapshot } from './stage4-progress.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
 
 export type ProgressLedgerSource = Pick<
@@ -73,6 +74,85 @@ export interface SafePointSummary {
   readonly recordedAt: string;
 }
 
+export type Stage4PhaseStatus =
+  | 'verifying'
+  | 'resolving'
+  | 'auditing'
+  | 'finalizing'
+  | 'passed'
+  | 'failed';
+
+export interface Stage4FindingExcerpt {
+  readonly id: string;
+  readonly severity: string;
+  readonly category: string;
+  readonly message: string;
+  readonly filePath?: string;
+  readonly line?: number;
+}
+
+export interface Stage4GateStatus {
+  readonly gateName: string;
+  readonly scopeId: string;
+  readonly passed: boolean;
+  readonly findingCount: number;
+  readonly findings: readonly Stage4FindingExcerpt[];
+  readonly treeOid: string;
+  readonly createdAt: string;
+}
+
+export interface Stage4InvocationSummary {
+  readonly id?: string;
+  readonly role: string;
+  readonly attempt: number;
+  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
+  readonly model?: string;
+  readonly durationMs?: number;
+  readonly costUsd?: number;
+  readonly error?: string;
+  readonly startedAt?: string;
+  readonly createdAt: string;
+}
+
+export interface Stage4RoundView {
+  readonly round: number;
+  readonly scopeId: string;
+  readonly treeOid: string;
+  readonly startedAt: string;
+  readonly passed: boolean;
+  readonly findingCount: number;
+  readonly gates: readonly Stage4GateStatus[];
+  readonly resolver?: Stage4InvocationSummary;
+  readonly resolverAttempts?: number;
+}
+
+export interface Stage4ObligationBucket {
+  readonly unitId: string;
+  readonly count: number;
+  readonly byKind: Readonly<Record<string, number>>;
+}
+
+export interface Stage4OpenObligationsSummary {
+  readonly total: number;
+  readonly byUnit: readonly Stage4ObligationBucket[];
+  readonly byKind: Readonly<Record<string, number>>;
+}
+
+export interface Stage4ProgressView {
+  readonly status: Stage4PhaseStatus;
+  readonly currentRound: number;
+  readonly maxRounds?: number;
+  readonly totalCostUsd: number;
+  readonly totalDurationMs: number;
+  readonly elapsedMs: number;
+  readonly startedAt?: string;
+  readonly updatedAt?: string;
+  readonly latestGates: readonly Stage4GateStatus[];
+  readonly rounds: readonly Stage4RoundView[];
+  readonly activeInvocation?: Stage4InvocationSummary;
+  readonly openObligations: Stage4OpenObligationsSummary;
+}
+
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
@@ -107,6 +187,7 @@ export interface ProgressSnapshot {
   readonly safePoints: readonly SafePointSummary[];
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
+  readonly stage4?: Stage4ProgressView;
 }
 
 export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;
@@ -115,6 +196,7 @@ export interface ProgressReporterOptions {
   readonly projectName: string;
   readonly runId: string;
   readonly maxWorkers?: number;
+  readonly maxStage4Rounds?: number;
   readonly now?: () => number;
   readonly startedAt?: string | number;
 }
@@ -144,6 +226,7 @@ export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
   private readonly maxWorkers?: number;
+  private readonly maxStage4Rounds?: number;
   private readonly nowFn: () => number;
   private startedAtMs: number;
   private startedAtIso: string;
@@ -176,6 +259,7 @@ export class ProgressReporter {
     this.projectName = options.projectName;
     this.runId = options.runId;
     this.maxWorkers = options.maxWorkers;
+    this.maxStage4Rounds = options.maxStage4Rounds;
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
@@ -302,16 +386,25 @@ export class ProgressReporter {
     };
   }
 
-  private emit(): void {
+  private emit(snapshot?: ProgressSnapshot): void {
     if (this.listeners.size === 0) return;
-    const snapshot = this.getSnapshot();
+    const snap = snapshot ?? this.getSnapshot();
     for (const listener of this.listeners) {
       try {
-        listener(snapshot);
+        listener(snap);
       } catch {
         // Never allow observability listeners to interrupt migration execution
       }
     }
+  }
+
+  /**
+   * Push a fresh snapshot to subscribed live listeners (e.g. when out-of-band
+   * SQLite telemetry such as Stage 4 gate results or active agent metadata
+   * updates without changing in-memory reporter counters).
+   */
+  notify(snapshot?: ProgressSnapshot): void {
+    this.emit(snapshot);
   }
 
   setStage(stage: number, label: string): void {
@@ -683,7 +776,17 @@ export class ProgressReporter {
     readonly htmlPath: string;
   }> {
     await ensureDir(stateDir);
-    const snapshot = this.getSnapshot();
+    let snapshot = this.getSnapshot();
+    if (snapshot.currentStage >= 4) {
+      const dbPath = join(stateDir, 'run.db');
+      if (await fileExists(dbPath)) {
+        snapshot = await reconcileStage4Snapshot(snapshot, {
+          stateDir,
+          dbPath,
+          maxStage4Rounds: this.maxStage4Rounds,
+        });
+      }
+    }
     const jsonPath = join(stateDir, 'progress.json');
     const markdownPath = join(stateDir, 'progress.md');
     const htmlPath = join(stateDir, 'progress.html');
@@ -693,6 +796,9 @@ export class ProgressReporter {
       atomicWrite(markdownPath, this.renderMarkdown()),
       atomicWrite(htmlPath, html),
     ]);
+    if (snapshot.currentStage >= 4) {
+      this.emit(snapshot);
+    }
     return { markdownPath, jsonPath, htmlPath };
   }
 }

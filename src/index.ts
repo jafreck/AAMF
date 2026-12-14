@@ -517,7 +517,11 @@ export function createCli(deps: CliDependencies = {}): Command {
           const outPath = resolve(opts.output);
           const loaded = planPath
             ? await loadSnapshotFromPlanFile(planPath, projectName)
-            : (stateDir ? await loadSnapshotFromStateDir(stateDir, projectName) : undefined)
+            : (stateDir
+                ? await loadSnapshotFromStateDir(stateDir, projectName, {
+                    ...(spec ? { maxStage4Rounds: spec.verification.maxStage4Rounds } : {}),
+                  })
+                : undefined)
               ?? createWaitingSnapshot(projectName);
           const snapshot =
             spec && loaded.maxWorkers === undefined
@@ -533,7 +537,12 @@ export function createCli(deps: CliDependencies = {}): Command {
           ...(stateDir !== undefined ? { stateDir } : {}),
           ...(planPath !== undefined ? { planPath } : {}),
           projectName,
-          ...(spec ? { maxWorkers: spec.agents.concurrency } : {}),
+          ...(spec
+            ? {
+                maxWorkers: spec.agents.concurrency,
+                maxStage4Rounds: spec.verification.maxStage4Rounds,
+              }
+            : {}),
           host: opts.host,
           port,
         });
