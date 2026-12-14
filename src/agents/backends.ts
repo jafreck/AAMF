@@ -387,7 +387,20 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     const invocationError = isCopilotCliInvocationError(stderr);
     const resultFailed = jsonl.resultSummary !== undefined && jsonl.resultSummary.exitCode !== 0;
     const sessionFailed = jsonl.sessionErrors.length > 0 && textContent.trim().length === 0;
-    const success = exitCode === 0 && !invocationError && !resultFailed && !sessionFailed;
+    const prematureJsonlTermination =
+      exitCode === 0
+      && !invocationError
+      && !resultFailed
+      && !sessionFailed
+      && jsonl.isJsonl
+      && jsonl.resultSummary === undefined
+      && !textContent.includes('```aamf-json');
+    const success =
+      exitCode === 0
+      && !invocationError
+      && !resultFailed
+      && !sessionFailed
+      && !prematureJsonlTermination;
 
     if (success) {
       return {
@@ -399,6 +412,17 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     }
 
     const transient = classifyFailure(stderr, jsonl.sessionErrors, textContent);
+    if (prematureJsonlTermination) {
+      return {
+        success: false,
+        textContent,
+        usage,
+        failureKind: transient.failureKind ?? 'transport',
+        error: 'Copilot CLI JSONL stream terminated prematurely without a result event',
+        ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
+        ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
+      };
+    }
     const sessionErrMsg = jsonl.sessionErrors
       .map((e) => e.message)
       .filter((m): m is string => Boolean(m))

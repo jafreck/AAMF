@@ -20,8 +20,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join, posix } from 'node:path';
+import { readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import pLimit from 'p-limit';
 import { ensureDir } from '../util/fs.js';
 import {
@@ -113,11 +113,32 @@ import {
 } from './types.js';
 
 const MAX_API_EVOLUTIONS_PER_UNIT = 3;
+const MAX_NON_SEMANTIC_SCHEMA_RETRIES = 2;
 const UNIT_AUDIT_RESOLVER_CHUNK_SIZE = 8;
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
 const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;
 const GLOB_REEXPORT_MODULE_PACKS: ReadonlySet<string> = new Set(['typescript', 'javascript']);
+
+async function removeEmptyParentDirs(absFilePath: string, stopAtAbsDir: string): Promise<void> {
+  const stopNorm = resolve(stopAtAbsDir);
+  let curDir = dirname(resolve(absFilePath));
+  while (curDir.length > stopNorm.length && curDir.startsWith(`${stopNorm}${sep}`)) {
+    try {
+      await rmdir(curDir);
+      curDir = dirname(curDir);
+    } catch {
+      break;
+    }
+  }
+}
+
+function extractGateCommandOutput(result: GateResult | undefined): string {
+  if (!result?.evidence) return '';
+  const stderr = typeof result.evidence['stderr'] === 'string' ? result.evidence['stderr'].trim() : '';
+  const stdout = typeof result.evidence['stdout'] === 'string' ? result.evidence['stdout'].trim() : '';
+  return [stderr, stdout].filter(Boolean).join('\n');
+}
 
 class StepBDrainStopError extends Error {
   constructor() {
@@ -1095,6 +1116,8 @@ interface RunTaskOnBranchInput {
   readonly workspacePackageNames: readonly string[];
   /** Live getter for Step B prior leaf wiring deltas. */
   readonly getPriorLeafWiringDeltas?: () => readonly DeclarativeWiringDelta[];
+  /** Optional callback invoked when a Step B leaf defers a confirmed cross-module parallel test race to Step C. */
+  readonly onDeferredParallelTestRace?: (note: string) => void;
   /** Optional cooperative drain check for Wide-Unit Step B sibling leaves. */
   readonly shouldStop?: () => boolean;
   /** Optional already-materialized rebased tree for Step B leaf re-adaptation. */
@@ -1114,6 +1137,7 @@ interface RunTaskOnBranchResult {
   readonly dischargedObligationIds: readonly string[];
   readonly wiringDelta?: DeclarativeWiringDelta;
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+  readonly deferredParallelTestRaceNote?: string;
 }
 
 async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTaskOnBranchResult> {
@@ -1136,6 +1160,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   let diagnosticPack: PromptDiagnosticPack | undefined = input.initialMaterialized?.diagnosticPack;
   let lastError = `Task "${task.id}" failed`;
   let apiEvolutionsUsed = 0;
+  let nonSemanticRetriesUsed = 0;
   let lastFailureWasLocalized = false;
   let taskAuditFailures = 0;
   let totalTaskAudits = 0;
@@ -1244,6 +1269,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
   if (!ownsFullUnit) {
     baseExtraSections['Wide-Unit Leaf Wiring Policy'] = [
       'You are executing as a parallel Wide-Unit Step B leaf with scoped file ownership.',
+      '- Your owned leaf module(s) and already-merged sibling modules are already temporarily wired in this worktree so you can run the unit\'s build, test, and lint commands directly before finishing.',
+      '- Do NOT edit or format root barrel or manifest files outside your `allowedWritePaths` (the host strips temporary wiring automatically before committing your leaf delta; editing unowned files triggers a path-violation rejection).',
       '- Import sibling modules inside this unit directly by module path (do not rely on root barrel re-exports).',
       '- Do NOT emit `wiringDelta.exports` — public root barrel exports are curated exclusively in Step A (JIT spine) and Step C (final integration).',
       '- Emit `wiringDelta.manifestDeps` only if your leaf needs a new policy-compliant manifest dependency.',
@@ -1367,6 +1394,74 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       diagnosticPack,
     });
 
+    const preWireTreeOid = lastValidAttemptTreeOid ?? checkpointTreeOid;
+    const seededPlaceholderBlobOids = new Map<string, string>();
+    const transientUnownedWiring = new Map<
+      string,
+      { readonly preLaunchBlobOid: string | undefined; readonly preWireBlobOid: string | undefined }
+    >();
+
+    // In Wide-Unit Step B leaf mode (!ownsFullUnit), pre-wire already-merged sibling modules
+    // AND empty placeholders for this leaf's owned concrete file paths before launching the
+    // implementer so unit build/test/lint commands include the leaf during implementation.
+    if (!ownsFullUnit) {
+      const preWireEntries = await ctx.gitRepo.readTreeEntries(preWireTreeOid);
+      const wiringEntries = new Map<string, unknown>(preWireEntries);
+      const seededOwnedPlaceholders: string[] = [];
+
+      for (const rawPath of allowedWritePaths) {
+        const trimmed = rawPath.trim();
+        if (!trimmed || trimmed.endsWith('/') || trimmed.endsWith('\\')) continue;
+        const np = normPath(trimmed);
+        if (!np || !isPathInsidePrefix(np, unit.targetPath)) continue;
+        if (!extname(basename(np))) continue;
+        if (preWireEntries.has(np)) continue;
+        const dirPrefix = `${np}/`;
+        if ([...preWireEntries.keys()].some((k) => k.startsWith(dirPrefix))) continue;
+
+        const absPath = join(worktreePath, np);
+        const existingStat = await stat(absPath).catch(() => undefined);
+        if (existingStat) continue;
+
+        await ensureDir(dirname(absPath));
+        await writeFile(absPath, '', 'utf-8');
+        seededOwnedPlaceholders.push(np);
+        wiringEntries.set(np, true);
+      }
+
+      const preLaunchPriorWiringDeltas = input.getPriorLeafWiringDeltas?.() ?? [];
+      await applyTemporaryUnitWiring({
+        ctx,
+        worktreePath,
+        unitTargetPath: unit.targetPath,
+        treeOid: preWireTreeOid,
+        treeEntries: wiringEntries,
+        wiringDeltas: preLaunchPriorWiringDeltas,
+        options: wiringOptions,
+      });
+
+      const preLaunchWiredTreeOid = await ctx.gitRepo.writeTreeFromDir(
+        worktreePath,
+        ctx.excludeMatcher,
+      );
+      const preLaunchDiffs = await ctx.gitRepo.diffTrees(preWireTreeOid, preLaunchWiredTreeOid);
+      const preLaunchEntries = await ctx.gitRepo.readTreeEntries(preLaunchWiredTreeOid);
+
+      for (const np of seededOwnedPlaceholders) {
+        const entry = preLaunchEntries.get(np);
+        if (entry) {
+          seededPlaceholderBlobOids.set(np, entry.oid);
+        }
+      }
+      for (const d of preLaunchDiffs) {
+        if (allowedWritePaths.some((p) => isPathInsidePrefix(d.path, p))) continue;
+        transientUnownedWiring.set(d.path, {
+          preLaunchBlobOid: preLaunchEntries.get(d.path)?.oid,
+          preWireBlobOid: preWireEntries.get(d.path)?.oid,
+        });
+      }
+    }
+
     const retryKind = attempt === 2 && lastFailureWasLocalized ? 'localized-fix' : 'full';
     const launched = await ctx.launcher.launch({
       role: 'implementer',
@@ -1391,15 +1486,57 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         throw new Error(`Task "${task.id}" cancelled: ${launched.error}`);
       }
       lastError = launched.error;
-      ctx.logger.warn(
-        `Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} implementer failed (${launched.errorKind}): ${launched.error}`,
-      );
+
+      let grantedZeroProgressRetry = false;
+      if (
+        (launched.errorKind === 'schema' || launched.errorKind === 'transport')
+        && nonSemanticRetriesUsed < MAX_NON_SEMANTIC_SCHEMA_RETRIES
+      ) {
+        const postFailTreeOid = await ctx.gitRepo.writeTreeFromDir(
+          worktreePath,
+          ctx.excludeMatcher,
+        );
+        const failDiffs = await ctx.gitRepo.diffTrees(preWireTreeOid, postFailTreeOid);
+        const postFailEntries =
+          seededPlaceholderBlobOids.size > 0
+            ? await ctx.gitRepo.readTreeEntries(postFailTreeOid)
+            : undefined;
+        const hasOwnedFileChanges = failDiffs.some((d) => {
+          if (!allowedWritePaths.some((p) => isPathInsidePrefix(d.path, p))) return false;
+          const placeholderOid = seededPlaceholderBlobOids.get(d.path);
+          if (
+            placeholderOid !== undefined
+            && d.status === 'A'
+            && postFailEntries?.get(d.path)?.oid === placeholderOid
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (!hasOwnedFileChanges) {
+          nonSemanticRetriesUsed += 1;
+          effectiveMaxAttempts += 1;
+          grantedZeroProgressRetry = true;
+        }
+      }
+
+      if (grantedZeroProgressRetry) {
+        ctx.logger.warn(
+          `Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} failed (${launched.errorKind}) with zero owned-file changes; granted bounded non-semantic retry (${nonSemanticRetriesUsed}/${MAX_NON_SEMANTIC_SCHEMA_RETRIES}) without consuming semantic task attempts: ${launched.error}`,
+        );
+      } else {
+        ctx.logger.warn(
+          `Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} implementer failed (${launched.errorKind}): ${launched.error}`,
+        );
+      }
       // Roll back worktree cleanly to last valid candidate tree (or task checkpoint)
-      await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
-      diagnosticPack = {
-        attempt,
-        reason: `Implementer invocation failed (${launched.errorKind}): ${launched.error}`,
-      };
+      await ctx.gitRepo.materializeTreeToDir(preWireTreeOid, worktreePath);
+      if (!(grantedZeroProgressRetry && diagnosticPack !== undefined)) {
+        diagnosticPack = {
+          attempt,
+          reason: `Implementer invocation failed (${launched.errorKind}): ${launched.error}`,
+        };
+      }
       continue;
     }
 
@@ -1463,6 +1600,42 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
         diagnosticPack = { attempt, reason: lastError };
       }
       continue;
+    }
+
+    // Strip untouched pre-launch temporary Step B wiring and unauthored empty placeholders
+    // before diffing `candidateTreeOid`; any unowned file modified or deleted by the
+    // implementer is intentionally left untouched so `validateUnitScopedDiffs` catches it.
+    if (!ownsFullUnit && (transientUnownedWiring.size > 0 || seededPlaceholderBlobOids.size > 0)) {
+      const postLaunchTreeOid = await ctx.gitRepo.writeTreeFromDir(
+        worktreePath,
+        ctx.excludeMatcher,
+      );
+      const postLaunchEntries = await ctx.gitRepo.readTreeEntries(postLaunchTreeOid);
+      const unitAbsRoot = resolve(worktreePath, unit.targetPath);
+
+      for (const [relPath, { preLaunchBlobOid, preWireBlobOid }] of transientUnownedWiring) {
+        const currentBlobOid = postLaunchEntries.get(relPath)?.oid;
+        if (currentBlobOid !== preLaunchBlobOid) {
+          continue;
+        }
+        const absPath = join(worktreePath, relPath);
+        if (preWireBlobOid !== undefined) {
+          const origContent = await ctx.gitRepo.readBlob(preWireBlobOid);
+          await ensureDir(dirname(absPath));
+          await writeFile(absPath, origContent, 'utf-8');
+        } else {
+          await rm(absPath, { force: true });
+          await removeEmptyParentDirs(absPath, unitAbsRoot);
+        }
+      }
+
+      for (const [relPath, placeholderBlobOid] of seededPlaceholderBlobOids) {
+        if (postLaunchEntries.get(relPath)?.oid === placeholderBlobOid) {
+          const absPath = join(worktreePath, relPath);
+          await rm(absPath, { force: true });
+          await removeEmptyParentDirs(absPath, unitAbsRoot);
+        }
+      }
     }
 
     // Apply declarative wiring & module-tree sync when task owns the full unit directory;
@@ -1537,6 +1710,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     let skipTempWiringRestore = false;
     let audited = false;
     let taskAuditPassedCleanly = false;
+    let deferredParallelTestRaceNote: string | undefined;
     const livePriorLeafWiringDeltas = !ownsFullUnit ? (input.getPriorLeafWiringDeltas?.() ?? []) : [];
     const applyCandidateTempWiring = () =>
       applyTemporaryUnitWiring({
@@ -1634,14 +1808,15 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     }
 
     const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
-    if (testTpl) {
+    const expandedTestCmd = testTpl ? applyOffline(ctx, expandUnitCommand(testTpl, unitPkg)) : undefined;
+    if (expandedTestCmd) {
       steps.push(
         bindGate(
           createCommandGate({
             name: `task-test:${task.id}`,
             tier: 1,
             kind: 'test',
-            command: applyOffline(ctx, expandUnitCommand(testTpl, unitPkg)),
+            command: expandedTestCmd,
             cwd: worktreePath,
             sandbox: ctx.sandbox,
             env,
@@ -1697,17 +1872,235 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
     const summary = await runner.runAll(candidateTreeOid, steps);
     const allResults: GateResult[] = [...summary.results];
 
-    // If a scoped Step B leaf passed build & tests and failed ONLY `task-lint` (not aborted/timed out),
-    // probe the baseline tree without this leaf; defer `task-lint` if pre-existing sibling/spine lint debt fails.
-    let effectiveSummaryPassed = summary.passed;
+    // Probe serial vs. parallel test execution when `task-test` fails (not aborted, not timed out)
+    // to distinguish deterministic test failures from cross-module or intra-leaf global-state races.
+    const failedTestIdx = allResults.findIndex((r) => !r.passed && r.gateName === `task-test:${task.id}`);
+    const failedTestResult = failedTestIdx >= 0 ? allResults[failedTestIdx] : undefined;
+    const serialTestCmd =
+      expandedTestCmd
+      && failedTestResult
+      && !ctx.signal?.aborted
+      && !failedTestResult.evidence?.['timedOut']
+        ? ctx.languagePack.buildSerialTestCommand?.(expandedTestCmd)
+        : undefined;
+    if (failedTestResult && expandedTestCmd && serialTestCmd) {
+      const serialProbeGate = createCommandGate({
+        name: `serial-test-probe:${task.id}`,
+        tier: 1,
+        kind: 'test',
+        command: serialTestCmd,
+        cwd: worktreePath,
+        sandbox: ctx.sandbox,
+        env,
+        writableRoots,
+        timeoutMs: ctx.spec.verification.commandTimeoutMs,
+        signal: ctx.signal,
+        targetLanguage: ctx.spec.target.language,
+        customPacks: ctx.spec.languages,
+      });
+      const serialProbeSummary = await runner.runAll(candidateTreeOid, [
+        bindGate(serialProbeGate, { treeOid: candidateTreeOid }, { gateKind: 'test', waiverScope: task.id }),
+      ]);
+      const serialProbeResult = serialProbeSummary.results[0];
+      const serialProbePassed =
+        serialProbeSummary.passed
+        && !ctx.signal?.aborted
+        && !serialProbeResult?.evidence?.['timedOut'];
+
+      if (!serialProbePassed) {
+        // Case A: Serial probe also failed — attach deterministic serial output to the diagnostic.
+        const serialOutput = extractGateCommandOutput(serialProbeResult);
+        if (serialOutput) {
+          const existingStdout =
+            typeof failedTestResult.evidence?.['stdout'] === 'string'
+              ? failedTestResult.evidence['stdout']
+              : '';
+          const excerpt =
+            serialOutput.length > 2000 ? `${serialOutput.slice(0, 2000)}...` : serialOutput;
+          allResults[failedTestIdx] = {
+            ...failedTestResult,
+            findings: [
+              ...failedTestResult.findings,
+              {
+                id: `task-test:${task.id}:serial-probe-failed`,
+                severity: 'critical',
+                category: 'test-failure',
+                message: `Deterministic serial test probe (${serialTestCmd}) also failed:\n${excerpt}`,
+              },
+            ],
+            evidence: {
+              ...failedTestResult.evidence,
+              serialProbePassed: false,
+              stdout: [existingStdout.trim(), `--- serial-test-probe (${serialTestCmd}) ---\n${serialOutput}`]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          };
+        }
+      } else {
+        // Case B: Serial probe PASSED — confirmed parallel test-isolation / global-state race!
+        const onlyFailedTest =
+          summary.failedResults.length === 1
+          && summary.failedResults[0]!.gateName === `task-test:${task.id}`;
+        if (!ownsFullUnit && onlyFailedTest) {
+          const scopedCmd = ctx.languagePack.buildScopedTestCommand?.(
+            expandedTestCmd,
+            allowedWritePaths,
+            unit.targetPath,
+          );
+          let leafScopedPassed = false;
+          let leafScopedOutput = '';
+          if (scopedCmd) {
+            const leafProbeGate = createCommandGate({
+              name: `leaf-parallel-test-probe:${task.id}`,
+              tier: 1,
+              kind: 'test',
+              command: scopedCmd,
+              cwd: worktreePath,
+              sandbox: ctx.sandbox,
+              env,
+              writableRoots,
+              timeoutMs: ctx.spec.verification.commandTimeoutMs,
+              signal: ctx.signal,
+              targetLanguage: ctx.spec.target.language,
+              customPacks: ctx.spec.languages,
+            });
+            const leafProbeResult = await leafProbeGate.run({ treeOid: candidateTreeOid });
+            const leafTestsFailed =
+              typeof leafProbeResult.evidence?.['testsFailed'] === 'number'
+                ? (leafProbeResult.evidence['testsFailed'] as number)
+                : 0;
+            leafScopedPassed =
+              leafProbeResult.passed
+              && leafTestsFailed === 0
+              && !ctx.signal?.aborted
+              && !leafProbeResult.evidence?.['timedOut'];
+            if (!leafScopedPassed) {
+              leafScopedOutput = extractGateCommandOutput(leafProbeResult);
+            }
+          }
+
+          if (scopedCmd && leafScopedPassed) {
+            ctx.logger.warn(
+              `Step B leaf "${task.id}" deferred task-test to Step C: confirmed cross-module parallel test race (serial probe and leaf-scoped parallel probe both passed)`,
+            );
+            const origSummary = failedTestResult.findings[0]?.message ?? 'parallel unit test failure';
+            const compactOrig =
+              origSummary.length > 300 ? `${origSummary.slice(0, 300).trimEnd()}...` : origSummary;
+            const raceNote =
+              `Step B leaf \`${task.id}\` (\`${allowedWritePaths.join('`, `')}\`) hit a cross-module parallel \`task-test\` race (serial \`${serialTestCmd}\` and leaf-scoped parallel \`${scopedCmd}\` both passed; full parallel failure: ${compactOrig}). Serialize shared process-global state mutations in this unit's tests (including root/spine and sibling tests).`;
+            deferredParallelTestRaceNote = raceNote;
+            input.onDeferredParallelTestRace?.(raceNote);
+            allResults[failedTestIdx] = {
+              ...failedTestResult,
+              passed: true,
+              deferred: true,
+              deferralReason:
+                'Cross-module parallel test race (serial probe and leaf-scoped parallel probe passed); deferred to Step C',
+              findings: [],
+              evidence: {
+                ...failedTestResult.evidence,
+                parallelRaceDeferred: true,
+                ...(typeof serialProbeResult?.evidence?.['testsPassed'] === 'number'
+                  ? { testsPassed: serialProbeResult.evidence['testsPassed'] }
+                  : {}),
+                ...(typeof serialProbeResult?.evidence?.['testsDiscovered'] === 'number'
+                  ? { testsDiscovered: serialProbeResult.evidence['testsDiscovered'] }
+                  : {}),
+              },
+            };
+
+            // Because GateRunner stops fail-fast when task-test fails, run task-lint now so
+            // deferring a cross-module test race never skips scoped lint checks.
+            if (hasScopedTaskLint && !allResults.some((r) => r.gateName === `task-lint:${task.id}`)) {
+              const lintSummary = await runner.runAll(candidateTreeOid, [
+                bindGate(
+                  createScopedTaskLintGate(
+                    `task-lint:${task.id}`,
+                    task.id !== `integrate:${unit.id}` || !policy.strictDeadCodeLint,
+                  ),
+                  { treeOid: candidateTreeOid },
+                  { gateKind: 'lint' },
+                ),
+              ]);
+              allResults.push(...lintSummary.results);
+            }
+          } else {
+            const raceMsg = scopedCmd
+              ? `Parallel test-isolation race inside leaf "${task.id}": full parallel \`task-test\` failed AND leaf-scoped parallel tests (\`${scopedCmd}\`) also failed while serial execution (\`${serialTestCmd}\`) passed. Serialize shared process-global state inside your leaf's tests (e.g. via a \`Mutex\` guard) so parallel tests pass deterministically.`
+              : `Parallel test-isolation race: \`task-test\` failed under parallel execution while serial execution (\`${serialTestCmd}\`) passed, and leaf-scoped test filtering was unavailable for \`${allowedWritePaths.join(', ')}\`. Serialize shared process-global test state (e.g. via a \`Mutex\` guard) so parallel tests pass deterministically.`;
+            const existingStderr =
+              typeof failedTestResult.evidence?.['stderr'] === 'string'
+                ? failedTestResult.evidence['stderr']
+                : '';
+            allResults[failedTestIdx] = {
+              ...failedTestResult,
+              findings: [
+                {
+                  id: `task-test:${task.id}:parallel-test-race`,
+                  severity: 'critical',
+                  category: 'parallel-test-race',
+                  message: raceMsg,
+                },
+                ...failedTestResult.findings,
+              ],
+              evidence: {
+                ...failedTestResult.evidence,
+                serialProbePassed: true,
+                ...(scopedCmd ? { leafScopedParallelPassed: false } : {}),
+                stderr: [
+                  raceMsg,
+                  ...(leafScopedOutput
+                    ? [`--- leaf-parallel-test-probe (${scopedCmd}) ---\n${leafScopedOutput}`]
+                    : []),
+                  existingStderr.trim(),
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+              },
+            };
+          }
+        } else if (ownsFullUnit) {
+          const raceMsg =
+            `Parallel test-isolation race in unit "${unit.id}": \`task-test\` failed under parallel execution while passing serially (\`${serialTestCmd}\`). Locate and serialize shared process-global test state (e.g. via a \`Mutex\` guard) across this unit's tests (including root/spine tests) so full parallel unit tests pass deterministically.`;
+          const existingStderr =
+            typeof failedTestResult.evidence?.['stderr'] === 'string'
+              ? failedTestResult.evidence['stderr']
+              : '';
+          allResults[failedTestIdx] = {
+            ...failedTestResult,
+            findings: [
+              {
+                id: `task-test:${task.id}:parallel-test-race`,
+                severity: 'critical',
+                category: 'parallel-test-race',
+                message: raceMsg,
+              },
+              ...failedTestResult.findings,
+            ],
+            evidence: {
+              ...failedTestResult.evidence,
+              serialProbePassed: true,
+              stderr: [raceMsg, existingStderr.trim()].filter(Boolean).join('\n\n'),
+            },
+          };
+        }
+      }
+    }
+
+    // If a scoped Step B leaf passed build & tests (or deferred a cross-module test race) and failed
+    // ONLY `task-lint` (not aborted/timed out), probe the baseline tree without this leaf; defer
+    // `task-lint` if pre-existing sibling/spine lint debt fails.
+    let remainingFailedResults = allResults.filter((r) => !r.passed);
+    let effectiveSummaryPassed = remainingFailedResults.length === 0;
     const onlyFailedTaskLint =
-      !summary.passed
+      !effectiveSummaryPassed
       && !ownsFullUnit
       && hasScopedTaskLint
       && !ctx.signal?.aborted
-      && summary.failedResults.length === 1
-      && summary.failedResults[0]!.gateName === `task-lint:${task.id}`
-      && !summary.failedResults[0]!.evidence?.['timedOut'];
+      && remainingFailedResults.length === 1
+      && remainingFailedResults[0]!.gateName === `task-lint:${task.id}`
+      && !remainingFailedResults[0]!.evidence?.['timedOut'];
     if (onlyFailedTaskLint) {
       await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
       await applyTemporaryUnitWiring({
@@ -1739,7 +2132,8 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
             findings: [],
           };
         }
-        effectiveSummaryPassed = true;
+        remainingFailedResults = allResults.filter((r) => !r.passed);
+        effectiveSummaryPassed = remainingFailedResults.length === 0;
       }
     }
 
@@ -1748,7 +2142,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       // and prior leaf wiring deltas were applied, test whether the base tree + prior
       // wiring already fails to compile without this leaf's changes so we fail fast
       // instead of burning retries on an innocent leaf.
-      const buildFailed = summary.failedResults.some((r) => r.gateName === `task-build:${task.id}`);
+      const buildFailed = remainingFailedResults.some((r) => r.gateName === `task-build:${task.id}`);
       if (
         !ownsFullUnit
         && attempt === 1
@@ -1796,10 +2190,10 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       }
 
       recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
-      const pack = buildDiagnosticPack(summary.failedResults, { unifiedDiff });
+      const pack = buildDiagnosticPack(remainingFailedResults, { unifiedDiff });
       lastError = pack.summary;
       ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} failed gates: ${pack.summary}`);
-      const failedBuildOrTestOnly = summary.failedResults.every(
+      const failedBuildOrTestOnly = remainingFailedResults.every(
         (r) =>
           r.evidence?.['gateKind'] === 'build'
           || r.evidence?.['gateKind'] === 'test'
@@ -2143,6 +2537,7 @@ async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<RunTask
       dischargedObligationIds,
       ...(effectiveWiringDelta !== undefined ? { wiringDelta: effectiveWiringDelta } : {}),
       ...(auditedFileBlobs !== undefined ? { auditedFileBlobs } : {}),
+      ...(deferredParallelTestRaceNote !== undefined ? { deferredParallelTestRaceNote } : {}),
     };
   }
 
@@ -3559,6 +3954,7 @@ async function executeUnitBranch(
   const collectedLeafWiringEntries: UnitWipWiringEntry[] = [...(loadedWip?.state.wiringDeltas ?? [])];
   const dischargedObligationSet = new Set<string>(loadedWip?.state.dischargedObligationIds ?? []);
   const auditedFileBlobsMap: Record<string, string> = { ...(loadedWip?.state.auditedFileBlobs ?? {}) };
+  const collectedParallelTestRaceNotes: string[] = [...(loadedWip?.state.parallelTestRaceNotes ?? [])];
 
   const persistWipCheckpoint = async (
     treeOid: string,
@@ -3572,11 +3968,15 @@ async function executeUnitBranch(
       readonly wiringDeltas?: readonly UnitWipWiringEntry[];
       readonly dischargedObligationIds?: readonly string[];
       readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+      readonly parallelTestRaceNotes?: readonly string[];
     },
   ): Promise<string> => {
     const mergedAuditedBlobs = overrides?.auditedFileBlobs
       ? { ...overrides.auditedFileBlobs }
       : { ...auditedFileBlobsMap };
+    const mergedParallelTestRaceNotes = overrides?.parallelTestRaceNotes
+      ? [...overrides.parallelTestRaceNotes]
+      : [...collectedParallelTestRaceNotes];
     const state: UnitWipState = {
       version: 1,
       runId: ctx.runId,
@@ -3598,6 +3998,9 @@ async function executeUnitBranch(
         ? [...overrides.dischargedObligationIds]
         : [...dischargedObligationSet],
       ...(Object.keys(mergedAuditedBlobs).length > 0 ? { auditedFileBlobs: mergedAuditedBlobs } : {}),
+      ...(mergedParallelTestRaceNotes.length > 0
+        ? { parallelTestRaceNotes: mergedParallelTestRaceNotes }
+        : {}),
       updatedAt: new Date().toISOString(),
     };
     const saved = await ctx.gitRepo.saveUnitWip({
@@ -3996,6 +4399,11 @@ async function executeUnitBranch(
                   const candidateAuditedBlobs = leafRes.auditedFileBlobs
                     ? { ...auditedFileBlobsMap, ...leafRes.auditedFileBlobs }
                     : { ...auditedFileBlobsMap };
+                  const candidateParallelTestRaceNotes =
+                    leafRes.deferredParallelTestRaceNote
+                    && !collectedParallelTestRaceNotes.includes(leafRes.deferredParallelTestRaceNote)
+                      ? [...collectedParallelTestRaceNotes, leafRes.deferredParallelTestRaceNote]
+                      : [...collectedParallelTestRaceNotes];
 
                   const commitOid = await persistWipCheckpoint(
                     nextTreeOid,
@@ -4005,6 +4413,7 @@ async function executeUnitBranch(
                       wiringDeltas: candidateWiring,
                       dischargedObligationIds: [...candidateDischarged],
                       auditedFileBlobs: candidateAuditedBlobs,
+                      parallelTestRaceNotes: candidateParallelTestRaceNotes,
                     },
                   );
 
@@ -4014,6 +4423,12 @@ async function executeUnitBranch(
                   }
                   for (const obId of leafRes.dischargedObligationIds) dischargedObligationSet.add(obId);
                   if (leafRes.auditedFileBlobs) Object.assign(auditedFileBlobsMap, leafRes.auditedFileBlobs);
+                  if (
+                    leafRes.deferredParallelTestRaceNote
+                    && !collectedParallelTestRaceNotes.includes(leafRes.deferredParallelTestRaceNote)
+                  ) {
+                    collectedParallelTestRaceNotes.push(leafRes.deferredParallelTestRaceNote);
+                  }
                   return commitOid;
                 },
               });
@@ -4073,11 +4488,12 @@ async function executeUnitBranch(
         }
 
         // In Zero-Spine Parallel Leaf Mode, skip the Step C LLM pass ONLY when the language pack
-        // provides deterministic module-tree wiring (never for TS/JS barrel re-exports) and
-        // deterministic build/tests pass cleanly.
+        // provides deterministic module-tree wiring (never for TS/JS barrel re-exports), no
+        // Step B parallel test races were deferred, and deterministic build/tests pass cleanly.
         let deterministicStepCPassed = false;
         const canSkipStepCLlm =
           effectiveZeroSpine
+          && collectedParallelTestRaceNotes.length === 0
           && Boolean(ctx.languagePack.syncModuleTree)
           && !GLOB_REEXPORT_MODULE_PACKS.has(ctx.languagePack.id);
         if (canSkipStepCLlm) {
@@ -4109,6 +4525,16 @@ async function executeUnitBranch(
         }
 
         if (!deterministicStepCPassed) {
+          const integrateExtraSections: Record<string, string> | undefined =
+            collectedParallelTestRaceNotes.length > 0
+              ? {
+                  'Deferred Cross-Module Parallel Test Races': [
+                    'One or more Step B leaf tasks encountered a cross-module parallel `task-test` race (passing serially with single-threaded execution and passing in leaf-scoped parallel execution, while failing under full parallel unit tests).',
+                    'Locate and serialize all unguarded process-global state mutations in this unit\'s tests (including `src/lib.rs` / spine tests and sibling leaf tests, e.g. via a shared `Mutex` test guard) so full parallel unit tests pass reliably at Step C and Unit Gate:',
+                    ...collectedParallelTestRaceNotes.map((note) => `- ${note}`),
+                  ].join('\n'),
+                }
+              : undefined;
           const integrateTask: TaskSpec = {
             id: `integrate:${unit.id}`,
             unitId: unit.id,
@@ -4134,6 +4560,7 @@ async function executeUnitBranch(
             checkpointTreeOid: currentUnitTreeOid,
             apiEvolution,
             onUnitRebased,
+            ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
             workspacePackageNames,
           });
           const candidateDischarged = new Set(dischargedObligationSet);

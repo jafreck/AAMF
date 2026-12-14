@@ -165,6 +165,93 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(rateLimited.retryAfterMs).toBe(5_000);
   });
 
+  it('classifies truncated Copilot JSONL streams (no result event and no aamf-json) as transport failures retried by AgentLauncher', async () => {
+    const adapter = new CopilotBackendAdapter();
+
+    // Truncated mid-session JSONL (exit 0, no result event, no aamf-json) -> transport failure
+    const truncatedJsonl = [
+      JSON.stringify({
+        type: 'assistant.message',
+        data: { messageId: 'm1', content: 'Let me inspect the source file first...' },
+      }),
+    ].join('\n');
+    const truncatedParsed = adapter.parseOutput(truncatedJsonl, '', 0);
+    expect(truncatedParsed.success).toBe(false);
+    expect(truncatedParsed.failureKind).toBe('transport');
+    expect(truncatedParsed.error).toContain('terminated prematurely without a result event');
+
+    // JSONL without result event that DID emit a complete aamf-json block stays successful
+    const completeWithoutResult = JSON.stringify({
+      type: 'assistant.message',
+      data: {
+        messageId: 'm2',
+        content: '```aamf-json\n{"status":"completed","summary":"ok"}\n```',
+      },
+    });
+    expect(adapter.parseOutput(completeWithoutResult, '', 0).success).toBe(true);
+
+    // AgentLauncher automatically retries the truncated JSONL stream under maxTransportRetries
+    // without incrementing the caller's semantic attempt count.
+    const spec = makeSpec({ runtime: 'copilot' });
+    const prompt = await makePrompt('implementer');
+    let calls = 0;
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(): Promise<SandboxExecResult> {
+        calls += 1;
+        if (calls === 1) {
+          return { exitCode: 0, stdout: truncatedJsonl, stderr: '', durationMs: 10, timedOut: false };
+        }
+        const okJsonl = [
+          JSON.stringify({
+            type: 'assistant.message',
+            data: {
+              messageId: 'm-ok',
+              content: [
+                '```aamf-json',
+                JSON.stringify({
+                  status: 'completed',
+                  summary: 'Recovered after truncated stream',
+                  taskId: 't-stream',
+                  implementedFiles: ['crates/core/src/lib.rs'],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                }),
+                '```',
+              ].join('\n'),
+            },
+          }),
+          JSON.stringify({
+            type: 'result',
+            exitCode: 0,
+            usage: { inputTokens: 1000, cachedInputTokens: 500, outputTokens: 200 },
+          }),
+        ].join('\n');
+        return { exitCode: 0, stdout: okJsonl, stderr: '', durationMs: 15, timedOut: false };
+      },
+    };
+    const launcher = new AgentLauncher({
+      spec,
+      sandbox,
+      backend: adapter,
+      maxTransportRetries: 2,
+      sleep: async () => undefined,
+    });
+    const res = await launcher.launch({
+      role: 'implementer',
+      stage: 'stage3',
+      generation: 0,
+      prompt,
+      cwd: process.cwd(),
+      taskId: 't-stream',
+      attempt: 1,
+    });
+    expect(res.ok).toBe(true);
+    expect(calls).toBe(2);
+    expect(res.transportRetries).toBe(1);
+    expect(res.invocation.attempt).toBe(1);
+  });
+
   it('translates capabilities and 3-layer prompts for claude-code and parses Claude JSON envelopes', async () => {
     const adapter = new ClaudeCodeBackendAdapter();
     const auditorPrompt = await makePrompt('auditor');

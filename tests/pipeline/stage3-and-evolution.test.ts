@@ -1814,8 +1814,14 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 leafDSawWiringPolicyPrompt = true;
               }
               if (leafDAttempts === 2) {
+                // With Step B pre-wiring before implementer launch, lib.rs is pre-wired with
+                // both this leaf's module and already-merged sibling modules so the implementer
+                // can run unit build/test/lint directly, while the persisted WIP tree stays pure.
                 const libBeforeRetry = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8');
-                leafDSawCleanLibOnRetry = !libBeforeRetry.includes('pub mod d;');
+                leafDSawCleanLibOnRetry =
+                  libBeforeRetry.includes('pub mod d;')
+                  && libBeforeRetry.includes('pub mod a;')
+                  && libBeforeRetry.includes('pub mod b;');
               }
               await writeTargetFile(
                 req.cwd,
@@ -3198,7 +3204,23 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               const libRs = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
               if (existingA.includes('LEAF_A_PRIOR_EDIT')) leafASawPreservedPriorEdit = true;
               if (req.prompt.includes('SPINE_V2') && spineRs.includes('SPINE_V2')) leafASawSpineChangelog = true;
-              if (libRs.includes('// PURE_LIB') && !libRs.includes('pub mod a;')) spineEvoRanWithoutTempWiringLeak = true;
+              // Verify persisted WIP tree did not leak temporary wiring into Git while pre-wiring exposed `a` to leaf A
+              const wipRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
+              const wipCommit =
+                (await wipRepo.getRef(wipRepo.unitWipRef('wide', 1)))
+                ?? (await wipRepo.getRef(wipRepo.unitWipRef('wide', 0)));
+              const wipTree = wipCommit ? await wipRepo.getCommitTree(wipCommit) : undefined;
+              const wipEntries = wipTree ? await wipRepo.readTreeEntries(wipTree) : undefined;
+              const wipLibEntry = wipEntries?.get('crates/wide/src/lib.rs');
+              const wipLibRs = wipLibEntry ? await wipRepo.readBlob(wipLibEntry.oid) : '';
+              if (
+                libRs.includes('// PURE_LIB')
+                && libRs.includes('pub mod a;')
+                && wipLibRs.includes('// PURE_LIB')
+                && !wipLibRs.includes('pub mod a;')
+              ) {
+                spineEvoRanWithoutTempWiringLeak = true;
+              }
               releaseSpineEvolved();
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_FINAL\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               return { status: 'completed', summary: 'a final', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
@@ -4947,5 +4969,490 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const cert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
     expect(cert?.status).toBe('provisional');
     expect(cert?.openAuditDebt?.map((f) => f.id)).toEqual(['parity:s3:bug']);
+  });
+
+  it('pre-wires Wide-Unit Step B leaf worktrees before implementer launch, strips untouched transient wiring, and still rejects unauthorized unowned edits', async () => {
+    const root = await makeTempDir('stepb-prewire-before-launch');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src/heap'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/heap/plan.c'), 'int fn_plan(int x) { return x; }\nint fn_sweep(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stepb-prewire',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+    });
+
+    let planAttempt = 0;
+    let planSawPrewiredLibAndSubMod = false;
+    let planSawPrewiringPolicyPrompt = false;
+    let planAttempt2SawPathViolation = false;
+    let wipLibStayedCleanAfterLeafMerge = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-stepb-prewire',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+        { path: 'src/heap/plan.c', symbol: 'fn_plan', lines: 400, calls: ['fn_a'] },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'wide unit',
+            outputFiles: [],
+            units: [
+              {
+                id: 'gc',
+                name: 'GC',
+                targetPath: 'crates/gc',
+                sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c', 'src/heap/plan.c'],
+                dependsOn: [],
+              },
+            ],
+            submoduleSplits: {
+              'src/heap/plan.c': [
+                { targetPath: 'crates/gc/src/heap/plan.rs', startLine: 1, endLine: 401, symbols: ['fn_plan'] },
+                { targetPath: 'crates/gc/src/heap/sweep.rs', startLine: 402, endLine: 410 },
+              ],
+            },
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          if (req.taskId === 'spine:gc') {
+            await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', '// SPINE_ROOT\npub struct GcSpine;\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/gc/src/lib.rs'], testFiles: ['crates/gc/src/lib.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.taskId === 'integrate:gc') {
+            // Check persisted WIP tree right before Step C finishes: leaf merge must not have leaked temp wiring into lib.rs
+            const wipRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stepb-prewire' });
+            const wipCommit =
+              (await wipRepo.getRef(wipRepo.unitWipRef('gc', 1)))
+              ?? (await wipRepo.getRef(wipRepo.unitWipRef('gc', 0)));
+            if (wipCommit) {
+              const wipTree = await wipRepo.getCommitTree(wipCommit);
+              const entries = await wipRepo.readTreeEntries(wipTree);
+              const libEntry = entries.get('crates/gc/src/lib.rs');
+              const libBlob = libEntry ? await wipRepo.readBlob(libEntry.oid) : '';
+              wipLibStayedCleanAfterLeafMerge =
+                libBlob.includes('// SPINE_ROOT')
+                && !libBlob.includes('pub mod heap;')
+                && !entries.has('crates/gc/src/heap/mod.rs');
+            }
+            return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+          }
+          if (req.prompt.includes('You own `crates/gc/src/heap/sweep.rs`')) {
+            await writeTargetFile(req.cwd, 'crates/gc/src/heap/sweep.rs', 'pub fn fn_sweep(x: i32) -> i32 { x }\n#[test] fn t_sweep() {}\n');
+            return { status: 'completed', summary: 'sweep', taskId: req.taskId, implementedFiles: ['crates/gc/src/heap/sweep.rs'], testFiles: ['crates/gc/src/heap/sweep.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.prompt.includes('You own `crates/gc/src/heap/plan.rs`')) {
+            planAttempt += 1;
+            const libRs = await readFile(join(req.cwd, 'crates/gc/src/lib.rs'), 'utf-8');
+            const heapModRs = await readFile(join(req.cwd, 'crates/gc/src/heap/mod.rs'), 'utf-8').catch(() => '');
+            if (
+              planAttempt === 1
+              && libRs.includes('pub mod a;')
+              && libRs.includes('pub mod heap;')
+              && heapModRs.includes('pub mod plan;')
+            ) {
+              planSawPrewiredLibAndSubMod = true;
+            }
+            if (
+              req.prompt.includes('already temporarily wired in this worktree')
+              && req.prompt.includes('Do NOT edit or format root barrel or manifest files')
+            ) {
+              planSawPrewiringPolicyPrompt = true;
+            }
+            await writeTargetFile(
+              req.cwd,
+              'crates/gc/src/heap/plan.rs',
+              'pub fn fn_plan(x: i32) -> i32 { crate::a::fn_a(x) }\n#[test] fn t_plan() {}\n',
+            );
+            if (planAttempt === 1) {
+              // Unauthorized edit to pre-wired unowned lib.rs MUST trigger path-violation rejection!
+              await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', `${libRs}\n// UNAUTHORIZED_EDIT\n`);
+              return { status: 'completed', summary: 'edited lib.rs illegally', taskId: req.taskId, implementedFiles: ['crates/gc/src/heap/plan.rs'], testFiles: ['crates/gc/src/heap/plan.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('Task edited files outside allowed paths')) {
+              planAttempt2SawPathViolation = true;
+            }
+            return { status: 'completed', summary: 'plan clean', taskId: req.taskId, implementedFiles: ['crates/gc/src/heap/plan.rs'], testFiles: ['crates/gc/src/heap/plan.rs'], dischargedPlaceholders: [] };
+          }
+          const stem = req.prompt.includes('src/a.c')
+            ? 'a'
+            : req.prompt.includes('src/b.c')
+              ? 'b'
+              : 'c';
+          await writeTargetFile(req.cwd, `crates/gc/src/${stem}.rs`, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+          return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [`crates/gc/src/${stem}.rs`], testFiles: [`crates/gc/src/${stem}.rs`], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') {
+          return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/gc/src/lib.rs'], checkedSymbols: ['GcSpine'] }, findings: [] };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:gc' });
+    expect(res.status).toBe('completed');
+    expect(planAttempt).toBe(2);
+    expect(planSawPrewiredLibAndSubMod).toBe(true);
+    expect(planSawPrewiringPolicyPrompt).toBe(true);
+    expect(planAttempt2SawPathViolation).toBe(true);
+    expect(wipLibStayedCleanAfterLeafMerge).toBe(true);
+  });
+
+  it('grants bounded non-semantic retries for zero-progress schema failures without consuming semantic task attempts', async () => {
+    const root = await makeTempDir('zero-progress-schema-retry');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'zero-progress-retry',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      // Only 2 semantic attempts allowed (1 + maxTaskRetries=1)
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+    });
+
+    let leafACalls = 0;
+    let leafA4SawBuildDiag = false;
+    const baseSandbox = createMockSandbox(
+      async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'wide unit',
+            outputFiles: [],
+            units: [{ id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          if (req.taskId === 'spine:wide') {
+            await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub struct Spine;\n#[test] fn t() {}\n');
+            return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs'], testFiles: ['crates/wide/src/lib.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.taskId === 'integrate:wide') {
+            return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+          }
+          if (req.prompt.includes('src/a.c')) {
+            // Call 2: first real semantic attempt -> writes broken code (fails mock-build)
+            // Call 4: second real semantic attempt (after Call 3 empty completion) -> fixes code and preserves build diag!
+            if (leafACalls === 2) {
+              await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// BROKEN_BUILD\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+              return { status: 'completed', summary: 'a broken', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('BROKEN_BUILD_DIAG')) {
+              leafA4SawBuildDiag = true;
+            }
+            await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', 'pub fn fn_a(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+            return { status: 'completed', summary: 'a fixed', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+          }
+          const stem = req.prompt.includes('src/b.c') ? 'b' : 'c';
+          await writeTargetFile(req.cwd, `crates/wide/src/${stem}.rs`, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+          return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [`crates/wide/src/${stem}.rs`], testFiles: [`crates/wide/src/${stem}.rs`], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') {
+          return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      },
+      async (req) => {
+        if (req.command.includes('mock-build')) {
+          const aRs = await readFile(join(req.cwd, 'crates/wide/src/a.rs'), 'utf-8').catch(() => '');
+          if (aRs.includes('BROKEN_BUILD')) {
+            return { exitCode: 1, stdout: '', stderr: 'BROKEN_BUILD_DIAG: missing semicolon', durationMs: 2, timedOut: false };
+          }
+        }
+        return undefined;
+      },
+    );
+
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(req) {
+        if (req.profile === 'online-agent' && req.command === 'mock-agent') {
+          const [role, taskId] = req.args ?? [];
+          const prompt = req.stdin ?? '';
+          if (role === 'implementer' && taskId !== 'spine:wide' && taskId !== 'integrate:wide' && prompt.includes('src/a.c')) {
+            leafACalls += 1;
+            // Calls 1 and 3: empty completions (`missing aamf-json block` -> schema failure) with zero owned-file edits
+            if (leafACalls === 1 || leafACalls === 3) {
+              return { exitCode: 0, stdout: '', stderr: '', durationMs: 5, timedOut: false };
+            }
+          }
+        }
+        return baseSandbox.exec(req);
+      },
+    };
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-zero-progress-retry',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+      ]),
+      sandbox,
+    });
+
+    const res = await rt.run({ until: 'unit:wide' });
+    expect(res.status).toBe('completed');
+    // 2 zero-progress schema retries + 2 semantic attempts = 4 total invocations, all succeeding within maxTaskRetries=1!
+    expect(leafACalls).toBe(4);
+    // Call 3 empty completion preserved Call 2's build diagnostic for Call 4
+    expect(leafA4SawBuildDiag).toBe(true);
+  });
+
+  it('probes serial and leaf-scoped parallel task-test execution to defer Step B cross-module races to Step C while rejecting intra-leaf, Step C, and deterministic failures', async () => {
+    const root = await makeTempDir('parallel-test-race-probes');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/a.c'), 'int fn_a(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/b.c'), 'int fn_b(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/c.c'), 'int fn_c(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'parallel-test-race',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'cargo build --workspace',
+          test: 'cargo test --workspace',
+          unitBuild: 'cargo build -p {unit}',
+          unitTest: 'cargo test -p {unit}',
+        },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2, offlineVerify: false },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+        confinement: { enabled: false },
+      },
+    });
+
+    let leafACalls = 0;
+    let leafBCalls = 0;
+    let leafCCalls = 0;
+    let integrateCalls = 0;
+    let leafBSawIntraLeafRaceDiag = false;
+    let leafCSawSerialProbeOutput = false;
+    let integrateAttempt1SawDeferredRaceNotes = false;
+    let integrateAttempt2SawOwnParallelRaceDiag = false;
+    const seenTestCommands: string[] = [];
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-parallel-test-race',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/a.c', symbol: 'fn_a', lines: 400 },
+        { path: 'src/b.c', symbol: 'fn_b', lines: 400 },
+        { path: 'src/c.c', symbol: 'fn_c', lines: 400 },
+      ]),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'wide unit',
+              outputFiles: [],
+              units: [{ id: 'gc', name: 'GC', targetPath: 'crates/gc', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            if (req.taskId === 'spine:gc') {
+              await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', '// UNLOCKED_SPINE_WRITE_WATCH\npub struct Spine;\n#[test] fn spine_t() {}\n');
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/gc/src/lib.rs'], testFiles: ['crates/gc/src/lib.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.taskId === 'integrate:gc') {
+              integrateCalls += 1;
+              if (integrateCalls === 1) {
+                if (
+                  req.prompt.includes('Deferred Cross-Module Parallel Test Races')
+                  && req.prompt.includes('crates/gc/src/a.rs')
+                ) {
+                  integrateAttempt1SawDeferredRaceNotes = true;
+                }
+                // Attempt 1 forgets to serialize the spine test -> Step C MUST NOT defer even though serial passes!
+                return { status: 'completed', summary: 'int v1', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              }
+              if (
+                req.prompt.includes('Parallel test-isolation race in unit "gc"')
+                && req.prompt.includes('--test-threads=1')
+              ) {
+                integrateAttempt2SawOwnParallelRaceDiag = true;
+              }
+              const libRs = await readFile(join(req.cwd, 'crates/gc/src/lib.rs'), 'utf-8');
+              await writeTargetFile(
+                req.cwd,
+                'crates/gc/src/lib.rs',
+                libRs.replace('UNLOCKED_SPINE_WRITE_WATCH', 'MUTEX_GUARDED_SPINE_WRITE_WATCH'),
+              );
+              return { status: 'completed', summary: 'int v2 serialized', taskId: req.taskId, implementedFiles: ['crates/gc/src/lib.rs'], testFiles: ['crates/gc/src/lib.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/a.c')) {
+              // Leaf A: cross-module race with spine -> serial passes + leaf-scoped parallel passes -> DEFERRED on attempt 1!
+              leafACalls += 1;
+              await writeTargetFile(req.cwd, 'crates/gc/src/a.rs', '// CROSS_MODULE_RACE_A\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
+              return { status: 'completed', summary: 'leaf a', taskId: req.taskId, implementedFiles: ['crates/gc/src/a.rs'], testFiles: ['crates/gc/src/a.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('src/b.c')) {
+              // Leaf B: intra-leaf parallel race on attempt 1 -> serial passes, leaf-scoped parallel FAILS -> NOT deferred!
+              leafBCalls += 1;
+              if (leafBCalls === 1) {
+                await writeTargetFile(req.cwd, 'crates/gc/src/b.rs', '// INTRA_LEAF_RACE_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+                return { status: 'completed', summary: 'leaf b racy', taskId: req.taskId, implementedFiles: ['crates/gc/src/b.rs'], testFiles: ['crates/gc/src/b.rs'], dischargedPlaceholders: [] };
+              }
+              if (
+                req.prompt.includes('Parallel test-isolation race inside leaf')
+                && req.prompt.includes('b::')
+              ) {
+                leafBSawIntraLeafRaceDiag = true;
+              }
+              await writeTargetFile(req.cwd, 'crates/gc/src/b.rs', '// CLEAN_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
+              return { status: 'completed', summary: 'leaf b fixed', taskId: req.taskId, implementedFiles: ['crates/gc/src/b.rs'], testFiles: ['crates/gc/src/b.rs'], dischargedPlaceholders: [] };
+            }
+            // Leaf C: deterministic test failure on attempt 1 -> BOTH parallel & serial fail -> serial output attached!
+            leafCCalls += 1;
+            if (leafCCalls === 1) {
+              await writeTargetFile(req.cwd, 'crates/gc/src/c.rs', '// DET_FAIL_C\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn tc() {}\n');
+              return { status: 'completed', summary: 'leaf c buggy', taskId: req.taskId, implementedFiles: ['crates/gc/src/c.rs'], testFiles: ['crates/gc/src/c.rs'], dischargedPlaceholders: [] };
+            }
+            if (req.prompt.includes('SERIAL_ASSERTION_LEFT_EQ_RIGHT')) {
+              leafCSawSerialProbeOutput = true;
+            }
+            await writeTargetFile(req.cwd, 'crates/gc/src/c.rs', '// CLEAN_C\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn tc() {}\n');
+            return { status: 'completed', summary: 'leaf c fixed', taskId: req.taskId, implementedFiles: ['crates/gc/src/c.rs'], testFiles: ['crates/gc/src/c.rs'], dischargedPlaceholders: [] };
+          }
+          if (req.role === 'auditor') {
+            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/gc/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (req.command.includes('cargo test')) {
+            seenTestCommands.push(req.command);
+            const isSerial = req.command.includes('--test-threads=1');
+            const isScoped = req.command.includes('--lib -- ');
+            const isScopedB = req.command.includes('--lib -- b::');
+            const libRs = await readFile(join(req.cwd, 'crates/gc/src/lib.rs'), 'utf-8').catch(() => '');
+            const aRs = await readFile(join(req.cwd, 'crates/gc/src/a.rs'), 'utf-8').catch(() => '');
+            const bRs = await readFile(join(req.cwd, 'crates/gc/src/b.rs'), 'utf-8').catch(() => '');
+            const cRs = await readFile(join(req.cwd, 'crates/gc/src/c.rs'), 'utf-8').catch(() => '');
+
+            // Deterministic bug in Leaf C: fails both parallel (signal) and serial (clear assertion output)
+            if (cRs.includes('DET_FAIL_C')) {
+              if (isSerial) {
+                return {
+                  exitCode: 101,
+                  stdout: 'thread \'c::tc\' panicked at SERIAL_ASSERTION_LEFT_EQ_RIGHT\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n',
+                  stderr: '',
+                  durationMs: 2,
+                  timedOut: false,
+                };
+              }
+              return { exitCode: 138, stdout: '', stderr: 'process didn\'t exit successfully (signal: 10, SIGBUS)', durationMs: 2, timedOut: false };
+            }
+
+            // Intra-leaf parallel race in Leaf B: passes serially, fails BOTH full parallel AND leaf-scoped parallel
+            if (bRs.includes('INTRA_LEAF_RACE_B')) {
+              if (isSerial) {
+                return { exitCode: 0, stdout: 'test result: ok. 3 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+              }
+              if (isScopedB) {
+                return { exitCode: 101, stdout: 'leaf b parallel race failure\n', stderr: 'signal: 10, SIGBUS', durationMs: 2, timedOut: false };
+              }
+              return { exitCode: 138, stdout: '', stderr: 'signal: 10, SIGBUS', durationMs: 2, timedOut: false };
+            }
+
+            // Cross-module parallel race between unlocked spine and Leaf A:
+            // passes serially AND passes when scoped to a single leaf module, fails full parallel!
+            if (libRs.includes('UNLOCKED_SPINE_WRITE_WATCH') && aRs.includes('CROSS_MODULE_RACE_A')) {
+              if (isSerial || isScoped) {
+                return { exitCode: 0, stdout: 'test result: ok. 2 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+              }
+              return { exitCode: 138, stdout: '', stderr: 'process didn\'t exit successfully (signal: 10, SIGBUS)', durationMs: 2, timedOut: false };
+            }
+
+            return { exitCode: 0, stdout: 'test result: ok. 4 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'unit:gc' });
+    expect(res.status).toBe('completed');
+    // Leaf A deferred cross-module race on attempt 1 (no wasted retry!)
+    expect(leafACalls).toBe(1);
+    // Leaf B was NOT deferred (intra-leaf race) and received parallel-race diagnostic on attempt 2
+    expect(leafBCalls).toBe(2);
+    expect(leafBSawIntraLeafRaceDiag).toBe(true);
+    // Leaf C was NOT deferred (deterministic failure) and received serial probe output on attempt 2
+    expect(leafCCalls).toBe(2);
+    expect(leafCSawSerialProbeOutput).toBe(true);
+    // Step C received deferred race notes on attempt 1, was NEVER deferred when it still raced, and fixed on attempt 2
+    expect(integrateCalls).toBe(2);
+    expect(integrateAttempt1SawDeferredRaceNotes).toBe(true);
+    expect(integrateAttempt2SawOwnParallelRaceDiag).toBe(true);
+    // Verify both serial and leaf-scoped probe commands were executed
+    expect(seenTestCommands.some((c) => c.includes('cargo test -p gc -- --test-threads=1'))).toBe(true);
+    expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- a::'))).toBe(true);
+    expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- b::'))).toBe(true);
   });
 });

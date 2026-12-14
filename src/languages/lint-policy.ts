@@ -10,14 +10,14 @@
 import type { LanguageRelaxDeadCodeLintFn, LanguageScopeUnitLintFn } from './types.js';
 import { isShellSafePackageName } from './unit-manifest.js';
 
-interface ShellToken {
+export interface ShellToken {
   readonly value: string;
   readonly start: number;
   readonly end: number;
 }
 
-const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const CARGO_TOOLCHAIN_RE = /^\+[A-Za-z0-9._-]+$/;
+export const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+export const CARGO_TOOLCHAIN_RE = /^\+[A-Za-z0-9._-]+$/;
 const FORBIDDEN_UNCONDITIONAL_RE = /[`\r\n\0]|\$\(/;
 const UNQUOTED_COMPOUND_OR_REDIRECT_RE = /[;|&<>()]/;
 
@@ -28,7 +28,7 @@ const UNQUOTED_COMPOUND_OR_REDIRECT_RE = /[;|&<>()]/;
  * or malformed quoting/escaping so rewrites fail safely without corrupting
  * arbitrary shell expressions.
  */
-function parseSimpleShellCommand(command: string): ShellToken[] | undefined {
+export function parseSimpleShellCommand(command: string): ShellToken[] | undefined {
   if (!command || FORBIDDEN_UNCONDITIONAL_RE.test(command)) {
     return undefined;
   }
@@ -111,7 +111,7 @@ function parseSimpleShellCommand(command: string): ShellToken[] | undefined {
   return tokens.length > 0 ? tokens : undefined;
 }
 
-function isCargoExecutable(token: string): boolean {
+export function isCargoExecutable(token: string): boolean {
   const normalized = token.replaceAll('\\', '/');
   const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
   return base === 'cargo' || base === 'cargo.exe';

@@ -1586,7 +1586,21 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
             const rel = `crates/wide/src/${stem}.rs`;
             if (stem === 'm1' && req.attempt === 2) {
               const lib = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8');
-              m1Attempt2SawCleanLib = !lib.includes('pub mod m1;');
+              const checkLedger = new RunLedger(join(stateDir, 'run.db'));
+              const checkRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-temp-wiring' });
+              let pinnedLib = '';
+              try {
+                const latest = req.taskId ? checkLedger.getLatestAttempt(req.taskId, 1) ?? checkLedger.getLatestAttempt(req.taskId, 0) : undefined;
+                if (latest?.authoredTree) {
+                  const entries = await checkRepo.readTreeEntries(latest.authoredTree);
+                  const entry = entries.get('crates/wide/src/lib.rs');
+                  if (entry) pinnedLib = await checkRepo.readBlob(entry.oid);
+                }
+              } finally {
+                checkLedger.close();
+              }
+              // Worktree is pre-wired for the implementer on retry, while the persisted pure leaf tree stayed clean
+              m1Attempt2SawCleanLib = lib.includes('pub mod m1;') && pinnedLib.length > 0 && !pinnedLib.includes('pub mod m1;');
             }
             await writeTargetFile(req.cwd, rel, `pub fn ${stem}_fn(x: i32) -> i32 { x + ${req.attempt} }\n#[test] fn t() {}\n`);
             return {
