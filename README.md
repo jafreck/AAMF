@@ -25,6 +25,23 @@ AAMF is a TypeScript runtime that orchestrates AI agents to migrate large legacy
   </sub>
 </p>
 
+<details>
+<summary>Regenerating the demo</summary>
+
+The demo assets are hosted on the [`demo-assets`](https://github.com/jafreck/AAMF/releases/tag/demo-assets) pre-release to keep binary media out of Git history, and can be regenerated from two live `aamf visualize` instances using [scripts/generate-demo.mjs](scripts/generate-demo.mjs) (requires `ffmpeg` and `img2webp`, e.g. `brew install ffmpeg webp`):
+
+```bash
+npm run demo:generate -- --bootstrap --upload \
+  --primary-url http://127.0.0.1:4177/ \
+  --secondary-url http://127.0.0.1:4176/ \
+  --unit-id clr-jit-core \
+  --out-dir /tmp/aamf-demo
+```
+
+Run `npm run demo:generate -- --help` for all options (`--webp-width`, `--webp-fps`, `--webp-quality`, `--skip-webp`, `--chrome-path`, etc.).
+
+</details>
+
 ## Projects Ported Using AAMF
 
 | Project | Source | Target | Highlights | Repository |
