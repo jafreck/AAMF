@@ -12,6 +12,19 @@
 
 AAMF is a TypeScript runtime that orchestrates AI agents to migrate large legacy codebases between languages and frameworks. It performs no LLM reasoning itself — it combines SCIP structural indexing (`@jafreck/lore`), Cadre's continuous Ready-DAG execution engine (`@cadre-dev/framework`), single-authority Git commits + a `node:sqlite` run ledger, host-owned OS confinement (`SandboxService`), and a tiered Verification Pyramid + Obligation Ledger so migrations stay buildable, auditable, and crash-resumable.
 
+## Demo
+
+<p align="center">
+  <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">
+    <img src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.webp" alt="AAMF Migration Visualizer Demo — structural decomposition, dependency DAG, isolated unit execution, iterative parallel migration, and differential oracle convergence" width="100%">
+  </a>
+  <br>
+  <sub>
+    Live walkthrough across <strong>CoreCLR (C++ → Rust, 36 units / 496 tasks)</strong> and <strong>SQLite (C → Rust, 13 units / 114 tasks)</strong>: structural decomposition, frozen dependency DAG, isolated unit/task branches &amp; wide-unit fans, parallel Ready-DAG telemetry, and Stage 4 differential oracle convergence.
+    <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">Download full-resolution MP4 (1536×864)</a>.
+  </sub>
+</p>
+
 ## Projects Ported Using AAMF
 
 | Project | Source | Target | Highlights | Repository |
