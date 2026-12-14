@@ -24,7 +24,12 @@ import {
 import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
-import { RunLedger } from '../workspace/run-ledger.js';
+import { RunLedger, type FlowSnapshotRow, type RunMetaRow } from '../workspace/run-ledger.js';
+import {
+  inspectRunLock,
+  type InspectRunLockOptions,
+  type RunLockInspection,
+} from '../workspace/run-lock.js';
 import {
   loadNodeDetail,
   loadRecentMigrationLogs,
@@ -32,6 +37,7 @@ import {
 import type {
   ProgressReporter,
   ProgressSnapshot,
+  RunProcessStatus,
   TaskProgressEntry,
   TaskProgressStatus,
   UnitProgressEntry,
@@ -84,6 +90,7 @@ export function createWaitingSnapshot(
   return {
     projectName,
     runId: 'waiting',
+    runStatus: 'waiting',
     currentStage: 0,
     stageLabel: 'Waiting for migration run to start',
     startedAt: iso,
@@ -215,12 +222,198 @@ async function readOptionalFrozenPlan(stateDir: string): Promise<FrozenPlan | un
   }
 }
 
+interface LatestFlowStatus {
+  readonly status?: string;
+  readonly error?: string;
+  readonly updatedAt: string;
+}
+
+interface LedgerStatusContext {
+  readonly meta?: RunMetaRow;
+  readonly flow?: LatestFlowStatus;
+}
+
+export interface LoadSnapshotOptions extends InspectRunLockOptions {}
+
+function parseFlowError(rawError: unknown): string | undefined {
+  if (typeof rawError === 'string' && rawError.trim().length > 0) {
+    return rawError.trim();
+  }
+  if (rawError && typeof rawError === 'object' && !Array.isArray(rawError)) {
+    const msg = (rawError as Record<string, unknown>)['message'];
+    if (typeof msg === 'string' && msg.trim().length > 0) {
+      return msg.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractLatestFlowStatus(
+  rows: readonly FlowSnapshotRow[],
+  generation?: number,
+): LatestFlowStatus | undefined {
+  if (rows.length === 0) return undefined;
+  const matching =
+    generation !== undefined ? rows.filter((r) => r.generation === generation) : rows;
+  const candidates = matching.length > 0 ? matching : rows;
+  const sorted = [...candidates].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const chosen = sorted[0];
+  if (!chosen) return undefined;
+  const snapObj =
+    chosen.snapshot && typeof chosen.snapshot === 'object' && !Array.isArray(chosen.snapshot)
+      ? (chosen.snapshot as Record<string, unknown>)
+      : undefined;
+  const status = typeof snapObj?.['status'] === 'string' ? snapObj['status'] : undefined;
+  const error = parseFlowError(snapObj?.['error']);
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(error !== undefined ? { error } : {}),
+    updatedAt: chosen.updatedAt,
+  };
+}
+
+function maxIsoTimestamp(a: string, b?: string): string {
+  if (!b) return a;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isFinite(tb) && (!Number.isFinite(ta) || tb > ta)) {
+    return b;
+  }
+  return a;
+}
+
+function deriveFailureReason(snapshot: ProgressSnapshot): string | undefined {
+  const failedUnits = snapshot.units.filter((u) => u.status === 'failed');
+  if (failedUnits.length > 0) {
+    const ids = failedUnits.slice(0, 4).map((u) => u.unitId).join(', ');
+    const extra = failedUnits.length > 4 ? ` (+${failedUnits.length - 4} more)` : '';
+    return `Unit${failedUnits.length > 1 ? 's' : ''} blocked/failed: ${ids}${extra}`;
+  }
+  const failedTasks = snapshot.tasks.filter((t) => t.status === 'failed');
+  if (failedTasks.length > 0) {
+    const firstWithError = failedTasks.find((t) => t.lastError);
+    if (firstWithError?.lastError) {
+      return `Task "${firstWithError.taskId}" failed: ${firstWithError.lastError}`;
+    }
+    const ids = failedTasks.slice(0, 4).map((t) => t.taskId).join(', ');
+    const extra = failedTasks.length > 4 ? ` (+${failedTasks.length - 4} more)` : '';
+    return `Task${failedTasks.length > 1 ? 's' : ''} failed: ${ids}${extra}`;
+  }
+  return undefined;
+}
+
+function reconcileRunLiveness(
+  snapshot: ProgressSnapshot,
+  lock: RunLockInspection,
+  ledgerCtx: LedgerStatusContext,
+  baselineUpdatedAt: string,
+): ProgressSnapshot {
+  const { runPid: _prevPid, runStatusReason: _prevReason, ...baseSnapshot } = snapshot;
+
+  if (lock.state === 'active') {
+    const pid = typeof lock.metadata.pid === 'number' ? lock.metadata.pid : undefined;
+    return {
+      ...baseSnapshot,
+      runStatus: 'running',
+      ...(pid !== undefined ? { runPid: pid } : {}),
+    };
+  }
+
+  if (snapshot.runId === 'waiting') {
+    return { ...baseSnapshot, runStatus: 'waiting' };
+  }
+  if (snapshot.runId === 'plan-preview') {
+    return { ...baseSnapshot, runStatus: 'plan-preview' };
+  }
+
+  const { meta, flow } = ledgerCtx;
+  const baselineMs = Date.parse(baselineUpdatedAt);
+  const flowMs = flow ? Date.parse(flow.updatedAt) : Number.NaN;
+  const isFlowCurrent =
+    flow !== undefined
+    && (!Number.isFinite(baselineMs) || (Number.isFinite(flowMs) && flowMs + 5_000 >= baselineMs));
+
+  const hasFinalSafePoint = snapshot.safePoints.some((sp) => sp.name === 'final');
+  const failedReason = deriveFailureReason(snapshot);
+
+  let runStatus: RunProcessStatus;
+  let runStatusReason: string | undefined;
+
+  if (lock.state === 'stale') {
+    const pidLabel = typeof lock.metadata.pid === 'number' ? ` (PID ${lock.metadata.pid})` : '';
+    const staleMsg = `Migration process${pidLabel} exited unexpectedly (stale run.lock)`;
+    if (
+      meta?.status === 'failed'
+      || (isFlowCurrent && flow?.status === 'failed')
+      || snapshot.runStatus === 'failed'
+    ) {
+      runStatus = 'failed';
+      runStatusReason =
+        (isFlowCurrent ? flow?.error : undefined)
+        ?? snapshot.runStatusReason
+        ?? failedReason
+        ?? staleMsg;
+    } else {
+      runStatus = 'stopped';
+      runStatusReason = staleMsg;
+    }
+  } else if (
+    meta?.status === 'completed'
+    || hasFinalSafePoint
+    || snapshot.runStatus === 'completed'
+  ) {
+    runStatus = 'completed';
+    runStatusReason = snapshot.runStatusReason;
+  } else if (
+    meta?.status === 'failed'
+    || (isFlowCurrent && flow?.status === 'failed')
+    || snapshot.runStatus === 'failed'
+  ) {
+    runStatus = 'failed';
+    runStatusReason =
+      (isFlowCurrent ? flow?.error : undefined)
+      ?? snapshot.runStatusReason
+      ?? failedReason
+      ?? 'Migration exited with failure';
+  } else if (
+    meta?.status === 'cancelled'
+    || (isFlowCurrent && flow?.status === 'cancelled')
+  ) {
+    runStatus = 'stopped';
+    runStatusReason = snapshot.runStatusReason ?? 'Migration run was cancelled';
+  } else if (isFlowCurrent && flow?.status === 'completed') {
+    runStatus = 'stopped';
+    runStatusReason =
+      snapshot.runStatusReason ?? 'Migration stopped cleanly at configured stage boundary';
+  } else if (failedReason !== undefined) {
+    runStatus = 'failed';
+    runStatusReason = snapshot.runStatusReason ?? failedReason;
+  } else {
+    runStatus = 'stopped';
+    runStatusReason =
+      snapshot.runStatusReason ?? 'No active migration process detected (run.lock absent)';
+  }
+
+  const tasks: TaskProgressEntry[] = snapshot.tasks.map((t) =>
+    t.status === 'running' ? { ...t, status: 'pending' } : t,
+  );
+
+  return {
+    ...baseSnapshot,
+    runStatus,
+    ...(runStatusReason !== undefined ? { runStatusReason } : {}),
+    activeWorkers: 0,
+    tasksRunning: 0,
+    tasks,
+  };
+}
+
 function synthesizeSnapshotFromLedger(
   dbPath: string,
   projectName: string,
   plan?: FrozenPlan,
-): ProgressSnapshot | undefined {
-  const ledger = new RunLedger(dbPath);
+): { readonly snapshot: ProgressSnapshot; readonly ledgerCtx: LedgerStatusContext; readonly baselineUpdatedAt: string } | undefined {
+  const ledger = new RunLedger(dbPath, { readOnly: true });
   try {
     const meta = ledger.getRunMeta();
     if (!meta) return undefined;
@@ -229,6 +422,7 @@ function synthesizeSnapshotFromLedger(
     const taskRows = ledger.listTasks();
     const safePoints = ledger.listSafePoints();
     const cost = ledger.getCostSummary();
+    const flow = extractLatestFlowStatus(ledger.listFlowSnapshots(), meta.generation);
 
     const unitRowById = new Map(unitRows.map((u) => [u.unitId, u]));
     const taskRowById = new Map(taskRows.map((t) => [t.taskId, t]));
@@ -301,46 +495,51 @@ function synthesizeSnapshotFromLedger(
       tasksCompleted > 0 || tasksRunning > 0 || tasksFailed > 0,
     );
 
-    const wallTimeMs = Math.max(0, Date.parse(meta.updatedAt) - Date.parse(meta.createdAt));
+    const updatedAt = maxIsoTimestamp(meta.updatedAt, flow?.updatedAt);
+    const wallTimeMs = Math.max(0, Date.parse(updatedAt) - Date.parse(meta.createdAt));
     const cacheHitRate =
       cost.inputTokens > 0
         ? Math.round((cost.cachedTokens / cost.inputTokens) * 10_000) / 10_000
         : 0;
 
     return {
-      projectName,
-      runId: meta.runId,
-      currentStage: inferred.stage,
-      stageLabel: inferred.label,
-      startedAt: meta.createdAt,
-      updatedAt: meta.updatedAt,
-      wallTimeMs,
-      activeWorkers: tasksRunning,
-      tasksTotal: tasks.length,
-      tasksCompleted,
-      tasksFailed,
-      tasksRunning,
-      unitsTotal: units.length,
-      unitsCertified,
-      unitsProvisional,
-      effectiveParallelWidth: plan?.effectiveParallelWidth ?? 0,
-      serializationRatio: plan?.serializationRatio ?? 0,
-      invocations: cost.invocations,
-      inputTokens: cost.inputTokens,
-      cachedTokens: cost.cachedTokens,
-      outputTokens: cost.outputTokens,
-      cacheHitRate,
-      costUsd: Math.round(cost.costUsd * 1_000_000) / 1_000_000,
-      mergeQueueWaitMs: 0,
-      rebaseRetries: 0,
-      discardedCandidates: 0,
-      safePoints: safePoints.map((sp) => ({
-        name: sp.name,
-        kind: sp.kind,
-        recordedAt: sp.createdAt,
-      })),
-      units,
-      tasks,
+      snapshot: {
+        projectName,
+        runId: meta.runId,
+        currentStage: inferred.stage,
+        stageLabel: inferred.label,
+        startedAt: meta.createdAt,
+        updatedAt,
+        wallTimeMs,
+        activeWorkers: tasksRunning,
+        tasksTotal: tasks.length,
+        tasksCompleted,
+        tasksFailed,
+        tasksRunning,
+        unitsTotal: units.length,
+        unitsCertified,
+        unitsProvisional,
+        effectiveParallelWidth: plan?.effectiveParallelWidth ?? 0,
+        serializationRatio: plan?.serializationRatio ?? 0,
+        invocations: cost.invocations,
+        inputTokens: cost.inputTokens,
+        cachedTokens: cost.cachedTokens,
+        outputTokens: cost.outputTokens,
+        cacheHitRate,
+        costUsd: Math.round(cost.costUsd * 1_000_000) / 1_000_000,
+        mergeQueueWaitMs: 0,
+        rebaseRetries: 0,
+        discardedCandidates: 0,
+        safePoints: safePoints.map((sp) => ({
+          name: sp.name,
+          kind: sp.kind,
+          recordedAt: sp.createdAt,
+        })),
+        units,
+        tasks,
+      },
+      ledgerCtx: { meta, ...(flow !== undefined ? { flow } : {}) },
+      baselineUpdatedAt: meta.updatedAt,
     };
   } finally {
     ledger.close();
@@ -350,41 +549,118 @@ function synthesizeSnapshotFromLedger(
 function enrichSnapshotFromLedger(
   snapshot: ProgressSnapshot,
   dbPath: string,
-): ProgressSnapshot {
-  const ledger = new RunLedger(dbPath);
+): { readonly snapshot: ProgressSnapshot; readonly ledgerCtx: LedgerStatusContext } {
+  const ledger = new RunLedger(dbPath, { readOnly: true });
   try {
+    const meta = ledger.getRunMeta();
+    const flow = extractLatestFlowStatus(ledger.listFlowSnapshots(), meta?.generation);
+    const ledgerSafePoints = ledger.listSafePoints().map((sp) => ({
+      name: sp.name,
+      kind: sp.kind,
+      recordedAt: sp.createdAt,
+    }));
     const safePoints =
-      snapshot.safePoints.length > 0
-        ? snapshot.safePoints
-        : ledger.listSafePoints().map((sp) => ({
-          name: sp.name,
-          kind: sp.kind,
-          recordedAt: sp.createdAt,
-        }));
+      ledgerSafePoints.length > snapshot.safePoints.length
+        ? ledgerSafePoints
+        : snapshot.safePoints;
+
+    const ledgerTasks = new Map(ledger.listTasks().map((t) => [t.taskId, t]));
+    const unitCompleted = new Map<string, number>();
+    let tasksCompleted = 0;
+    let tasksFailed = 0;
+    let tasksRunning = 0;
+    const tasks: TaskProgressEntry[] = snapshot.tasks.map((t) => {
+      const row = ledgerTasks.get(t.taskId);
+      let status: TaskProgressStatus = t.status;
+      if (row) {
+        if (row.status === 'integrated') status = 'integrated';
+        else if (row.status === 'failed') status = 'failed';
+      }
+      if (status === 'integrated') {
+        tasksCompleted += 1;
+        unitCompleted.set(t.unitId, (unitCompleted.get(t.unitId) ?? 0) + 1);
+      } else if (status === 'failed') {
+        tasksFailed += 1;
+      } else if (status === 'running') {
+        tasksRunning += 1;
+      }
+      return status === t.status ? t : { ...t, status };
+    });
 
     const ledgerUnits = new Map(ledger.listUnits().map((u) => [u.unitId, u]));
     let unitsCertified = 0;
     let unitsProvisional = 0;
     const units: UnitProgressEntry[] = snapshot.units.map((u) => {
       const row = ledgerUnits.get(u.unitId);
-      const status: UnitProgressStatus =
-        u.status === 'certified' && row?.cert?.status === 'provisional'
-          ? 'provisional'
-          : u.status;
+      let status: UnitProgressStatus = u.status;
+      if (row) {
+        if (row.status === 'blocked' || row.status === 'failed' || row.cert?.status === 'blocked') {
+          status = 'failed';
+        } else if (row.cert?.status === 'provisional' || row.status === 'provisional') {
+          status = 'provisional';
+        } else if (row.cert?.status === 'certified' || row.status === 'certified') {
+          status = 'certified';
+        }
+      }
       if (status === 'certified') unitsCertified += 1;
       else if (status === 'provisional') unitsProvisional += 1;
-      return status === u.status ? u : { ...u, status };
+      const completedTasks = Math.max(u.completedTasks, unitCompleted.get(u.unitId) ?? 0);
+      return status === u.status && completedTasks === u.completedTasks
+        ? u
+        : { ...u, status, completedTasks };
     });
 
+    const cost = ledger.getCostSummary();
+    const useLedgerCost = cost.invocations > snapshot.invocations || cost.costUsd > snapshot.costUsd;
+    const invocations = useLedgerCost ? cost.invocations : snapshot.invocations;
+    const inputTokens = useLedgerCost ? cost.inputTokens : snapshot.inputTokens;
+    const cachedTokens = useLedgerCost ? cost.cachedTokens : snapshot.cachedTokens;
+    const outputTokens = useLedgerCost ? cost.outputTokens : snapshot.outputTokens;
+    const costUsd = useLedgerCost
+      ? Math.round(cost.costUsd * 1_000_000) / 1_000_000
+      : snapshot.costUsd;
+    const cacheHitRate = useLedgerCost
+      ? inputTokens > 0
+        ? Math.round((cachedTokens / inputTokens) * 10_000) / 10_000
+        : 0
+      : snapshot.cacheHitRate;
+
+    const updatedAt = maxIsoTimestamp(
+      maxIsoTimestamp(snapshot.updatedAt, meta?.updatedAt),
+      flow?.updatedAt,
+    );
+    const computedWall = Date.parse(updatedAt) - Date.parse(snapshot.startedAt);
+    const wallTimeMs = Number.isFinite(computedWall)
+      ? Math.max(snapshot.wallTimeMs, computedWall)
+      : snapshot.wallTimeMs;
+
     return {
-      ...snapshot,
-      safePoints,
-      units,
-      unitsCertified,
-      unitsProvisional,
+      snapshot: {
+        ...snapshot,
+        updatedAt,
+        wallTimeMs,
+        invocations,
+        inputTokens,
+        cachedTokens,
+        outputTokens,
+        cacheHitRate,
+        costUsd,
+        tasksCompleted,
+        tasksFailed,
+        tasksRunning,
+        safePoints,
+        units,
+        tasks,
+        unitsCertified,
+        unitsProvisional,
+      },
+      ledgerCtx: {
+        ...(meta !== undefined ? { meta } : {}),
+        ...(flow !== undefined ? { flow } : {}),
+      },
     };
   } catch {
-    return snapshot;
+    return { snapshot, ledgerCtx: {} };
   } finally {
     ledger.close();
   }
@@ -450,6 +726,7 @@ function buildSnapshotFromPlanObject(
   return {
     ...base,
     runId: 'plan-preview',
+    runStatus: 'plan-preview',
     currentStage: hasTasks ? 2 : 1,
     stageLabel: hasTasks
       ? 'Plan Preview — Frozen Task DAG (Ready to Start)'
@@ -498,15 +775,20 @@ async function readOptionalProposal(stateDir: string): Promise<PlanPreviewFile |
 export async function loadSnapshotFromStateDir(
   stateDir: string,
   fallbackProjectName = 'migration',
+  options: LoadSnapshotOptions = {},
 ): Promise<ProgressSnapshot | undefined> {
   const resolvedDir = resolve(stateDir);
-  const plan = await readOptionalFrozenPlan(resolvedDir);
+  const [plan, lock] = await Promise.all([
+    readOptionalFrozenPlan(resolvedDir),
+    inspectRunLock(join(resolvedDir, 'run.lock'), options),
+  ]);
   const progressJsonPath = join(resolvedDir, 'progress.json');
   const dbPath = join(resolvedDir, 'run.db');
 
   if (await fileExists(progressJsonPath)) {
     try {
       const raw = await readJson<ProgressSnapshot>(progressJsonPath);
+      const baselineUpdatedAt = raw.updatedAt;
       let normalized = normalizeSnapshotWithPlan(raw, plan);
       if (normalized.units.length === 0 && normalized.tasks.length === 0) {
         const previewSource = plan ?? (await readOptionalProposal(resolvedDir));
@@ -524,9 +806,10 @@ export async function loadSnapshotFromStateDir(
         }
       }
       if (await fileExists(dbPath)) {
-        return enrichSnapshotFromLedger(normalized, dbPath);
+        const enriched = enrichSnapshotFromLedger(normalized, dbPath);
+        return reconcileRunLiveness(enriched.snapshot, lock, enriched.ledgerCtx, baselineUpdatedAt);
       }
-      return normalized;
+      return reconcileRunLiveness(normalized, lock, {}, baselineUpdatedAt);
     } catch {
       // Transient partial read during atomic rename — fall through to retry/ledger
     }
@@ -536,14 +819,15 @@ export async function loadSnapshotFromStateDir(
     try {
       const fromDb = synthesizeSnapshotFromLedger(dbPath, fallbackProjectName, plan);
       if (fromDb) {
-        if (fromDb.units.length === 0 && fromDb.tasks.length === 0) {
+        let snap = fromDb.snapshot;
+        if (snap.units.length === 0 && snap.tasks.length === 0) {
           const proposal = await readOptionalProposal(resolvedDir);
           if (proposal) {
             const preview = buildSnapshotFromPlanObject(proposal, fallbackProjectName);
-            return { ...fromDb, units: preview.units, unitsTotal: preview.unitsTotal };
+            snap = { ...snap, units: preview.units, unitsTotal: preview.unitsTotal };
           }
         }
-        return fromDb;
+        return reconcileRunLiveness(snap, lock, fromDb.ledgerCtx, fromDb.baselineUpdatedAt);
       }
     } catch {
       // Fall through to plan preview files
@@ -551,11 +835,27 @@ export async function loadSnapshotFromStateDir(
   }
 
   if (plan) {
-    return buildSnapshotFromPlanObject(plan, fallbackProjectName);
+    const preview = buildSnapshotFromPlanObject(plan, fallbackProjectName);
+    return reconcileRunLiveness(preview, lock, {}, preview.updatedAt);
   }
   const proposal = await readOptionalProposal(resolvedDir);
   if (proposal) {
-    return buildSnapshotFromPlanObject(proposal, fallbackProjectName);
+    const preview = buildSnapshotFromPlanObject(proposal, fallbackProjectName);
+    return reconcileRunLiveness(preview, lock, {}, preview.updatedAt);
+  }
+
+  if (lock.state === 'active') {
+    const starting = createWaitingSnapshot(lock.metadata.projectName ?? fallbackProjectName);
+    return reconcileRunLiveness(
+      {
+        ...starting,
+        runId: lock.metadata.runId ?? 'starting',
+        stageLabel: 'Stage 0: Index & Baseline',
+      },
+      lock,
+      {},
+      starting.updatedAt,
+    );
   }
 
   return undefined;
@@ -765,7 +1065,13 @@ export class MigrationVisualizerServer {
       if (this.fsWatcher || !existsSync(dir)) return;
       try {
         this.fsWatcher = watch(dir, (_eventType, filename) => {
-          if (!filename || filename === 'progress.json' || filename === 'run.db' || filename === 'run.db-wal') {
+          if (
+            !filename
+            || filename === 'progress.json'
+            || filename === 'run.db'
+            || filename === 'run.db-wal'
+            || filename === 'run.lock'
+          ) {
             void this.refreshFromDisk();
           }
         });

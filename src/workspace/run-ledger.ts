@@ -418,8 +418,13 @@ export class RunLedger {
   private closed = false;
   private txDepth = 0;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { readonly readOnly?: boolean }) {
     this.dbPath = dbPath;
+    if (options?.readOnly) {
+      this.db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      return;
+    }
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -1404,6 +1409,18 @@ export class RunLedger {
       snapshot: parseJson<unknown>(str(row['snapshot_json'])),
       updatedAt: str(row['updated_at']),
     };
+  }
+
+  listFlowSnapshots(): FlowSnapshotRow[] {
+    const rows = this.db
+      .prepare('SELECT flow_id, generation, snapshot_json, updated_at FROM flow_snapshots ORDER BY updated_at DESC')
+      .all() as RawRow[];
+    return rows.map((row) => ({
+      flowId: str(row['flow_id']),
+      generation: num(row['generation']),
+      snapshot: parseJson<unknown>(str(row['snapshot_json'])),
+      updatedAt: str(row['updated_at']),
+    }));
   }
 
   listInvocations(): InvocationLedgerRow[] {

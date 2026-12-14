@@ -332,10 +332,35 @@ export class AamfRuntime {
         signal: opts.signal,
       });
       if (result.status !== 'completed') {
+        const message =
+          result.error?.message
+          ?? `Migration flow "${flow.id}" ended with status "${result.status}"`;
+        const isCancelled = opts.signal?.aborted || result.status === 'cancelled';
+        try {
+          resources.ledger.updateRunStatus(
+            resources.ctx.getGeneration(),
+            isCancelled ? 'cancelled' : 'failed',
+          );
+        } catch {
+          // Best-effort status update; never mask the flow failure
+        }
+        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
+        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
         throw new Error(
           `Migration flow "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
         );
       }
+
+      const isFullyCompleted =
+        !opts.until
+        || resources.ledger.getSafePoint('final') !== undefined
+        || resources.ledger.getRunMeta()?.status === 'completed';
+      if (isFullyCompleted) {
+        resources.ctx.progress.setRunStatus('completed');
+      } else {
+        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
+      }
+      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
 
       return {
         runId,
@@ -347,6 +372,23 @@ export class AamfRuntime {
         stage3: resources.ctx.stage3,
         stage4: resources.ctx.stage4,
       };
+    } catch (err) {
+      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
+      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
+        const message = err instanceof Error ? err.message : String(err);
+        const isCancelled = Boolean(opts.signal?.aborted);
+        try {
+          resources.ledger.updateRunStatus(
+            resources.ctx.getGeneration(),
+            isCancelled ? 'cancelled' : 'failed',
+          );
+        } catch {
+          // Best-effort status update
+        }
+        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
+        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
+      }
+      throw err;
     } finally {
       await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
@@ -420,6 +462,8 @@ export class AamfRuntime {
       await this.hydratePersistedState(resources.ctx, {
         ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
       });
+      resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
+      resources.ctx.progress.setRunStatus('running');
 
       // If previous run stopped early at --until unit:<id> or --until verified,
       // allow Stage 3 / Stage 4 to continue completing remaining units / finalization.
@@ -437,9 +481,15 @@ export class AamfRuntime {
           if (!resources.ledger.getSafePoint('final')) {
             updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage4}`));
           }
-          if (updatedIds.length !== snap.completedExecutionIds.length) {
+          const needsStatusReset = snap.status !== 'running';
+          if (updatedIds.length !== snap.completedExecutionIds.length || needsStatusReset) {
+            const { error: _staleError, ...restSnap } = snap as FlowCheckpointSnapshot<PipelineContext> & {
+              error?: unknown;
+            };
             resources.ledger.saveFlowSnapshot(resources.ctx.getGeneration(), this.recipe.id, {
-              ...snap,
+              ...restSnap,
+              status: 'running',
+              updatedAt: new Date().toISOString(),
               completedExecutionIds: updatedIds,
             });
           }
@@ -458,10 +508,35 @@ export class AamfRuntime {
         signal: opts.signal,
       });
       if (result.status !== 'completed') {
+        const message =
+          result.error?.message
+          ?? `Resumed migration flow "${flow.id}" ended with status "${result.status}"`;
+        const isCancelled = opts.signal?.aborted || result.status === 'cancelled';
+        try {
+          resources.ledger.updateRunStatus(
+            resources.ctx.getGeneration(),
+            isCancelled ? 'cancelled' : 'failed',
+          );
+        } catch {
+          // Best-effort status update; never mask the flow failure
+        }
+        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
+        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
         throw new Error(
           `Resumed migration flow "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
         );
       }
+
+      const isFullyCompleted =
+        !opts.until
+        || resources.ledger.getSafePoint('final') !== undefined
+        || resources.ledger.getRunMeta()?.status === 'completed';
+      if (isFullyCompleted) {
+        resources.ctx.progress.setRunStatus('completed');
+      } else {
+        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
+      }
+      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
 
       return {
         runId,
@@ -473,6 +548,23 @@ export class AamfRuntime {
         stage3: resources.ctx.stage3,
         stage4: resources.ctx.stage4,
       };
+    } catch (err) {
+      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
+      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
+        const message = err instanceof Error ? err.message : String(err);
+        const isCancelled = Boolean(opts.signal?.aborted);
+        try {
+          resources.ledger.updateRunStatus(
+            resources.ctx.getGeneration(),
+            isCancelled ? 'cancelled' : 'failed',
+          );
+        } catch {
+          // Best-effort status update
+        }
+        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
+        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
+      }
+      throw err;
     } finally {
       await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);

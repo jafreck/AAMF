@@ -25,7 +25,7 @@ import {
   type UnitGraphNode,
 } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
-import type { ProgressSnapshot } from './progress.js';
+import type { ProgressSnapshot, RunProcessStatus } from './progress.js';
 
 export interface VisualizerRenderOptions {
   /** SSE endpoint path for live updates (omitted for static offline snapshots). */
@@ -104,7 +104,96 @@ function renderSvgDefs(prefix: string): string {
   return `<defs>${markers}</defs>`;
 }
 
-function renderEdgesSvg(edges: readonly GraphEdge[], prefix: string): string {
+function resolveRunStatus(snapshot: ProgressSnapshot): RunProcessStatus {
+  if (snapshot.runStatus) return snapshot.runStatus;
+  if (snapshot.runId === 'waiting') return 'waiting';
+  if (snapshot.runId === 'plan-preview') return 'plan-preview';
+  if (snapshot.safePoints.some((sp) => sp.name === 'final')) return 'completed';
+  return 'running';
+}
+
+function getRunStatusPresentation(
+  status: RunProcessStatus,
+  runPid?: number,
+): {
+  readonly pillClass: string;
+  readonly icon: string;
+  readonly label: string;
+  readonly titlePrefix: string;
+  readonly showBanner: boolean;
+  readonly bannerClass: string;
+  readonly bannerHeadline: string;
+} {
+  switch (status) {
+    case 'running':
+      return {
+        pillClass: 'pill-run-running',
+        icon: '●',
+        label: runPid !== undefined ? `RUNNING · PID ${runPid}` : 'RUNNING',
+        titlePrefix: '',
+        showBanner: false,
+        bannerClass: '',
+        bannerHeadline: '',
+      };
+    case 'completed':
+      return {
+        pillClass: 'pill-run-completed',
+        icon: '✓',
+        label: 'COMPLETED',
+        titlePrefix: '[DONE] ',
+        showBanner: true,
+        bannerClass: 'run-banner-completed',
+        bannerHeadline: '✓ Migration completed',
+      };
+    case 'failed':
+      return {
+        pillClass: 'pill-run-failed',
+        icon: '✕',
+        label: 'EXITED · FAILED',
+        titlePrefix: '[FAILED] ',
+        showBanner: true,
+        bannerClass: 'run-banner-failed',
+        bannerHeadline: '✕ Migration exited with failure',
+      };
+    case 'stopped':
+      return {
+        pillClass: 'pill-run-stopped',
+        icon: '■',
+        label: 'EXITED',
+        titlePrefix: '[EXITED] ',
+        showBanner: true,
+        bannerClass: 'run-banner-stopped',
+        bannerHeadline: '■ Migration process exited',
+      };
+    case 'plan-preview':
+      return {
+        pillClass: 'pill-run-preview',
+        icon: '◎',
+        label: 'PLAN PREVIEW',
+        titlePrefix: '',
+        showBanner: false,
+        bannerClass: '',
+        bannerHeadline: '',
+      };
+    case 'waiting':
+    default:
+      return {
+        pillClass: 'pill-run-waiting',
+        icon: '○',
+        label: 'WAITING',
+        titlePrefix: '',
+        showBanner: false,
+        bannerClass: '',
+        bannerHeadline: '',
+      };
+  }
+}
+
+function renderEdgesSvg(
+  edges: readonly GraphEdge[],
+  prefix: string,
+  animateActive = true,
+): string {
   return edges
     .map((edge) => {
       const color = EDGE_COLORS[edge.state];
@@ -114,7 +203,7 @@ function renderEdgesSvg(edges: readonly GraphEdge[], prefix: string): string {
           : edge.state === 'blocked'
             ? ' stroke-dasharray="4 4"'
             : '';
-      const cls = edge.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
+      const cls = animateActive && edge.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
       return (
         `<path class="${cls}" data-edge-from="${escapeHtml(edge.from)}" data-edge-to="${escapeHtml(edge.to)}" `
         + `data-edge-state="${edge.state}" d="${edge.path}" fill="none" stroke="${color}" `
@@ -125,7 +214,7 @@ function renderEdgesSvg(edges: readonly GraphEdge[], prefix: string): string {
     .join('\n');
 }
 
-function renderTaskNodeSvg(node: TaskGraphNode): string {
+function renderTaskNodeSvg(node: TaskGraphNode, animateActive = true): string {
   const style = TASK_STATE_STYLES[node.state];
   const title = escapeHtml(truncateText(node.name, 19));
   const idSub = escapeHtml(truncateText(node.taskId, 26));
@@ -134,7 +223,7 @@ function renderTaskNodeSvg(node: TaskGraphNode): string {
   if (node.estimatedLines !== undefined) metaParts.push(`~${node.estimatedLines}L`);
   if (node.difficulty !== undefined) metaParts.push(node.difficulty);
   const metaLine = metaParts.join(' · ');
-  const pulseClass = node.state === 'running' ? ' dag-node-running' : '';
+  const pulseClass = animateActive && node.state === 'running' ? ' dag-node-running' : '';
   const dashedStroke = node.state === 'blocked' ? ' stroke-dasharray="5 3"' : '';
 
   return [
@@ -150,14 +239,14 @@ function renderTaskNodeSvg(node: TaskGraphNode): string {
   ].join('\n');
 }
 
-function renderUnitNodeSvg(node: UnitGraphNode): string {
+function renderUnitNodeSvg(node: UnitGraphNode, animateActive = true): string {
   const style = UNIT_STATE_STYLES[node.state];
   const title = escapeHtml(truncateText(node.name, 18));
   const sub = escapeHtml(truncateText(node.targetPath ?? node.unitId, 28));
   const pct = node.totalTasks > 0 ? Math.round((node.completedTasks / node.totalTasks) * 100) : 0;
   const barWidth = node.width - 30;
   const fillWidth = Math.round((barWidth * pct) / 100);
-  const pulseClass = node.state === 'in-progress' ? ' dag-node-running' : '';
+  const pulseClass = animateActive && node.state === 'in-progress' ? ' dag-node-running' : '';
 
   const modeTag = node.executionMode === 'wide-unit' ? 'wide' : 'serial';
 
@@ -182,17 +271,18 @@ function renderUnitNodeSvg(node: UnitGraphNode): string {
 export function renderGraphSvg(
   layout: TaskGraphLayout | UnitGraphLayout,
   mode: 'tasks' | 'units',
+  animateActive = true,
 ): string {
   const prefix = `aamf-${mode}`;
   const nodesSvg =
     mode === 'tasks'
-      ? (layout as TaskGraphLayout).nodes.map(renderTaskNodeSvg).join('\n')
-      : (layout as UnitGraphLayout).nodes.map(renderUnitNodeSvg).join('\n');
+      ? (layout as TaskGraphLayout).nodes.map((n) => renderTaskNodeSvg(n, animateActive)).join('\n')
+      : (layout as UnitGraphLayout).nodes.map((n) => renderUnitNodeSvg(n, animateActive)).join('\n');
 
   return [
     `<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}" role="img" aria-label="Migration ${mode} dependency graph flowing left to right">`,
     renderSvgDefs(prefix),
-    `<g class="dag-edges">${renderEdgesSvg(layout.edges, prefix)}</g>`,
+    `<g class="dag-edges">${renderEdgesSvg(layout.edges, prefix, animateActive)}</g>`,
     `<g class="dag-nodes">${nodesSvg}</g>`,
     '</svg>',
   ].join('\n');
@@ -218,15 +308,28 @@ function renderLegendHtml(
     .join('');
 }
 
-function renderStagesStrip(currentStage: number): string {
+function renderStagesStrip(currentStage: number, runStatus: RunProcessStatus = 'running'): string {
   return PIPELINE_STAGES.map((st, idx) => {
-    const cls =
-      st.stage < currentStage
-        ? 'stage-step stage-done'
-        : st.stage === currentStage
-          ? 'stage-step stage-active'
-          : 'stage-step stage-pending';
-    const icon = st.stage < currentStage ? '✓' : st.stage === currentStage ? '●' : `${st.stage}`;
+    let cls: string;
+    let icon: string;
+    if (st.stage < currentStage || (runStatus === 'completed' && st.stage <= currentStage)) {
+      cls = 'stage-step stage-done';
+      icon = '✓';
+    } else if (st.stage === currentStage) {
+      if (runStatus === 'failed') {
+        cls = 'stage-step stage-failed';
+        icon = '✕';
+      } else if (runStatus === 'stopped') {
+        cls = 'stage-step stage-stopped';
+        icon = '■';
+      } else {
+        cls = 'stage-step stage-active';
+        icon = '●';
+      }
+    } else {
+      cls = 'stage-step stage-pending';
+      icon = `${st.stage}`;
+    }
     const arrow = idx < PIPELINE_STAGES.length - 1 ? '<span class="stage-arrow" aria-hidden="true">→</span>' : '';
     return (
       `<div class="${cls}" data-stage="${st.stage}">`
@@ -266,13 +369,17 @@ export function renderMigrationVisualizerHtml(
       : 0;
   const cachePct = (snapshot.cacheHitRate * 100).toFixed(1);
   const liveMode = Boolean(options.liveEndpoint);
+  const runStatus = resolveRunStatus(snapshot);
+  const runMeta = getRunStatusPresentation(runStatus, snapshot.runPid);
+  const isRunActive = runStatus === 'running';
+  const showLiveDot = liveMode && (runStatus === 'running' || runStatus === 'waiting');
   const initialMode: 'tasks' | 'units' =
     taskLayout.nodes.length === 0 && unitLayout.nodes.length > 0 ? 'units' : 'tasks';
   const initialSvg =
     initialMode === 'units'
-      ? renderGraphSvg(unitLayout, 'units')
+      ? renderGraphSvg(unitLayout, 'units', isRunActive)
       : taskLayout.nodes.length > 0
-        ? renderGraphSvg(taskLayout, 'tasks')
+        ? renderGraphSvg(taskLayout, 'tasks', isRunActive)
         : `<div class="empty-graph"><h3>Waiting for Migration Plan</h3><p>${escapeHtml(snapshot.stageLabel)} — the left-to-right plan and task graph will appear automatically as soon as Stage 1 proposes units or Stage 2 freezes the executable plan.</p></div>`;
 
   const unitOptions = snapshot.units
@@ -305,7 +412,7 @@ export function renderMigrationVisualizerHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AAMF Migration Visualizer — ${escapeHtml(snapshot.projectName)}</title>
+  <title>${escapeHtml(runMeta.titlePrefix)}AAMF Migration Visualizer — ${escapeHtml(snapshot.projectName)}</title>
   <style>
     :root {
       color-scheme: dark;
@@ -354,8 +461,50 @@ export function renderMigrationVisualizerHtml(
     }
     .pill-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; }
     .pill-live { background: #064e3b; border-color: #10b981; color: #d1fae5; }
+    .pill-watching { background: #1e293b; border-color: #475569; color: #94a3b8; }
     .pill-reconnecting { background: #78350f; border-color: #f59e0b; color: #fef3c7; }
     .pill-static { background: #1e293b; border-color: #475569; color: #cbd5e1; }
+    .pill-run-running { background: #064e3b; border-color: #10b981; color: #d1fae5; }
+    .pill-run-completed { background: #065f46; border-color: #34d399; color: #ecfdf5; }
+    .pill-run-failed { background: #7f1d1d; border-color: #ef4444; color: #fee2e2; }
+    .pill-run-stopped { background: #78350f; border-color: #f59e0b; color: #fef3c7; }
+    .pill-run-waiting { background: #1e293b; border-color: #475569; color: #cbd5e1; }
+    .pill-run-preview { background: #164e63; border-color: #22d3ee; color: #cffafe; }
+    .run-status-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 20px;
+      font-size: 13px;
+      border-bottom: 1px solid var(--border);
+    }
+    .run-status-banner.visible { display: flex; }
+    .run-status-banner.run-banner-failed {
+      background: #2f1014;
+      border-bottom-color: #dc2626;
+      color: #fecaca;
+    }
+    .run-status-banner.run-banner-stopped {
+      background: #2b1d0b;
+      border-bottom-color: #d97706;
+      color: #fde68a;
+    }
+    .run-status-banner.run-banner-completed {
+      background: #07271f;
+      border-bottom-color: #10b981;
+      color: #d1fae5;
+    }
+    .run-banner-main { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+    .run-banner-headline { font-weight: 700; white-space: nowrap; }
+    .run-banner-reason {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      opacity: 0.95;
+      word-break: break-word;
+    }
+    .run-banner-time { font-size: 11.5px; opacity: 0.8; white-space: nowrap; }
     .live-dot {
       width: 8px; height: 8px; border-radius: 50%; background: #34d399;
       box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.7);
@@ -386,6 +535,8 @@ export function renderMigrationVisualizerHtml(
     }
     .stage-step.stage-done { border-color: #065f46; background: #07271f; }
     .stage-step.stage-active { border-color: #3b82f6; background: #0d2240; box-shadow: 0 0 0 1px rgba(59,130,246,0.35); }
+    .stage-step.stage-failed { border-color: #ef4444; background: #381216; box-shadow: 0 0 0 1px rgba(239,68,68,0.35); }
+    .stage-step.stage-stopped { border-color: #f59e0b; background: #33220a; box-shadow: 0 0 0 1px rgba(245,158,11,0.35); }
     .stage-dot {
       width: 20px; height: 20px; border-radius: 50%;
       display: inline-flex; align-items: center; justify-content: center;
@@ -394,6 +545,8 @@ export function renderMigrationVisualizerHtml(
     }
     .stage-done .stage-dot { background: #065f46; color: #d1fae5; }
     .stage-active .stage-dot { background: #2563eb; color: #eff6ff; }
+    .stage-failed .stage-dot { background: #b91c1c; color: #fee2e2; }
+    .stage-stopped .stage-dot { background: #b45309; color: #fef3c7; }
     .stage-meta { display: flex; flex-direction: column; line-height: 1.2; }
     .stage-meta strong { font-size: 11px; color: #e2e8f0; }
     .stage-meta span { font-size: 11px; color: var(--muted); }
@@ -649,8 +802,11 @@ export function renderMigrationVisualizerHtml(
       <h1 id="project-name">${escapeHtml(snapshot.projectName)}</h1>
       <span class="pill pill-mono" id="run-id">run: ${escapeHtml(snapshot.runId)}</span>
       <span class="pill" id="stage-label">${escapeHtml(snapshot.stageLabel)}</span>
-      <span class="pill ${liveMode ? 'pill-live' : 'pill-static'}" id="connection-pill">
-        ${liveMode ? '<span class="live-dot" id="live-dot"></span><span id="connection-text">LIVE</span>' : '<span id="connection-text">STATIC SNAPSHOT</span>'}
+      <span class="pill ${runMeta.pillClass}" id="run-status-pill" data-run-status="${escapeHtml(runStatus)}">
+        ${isRunActive ? '<span class="live-dot" id="run-status-dot"></span>' : `<span id="run-status-icon">${runMeta.icon}</span>`}<span id="run-status-text">${escapeHtml(runMeta.label)}</span>
+      </span>
+      <span class="pill ${liveMode ? (showLiveDot ? 'pill-live' : 'pill-watching') : 'pill-static'}" id="connection-pill">
+        ${showLiveDot ? '<span class="live-dot" id="live-dot"></span>' : ''}<span id="connection-text">${liveMode ? 'LIVE' : 'STATIC SNAPSHOT'}</span>
       </span>
     </div>
     <div class="header-meta">
@@ -660,8 +816,16 @@ export function renderMigrationVisualizerHtml(
     </div>
   </header>
 
+  <section class="run-status-banner${runMeta.showBanner ? ` visible ${runMeta.bannerClass}` : ''}" id="run-status-banner" role="status" aria-live="polite">
+    <div class="run-banner-main">
+      <span class="run-banner-headline" id="run-banner-headline">${escapeHtml(runMeta.bannerHeadline)}</span>
+      <span class="run-banner-reason" id="run-banner-reason">${escapeHtml(snapshot.runStatusReason ?? '')}</span>
+    </div>
+    <span class="run-banner-time" id="run-banner-time">${runMeta.showBanner ? `Last activity: ${escapeHtml(snapshot.updatedAt)}` : ''}</span>
+  </section>
+
   <section class="stages-strip" id="stages-strip" aria-label="Migration pipeline stages">
-    ${renderStagesStrip(snapshot.currentStage)}
+    ${renderStagesStrip(snapshot.currentStage, runStatus)}
   </section>
 
   <section class="kpi-grid" aria-label="Migration telemetry">
@@ -778,6 +942,82 @@ export function renderMigrationVisualizerHtml(
     let panX = 0;
     let panY = 0;
     let hasFittedOnce = false;
+    let connectionState = CONFIG.liveEndpoint ? 'live' : 'static';
+
+    function resolveClientRunStatus(s) {
+      if (s && s.runStatus) return s.runStatus;
+      if (s && s.runId === 'waiting') return 'waiting';
+      if (s && s.runId === 'plan-preview') return 'plan-preview';
+      if (s && Array.isArray(s.safePoints) && s.safePoints.some((sp) => sp.name === 'final')) return 'completed';
+      return 'running';
+    }
+
+    function clientRunMeta(status, runPid) {
+      if (status === 'running') {
+        return {
+          pillClass: 'pill-run-running',
+          icon: '●',
+          label: runPid !== undefined && runPid !== null ? 'RUNNING · PID ' + runPid : 'RUNNING',
+          titlePrefix: '',
+          showBanner: false,
+          bannerClass: '',
+          bannerHeadline: '',
+        };
+      }
+      if (status === 'completed') {
+        return {
+          pillClass: 'pill-run-completed',
+          icon: '✓',
+          label: 'COMPLETED',
+          titlePrefix: '[DONE] ',
+          showBanner: true,
+          bannerClass: 'run-banner-completed',
+          bannerHeadline: '✓ Migration completed',
+        };
+      }
+      if (status === 'failed') {
+        return {
+          pillClass: 'pill-run-failed',
+          icon: '✕',
+          label: 'EXITED · FAILED',
+          titlePrefix: '[FAILED] ',
+          showBanner: true,
+          bannerClass: 'run-banner-failed',
+          bannerHeadline: '✕ Migration exited with failure',
+        };
+      }
+      if (status === 'stopped') {
+        return {
+          pillClass: 'pill-run-stopped',
+          icon: '■',
+          label: 'EXITED',
+          titlePrefix: '[EXITED] ',
+          showBanner: true,
+          bannerClass: 'run-banner-stopped',
+          bannerHeadline: '■ Migration process exited',
+        };
+      }
+      if (status === 'plan-preview') {
+        return {
+          pillClass: 'pill-run-preview',
+          icon: '◎',
+          label: 'PLAN PREVIEW',
+          titlePrefix: '',
+          showBanner: false,
+          bannerClass: '',
+          bannerHeadline: '',
+        };
+      }
+      return {
+        pillClass: 'pill-run-waiting',
+        icon: '○',
+        label: 'WAITING',
+        titlePrefix: '',
+        showBanner: false,
+        bannerClass: '',
+        bannerHeadline: '',
+      };
+    }
 
     const $ = (id) => document.getElementById(id);
     const canvasWrap = $('canvas-wrap');
@@ -928,11 +1168,12 @@ export function renderMigrationVisualizerHtml(
       const markers = Object.entries(CONFIG.edgeColors).map(([st, col]) =>
         '<marker id="' + prefix + '-arrow-' + st + '" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="' + col + '" /></marker>'
       ).join('');
+      const isRunActive = resolveClientRunStatus(current.snapshot) === 'running';
       const edges = layout.edges.map((e) => {
         const col = CONFIG.edgeColors[e.state] || '#475569';
         const dash = e.state === 'active' ? ' stroke-dasharray="6 4"' : e.state === 'blocked' ? ' stroke-dasharray="4 4"' : '';
         const hiddenCls = hideTransitive && e.transitive ? ' dag-edge-hidden' : '';
-        const cls = (e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge') + hiddenCls;
+        const cls = (isRunActive && e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge') + hiddenCls;
         return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-state="' + e.state + '" data-transitive="' + (e.transitive ? '1' : '0') + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + (e.state === 'active' ? '2.2' : '1.75') + '"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
       }).join('');
       const styles = activeStyles();
@@ -942,7 +1183,7 @@ export function renderMigrationVisualizerHtml(
           const meta = [trunc(n.unitId, 16)];
           if (n.estimatedLines !== undefined) meta.push('~' + n.estimatedLines + 'L');
           if (n.difficulty !== undefined) meta.push(n.difficulty);
-          const pulse = n.state === 'running' ? ' dag-node-running' : '';
+          const pulse = isRunActive && n.state === 'running' ? ' dag-node-running' : '';
           const dash = n.state === 'blocked' ? ' stroke-dasharray="5 3"' : '';
           return '<g class="dag-node' + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
             + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + st.fill + '" stroke="' + st.stroke + '" stroke-width="1.6"' + dash + ' />'
@@ -957,7 +1198,7 @@ export function renderMigrationVisualizerHtml(
         const pct = n.totalTasks > 0 ? Math.round((n.completedTasks / n.totalTasks) * 100) : 0;
         const barW = n.width - 30;
         const fillW = Math.round((barW * pct) / 100);
-        const pulse = n.state === 'in-progress' ? ' dag-node-running' : '';
+        const pulse = isRunActive && n.state === 'in-progress' ? ' dag-node-running' : '';
         return '<g class="dag-node' + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
           + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + st.fill + '" stroke="' + st.stroke + '" stroke-width="1.6" />'
           + '<rect x="0" y="0" width="6" height="' + n.height + '" rx="3" fill="' + st.accent + '" />'
@@ -1068,6 +1309,9 @@ export function renderMigrationVisualizerHtml(
             stopNodeDetailPoll();
             return;
           }
+          if (resolveClientRunStatus(current.snapshot) !== 'running') {
+            return;
+          }
           const node = activeLayout().nodes.find((n) => n.id === forId);
           const hasLiveInv = Boolean(nodeDetail && nodeDetail.invocations && nodeDetail.invocations.some((i) => i.status === 'running'));
           if (hasLiveInv || (node && (node.state === 'running' || node.state === 'in-progress'))) {
@@ -1109,7 +1353,8 @@ export function renderMigrationVisualizerHtml(
       const detail = nodeDetail && nodeDetail.nodeId === node.id && nodeDetail.mode === mode ? nodeDetail : null;
       const invCount = detail ? detail.invocations.length : 0;
       const gateCount = detail ? detail.gates.length + detail.attempts.length : 0;
-      const hasLiveInv = Boolean(detail && detail.invocations.some((i) => i.status === 'running'));
+      const runIsLive = resolveClientRunStatus(current.snapshot) === 'running';
+      const hasLiveInv = Boolean(runIsLive && detail && detail.invocations.some((i) => i.status === 'running'));
 
       const headerHtml = '<div>'
         + '<h3 class="detail-title">' + esc(node.name) + '</h3>'
@@ -1342,22 +1587,56 @@ export function renderMigrationVisualizerHtml(
 
     function renderAll(isFirst) {
       const s = current.snapshot;
+      const runStatus = resolveClientRunStatus(s);
+      const rm = clientRunMeta(runStatus, s.runPid);
+
+      document.title = rm.titlePrefix + 'AAMF Migration Visualizer — ' + s.projectName;
       $('project-name').textContent = s.projectName;
       $('run-id').textContent = 'run: ' + s.runId;
       $('stage-label').textContent = s.stageLabel;
       $('wall-time').textContent = 'Wall time: ' + fmtDuration(s.wallTimeMs);
       $('updated-at').textContent = 'Updated: ' + s.updatedAt;
 
+      const statusPill = $('run-status-pill');
+      if (statusPill) {
+        statusPill.className = 'pill ' + rm.pillClass;
+        statusPill.setAttribute('data-run-status', runStatus);
+        statusPill.innerHTML =
+          (runStatus === 'running' ? '<span class="live-dot" id="run-status-dot"></span>' : '<span id="run-status-icon">' + rm.icon + '</span>')
+          + '<span id="run-status-text">' + esc(rm.label) + '</span>';
+      }
+
+      const banner = $('run-status-banner');
+      if (banner) {
+        banner.className = 'run-status-banner' + (rm.showBanner ? ' visible ' + rm.bannerClass : '');
+        const headEl = $('run-banner-headline');
+        const reasonEl = $('run-banner-reason');
+        const timeEl = $('run-banner-time');
+        if (headEl) headEl.textContent = rm.bannerHeadline;
+        if (reasonEl) reasonEl.textContent = s.runStatusReason || '';
+        if (timeEl) timeEl.textContent = rm.showBanner ? 'Last activity: ' + s.updatedAt : '';
+      }
+
+      setConnectionStatus(connectionState);
+
       $('stages-strip').querySelectorAll('.stage-step').forEach((el) => {
         const st = Number(el.getAttribute('data-stage'));
-        el.classList.remove('stage-done', 'stage-active', 'stage-pending');
+        el.classList.remove('stage-done', 'stage-active', 'stage-failed', 'stage-stopped', 'stage-pending');
         const dot = el.querySelector('.stage-dot');
-        if (st < s.currentStage) {
+        if (st < s.currentStage || (runStatus === 'completed' && st <= s.currentStage)) {
           el.classList.add('stage-done');
           if (dot) dot.textContent = '✓';
         } else if (st === s.currentStage) {
-          el.classList.add('stage-active');
-          if (dot) dot.textContent = '●';
+          if (runStatus === 'failed') {
+            el.classList.add('stage-failed');
+            if (dot) dot.textContent = '✕';
+          } else if (runStatus === 'stopped') {
+            el.classList.add('stage-stopped');
+            if (dot) dot.textContent = '■';
+          } else {
+            el.classList.add('stage-active');
+            if (dot) dot.textContent = '●';
+          }
         } else {
           el.classList.add('stage-pending');
           if (dot) dot.textContent = String(st);
@@ -1552,19 +1831,23 @@ export function renderMigrationVisualizerHtml(
     }, { passive: false });
 
     function setConnectionStatus(status) {
+      connectionState = status;
       const pill = $('connection-pill');
-      const text = $('connection-text');
-      if (!pill || !text) return;
-      pill.classList.remove('pill-live', 'pill-reconnecting', 'pill-static');
+      if (!pill) return;
+      const runStatus = resolveClientRunStatus(current.snapshot);
+      pill.classList.remove('pill-live', 'pill-watching', 'pill-reconnecting', 'pill-static');
       if (status === 'live') {
-        pill.classList.add('pill-live');
-        text.textContent = 'LIVE';
+        const activeWatch = runStatus === 'running' || runStatus === 'waiting';
+        pill.classList.add(activeWatch ? 'pill-live' : 'pill-watching');
+        pill.innerHTML =
+          (activeWatch ? '<span class="live-dot" id="live-dot"></span>' : '')
+          + '<span id="connection-text">LIVE</span>';
       } else if (status === 'reconnecting') {
         pill.classList.add('pill-reconnecting');
-        text.textContent = 'RECONNECTING…';
+        pill.innerHTML = '<span id="connection-text">RECONNECTING…</span>';
       } else {
         pill.classList.add('pill-static');
-        text.textContent = 'STATIC SNAPSHOT';
+        pill.innerHTML = '<span id="connection-text">STATIC SNAPSHOT</span>';
       }
     }
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { get as httpGet, request as httpRequest } from 'node:http';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -22,7 +22,7 @@ import {
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
-import { RunLedger } from '../../src/workspace/index.js';
+import { RunLedger, RunLock, inspectRunLock } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'visualizer');
 const createdDirs: string[] = [];
@@ -110,11 +110,19 @@ function httpRequestText(
 
 function openSseClient(url: string): {
   readonly waitForEvents: (count: number, timeoutMs?: number) => Promise<string[]>;
+  readonly waitForSnapshot: (
+    predicate: (snap: ProgressSnapshot) => boolean,
+    timeoutMs?: number,
+  ) => Promise<ProgressSnapshot>;
   readonly close: () => void;
 } {
   const events: string[] = [];
   let buffer = '';
   const waiters: Array<{ count: number; resolve: (ev: string[]) => void }> = [];
+  const matchWaiters: Array<{
+    predicate: (snap: ProgressSnapshot) => boolean;
+    resolve: (snap: ProgressSnapshot) => void;
+  }> = [];
 
   const req = httpGet(url, (res) => {
     res.setEncoding('utf-8');
@@ -128,12 +136,24 @@ function openSseClient(url: string): {
           .split('\n')
           .find((l) => l.startsWith('data: '));
         if (dataLine) {
-          events.push(dataLine.slice('data: '.length));
+          const raw = dataLine.slice('data: '.length);
+          events.push(raw);
           for (let i = waiters.length - 1; i >= 0; i -= 1) {
             if (events.length >= waiters[i]!.count) {
               const w = waiters.splice(i, 1)[0]!;
               w.resolve([...events]);
             }
+          }
+          try {
+            const parsed = JSON.parse(raw) as { snapshot: ProgressSnapshot };
+            for (let i = matchWaiters.length - 1; i >= 0; i -= 1) {
+              if (matchWaiters[i]!.predicate(parsed.snapshot)) {
+                const w = matchWaiters.splice(i, 1)[0]!;
+                w.resolve(parsed.snapshot);
+              }
+            }
+          } catch {
+            // Ignore malformed JSON frames
           }
         }
         idx = buffer.indexOf('\n\n');
@@ -153,6 +173,31 @@ function openSseClient(url: string): {
           resolve: (list) => {
             clearTimeout(timer);
             resolvePromise(list);
+          },
+        });
+      });
+    },
+    waitForSnapshot(
+      predicate: (snap: ProgressSnapshot) => boolean,
+      timeoutMs = 5000,
+    ): Promise<ProgressSnapshot> {
+      for (const raw of events) {
+        try {
+          const parsed = JSON.parse(raw) as { snapshot: ProgressSnapshot };
+          if (predicate(parsed.snapshot)) return Promise.resolve(parsed.snapshot);
+        } catch {
+          // Ignore
+        }
+      }
+      return new Promise((resolvePromise, rejectPromise) => {
+        const timer = setTimeout(() => {
+          rejectPromise(new Error(`Timed out waiting for matching SSE snapshot (received ${events.length} events)`));
+        }, timeoutMs);
+        matchWaiters.push({
+          predicate,
+          resolve: (snap) => {
+            clearTimeout(timer);
+            resolvePromise(snap);
           },
         });
       });
@@ -339,15 +384,28 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       ledger.close();
     }
 
-    const fromLedger = await loadSnapshotFromStateDir(ledgerDir, 'ledger-proj');
-    expect(fromLedger).toBeDefined();
-    expect(fromLedger!.runId).toBe('run-ledger-1');
-    expect(fromLedger!.currentStage).toBe(3);
-    expect(fromLedger!.tasksCompleted).toBe(1);
-    expect(fromLedger!.tasksRunning).toBe(1);
-    expect(fromLedger!.unitsCertified).toBe(1);
-    expect(fromLedger!.cacheHitRate).toBe(0.5);
-    expect(fromLedger!.tasks.find((t) => t.taskId === 't2')?.dependsOn).toEqual(['t1']);
+    // Hold an active run.lock to simulate a live migration process
+    const activeLock = new RunLock({
+      lockPath: join(ledgerDir, 'run.lock'),
+      projectName: 'ledger-proj',
+      runId: 'run-ledger-1',
+    });
+    await activeLock.acquire();
+    try {
+      const fromLedger = await loadSnapshotFromStateDir(ledgerDir, 'ledger-proj');
+      expect(fromLedger).toBeDefined();
+      expect(fromLedger!.runId).toBe('run-ledger-1');
+      expect(fromLedger!.runStatus).toBe('running');
+      expect(fromLedger!.runPid).toBe(process.pid);
+      expect(fromLedger!.currentStage).toBe(3);
+      expect(fromLedger!.tasksCompleted).toBe(1);
+      expect(fromLedger!.tasksRunning).toBe(1);
+      expect(fromLedger!.unitsCertified).toBe(1);
+      expect(fromLedger!.cacheHitRate).toBe(0.5);
+      expect(fromLedger!.tasks.find((t) => t.taskId === 't2')?.dependsOn).toEqual(['t1']);
+    } finally {
+      await activeLock.release();
+    }
 
     // Verify additional ledger statuses (provisional, failed, final safe point)
     const ledger2 = new RunLedger(join(ledgerDir, 'run.db'));
@@ -553,10 +611,17 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     const addr = await server.start();
 
     const sse = openSseClient(`${addr.url}/api/events`);
+    const watchLock = new RunLock({
+      lockPath: join(stateDir, 'run.lock'),
+      projectName: 'watched-proj',
+      runId: 'run-watched-1',
+    });
     try {
       const initial = await sse.waitForEvents(1);
       expect(JSON.parse(initial[0]!).snapshot.runId).toBe('waiting');
+      expect(JSON.parse(initial[0]!).snapshot.runStatus).toBe('waiting');
 
+      await watchLock.acquire();
       const reporter = new ProgressReporter({
         projectName: 'watched-proj',
         runId: 'run-watched-1',
@@ -566,17 +631,23 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       reporter.onTaskStarted('t1', 'core');
       await reporter.writeSnapshot(stateDir);
 
-      const updated = await sse.waitForEvents(2);
-      const parsed = JSON.parse(updated[1]!) as { snapshot: ProgressSnapshot };
-      expect(parsed.snapshot.runId).toBe('run-watched-1');
-      expect(parsed.snapshot.tasksRunning).toBe(1);
+      const runningSnap = await sse.waitForSnapshot(
+        (s) => s.runId === 'run-watched-1' && s.tasksRunning === 1,
+      );
+      expect(runningSnap.runStatus).toBe('running');
+      expect(runningSnap.runPid).toBe(process.pid);
 
       reporter.onTaskCompleted('t1', 'core');
       await reporter.writeSnapshot(stateDir);
 
-      const completed = await sse.waitForEvents(3);
-      const parsedDone = JSON.parse(completed[2]!) as { snapshot: ProgressSnapshot };
-      expect(parsedDone.snapshot.tasksCompleted).toBe(1);
+      const doneSnap = await sse.waitForSnapshot((s) => s.tasksCompleted === 1);
+      expect(doneSnap.tasksCompleted).toBe(1);
+
+      // Releasing run.lock immediately broadcasts exited status with activeWorkers=0
+      await watchLock.release();
+      const exitedSnap = await sse.waitForSnapshot((s) => s.runStatus === 'stopped');
+      expect(exitedSnap.activeWorkers).toBe(0);
+      expect(exitedSnap.runPid).toBeUndefined();
 
       // Node detail and activity log endpoints serve read-only JSON
       const detailRes = await httpRequestText(`${addr.url}/api/node/tasks/t1`);
@@ -590,6 +661,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       expect(logsRes.status).toBe(200);
       expect(JSON.parse(logsRes.body)).toMatchObject({ logs: [] });
     } finally {
+      await watchLock.release().catch(() => undefined);
       sse.close();
     }
   });
@@ -639,5 +711,356 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(payload.taskLayout.edges).toHaveLength(1);
     const nodeRes = await httpRequestText(`${addr.url}/api/node/tasks/t1`);
     expect(nodeRes.status).toBe(200);
+  });
+
+  it('reconciles exited, failed, crashed, completed, and resumed run liveness accurately', async () => {
+    const dir = await makeTempDir('liveness');
+    const plan = makePlan();
+    await mkdir(join(dir, 'plan'), { recursive: true });
+    await writeJson(join(dir, 'plan', 'frozen-plan.json'), plan);
+
+    // 1. inspectRunLock covers missing, corrupt, stale, active, and remote-host locks
+    const lockPath = join(dir, 'run.lock');
+    expect(await inspectRunLock(lockPath)).toEqual({ state: 'missing' });
+
+    await writeFile(lockPath, '{not-json', 'utf-8');
+    expect(await inspectRunLock(lockPath)).toEqual({ state: 'corrupt' });
+
+    await writeJson(lockPath, {
+      version: 1,
+      projectName: 'liveness-proj',
+      runId: 'run-live-check',
+      pid: 999999,
+      hostname: 'test-host',
+      acquiredAt: '2026-12-13T00:00:00.000Z',
+    });
+    expect(
+      await inspectRunLock(lockPath, { hostname: 'test-host', isPidAlive: () => false }),
+    ).toMatchObject({ state: 'stale' });
+    expect(
+      await inspectRunLock(lockPath, { hostname: 'test-host', isPidAlive: () => true }),
+    ).toMatchObject({ state: 'active' });
+    expect(
+      await inspectRunLock(lockPath, { hostname: 'other-host', isPidAlive: () => false }),
+    ).toMatchObject({ state: 'active' });
+    await rm(lockPath, { force: true });
+
+    // 2. Exited with deterministic failure while progress.json is stale (exact sqlite-to-rust case)
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-exited-fail',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.upsertUnit(0, { unitId: 'core', targetPath: 'crates/core', status: 'certified' });
+      ledger.upsertUnit(0, { unitId: 'app', targetPath: 'crates/app', status: 'blocked' });
+      ledger.upsertTask(0, {
+        taskId: 't1',
+        unitId: 'core',
+        ownedPaths: ['crates/core/src/types.rs'],
+        dependsOn: [],
+        status: 'integrated',
+        integratedCommit: 'a'.repeat(40),
+      });
+      ledger.recordInvocation({
+        id: 'inv-fail-1',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 't2',
+        unitId: 'app',
+        model: 'gpt-6.2-sol',
+        attempt: 1,
+        inputTokens: 4000,
+        cachedTokens: 3000,
+        outputTokens: 500,
+        costUsd: 1.25,
+        durationMs: 2000,
+        transportRetries: 0,
+        status: 'ok',
+      });
+      ledger.saveFlowSnapshot(0, 'aamf-migration', {
+        flowId: 'aamf-migration',
+        status: 'failed',
+        error: 'Unit "app" blocked on deterministic gate failure: unit-lint:app',
+        startedAt: '2026-12-13T00:00:00.000Z',
+        updatedAt: '2026-12-13T01:09:09.000Z',
+        completedExecutionIds: [],
+        outputs: {},
+        executionOutputs: {},
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // Stale progress.json written before unit-lint failed: still says in-progress, activeWorkers=1, t2=running
+    await writeJson(join(dir, 'progress.json'), {
+      ...createWaitingSnapshot('liveness-proj', () => Date.parse('2026-12-13T00:21:00.000Z')),
+      runId: 'run-exited-fail',
+      runStatus: 'running',
+      currentStage: 3,
+      stageLabel: 'Stage 3: Unit-Scoped DAG Build & Certification',
+      activeWorkers: 1,
+      tasksTotal: 2,
+      tasksCompleted: 1,
+      tasksFailed: 0,
+      tasksRunning: 1,
+      unitsTotal: 2,
+      unitsCertified: 1,
+      unitsProvisional: 0,
+      invocations: 0,
+      costUsd: 0,
+      units: [
+        { unitId: 'core', name: 'Core Library', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 },
+        { unitId: 'app', name: 'App Binary', dependsOn: ['core'], status: 'in-progress', totalTasks: 1, completedTasks: 0 },
+      ],
+      tasks: [
+        { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'integrated' },
+        { taskId: 't2', unitId: 'app', name: 'CLI Main', dependsOn: ['t1'], status: 'running' },
+      ],
+    });
+
+    const failedSnap = await loadSnapshotFromStateDir(dir, 'liveness-proj');
+    expect(failedSnap).toBeDefined();
+    expect(failedSnap!.runStatus).toBe('failed');
+    expect(failedSnap!.runStatusReason).toContain('Unit "app" blocked on deterministic gate failure');
+    expect(failedSnap!.activeWorkers).toBe(0);
+    expect(failedSnap!.tasksRunning).toBe(0);
+    expect(failedSnap!.tasks.find((t) => t.taskId === 't2')?.status).toBe('pending');
+    expect(failedSnap!.units.find((u) => u.unitId === 'app')?.status).toBe('failed');
+    expect(failedSnap!.invocations).toBe(1);
+    expect(failedSnap!.costUsd).toBe(1.25);
+
+    // HTML renders prominent EXITED · FAILED pill, banner, [FAILED] title, stage-failed, and no pulsing nodes
+    const failedHtml = renderMigrationVisualizerHtml(failedSnap!, {
+      liveEndpoint: '/api/events',
+      pollEndpoint: '/api/snapshot',
+    });
+    expect(failedHtml).toContain('[FAILED] AAMF Migration Visualizer — liveness-proj');
+    expect(failedHtml).toContain('EXITED · FAILED');
+    expect(failedHtml).toContain('run-banner-failed');
+    expect(failedHtml).toContain('Unit &quot;app&quot; blocked on deterministic gate failure');
+    expect(failedHtml).toContain('stage-failed');
+    expect(failedHtml).not.toContain('class="dag-node dag-node-running"');
+    expect(renderGraphSvg(computeTaskGraphLayout(failedSnap!), 'tasks', false)).not.toContain('dag-node-running');
+    const failedScript = failedHtml.match(/<script>([\s\S]*?)<\/script>/);
+    expect(() => new Script(failedScript![1]!)).not.toThrow();
+
+    // 3. Active run.lock overrides stale failed/completed flow_snapshots (exact resumed run / coreclr case)
+    const liveLock = new RunLock({
+      lockPath,
+      projectName: 'liveness-proj',
+      runId: 'run-exited-fail',
+    });
+    await liveLock.acquire();
+    try {
+      const resumedSnap = await loadSnapshotFromStateDir(dir, 'liveness-proj');
+      expect(resumedSnap!.runStatus).toBe('running');
+      expect(resumedSnap!.runPid).toBe(process.pid);
+      expect(resumedSnap!.runStatusReason).toBeUndefined();
+      expect(resumedSnap!.activeWorkers).toBe(1);
+      expect(resumedSnap!.tasksRunning).toBe(1);
+    } finally {
+      await liveLock.release();
+    }
+
+    // 4. Stale run.lock (SIGKILL crash) overrides an older completed flow_snapshot from --until
+    const crashDir = await makeTempDir('liveness-crash');
+    const crashLedger = new RunLedger(join(crashDir, 'run.db'));
+    try {
+      crashLedger.initRun({
+        runId: 'run-crash-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      crashLedger.saveFlowSnapshot(0, 'aamf-migration', {
+        flowId: 'aamf-migration',
+        status: 'completed',
+        updatedAt: '2026-12-13T09:00:00.000Z',
+        completedExecutionIds: [],
+        outputs: {},
+        executionOutputs: {},
+      });
+    } finally {
+      crashLedger.close();
+    }
+    await writeJson(join(crashDir, 'progress.json'), {
+      ...createWaitingSnapshot('crash-proj', () => Date.parse('2026-12-13T18:00:00.000Z')),
+      runId: 'run-crash-1',
+      runStatus: 'running',
+      currentStage: 3,
+      activeWorkers: 4,
+      tasksRunning: 2,
+      tasks: [
+        { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'running' },
+      ],
+    });
+    await writeJson(join(crashDir, 'run.lock'), {
+      version: 1,
+      projectName: 'crash-proj',
+      runId: 'run-crash-1',
+      pid: 424242,
+      hostname: 'crash-host',
+      acquiredAt: '2026-12-13T17:00:00.000Z',
+    });
+
+    const crashedSnap = await loadSnapshotFromStateDir(crashDir, 'crash-proj', {
+      hostname: 'crash-host',
+      isPidAlive: () => false,
+    });
+    expect(crashedSnap!.runStatus).toBe('stopped');
+    expect(crashedSnap!.runStatusReason).toContain('PID 424242');
+    expect(crashedSnap!.runStatusReason).toContain('stale run.lock');
+    expect(crashedSnap!.activeWorkers).toBe(0);
+    expect(crashedSnap!.tasksRunning).toBe(0);
+
+    const stoppedHtml = renderMigrationVisualizerHtml(crashedSnap!);
+    expect(stoppedHtml).toContain('[EXITED] AAMF Migration Visualizer — crash-proj');
+    expect(stoppedHtml).toContain('run-banner-stopped');
+    expect(stoppedHtml).toContain('stage-stopped');
+
+    // 5. Clean completed run renders COMPLETED and marks stages done
+    const doneDir = await makeTempDir('liveness-done');
+    const doneLedger = new RunLedger(join(doneDir, 'run.db'));
+    try {
+      doneLedger.initRun({
+        runId: 'run-done-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'completed',
+        generation: 0,
+      });
+      doneLedger.recordSafePoint(0, {
+        name: 'final',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-13T20:00:00.000Z',
+      });
+    } finally {
+      doneLedger.close();
+    }
+    const doneSnap = await loadSnapshotFromStateDir(doneDir, 'done-proj');
+    expect(doneSnap!.runStatus).toBe('completed');
+    const doneHtml = renderMigrationVisualizerHtml(doneSnap!);
+    expect(doneHtml).toContain('[DONE] AAMF Migration Visualizer — done-proj');
+    expect(doneHtml).toContain('run-banner-completed');
+
+    // 6. Active run.lock in an otherwise empty stateDir surfaces early Stage 0 running status
+    const startingDir = await makeTempDir('liveness-starting');
+    const startingLock = new RunLock({
+      lockPath: join(startingDir, 'run.lock'),
+      projectName: 'starting-proj',
+      runId: 'run-start-1',
+    });
+    await startingLock.acquire();
+    try {
+      const startSnap = await loadSnapshotFromStateDir(startingDir, 'starting-proj');
+      expect(startSnap?.runStatus).toBe('running');
+      expect(startSnap?.runPid).toBe(process.pid);
+      const startHtml = renderMigrationVisualizerHtml(startSnap!, { liveEndpoint: '/api/events' });
+      expect(startHtml).toContain(`RUNNING · PID ${process.pid}`);
+    } finally {
+      await startingLock.release();
+    }
+
+    // 7. Cancelled flow, boundary-stopped flow, object error flow, and task-level failure derivation
+    const edgeDir = await makeTempDir('liveness-edges');
+    const edgeLedger = new RunLedger(join(edgeDir, 'run.db'));
+    try {
+      edgeLedger.initRun({
+        runId: 'run-edge-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      edgeLedger.saveFlowSnapshot(0, 'aamf-migration', {
+        flowId: 'aamf-migration',
+        status: 'cancelled',
+        updatedAt: '2026-12-14T02:00:00.000Z',
+      });
+    } finally {
+      edgeLedger.close();
+    }
+    const cancelledSnap = await loadSnapshotFromStateDir(edgeDir, 'edge-proj');
+    expect(cancelledSnap?.runStatus).toBe('stopped');
+    expect(cancelledSnap?.runStatusReason).toContain('cancelled');
+
+    const edgeLedger2 = new RunLedger(join(edgeDir, 'run.db'));
+    try {
+      edgeLedger2.saveFlowSnapshot(0, 'aamf-migration', {
+        flowId: 'aamf-migration',
+        status: 'completed',
+        updatedAt: '2026-12-14T02:05:00.000Z',
+      });
+    } finally {
+      edgeLedger2.close();
+    }
+    const boundarySnap = await loadSnapshotFromStateDir(edgeDir, 'edge-proj');
+    expect(boundarySnap?.runStatus).toBe('stopped');
+    expect(boundarySnap?.runStatusReason).toContain('stage boundary');
+
+    const edgeLedger3 = new RunLedger(join(edgeDir, 'run.db'));
+    try {
+      edgeLedger3.saveFlowSnapshot(0, 'aamf-migration', {
+        flowId: 'aamf-migration',
+        status: 'failed',
+        error: { message: 'structured flow failure' },
+        updatedAt: '2026-12-14T02:10:00.000Z',
+      });
+    } finally {
+      edgeLedger3.close();
+    }
+    const objErrSnap = await loadSnapshotFromStateDir(edgeDir, 'edge-proj');
+    expect(objErrSnap?.runStatus).toBe('failed');
+    expect(objErrSnap?.runStatusReason).toBe('structured flow failure');
+
+    // ProgressReporter.setRunStatus clears active workers/running tasks and renders status in Markdown
+    const termReporter = new ProgressReporter({
+      projectName: 'term-proj',
+      runId: 'run-term-1',
+    });
+    termReporter.setPlanSummary(plan);
+    termReporter.onTaskStarted('t1', 'core');
+    expect(termReporter.getSnapshot().activeWorkers).toBe(1);
+    termReporter.setRunStatus('failed', 'gate error');
+    const termSnap = termReporter.getSnapshot();
+    expect(termSnap.runStatus).toBe('failed');
+    expect(termSnap.runStatusReason).toBe('gate error');
+    expect(termSnap.activeWorkers).toBe(0);
+    expect(termSnap.tasksRunning).toBe(0);
+    expect(termReporter.renderMarkdown()).toContain('**Run Status**: failed — gate error');
+
+    // Failed task in progress.json with no lock derives task failure reason
+    const taskFailDir = await makeTempDir('liveness-task-fail');
+    await writeJson(join(taskFailDir, 'progress.json'), {
+      ...createWaitingSnapshot('task-fail-proj'),
+      runId: 'run-task-fail',
+      runStatus: 'running',
+      tasksTotal: 1,
+      tasksFailed: 1,
+      tasks: [
+        { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'failed', lastError: 'compile err' },
+      ],
+    });
+    const taskFailSnap = await loadSnapshotFromStateDir(taskFailDir, 'task-fail-proj');
+    expect(taskFailSnap?.runStatus).toBe('failed');
+    expect(taskFailSnap?.runStatusReason).toContain('compile err');
+
+    // Plan preview renders PLAN PREVIEW pill cleanly
+    const previewHtml = renderMigrationVisualizerHtml({
+      ...createWaitingSnapshot('prev-proj'),
+      runId: 'plan-preview',
+      runStatus: 'plan-preview',
+    });
+    expect(previewHtml).toContain('PLAN PREVIEW');
   });
 });

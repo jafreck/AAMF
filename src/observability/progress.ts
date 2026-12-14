@@ -38,6 +38,13 @@ const STAGE_LABELS: Readonly<Record<number, string>> = {
 
 export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
 export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'provisional' | 'failed';
+export type RunProcessStatus =
+  | 'waiting'
+  | 'plan-preview'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'stopped';
 
 export interface TaskProgressEntry {
   readonly taskId: string;
@@ -69,6 +76,9 @@ export interface SafePointSummary {
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
+  readonly runStatus?: RunProcessStatus;
+  readonly runStatusReason?: string;
+  readonly runPid?: number;
   readonly currentStage: number;
   readonly stageLabel: string;
   readonly startedAt: string;
@@ -140,6 +150,8 @@ export class ProgressReporter {
 
   private currentStage = 0;
   private stageLabel = 'Stage 0: Index & Baseline';
+  private runStatus: RunProcessStatus = 'running';
+  private runStatusReason?: string;
   private activeWorkers = 0;
   private effectiveParallelWidth = 0;
   private serializationRatio = 0;
@@ -303,6 +315,20 @@ export class ProgressReporter {
   setStage(stage: number, label: string): void {
     this.currentStage = stage;
     this.stageLabel = label;
+    this.emit();
+  }
+
+  setRunStatus(status: RunProcessStatus, reason?: string): void {
+    this.runStatus = status;
+    this.runStatusReason = reason;
+    if (status === 'completed' || status === 'failed' || status === 'stopped') {
+      this.activeWorkers = 0;
+      for (const [taskId, entry] of this.taskStatuses.entries()) {
+        if (entry.status === 'running') {
+          this.taskStatuses.set(taskId, { ...entry, status: 'pending' });
+        }
+      }
+    }
     this.emit();
   }
 
@@ -529,6 +555,8 @@ export class ProgressReporter {
     return {
       projectName: this.projectName,
       runId: this.runId,
+      runStatus: this.runStatus,
+      ...(this.runStatusReason !== undefined ? { runStatusReason: this.runStatusReason } : {}),
       currentStage: this.currentStage,
       stageLabel: this.stageLabel,
       startedAt: this.startedAtIso,
@@ -581,6 +609,9 @@ export class ProgressReporter {
       `# Migration Progress — ${s.projectName}`,
       '',
       `- **Run ID**: \`${s.runId}\``,
+      ...(s.runStatus !== undefined
+        ? [`- **Run Status**: ${s.runStatus}${s.runStatusReason ? ` — ${s.runStatusReason}` : ''}`]
+        : []),
       `- **Stage**: ${s.currentStage} (${s.stageLabel})`,
       `- **Updated**: ${s.updatedAt}`,
       `- **Wall Time**: ${(s.wallTimeMs / 1000).toFixed(1)}s`,
