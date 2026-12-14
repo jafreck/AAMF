@@ -16,6 +16,8 @@ import {
   UNIT_STATE_STYLES,
   computeTaskGraphLayout,
   computeUnitGraphLayout,
+  createEmptyTaskGraphLayout,
+  createEmptyUnitGraphLayout,
   type EdgeVisualState,
   type GraphEdge,
   type StateVisualStyle,
@@ -113,10 +115,7 @@ function resolveRunStatus(snapshot: ProgressSnapshot): RunProcessStatus {
   return 'running';
 }
 
-function getRunStatusPresentation(
-  status: RunProcessStatus,
-  runPid?: number,
-): {
+interface RunStatusPresentation {
   readonly pillClass: string;
   readonly icon: string;
   readonly label: string;
@@ -124,70 +123,70 @@ function getRunStatusPresentation(
   readonly showBanner: boolean;
   readonly bannerClass: string;
   readonly bannerHeadline: string;
-} {
-  switch (status) {
-    case 'running':
-      return {
-        pillClass: 'pill-run-running',
-        icon: '●',
-        label: runPid !== undefined ? `RUNNING · PID ${runPid}` : 'RUNNING',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
-    case 'completed':
-      return {
-        pillClass: 'pill-run-completed',
-        icon: '✓',
-        label: 'COMPLETED',
-        titlePrefix: '[DONE] ',
-        showBanner: true,
-        bannerClass: 'run-banner-completed',
-        bannerHeadline: '✓ Migration completed',
-      };
-    case 'failed':
-      return {
-        pillClass: 'pill-run-failed',
-        icon: '✕',
-        label: 'EXITED · FAILED',
-        titlePrefix: '[FAILED] ',
-        showBanner: true,
-        bannerClass: 'run-banner-failed',
-        bannerHeadline: '✕ Migration exited with failure',
-      };
-    case 'stopped':
-      return {
-        pillClass: 'pill-run-stopped',
-        icon: '■',
-        label: 'EXITED',
-        titlePrefix: '[EXITED] ',
-        showBanner: true,
-        bannerClass: 'run-banner-stopped',
-        bannerHeadline: '■ Migration process exited',
-      };
-    case 'plan-preview':
-      return {
-        pillClass: 'pill-run-preview',
-        icon: '◎',
-        label: 'PLAN PREVIEW',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
-    case 'waiting':
-    default:
-      return {
-        pillClass: 'pill-run-waiting',
-        icon: '○',
-        label: 'WAITING',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
-  }
+}
+
+const RUN_STATUS_META: Readonly<Record<RunProcessStatus, RunStatusPresentation>> = Object.freeze({
+  running: {
+    pillClass: 'pill-run-running',
+    icon: '●',
+    label: 'RUNNING',
+    titlePrefix: '',
+    showBanner: false,
+    bannerClass: '',
+    bannerHeadline: '',
+  },
+  completed: {
+    pillClass: 'pill-run-completed',
+    icon: '✓',
+    label: 'COMPLETED',
+    titlePrefix: '[DONE] ',
+    showBanner: true,
+    bannerClass: 'run-banner-completed',
+    bannerHeadline: '✓ Migration completed',
+  },
+  failed: {
+    pillClass: 'pill-run-failed',
+    icon: '✕',
+    label: 'EXITED · FAILED',
+    titlePrefix: '[FAILED] ',
+    showBanner: true,
+    bannerClass: 'run-banner-failed',
+    bannerHeadline: '✕ Migration exited with failure',
+  },
+  stopped: {
+    pillClass: 'pill-run-stopped',
+    icon: '■',
+    label: 'EXITED',
+    titlePrefix: '[EXITED] ',
+    showBanner: true,
+    bannerClass: 'run-banner-stopped',
+    bannerHeadline: '■ Migration process exited',
+  },
+  'plan-preview': {
+    pillClass: 'pill-run-preview',
+    icon: '◎',
+    label: 'PLAN PREVIEW',
+    titlePrefix: '',
+    showBanner: false,
+    bannerClass: '',
+    bannerHeadline: '',
+  },
+  waiting: {
+    pillClass: 'pill-run-waiting',
+    icon: '○',
+    label: 'WAITING',
+    titlePrefix: '',
+    showBanner: false,
+    bannerClass: '',
+    bannerHeadline: '',
+  },
+});
+
+function getRunStatusPresentation(status: RunProcessStatus, runPid?: number): RunStatusPresentation {
+  const base = RUN_STATUS_META[status] ?? RUN_STATUS_META.waiting;
+  return status === 'running' && runPid !== undefined
+    ? { ...base, label: `RUNNING · PID ${runPid}` }
+    : base;
 }
 
 function renderEdgesSvg(
@@ -204,10 +203,10 @@ function renderEdgesSvg(
           : edge.state === 'blocked'
             ? ' stroke-dasharray="4 4"'
             : '';
-      const isUnitEdge = edge.kind === 'unit';
-      const strokeW = isUnitEdge
-        ? (edge.state === 'active' ? '2.8' : '2.2')
-        : (edge.state === 'active' ? '2.1' : '1.6');
+      const strokeW =
+        edge.kind === 'unit'
+          ? (edge.state === 'active' ? '2.8' : '2.2')
+          : (edge.state === 'active' ? '2.1' : '1.6');
       const cls = animateActive && edge.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
       return (
         `<path class="${cls}" data-edge-from="${escapeHtml(edge.from)}" data-edge-to="${escapeHtml(edge.to)}" `
@@ -239,17 +238,51 @@ function renderUnitGroupSvg(group: UnitGroupBox): string {
   ].join('\n');
 }
 
+function renderNodeCardSvg(opts: {
+  readonly id: string;
+  readonly unitId: string;
+  readonly state: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly style: StateVisualStyle;
+  readonly badgeWidth: number;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly subtitleY: number;
+  readonly ariaName: string;
+  readonly extraClasses?: string;
+  readonly dashedStroke?: string;
+  readonly bodySvg: string;
+}): string {
+  const { style, width, height, badgeWidth } = opts;
+  const badgeX = width - badgeWidth - 10;
+  const badgeTextX = badgeX + badgeWidth / 2;
+  return [
+    `<g class="dag-node${opts.extraClasses ?? ''}" data-node-id="${escapeHtml(opts.id)}" data-unit-id="${escapeHtml(opts.unitId)}" data-state="${opts.state}" transform="translate(${opts.x},${opts.y})" role="button" tabindex="0" aria-label="${escapeHtml(opts.ariaName)} (${style.label})">`,
+    `  <rect class="dag-node-bg" x="0" y="0" width="${width}" height="${height}" rx="10" ry="10" fill="${style.fill}" stroke="${style.stroke}" stroke-width="1.6"${opts.dashedStroke ?? ''} />`,
+    `  <rect x="0" y="0" width="6" height="${height}" rx="3" fill="${style.accent}" />`,
+    `  <rect x="${badgeX}" y="9" width="${badgeWidth}" height="20" rx="10" fill="${style.badgeBg}" />`,
+    `  <text x="${badgeTextX}" y="22.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="${style.badgeText}">${style.symbol} ${escapeHtml(style.label)}</text>`,
+    `  <text x="15" y="24" font-size="12.5" font-weight="650" fill="#f8fafc">${escapeHtml(opts.title)}</text>`,
+    `  <text x="15" y="${opts.subtitleY}" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">${escapeHtml(opts.subtitle)}</text>`,
+    opts.bodySvg,
+    '</g>',
+  ].join('\n');
+}
+
 function renderTaskNodeSvg(node: TaskGraphNode, animateActive = true): string {
   const style = TASK_STATE_STYLES[node.state];
-  const title = escapeHtml(truncateText(node.name, 19));
-  const idSub = escapeHtml(truncateText(node.taskId, 26));
-  const metaParts: string[] = [];
-  if (node.taskKind === 'spine') metaParts.push('SPINE');
-  else if (node.taskKind === 'integrate') metaParts.push('INTEGRATE');
-  else metaParts.push(truncateText(node.unitId, 16));
+  const metaParts: string[] = [
+    node.taskKind === 'spine'
+      ? 'SPINE'
+      : node.taskKind === 'integrate'
+        ? 'INTEGRATE'
+        : truncateText(node.unitId, 16),
+  ];
   if (node.estimatedLines !== undefined) metaParts.push(`~${node.estimatedLines}L`);
   if (node.difficulty !== undefined) metaParts.push(node.difficulty);
-  const metaLine = escapeHtml(metaParts.join(' · '));
   const pulseClass = animateActive && node.state === 'running' ? ' dag-node-running' : '';
   const kindClass = node.taskKind && node.taskKind !== 'task' ? ` dag-node-${node.taskKind}` : '';
   const dashedStroke =
@@ -259,43 +292,54 @@ function renderTaskNodeSvg(node: TaskGraphNode, animateActive = true): string {
         ? ' stroke-dasharray="7 2.5"'
         : '';
 
-  return [
-    `<g class="dag-node${kindClass}${pulseClass}" data-node-id="${escapeHtml(node.id)}" data-unit-id="${escapeHtml(node.unitId)}" data-state="${node.state}" transform="translate(${node.x},${node.y})" role="button" tabindex="0" aria-label="${escapeHtml(node.taskId)} (${style.label})">`,
-    `  <rect class="dag-node-bg" x="0" y="0" width="${node.width}" height="${node.height}" rx="10" ry="10" fill="${style.fill}" stroke="${style.stroke}" stroke-width="1.6"${dashedStroke} />`,
-    `  <rect x="0" y="0" width="6" height="${node.height}" rx="3" fill="${style.accent}" />`,
-    `  <rect x="${node.width - 84}" y="9" width="74" height="20" rx="10" fill="${style.badgeBg}" />`,
-    `  <text x="${node.width - 47}" y="22.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="${style.badgeText}">${style.symbol} ${escapeHtml(style.label)}</text>`,
-    `  <text x="15" y="24" font-size="12.5" font-weight="650" fill="#f8fafc">${title}</text>`,
-    `  <text x="15" y="43" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">${idSub}</text>`,
-    `  <text x="15" y="61" font-size="10.5" fill="#cbd5e1">${metaLine}</text>`,
-    '</g>',
-  ].join('\n');
+  return renderNodeCardSvg({
+    id: node.id,
+    unitId: node.unitId,
+    state: node.state,
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    style,
+    badgeWidth: 74,
+    title: truncateText(node.name, 19),
+    subtitle: truncateText(node.taskId, 26),
+    subtitleY: 43,
+    ariaName: node.taskId,
+    extraClasses: `${kindClass}${pulseClass}`,
+    dashedStroke,
+    bodySvg: `  <text x="15" y="61" font-size="10.5" fill="#cbd5e1">${escapeHtml(metaParts.join(' · '))}</text>`,
+  });
 }
 
 function renderUnitNodeSvg(node: UnitGraphNode, animateActive = true): string {
   const style = UNIT_STATE_STYLES[node.state];
-  const title = escapeHtml(truncateText(node.name, 18));
-  const sub = escapeHtml(truncateText(node.targetPath ?? node.unitId, 28));
   const pct = node.totalTasks > 0 ? Math.round((node.completedTasks / node.totalTasks) * 100) : 0;
   const barWidth = node.width - 30;
   const fillWidth = Math.round((barWidth * pct) / 100);
-  const pulseClass = animateActive && node.state === 'in-progress' ? ' dag-node-running' : '';
-
   const modeTag = node.executionMode === 'wide-unit' ? 'wide' : 'serial';
 
-  return [
-    `<g class="dag-node${pulseClass}" data-node-id="${escapeHtml(node.id)}" data-unit-id="${escapeHtml(node.unitId)}" data-state="${node.state}" transform="translate(${node.x},${node.y})" role="button" tabindex="0" aria-label="${escapeHtml(node.unitId)} (${style.label})">`,
-    `  <rect class="dag-node-bg" x="0" y="0" width="${node.width}" height="${node.height}" rx="10" ry="10" fill="${style.fill}" stroke="${style.stroke}" stroke-width="1.6" />`,
-    `  <rect x="0" y="0" width="6" height="${node.height}" rx="3" fill="${style.accent}" />`,
-    `  <rect x="${node.width - 92}" y="9" width="82" height="20" rx="10" fill="${style.badgeBg}" />`,
-    `  <text x="${node.width - 51}" y="22.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="${style.badgeText}">${style.symbol} ${escapeHtml(style.label)}</text>`,
-    `  <text x="15" y="24" font-size="12.5" font-weight="650" fill="#f8fafc">${title}</text>`,
-    `  <text x="15" y="42" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">${sub}</text>`,
-    `  <rect x="15" y="54" width="${barWidth}" height="7" rx="3.5" fill="#0f172a" stroke="#334155" stroke-width="0.7" />`,
-    `  <rect x="15" y="54" width="${fillWidth}" height="7" rx="3.5" fill="${style.accent}" />`,
-    `  <text x="15" y="74" font-size="10.5" fill="#cbd5e1">${node.completedTasks}/${node.totalTasks} tasks (${pct}%) · ${modeTag}</text>`,
-    '</g>',
-  ].join('\n');
+  return renderNodeCardSvg({
+    id: node.id,
+    unitId: node.unitId,
+    state: node.state,
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    style,
+    badgeWidth: 82,
+    title: truncateText(node.name, 18),
+    subtitle: truncateText(node.targetPath ?? node.unitId, 28),
+    subtitleY: 42,
+    ariaName: node.unitId,
+    extraClasses: animateActive && node.state === 'in-progress' ? ' dag-node-running' : '',
+    bodySvg: [
+      `  <rect x="15" y="54" width="${barWidth}" height="7" rx="3.5" fill="#0f172a" stroke="#334155" stroke-width="0.7" />`,
+      `  <rect x="15" y="54" width="${fillWidth}" height="7" rx="3.5" fill="${style.accent}" />`,
+      `  <text x="15" y="74" font-size="10.5" fill="#cbd5e1">${node.completedTasks}/${node.totalTasks} tasks (${pct}%) · ${modeTag}</text>`,
+    ].join('\n'),
+  });
 }
 
 /**
@@ -380,6 +424,18 @@ function renderStagesStrip(currentStage: number, runStatus: RunProcessStatus = '
 }
 
 /**
+ * Create an initial empty `VisualizerPayload` for a snapshot before the first
+ * async ELK layout pass finishes.
+ */
+export function createEmptyVisualizerPayload(snapshot: ProgressSnapshot): VisualizerPayload {
+  return {
+    snapshot,
+    taskLayout: createEmptyTaskGraphLayout(),
+    unitLayout: createEmptyUnitGraphLayout(),
+  };
+}
+
+/**
  * Build the structured visualizer payload containing the snapshot and both
  * precomputed ELK left-to-right orthogonal layouts.
  */
@@ -437,6 +493,7 @@ export function renderVisualizerPayloadHtml(
     taskOrder: TASK_STATE_ORDER,
     unitOrder: UNIT_STATE_ORDER,
     edgeColors: EDGE_COLORS,
+    runStatusMeta: RUN_STATUS_META,
   });
 
   return `<!DOCTYPE html>
@@ -673,13 +730,7 @@ export function renderVisualizerPayloadHtml(
       display: grid;
       grid-template-columns: minmax(200px, 1fr) 6px var(--inspector-width);
     }
-    main.inspector-expanded {
-      --inspector-width: min(720px, 60vw);
-    }
-    body.resizing-inspector {
-      cursor: col-resize;
-      user-select: none;
-    }
+    body.resizing-inspector { cursor: col-resize; user-select: none; }
     .inspector-resizer {
       width: 6px;
       height: 100%;
@@ -700,17 +751,11 @@ export function renderVisualizerPayloadHtml(
       background: #475569;
       transition: background-color 0.15s ease;
     }
-    .inspector-resizer:hover,
-    .inspector-resizer.dragging {
-      background: #1d4ed8;
-    }
-    .inspector-resizer:hover::after,
-    .inspector-resizer.dragging::after {
-      background: #93c5fd;
-    }
+    .inspector-resizer:hover, .inspector-resizer.dragging { background: #1d4ed8; }
+    .inspector-resizer:hover::after, .inspector-resizer.dragging::after { background: #93c5fd; }
     @media (max-width: 780px) {
       html, body { height: auto; overflow: auto; }
-      main, main.inspector-expanded { grid-template-columns: 1fr; overflow: visible; flex: 1 0 auto; }
+      main { grid-template-columns: 1fr; overflow: visible; flex: 1 0 auto; }
       .inspector-resizer { display: none; }
       .canvas-wrap { min-height: 460px; }
       aside.inspector { border-left: none; border-top: 1px solid var(--border); height: auto; max-height: 70vh; }
@@ -884,43 +929,69 @@ export function renderVisualizerPayloadHtml(
     .log-lvl-error { color: #f87171; flex-shrink: 0; }
     .log-lvl-debug { color: #94a3b8; flex-shrink: 0; }
     .log-msg { color: #e2e8f0; word-break: break-word; }
+    .collapsible-section, .card-details { overflow: hidden; }
     .collapsible-section {
       border: 1px solid var(--border);
       border-radius: 9px;
       background: #0d1526;
-      overflow: hidden;
     }
-    .collapsible-section > summary {
+    .card-details {
+      background: var(--panel-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .collapsible-section > summary, .card-details > summary {
       list-style: none;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      user-select: none;
+    }
+    .collapsible-section > summary::-webkit-details-marker,
+    .card-details > summary::-webkit-details-marker { display: none; }
+    .collapsible-section > summary {
       padding: 10px 12px;
       background: #131e33;
       font-size: 12px;
       font-weight: 700;
       color: #e2e8f0;
-      user-select: none;
     }
-    .collapsible-section > summary::-webkit-details-marker { display: none; }
-    .collapsible-section-title {
+    .card-details > summary { padding: 9px 11px; }
+    .collapsible-section-title, .card-details-title {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+    }
+    .collapsible-section-title {
       text-transform: uppercase;
       letter-spacing: 0.05em;
       font-size: 11.5px;
     }
-    .collapsible-section-title::before {
+    .card-details-title {
+      min-width: 0;
+      overflow-wrap: anywhere;
+      line-height: 1.3;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .collapsible-section-title::before, .card-details-title::before {
       content: '▸';
       display: inline-block;
       color: var(--muted);
+      flex-shrink: 0;
       transition: transform 0.15s ease;
     }
-    .collapsible-section[open] > summary .collapsible-section-title::before { transform: rotate(90deg); }
-    .collapsible-section > summary > .card-meta { white-space: nowrap; flex-shrink: 0; }
+    .card-details-title::before { font-size: 10px; }
+    .collapsible-section[open] > summary .collapsible-section-title::before,
+    .card-details[open] > summary .card-details-title::before { transform: rotate(90deg); }
+    .collapsible-section > summary > .card-meta, .card-details-meta {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .card-details-meta { display: inline-flex; align-items: center; gap: 6px; }
     .collapsible-section-body {
       padding: 10px;
       display: flex;
@@ -928,56 +999,12 @@ export function renderVisualizerPayloadHtml(
       gap: 8px;
       border-top: 1px solid var(--border);
     }
-    .card-details {
-      background: var(--panel-2);
-      border: 1px solid var(--border-strong);
-      border-radius: 8px;
-      overflow: hidden;
-      font-size: 12px;
-    }
-    .card-details > summary {
-      list-style: none;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 9px 11px;
-      user-select: none;
-    }
-    .card-details > summary::-webkit-details-marker { display: none; }
-    .card-details-title {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      min-width: 0;
-      overflow-wrap: anywhere;
-      line-height: 1.3;
-      font-weight: 600;
-      color: #f8fafc;
-    }
-    .card-details-meta {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-      white-space: nowrap;
-    }
-    .card-details-title::before {
-      content: '▸';
-      color: var(--muted);
-      font-size: 10px;
-      flex-shrink: 0;
-      transition: transform 0.15s ease;
-    }
-    .card-details[open] > summary .card-details-title::before { transform: rotate(90deg); }
     .card-details-body {
-      padding: 0 11px 10px 11px;
+      padding: 9px 11px 10px 11px;
       display: flex;
       flex-direction: column;
       gap: 7px;
       border-top: 1px solid rgba(51, 65, 85, 0.55);
-      padding-top: 9px;
     }
     .card-meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .mini-badge {
@@ -1192,70 +1219,8 @@ export function renderVisualizerPayloadHtml(
     }
 
     function clientRunMeta(status, runPid) {
-      if (status === 'running') {
-        return {
-          pillClass: 'pill-run-running',
-          icon: '●',
-          label: runPid !== undefined && runPid !== null ? 'RUNNING · PID ' + runPid : 'RUNNING',
-          titlePrefix: '',
-          showBanner: false,
-          bannerClass: '',
-          bannerHeadline: '',
-        };
-      }
-      if (status === 'completed') {
-        return {
-          pillClass: 'pill-run-completed',
-          icon: '✓',
-          label: 'COMPLETED',
-          titlePrefix: '[DONE] ',
-          showBanner: true,
-          bannerClass: 'run-banner-completed',
-          bannerHeadline: '✓ Migration completed',
-        };
-      }
-      if (status === 'failed') {
-        return {
-          pillClass: 'pill-run-failed',
-          icon: '✕',
-          label: 'EXITED · FAILED',
-          titlePrefix: '[FAILED] ',
-          showBanner: true,
-          bannerClass: 'run-banner-failed',
-          bannerHeadline: '✕ Migration exited with failure',
-        };
-      }
-      if (status === 'stopped') {
-        return {
-          pillClass: 'pill-run-stopped',
-          icon: '■',
-          label: 'EXITED',
-          titlePrefix: '[EXITED] ',
-          showBanner: true,
-          bannerClass: 'run-banner-stopped',
-          bannerHeadline: '■ Migration process exited',
-        };
-      }
-      if (status === 'plan-preview') {
-        return {
-          pillClass: 'pill-run-preview',
-          icon: '◎',
-          label: 'PLAN PREVIEW',
-          titlePrefix: '',
-          showBanner: false,
-          bannerClass: '',
-          bannerHeadline: '',
-        };
-      }
-      return {
-        pillClass: 'pill-run-waiting',
-        icon: '○',
-        label: 'WAITING',
-        titlePrefix: '',
-        showBanner: false,
-        bannerClass: '',
-        bannerHeadline: '',
-      };
+      const base = CONFIG.runStatusMeta[status] || CONFIG.runStatusMeta.waiting;
+      return status === 'running' && runPid != null ? { ...base, label: 'RUNNING · PID ' + runPid } : base;
     }
 
     const $ = (id) => document.getElementById(id);
@@ -1397,6 +1362,70 @@ export function renderVisualizerPayloadHtml(
       return related;
     }
 
+    function renderGroupSvg(g) {
+      const ust = CONFIG.unitStyles[g.state] || CONFIG.unitStyles.pending;
+      const modeTag = g.executionMode === 'wide-unit' ? 'wide' : 'serial';
+      const maxChars = Math.max(18, Math.floor((g.width - 230) / 7.2));
+      const titleText = trunc(g.name + ' (' + g.unitId + ')', maxChars);
+      return '<g class="dag-group" data-group-unit="' + esc(g.unitId) + '" data-unit-state="' + g.state + '" transform="translate(' + g.x + ',' + g.y + ')">'
+        + '<rect class="dag-group-bg" x="0" y="0" width="' + g.width + '" height="' + g.height + '" rx="14" ry="14" fill="#0c1424" fill-opacity="0.82" stroke="' + ust.stroke + '" stroke-opacity="0.45" stroke-width="1.4" />'
+        + '<path d="M 14 0 H ' + (g.width - 14) + ' Q ' + g.width + ' 0 ' + g.width + ' 14 V ' + g.headerHeight + ' H 0 V 14 Q 0 0 14 0 Z" fill="' + ust.fill + '" fill-opacity="0.72" />'
+        + '<line x1="0" y1="' + g.headerHeight + '" x2="' + g.width + '" y2="' + g.headerHeight + '" stroke="' + ust.stroke + '" stroke-opacity="0.28" stroke-width="1" />'
+        + '<rect x="12" y="11" width="76" height="20" rx="10" fill="' + ust.badgeBg + '" />'
+        + '<text x="50" y="24.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + ust.badgeText + '">' + ust.symbol + ' ' + esc(ust.label) + '</text>'
+        + '<text x="98" y="25" font-size="12.5" font-weight="700" fill="#f1f5f9">' + esc(titleText) + '</text>'
+        + '<text x="' + (g.width - 14) + '" y="25" text-anchor="end" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(g.completedTasks + '/' + g.totalTasks + ' · ' + modeTag) + '</text>'
+        + '</g>';
+    }
+
+    function renderEdgeSvg(e, prefix, isRunActive) {
+      const col = CONFIG.edgeColors[e.state] || '#475569';
+      const dash = e.state === 'active' ? ' stroke-dasharray="6 4"' : e.state === 'blocked' ? ' stroke-dasharray="4 4"' : '';
+      const strokeW = e.kind === 'unit' ? (e.state === 'active' ? '2.8' : '2.2') : (e.state === 'active' ? '2.1' : '1.6');
+      const cls = isRunActive && e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
+      return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-kind="' + esc(e.kind || 'task') + '" data-edge-state="' + e.state + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
+    }
+
+    function renderNodeCardClient(n, st, badgeW, title, sub, subY, pulse, dash, bodySvg) {
+      const badgeX = n.width - badgeW - 10;
+      return '<g class="dag-node' + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
+        + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + st.fill + '" stroke="' + st.stroke + '" stroke-width="1.6"' + dash + ' />'
+        + '<rect x="0" y="0" width="6" height="' + n.height + '" rx="3" fill="' + st.accent + '" />'
+        + '<rect x="' + badgeX + '" y="9" width="' + badgeW + '" height="20" rx="10" fill="' + st.badgeBg + '" />'
+        + '<text x="' + (badgeX + badgeW / 2) + '" y="22.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + st.badgeText + '">' + st.symbol + ' ' + esc(st.label) + '</text>'
+        + '<text x="15" y="24" font-size="12.5" font-weight="650" fill="#f8fafc">' + esc(title) + '</text>'
+        + '<text x="15" y="' + subY + '" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(sub) + '</text>'
+        + bodySvg
+        + '</g>';
+    }
+
+    function renderNodeSvg(n, styles, isRunActive) {
+      const st = styles[n.state];
+      if (mode === 'tasks') {
+        const meta = [n.taskKind === 'spine' ? 'SPINE' : n.taskKind === 'integrate' ? 'INTEGRATE' : trunc(n.unitId, 16)];
+        if (n.estimatedLines !== undefined) meta.push('~' + n.estimatedLines + 'L');
+        if (n.difficulty !== undefined) meta.push(n.difficulty);
+        const pulse = isRunActive && n.state === 'running' ? ' dag-node-running' : '';
+        const dash = n.state === 'blocked'
+          ? ' stroke-dasharray="5 3"'
+          : (n.taskKind === 'spine' || n.taskKind === 'integrate') ? ' stroke-dasharray="7 2.5"' : '';
+        return renderNodeCardClient(
+          n, st, 74, trunc(n.name, 19), trunc(n.taskId, 26), 43, pulse, dash,
+          '<text x="15" y="61" font-size="10.5" fill="#cbd5e1">' + esc(meta.join(' · ')) + '</text>',
+        );
+      }
+      const pct = n.totalTasks > 0 ? Math.round((n.completedTasks / n.totalTasks) * 100) : 0;
+      const barW = n.width - 30;
+      const fillW = Math.round((barW * pct) / 100);
+      const pulse = isRunActive && n.state === 'in-progress' ? ' dag-node-running' : '';
+      return renderNodeCardClient(
+        n, st, 82, trunc(n.name, 18), trunc(n.targetPath || n.unitId, 28), 42, pulse, '',
+        '<rect x="15" y="54" width="' + barW + '" height="7" rx="3.5" fill="#0f172a" stroke="#334155" stroke-width="0.7" />'
+        + '<rect x="15" y="54" width="' + fillW + '" height="7" rx="3.5" fill="' + st.accent + '" />'
+        + '<text x="15" y="74" font-size="10.5" fill="#cbd5e1">' + n.completedTasks + '/' + n.totalTasks + ' tasks (' + pct + '%) · ' + (n.executionMode === 'wide-unit' ? 'wide' : 'serial') + '</text>',
+      );
+    }
+
     function renderSvgClient(layout) {
       if (!layout || layout.nodes.length === 0) {
         return '<div class="empty-graph"><h3>Waiting for ' + (mode === 'tasks' ? 'Task' : 'Unit') + ' DAG</h3><p>' + esc(current.snapshot.stageLabel) + ' — the left-to-right graph will appear automatically once Stage 2 freezes the plan.</p></div>';
@@ -1407,81 +1436,15 @@ export function renderVisualizerPayloadHtml(
       ).join('');
       const isRunActive = resolveClientRunStatus(current.snapshot) === 'running';
       const groups = (mode === 'tasks' && Array.isArray(layout.groups) && layout.groups.length > 0)
-        ? '<g class="dag-groups">' + layout.groups.map((g) => {
-            const ust = CONFIG.unitStyles[g.state] || CONFIG.unitStyles.pending;
-            const modeTag = g.executionMode === 'wide-unit' ? 'wide' : 'serial';
-            const maxChars = Math.max(18, Math.floor((g.width - 230) / 7.2));
-            const titleText = trunc(g.name + ' (' + g.unitId + ')', maxChars);
-            const rightMeta = g.completedTasks + '/' + g.totalTasks + ' · ' + modeTag;
-            return '<g class="dag-group" data-group-unit="' + esc(g.unitId) + '" data-unit-state="' + g.state + '" transform="translate(' + g.x + ',' + g.y + ')">'
-              + '<rect class="dag-group-bg" x="0" y="0" width="' + g.width + '" height="' + g.height + '" rx="14" ry="14" fill="#0c1424" fill-opacity="0.82" stroke="' + ust.stroke + '" stroke-opacity="0.45" stroke-width="1.4" />'
-              + '<path d="M 14 0 H ' + (g.width - 14) + ' Q ' + g.width + ' 0 ' + g.width + ' 14 V ' + g.headerHeight + ' H 0 V 14 Q 0 0 14 0 Z" fill="' + ust.fill + '" fill-opacity="0.72" />'
-              + '<line x1="0" y1="' + g.headerHeight + '" x2="' + g.width + '" y2="' + g.headerHeight + '" stroke="' + ust.stroke + '" stroke-opacity="0.28" stroke-width="1" />'
-              + '<rect x="12" y="11" width="76" height="20" rx="10" fill="' + ust.badgeBg + '" />'
-              + '<text x="50" y="24.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + ust.badgeText + '">' + ust.symbol + ' ' + esc(ust.label) + '</text>'
-              + '<text x="98" y="25" font-size="12.5" font-weight="700" fill="#f1f5f9">' + esc(titleText) + '</text>'
-              + '<text x="' + (g.width - 14) + '" y="25" text-anchor="end" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(rightMeta) + '</text>'
-              + '</g>';
-          }).join('') + '</g>'
+        ? '<g class="dag-groups">' + layout.groups.map(renderGroupSvg).join('') + '</g>'
         : '';
-      const edges = layout.edges.map((e) => {
-        const col = CONFIG.edgeColors[e.state] || '#475569';
-        const dash = e.state === 'active' ? ' stroke-dasharray="6 4"' : e.state === 'blocked' ? ' stroke-dasharray="4 4"' : '';
-        const isUnitEdge = e.kind === 'unit';
-        const strokeW = isUnitEdge
-          ? (e.state === 'active' ? '2.8' : '2.2')
-          : (e.state === 'active' ? '2.1' : '1.6');
-        const cls = isRunActive && e.state === 'active' ? 'dag-edge dag-edge-active' : 'dag-edge';
-        return '<path class="' + cls + '" data-edge-from="' + esc(e.from) + '" data-edge-to="' + esc(e.to) + '" data-edge-kind="' + esc(e.kind || 'task') + '" data-edge-state="' + e.state + '" d="' + e.path + '" fill="none" stroke="' + col + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round"' + dash + ' marker-end="url(#' + prefix + '-arrow-' + e.state + ')" />';
-      }).join('');
       const styles = activeStyles();
-      const nodes = layout.nodes.map((n) => {
-        const st = styles[n.state];
-        if (mode === 'tasks') {
-          const meta = [];
-          if (n.taskKind === 'spine') meta.push('SPINE');
-          else if (n.taskKind === 'integrate') meta.push('INTEGRATE');
-          else meta.push(trunc(n.unitId, 16));
-          if (n.estimatedLines !== undefined) meta.push('~' + n.estimatedLines + 'L');
-          if (n.difficulty !== undefined) meta.push(n.difficulty);
-          const pulse = isRunActive && n.state === 'running' ? ' dag-node-running' : '';
-          const dash = n.state === 'blocked'
-            ? ' stroke-dasharray="5 3"'
-            : (n.taskKind === 'spine' || n.taskKind === 'integrate')
-              ? ' stroke-dasharray="7 2.5"'
-              : '';
-          return '<g class="dag-node' + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
-            + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + st.fill + '" stroke="' + st.stroke + '" stroke-width="1.6"' + dash + ' />'
-            + '<rect x="0" y="0" width="6" height="' + n.height + '" rx="3" fill="' + st.accent + '" />'
-            + '<rect x="' + (n.width - 84) + '" y="9" width="74" height="20" rx="10" fill="' + st.badgeBg + '" />'
-            + '<text x="' + (n.width - 47) + '" y="22.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + st.badgeText + '">' + st.symbol + ' ' + esc(st.label) + '</text>'
-            + '<text x="15" y="24" font-size="12.5" font-weight="650" fill="#f8fafc">' + esc(trunc(n.name, 19)) + '</text>'
-            + '<text x="15" y="43" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(trunc(n.taskId, 26)) + '</text>'
-            + '<text x="15" y="61" font-size="10.5" fill="#cbd5e1">' + esc(meta.join(' · ')) + '</text>'
-            + '</g>';
-        }
-        const pct = n.totalTasks > 0 ? Math.round((n.completedTasks / n.totalTasks) * 100) : 0;
-        const barW = n.width - 30;
-        const fillW = Math.round((barW * pct) / 100);
-        const pulse = isRunActive && n.state === 'in-progress' ? ' dag-node-running' : '';
-        return '<g class="dag-node' + pulse + '" data-node-id="' + esc(n.id) + '" data-unit-id="' + esc(n.unitId) + '" data-state="' + n.state + '" transform="translate(' + n.x + ',' + n.y + ')" role="button" tabindex="0">'
-          + '<rect class="dag-node-bg" x="0" y="0" width="' + n.width + '" height="' + n.height + '" rx="10" ry="10" fill="' + st.fill + '" stroke="' + st.stroke + '" stroke-width="1.6" />'
-          + '<rect x="0" y="0" width="6" height="' + n.height + '" rx="3" fill="' + st.accent + '" />'
-          + '<rect x="' + (n.width - 92) + '" y="9" width="82" height="20" rx="10" fill="' + st.badgeBg + '" />'
-          + '<text x="' + (n.width - 51) + '" y="22.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + st.badgeText + '">' + st.symbol + ' ' + esc(st.label) + '</text>'
-          + '<text x="15" y="24" font-size="12.5" font-weight="650" fill="#f8fafc">' + esc(trunc(n.name, 18)) + '</text>'
-          + '<text x="15" y="42" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#94a3b8">' + esc(trunc(n.targetPath || n.unitId, 28)) + '</text>'
-          + '<rect x="15" y="54" width="' + barW + '" height="7" rx="3.5" fill="#0f172a" stroke="#334155" stroke-width="0.7" />'
-          + '<rect x="15" y="54" width="' + fillW + '" height="7" rx="3.5" fill="' + st.accent + '" />'
-          + '<text x="15" y="74" font-size="10.5" fill="#cbd5e1">' + n.completedTasks + '/' + n.totalTasks + ' tasks (' + pct + '%) · ' + (n.executionMode === 'wide-unit' ? 'wide' : 'serial') + '</text>'
-          + '</g>';
-      }).join('');
       return '<svg class="dag-svg" id="dag-svg" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">'
         + '<defs>' + markers + '</defs>'
         + '<g id="dag-viewport" transform="translate(' + panX + ',' + panY + ') scale(' + scale + ')">'
         + groups
-        + '<g class="dag-edges">' + edges + '</g>'
-        + '<g class="dag-nodes">' + nodes + '</g>'
+        + '<g class="dag-edges">' + layout.edges.map((e) => renderEdgeSvg(e, prefix, isRunActive)).join('') + '</g>'
+        + '<g class="dag-nodes">' + layout.nodes.map((n) => renderNodeSvg(n, styles, isRunActive)).join('') + '</g>'
         + '</g>'
         + '</svg>';
     }
@@ -1614,6 +1577,32 @@ export function renderVisualizerPayloadHtml(
 
     function sortNewestFirst(list, getTs) {
       return [...(list || [])].sort((a, b) => String(getTs(b) || '').localeCompare(String(getTs(a) || '')));
+    }
+
+    function renderFindingsHtml(findings, emptyHtml) {
+      if (!findings || findings.length === 0) return emptyHtml || '';
+      return findings.map((f) =>
+        '<div class="finding-row sev-' + esc(f.severity) + '">'
+        + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong> '
+        + (f.filePath ? '<code>' + esc(f.filePath) + (f.line ? ':' + f.line : '') + '</code> — ' : '')
+        + esc(f.message)
+        + (f.suggestedFix ? '<div class="muted" style="margin-top:3px">Fix: ' + esc(f.suggestedFix) + '</div>' : '')
+        + '</div>',
+      ).join('');
+    }
+
+    function renderCardDetails(key, defaultOpen, title, metaHtml, bodyHtml) {
+      return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + (isSectionOpen(key, defaultOpen) ? ' open' : '') + '>'
+        + '<summary><span class="card-details-title">' + esc(title) + '</span>'
+        + '<span class="card-details-meta">' + metaHtml + '</span></summary>'
+        + '<div class="card-details-body">' + bodyHtml + '</div></details>';
+    }
+
+    function renderCollapsibleSection(key, title, metaText, bodyHtml) {
+      return '<details class="collapsible-section" data-collapse-key="' + esc(key) + '"' + (isSectionOpen(key, true) ? ' open' : '') + '>'
+        + '<summary><span class="collapsible-section-title">' + esc(title) + '</span>'
+        + '<span class="card-meta">' + esc(metaText) + '</span></summary>'
+        + '<div class="collapsible-section-body">' + bodyHtml + '</div></details>';
     }
 
     function renderInspector() {
@@ -1752,105 +1741,48 @@ export function renderVisualizerPayloadHtml(
           const sortedAttempts = sortNewestFirst(detail.attempts, (a) => a.createdAt);
           const sortedGates = sortNewestFirst(detail.gates, (g) => g.createdAt);
           const sortedInvs = sortNewestFirst(detail.invocations, (i) => i.startedAt);
-
           const failedGateCount = sortedGates.filter((g) => !g.passed).length;
-          const passedGateCount = sortedGates.length - failedGateCount;
-
-          const attemptsSecKey = node.id + ':sec:attempts';
-          const gatesSecKey = node.id + ':sec:gates';
-          const invsSecKey = node.id + ':sec:invs';
 
           const attemptCards = sortedAttempts.length > 0
             ? sortedAttempts.map((a, idx) => {
-                const key = node.id + ':att:' + a.attemptId;
-                const openAttr = isSectionOpen(key, idx === 0 || a.status === 'failed') ? ' open' : '';
-                const ts = a.createdAt ? a.createdAt.slice(11, 19) : '';
-                const findingsHtml = (a.findings || []).map((f) =>
-                  '<div class="finding-row sev-' + esc(f.severity) + '">'
-                  + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong> '
-                  + (f.filePath ? '<code>' + esc(f.filePath) + (f.line ? ':' + f.line : '') + '</code> — ' : '')
-                  + esc(f.message)
-                  + (f.suggestedFix ? '<div class="muted" style="margin-top:3px">Fix: ' + esc(f.suggestedFix) + '</div>' : '')
-                  + '</div>',
-                ).join('');
-                return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + openAttr + '>'
-                  + '<summary><span class="card-details-title">' + esc(a.attemptId) + '</span>'
-                  + '<span class="card-details-meta">'
-                  + (ts ? '<span class="card-meta">' + esc(ts) + '</span>' : '')
-                  + '<span class="mini-badge ' + (a.status === 'failed' ? 'mini-fail' : 'mini-ok') + '">' + esc(a.status) + '</span>'
-                  + '</span></summary>'
-                  + '<div class="card-details-body">'
-                  + (a.createdAt ? '<div class="card-meta">' + esc(a.createdAt) + '</div>' : '')
+                const ts = a.createdAt ? '<span class="card-meta">' + esc(a.createdAt.slice(11, 19)) + '</span>' : '';
+                const badge = '<span class="mini-badge ' + (a.status === 'failed' ? 'mini-fail' : 'mini-ok') + '">' + esc(a.status) + '</span>';
+                const cardBody = (a.createdAt ? '<div class="card-meta">' + esc(a.createdAt) + '</div>' : '')
                   + (a.summary ? '<div class="card-meta">' + esc(a.summary) + '</div>' : '')
-                  + findingsHtml
-                  + (a.commandOutput ? '<details><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Build / Test Command Output</summary><pre class="log-console" style="max-height:180px;margin-top:6px">' + esc(a.commandOutput) + '</pre></details>' : '')
-                  + '</div></details>';
+                  + renderFindingsHtml(a.findings)
+                  + (a.commandOutput ? '<details><summary style="cursor:pointer;font-size:11px;color:var(--accent)">Build / Test Command Output</summary><pre class="log-console" style="max-height:180px;margin-top:6px">' + esc(a.commandOutput) + '</pre></details>' : '');
+                return renderCardDetails(node.id + ':att:' + a.attemptId, idx === 0 || a.status === 'failed', a.attemptId, ts + badge, cardBody);
               }).join('')
             : '<div class="muted" style="font-size:12px">No attempts recorded yet.</div>';
 
           const gateCards = sortedGates.length > 0
             ? sortedGates.map((g, idx) => {
-                const key = node.id + ':gate:' + idx + ':' + g.gateName + ':' + g.createdAt;
-                const openAttr = isSectionOpen(key, !g.passed) ? ' open' : '';
-                const ts = g.createdAt ? g.createdAt.slice(11, 19) : '';
-                const findingsHtml = g.findings.length > 0
-                  ? g.findings.map((f) =>
-                      '<div class="finding-row sev-' + esc(f.severity) + '">'
-                      + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong> '
-                      + (f.filePath ? '<code>' + esc(f.filePath) + (f.line ? ':' + f.line : '') + '</code> — ' : '')
-                      + esc(f.message)
-                      + (f.suggestedFix ? '<div class="muted" style="margin-top:3px">Fix: ' + esc(f.suggestedFix) + '</div>' : '')
-                      + '</div>',
-                    ).join('')
-                  : '<div class="muted" style="font-size:11.5px">No findings reported.</div>';
-                return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + openAttr + '>'
-                  + '<summary><span class="card-details-title">' + esc(g.gateName) + '</span>'
-                  + '<span class="card-details-meta">'
-                  + (g.findings.length > 0 ? '<span class="card-meta">' + g.findings.length + ' finding' + (g.findings.length === 1 ? '' : 's') + '</span>' : '')
-                  + (ts ? '<span class="card-meta">' + esc(ts) + '</span>' : '')
-                  + '<span class="mini-badge ' + (g.passed ? 'mini-ok' : 'mini-fail') + '">' + (g.passed ? 'PASS' : 'FAIL') + '</span>'
-                  + '</span></summary>'
-                  + '<div class="card-details-body">'
-                  + '<div class="card-meta">' + esc(g.createdAt) + '</div>'
-                  + findingsHtml
-                  + '</div></details>';
+                const countMeta = g.findings.length > 0 ? '<span class="card-meta">' + g.findings.length + ' finding' + (g.findings.length === 1 ? '' : 's') + '</span>' : '';
+                const ts = g.createdAt ? '<span class="card-meta">' + esc(g.createdAt.slice(11, 19)) + '</span>' : '';
+                const badge = '<span class="mini-badge ' + (g.passed ? 'mini-ok' : 'mini-fail') + '">' + (g.passed ? 'PASS' : 'FAIL') + '</span>';
+                const cardBody = '<div class="card-meta">' + esc(g.createdAt) + '</div>'
+                  + renderFindingsHtml(g.findings, '<div class="muted" style="font-size:11.5px">No findings reported.</div>');
+                return renderCardDetails(node.id + ':gate:' + idx + ':' + g.gateName + ':' + g.createdAt, !g.passed, g.gateName, countMeta + ts + badge, cardBody);
               }).join('')
             : '<div class="muted" style="font-size:12px">No verification gate results recorded yet.</div>';
 
           const invCards = sortedInvs.length > 0
             ? sortedInvs.map((inv, idx) => {
-                const key = node.id + ':inv:' + inv.id;
-                const openAttr = isSectionOpen(key, idx === 0 || inv.status === 'running' || inv.status === 'failed') ? ' open' : '';
                 const badgeCls = inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : 'mini-fail';
-                const ts = inv.startedAt ? inv.startedAt.slice(11, 19) : '';
-                return '<details class="card-details" data-collapse-key="' + esc(key) + '"' + openAttr + '>'
-                  + '<summary><span class="card-details-title">' + esc(inv.role) + ' #' + inv.attempt + '</span>'
-                  + '<span class="card-details-meta">'
-                  + (ts ? '<span class="card-meta">' + esc(ts) + '</span>' : '')
-                  + '<span class="mini-badge ' + badgeCls + '">' + esc(inv.status) + '</span>'
-                  + '</span></summary>'
-                  + '<div class="card-details-body">'
-                  + '<div class="card-meta">' + esc(inv.model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · ' + fmtCost(inv.costUsd) + '</div>'
+                const ts = inv.startedAt ? '<span class="card-meta">' + esc(inv.startedAt.slice(11, 19)) + '</span>' : '';
+                const badge = '<span class="mini-badge ' + badgeCls + '">' + esc(inv.status) + '</span>';
+                const cardBody = '<div class="card-meta">' + esc(inv.model) + (inv.durationMs ? ' · ' + fmtDuration(inv.durationMs) : '') + ' · ' + fmtCost(inv.costUsd) + '</div>'
                   + '<div class="card-meta">' + inv.inputTokens.toLocaleString() + ' in (' + inv.cachedTokens.toLocaleString() + ' cached) / ' + inv.outputTokens.toLocaleString() + ' out</div>'
                   + (inv.error ? '<div class="error-box" style="padding:6px;font-size:11px">' + esc(inv.error) + '</div>' : '')
-                  + (inv.hasLogFile ? '<div><button type="button" class="dep-chip" data-view-inv="' + esc(inv.id) + '">View Agent Output →</button></div>' : '')
-                  + '</div></details>';
+                  + (inv.hasLogFile ? '<div><button type="button" class="dep-chip" data-view-inv="' + esc(inv.id) + '">View Agent Output →</button></div>' : '');
+                return renderCardDetails(node.id + ':inv:' + inv.id, idx === 0 || inv.status === 'running' || inv.status === 'failed', inv.role + ' #' + inv.attempt, ts + badge, cardBody);
               }).join('')
             : '<div class="muted" style="font-size:12px">No agent invocations recorded yet.</div>';
 
           tabBodyHtml = '<div class="inspector-tab-content">'
-            + '<details class="collapsible-section" data-collapse-key="' + esc(gatesSecKey) + '"' + (isSectionOpen(gatesSecKey, true) ? ' open' : '') + '>'
-            + '<summary><span class="collapsible-section-title">Verification Gates (' + sortedGates.length + ')</span>'
-            + '<span class="card-meta">' + passedGateCount + ' pass · ' + failedGateCount + ' fail</span></summary>'
-            + '<div class="collapsible-section-body">' + gateCards + '</div></details>'
-            + '<details class="collapsible-section" data-collapse-key="' + esc(attemptsSecKey) + '"' + (isSectionOpen(attemptsSecKey, true) ? ' open' : '') + '>'
-            + '<summary><span class="collapsible-section-title">Recorded Attempts (' + sortedAttempts.length + ')</span>'
-            + '<span class="card-meta">newest first</span></summary>'
-            + '<div class="collapsible-section-body">' + attemptCards + '</div></details>'
-            + '<details class="collapsible-section" data-collapse-key="' + esc(invsSecKey) + '"' + (isSectionOpen(invsSecKey, true) ? ' open' : '') + '>'
-            + '<summary><span class="collapsible-section-title">Agent Invocations (' + sortedInvs.length + ')</span>'
-            + '<span class="card-meta">newest first</span></summary>'
-            + '<div class="collapsible-section-body">' + invCards + '</div></details>'
+            + renderCollapsibleSection(node.id + ':sec:gates', 'Verification Gates (' + sortedGates.length + ')', (sortedGates.length - failedGateCount) + ' pass · ' + failedGateCount + ' fail', gateCards)
+            + renderCollapsibleSection(node.id + ':sec:attempts', 'Recorded Attempts (' + sortedAttempts.length + ')', 'newest first', attemptCards)
+            + renderCollapsibleSection(node.id + ':sec:invs', 'Agent Invocations (' + sortedInvs.length + ')', 'newest first', invCards)
             + '</div>';
         }
       }
@@ -2120,8 +2052,7 @@ export function renderVisualizerPayloadHtml(
     let customInspectorWidth = null;
 
     function clampInspectorWidth(px) {
-      const maxW = Math.max(360, Math.floor(window.innerWidth - 220));
-      return Math.max(280, Math.min(maxW, Math.round(px)));
+      return Math.max(280, Math.min(Math.max(360, Math.floor(window.innerWidth - 220)), Math.round(px)));
     }
 
     function applyInspectorWidth(px, persist) {
@@ -2129,12 +2060,12 @@ export function renderVisualizerPayloadHtml(
       if (px === null) {
         customInspectorWidth = null;
         mainGridEl.style.removeProperty('--inspector-width');
+        $('inspector-expand').textContent = 'Expand';
         if (persist) { try { localStorage.removeItem(INSPECTOR_WIDTH_KEY); } catch {} }
         return;
       }
       const clamped = clampInspectorWidth(px);
       customInspectorWidth = clamped;
-      mainGridEl.classList.remove('inspector-expanded');
       mainGridEl.style.setProperty('--inspector-width', clamped + 'px');
       $('inspector-expand').textContent = clamped >= Math.min(640, window.innerWidth * 0.52) ? 'Collapse' : 'Expand';
       if (persist) { try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(clamped)); } catch {} }
@@ -2142,23 +2073,13 @@ export function renderVisualizerPayloadHtml(
 
     try {
       const savedW = Number(localStorage.getItem(INSPECTOR_WIDTH_KEY));
-      if (Number.isFinite(savedW) && savedW >= 280) {
-        applyInspectorWidth(savedW, false);
-      }
+      if (Number.isFinite(savedW) && savedW >= 280) applyInspectorWidth(savedW, false);
     } catch {}
 
     $('inspector-expand').addEventListener('click', () => {
-      if (!mainGridEl) return;
       const currentW = $('inspector') ? $('inspector').getBoundingClientRect().width : 400;
       const targetExpanded = Math.min(720, Math.round(window.innerWidth * 0.6));
-      if (currentW >= targetExpanded - 40) {
-        mainGridEl.classList.remove('inspector-expanded');
-        applyInspectorWidth(null, true);
-        $('inspector-expand').textContent = 'Expand';
-      } else {
-        applyInspectorWidth(targetExpanded, true);
-        $('inspector-expand').textContent = 'Collapse';
-      }
+      applyInspectorWidth(currentW >= targetExpanded - 40 ? null : targetExpanded, true);
     });
 
     if (resizerEl && mainGridEl) {
@@ -2171,36 +2092,24 @@ export function renderVisualizerPayloadHtml(
       });
       window.addEventListener('mousemove', (ev) => {
         if (!resizing) return;
-        const rect = mainGridEl.getBoundingClientRect();
-        applyInspectorWidth(rect.right - ev.clientX, false);
+        applyInspectorWidth(mainGridEl.getBoundingClientRect().right - ev.clientX, false);
       });
       window.addEventListener('mouseup', () => {
         if (!resizing) return;
         resizing = false;
         resizerEl.classList.remove('dragging');
         document.body.classList.remove('resizing-inspector');
-        if (customInspectorWidth !== null) {
-          applyInspectorWidth(customInspectorWidth, true);
-        }
+        if (customInspectorWidth !== null) applyInspectorWidth(customInspectorWidth, true);
       });
-      resizerEl.addEventListener('dblclick', () => {
-        applyInspectorWidth(null, true);
-        $('inspector-expand').textContent = 'Expand';
-      });
+      resizerEl.addEventListener('dblclick', () => { applyInspectorWidth(null, true); });
       window.addEventListener('resize', () => {
-        if (customInspectorWidth !== null) {
-          applyInspectorWidth(customInspectorWidth, false);
-        }
+        if (customInspectorWidth !== null) applyInspectorWidth(customInspectorWidth, false);
       });
     }
 
-    const inspectorEl = $('inspector');
-    if (inspectorEl) {
-      inspectorEl.addEventListener('wheel', (ev) => { ev.stopPropagation(); }, { passive: true });
-    }
-    const activityDrawerEl = $('activity-drawer');
-    if (activityDrawerEl) {
-      activityDrawerEl.addEventListener('wheel', (ev) => { ev.stopPropagation(); }, { passive: true });
+    for (const id of ['inspector', 'activity-drawer']) {
+      const el = $(id);
+      if (el) el.addEventListener('wheel', (ev) => { ev.stopPropagation(); }, { passive: true });
     }
 
     $('tab-tasks').addEventListener('click', () => {

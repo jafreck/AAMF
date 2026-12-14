@@ -45,6 +45,7 @@ import type {
 } from './progress.js';
 import {
   buildVisualizerPayload,
+  createEmptyVisualizerPayload,
   renderVisualizerPayloadHtml,
   type VisualizerPayload,
 } from './visualizer-html.js';
@@ -928,26 +929,7 @@ export class MigrationVisualizerServer {
         ? options.reporter.getSnapshot()
         : createWaitingSnapshot(this.projectName),
     );
-    this.currentPayload = {
-      snapshot: this.currentSnapshot,
-      taskLayout: {
-        width: 300,
-        height: 132,
-        columnCount: 0,
-        nodes: [],
-        edges: [],
-        groups: [],
-        stateCounts: { integrated: 0, running: 0, ready: 0, pending: 0, blocked: 0, failed: 0 },
-      },
-      unitLayout: {
-        width: 300,
-        height: 140,
-        columnCount: 0,
-        nodes: [],
-        edges: [],
-        stateCounts: { certified: 0, provisional: 0, 'in-progress': 0, pending: 0, failed: 0 },
-      },
-    };
+    this.currentPayload = createEmptyVisualizerPayload(this.currentSnapshot);
     this.lastPayloadJson = JSON.stringify(this.currentPayload);
   }
 
@@ -1002,21 +984,17 @@ export class MigrationVisualizerServer {
   async start(): Promise<VisualizerServerAddress> {
     if (this.address) return this.address;
 
+    let initialSnapshot = this.currentSnapshot;
     if (this.reporter) {
-      await this.applyPayload(this.reporter.getSnapshot(), false);
+      initialSnapshot = this.reporter.getSnapshot();
       this.unsubscribe = this.reporter.subscribe((snap) => this.broadcast(snap));
     } else if (this.planPath) {
-      const planSnap = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
-      await this.applyPayload(planSnap, false);
+      initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
     } else if (this.stateDir) {
-      const initial = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
-      if (initial) {
-        await this.applyPayload(initial, false);
-      }
+      initialSnapshot = (await loadSnapshotFromStateDir(this.stateDir, this.projectName)) ?? this.currentSnapshot;
       this.attachStateDirWatch();
-    } else {
-      await this.applyPayload(this.currentSnapshot, false);
     }
+    await this.applyPayload(initialSnapshot, false);
 
     const server = createServer((req, res) => {
       this.handleRequest(req, res);

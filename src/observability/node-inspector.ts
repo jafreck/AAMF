@@ -157,10 +157,14 @@ async function loadNodePlanMetadata(
             unitTaskIds: [nodeId],
           };
         }
-        if (nodeId.startsWith('spine:') || nodeId.startsWith('integrate:')) {
-          const isSpine = nodeId.startsWith('spine:');
-          const unitId = nodeId.slice(isSpine ? 'spine:'.length : 'integrate:'.length);
-          const unit = frozen.units.find((u) => u.id === unitId);
+        const lifecyclePrefix = nodeId.startsWith('spine:')
+          ? 'spine:'
+          : nodeId.startsWith('integrate:')
+            ? 'integrate:'
+            : undefined;
+        if (lifecyclePrefix) {
+          const isSpine = lifecyclePrefix === 'spine:';
+          const unit = frozen.units.find((u) => u.id === nodeId.slice(lifecyclePrefix.length));
           if (unit) {
             return {
               plan: {
