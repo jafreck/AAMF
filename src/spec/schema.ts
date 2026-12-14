@@ -305,6 +305,7 @@ export type RetryEscalation = z.infer<typeof RetryEscalationSchema>;
 export const ModelCostOverrideSchema = z.object({
   inputPerMillionUsd: z.number().nonnegative(),
   cachedInputPerMillionUsd: z.number().nonnegative().optional(),
+  cacheWritePerMillionUsd: z.number().nonnegative().optional(),
   outputPerMillionUsd: z.number().nonnegative(),
 }).strict();
 
@@ -325,7 +326,7 @@ export const AgentsSpecSchema = z.object({
   byRole: z.partialRecord(AgentRoleSchema, RoleModelOverrideSchema).optional(),
   retryEscalation: RetryEscalationSchema.optional(),
   costOverrides: z.record(z.string().min(1), ModelCostOverrideSchema).optional(),
-  budgetUsd: z.number().positive().optional(),
+  tokenBudget: z.number().int().positive().optional(),
   replayDir: z.string().min(1).optional(),
 }).strict();
 

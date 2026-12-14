@@ -699,7 +699,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           activeEvoResolvers += 1;
           maxConcurrentEvoResolvers = Math.max(maxConcurrentEvoResolvers, activeEvoResolvers);
           if (activeEvoResolvers === 2) releaseBoth();
-          await Promise.race([bothInEvo, new Promise((r) => setTimeout(r, 200))]);
+          // Verify actual overlap, independent of how long the second unit takes to reach its resolver.
+          await bothInEvo;
           activeEvoResolvers -= 1;
           const uid = req.unitId!;
           await writeTargetFile(req.cwd, `crates/${uid}/src/${uid}.rs`, `pub fn ${uid}_fn(x: i32) -> i32 { x }\npub fn helper() -> i32 { 1 }\n#[test] fn t() {}\n`);

@@ -36,11 +36,12 @@ import {
 } from '../agents/index.js';
 import type { GateFinding } from '../spec/contracts.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
-import type {
-  PipelineContext,
-  SchedulingRefinementPlanSnapshot,
-  SchedulingRefinementRecord,
-  Stage1Output,
+import {
+  runWithSpan,
+  type PipelineContext,
+  type SchedulingRefinementPlanSnapshot,
+  type SchedulingRefinementRecord,
+  type Stage1Output,
 } from './types.js';
 
 const MAX_REPAIR_ROUNDS = 3;
@@ -849,167 +850,196 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
     throw new Error('Stage 1 requires Stage 0 sourceIndex');
   }
 
-  ctx.progress.setStage(1, 'Stage 1: Architect & Propose');
-  ctx.logger.info('Starting Stage 1: Architecture proposal and deterministic validation');
-
-  const generation = ctx.getGeneration();
-  const fileGraph = buildDirectedFileCallGraph(ctx.sourceIndex.graph);
-  const repoHints = analyzeConsumerClusters(fileGraph, fileGraph.files);
-  const inputCache = prepareArchitectInputCache(ctx, fileGraph, repoHints);
-
-  let diagnosticPack: PromptDiagnosticPack | undefined;
-  let validatedTuple: ValidatedStage1Tuple | undefined;
-  let repairRounds = 0;
-
-  for (let round = 0; round <= MAX_REPAIR_ROUNDS; round++) {
-    const attempt = round + 1;
-    const extraSections = buildBudgetedArchitectSections(inputCache, diagnosticPack);
-    const prompt = await ctx.promptAssembler.assemble({
-      role: 'architect',
-      taskContext: {
-        extraSections,
-      },
-      diagnosticPack,
-    });
-
-    const launched = await ctx.launcher.launch({
-      role: 'architect',
-      stage: 'stage1',
-      generation,
-      prompt,
-      cwd: ctx.spec.source.path,
-      readOnlyDirs: [ctx.spec.source.path, ctx.sourceIndex.moduleDocsDir],
-      attempt,
-      mcpServers: ctx.getMcpServers(),
-      signal: ctx.signal,
-    });
-
-    if (!launched.ok) {
-      if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
-        throw new Error(`Stage 1 architect cancelled on attempt ${attempt}: ${launched.error}`);
-      }
-      if (round >= MAX_REPAIR_ROUNDS) {
-        throw new Error(`Stage 1 architect failed on attempt ${attempt}: ${launched.error}`);
-      }
-      repairRounds += 1;
-      diagnosticPack = {
-        attempt,
-        reason: `Architect invocation failed (${launched.errorKind}): ${launched.error}`,
-      };
-      continue;
-    }
-
-    const candidate = architectOutputToProposal(launched.output);
-    const boundaryReview = computeProposalBoundaryReview(candidate, ctx.sourceIndex.graph);
-    const validation = validateArchitectureProposal(
-      candidate,
-      ctx.sourceIndex.graph,
-      ctx.spec,
-    );
-
-    if (validation.valid) {
-      validatedTuple = {
-        proposal: candidate,
-        architectOutput: launched.output,
-        boundaryReview,
-      };
-      break;
-    }
-
-    ctx.logger.warn(
-      `Stage 1 proposal round ${attempt} had ${validation.violations.length} violation(s); requesting bounded repair`,
-    );
-    if (round >= MAX_REPAIR_ROUNDS) {
-      throw new Error(
-        `Stage 1 architecture proposal remained invalid after ${MAX_REPAIR_ROUNDS} repair rounds:\n${validation.repairPromptSummary}`,
-      );
-    }
-
-    repairRounds += 1;
-    diagnosticPack = validationToDiagnosticPack(attempt, validation, boundaryReview);
-  }
-
-  if (!validatedTuple) {
-    throw new Error('Stage 1 did not produce a valid ArchitectureProposal');
-  }
-
-  // Optional, rollback-guarded $0 scheduling refinement pass (at most 1 extra architect call)
-  const refinement = await runOptionalSchedulingRefinement(
+  return runWithSpan(
     ctx,
-    validatedTuple,
-    inputCache,
-    fileGraph,
-    repoHints,
-    generation,
-    repairRounds + 2,
+    { stage: 1, kind: 'stage', label: 'Stage 1: Architect & Propose' },
+    async (stageSpanId) => {
+      const sourceIndex = ctx.sourceIndex!;
+      ctx.progress.setStage(1, 'Stage 1: Architect & Propose');
+      ctx.logger.info('Starting Stage 1: Architecture proposal and deterministic validation');
+
+      const generation = ctx.getGeneration();
+      const fileGraph = buildDirectedFileCallGraph(sourceIndex.graph);
+      const repoHints = analyzeConsumerClusters(fileGraph, fileGraph.files);
+      const inputCache = prepareArchitectInputCache(ctx, fileGraph, repoHints);
+
+      let diagnosticPack: PromptDiagnosticPack | undefined;
+      let validatedTuple: ValidatedStage1Tuple | undefined;
+      let repairRounds = 0;
+
+      for (let round = 0; round <= MAX_REPAIR_ROUNDS; round++) {
+        const attempt = round + 1;
+        const launched = await runWithSpan(
+          ctx,
+          {
+            stage: 1,
+            kind: 'stage1-architect',
+            ...(stageSpanId ? { parentSpanId: stageSpanId } : {}),
+            label: `Architect round ${attempt}`,
+            meta: { attempt },
+          },
+          async () => {
+            const extraSections = buildBudgetedArchitectSections(inputCache, diagnosticPack);
+            const prompt = await ctx.promptAssembler.assemble({
+              role: 'architect',
+              taskContext: {
+                extraSections,
+              },
+              diagnosticPack,
+            });
+
+            return ctx.launcher.launch({
+              role: 'architect',
+              stage: 'stage1',
+              generation,
+              prompt,
+              cwd: ctx.spec.source.path,
+              readOnlyDirs: [ctx.spec.source.path, sourceIndex.moduleDocsDir],
+              attempt,
+              mcpServers: ctx.getMcpServers(),
+              signal: ctx.signal,
+            });
+          },
+        );
+
+        if (!launched.ok) {
+          if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
+            throw new Error(`Stage 1 architect cancelled on attempt ${attempt}: ${launched.error}`);
+          }
+          if (round >= MAX_REPAIR_ROUNDS) {
+            throw new Error(`Stage 1 architect failed on attempt ${attempt}: ${launched.error}`);
+          }
+          repairRounds += 1;
+          diagnosticPack = {
+            attempt,
+            reason: `Architect invocation failed (${launched.errorKind}): ${launched.error}`,
+          };
+          continue;
+        }
+
+        const candidate = architectOutputToProposal(launched.output);
+        const boundaryReview = computeProposalBoundaryReview(candidate, sourceIndex.graph);
+        const validation = validateArchitectureProposal(
+          candidate,
+          sourceIndex.graph,
+          ctx.spec,
+        );
+
+        if (validation.valid) {
+          validatedTuple = {
+            proposal: candidate,
+            architectOutput: launched.output,
+            boundaryReview,
+          };
+          break;
+        }
+
+        ctx.logger.warn(
+          `Stage 1 proposal round ${attempt} had ${validation.violations.length} violation(s); requesting bounded repair`,
+        );
+        if (round >= MAX_REPAIR_ROUNDS) {
+          throw new Error(
+            `Stage 1 architecture proposal remained invalid after ${MAX_REPAIR_ROUNDS} repair rounds:\n${validation.repairPromptSummary}`,
+          );
+        }
+
+        repairRounds += 1;
+        diagnosticPack = validationToDiagnosticPack(attempt, validation, boundaryReview);
+      }
+
+      if (!validatedTuple) {
+        throw new Error('Stage 1 did not produce a valid ArchitectureProposal');
+      }
+
+      // Optional, rollback-guarded $0 scheduling refinement pass (at most 1 extra architect call)
+      const refinement = await runWithSpan(
+        ctx,
+        {
+          stage: 1,
+          kind: 'stage1-refine',
+          ...(stageSpanId ? { parentSpanId: stageSpanId } : {}),
+          label: 'Scheduling refinement',
+        },
+        () =>
+          runOptionalSchedulingRefinement(
+            ctx,
+            validatedTuple!,
+            inputCache,
+            fileGraph,
+            repoHints,
+            generation,
+            repairRounds + 2,
+          ),
+      );
+      const {
+        proposal: validatedProposal,
+        architectOutput: finalArchitectOutput,
+        boundaryReview: finalBoundaryReview,
+      } = refinement.tuple;
+
+      const planDir = join(ctx.stateDir, 'plan');
+      await ensureDir(planDir);
+      const architectureMd = renderArchitectureMarkdown(
+        ctx.spec.projectName,
+        finalArchitectOutput,
+        validatedProposal,
+      );
+      const patternsMd = finalArchitectOutput.patterns;
+      const charterMd = deriveCharterMarkdown(
+        ctx.spec.projectName,
+        finalArchitectOutput,
+        validatedProposal,
+        finalBoundaryReview,
+      );
+
+      await Promise.all([
+        atomicWrite(join(planDir, 'architecture.md'), architectureMd),
+        atomicWrite(join(planDir, 'patterns.md'), `${patternsMd.trimEnd()}\n`),
+        atomicWrite(join(planDir, 'charter.md'), charterMd),
+        writeJson(join(planDir, 'boundary-review.json'), finalBoundaryReview),
+        writeJson(join(planDir, 'scheduling-refinement.json'), refinement.record),
+        writeJson(join(planDir, 'architecture-proposal.json'), validatedProposal),
+        writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),
+      ]);
+
+      // Pin plan artifacts as a Git baseline ref without mutating integration files
+      const planTreeOid = await ctx.gitRepo.writeTreeFromDir(planDir);
+      await ctx.gitRepo.storeBaseline('plan', planTreeOid);
+
+      const tipCommit = await ctx.gitRepo.getTipCommit();
+      const tipTreeOid = await ctx.gitRepo.getCommitTree(tipCommit);
+
+      const safePoint = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+        generation,
+        name: 'plan',
+        kind: 'stage',
+        commitOid: tipCommit,
+        treeOid: tipTreeOid,
+        unitCerts: [],
+      });
+
+      ctx.proposal = validatedProposal;
+      ctx.architectOutput = finalArchitectOutput;
+      ctx.patternsMd = patternsMd;
+      ctx.charterMd = charterMd;
+      ctx.boundaryReview = finalBoundaryReview;
+      ctx.progress.setProposalPreview(validatedProposal.units);
+      ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
+
+      const output: Stage1Output = {
+        safePointCommit: safePoint.commitOid,
+        safePointTree: safePoint.treeOid,
+        proposal: validatedProposal,
+        patternsMd,
+        charterMd,
+        boundaryReview: finalBoundaryReview,
+        schedulingRefinement: refinement.record,
+        repairRounds,
+        unitCount: validatedProposal.units.length,
+      };
+      ctx.stage1 = output;
+      await ctx.progress.writeSnapshot(ctx.stateDir);
+      return output;
+    },
   );
-  const {
-    proposal: validatedProposal,
-    architectOutput: finalArchitectOutput,
-    boundaryReview: finalBoundaryReview,
-  } = refinement.tuple;
-
-  const planDir = join(ctx.stateDir, 'plan');
-  await ensureDir(planDir);
-  const architectureMd = renderArchitectureMarkdown(
-    ctx.spec.projectName,
-    finalArchitectOutput,
-    validatedProposal,
-  );
-  const patternsMd = finalArchitectOutput.patterns;
-  const charterMd = deriveCharterMarkdown(
-    ctx.spec.projectName,
-    finalArchitectOutput,
-    validatedProposal,
-    finalBoundaryReview,
-  );
-
-  await Promise.all([
-    atomicWrite(join(planDir, 'architecture.md'), architectureMd),
-    atomicWrite(join(planDir, 'patterns.md'), `${patternsMd.trimEnd()}\n`),
-    atomicWrite(join(planDir, 'charter.md'), charterMd),
-    writeJson(join(planDir, 'boundary-review.json'), finalBoundaryReview),
-    writeJson(join(planDir, 'scheduling-refinement.json'), refinement.record),
-    writeJson(join(planDir, 'architecture-proposal.json'), validatedProposal),
-    writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),
-  ]);
-
-  // Pin plan artifacts as a Git baseline ref without mutating integration files
-  const planTreeOid = await ctx.gitRepo.writeTreeFromDir(planDir);
-  await ctx.gitRepo.storeBaseline('plan', planTreeOid);
-
-  const tipCommit = await ctx.gitRepo.getTipCommit();
-  const tipTreeOid = await ctx.gitRepo.getCommitTree(tipCommit);
-
-  const safePoint = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
-    generation,
-    name: 'plan',
-    kind: 'stage',
-    commitOid: tipCommit,
-    treeOid: tipTreeOid,
-    unitCerts: [],
-  });
-
-  ctx.proposal = validatedProposal;
-  ctx.architectOutput = finalArchitectOutput;
-  ctx.patternsMd = patternsMd;
-  ctx.charterMd = charterMd;
-  ctx.boundaryReview = finalBoundaryReview;
-  ctx.progress.setProposalPreview(validatedProposal.units);
-  ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
-
-  const output: Stage1Output = {
-    safePointCommit: safePoint.commitOid,
-    safePointTree: safePoint.treeOid,
-    proposal: validatedProposal,
-    patternsMd,
-    charterMd,
-    boundaryReview: finalBoundaryReview,
-    schedulingRefinement: refinement.record,
-    repairRounds,
-    unitCount: validatedProposal.units.length,
-  };
-  ctx.stage1 = output;
-  await ctx.progress.writeSnapshot(ctx.stateDir);
-  return output;
 }

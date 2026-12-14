@@ -7,19 +7,29 @@
  * methods (projectCost, formatCost) wrap the framework's API.
  */
 import { CostEstimator as FrameworkCostEstimator } from '@cadre-dev/framework/core';
+import type { MigrationSpec } from '../spec/schema.js';
 
-/** Pricing per 1 M tokens (USD) for input and output, plus per-model cache multipliers. */
-interface ModelPricingEntry {
+/** USD per million tokens; absolute cache rates take precedence over multipliers. */
+export interface CostOverride {
   input: number;
   output: number;
-  cacheReadMultiplier: number;
-  cacheWriteMultiplier: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  cacheReadMultiplier?: number;
+  cacheWriteMultiplier?: number;
 }
 
 const DEFAULT_CACHE_READ_MULTIPLIER = 0.1;
 const DEFAULT_CACHE_WRITE_MULTIPLIER = 1.0;
 
-const MODEL_PRICING: Record<string, ModelPricingEntry> = {
+const MODEL_PRICING: Record<string, CostOverride> = {
+  // ── Claude 4.5 (AAMF default tiers; Cadre rates, converted to USD/M) ──
+  'claude-haiku-4.5':       { input:  1.00, output:   5.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-sonnet-4.5':      { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-opus-4.5':        { input:  5.00, output:  25.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-haiku-4-5':       { input:  1.00, output:   5.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-sonnet-4-5':      { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
+  'claude-opus-4-5':        { input:  5.00, output:  25.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
   // ── Claude 5.x (dot notation — Copilot CLI) ───────────────────────
   'claude-opus-5.5':        { input:  5.00, output:  25.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
   'claude-sonnet-5.5':      { input:  3.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.25 },
@@ -55,13 +65,7 @@ const MODEL_PRICING: Record<string, ModelPricingEntry> = {
   'default':                { input:  5.00, output:  15.00, cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1.0 },
 };
 
-/** Per-model cost override from user configuration. */
-export interface CostOverride {
-  input: number;
-  output: number;
-  cacheReadMultiplier?: number;
-  cacheWriteMultiplier?: number;
-}
+type ModelRates = Required<Pick<CostOverride, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>>;
 
 const AAMF_DEFAULT_INPUT_RATIO = 0.8;
 
@@ -75,51 +79,39 @@ const AAMF_DEFAULT_INPUT_RATIO = 0.8;
  */
 export class CostEstimator {
   private readonly inner: FrameworkCostEstimator;
-  private readonly pricingTable: Record<string, ModelPricingEntry>;
+  private readonly pricingTable = new Map<string, ModelRates>();
 
-  constructor(costOverrides?: Record<string, CostOverride>) {
-    const baseModels: Record<string, { input: number; output: number }> = {};
-    this.pricingTable = {};
-    for (const [model, entry] of Object.entries(MODEL_PRICING)) {
-      this.pricingTable[model] = { ...entry };
-      baseModels[model] = { input: entry.input, output: entry.output };
+  constructor(costOverrides: Record<string, CostOverride> = {}) {
+    const models = new Map(Object.entries(MODEL_PRICING));
+    for (const [model, override] of Object.entries(costOverrides)) {
+      models.set(model, { ...models.get(model), ...override });
     }
-    const frameworkOverrides: Record<string, { input: number; output: number }> | undefined = costOverrides
-      ? {}
-      : undefined;
-    if (costOverrides && frameworkOverrides) {
-      for (const [model, override] of Object.entries(costOverrides)) {
-        const existing = this.pricingTable[model];
-        this.pricingTable[model] = {
-          input: override.input,
-          output: override.output,
-          cacheReadMultiplier: override.cacheReadMultiplier ?? existing?.cacheReadMultiplier ?? DEFAULT_CACHE_READ_MULTIPLIER,
-          cacheWriteMultiplier: override.cacheWriteMultiplier ?? existing?.cacheWriteMultiplier ?? DEFAULT_CACHE_WRITE_MULTIPLIER,
-        };
-        frameworkOverrides[model] = { input: override.input, output: override.output };
-      }
+    for (const [model, rates] of models) {
+      this.pricingTable.set(model, {
+        input: rates.input,
+        output: rates.output,
+        cacheRead: rates.cacheRead ?? rates.input * (rates.cacheReadMultiplier ?? DEFAULT_CACHE_READ_MULTIPLIER),
+        cacheWrite: rates.cacheWrite ?? rates.input * (rates.cacheWriteMultiplier ?? DEFAULT_CACHE_WRITE_MULTIPLIER),
+      });
     }
 
     this.inner = new FrameworkCostEstimator({
-      models: baseModels,
-      costOverrides: frameworkOverrides,
+      models: Object.fromEntries(this.pricingTable),
       pricingUnit: 'per-1m',
       defaultInputRatio: AAMF_DEFAULT_INPUT_RATIO,
       cacheDiscount: 1 - DEFAULT_CACHE_READ_MULTIPLIER,
     });
   }
 
-  private resolvePricing(model: string): ModelPricingEntry {
-    return Object.hasOwn(this.pricingTable, model)
-      ? this.pricingTable[model]!
-      : this.pricingTable['default']!;
+  private resolvePricing(model: string): ModelRates {
+    return this.pricingTable.get(model) ?? this.pricingTable.get('default')!;
   }
 
   /**
    * Estimate cost given explicit prompt and completion token counts.
    *
    * Returns: input = cost of fresh prompt tokens + cache-write tokens,
-   * cached = cost of cached-read tokens at the model's cacheReadMultiplier,
+   * cached = cost of cached-read tokens at the model's cache-read rate,
    * output = completion cost, total = sum.
    */
   estimate(
@@ -143,8 +135,8 @@ export class CostEstimator {
     const freshInput = effectivePrompt - cacheRead - cacheWrite;
 
     const freshInputCost = (freshInput / 1_000_000) * pricing.input;
-    const cacheWriteCost = (cacheWrite / 1_000_000) * pricing.input * pricing.cacheWriteMultiplier;
-    const cachedCost = (cacheRead / 1_000_000) * pricing.input * pricing.cacheReadMultiplier;
+    const cacheWriteCost = (cacheWrite / 1_000_000) * pricing.cacheWrite;
+    const cachedCost = (cacheRead / 1_000_000) * pricing.cacheRead;
     const outputCost = (safeCompletion / 1_000_000) * pricing.output;
     const inputCost = freshInputCost + cacheWriteCost;
     return {
@@ -185,4 +177,15 @@ export class CostEstimator {
   static formatCost(cost: number): string {
     return FrameworkCostEstimator.formatCost(cost);
   }
+}
+
+export function createCostEstimatorFromSpec(spec: MigrationSpec): CostEstimator {
+  return new CostEstimator(Object.fromEntries(
+    Object.entries(spec.agents.costOverrides ?? {}).map(([model, rates]) => [model, {
+      input: rates.inputPerMillionUsd,
+      output: rates.outputPerMillionUsd,
+      cacheRead: rates.cachedInputPerMillionUsd,
+      cacheWrite: rates.cacheWritePerMillionUsd,
+    }]),
+  ));
 }

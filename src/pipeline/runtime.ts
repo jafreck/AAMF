@@ -11,6 +11,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { FlowRunner, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
@@ -24,6 +25,7 @@ import {
 import {
   AgentLauncher,
   PromptAssembler,
+  reconcileOrphanedAgentMetaFiles,
   type AgentBackendAdapter,
   type McpServerConfig,
 } from '../agents/index.js';
@@ -66,6 +68,8 @@ import {
   type FailureSummary,
   type FaultInjector,
   type RunMetaRow,
+  type SessionCommand,
+  type SessionExitStatus,
   type TaskRow,
   type TreeEntry,
   type UnitRow,
@@ -95,6 +99,12 @@ import {
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
+const SESSION_HEARTBEAT_INTERVAL_MS = 10_000;
+
+interface ActiveSessionHandle {
+  readonly sessionId: string;
+  end(status: Exclude<SessionExitStatus, 'running'>, reason?: string): void;
+}
 
 export type InspectView =
   | 'overview'
@@ -298,14 +308,19 @@ export class AamfRuntime {
     }
 
     const locks = await this.acquireLocks(runId);
+    const sessionId = randomUUID();
+    const lockAcquiredAt = new Date().toISOString();
     const resources = await this.openResources(runId, this.spec, {
       until: opts.until,
       signal: opts.signal,
       freezeExistingBaseline: false,
+      sessionId,
     });
 
     let visualizer: MigrationVisualizerServer | undefined;
+    let session: ActiveSessionHandle | undefined;
     try {
+      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
       visualizer = await this.maybeStartVisualizer(resources.ctx.progress, opts);
       const init = await resources.gitRepo.initIntegration({
         planHash: computeSpecPlanHash(this.spec, runId),
@@ -318,7 +333,9 @@ export class AamfRuntime {
         status: 'running',
         generation: 0,
       });
+      session = this.beginSession(resources, { sessionId, command: 'run' });
       resources.ctx.progress.hydrateFromLedger(resources.ledger);
+      this.hydrateCumulativeMergeMetrics(resources.ctx);
 
       const flow = this.recipe.buildFlow(resources.ctx);
       const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
@@ -344,6 +361,7 @@ export class AamfRuntime {
         } catch {
           // Best-effort status update; never mask the flow failure
         }
+        session.end(isCancelled ? 'stopped' : 'failed', message);
         resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
         await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
         throw new Error(
@@ -351,14 +369,20 @@ export class AamfRuntime {
         );
       }
 
+      const finalSp = resources.ledger.getSafePoint('final');
+      const hasActiveFinal =
+        finalSp !== undefined && finalSp.generation === resources.ctx.getGeneration();
       const isFullyCompleted =
         !opts.until
-        || resources.ledger.getSafePoint('final') !== undefined
+        || hasActiveFinal
         || resources.ledger.getRunMeta()?.status === 'completed';
       if (isFullyCompleted) {
+        session.end('completed');
         resources.ctx.progress.setRunStatus('completed');
       } else {
-        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
+        const stopReason = `Stopped cleanly at --until ${opts.until}`;
+        session.end('stopped', stopReason);
+        resources.ctx.progress.setRunStatus('stopped', stopReason);
       }
       await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
 
@@ -373,10 +397,11 @@ export class AamfRuntime {
         stage4: resources.ctx.stage4,
       };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const isCancelled = Boolean(opts.signal?.aborted);
+      session?.end(isCancelled ? 'stopped' : 'failed', message);
       const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
       if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-        const message = err instanceof Error ? err.message : String(err);
-        const isCancelled = Boolean(opts.signal?.aborted);
         try {
           resources.ledger.updateRunStatus(
             resources.ctx.getGeneration(),
@@ -390,6 +415,7 @@ export class AamfRuntime {
       }
       throw err;
     } finally {
+      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
       await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
       await locks.release();
@@ -409,13 +435,18 @@ export class AamfRuntime {
   async resume(opts: ResumeOptions = {}): Promise<RuntimeRunResult> {
     const runId = await this.requireExistingRunId();
     const locks = await this.acquireLocks(runId);
+    const sessionId = randomUUID();
+    const lockAcquiredAt = new Date().toISOString();
     const resources = await this.openResources(runId, this.spec, {
       until: opts.until,
       signal: opts.signal,
+      sessionId,
     });
 
     let visualizer: MigrationVisualizerServer | undefined;
+    let session: ActiveSessionHandle | undefined;
     try {
+      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
       visualizer = await this.maybeStartVisualizer(resources.ctx.progress, opts);
       if (opts.fromSafePoint) {
         await resources.gitRepo.rewindToSafePoint(
@@ -458,6 +489,12 @@ export class AamfRuntime {
         await resources.worktreePool.cleanupOrphans();
       }
 
+      session = this.beginSession(resources, {
+        sessionId,
+        command: 'resume',
+        ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
+      });
+
       // Reload persisted Stage 0/1/2 artifacts so resumed stages have full context
       await this.hydratePersistedState(resources.ctx, {
         ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
@@ -478,7 +515,10 @@ export class AamfRuntime {
           if (!allUnitsCertified) {
             updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage3}`));
           }
-          if (!resources.ledger.getSafePoint('final')) {
+          const finalSp = resources.ledger.getSafePoint('final');
+          const hasActiveFinal =
+            finalSp !== undefined && finalSp.generation === resources.ctx.getGeneration();
+          if (!hasActiveFinal) {
             updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage4}`));
           }
           const needsStatusReset = snap.status !== 'running';
@@ -520,6 +560,7 @@ export class AamfRuntime {
         } catch {
           // Best-effort status update; never mask the flow failure
         }
+        session.end(isCancelled ? 'stopped' : 'failed', message);
         resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
         await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
         throw new Error(
@@ -527,14 +568,20 @@ export class AamfRuntime {
         );
       }
 
+      const finalSpAfter = resources.ledger.getSafePoint('final');
+      const hasActiveFinalAfter =
+        finalSpAfter !== undefined && finalSpAfter.generation === resources.ctx.getGeneration();
       const isFullyCompleted =
         !opts.until
-        || resources.ledger.getSafePoint('final') !== undefined
+        || hasActiveFinalAfter
         || resources.ledger.getRunMeta()?.status === 'completed';
       if (isFullyCompleted) {
+        session.end('completed');
         resources.ctx.progress.setRunStatus('completed');
       } else {
-        resources.ctx.progress.setRunStatus('stopped', `Stopped cleanly at --until ${opts.until}`);
+        const stopReason = `Stopped cleanly at --until ${opts.until}`;
+        session.end('stopped', stopReason);
+        resources.ctx.progress.setRunStatus('stopped', stopReason);
       }
       await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
 
@@ -549,10 +596,11 @@ export class AamfRuntime {
         stage4: resources.ctx.stage4,
       };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const isCancelled = Boolean(opts.signal?.aborted);
+      session?.end(isCancelled ? 'stopped' : 'failed', message);
       const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
       if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-        const message = err instanceof Error ? err.message : String(err);
-        const isCancelled = Boolean(opts.signal?.aborted);
         try {
           resources.ledger.updateRunStatus(
             resources.ctx.getGeneration(),
@@ -566,6 +614,7 @@ export class AamfRuntime {
       }
       throw err;
     } finally {
+      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
       await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
       await locks.release();
@@ -584,14 +633,20 @@ export class AamfRuntime {
     const runId = await this.requireExistingRunId();
     const effectiveSpec = applyModelOverrideToSpec(this.spec, opts.model);
     const locks = await this.acquireLocks(runId);
+    const sessionId = randomUUID();
+    const lockAcquiredAt = new Date().toISOString();
     const resources = await this.openResources(runId, effectiveSpec, {
       signal: opts.signal,
       taskGuidanceOverrides: opts.guidance ? { [targetId]: opts.guidance } : undefined,
+      sessionId,
     });
 
+    let session: ActiveSessionHandle | undefined;
     try {
+      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
       await resources.gitRepo.reconcile(resources.ledger);
       await resources.worktreePool.cleanupOrphans();
+      session = this.beginSession(resources, { sessionId, command: 'retry' });
       await this.hydratePersistedState(resources.ctx);
 
       const plan = resources.ctx.frozenPlan;
@@ -766,6 +821,7 @@ export class AamfRuntime {
         await runStage3(resources.ctx);
         const tip = await resources.gitRepo.getTipCommit();
         const tree = await resources.gitRepo.getCommitTree(tip);
+        session.end('completed');
         return {
           status: 'completed',
           targetId,
@@ -784,13 +840,15 @@ export class AamfRuntime {
       const badParents = await resources.gitRepo.getCommitParents(firstBadCommit);
       const cleanAncestor = badParents[0];
       if (!cleanAncestor) {
+        const reason = `No clean ancestor commit precedes earliest invalidated commit ${firstBadCommit}`;
+        session.end('stopped', reason);
         return {
           status: 'requires-rewind',
           targetId,
           invalidatedTaskIds: [...invalidatedTasks].sort(),
           invalidatedUnitIds: [...invalidatedUnits].sort(),
           nearestSafePoint,
-          reason: `No clean ancestor commit precedes earliest invalidated commit ${firstBadCommit}`,
+          reason,
         };
       }
 
@@ -829,23 +887,27 @@ export class AamfRuntime {
         for (const d of diffs) {
           const cur = entries.get(d.path);
           if (d.status === 'A' && cur) {
+            const reason = `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage conflict at ${d.path}`;
+            session.end('stopped', reason);
             return {
               status: 'requires-rewind',
               targetId,
               invalidatedTaskIds: [...invalidatedTasks].sort(),
               invalidatedUnitIds: [...invalidatedUnits].sort(),
               nearestSafePoint,
-              reason: `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage conflict at ${d.path}`,
+              reason,
             };
           }
           if ((d.status === 'M' || d.status === 'T' || d.status === 'D') && (!cur || cur.oid !== d.oldOid)) {
+            const reason = `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage mismatch at ${d.path}`;
+            session.end('stopped', reason);
             return {
               status: 'requires-rewind',
               targetId,
               invalidatedTaskIds: [...invalidatedTasks].sort(),
               invalidatedUnitIds: [...invalidatedUnits].sort(),
               nearestSafePoint,
-              reason: `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage mismatch at ${d.path}`,
+              reason,
             };
           }
         }
@@ -947,6 +1009,7 @@ export class AamfRuntime {
 
       const finalTip = await resources.gitRepo.getTipCommit();
       const finalTree = await resources.gitRepo.getCommitTree(finalTip);
+      session.end('completed');
       return {
         status: 'completed',
         targetId,
@@ -956,7 +1019,14 @@ export class AamfRuntime {
         invalidatedTaskIds: [...invalidatedTasks].sort(),
         preservedTaskIds: [...preservedTasks].sort(),
       };
+    } catch (err) {
+      session?.end(
+        opts.signal?.aborted ? 'stopped' : 'failed',
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
     } finally {
+      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
       await this.closeResources(resources);
       await locks.release();
     }
@@ -971,12 +1041,18 @@ export class AamfRuntime {
   async adopt(refOrPatch: string, opts: AdoptOptions = {}): Promise<AdoptResult> {
     const runId = await this.requireExistingRunId();
     const locks = await this.acquireLocks(runId);
+    const sessionId = randomUUID();
+    const lockAcquiredAt = new Date().toISOString();
     const resources = await this.openResources(runId, this.spec, {
       signal: opts.signal,
+      sessionId,
     });
 
+    let session: ActiveSessionHandle | undefined;
     try {
+      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
       await resources.gitRepo.reconcile(resources.ledger);
+      session = this.beginSession(resources, { sessionId, command: 'adopt' });
       const generation = resources.ctx.getGeneration();
       const tipCommit = await resources.gitRepo.getTipCommit();
       const tipTree = await resources.gitRepo.getCommitTree(tipCommit);
@@ -1153,6 +1229,8 @@ export class AamfRuntime {
             evidence: r.evidence,
             deferred: r.deferred,
             deferralReason: r.deferralReason,
+            durationMs: r.durationMs,
+            sessionId: resources.ctx.sessionId,
           });
         }
 
@@ -1196,6 +1274,7 @@ export class AamfRuntime {
         resources.ctx.progress.hydrateFromLedger(resources.ledger);
         await resources.ctx.progress.writeSnapshot(this.stateDir);
 
+        session.end('completed');
         return {
           safePoint,
           commitOid: promoted.commitOid,
@@ -1206,7 +1285,14 @@ export class AamfRuntime {
       } finally {
         await lease.release();
       }
+    } catch (err) {
+      session?.end(
+        opts.signal?.aborted ? 'stopped' : 'failed',
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
     } finally {
+      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
       await this.closeResources(resources);
       await locks.release();
     }
@@ -1220,7 +1306,7 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`No AAMF run ledger found at ${this.dbPath}`);
     }
-    const ledger = new RunLedger(this.dbPath);
+    const ledger = new RunLedger(this.dbPath, { readOnly: true });
     try {
       switch (view) {
         case 'safe-points':
@@ -1287,7 +1373,7 @@ export class AamfRuntime {
       return this.options.runId;
     }
     if (await fileExists(this.dbPath)) {
-      const ledger = new RunLedger(this.dbPath);
+      const ledger = new RunLedger(this.dbPath, { readOnly: true });
       try {
         const meta = ledger.getRunMeta();
         if (meta?.runId) return meta.runId;
@@ -1309,7 +1395,7 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`Cannot locate existing AAMF run ledger at ${this.dbPath}`);
     }
-    const ledger = new RunLedger(this.dbPath);
+    const ledger = new RunLedger(this.dbPath, { readOnly: true });
     try {
       const meta = ledger.getRunMeta();
       if (!meta?.runId) {
@@ -1332,6 +1418,85 @@ export class AamfRuntime {
     });
   }
 
+  private async reconcilePriorTelemetry(
+    ledger: RunLedger,
+    sessionId: string,
+    lockAcquiredAt: string,
+  ): Promise<void> {
+    try {
+      ledger.reconcileDeadSessions({ excludeSessionId: sessionId });
+    } catch {
+      // Best-effort dead-session reconciliation
+    }
+    try {
+      await reconcileOrphanedAgentMetaFiles(join(this.stateDir, 'logs', 'agents'), {
+        currentSessionId: sessionId,
+        lockAcquiredAt,
+      });
+    } catch {
+      // Best-effort orphaned agent metadata cleanup
+    }
+  }
+
+  private beginSession(
+    resources: { readonly ledger: RunLedger; readonly ctx: PipelineContext },
+    input: {
+      readonly sessionId: string;
+      readonly command: SessionCommand;
+      readonly fromSafePoint?: string;
+    },
+  ): ActiveSessionHandle {
+    resources.ledger.startSession({
+      sessionId: input.sessionId,
+      generation: resources.ctx.getGeneration(),
+      pid: process.pid,
+      hostname: hostname(),
+      command: input.command,
+      ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
+    });
+
+    const timer = setInterval(() => {
+      try {
+        resources.ledger.heartbeatSession(input.sessionId, {
+          mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
+        });
+      } catch {
+        // Never disrupt pipeline execution from background heartbeat
+      }
+    }, SESSION_HEARTBEAT_INTERVAL_MS);
+    timer.unref();
+
+    let ended = false;
+    return {
+      sessionId: input.sessionId,
+      end: (status, reason) => {
+        clearInterval(timer);
+        if (ended) return;
+        ended = true;
+        try {
+          resources.ledger.endSession(input.sessionId, {
+            status,
+            ...(reason !== undefined ? { reason } : {}),
+            mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
+          });
+        } catch {
+          // Best-effort session finalization
+        }
+      },
+    };
+  }
+
+  private hydrateCumulativeMergeMetrics(ctx: PipelineContext): void {
+    const cumulative = ctx.ledger.getCumulativeMergeMetrics();
+    if (
+      cumulative.mergeQueueWaitMs > 0
+      || cumulative.rebaseRetries > 0
+      || cumulative.discardedCandidates > 0
+    ) {
+      ctx.progress.updateMergeMetrics(cumulative);
+    }
+  }
+
   private async openResources(
     runId: string,
     spec: MigrationSpec,
@@ -1340,6 +1505,7 @@ export class AamfRuntime {
       readonly signal?: AbortSignal;
       readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
       readonly freezeExistingBaseline?: boolean;
+      readonly sessionId?: string;
     },
   ): Promise<{
     readonly gitRepo: GitWorkspaceRepo;
@@ -1403,28 +1569,20 @@ export class AamfRuntime {
       sandbox,
       backend: this.options.backend,
       agentLogDir: join(this.stateDir, 'logs', 'agents'),
+      ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
       maxTransportRetries: this.options.maxTransportRetries,
+      initialTokenUsage: spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
+      onInvocationStart: record => ledger.beginInvocation({
+        ...record,
+        stage: parseStageNumber(record.stage),
+      }),
       onInvocation: (record) => {
-        progress.recordInvocation(record);
         ledger.recordInvocation({
-          id: record.id,
-          generation: record.generation,
+          ...record,
           stage: parseStageNumber(record.stage),
-          role: record.role,
-          taskId: record.taskId,
-          unitId: record.unitId,
-          model: record.model,
-          attempt: record.attempt,
-          inputTokens: record.inputTokens,
-          cachedTokens: record.cachedTokens,
-          outputTokens: record.outputTokens,
-          costUsd: record.costUsd,
           durationMs: Math.round(record.durationMs),
-          transportRetries: record.transportRetries,
-          status: record.status,
-          error: record.error,
-          createdAt: record.createdAt,
         });
+        progress.recordInvocation(record);
       },
     });
 
@@ -1480,6 +1638,42 @@ export class AamfRuntime {
       });
     }
 
+    const startSpan: NonNullable<PipelineContext['startSpan']> = (input) => {
+      try {
+        return ledger.startSpan({
+          ...input,
+          ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
+          generation: input.generation ?? (ledger.getRunMeta()?.generation ?? 0),
+        });
+      } catch {
+        return '';
+      }
+    };
+    const endSpan: NonNullable<PipelineContext['endSpan']> = (spanId, status, meta) => {
+      if (!spanId) return;
+      try {
+        ledger.endSpan(spanId, { status, ...(meta !== undefined ? { meta } : {}) });
+      } catch {
+        // Best-effort span closure
+      }
+    };
+    const withSpan: NonNullable<PipelineContext['withSpan']> = async (input, fn) => {
+      const spanId = startSpan(input);
+      try {
+        const value = await fn(spanId);
+        endSpan(spanId, 'ok');
+        return value;
+      } catch (err) {
+        const isCancelled =
+          Boolean(runOpts.signal?.aborted)
+          || (err instanceof Error && /\b(?:cancelled|canceled|aborted)\b/i.test(err.message));
+        endSpan(spanId, isCancelled ? 'cancelled' : 'failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
+    };
+
     const ctx: PipelineContext = {
       spec,
       runId,
@@ -1503,6 +1697,10 @@ export class AamfRuntime {
       signal: runOpts.signal,
       taskGuidanceOverrides: runOpts.taskGuidanceOverrides,
       synthesizedOracleConfig: this.options.synthesizedOracleConfig,
+      ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
+      startSpan,
+      endSpan,
+      withSpan,
       getGeneration: () => ledger.getRunMeta()?.generation ?? 0,
       getRunPlanHash: () => ledger.getRunMeta()?.planHash ?? computeSpecPlanHash(spec, runId),
       getMcpServers: () => {
@@ -1587,6 +1785,7 @@ export class AamfRuntime {
       ctx.ledger,
       options?.stageOverride !== undefined ? { stage: options.stageOverride } : undefined,
     );
+    this.hydrateCumulativeMergeMetrics(ctx);
 
     // Also reflect verified WIP-checkpointed tasks for pending units immediately on resume.
     if (ctx.frozenPlan) {
@@ -1604,6 +1803,7 @@ export class AamfRuntime {
         if (!wip) continue;
         for (const completedId of wip.state.completedTaskIds) {
           if (planTaskIds.has(completedId)) {
+            ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
             ctx.progress.onTaskCompleted(completedId, unit.id);
           }
         }

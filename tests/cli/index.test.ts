@@ -379,7 +379,10 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       }), 'utf-8');
       const planCli = makeHarness();
       await planCli.cli.parseAsync(['visualize', '--plan', planFile, '--output', planExportHtml], { from: 'user' });
-      expect(await readFile(planExportHtml, 'utf-8')).toContain('data-node-id="t1"');
+      const planHtml = await readFile(planExportHtml, 'utf-8');
+      expect(planHtml).toContain('data-node-id="core"');
+      expect(planHtml).toContain('"taskId":"t1"');
+      expect(planHtml).toContain('PLAN PREVIEW');
       expect(planCli.exitCodes).toEqual([]);
 
       // Missing both -c and --plan fails cleanly
@@ -514,8 +517,11 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       ],
       cost: {
         invocations: 5,
+        costBasis: 'estimated',
+        usageCoverage: { complete: 3, partial: 1, unavailable: 1, unknown: 0 },
         inputTokens: 10_000,
         cachedTokens: 4_000,
+        cacheWriteTokens: 500,
         outputTokens: 1_500,
         durationMs: 12_000,
         costUsd: 0.42,
@@ -524,6 +530,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
             invocations: 3,
             inputTokens: 6_000,
             cachedTokens: 2_000,
+            cacheWriteTokens: 350,
             outputTokens: 1_000,
             durationMs: 8_000,
             costUsd: 0.3,
@@ -537,6 +544,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
         failedAttempts: [],
         failedGates: [],
         failedInvocations: [],
+        unsettledInvocations: [],
       },
     };
 
@@ -547,7 +555,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     await defHarness.cli.parseAsync(['inspect', '-c', 'cfg.json'], { from: 'user' });
     expect(defHarness.runtime.inspect).toHaveBeenCalledWith('overview');
     expect(defHarness.stdoutLines.join('\n')).toContain('Run ID: run-1');
-    expect(defHarness.stdoutLines.join('\n')).toContain('Total spend: $2.5000');
+    expect(defHarness.stdoutLines.join('\n')).toContain('Estimated cost: $2.5000');
 
     // Every valid inspect view in both human and --json modes
     for (const view of VALID_INSPECT_VIEWS) {
@@ -555,6 +563,10 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       await hHuman.cli.parseAsync(['inspect', view, '-c', 'cfg.json'], { from: 'user' });
       expect(hHuman.runtime.inspect).toHaveBeenCalledWith(view);
       expect(hHuman.stdoutLines[0]!.length).toBeGreaterThan(0);
+      if (view === 'cost') {
+        expect(hHuman.stdoutLines[0]).toContain('1 partial, 1 unavailable');
+        expect(hHuman.stdoutLines[0]).toContain('Estimated cost: $0.4200');
+      }
       expect(hHuman.exitCodes).toEqual([]);
 
       const hJson = makeHarness({ runtime: { inspect: vi.fn(async () => viewFixtures[view]) } });

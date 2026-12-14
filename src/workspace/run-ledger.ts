@@ -8,7 +8,9 @@
  * @module workspace/run-ledger
  */
 
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import { hostname as osHostname } from 'node:os';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
@@ -17,7 +19,7 @@ import {
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
-  type InvocationStatus,
+  type InvocationRecord,
   type ObligationKind,
   type ObligationRecord,
   type ObligationStatus,
@@ -27,6 +29,7 @@ import {
   type SafePointRecord,
   type UnitCertificate,
 } from '../spec/contracts.js';
+import { isPidAlive } from './run-lock.js';
 
 export class StaleGenerationError extends Error {
   readonly expectedGeneration: number;
@@ -82,6 +85,114 @@ export interface UnitRow {
   readonly cert?: UnitCertificate;
 }
 
+export type SessionExitStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'crashed';
+export type SessionCommand = 'run' | 'resume' | 'retry' | 'adopt';
+export type SpanStatus = 'running' | 'ok' | 'failed' | 'cancelled' | 'interrupted';
+
+export interface MergeMetricsSnapshot {
+  readonly mergeQueueWaitMs: number;
+  readonly rebaseRetries: number;
+  readonly discardedCandidates: number;
+}
+
+export interface RunSessionRow {
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly pid: number;
+  readonly hostname: string;
+  readonly command: SessionCommand;
+  readonly fromSafePoint?: string;
+  readonly startedAt: string;
+  readonly lastHeartbeatAt: string;
+  readonly endedAt?: string;
+  readonly exitStatus: SessionExitStatus;
+  readonly exitReason?: string;
+  readonly mergeWaitMs: number;
+  readonly rebaseRetries: number;
+  readonly discardedCandidates: number;
+}
+
+export interface ActivitySpanRow {
+  readonly spanId: string;
+  readonly sessionId?: string;
+  readonly generation: number;
+  readonly parentSpanId?: string;
+  readonly stage: number;
+  readonly kind: string;
+  readonly label?: string;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly invocationId?: string;
+  readonly status: SpanStatus;
+  readonly startedAt: string;
+  readonly endedAt?: string;
+  readonly durationMs?: number;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface StartSessionInput {
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly pid: number;
+  readonly hostname: string;
+  readonly command: SessionCommand;
+  readonly fromSafePoint?: string;
+  readonly startedAt?: string;
+}
+
+export interface HeartbeatSessionOptions {
+  readonly now?: string;
+  readonly mergeMetrics?: MergeMetricsSnapshot;
+}
+
+export interface EndSessionInput {
+  readonly status: Exclude<SessionExitStatus, 'running'>;
+  readonly reason?: string;
+  readonly endedAt?: string;
+  readonly mergeMetrics?: MergeMetricsSnapshot;
+}
+
+export interface ReconcileDeadSessionsOptions {
+  readonly localHostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
+  readonly excludeSessionId?: string;
+}
+
+export interface StartSpanInput {
+  readonly spanId?: string;
+  readonly sessionId?: string;
+  readonly generation: number;
+  readonly parentSpanId?: string;
+  readonly stage: number;
+  readonly kind: string;
+  readonly label?: string;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly invocationId?: string;
+  readonly startedAt?: string;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface EndSpanInput {
+  readonly status: Exclude<SpanStatus, 'running'>;
+  readonly endedAt?: string;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface ListSpansFilter {
+  readonly generation?: number;
+  readonly stage?: number;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly status?: SpanStatus;
+  readonly sessionId?: string;
+}
+
+export interface ListSafePointsFilter {
+  readonly generation?: number;
+  readonly maxGeneration?: number;
+}
+
 export interface TaskRow {
   readonly taskId: string;
   readonly unitId: string;
@@ -92,6 +203,7 @@ export interface TaskRow {
   readonly integratedCommit?: string;
   readonly authoredTree?: string;
   readonly lastAttemptId?: string;
+  readonly wipCompleted?: boolean;
 }
 
 export interface AttemptRow {
@@ -117,28 +229,17 @@ export interface GateResultRow {
   readonly evidence?: Record<string, unknown>;
   readonly deferred: boolean;
   readonly deferralReason?: string;
+  readonly durationMs: number;
+  readonly sessionId?: string;
   readonly createdAt: string;
 }
 
-export interface InvocationLedgerRow {
-  readonly id: string;
-  readonly generation: number;
-  readonly stage: number;
-  readonly role: AgentRole;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly model: string;
-  readonly attempt: number;
-  readonly inputTokens: number;
-  readonly cachedTokens: number;
-  readonly outputTokens: number;
-  readonly costUsd: number;
-  readonly durationMs: number;
-  readonly transportRetries: number;
-  readonly status: InvocationStatus;
-  readonly error?: string;
-  readonly createdAt: string;
-}
+export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'stage'> & {
+  stage: number;
+  pending?: true;
+  sessionId?: string;
+  startedAt?: string;
+}>;
 
 export interface FlowSnapshotRow {
   readonly flowId: string;
@@ -151,15 +252,75 @@ export interface CostBreakdown {
   readonly costUsd: number;
   readonly inputTokens: number;
   readonly cachedTokens: number;
+  readonly cacheWriteTokens: number;
   readonly outputTokens: number;
   readonly durationMs: number;
   readonly invocations: number;
 }
 
+export type UsageCoverage = Record<NonNullable<InvocationRecord['usageStatus']> | 'unknown', number>;
+
+export function emptyUsageCoverage(): UsageCoverage {
+  return { complete: 0, partial: 0, unavailable: 0, unknown: 0 };
+}
+
 export interface CostSummary extends CostBreakdown {
+  readonly costBasis: 'estimated';
+  readonly usageCoverage: UsageCoverage;
+  /** Model invocation counts indicate participation; a mixed invocation appears under each contributing model. */
   readonly byModel: Record<string, CostBreakdown>;
   readonly byRole: Record<string, CostBreakdown>;
   readonly byStage: Record<number, CostBreakdown>;
+}
+
+export function summarizeInvocationCosts(invocations: readonly InvocationLedgerRow[]): CostSummary {
+  const empty = () => ({
+    costUsd: 0,
+    inputTokens: 0,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    durationMs: 0,
+    invocations: 0,
+  });
+  const total = empty();
+  const usageCoverage = emptyUsageCoverage();
+  const byModel: Record<string, ReturnType<typeof empty>> = Object.create(null) as Record<string, ReturnType<typeof empty>>;
+  const byRole: Record<string, ReturnType<typeof empty>> = {};
+  const byStage: Record<number, ReturnType<typeof empty>> = {};
+
+  const add = (bucket: ReturnType<typeof empty>, inv: Pick<InvocationLedgerRow,
+    'costUsd' | 'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'durationMs'>): void => {
+    bucket.costUsd += inv.costUsd;
+    bucket.inputTokens += inv.inputTokens;
+    bucket.cachedTokens += inv.cachedTokens;
+    bucket.cacheWriteTokens += inv.cacheWriteTokens ?? 0;
+    bucket.outputTokens += inv.outputTokens;
+    bucket.durationMs += inv.durationMs;
+    bucket.invocations += 1;
+  };
+
+  for (const inv of invocations) {
+    add(total, inv);
+    usageCoverage[inv.usageStatus ?? 'unknown']++;
+    const models = Object.entries(inv.usageByModel ?? {});
+    if (models.length === 0) {
+      add(byModel[inv.model] ??= empty(), inv);
+    } else {
+      for (const [model, usage] of models) {
+        add(byModel[model] ??= empty(), {
+          inputTokens: usage.input, cachedTokens: usage.cachedInput ?? 0,
+          cacheWriteTokens: usage.cacheWriteInput, outputTokens: usage.output, costUsd: usage.costUsd,
+          // Wall time cannot be attributed to individual models in a mixed-model invocation.
+          durationMs: models.length === 1 ? inv.durationMs : 0,
+        });
+      }
+    }
+    add(byRole[inv.role] ??= empty(), inv);
+    add(byStage[inv.stage] ??= empty(), inv);
+  }
+
+  return { ...total, costBasis: 'estimated', usageCoverage, byModel, byRole, byStage };
 }
 
 export interface FailureSummary {
@@ -167,6 +328,8 @@ export interface FailureSummary {
   readonly failedAttempts: AttemptRow[];
   readonly failedGates: GateResultRow[];
   readonly failedInvocations: InvocationLedgerRow[];
+  /** Pending receipts may be in flight or interrupted; a terminal outcome is not known. */
+  readonly unsettledInvocations: (Omit<InvocationLedgerRow, 'status' | 'error'> & { readonly status: 'unsettled' })[];
 }
 
 export interface PendingIntentInput {
@@ -211,6 +374,7 @@ export interface UpsertTaskInput {
   readonly integratedCommit?: string;
   readonly authoredTree?: string;
   readonly lastAttemptId?: string;
+  readonly wipCompleted?: boolean;
 }
 
 export interface RecordAttemptInput {
@@ -234,26 +398,12 @@ export interface RecordGateResultInput {
   readonly evidence?: Record<string, unknown>;
   readonly deferred?: boolean;
   readonly deferralReason?: string;
+  readonly durationMs?: number;
+  readonly sessionId?: string;
   readonly createdAt?: string;
 }
 
-export interface RecordInvocationInput {
-  readonly id: string;
-  readonly generation: number;
-  readonly stage: number;
-  readonly role: AgentRole;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly model: string;
-  readonly attempt: number;
-  readonly inputTokens: number;
-  readonly cachedTokens: number;
-  readonly outputTokens: number;
-  readonly costUsd: number;
-  readonly durationMs: number;
-  readonly transportRetries: number;
-  readonly status: InvocationStatus;
-  readonly error?: string;
+export interface RecordInvocationInput extends Omit<InvocationLedgerRow, 'createdAt' | 'pending'> {
   readonly createdAt?: string;
 }
 
@@ -311,7 +461,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL,
   integrated_commit TEXT,
   authored_tree TEXT,
-  last_attempt_id TEXT
+  last_attempt_id TEXT,
+  wip_completed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -344,7 +495,9 @@ CREATE TABLE IF NOT EXISTS obligations (
   status TEXT NOT NULL CHECK(status IN ('open','discharged','unverified','waived')),
   evidence_tree TEXT,
   evidence_json TEXT,
-  waiver_reason TEXT
+  waiver_reason TEXT,
+  generation INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS gate_results (
@@ -359,6 +512,8 @@ CREATE TABLE IF NOT EXISTS gate_results (
   evidence_json TEXT,
   deferred INTEGER NOT NULL DEFAULT 0,
   deferral_reason TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  session_id TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -379,6 +534,8 @@ CREATE TABLE IF NOT EXISTS invocations (
   transport_retries INTEGER NOT NULL,
   status TEXT NOT NULL,
   error TEXT,
+  session_id TEXT,
+  started_at TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -388,7 +545,60 @@ CREATE TABLE IF NOT EXISTS flow_snapshots (
   snapshot_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS run_sessions (
+  session_id TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  pid INTEGER NOT NULL,
+  hostname TEXT NOT NULL,
+  command TEXT NOT NULL,
+  from_safe_point TEXT,
+  started_at TEXT NOT NULL,
+  last_heartbeat_at TEXT NOT NULL,
+  ended_at TEXT,
+  exit_status TEXT NOT NULL,
+  exit_reason TEXT,
+  merge_wait_ms INTEGER NOT NULL DEFAULT 0,
+  rebase_retries INTEGER NOT NULL DEFAULT 0,
+  discarded_candidates INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS activity_spans (
+  span_id TEXT PRIMARY KEY,
+  session_id TEXT,
+  generation INTEGER NOT NULL,
+  parent_span_id TEXT,
+  stage INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  label TEXT,
+  unit_id TEXT,
+  task_id TEXT,
+  invocation_id TEXT,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  duration_ms INTEGER,
+  meta_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_gen_stage ON activity_spans(generation, stage);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_status ON activity_spans(status);
 `;
+
+const SCHEMA_COLUMN_MIGRATIONS: ReadonlyArray<readonly [table: string, column: string, definition: string]> = [
+  ['gate_results', 'duration_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['gate_results', 'session_id', 'TEXT'],
+  ['invocations', 'session_id', 'TEXT'],
+  ['invocations', 'started_at', 'TEXT'],
+  // Nullable metering columns leave pre-metering rows with unknown coverage.
+  ['invocations', 'requested_model', 'TEXT'],
+  ['invocations', 'cache_write_tokens', 'INTEGER'],
+  ['invocations', 'usage_status', "TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable'))"],
+  ['invocations', 'usage_by_model_json', 'TEXT'],
+  ['invocations', 'pending', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'wip_completed', 'INTEGER NOT NULL DEFAULT 0'],
+  ['obligations', 'generation', 'INTEGER NOT NULL DEFAULT 0'],
+  ['obligations', 'updated_at', 'TEXT'],
+];
 
 type RawRow = Record<string, unknown>;
 
@@ -408,8 +618,38 @@ function num(value: unknown): number {
   return typeof value === 'number' ? value : Number(value);
 }
 
+function optNum(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'bigint') return Number(value);
+  return undefined;
+}
+
 function parseJson<T>(raw: string): T {
   return JSON.parse(raw) as T;
+}
+
+export type InvocationMetering = Pick<InvocationLedgerRow,
+  'requestedModel' | 'cacheWriteTokens' | 'usageStatus' | 'usageByModel' | 'pending'>;
+
+export function decodeInvocationMetering(row: RawRow): InvocationMetering {
+  return {
+    ...(row['pending'] === 1 ? { pending: true } : {}),
+    ...(row['requested_model'] != null ? { requestedModel: str(row['requested_model']) } : {}),
+    ...(row['cache_write_tokens'] != null ? { cacheWriteTokens: num(row['cache_write_tokens']) } : {}),
+    ...(row['usage_status'] != null ? { usageStatus: str(row['usage_status']) as InvocationRecord['usageStatus'] } : {}),
+    ...(row['usage_by_model_json'] != null ? {
+      usageByModel: parseJson<InvocationRecord['usageByModel']>(str(row['usage_by_model_json'])),
+    } : {}),
+  };
+}
+
+function computeDurationMs(startedAt: string, endedAt: string): number {
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(endedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    return 0;
+  }
+  return Math.max(0, Math.round(endMs - startMs));
 }
 
 export class RunLedger {
@@ -417,6 +657,8 @@ export class RunLedger {
   private readonly db: DatabaseSync;
   private closed = false;
   private txDepth = 0;
+  private readonly tablePresenceCache = new Map<string, boolean>();
+  private readonly tableColumnsCache = new Map<string, ReadonlySet<string>>();
 
   constructor(dbPath: string, options?: { readonly readOnly?: boolean }) {
     this.dbPath = dbPath;
@@ -434,6 +676,44 @@ export class RunLedger {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
+    this.withImmediateTx(undefined, () => this.migrateSchema());
+  }
+
+  private migrateSchema(): void {
+    for (const [table, column, definition] of SCHEMA_COLUMN_MIGRATIONS) {
+      if (!this.hasTable(table)) continue;
+      if (!this.hasColumn(table, column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+        this.tableColumnsCache.delete(table);
+      }
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status)');
+    if (Number(this.getPragma('user_version')) < 2) this.db.exec('PRAGMA user_version = 2');
+  }
+
+  private hasTable(tableName: string): boolean {
+    const cached = this.tablePresenceCache.get(tableName);
+    if (cached !== undefined) return cached;
+    const row = this.db
+      .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(tableName) as RawRow | undefined;
+    const exists = row !== undefined;
+    this.tablePresenceCache.set(tableName, exists);
+    return exists;
+  }
+
+  private hasColumn(tableName: string, columnName: string): boolean {
+    let cols = this.tableColumnsCache.get(tableName);
+    if (!cols) {
+      if (!this.hasTable(tableName)) {
+        cols = new Set<string>();
+      } else {
+        const rows = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as RawRow[];
+        cols = new Set<string>(rows.map((r) => str(r['name'])));
+      }
+      this.tableColumnsCache.set(tableName, cols);
+    }
+    return cols.has(columnName);
   }
 
   close(): void {
@@ -650,7 +930,7 @@ export class RunLedger {
         this.db
           .prepare(
             `UPDATE tasks
-             SET status = 'integrated', integrated_commit = ?, generation = ?
+             SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0
              WHERE task_id = ?`,
           )
           .run(commitOid, parsed.generation, parsed.taskId);
@@ -658,7 +938,7 @@ export class RunLedger {
         this.db
           .prepare(
             `UPDATE tasks
-             SET status = 'integrated', integrated_commit = ?, generation = ?
+             SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0
              WHERE unit_id = ?`,
           )
           .run(commitOid, parsed.generation, parsed.unitId);
@@ -724,11 +1004,11 @@ export class RunLedger {
               .prepare(
                 `INSERT INTO obligations (
                    obligation_id, kind, subject, owner_task_id, unit_id,
-                   status, evidence_tree, evidence_json, waiver_reason
-                 ) VALUES (?, 'audit-debt', ?, NULL, ?, 'open', NULL, NULL, NULL)
+                   status, evidence_tree, evidence_json, waiver_reason, generation, updated_at
+                 ) VALUES (?, 'audit-debt', ?, NULL, ?, 'open', NULL, NULL, NULL, ?, ?)
                  ON CONFLICT(obligation_id) DO NOTHING`,
               )
-              .run(obId, `${debt.filePath ?? parsed.unitId}: ${debt.message}`, parsed.unitId);
+              .run(obId, `${debt.filePath ?? parsed.unitId}: ${debt.message}`, parsed.unitId, parsed.generation, now);
           }
         } else {
           this.db
@@ -959,13 +1239,19 @@ export class RunLedger {
   }
 
   upsertTask(expectedGeneration: number, input: UpsertTaskInput): void {
+    const explicitWip =
+      input.wipCompleted !== undefined
+        ? (input.wipCompleted ? 1 : 0)
+        : input.status === 'integrated'
+          ? 0
+          : null;
     this.withImmediateTx(expectedGeneration, () => {
       this.db
         .prepare(
           `INSERT INTO tasks (
              task_id, unit_id, generation, owned_paths_json, depends_on_json,
-             status, integrated_commit, authored_tree, last_attempt_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             status, integrated_commit, authored_tree, last_attempt_id, wip_completed
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(task_id) DO UPDATE SET
              unit_id = excluded.unit_id,
              generation = excluded.generation,
@@ -974,7 +1260,8 @@ export class RunLedger {
              status = excluded.status,
              integrated_commit = excluded.integrated_commit,
              authored_tree = excluded.authored_tree,
-             last_attempt_id = excluded.last_attempt_id`,
+             last_attempt_id = excluded.last_attempt_id,
+             wip_completed = CASE WHEN ? IS NOT NULL THEN ? ELSE tasks.wip_completed END`,
         )
         .run(
           input.taskId,
@@ -986,7 +1273,25 @@ export class RunLedger {
           input.integratedCommit ?? null,
           input.authoredTree ?? null,
           input.lastAttemptId ?? null,
+          explicitWip ?? 0,
+          explicitWip,
+          explicitWip,
         );
+    });
+  }
+
+  markTaskWipCompleted(
+    expectedGeneration: number,
+    taskId: string,
+    unitId: string,
+    completed = true,
+  ): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db
+        .prepare(
+          `UPDATE tasks SET wip_completed = ? WHERE task_id = ? AND unit_id = ?`,
+        )
+        .run(completed ? 1 : 0, taskId, unitId);
     });
   }
 
@@ -1047,12 +1352,13 @@ export class RunLedger {
 
   upsertObligation(expectedGeneration: number, obligation: ObligationRecord): void {
     this.withImmediateTx(expectedGeneration, () => {
+      const now = new Date().toISOString();
       this.db
         .prepare(
           `INSERT INTO obligations (
              obligation_id, kind, subject, owner_task_id, unit_id,
-             status, evidence_tree, evidence_json, waiver_reason
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             status, evidence_tree, evidence_json, waiver_reason, generation, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(obligation_id) DO UPDATE SET
              kind = excluded.kind,
              subject = excluded.subject,
@@ -1061,7 +1367,9 @@ export class RunLedger {
              status = excluded.status,
              evidence_tree = excluded.evidence_tree,
              evidence_json = excluded.evidence_json,
-             waiver_reason = excluded.waiver_reason`,
+             waiver_reason = excluded.waiver_reason,
+             generation = excluded.generation,
+             updated_at = excluded.updated_at`,
         )
         .run(
           obligation.id,
@@ -1073,6 +1381,8 @@ export class RunLedger {
           obligation.evidenceTreeOid ?? null,
           obligation.evidence !== undefined ? JSON.stringify(obligation.evidence) : null,
           obligation.waiverReason ?? null,
+          expectedGeneration,
+          now,
         );
     });
   }
@@ -1086,13 +1396,15 @@ export class RunLedger {
   recordGateResult(expectedGeneration: number, input: RecordGateResultInput): void {
     this.withImmediateTx(expectedGeneration, () => {
       const createdAt = input.createdAt ?? new Date().toISOString();
+      const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
       const findings = input.findings.map((f) => GateFindingSchema.parse(f));
       this.db
         .prepare(
           `INSERT INTO gate_results (
              id, generation, scope_kind, scope_id, gate_name, tree_oid,
-             passed, findings_json, evidence_json, deferred, deferral_reason, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             passed, findings_json, evidence_json, deferred, deferral_reason,
+             duration_ms, session_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.id,
@@ -1106,6 +1418,8 @@ export class RunLedger {
           input.evidence ? JSON.stringify(input.evidence) : null,
           input.deferred ? 1 : 0,
           input.deferralReason ?? null,
+          durationMs,
+          input.sessionId ?? null,
           createdAt,
         );
     });
@@ -1126,20 +1440,44 @@ export class RunLedger {
     });
   }
 
-  /**
-   * Append an LLM invocation spend record. Never deleted on rewind so total
-   * run cost accounting remains monotonically accurate.
-   */
+  /** Reserve a receipt before dispatch so a process crash cannot disappear from usage coverage. */
+  beginInvocation(input: RecordInvocationInput): void {
+    this.writeInvocation({ ...input, status: 'failed', usageStatus: 'unavailable' }, true);
+  }
+
+  /** Settle a pending launch, or append its final receipt. Duplicate final receipts are rejected. */
   recordInvocation(input: RecordInvocationInput): void {
+    this.writeInvocation(input, false);
+  }
+
+  private writeInvocation(input: RecordInvocationInput, pending: boolean): void {
     this.withImmediateTx(undefined, () => {
       const createdAt = input.createdAt ?? new Date().toISOString();
-      this.db
+      const createdMs = Date.parse(createdAt);
+      const startedAt =
+        input.startedAt
+        ?? (!pending && Number.isFinite(createdMs)
+          ? new Date(createdMs - Math.max(0, input.durationMs)).toISOString()
+          : createdAt);
+      const { changes } = this.db
         .prepare(
           `INSERT INTO invocations (
              id, generation, stage, role, task_id, unit_id, model, attempt,
              input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
-             transport_retries, status, error, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             transport_retries, status, error, session_id, started_at, created_at, requested_model,
+             cache_write_tokens, usage_status, usage_by_model_json, pending
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             model = excluded.model, requested_model = COALESCE(excluded.requested_model, invocations.requested_model),
+             input_tokens = excluded.input_tokens, cached_tokens = excluded.cached_tokens,
+             cache_write_tokens = excluded.cache_write_tokens, output_tokens = excluded.output_tokens,
+             cost_usd = excluded.cost_usd, duration_ms = excluded.duration_ms, transport_retries = excluded.transport_retries,
+             usage_status = excluded.usage_status, usage_by_model_json = excluded.usage_by_model_json,
+             status = excluded.status, error = excluded.error,
+             session_id = COALESCE(invocations.session_id, excluded.session_id),
+             started_at = COALESCE(invocations.started_at, invocations.created_at),
+             created_at = excluded.created_at, pending = 0
+           WHERE invocations.pending = 1 AND excluded.pending = 0 AND invocations.generation = excluded.generation`,
         )
         .run(
           input.id,
@@ -1158,9 +1496,356 @@ export class RunLedger {
           input.transportRetries,
           input.status,
           input.error ?? null,
+          input.sessionId ?? null,
+          startedAt,
           createdAt,
+          input.requestedModel ?? null,
+          input.cacheWriteTokens ?? null,
+          input.usageStatus ?? null,
+          input.usageByModel === undefined ? null : JSON.stringify(input.usageByModel),
+          pending ? 1 : 0,
+        );
+      if (changes === 0) throw new Error(`Duplicate or mismatched invocation receipt: ${input.id}`);
+    });
+  }
+
+  // ─── Run Sessions & Activity Spans ────────────────────────────────────────
+
+  startSession(input: StartSessionInput): RunSessionRow {
+    const startedAt = input.startedAt ?? new Date().toISOString();
+    return this.withImmediateTx(undefined, () => {
+      this.db
+        .prepare(
+          `INSERT INTO run_sessions (
+             session_id, generation, pid, hostname, command, from_safe_point,
+             started_at, last_heartbeat_at, ended_at, exit_status, exit_reason,
+             merge_wait_ms, rebase_retries, discarded_candidates
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'running', NULL, 0, 0, 0)`,
+        )
+        .run(
+          input.sessionId,
+          input.generation,
+          input.pid,
+          input.hostname,
+          input.command,
+          input.fromSafePoint ?? null,
+          startedAt,
+          startedAt,
+        );
+      return {
+        sessionId: input.sessionId,
+        generation: input.generation,
+        pid: input.pid,
+        hostname: input.hostname,
+        command: input.command,
+        ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
+        startedAt,
+        lastHeartbeatAt: startedAt,
+        exitStatus: 'running',
+        mergeWaitMs: 0,
+        rebaseRetries: 0,
+        discardedCandidates: 0,
+      };
+    });
+  }
+
+  heartbeatSession(sessionId: string, opts?: HeartbeatSessionOptions): void {
+    const now = opts?.now ?? new Date().toISOString();
+    this.withImmediateTx(undefined, () => {
+      if (opts?.mergeMetrics) {
+        this.db
+          .prepare(
+            `UPDATE run_sessions
+             SET last_heartbeat_at = ?,
+                 merge_wait_ms = ?,
+                 rebase_retries = ?,
+                 discarded_candidates = ?
+             WHERE session_id = ? AND exit_status = 'running'`,
+          )
+          .run(
+            now,
+            Math.max(0, Math.round(opts.mergeMetrics.mergeQueueWaitMs)),
+            Math.max(0, Math.round(opts.mergeMetrics.rebaseRetries)),
+            Math.max(0, Math.round(opts.mergeMetrics.discardedCandidates)),
+            sessionId,
+          );
+      } else {
+        this.db
+          .prepare(
+            `UPDATE run_sessions
+             SET last_heartbeat_at = ?
+             WHERE session_id = ? AND exit_status = 'running'`,
+          )
+          .run(now, sessionId);
+      }
+    });
+  }
+
+  endSession(sessionId: string, input: EndSessionInput): void {
+    const endedAt = input.endedAt ?? new Date().toISOString();
+    this.withImmediateTx(undefined, () => {
+      if (input.mergeMetrics) {
+        this.db
+          .prepare(
+            `UPDATE run_sessions
+             SET exit_status = ?,
+                 exit_reason = ?,
+                 ended_at = ?,
+                 last_heartbeat_at = ?,
+                 merge_wait_ms = ?,
+                 rebase_retries = ?,
+                 discarded_candidates = ?
+             WHERE session_id = ?`,
+          )
+          .run(
+            input.status,
+            input.reason ?? null,
+            endedAt,
+            endedAt,
+            Math.max(0, Math.round(input.mergeMetrics.mergeQueueWaitMs)),
+            Math.max(0, Math.round(input.mergeMetrics.rebaseRetries)),
+            Math.max(0, Math.round(input.mergeMetrics.discardedCandidates)),
+            sessionId,
+          );
+      } else {
+        this.db
+          .prepare(
+            `UPDATE run_sessions
+             SET exit_status = ?,
+                 exit_reason = ?,
+                 ended_at = ?,
+                 last_heartbeat_at = ?
+             WHERE session_id = ?`,
+          )
+          .run(input.status, input.reason ?? null, endedAt, endedAt, sessionId);
+      }
+
+      if (this.hasTable('activity_spans')) {
+        const openSpans = this.db
+          .prepare(
+            `SELECT span_id, started_at
+             FROM activity_spans
+             WHERE session_id = ? AND status = 'running'`,
+          )
+          .all(sessionId) as RawRow[];
+        const interruptSpanStmt = this.db.prepare(
+          `UPDATE activity_spans
+           SET status = 'interrupted',
+               ended_at = ?,
+               duration_ms = ?
+           WHERE span_id = ?`,
+        );
+        for (const span of openSpans) {
+          const spanId = str(span['span_id']);
+          const startedAt = str(span['started_at']);
+          const spanEndedAt = endedAt >= startedAt ? endedAt : startedAt;
+          interruptSpanStmt.run(spanEndedAt, computeDurationMs(startedAt, spanEndedAt), spanId);
+        }
+      }
+    });
+  }
+
+  reconcileDeadSessions(opts?: ReconcileDeadSessionsOptions): number {
+    if (!this.hasTable('run_sessions')) return 0;
+    const localHost = opts?.localHostname ?? osHostname();
+    const checkPidAlive = opts?.isPidAlive ?? isPidAlive;
+    return this.withImmediateTx(undefined, () => {
+      const runningRows = this.db
+        .prepare(
+          `SELECT session_id, pid, hostname, last_heartbeat_at
+           FROM run_sessions
+           WHERE exit_status = 'running'`,
+        )
+        .all() as RawRow[];
+
+      const updateSessionStmt = this.db.prepare(
+        `UPDATE run_sessions
+         SET exit_status = 'crashed',
+             ended_at = ?,
+             exit_reason = 'Process exited unexpectedly'
+         WHERE session_id = ?`,
+      );
+      const hasSpans = this.hasTable('activity_spans');
+      const selectSpansStmt = hasSpans
+        ? this.db.prepare(
+            `SELECT span_id, started_at
+             FROM activity_spans
+             WHERE session_id = ? AND status = 'running'`,
+          )
+        : undefined;
+      const updateSpanStmt = hasSpans
+        ? this.db.prepare(
+            `UPDATE activity_spans
+             SET status = 'interrupted',
+                 ended_at = ?,
+                 duration_ms = ?
+             WHERE span_id = ?`,
+          )
+        : undefined;
+
+      let reconciled = 0;
+      for (const row of runningRows) {
+        const sid = str(row['session_id']);
+        if (opts?.excludeSessionId !== undefined && sid === opts.excludeSessionId) {
+          continue;
+        }
+        const host = str(row['hostname']);
+        if (host !== localHost) {
+          continue;
+        }
+        const pid = num(row['pid']);
+        if (checkPidAlive(pid)) {
+          continue;
+        }
+        const endedAt = str(row['last_heartbeat_at']);
+        updateSessionStmt.run(endedAt, sid);
+
+        if (selectSpansStmt && updateSpanStmt) {
+          const openSpans = selectSpansStmt.all(sid) as RawRow[];
+          for (const span of openSpans) {
+            const spanId = str(span['span_id']);
+            const startedAt = str(span['started_at']);
+            const spanEndedAt = endedAt >= startedAt ? endedAt : startedAt;
+            updateSpanStmt.run(spanEndedAt, computeDurationMs(startedAt, spanEndedAt), spanId);
+          }
+        }
+        reconciled += 1;
+      }
+      return reconciled;
+    });
+  }
+
+  listSessions(): RunSessionRow[] {
+    if (!this.hasTable('run_sessions')) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, generation, pid, hostname, command, from_safe_point,
+                started_at, last_heartbeat_at, ended_at, exit_status, exit_reason,
+                merge_wait_ms, rebase_retries, discarded_candidates
+         FROM run_sessions
+         ORDER BY started_at ASC, rowid ASC`,
+      )
+      .all() as RawRow[];
+    return rows.map((row) => this.mapSession(row));
+  }
+
+  getCumulativeMergeMetrics(): MergeMetricsSnapshot {
+    if (!this.hasTable('run_sessions')) {
+      return { mergeQueueWaitMs: 0, rebaseRetries: 0, discardedCandidates: 0 };
+    }
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(merge_wait_ms), 0) AS merge_wait_ms,
+                COALESCE(SUM(rebase_retries), 0) AS rebase_retries,
+                COALESCE(SUM(discarded_candidates), 0) AS discarded_candidates
+         FROM run_sessions`,
+      )
+      .get() as RawRow | undefined;
+    if (!row) {
+      return { mergeQueueWaitMs: 0, rebaseRetries: 0, discardedCandidates: 0 };
+    }
+    return {
+      mergeQueueWaitMs: num(row['merge_wait_ms'] ?? 0),
+      rebaseRetries: num(row['rebase_retries'] ?? 0),
+      discardedCandidates: num(row['discarded_candidates'] ?? 0),
+    };
+  }
+
+  startSpan(input: StartSpanInput): string {
+    const spanId = input.spanId ?? randomUUID();
+    const startedAt = input.startedAt ?? new Date().toISOString();
+    this.withImmediateTx(undefined, () => {
+      this.db
+        .prepare(
+          `INSERT INTO activity_spans (
+             span_id, session_id, generation, parent_span_id, stage, kind, label,
+             unit_id, task_id, invocation_id, status, started_at, ended_at, duration_ms, meta_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, ?)`,
+        )
+        .run(
+          spanId,
+          input.sessionId ?? null,
+          input.generation,
+          input.parentSpanId ?? null,
+          input.stage,
+          input.kind,
+          input.label ?? null,
+          input.unitId ?? null,
+          input.taskId ?? null,
+          input.invocationId ?? null,
+          startedAt,
+          input.meta !== undefined ? JSON.stringify(input.meta) : null,
         );
     });
+    return spanId;
+  }
+
+  endSpan(spanId: string, input: EndSpanInput): void {
+    const endedAt = input.endedAt ?? new Date().toISOString();
+    this.withImmediateTx(undefined, () => {
+      const existing = this.db
+        .prepare('SELECT started_at, meta_json FROM activity_spans WHERE span_id = ?')
+        .get(spanId) as RawRow | undefined;
+      if (!existing) return;
+
+      const startedAt = str(existing['started_at']);
+      const durationMs = computeDurationMs(startedAt, endedAt);
+
+      let nextMetaJson = optStr(existing['meta_json']) ?? null;
+      if (input.meta !== undefined) {
+        const prevMeta =
+          nextMetaJson !== null ? parseJson<Record<string, unknown>>(nextMetaJson) : {};
+        nextMetaJson = JSON.stringify({ ...prevMeta, ...input.meta });
+      }
+
+      this.db
+        .prepare(
+          `UPDATE activity_spans
+           SET status = ?, ended_at = ?, duration_ms = ?, meta_json = ?
+           WHERE span_id = ?`,
+        )
+        .run(input.status, endedAt, durationMs, nextMetaJson, spanId);
+    });
+  }
+
+  listSpans(filter?: ListSpansFilter): ActivitySpanRow[] {
+    if (!this.hasTable('activity_spans')) return [];
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter?.generation !== undefined) {
+      clauses.push('generation = ?');
+      params.push(filter.generation);
+    }
+    if (filter?.stage !== undefined) {
+      clauses.push('stage = ?');
+      params.push(filter.stage);
+    }
+    if (filter?.unitId !== undefined) {
+      clauses.push('unit_id = ?');
+      params.push(filter.unitId);
+    }
+    if (filter?.taskId !== undefined) {
+      clauses.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter?.status !== undefined) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.sessionId !== undefined) {
+      clauses.push('session_id = ?');
+      params.push(filter.sessionId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT span_id, session_id, generation, parent_span_id, stage, kind, label,
+                unit_id, task_id, invocation_id, status, started_at, ended_at, duration_ms, meta_json
+         FROM activity_spans ${where}
+         ORDER BY started_at ASC, rowid ASC`,
+      )
+      .all(...params) as RawRow[];
+    return rows.map((row) => this.mapSpan(row));
   }
 
   // ─── Rewind & Generation Fencing ──────────────────────────────────────────
@@ -1176,7 +1861,14 @@ export class RunLedger {
       const now = new Date().toISOString();
 
       this.db
-        .prepare('UPDATE run_meta SET generation = ?, active_commit = ?, updated_at = ? WHERE run_id = ?')
+        .prepare(
+          `UPDATE run_meta
+           SET generation = ?,
+               active_commit = ?,
+               status = CASE WHEN status IN ('completed', 'failed', 'cancelled') THEN 'stopped' ELSE status END,
+               updated_at = ?
+           WHERE run_id = ?`,
+        )
         .run(nextGeneration, newActiveCommit, now, meta.runId);
 
       // Abort any uncommitted pending intents from prior generations.
@@ -1226,7 +1918,7 @@ export class RunLedger {
       const allTasks = this.db.prepare('SELECT task_id, unit_id FROM tasks').all() as RawRow[];
       const resetTaskStmt = this.db.prepare(
         `UPDATE tasks
-         SET generation = ?, status = 'pending', integrated_commit = NULL, authored_tree = NULL
+         SET generation = ?, status = 'pending', integrated_commit = NULL, authored_tree = NULL, wip_completed = 0
          WHERE task_id = ?`,
       );
       for (const row of allTasks) {
@@ -1238,16 +1930,51 @@ export class RunLedger {
         }
       }
 
+      // Mark any still-running spans from older generations as interrupted.
+      if (this.hasTable('activity_spans')) {
+        const staleSpans = this.db
+          .prepare(
+            `SELECT span_id, started_at
+             FROM activity_spans
+             WHERE status = 'running' AND generation < ?`,
+          )
+          .all(nextGeneration) as RawRow[];
+        const interruptSpanStmt = this.db.prepare(
+          `UPDATE activity_spans
+           SET status = 'interrupted', ended_at = ?, duration_ms = ?
+           WHERE span_id = ?`,
+        );
+        for (const span of staleSpans) {
+          const spanId = str(span['span_id']);
+          const startedAt = str(span['started_at']);
+          interruptSpanStmt.run(now, computeDurationMs(startedAt, now), spanId);
+        }
+      }
+
       return nextGeneration;
     });
   }
 
   // ─── Inspection & Queries ─────────────────────────────────────────────────
 
-  listSafePoints(): SafePointRecord[] {
+  listSafePoints(filter?: ListSafePointsFilter): SafePointRecord[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter?.generation !== undefined) {
+      clauses.push('generation = ?');
+      params.push(filter.generation);
+    }
+    if (filter?.maxGeneration !== undefined) {
+      clauses.push('generation <= ?');
+      params.push(filter.maxGeneration);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
-      .prepare('SELECT name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at FROM safe_points ORDER BY created_at ASC')
-      .all() as RawRow[];
+      .prepare(
+        `SELECT name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at
+         FROM safe_points ${where} ORDER BY created_at ASC`,
+      )
+      .all(...params) as RawRow[];
     return rows.map((row) => this.mapSafePoint(row));
   }
 
@@ -1293,10 +2020,11 @@ export class RunLedger {
       params.push(filter.status);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const wipCol = this.hasColumn('tasks', 'wip_completed') ? 'wip_completed' : '0 AS wip_completed';
     const rows = this.db
       .prepare(
         `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-                status, integrated_commit, authored_tree, last_attempt_id
+                status, integrated_commit, authored_tree, last_attempt_id, ${wipCol}
          FROM tasks ${where} ORDER BY task_id ASC`,
       )
       .all(...params) as RawRow[];
@@ -1304,10 +2032,11 @@ export class RunLedger {
   }
 
   getTask(taskId: string): TaskRow | undefined {
+    const wipCol = this.hasColumn('tasks', 'wip_completed') ? 'wip_completed' : '0 AS wip_completed';
     const row = this.db
       .prepare(
         `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-                status, integrated_commit, authored_tree, last_attempt_id
+                status, integrated_commit, authored_tree, last_attempt_id, ${wipCol}
          FROM tasks WHERE task_id = ?`,
       )
       .get(taskId) as RawRow | undefined;
@@ -1388,10 +2117,17 @@ export class RunLedger {
       params.push(filter.generation);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const durationCol = this.hasColumn('gate_results', 'duration_ms')
+      ? 'duration_ms'
+      : '0 AS duration_ms';
+    const sessionCol = this.hasColumn('gate_results', 'session_id')
+      ? 'session_id'
+      : 'NULL AS session_id';
     const rows = this.db
       .prepare(
         `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
-                passed, findings_json, evidence_json, deferred, deferral_reason, created_at
+                passed, findings_json, evidence_json, deferred, deferral_reason,
+                ${durationCol}, ${sessionCol}, created_at
          FROM gate_results ${where} ORDER BY created_at ASC`,
       )
       .all(...params) as RawRow[];
@@ -1425,59 +2161,20 @@ export class RunLedger {
 
   listInvocations(): InvocationLedgerRow[] {
     const rows = this.db
-      .prepare(
-        `SELECT id, generation, stage, role, task_id, unit_id, model, attempt,
-                input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
-                transport_retries, status, error, created_at
-         FROM invocations ORDER BY created_at ASC`,
-      )
+      .prepare('SELECT * FROM invocations ORDER BY created_at ASC')
       .all() as RawRow[];
     return rows.map((row) => this.mapInvocation(row));
   }
 
+  getTokenBudgetUsage(): { totalTokens: number; incompleteInvocations: number } {
+    const filter = this.hasColumn('invocations', 'usage_status') ? " FILTER (WHERE usage_status IS NOT 'complete')" : '';
+    const row = this.db.prepare(`SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS total_tokens,
+      COUNT(*)${filter} AS incomplete_invocations FROM invocations`).get()!;
+    return { totalTokens: num(row['total_tokens']), incompleteInvocations: num(row['incomplete_invocations']) };
+  }
+
   getCostSummary(): CostSummary {
-    const rows = this.listInvocations();
-    const empty = (): {
-      costUsd: number;
-      inputTokens: number;
-      cachedTokens: number;
-      outputTokens: number;
-      durationMs: number;
-      invocations: number;
-    } => ({
-      costUsd: 0,
-      inputTokens: 0,
-      cachedTokens: 0,
-      outputTokens: 0,
-      durationMs: 0,
-      invocations: 0,
-    });
-
-    const total = empty();
-    const byModel: Record<string, ReturnType<typeof empty>> = {};
-    const byRole: Record<string, ReturnType<typeof empty>> = {};
-    const byStage: Record<number, ReturnType<typeof empty>> = {};
-
-    const add = (bucket: ReturnType<typeof empty>, inv: InvocationLedgerRow): void => {
-      bucket.costUsd += inv.costUsd;
-      bucket.inputTokens += inv.inputTokens;
-      bucket.cachedTokens += inv.cachedTokens;
-      bucket.outputTokens += inv.outputTokens;
-      bucket.durationMs += inv.durationMs;
-      bucket.invocations += 1;
-    };
-
-    for (const inv of rows) {
-      add(total, inv);
-      const modelBucket = (byModel[inv.model] ??= empty());
-      add(modelBucket, inv);
-      const roleBucket = (byRole[inv.role] ??= empty());
-      add(roleBucket, inv);
-      const stageBucket = (byStage[inv.stage] ??= empty());
-      add(stageBucket, inv);
-    }
-
-    return { ...total, byModel, byRole, byStage };
+    return summarizeInvocationCosts(this.listInvocations());
   }
 
   getFailures(generation?: number): FailureSummary {
@@ -1488,10 +2185,18 @@ export class RunLedger {
       (a) => a.status === 'failed' && (generation === undefined || a.generation === generation),
     );
     const failedGates = this.listGateResults({ generation }).filter((g) => !g.passed);
-    const failedInvocations = this.listInvocations().filter(
-      (i) => i.status !== 'ok' && (generation === undefined || i.generation === generation),
-    );
-    return { failedTasks, failedAttempts, failedGates, failedInvocations };
+    const failedInvocations: InvocationLedgerRow[] = [];
+    const unsettledInvocations: FailureSummary['unsettledInvocations'] = [];
+    for (const inv of this.listInvocations()) {
+      if (generation !== undefined && inv.generation !== generation) continue;
+      if (inv.pending) {
+        const { error: _provisionalError, ...receipt } = inv;
+        unsettledInvocations.push({ ...receipt, status: 'unsettled' });
+      } else if (inv.status !== 'ok') {
+        failedInvocations.push(inv);
+      }
+    }
+    return { failedTasks, failedAttempts, failedGates, failedInvocations, unsettledInvocations };
   }
 
   getPendingIntents(): IntentRow[] {
@@ -1642,6 +2347,7 @@ export class RunLedger {
       ...(integratedCommit !== undefined ? { integratedCommit } : {}),
       ...(authoredTree !== undefined ? { authoredTree } : {}),
       ...(lastAttemptId !== undefined ? { lastAttemptId } : {}),
+      wipCompleted: num(row['wip_completed'] ?? 0) === 1,
     };
   }
 
@@ -1695,6 +2401,7 @@ export class RunLedger {
   private mapGateResult(row: RawRow): GateResultRow {
     const evidenceRaw = optStr(row['evidence_json']);
     const deferralReason = optStr(row['deferral_reason']);
+    const sessionId = optStr(row['session_id']);
     const findingsRaw = parseJson<unknown[]>(str(row['findings_json']));
     return {
       id: str(row['id']),
@@ -1708,6 +2415,8 @@ export class RunLedger {
       ...(evidenceRaw !== undefined ? { evidence: parseJson<Record<string, unknown>>(evidenceRaw) } : {}),
       deferred: num(row['deferred']) === 1,
       ...(deferralReason !== undefined ? { deferralReason } : {}),
+      durationMs: num(row['duration_ms'] ?? 0),
+      ...(sessionId !== undefined ? { sessionId } : {}),
       createdAt: str(row['created_at']),
     };
   }
@@ -1716,8 +2425,12 @@ export class RunLedger {
     const taskId = optStr(row['task_id']);
     const unitId = optStr(row['unit_id']);
     const error = optStr(row['error']);
+    const sessionId = optStr(row['session_id']);
+    // Pre-telemetry provisional receipts used created_at for the durable dispatch time.
+    const startedAt = optStr(row['started_at']) ?? (row['pending'] === 1 ? optStr(row['created_at']) : undefined);
     return {
       id: str(row['id']),
+      ...decodeInvocationMetering(row),
       generation: num(row['generation']),
       stage: num(row['stage']),
       role: str(row['role']) as AgentRole,
@@ -1731,9 +2444,62 @@ export class RunLedger {
       costUsd: num(row['cost_usd']),
       durationMs: num(row['duration_ms']),
       transportRetries: num(row['transport_retries']),
-      status: str(row['status']) as InvocationStatus,
+      status: str(row['status']) as InvocationRecord['status'],
       ...(error !== undefined ? { error } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
       createdAt: str(row['created_at']),
+    };
+  }
+
+  private mapSession(row: RawRow): RunSessionRow {
+    const fromSafePoint = optStr(row['from_safe_point']);
+    const endedAt = optStr(row['ended_at']);
+    const exitReason = optStr(row['exit_reason']);
+    return {
+      sessionId: str(row['session_id']),
+      generation: num(row['generation']),
+      pid: num(row['pid']),
+      hostname: str(row['hostname']),
+      command: str(row['command']) as SessionCommand,
+      ...(fromSafePoint !== undefined ? { fromSafePoint } : {}),
+      startedAt: str(row['started_at']),
+      lastHeartbeatAt: str(row['last_heartbeat_at']),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      exitStatus: str(row['exit_status']) as SessionExitStatus,
+      ...(exitReason !== undefined ? { exitReason } : {}),
+      mergeWaitMs: num(row['merge_wait_ms'] ?? 0),
+      rebaseRetries: num(row['rebase_retries'] ?? 0),
+      discardedCandidates: num(row['discarded_candidates'] ?? 0),
+    };
+  }
+
+  private mapSpan(row: RawRow): ActivitySpanRow {
+    const sessionId = optStr(row['session_id']);
+    const parentSpanId = optStr(row['parent_span_id']);
+    const label = optStr(row['label']);
+    const unitId = optStr(row['unit_id']);
+    const taskId = optStr(row['task_id']);
+    const invocationId = optStr(row['invocation_id']);
+    const endedAt = optStr(row['ended_at']);
+    const durationMs = optNum(row['duration_ms']);
+    const metaRaw = optStr(row['meta_json']);
+    return {
+      spanId: str(row['span_id']),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      generation: num(row['generation']),
+      ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+      stage: num(row['stage']),
+      kind: str(row['kind']),
+      ...(label !== undefined ? { label } : {}),
+      ...(unitId !== undefined ? { unitId } : {}),
+      ...(taskId !== undefined ? { taskId } : {}),
+      ...(invocationId !== undefined ? { invocationId } : {}),
+      status: str(row['status']) as SpanStatus,
+      startedAt: str(row['started_at']),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(metaRaw !== undefined ? { meta: parseJson<Record<string, unknown>>(metaRaw) } : {}),
     };
   }
 }

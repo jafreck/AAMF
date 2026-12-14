@@ -53,7 +53,7 @@ AAMF is organized around five hardened architectural pillars:
 
 - **Node.js 24+** (pinned in `.nvmrc`)
 - **Git** and a **SCIP indexer** for your source language (e.g., `scip-typescript`, `scip-python`, `scip-clang`, `scip-go`, `rust-analyzer`, `scip-dotnet`)
-- **Copilot CLI** (`copilot`) or **Claude Code CLI** (`claude`) on `PATH` (or `agents.runtime: "replay"` for deterministic offline replay)
+- **Copilot CLI** (`copilot`, with `--usage-output-file` support) or **Claude Code CLI** (`claude`) on `PATH` (or `agents.runtime: "replay"` for deterministic offline replay)
 
 ### Minimal 10-Line Configuration
 
@@ -101,5 +101,7 @@ npx aamf visualize -c migration.config.json [--plan .aamf/plan/frozen-plan.json]
 ```
 
 Every progress snapshot also writes `<stateDir>/progress.html` atomically alongside `progress.json` and `progress.md` so an offline, color-coded left-to-right task graph is always in sync on disk.
+
+`inspect cost` shows recorded input and output tokens, cache usage, metering coverage, and estimated USD at the configured model rates. Set `agents.tokenBudget` to stop admitting new attempts when the run reaches its token limit. Retries and rewound work still count; estimates are not provider invoices.
 
 For full configuration options, policy controls, language pack overrides, and coverage thresholds, see [docs/configuration.md](docs/configuration.md).

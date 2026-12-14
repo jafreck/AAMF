@@ -211,10 +211,11 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
           'gpt-6.2-astra': {
             inputPerMillionUsd: 10,
             cachedInputPerMillionUsd: 1,
+            cacheWritePerMillionUsd: 12.5,
             outputPerMillionUsd: 30,
           },
         },
-        budgetUsd: 250,
+        tokenBudget: 2_000_000,
         replayDir: './recordings',
       },
       pipeline: {
@@ -263,7 +264,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     });
     expect(spec.agents.byRole?.architect).toEqual({ tier: 'frontier', effort: 'max' });
     expect(spec.agents.byRole?.['doc-writer']).toEqual({ model: 'claude-haiku-4.5', context: null });
-    expect(spec.agents.budgetUsd).toBe(250);
+    expect(spec.agents.tokenBudget).toBe(2_000_000);
 
     expect(spec.pipeline.stateDir).toBe(resolve(workDir, './state-dir'));
     expect(spec.pipeline.polish.enabled).toBe(true);
@@ -380,7 +381,10 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       { ...minimalConfig, verification: { stage4ParallelWidth: 9 } },
       { ...minimalConfig, verification: { maxApiEvolutionsPerUnit: 0 } },
       { ...minimalConfig, agents: { concurrency: 0 } },
-      { ...minimalConfig, agents: { budgetUsd: -10 } },
+      { ...minimalConfig, agents: { tokenBudget: 0 } },
+      { ...minimalConfig, agents: { tokenBudget: -10 } },
+      { ...minimalConfig, agents: { tokenBudget: 1.5 } },
+      { ...minimalConfig, agents: { budgetUsd: 250 } },
     ];
 
     for (const candidate of invalidCases) {

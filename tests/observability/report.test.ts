@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RunLedger } from '../../src/workspace/index.js';
 import { ObligationLedger } from '../../src/verification/index.js';
-import { ProgressReporter, ReportGenerator } from '../../src/observability/index.js';
+import { formatInspectCost, ProgressReporter, ReportGenerator } from '../../src/observability/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'report-v2');
@@ -129,6 +129,7 @@ function seedLedgerWithGates(
     attempt: 1,
     inputTokens: 1000,
     cachedTokens: 0,
+    usageStatus: 'partial',
     outputTokens: 300,
     costUsd: 0.05,
     durationMs: 1200,
@@ -146,6 +147,8 @@ function seedLedgerWithGates(
     attempt: 1,
     inputTokens: 3000,
     cachedTokens: 2000,
+    cacheWriteTokens: 100,
+    usageStatus: 'complete',
     outputTokens: 500,
     costUsd: 0.03,
     durationMs: 2500,
@@ -198,7 +201,7 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
     });
 
     progress.onTaskStarted('t1', 'u1');
-    progress.recordInvocation({ inputTokens: 1000, cachedTokens: 750, outputTokens: 200, costUsd: 0.012 });
+    progress.recordInvocation({ inputTokens: 1000, cachedTokens: 750, cacheWriteTokens: 50, outputTokens: 200, costUsd: 0.012, usageStatus: 'partial' });
     clock += 4500;
     progress.onTaskCompleted('t1', 'u1');
     progress.onUnitCertified('u1');
@@ -230,10 +233,14 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
     expect(md).toContain('Migration Progress — demo-proj');
     expect(md).toContain('`cut-1`');
     expect(md).toContain('progress.html');
+    expect(md).toContain('50 cache writes');
+    expect(md).toContain('0 complete, 1 partial');
+    expect(html).toContain('0/1 calls fully metered');
     expect(json['cacheHitRate']).toBe(0.75);
     expect(html).toContain('demo-proj');
     expect(html).toContain('State Legend');
-    expect(html).toContain('data-node-id="t1"');
+    expect(html).toContain('data-node-id="u1"');
+    expect(html).toContain('"taskId":"t1"');
 
     // Provisional unit certification increments unitsProvisional
     progress.onUnitCertified('u1', 'provisional');
@@ -308,6 +315,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(res1.report.cost.costUsd).toBe(0.08);
       expect(res1.report.cost.totalTokens).toBe(4800);
       expect(res1.report.cost.cachedTokens).toBe(2000);
+      expect(res1.report.cost.cacheWriteTokens).toBe(100);
+      expect(res1.report.cost.usageCoverage).toEqual({ complete: 1, partial: 1, unavailable: 0, unknown: 0 });
       expect(res1.report.cost.cacheHitRate).toBe(0.5);
       expect(res1.report.cost.totalInvocations).toBe(2);
       expect(res1.report.cost.byRole['architect']?.invocations).toBe(1);
@@ -318,6 +327,12 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(res1.report.execution.discardedCandidates).toBe(1);
       expect(res1.markdown).toContain('`differentially-verified`');
       expect(res1.markdown).toContain('50.0% prompt cache hit rate');
+      expect(res1.markdown).toContain('**Estimated Cost**');
+      expect(res1.markdown).toContain('1 complete, 1 partial');
+      const inspect = formatInspectCost(ledger1.getCostSummary());
+      expect(inspect).toContain('Estimated cost: $0.0800');
+      expect(inspect).toContain('cacheWrites=100');
+      expect(inspect).toContain('1 complete, 1 partial');
       expect(res1.markdown).toContain('Effective Parallel Width**: 3.2');
 
       // Failed task attempts in the active generation are included in discardedCandidates
@@ -692,6 +707,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
         attempt: 1,
         inputTokens: 10_000,
         cachedTokens: 8_000,
+        cacheWriteTokens: 100,
+        usageStatus: 'complete',
         outputTokens: 2_000,
         costUsd: 0.42,
         durationMs: 1_500,
@@ -767,6 +784,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(hydrated.invocations).toBe(2);
       expect(hydrated.inputTokens).toBe(30_000);
       expect(hydrated.cachedTokens).toBe(27_000);
+      expect(hydrated.cacheWriteTokens).toBe(100);
+      expect(hydrated.usageCoverage).toEqual({ complete: 1, unknown: 1, partial: 0, unavailable: 0 });
       expect(hydrated.outputTokens).toBe(5_000);
       expect(hydrated.cacheHitRate).toBe(0.9);
       expect(hydrated.costUsd).toBe(1);
@@ -794,6 +813,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       progress.recordInvocation({
         inputTokens: 10_000,
         cachedTokens: 9_000,
+        cacheWriteTokens: 25,
+        usageStatus: 'partial',
         outputTokens: 1_000,
         costUsd: 0.25,
       });
@@ -801,6 +822,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(afterNew.invocations).toBe(3);
       expect(afterNew.inputTokens).toBe(40_000);
       expect(afterNew.cachedTokens).toBe(36_000);
+      expect(afterNew.cacheWriteTokens).toBe(125);
+      expect(afterNew.usageCoverage.partial).toBe(1);
       expect(afterNew.outputTokens).toBe(6_000);
       expect(afterNew.costUsd).toBe(1.25);
 
@@ -811,6 +834,7 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(afterRewind.currentStage).toBe(2);
       expect(afterRewind.invocations).toBe(2); // matches authoritative ledger rows
       expect(afterRewind.costUsd).toBe(1);
+      expect(afterRewind.usageCoverage).toEqual(hydrated.usageCoverage);
       expect(afterRewind.unitsCertified).toBe(1);
       expect(afterRewind.units.find((u) => u.unitId === 'syntax')?.status).toBe('pending');
       expect(afterRewind.units.find((u) => u.unitId === 'fts5')?.status).toBe('pending');

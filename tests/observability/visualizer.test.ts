@@ -3,7 +3,7 @@ import { get as httpGet, request as httpRequest } from 'node:http';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MigrationVisualizerServer,
   ProgressReporter,
@@ -313,6 +313,9 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     await writeJson(join(planDir, 'plan', 'frozen-plan.json'), plan);
     const legacySnap = {
       ...createWaitingSnapshot('legacy-proj'),
+      invocations: 3,
+      usageCoverage: undefined,
+      cacheWriteTokens: undefined,
       unitsProvisional: undefined,
       units: [{ unitId: 'core', name: '', dependsOn: [], status: 'provisional', totalTasks: 1, completedTasks: 1 }],
       tasks: [{ taskId: 't2', unitId: 'app', name: '', dependsOn: [], status: 'pending' }],
@@ -322,6 +325,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(normalized.tasks[0]?.dependsOn).toEqual(['t1']);
     expect(normalized.units[0]?.targetPath).toBe('crates/core');
     expect(normalized.unitsProvisional).toBe(1);
+    expect(normalized.usageCoverage).toEqual({ complete: 0, partial: 0, unavailable: 0, unknown: 3 });
 
     // Fallback to SQLite RunLedger when progress.json does not exist yet
     const ledgerDir = await makeTempDir('ledger-fallback');
@@ -398,6 +402,8 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
         attempt: 1,
         inputTokens: 2000,
         cachedTokens: 1000,
+        cacheWriteTokens: 300,
+        usageStatus: 'partial',
         outputTokens: 400,
         costUsd: 0.02,
         durationMs: 1500,
@@ -426,7 +432,21 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       expect(fromLedger!.tasksRunning).toBe(1);
       expect(fromLedger!.unitsCertified).toBe(1);
       expect(fromLedger!.cacheHitRate).toBe(0.5);
+      expect(fromLedger!.cacheWriteTokens).toBe(300);
+      expect(fromLedger!.usageCoverage.partial).toBe(1);
       expect(fromLedger!.tasks.find((t) => t.taskId === 't2')?.dependsOn).toEqual(['t1']);
+
+      const reporter = new ProgressReporter({ projectName: 'embedded', runId: 'run-ledger-1' });
+      const embedded = new MigrationVisualizerServer({ reporter, stateDir: ledgerDir });
+      const stale = { ...reporter.getSnapshot(), invocations: 9, costUsd: 99 };
+      embedded.broadcast(stale);
+      await vi.waitFor(() => expect(embedded.getCurrentSnapshot()).toMatchObject({
+        invocations: 1, costUsd: 0.02, cacheWriteTokens: 300, usageCoverage: { partial: 1 },
+      }));
+      embedded.broadcast({ ...stale, runId: 'other-run' });
+      await vi.waitFor(() => expect(embedded.getCurrentSnapshot()).toMatchObject({
+        runId: 'other-run', invocations: 9, costUsd: 99,
+      }));
     } finally {
       await activeLock.release();
     }
@@ -835,8 +855,9 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       unitsTotal: 2,
       unitsCertified: 1,
       unitsProvisional: 0,
-      invocations: 0,
-      costUsd: 0,
+      // Stale projections cannot override the matching ledger, even when larger.
+      invocations: 2,
+      costUsd: 5,
       units: [
         { unitId: 'core', name: 'Core Library', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 },
         { unitId: 'app', name: 'App Binary', dependsOn: ['core'], status: 'in-progress', totalTasks: 1, completedTasks: 0 },
@@ -874,6 +895,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     expect(() => new Script(failedScript![1]!)).not.toThrow();
 
     // 3. Active run.lock overrides stale failed/completed flow_snapshots (exact resumed run / coreclr case)
+    //    AND stale pre-lock progress.json 'running' tasks are NOT trusted until refreshed post-lock.
     const liveLock = new RunLock({
       lockPath,
       projectName: 'liveness-proj',
@@ -885,8 +907,32 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       expect(resumedSnap!.runStatus).toBe('running');
       expect(resumedSnap!.runPid).toBe(process.pid);
       expect(resumedSnap!.runStatusReason).toBeUndefined();
-      expect(resumedSnap!.activeWorkers).toBe(1);
-      expect(resumedSnap!.tasksRunning).toBe(1);
+      // Pre-lock progress.json had stale t2='running' from 2026-12-13; projector must not trust it
+      expect(resumedSnap!.activeWorkers).toBe(0);
+      expect(resumedSnap!.tasksRunning).toBe(0);
+
+      // Once a post-lock progress.json is written, running tasks & activeWorkers reflect live state
+      await writeJson(join(dir, 'progress.json'), {
+        ...createWaitingSnapshot('liveness-proj'),
+        runId: 'run-exited-fail',
+        runStatus: 'running',
+        currentStage: 3,
+        activeWorkers: 1,
+        tasksTotal: 2,
+        tasksCompleted: 1,
+        tasksRunning: 1,
+        units: [
+          { unitId: 'core', name: 'Core Library', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 },
+          { unitId: 'app', name: 'App Binary', dependsOn: ['core'], status: 'in-progress', totalTasks: 1, completedTasks: 0 },
+        ],
+        tasks: [
+          { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'integrated' },
+          { taskId: 't2', unitId: 'app', name: 'CLI Main', dependsOn: ['t1'], status: 'running' },
+        ],
+      });
+      const freshResumedSnap = await loadSnapshotFromStateDir(dir, 'liveness-proj');
+      expect(freshResumedSnap!.activeWorkers).toBe(1);
+      expect(freshResumedSnap!.tasksRunning).toBe(1);
     } finally {
       await liveLock.release();
     }
@@ -1086,5 +1132,254 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       runStatus: 'plan-preview',
     });
     expect(previewHtml).toContain('PLAN PREVIEW');
+  });
+
+  it('serves /api/state, /api/layout/unit/:unitId, /api/inspect/:kind/:id, /api/timeline, /api/history, and filtered /api/logs', async () => {
+    const stateDir = await makeTempDir('new-api-endpoints');
+    const plan = makePlan();
+    await mkdir(join(stateDir, 'plan'), { recursive: true });
+    await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), plan);
+    await mkdir(join(stateDir, 'logs', 'agents'), { recursive: true });
+    await writeFile(join(stateDir, 'logs', 'agents', 'inv-api-1.log'), 'api test log\n', 'utf-8');
+    await writeFile(
+      join(stateDir, 'logs', 'migration.log'),
+      [
+        JSON.stringify({ timestamp: '2026-12-14T10:00:00.000Z', level: 'info', source: 'runtime', unitId: 'core', taskId: 't1', message: 'Task t1 info' }),
+        JSON.stringify({ timestamp: '2026-12-14T10:01:00.000Z', level: 'warn', source: 'runtime', unitId: 'app', taskId: 't2', message: 'Task t2 warning' }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-api-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-api-1',
+        generation: 0,
+        pid: process.pid,
+        hostname: 'api-host',
+        command: 'run',
+        startedAt: '2026-12-14T10:00:00.000Z',
+      });
+      ledger.upsertUnit(0, { unitId: 'core', targetPath: 'crates/core', status: 'certified' });
+      ledger.upsertUnit(0, { unitId: 'app', targetPath: 'crates/app', status: 'in-progress' });
+      ledger.upsertTask(0, { taskId: 't1', unitId: 'core', ownedPaths: ['crates/core/src/types.rs'], dependsOn: [], status: 'integrated', integratedCommit: 'a'.repeat(40) });
+      ledger.upsertTask(0, { taskId: 't2', unitId: 'app', ownedPaths: ['crates/app/src/main.rs'], dependsOn: ['t1'], status: 'pending' });
+      ledger.recordSafePoint(0, {
+        name: 'skeleton',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-14T10:00:10.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'inv-api-1',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 't1',
+        unitId: 'core',
+        model: 'sonnet',
+        attempt: 1,
+        inputTokens: 1000,
+        cachedTokens: 500,
+        outputTokens: 200,
+        costUsd: 0.05,
+        durationMs: 3000,
+        transportRetries: 0,
+        status: 'ok',
+        sessionId: 'ses-api-1',
+        createdAt: '2026-12-14T10:00:30.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const server = new MigrationVisualizerServer({
+      stateDir,
+      projectName: 'api-proj',
+      port: 0,
+      pollIntervalMs: 60_000,
+      heartbeatIntervalMs: 60_000,
+    });
+    activeServers.push(server);
+    const addr = await server.start();
+
+    // 1. /api/state returns lightweight { topologyHash, snapshot } without layout SVG geometry
+    const stateRes = await httpRequestText(`${addr.url}/api/state`);
+    expect(stateRes.status).toBe(200);
+    const stateJson = JSON.parse(stateRes.body) as { topologyHash: string; snapshot: ProgressSnapshot; taskLayout?: unknown };
+    expect(stateJson.topologyHash).toMatch(/^[a-f0-9]{16}$/);
+    expect(stateJson.snapshot.runId).toBe('run-api-1');
+    expect(stateJson.taskLayout).toBeUndefined();
+
+    // 2. /api/layout/unit/:unitId returns cached unit-scoped layout and validates URI encoding
+    const unitLayoutRes = await httpRequestText(`${addr.url}/api/layout/unit/core`);
+    expect(unitLayoutRes.status).toBe(200);
+    const unitLayout = JSON.parse(unitLayoutRes.body) as { nodes: Array<{ id: string }> };
+    expect(unitLayout.nodes.map((n) => n.id)).toContain('t1');
+    // Second request hits cache
+    const unitLayoutCached = await httpRequestText(`${addr.url}/api/layout/unit/core`);
+    expect(unitLayoutCached.status).toBe(200);
+    expect((await httpRequestText(`${addr.url}/api/layout/unit/%E0%A4%A`)).status).toBe(400);
+
+    // 3. /api/inspect/:kind/:id across all 6 kinds + error validation
+    for (const [kind, id] of [
+      ['stage', '3'],
+      ['session', 'ses-api-1'],
+      ['unit', 'core'],
+      ['task', 't1'],
+      ['invocation', 'inv-api-1'],
+      ['safe-point', 'skeleton'],
+    ] as const) {
+      const res = await httpRequestText(`${addr.url}/api/inspect/${kind}/${id}?includePriorGenerations=false`);
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({ kind, id });
+    }
+    expect((await httpRequestText(`${addr.url}/api/inspect/bogus/123`)).status).toBe(400);
+    expect((await httpRequestText(`${addr.url}/api/inspect/task/%E0%A4%A`)).status).toBe(400);
+
+    // 4. /api/timeline and /api/history
+    const timelineRes = await httpRequestText(`${addr.url}/api/timeline`);
+    expect(timelineRes.status).toBe(200);
+    expect(JSON.parse(timelineRes.body)).toMatchObject({ runId: 'run-api-1' });
+
+    const historyRes = await httpRequestText(`${addr.url}/api/history`);
+    expect(historyRes.status).toBe(200);
+    expect(JSON.parse(historyRes.body)).toMatchObject({ runId: 'run-api-1' });
+
+    // 5. /api/logs with structured query filters
+    const filteredLogs = await httpRequestText(`${addr.url}/api/logs?level=warn&unitId=app&taskId=t2&limit=5`);
+    expect(filteredLogs.status).toBe(200);
+    const parsedLogs = JSON.parse(filteredLogs.body) as { logs: Array<{ taskId: string; level: string }> };
+    expect(parsedLogs.logs).toHaveLength(1);
+    expect(parsedLogs.logs[0]).toMatchObject({ taskId: 't2', level: 'warn' });
+
+    // 6. Reporter-only server (without stateDir) handles all new endpoints cleanly
+    const reporter = new ProgressReporter({ projectName: 'mem-only', runId: 'run-mem' });
+    reporter.setPlanSummary(plan);
+    const memSrv = new MigrationVisualizerServer({ reporter, port: 0, heartbeatIntervalMs: 60_000 });
+    activeServers.push(memSrv);
+    const memAddr = await memSrv.start();
+    expect((await httpRequestText(`${memAddr.url}/api/state`)).status).toBe(200);
+    expect((await httpRequestText(`${memAddr.url}/api/timeline`)).status).toBe(200);
+    expect((await httpRequestText(`${memAddr.url}/api/history`)).status).toBe(200);
+    expect((await httpRequestText(`${memAddr.url}/api/inspect/task/t1`)).status).toBe(200);
+    expect((await httpRequestText(`${memAddr.url}/api/logs?limit=10`)).status).toBe(200);
+  });
+
+  it('suppresses clock-only SSE broadcast storms while emitting structural changes immediately and enriches embedded snapshots completely', async () => {
+    const stateDir = await makeTempDir('sse-throttle-and-enrich');
+    const plan = makePlan();
+    await mkdir(join(stateDir, 'plan'), { recursive: true });
+    await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), plan);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-emb-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-emb-prev',
+        generation: 0,
+        pid: 11111,
+        hostname: 'emb-host',
+        command: 'run',
+        startedAt: '2026-12-14T09:00:00.000Z',
+      });
+      ledger.endSession('ses-emb-prev', {
+        status: 'stopped',
+        endedAt: '2026-12-14T09:10:00.000Z',
+        mergeMetrics: { mergeQueueWaitMs: 400, rebaseRetries: 2, discardedCandidates: 1 },
+      });
+      ledger.upsertUnit(0, { unitId: 'core', targetPath: 'crates/core', status: 'in-progress' });
+      ledger.upsertTask(0, {
+        taskId: 't1',
+        unitId: 'core',
+        ownedPaths: ['crates/core/src/types.rs'],
+        dependsOn: [],
+        status: 'pending',
+        wipCompleted: true,
+      });
+      ledger.recordSafePoint(0, {
+        name: 'skeleton',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        unitCerts: [],
+        createdAt: '2026-12-14T09:01:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // 1. Embedded enrichment copies safePoints, cumulative merge metrics, generation, and wipCompleted
+    const reporter = new ProgressReporter({ projectName: 'emb-proj', runId: 'run-emb-1' });
+    reporter.setPlanSummary(plan);
+    const embSrv = new MigrationVisualizerServer({
+      reporter,
+      stateDir,
+      projectName: 'emb-proj',
+      port: 0,
+      clockResyncIntervalMs: 5_000,
+      heartbeatIntervalMs: 60_000,
+    });
+    activeServers.push(embSrv);
+    const embAddr = await embSrv.start();
+
+    const embState = JSON.parse((await httpRequestText(`${embAddr.url}/api/state`)).body) as {
+      snapshot: ProgressSnapshot;
+    };
+    expect(embState.snapshot.generation).toBe(0);
+    expect(embState.snapshot.safePoints.map((sp) => sp.name)).toContain('skeleton');
+    expect(embState.snapshot.mergeQueueWaitMs).toBe(400);
+    expect(embState.snapshot.rebaseRetries).toBe(2);
+    expect(embState.snapshot.discardedCandidates).toBe(1);
+    expect(embState.snapshot.tasks.find((t) => t.taskId === 't1')?.wipCompleted).toBe(true);
+
+    // 2. SSE broadcast suppresses clock-only ticks and emits immediately on real state change
+    const sse = openSseClient(`${embAddr.url}/api/events`);
+    try {
+      const initial = await sse.waitForSnapshot((s) => s.runId === 'run-emb-1');
+      expect(initial.runId).toBe('run-emb-1');
+
+      const baseSnap = embSrv.getCurrentSnapshot();
+      // Clock-only tick (only updatedAt / wallTimeMs / activeWallTimeMs changed) must NOT push an SSE frame
+      embSrv.broadcast({
+        ...baseSnap,
+        runStatus: 'running',
+        updatedAt: '2026-12-14T10:00:01.000Z',
+        wallTimeMs: baseSnap.wallTimeMs + 500,
+        activeWallTimeMs: (baseSnap.activeWallTimeMs ?? 0) + 500,
+      });
+      // Immediately follow with a real state change (task t2 started) -> next SSE frame MUST be the real change!
+      embSrv.broadcast({
+        ...baseSnap,
+        runStatus: 'running',
+        updatedAt: '2026-12-14T10:00:02.000Z',
+        tasksRunning: 1,
+        tasks: baseSnap.tasks.map((t) => (t.taskId === 't2' ? { ...t, status: 'running' as const } : t)),
+      });
+      const events = await sse.waitForEvents(2);
+      expect(events).toHaveLength(2);
+      const secondPayload = JSON.parse(events[1]!) as { snapshot: ProgressSnapshot };
+      expect(secondPayload.snapshot.tasksRunning).toBe(1);
+      expect(secondPayload.snapshot.tasks.find((t) => t.taskId === 't2')?.status).toBe('running');
+    } finally {
+      sse.close();
+    }
   });
 });
