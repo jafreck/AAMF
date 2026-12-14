@@ -524,7 +524,7 @@ export function createCli(deps: CliDependencies = {}): Command {
               ? { ...loaded, maxWorkers: spec.agents.concurrency }
               : loaded;
           await ensureDir(dirname(outPath));
-          await atomicWrite(outPath, renderMigrationVisualizerHtml(snapshot));
+          await atomicWrite(outPath, await renderMigrationVisualizerHtml(snapshot));
           stdout(chalk.green(`Exported migration visualization to ${outPath}`));
           return 0;
         }

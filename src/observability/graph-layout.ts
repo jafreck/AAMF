@@ -1,15 +1,16 @@
 /**
- * Deterministic left-to-right layered DAG layout engine for AAMF migration
- * visualization.
+ * Deterministic left-to-right hierarchical compound-graph DAG layout engine
+ * backed by the Eclipse Layout Kernel (`elkjs`).
  *
- * Computes effective task/unit visual states, assigns strict left-to-right
- * longest-path columns, minimizes edge crossings via unit-affinity + barycenter
- * ordering, and produces ready-to-render SVG node/edge geometry with zero
- * external dependencies.
+ * Computes effective task/unit visual states, materializes wide-unit
+ * `spine:` / `integrate:` lifecycle dependencies, groups tasks visually inside
+ * compilation-unit compound containers, and routes direct (non-transitive)
+ * edges orthogonally through inter-unit channels without crossing unit boxes.
  *
  * @module observability/graph-layout
  */
 
+import ELKModule, { type ELK, type ElkEdgeSection, type ElkExtendedEdge, type ElkNode } from 'elkjs';
 import type { TaskDifficulty } from '../spec/contracts.js';
 import type {
   ProgressSnapshot,
@@ -29,6 +30,8 @@ export type TaskVisualState =
 export type UnitVisualState = UnitProgressStatus;
 
 export type UnitExecutionModeVisual = 'stateful-unit-branch' | 'wide-unit';
+
+export type TaskNodeKind = 'task' | 'spine' | 'integrate';
 
 export type EdgeVisualState = 'satisfied' | 'active' | 'blocked' | 'pending';
 
@@ -226,6 +229,7 @@ export interface TaskGraphNode extends LayoutNodeBase {
   readonly unitId: string;
   readonly unitName: string;
   readonly unitExecutionMode: UnitExecutionModeVisual;
+  readonly taskKind?: TaskNodeKind;
   readonly name: string;
   readonly state: TaskVisualState;
   readonly rawStatus: TaskProgressEntry['status'];
@@ -233,6 +237,20 @@ export interface TaskGraphNode extends LayoutNodeBase {
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
   readonly lastError?: string;
+}
+
+export interface UnitGroupBox {
+  readonly unitId: string;
+  readonly name: string;
+  readonly state: UnitVisualState;
+  readonly executionMode: UnitExecutionModeVisual;
+  readonly totalTasks: number;
+  readonly completedTasks: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly headerHeight: number;
 }
 
 export interface UnitGraphNode extends LayoutNodeBase {
@@ -249,8 +267,8 @@ export interface GraphEdge {
   readonly id: string;
   readonly from: string;
   readonly to: string;
+  readonly kind?: 'task' | 'unit';
   readonly state: EdgeVisualState;
-  readonly transitive?: boolean;
   readonly x1: number;
   readonly y1: number;
   readonly x2: number;
@@ -264,6 +282,7 @@ export interface TaskGraphLayout {
   readonly columnCount: number;
   readonly nodes: readonly TaskGraphNode[];
   readonly edges: readonly GraphEdge[];
+  readonly groups: readonly UnitGroupBox[];
   readonly stateCounts: Readonly<Record<TaskVisualState, number>>;
 }
 
@@ -276,60 +295,175 @@ export interface UnitGraphLayout {
   readonly stateCounts: Readonly<Record<UnitVisualState, number>>;
 }
 
-interface RawDagItem {
-  readonly id: string;
-  readonly groupOrder: number;
-  readonly dependsOn: readonly string[];
-  readonly unitId?: string;
-}
-
-interface PositionedItem {
-  readonly id: string;
-  readonly column: number;
-  readonly row: number;
+interface BoxGeometry {
   readonly x: number;
   readonly y: number;
   readonly width: number;
   readonly height: number;
-  readonly dependsOn: readonly string[];
-  readonly dependents: readonly string[];
+}
+
+interface NodeCoord extends BoxGeometry {
+  readonly column: number;
+  readonly row: number;
+}
+
+interface EdgeGeometry {
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+  readonly path: string;
+}
+
+interface DirectEdgeRef {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+}
+
+interface RoutedEdge extends DirectEdgeRef {
+  readonly geom: EdgeGeometry;
+}
+
+interface CachedFlatGeometry {
+  readonly width: number;
+  readonly height: number;
+  readonly columnCount: number;
+  readonly orderedNodeIds: readonly string[];
+  readonly nodeCoords: ReadonlyMap<string, NodeCoord>;
+  readonly edges: readonly RoutedEdge[];
+}
+
+interface CachedTaskGeometry {
+  readonly width: number;
+  readonly height: number;
+  readonly columnCount: number;
+  readonly orderedNodeIds: readonly string[];
+  readonly nodeCoords: ReadonlyMap<string, NodeCoord>;
+  readonly groupCoords: ReadonlyMap<string, BoxGeometry>;
+  readonly orderedGroupIds: readonly string[];
+  readonly intraEdges: readonly RoutedEdge[];
+  readonly unitEdges: readonly RoutedEdge[];
+}
+
+interface ElkSpacing {
+  readonly betweenLayers: number;
+  readonly nodeNode: number;
+  readonly edgeNode: number;
+  readonly edgeEdge: number;
 }
 
 const DEFAULT_LAYOUT: Required<DagLayoutOptions> = Object.freeze({
   nodeWidth: 244,
   nodeHeight: 76,
-  columnGap: 74,
+  columnGap: 56,
   rowGap: 18,
   paddingX: 28,
   paddingY: 28,
 });
 
-const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const DEFAULT_UNIT_LAYOUT: Required<DagLayoutOptions> = Object.freeze({
+  ...DEFAULT_LAYOUT,
+  nodeHeight: 84,
+});
 
 const DEFAULT_WIDE_UNIT_MIN_WIDTH = 3;
 const DEFAULT_WIDE_UNIT_MIN_LINES = 10_000;
+const GROUP_HEADER_HEIGHT = 42;
+const GROUP_PAD_X = 20;
+const GROUP_PAD_Y = 16;
+const CORNER_RADIUS = 8;
+const MAX_GEOMETRY_CACHE = 16;
+
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const roundCoord = (n: number): number => Math.round(n * 10) / 10;
+
+const ElkCtor =
+  (ELKModule as unknown as { readonly default?: new () => ELK }).default
+  ?? (ELKModule as unknown as new () => ELK);
+const elkInstance: ELK = new ElkCtor();
+
+const taskGeometryCache = new Map<string, CachedTaskGeometry>();
+const flatGeometryCache = new Map<string, CachedFlatGeometry>();
+
+function setCached<T>(cache: Map<string, T>, key: string, value: T): void {
+  if (cache.size >= MAX_GEOMETRY_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+function getTaskNodeKind(taskId: string): TaskNodeKind {
+  if (taskId.startsWith('spine:')) return 'spine';
+  if (taskId.startsWith('integrate:')) return 'integrate';
+  return 'task';
+}
+
+function isLifecycleTaskId(taskId: string): boolean {
+  return getTaskNodeKind(taskId) !== 'task';
+}
+
+function groupLeafTasksByUnit(
+  tasks: readonly TaskProgressEntry[],
+  units: readonly UnitProgressEntry[],
+): {
+  readonly leavesByUnit: Map<string, TaskProgressEntry[]>;
+  readonly explicitWideUnits: Set<string>;
+} {
+  const leavesByUnit = new Map<string, TaskProgressEntry[]>(units.map((u) => [u.unitId, []]));
+  const explicitWideUnits = new Set<string>();
+  for (const task of tasks) {
+    if (isLifecycleTaskId(task.taskId)) {
+      explicitWideUnits.add(task.unitId);
+      continue;
+    }
+    const list = leavesByUnit.get(task.unitId);
+    if (list) list.push(task);
+    else leavesByUnit.set(task.unitId, [task]);
+  }
+  return { leavesByUnit, explicitWideUnits };
+}
+
+function buildLifecycleEntry(opts: {
+  readonly taskId: string;
+  readonly unitId: string;
+  readonly defaultName: string;
+  readonly defaultLines: number;
+  readonly dependsOn: readonly string[];
+  readonly status: TaskProgressEntry['status'];
+  readonly existing?: TaskProgressEntry;
+}): TaskProgressEntry {
+  const { existing } = opts;
+  return {
+    taskId: opts.taskId,
+    unitId: opts.unitId,
+    name: existing?.name && existing.name !== opts.taskId ? existing.name : opts.defaultName,
+    dependsOn: opts.dependsOn,
+    ...(existing?.difficulty !== undefined ? { difficulty: existing.difficulty } : {}),
+    estimatedLines: existing?.estimatedLines ?? opts.defaultLines,
+    status: opts.status,
+    ...(existing?.lastError !== undefined ? { lastError: existing.lastError } : {}),
+  };
+}
 
 /**
  * Infer each compilation unit's Stage 3 execution mode (`stateful-unit-branch`
- * vs `wide-unit`) using the same intra-unit max-parallel-width + estimated-lines
- * rule as `classifyUnitExecutionMode`.
+ * vs `wide-unit`) using the same intra-unit max-parallel-width, critical-path,
+ * and estimated-lines rule as `classifyUnitExecutionMode`.
  */
 export function inferUnitExecutionModes(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[],
 ): ReadonlyMap<string, UnitExecutionModeVisual> {
-  const tasksByUnit = new Map<string, TaskProgressEntry[]>();
-  for (const unit of units) {
-    tasksByUnit.set(unit.unitId, []);
-  }
-  for (const task of tasks) {
-    const list = tasksByUnit.get(task.unitId);
-    if (list) list.push(task);
-    else tasksByUnit.set(task.unitId, [task]);
-  }
-
+  const { leavesByUnit, explicitWideUnits } = groupLeafTasksByUnit(tasks, units);
   const modes = new Map<string, UnitExecutionModeVisual>();
-  for (const [unitId, unitTasks] of tasksByUnit.entries()) {
+
+  for (const [unitId, unitTasks] of leavesByUnit.entries()) {
+    if (explicitWideUnits.has(unitId)) {
+      modes.set(unitId, 'wide-unit');
+      continue;
+    }
     const totalLines = unitTasks.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0);
     if (totalLines < DEFAULT_WIDE_UNIT_MIN_LINES || unitTasks.length < DEFAULT_WIDE_UNIT_MIN_WIDTH) {
       modes.set(unitId, 'stateful-unit-branch');
@@ -337,40 +471,149 @@ export function inferUnitExecutionModes(
     }
 
     const inUnit = new Set(unitTasks.map((t) => t.taskId));
-    const taskMap = new Map(unitTasks.map((t) => [t.taskId, t]));
-    const depth = new Map<string, number>();
-    const visiting = new Set<string>();
-    const getDepth = (id: string): number => {
-      const cached = depth.get(id);
-      if (cached !== undefined) return cached;
-      if (visiting.has(id)) return 0;
-      visiting.add(id);
-      let d = 0;
-      for (const dep of taskMap.get(id)?.dependsOn ?? []) {
-        if (inUnit.has(dep) && dep !== id) {
-          d = Math.max(d, getDepth(dep) + 1);
-        }
-      }
-      visiting.delete(id);
-      depth.set(id, d);
-      return d;
-    };
+    const localDeps = new Map<string, readonly string[]>(
+      unitTasks.map((t) => [t.taskId, t.dependsOn.filter((d) => inUnit.has(d) && d !== t.taskId)]),
+    );
+    const { columnById, columnCount: criticalPathLength } = computeLongestPathColumns(
+      unitTasks.map((t) => t.taskId),
+      localDeps,
+    );
 
     const levelCounts = new Map<number, number>();
     let maxWidth = 0;
-    for (const t of unitTasks) {
-      const lvl = getDepth(t.taskId);
-      const count = (levelCounts.get(lvl) ?? 0) + 1;
-      levelCounts.set(lvl, count);
+    for (const col of columnById.values()) {
+      const count = (levelCounts.get(col) ?? 0) + 1;
+      levelCounts.set(col, count);
       if (count > maxWidth) maxWidth = count;
     }
 
-    modes.set(
-      unitId,
-      maxWidth >= DEFAULT_WIDE_UNIT_MIN_WIDTH ? 'wide-unit' : 'stateful-unit-branch',
-    );
+    const qualifiesWide =
+      maxWidth >= DEFAULT_WIDE_UNIT_MIN_WIDTH
+      && 2 + criticalPathLength <= unitTasks.length;
+
+    modes.set(unitId, qualifiesWide ? 'wide-unit' : 'stateful-unit-branch');
   }
   return modes;
+}
+
+/**
+ * Materialize wide-unit lifecycle nodes (`spine:<unitId>` and
+ * `integrate:<unitId>`) and wire their dependencies so:
+ * - every leaf task in a wide unit depends on `spine:<unitId>`,
+ * - `integrate:<unitId>` depends on every leaf task in that unit, and
+ * - downstream unit entry tasks depend on upstream `integrate:<depUnit>` nodes.
+ */
+export function augmentWideUnitLifecycleTasks(
+  tasks: readonly TaskProgressEntry[],
+  units: readonly UnitProgressEntry[],
+  unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
+): readonly TaskProgressEntry[] {
+  if (units.length === 0 || tasks.length === 0) return tasks;
+
+  const modes = unitModes ?? inferUnitExecutionModes(tasks, units);
+  const taskById = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
+  const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
+  const { leavesByUnit } = groupLeafTasksByUnit(tasks, units);
+
+  const wideUnits = new Set(
+    units
+      .filter((u) => modes.get(u.unitId) === 'wide-unit' && (leavesByUnit.get(u.unitId)?.length ?? 0) > 0)
+      .map((u) => u.unitId),
+  );
+  if (wideUnits.size === 0) return tasks;
+
+  const nonWideSinks = new Map<string, readonly string[]>();
+  for (const unit of units) {
+    if (wideUnits.has(unit.unitId)) continue;
+    const uTasks = leavesByUnit.get(unit.unitId) ?? [];
+    if (uTasks.length === 0) continue;
+    const inUnit = new Set(uTasks.map((t) => t.taskId));
+    const dependedOn = new Set<string>();
+    for (const t of uTasks) {
+      for (const dep of t.dependsOn) {
+        if (inUnit.has(dep) && dep !== t.taskId) dependedOn.add(dep);
+      }
+    }
+    const sinks = uTasks.filter((t) => !dependedOn.has(t.taskId)).map((t) => t.taskId);
+    nonWideSinks.set(unit.unitId, (sinks.length > 0 ? sinks : uTasks.map((t) => t.taskId)).sort(cmp));
+  }
+
+  const result: TaskProgressEntry[] = [];
+  const emittedLifecycleIds = new Set<string>();
+
+  for (const unit of units) {
+    if (!wideUnits.has(unit.unitId)) continue;
+    const leaves = leavesByUnit.get(unit.unitId)!;
+    const spineId = `spine:${unit.unitId}`;
+    const integrateId = `integrate:${unit.unitId}`;
+    const unitDone = unit.status === 'certified' || unit.status === 'provisional';
+    const anyLeafStarted = leaves.some((t) => t.status !== 'pending');
+
+    const existingSpine = taskById.get(spineId);
+    const spineDeps = new Set<string>(existingSpine?.dependsOn ?? []);
+    for (const depUnitId of unit.dependsOn) {
+      if (wideUnits.has(depUnitId)) {
+        spineDeps.add(`integrate:${depUnitId}`);
+      } else {
+        for (const sinkId of nonWideSinks.get(depUnitId) ?? []) spineDeps.add(sinkId);
+      }
+    }
+    spineDeps.delete(spineId);
+
+    const spineStatus: TaskProgressEntry['status'] = unitDone
+      ? 'integrated'
+      : existingSpine?.status ?? (anyLeafStarted ? 'integrated' : 'pending');
+
+    result.push(
+      buildLifecycleEntry({
+        taskId: spineId,
+        unitId: unit.unitId,
+        defaultName: 'JIT Unit Spine',
+        defaultLines: 200,
+        dependsOn: [...spineDeps].sort(cmp),
+        status: spineStatus,
+        existing: existingSpine,
+      }),
+    );
+
+    const existingIntegrate = taskById.get(integrateId);
+    const integrateDeps = new Set<string>([
+      ...(existingIntegrate?.dependsOn ?? []),
+      ...leaves.map((l) => l.taskId),
+    ]);
+    integrateDeps.delete(integrateId);
+
+    result.push(
+      buildLifecycleEntry({
+        taskId: integrateId,
+        unitId: unit.unitId,
+        defaultName: 'Final Unit Integration',
+        defaultLines: 150,
+        dependsOn: [...integrateDeps].sort(cmp),
+        status: unitDone ? 'integrated' : existingIntegrate?.status ?? 'pending',
+        existing: existingIntegrate,
+      }),
+    );
+
+    emittedLifecycleIds.add(spineId);
+    emittedLifecycleIds.add(integrateId);
+  }
+
+  for (const task of tasks) {
+    if (emittedLifecycleIds.has(task.taskId)) continue;
+    const deps = new Set<string>(task.dependsOn);
+    if (wideUnits.has(task.unitId) && !isLifecycleTaskId(task.taskId)) {
+      deps.add(`spine:${task.unitId}`);
+    } else if (!wideUnits.has(task.unitId)) {
+      for (const depUnitId of unitById.get(task.unitId)?.dependsOn ?? []) {
+        if (wideUnits.has(depUnitId)) deps.add(`integrate:${depUnitId}`);
+      }
+    }
+    deps.delete(task.taskId);
+    result.push({ ...task, dependsOn: [...deps].sort(cmp) });
+  }
+
+  return result;
 }
 
 interface ResolvedTaskStateInfo {
@@ -397,7 +640,6 @@ function resolveEffectiveTaskStateDetails(
   }
   for (const list of runningByUnit.values()) list.sort(cmp);
 
-  // Transitive upstream unit failure check (cycle-safe)
   const failedUpstreamUnitsCache = new Map<string, string[]>();
   const visitingUnits = new Set<string>();
   const getFailedUpstreamUnits = (unitId: string): string[] => {
@@ -405,23 +647,17 @@ function resolveEffectiveTaskStateDetails(
     if (cached) return cached;
     if (visitingUnits.has(unitId)) return [];
     visitingUnits.add(unitId);
-    const unit = unitById.get(unitId);
-    const failed: string[] = [];
-    for (const depUnitId of unit?.dependsOn ?? []) {
+    const failed = new Set<string>();
+    for (const depUnitId of unitById.get(unitId)?.dependsOn ?? []) {
       const depUnit = unitById.get(depUnitId);
       if (!depUnit) continue;
-      if (depUnit.status === 'failed') {
-        failed.push(depUnitId);
-      } else {
-        for (const anc of getFailedUpstreamUnits(depUnitId)) {
-          if (!failed.includes(anc)) failed.push(anc);
-        }
-      }
+      if (depUnit.status === 'failed') failed.add(depUnitId);
+      else for (const anc of getFailedUpstreamUnits(depUnitId)) failed.add(anc);
     }
     visitingUnits.delete(unitId);
-    failed.sort(cmp);
-    failedUpstreamUnitsCache.set(unitId, failed);
-    return failed;
+    const sorted = [...failed].sort(cmp);
+    failedUpstreamUnitsCache.set(unitId, sorted);
+    return sorted;
   };
 
   const resolved = new Map<string, ResolvedTaskStateInfo>();
@@ -434,387 +670,112 @@ function resolveEffectiveTaskStateDetails(
     const entry = byId.get(taskId);
     if (!entry) return { state: 'pending' };
 
-    if (entry.status === 'failed') {
-      const info: ResolvedTaskStateInfo = { state: 'failed' };
+    const finish = (info: ResolvedTaskStateInfo): ResolvedTaskStateInfo => {
+      visiting.delete(taskId);
       resolved.set(taskId, info);
       return info;
-    }
-    if (entry.status === 'integrated') {
-      const info: ResolvedTaskStateInfo = { state: 'integrated' };
-      resolved.set(taskId, info);
-      return info;
-    }
-    if (entry.status === 'running') {
-      const info: ResolvedTaskStateInfo = { state: 'running' };
-      resolved.set(taskId, info);
-      return info;
-    }
+    };
 
-    if (visiting.has(taskId)) {
-      return { state: 'pending' };
+    if (entry.status === 'failed' || entry.status === 'integrated' || entry.status === 'running') {
+      return finish({ state: entry.status });
     }
+    if (visiting.has(taskId)) return { state: 'pending' };
     visiting.add(taskId);
 
-    // 1. Check unit-level failure / gating (Stage 3 schedules units before tasks)
     const owningUnit = unitById.get(entry.unitId);
-    const failedUnits = getFailedUpstreamUnits(entry.unitId);
     if (owningUnit?.status === 'failed') {
-      visiting.delete(taskId);
-      const info: ResolvedTaskStateInfo = {
-        state: 'blocked',
-        waitReason: `Blocked: owning unit "${entry.unitId}" failed`,
-      };
-      resolved.set(taskId, info);
-      return info;
+      return finish({ state: 'blocked', waitReason: `Blocked: owning unit "${entry.unitId}" failed` });
     }
+    const failedUnits = getFailedUpstreamUnits(entry.unitId);
     if (failedUnits.length > 0) {
-      visiting.delete(taskId);
-      const info: ResolvedTaskStateInfo = {
-        state: 'blocked',
-        waitReason: `Blocked by failed upstream unit(s): ${failedUnits.join(', ')}`,
-      };
-      resolved.set(taskId, info);
-      return info;
+      return finish({ state: 'blocked', waitReason: `Blocked by failed upstream unit(s): ${failedUnits.join(', ')}` });
     }
 
-    // 2. Check task-level dependencies
-    const knownDeps = (entry.dependsOn ?? []).filter((depId) => byId.has(depId));
     const failedDeps: string[] = [];
     const incompleteDeps: string[] = [];
-
-    for (const depId of knownDeps) {
-      const depInfo = compute(depId);
-      if (depInfo.state === 'failed' || depInfo.state === 'blocked') {
-        failedDeps.push(depId);
-      } else if (depInfo.state !== 'integrated') {
-        incompleteDeps.push(depId);
-      }
+    for (const depId of entry.dependsOn) {
+      if (!byId.has(depId)) continue;
+      const depState = compute(depId).state;
+      if (depState === 'failed' || depState === 'blocked') failedDeps.push(depId);
+      else if (depState !== 'integrated') incompleteDeps.push(depId);
     }
-
-    visiting.delete(taskId);
 
     if (failedDeps.length > 0) {
-      const info: ResolvedTaskStateInfo = {
-        state: 'blocked',
-        waitReason: `Blocked by failed task(s): ${failedDeps.sort(cmp).join(', ')}`,
-      };
-      resolved.set(taskId, info);
-      return info;
+      return finish({ state: 'blocked', waitReason: `Blocked by failed task(s): ${failedDeps.sort(cmp).join(', ')}` });
     }
 
-    // 3. Check upstream unit publication gate
     const uncertifiedUpstreamUnits = (owningUnit?.dependsOn ?? [])
       .map((depId) => unitById.get(depId))
       .filter((u): u is UnitProgressEntry =>
         u !== undefined && u.status !== 'certified' && u.status !== 'provisional',
       );
     if (uncertifiedUpstreamUnits.length > 0) {
-      const desc = uncertifiedUpstreamUnits
-        .map((u) => `${u.unitId} (${u.status})`)
-        .sort(cmp)
-        .join(', ');
-      const info: ResolvedTaskStateInfo = {
-        state: 'pending',
-        waitReason: `Waiting on upstream unit(s): ${desc}`,
-      };
-      resolved.set(taskId, info);
-      return info;
+      const desc = uncertifiedUpstreamUnits.map((u) => `${u.unitId} (${u.status})`).sort(cmp).join(', ');
+      return finish({ state: 'pending', waitReason: `Waiting on upstream unit(s): ${desc}` });
     }
 
-    // 4. Check incomplete task dependencies
     if (incompleteDeps.length > 0) {
-      const info: ResolvedTaskStateInfo = {
-        state: 'pending',
-        waitReason: `Waiting on task(s): ${incompleteDeps.sort(cmp).join(', ')}`,
-      };
-      resolved.set(taskId, info);
-      return info;
+      return finish({ state: 'pending', waitReason: `Waiting on task(s): ${incompleteDeps.sort(cmp).join(', ')}` });
     }
 
-    // 5. Check sequential stateful-unit-branch serialization (1 worker/unit)
     if (units.length > 0) {
       const unitMode = modes.get(entry.unitId) ?? 'stateful-unit-branch';
       const activeInUnit = runningByUnit.get(entry.unitId) ?? [];
       if (unitMode === 'stateful-unit-branch' && activeInUnit.length > 0) {
-        const info: ResolvedTaskStateInfo = {
+        return finish({
           state: 'pending',
           waitReason: `Queued on sequential unit branch (${entry.unitId}): waiting for ${activeInUnit.join(', ')}`,
-        };
-        resolved.set(taskId, info);
-        return info;
+        });
       }
     }
 
-    const info: ResolvedTaskStateInfo = {
-      state: 'ready',
-      waitReason: 'Eligible to run immediately',
-    };
-    resolved.set(taskId, info);
-    return info;
+    return finish({ state: 'ready', waitReason: 'Eligible to run immediately' });
   };
 
-  for (const task of tasks) {
-    compute(task.taskId);
-  }
+  for (const task of tasks) compute(task.taskId);
   return resolved;
 }
 
 /**
  * Derive effective visual state for each task, accounting for task-level
- * dependencies, unit-DAG publication gates, and sequential unit-branch
- * serialization.
+ * dependencies, wide-unit spine/integration lifecycle gates, unit-DAG
+ * publication gates, and sequential unit-branch serialization.
  */
 export function resolveEffectiveTaskStates(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[] = [],
 ): ReadonlyMap<string, TaskVisualState> {
-  const details = resolveEffectiveTaskStateDetails(tasks, units);
-  const out = new Map<string, TaskVisualState>();
-  for (const [id, info] of details.entries()) {
-    out.set(id, info.state);
-  }
-  return out;
+  const unitModes = inferUnitExecutionModes(tasks, units);
+  const effectiveTasks = augmentWideUnitLifecycleTasks(tasks, units, unitModes);
+  const details = resolveEffectiveTaskStateDetails(effectiveTasks, units, unitModes);
+  return new Map([...details.entries()].map(([id, info]) => [id, info.state]));
 }
 
-function buildEdgePath(
-  from: PositionedItem,
-  to: PositionedItem,
-  rowBias: number,
-): { readonly x1: number; readonly y1: number; readonly x2: number; readonly y2: number; readonly path: string } {
-  const x1 = from.x + from.width;
-  const y1 = from.y + from.height / 2;
-  const x2 = to.x;
-  const y2 = to.y + to.height / 2;
-  const dx = Math.max(36, Math.abs(x2 - x1) * 0.45);
-  const columnSpan = to.column - from.column;
-
-  let cy1 = y1;
-  let cy2 = y2;
-  if (columnSpan > 1 && Math.abs(y1 - y2) < from.height * 0.4) {
-    const arc = (rowBias % 2 === 0 ? -1 : 1) * Math.min(34, 16 + columnSpan * 5);
-    cy1 += arc;
-    cy2 += arc;
-  }
-
-  const cx1 = x1 + dx;
-  const cx2 = x2 - dx;
-  return {
-    x1,
-    y1,
-    x2,
-    y2,
-    path: `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`,
-  };
-}
-
-/**
- * Deterministic left-to-right layered DAG layout.
- *
- * Assigns each node to column `0` (roots) or `1 + max(column(dep))`,
- * minimizes crossings with unit-affinity + barycenter sweeps, and vertically
- * centers columns relative to the tallest column.
- */
-function layoutLayeredDag(
-  items: readonly RawDagItem[],
-  options: DagLayoutOptions = {},
-  unitDepsByUnit?: ReadonlyMap<string, readonly string[]>,
+function buildCleanGraphDeps<T>(
+  items: readonly T[],
+  getId: (item: T) => string,
+  getDeps: (item: T) => readonly string[],
 ): {
-  readonly width: number;
-  readonly height: number;
-  readonly columnCount: number;
-  readonly positioned: ReadonlyMap<string, PositionedItem>;
-  readonly orderedIds: readonly string[];
+  readonly depsById: Map<string, string[]>;
+  readonly dependentsById: Map<string, string[]>;
 } {
-  const cfg = { ...DEFAULT_LAYOUT, ...options };
-  if (items.length === 0) {
-    return {
-      width: cfg.paddingX * 2 + cfg.nodeWidth,
-      height: cfg.paddingY * 2 + cfg.nodeHeight,
-      columnCount: 0,
-      positioned: new Map(),
-      orderedIds: [],
-    };
-  }
-
-  const itemById = new Map<string, RawDagItem>(items.map((it) => [it.id, it]));
+  const idSet = new Set(items.map(getId));
   const depsById = new Map<string, string[]>();
-  const dependentsById = new Map<string, string[]>(items.map((it) => [it.id, []]));
-  const itemsByUnit = new Map<string, string[]>();
-
+  const dependentsById = new Map<string, string[]>(items.map((item) => [getId(item), []]));
   for (const item of items) {
-    const cleanDeps = [...new Set(item.dependsOn.filter((d) => d !== item.id && itemById.has(d)))].sort(cmp);
-    depsById.set(item.id, cleanDeps);
-    for (const dep of cleanDeps) {
-      dependentsById.get(dep)!.push(item.id);
-    }
-    if (item.unitId !== undefined) {
-      const list = itemsByUnit.get(item.unitId) ?? [];
-      list.push(item.id);
-      itemsByUnit.set(item.unitId, list);
-    }
+    const id = getId(item);
+    const cleanDeps = [...new Set(getDeps(item).filter((d) => d !== id && idSet.has(d)))].sort(cmp);
+    depsById.set(id, cleanDeps);
+    for (const dep of cleanDeps) dependentsById.get(dep)!.push(id);
   }
-  for (const list of dependentsById.values()) {
-    list.sort(cmp);
-  }
-
-  // Longest-path column assignment honoring both task edges and unit-DAG floors (cycle-safe)
-  const columnById = new Map<string, number>();
-  const visiting = new Set<string>();
-  const unitMaxCol = new Map<string, number>();
-  const visitingUnit = new Set<string>();
-
-  const getUnitMaxCol = (unitId: string): number => {
-    const cached = unitMaxCol.get(unitId);
-    if (cached !== undefined) return cached;
-    if (visitingUnit.has(unitId)) return -1;
-    visitingUnit.add(unitId);
-    let maxU = -1;
-    for (const memberId of itemsByUnit.get(unitId) ?? []) {
-      maxU = Math.max(maxU, assignColumn(memberId));
-    }
-    visitingUnit.delete(unitId);
-    unitMaxCol.set(unitId, maxU);
-    return maxU;
-  };
-
-  const assignColumn = (id: string): number => {
-    const existing = columnById.get(id);
-    if (existing !== undefined) return existing;
-    if (visiting.has(id)) return 0;
-    visiting.add(id);
-    const deps = depsById.get(id) ?? [];
-    let col = 0;
-    for (const dep of deps) {
-      col = Math.max(col, assignColumn(dep) + 1);
-    }
-    const unitId = itemById.get(id)?.unitId;
-    if (unitId !== undefined && unitDepsByUnit) {
-      for (const upUnit of unitDepsByUnit.get(unitId) ?? []) {
-        if (upUnit === unitId) continue;
-        const upMax = getUnitMaxCol(upUnit);
-        if (upMax >= 0) {
-          col = Math.max(col, upMax + 1);
-        }
-      }
-    }
-    visiting.delete(id);
-    columnById.set(id, col);
-    return col;
-  };
-
-  let maxCol = 0;
-  for (const item of items) {
-    maxCol = Math.max(maxCol, assignColumn(item.id));
-  }
-
-  const columnCount = maxCol + 1;
-  const columns: string[][] = Array.from({ length: columnCount }, () => []);
-  for (const item of items) {
-    columns[columnById.get(item.id) ?? 0]!.push(item.id);
-  }
-
-  const baseCompare = (a: string, b: string): number => {
-    const ia = itemById.get(a)!;
-    const ib = itemById.get(b)!;
-    if (ia.groupOrder !== ib.groupOrder) return ia.groupOrder - ib.groupOrder;
-    return cmp(a, b);
-  };
-  for (const col of columns) {
-    col.sort(baseCompare);
-  }
-
-  // Barycenter crossing minimization (2 forward + 2 backward sweeps)
-  const rowIndex = new Map<string, number>();
-  const refreshRowIndex = (): void => {
-    for (const col of columns) {
-      for (let i = 0; i < col.length; i += 1) {
-        rowIndex.set(col[i]!, i);
-      }
-    }
-  };
-  refreshRowIndex();
-
-  const sortColumnByNeighbors = (
-    col: string[],
-    getNeighbors: (id: string) => readonly string[],
-  ): void => {
-    const scores = new Map<string, number>();
-    for (const id of col) {
-      const neighbors = getNeighbors(id);
-      if (neighbors.length === 0) {
-        scores.set(id, rowIndex.get(id) ?? 0);
-      } else {
-        let sum = 0;
-        for (const n of neighbors) {
-          sum += rowIndex.get(n) ?? 0;
-        }
-        scores.set(id, sum / neighbors.length);
-      }
-    }
-    col.sort((a, b) => {
-      const diff = (scores.get(a) ?? 0) - (scores.get(b) ?? 0);
-      if (Math.abs(diff) > 1e-6) return diff;
-      return baseCompare(a, b);
-    });
-  };
-
-  for (let pass = 0; pass < 2; pass += 1) {
-    for (let c = 1; c < columnCount; c += 1) {
-      sortColumnByNeighbors(columns[c]!, (id) => depsById.get(id) ?? []);
-      refreshRowIndex();
-    }
-    for (let c = columnCount - 2; c >= 0; c -= 1) {
-      sortColumnByNeighbors(columns[c]!, (id) => dependentsById.get(id) ?? []);
-      refreshRowIndex();
-    }
-  }
-
-  const maxRows = Math.max(...columns.map((c) => c.length));
-  const maxColHeight = maxRows * cfg.nodeHeight + Math.max(0, maxRows - 1) * cfg.rowGap;
-  const totalWidth =
-    cfg.paddingX * 2 + columnCount * cfg.nodeWidth + Math.max(0, columnCount - 1) * cfg.columnGap;
-  const totalHeight = cfg.paddingY * 2 + maxColHeight;
-
-  const positioned = new Map<string, PositionedItem>();
-  const orderedIds: string[] = [];
-
-  for (let c = 0; c < columnCount; c += 1) {
-    const col = columns[c]!;
-    const colHeight = col.length * cfg.nodeHeight + Math.max(0, col.length - 1) * cfg.rowGap;
-    const offsetY = cfg.paddingY + Math.round((maxColHeight - colHeight) / 2);
-    const x = cfg.paddingX + c * (cfg.nodeWidth + cfg.columnGap);
-
-    for (let r = 0; r < col.length; r += 1) {
-      const id = col[r]!;
-      const y = offsetY + r * (cfg.nodeHeight + cfg.rowGap);
-      positioned.set(id, {
-        id,
-        column: c,
-        row: r,
-        x,
-        y,
-        width: cfg.nodeWidth,
-        height: cfg.nodeHeight,
-        dependsOn: depsById.get(id) ?? [],
-        dependents: dependentsById.get(id) ?? [],
-      });
-      orderedIds.push(id);
-    }
-  }
-
-  return {
-    width: totalWidth,
-    height: totalHeight,
-    columnCount,
-    positioned,
-    orderedIds,
-  };
+  for (const list of dependentsById.values()) list.sort(cmp);
+  return { depsById, dependentsById };
 }
 
 function computeTransitiveEdges(
-  positioned: ReadonlyMap<string, PositionedItem>,
+  ids: readonly string[],
+  depsById: ReadonlyMap<string, readonly string[]>,
 ): ReadonlySet<string> {
-  // Compute full reachability (ancestors) per node via memoized DFS
   const ancestors = new Map<string, Set<string>>();
   const visiting = new Set<string>();
   const getAncestors = (id: string): Set<string> => {
@@ -823,36 +784,203 @@ function computeTransitiveEdges(
     if (visiting.has(id)) return new Set();
     visiting.add(id);
     const set = new Set<string>();
-    const node = positioned.get(id);
-    for (const dep of node?.dependsOn ?? []) {
+    for (const dep of depsById.get(id) ?? []) {
       set.add(dep);
-      for (const anc of getAncestors(dep)) {
-        set.add(anc);
-      }
+      for (const anc of getAncestors(dep)) set.add(anc);
     }
     visiting.delete(id);
     ancestors.set(id, set);
     return set;
   };
 
-  for (const id of positioned.keys()) {
-    getAncestors(id);
-  }
+  for (const id of ids) getAncestors(id);
 
   const transitive = new Set<string>();
-  for (const node of positioned.values()) {
-    for (const depId of node.dependsOn) {
-      // Edge depId -> node.id is transitive iff another direct dep of node.id
-      // already has depId as an ancestor.
-      const redundant = node.dependsOn.some(
-        (other) => other !== depId && (ancestors.get(other)?.has(depId) ?? false),
-      );
-      if (redundant) {
-        transitive.add(`${depId}->${node.id}`);
+  for (const id of ids) {
+    const deps = depsById.get(id) ?? [];
+    for (const depId of deps) {
+      if (deps.some((other) => other !== depId && ancestors.get(other)?.has(depId))) {
+        transitive.add(`${depId}->${id}`);
       }
     }
   }
   return transitive;
+}
+
+function extractDirectEdges(
+  ids: readonly string[],
+  depsById: ReadonlyMap<string, readonly string[]>,
+  idPrefix = '',
+): DirectEdgeRef[] {
+  const transitive = computeTransitiveEdges(ids, depsById);
+  const edges: DirectEdgeRef[] = [];
+  for (const id of ids) {
+    for (const dep of depsById.get(id) ?? []) {
+      const key = `${dep}->${id}`;
+      if (!transitive.has(key)) {
+        edges.push({ id: `${idPrefix}${key}`, from: dep, to: id });
+      }
+    }
+  }
+  return edges;
+}
+
+function computeLongestPathColumns(
+  ids: readonly string[],
+  depsById: ReadonlyMap<string, readonly string[]>,
+): { readonly columnById: ReadonlyMap<string, number>; readonly columnCount: number } {
+  const columnById = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  const assign = (id: string): number => {
+    const existing = columnById.get(id);
+    if (existing !== undefined) return existing;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    let col = 0;
+    for (const dep of depsById.get(id) ?? []) {
+      col = Math.max(col, assign(dep) + 1);
+    }
+    visiting.delete(id);
+    columnById.set(id, col);
+    return col;
+  };
+
+  let maxCol = -1;
+  for (const id of ids) maxCol = Math.max(maxCol, assign(id));
+  return { columnById, columnCount: maxCol + 1 };
+}
+
+function buildElkLayeredOptions(opts: {
+  readonly padTop: number;
+  readonly padX: number;
+  readonly padBottom?: number;
+  readonly spacing: ElkSpacing;
+  readonly extra?: Readonly<Record<string, string>>;
+}): Record<string, string> {
+  return {
+    'elk.algorithm': 'layered',
+    'elk.direction': 'RIGHT',
+    'elk.edgeRouting': 'ORTHOGONAL',
+    'elk.padding': `[top=${opts.padTop},left=${opts.padX},bottom=${opts.padBottom ?? opts.padTop},right=${opts.padX}]`,
+    'elk.layered.spacing.nodeNodeBetweenLayers': String(opts.spacing.betweenLayers),
+    'elk.spacing.nodeNode': String(opts.spacing.nodeNode),
+    'elk.spacing.edgeNode': String(opts.spacing.edgeNode),
+    'elk.spacing.edgeEdge': String(opts.spacing.edgeEdge),
+    'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
+    'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
+    ...opts.extra,
+  };
+}
+
+function sortLaidChildren(children: readonly ElkNode[] | undefined): ElkNode[] {
+  return [...(children ?? [])].sort((a, b) => (a.x ?? 0) - (b.x ?? 0) || (a.y ?? 0) - (b.y ?? 0));
+}
+
+function collectChildCoords(
+  children: readonly ElkNode[] | undefined,
+  columnById: ReadonlyMap<string, number>,
+  nodeCoords: Map<string, NodeCoord>,
+  orderedNodeIds: string[],
+  colOffset = 0,
+  offsetX = 0,
+  offsetY = 0,
+): void {
+  const rowCounts = new Map<number, number>();
+  for (const child of sortLaidChildren(children)) {
+    const localCol = columnById.get(child.id)!;
+    const row = rowCounts.get(localCol) ?? 0;
+    rowCounts.set(localCol, row + 1);
+    nodeCoords.set(child.id, {
+      x: roundCoord(offsetX + child.x!),
+      y: roundCoord(offsetY + child.y!),
+      width: roundCoord(child.width!),
+      height: roundCoord(child.height!),
+      column: colOffset + localCol,
+      row,
+    });
+    orderedNodeIds.push(child.id);
+  }
+}
+
+function buildOrthogonalSvgPath(
+  sections: readonly ElkEdgeSection[] | undefined,
+  offsetX: number,
+  offsetY: number,
+  fallbackFrom: BoxGeometry,
+  fallbackTo: BoxGeometry,
+): EdgeGeometry {
+  const sec = sections?.[0];
+  const rawPoints = sec
+    ? [sec.startPoint, ...(sec.bendPoints ?? []), sec.endPoint].map((p) => ({
+        x: roundCoord(p.x + offsetX),
+        y: roundCoord(p.y + offsetY),
+      }))
+    : [
+        { x: roundCoord(fallbackFrom.x + fallbackFrom.width), y: roundCoord(fallbackFrom.y + fallbackFrom.height / 2) },
+        { x: roundCoord(fallbackTo.x), y: roundCoord(fallbackTo.y + fallbackTo.height / 2) },
+      ];
+
+  const pts: Array<{ readonly x: number; readonly y: number }> = [];
+  for (const p of rawPoints) {
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.abs(prev.x - p.x) > 0.2 || Math.abs(prev.y - p.y) > 0.2) {
+      pts.push(p);
+    }
+  }
+
+  const first = pts[0]!;
+  const last = pts[pts.length - 1]!;
+  if (pts.length <= 2) {
+    return { x1: first.x, y1: first.y, x2: last.x, y2: last.y, path: `M ${first.x} ${first.y} L ${last.x} ${last.y}` };
+  }
+
+  const cmds: string[] = [`M ${first.x} ${first.y}`];
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const prev = pts[i - 1]!;
+    const curr = pts[i]!;
+    const next = pts[i + 1]!;
+    const dx1 = curr.x - prev.x;
+    const dy1 = curr.y - prev.y;
+    const dx2 = next.x - curr.x;
+    const dy2 = next.y - curr.y;
+    const len1 = Math.hypot(dx1, dy1);
+    const len2 = Math.hypot(dx2, dy2);
+    const r = Math.min(CORNER_RADIUS, len1 / 2, len2 / 2);
+    if (r < 0.5) {
+      cmds.push(`L ${curr.x} ${curr.y}`);
+      continue;
+    }
+    const pInX = roundCoord(curr.x - (dx1 / len1) * r);
+    const pInY = roundCoord(curr.y - (dy1 / len1) * r);
+    const pOutX = roundCoord(curr.x + (dx2 / len2) * r);
+    const pOutY = roundCoord(curr.y + (dy2 / len2) * r);
+    cmds.push(`L ${pInX} ${pInY} Q ${curr.x} ${curr.y} ${pOutX} ${pOutY}`);
+  }
+  cmds.push(`L ${last.x} ${last.y}`);
+
+  return { x1: first.x, y1: first.y, x2: last.x, y2: last.y, path: cmds.join(' ') };
+}
+
+function mapElkEdges(
+  directEdges: readonly DirectEdgeRef[],
+  elkEdges: readonly ElkExtendedEdge[] | undefined,
+  fromBoxes: ReadonlyMap<string, BoxGeometry>,
+  toBoxes: ReadonlyMap<string, BoxGeometry>,
+  offsetX = 0,
+  offsetY = 0,
+): RoutedEdge[] {
+  const byId = new Map<string, ElkExtendedEdge>((elkEdges ?? []).map((e) => [e.id, e]));
+  return directEdges.map((e) => ({
+    ...e,
+    geom: buildOrthogonalSvgPath(
+      byId.get(e.id)?.sections,
+      offsetX,
+      offsetY,
+      fromBoxes.get(e.from)!,
+      toBoxes.get(e.to)!,
+    ),
+  }));
 }
 
 function resolveTaskEdgeState(fromState: TaskVisualState, toState: TaskVisualState): EdgeVisualState {
@@ -869,56 +997,280 @@ function resolveUnitEdgeState(fromState: UnitVisualState, toState: UnitVisualSta
   return 'pending';
 }
 
-/**
- * Build a complete left-to-right task dependency graph layout from a
- * `ProgressSnapshot`.
- */
-export function computeTaskGraphLayout(
-  snapshot: ProgressSnapshot,
-  options?: DagLayoutOptions,
-): TaskGraphLayout {
-  const unitIndex = new Map<string, number>();
-  const unitNames = new Map<string, string>();
-  const unitDepsByUnit = new Map<string, readonly string[]>();
-  snapshot.units.forEach((u, idx) => {
-    unitIndex.set(u.unitId, idx);
-    unitNames.set(u.unitId, u.name);
-    unitDepsByUnit.set(u.unitId, u.dependsOn ?? []);
+async function computeFlatGeometryElk(
+  tag: 'flat' | 'units',
+  ids: readonly string[],
+  depsById: ReadonlyMap<string, readonly string[]>,
+  cfg: Required<DagLayoutOptions>,
+  spacing: ElkSpacing,
+): Promise<CachedFlatGeometry> {
+  const directEdges = extractDirectEdges(ids, depsById);
+  const cacheKey = JSON.stringify([tag, cfg, ids, directEdges.map((e) => e.id)]);
+  const cached = flatGeometryCache.get(cacheKey);
+  if (cached) return cached;
+
+  const laid = await elkInstance.layout<ElkNode>({
+    id: 'root',
+    layoutOptions: buildElkLayeredOptions({ padTop: cfg.paddingY, padX: cfg.paddingX, spacing }),
+    children: ids.map((id) => ({ id, width: cfg.nodeWidth, height: cfg.nodeHeight })),
+    edges: directEdges.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
   });
 
-  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
-  const stateDetails = resolveEffectiveTaskStateDetails(snapshot.tasks, snapshot.units, unitModes);
-  const taskById = new Map<string, TaskProgressEntry>(snapshot.tasks.map((t) => [t.taskId, t]));
+  const { columnById, columnCount } = computeLongestPathColumns(ids, depsById);
+  const nodeCoords = new Map<string, NodeCoord>();
+  const orderedNodeIds: string[] = [];
+  collectChildCoords(laid.children, columnById, nodeCoords, orderedNodeIds);
 
-  const items: RawDagItem[] = snapshot.tasks.map((t) => ({
-    id: t.taskId,
-    groupOrder: unitIndex.get(t.unitId) ?? Number.MAX_SAFE_INTEGER,
-    dependsOn: t.dependsOn ?? [],
-    unitId: t.unitId,
-  }));
-
-  const laidOut = layoutLayeredDag(items, options, unitDepsByUnit);
-  const stateCounts: Record<TaskVisualState, number> = {
-    integrated: 0,
-    running: 0,
-    ready: 0,
-    pending: 0,
-    blocked: 0,
-    failed: 0,
+  const result: CachedFlatGeometry = {
+    width: Math.max(cfg.paddingX * 2 + cfg.nodeWidth, Math.ceil(laid.width!)),
+    height: Math.max(cfg.paddingY * 2 + cfg.nodeHeight, Math.ceil(laid.height!)),
+    columnCount,
+    orderedNodeIds,
+    nodeCoords,
+    edges: mapElkEdges(directEdges, laid.edges, nodeCoords, nodeCoords),
   };
+  setCached(flatGeometryCache, cacheKey, result);
+  return result;
+}
 
-  const nodes: TaskGraphNode[] = [];
-  for (const id of laidOut.orderedIds) {
-    const pos = laidOut.positioned.get(id)!;
+async function computeTaskGeometryElk(
+  tasks: readonly TaskProgressEntry[],
+  units: readonly UnitProgressEntry[],
+  depsById: ReadonlyMap<string, readonly string[]>,
+  cfg: Required<DagLayoutOptions>,
+): Promise<CachedTaskGeometry> {
+  // Flat ELK layout when no units are declared
+  if (units.length === 0) {
+    const ids = tasks.map((t) => t.taskId).sort(cmp);
+    const flat = await computeFlatGeometryElk('flat', ids, depsById, cfg, {
+      betweenLayers: cfg.columnGap,
+      nodeNode: cfg.rowGap,
+      edgeNode: 14,
+      edgeEdge: 10,
+    });
+    return {
+      width: flat.width,
+      height: flat.height,
+      columnCount: flat.columnCount,
+      orderedNodeIds: flat.orderedNodeIds,
+      nodeCoords: flat.nodeCoords,
+      groupCoords: new Map(),
+      orderedGroupIds: [],
+      intraEdges: flat.edges,
+      unitEdges: [],
+    };
+  }
+
+  // Compound ELK layout: each compilation unit is a compound box with internal orthogonal task layout,
+  // and direct inter-unit edges route orthogonally around all unit boxes.
+  const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
+  const taskById = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
+  const tasksByUnit = new Map<string, TaskProgressEntry[]>();
+  for (const task of tasks) {
+    const list = tasksByUnit.get(task.unitId);
+    if (list) list.push(task);
+    else tasksByUnit.set(task.unitId, [task]);
+  }
+  const activeUnitIds = [...tasksByUnit.keys()].sort(cmp);
+  const activeUnitSet = new Set(activeUnitIds);
+
+  const taskIdsByUnit = new Map<string, readonly string[]>();
+  const intraEdgesByUnit = new Map<string, readonly DirectEdgeRef[]>();
+  const localColsByUnit = new Map<string, { readonly columnById: ReadonlyMap<string, number>; readonly columnCount: number }>();
+
+  for (const unitId of activeUnitIds) {
+    const uIds = tasksByUnit.get(unitId)!.map((t) => t.taskId).sort(cmp);
+    const uSet = new Set(uIds);
+    const localDeps = new Map<string, readonly string[]>(
+      uIds.map((id) => [id, (depsById.get(id) ?? []).filter((d) => uSet.has(d))]),
+    );
+    taskIdsByUnit.set(unitId, uIds);
+    intraEdgesByUnit.set(unitId, extractDirectEdges(uIds, localDeps));
+    localColsByUnit.set(unitId, computeLongestPathColumns(uIds, localDeps));
+  }
+
+  const macroDeps = new Map<string, string[]>();
+  for (const unitId of activeUnitIds) {
+    const deps = new Set<string>();
+    for (const d of unitById.get(unitId)?.dependsOn ?? []) {
+      if (d !== unitId && activeUnitSet.has(d)) deps.add(d);
+    }
+    for (const t of tasksByUnit.get(unitId)!) {
+      for (const depTaskId of depsById.get(t.taskId) ?? []) {
+        const depUnit = taskById.get(depTaskId)?.unitId;
+        if (depUnit && depUnit !== unitId && activeUnitSet.has(depUnit)) deps.add(depUnit);
+      }
+    }
+    macroDeps.set(unitId, [...deps].sort(cmp));
+  }
+
+  const directUnitEdges = extractDirectEdges(activeUnitIds, macroDeps, 'unit:');
+  const cacheKey = JSON.stringify([
+    'compound',
+    cfg,
+    activeUnitIds.map((u) => [u, taskIdsByUnit.get(u)!, intraEdgesByUnit.get(u)!.map((e) => e.id)]),
+    directUnitEdges.map((e) => e.id),
+  ]);
+  const cached = taskGeometryCache.get(cacheKey);
+  if (cached) return cached;
+
+  const laid = await elkInstance.layout<ElkNode>({
+    id: 'root',
+    layoutOptions: buildElkLayeredOptions({
+      padTop: cfg.paddingY,
+      padX: cfg.paddingX,
+      spacing: { betweenLayers: 96, nodeNode: 44, edgeNode: 24, edgeEdge: 14 },
+      extra: {
+        'elk.layered.spacing.edgeNodeBetweenLayers': '26',
+        'elk.layered.spacing.edgeEdgeBetweenLayers': '14',
+        'elk.layered.mergeEdges': 'false',
+      },
+    }),
+    children: activeUnitIds.map((unitId) => ({
+      id: `unit:${unitId}`,
+      layoutOptions: buildElkLayeredOptions({
+        padTop: GROUP_HEADER_HEIGHT + GROUP_PAD_Y,
+        padX: GROUP_PAD_X,
+        padBottom: GROUP_PAD_Y,
+        spacing: { betweenLayers: cfg.columnGap, nodeNode: cfg.rowGap, edgeNode: 14, edgeEdge: 10 },
+      }),
+      children: taskIdsByUnit.get(unitId)!.map((id) => ({ id, width: cfg.nodeWidth, height: cfg.nodeHeight })),
+      edges: intraEdgesByUnit.get(unitId)!.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
+    })),
+    edges: directUnitEdges.map((e) => ({ id: e.id, sources: [`unit:${e.from}`], targets: [`unit:${e.to}`] })),
+  });
+
+  // Compute global longest-path columns so every dependency sits strictly left of its dependent
+  const { columnById: macroColByUnit, columnCount: macroColCount } = computeLongestPathColumns(
+    activeUnitIds,
+    macroDeps,
+  );
+  const maxLocalColsPerMacro = Array.from({ length: macroColCount }, () => 1);
+  for (const unitId of activeUnitIds) {
+    const mc = macroColByUnit.get(unitId)!;
+    maxLocalColsPerMacro[mc] = Math.max(maxLocalColsPerMacro[mc]!, localColsByUnit.get(unitId)!.columnCount);
+  }
+  const globalColOffset: number[] = [];
+  let totalColumns = 0;
+  for (let c = 0; c < macroColCount; c += 1) {
+    globalColOffset.push(totalColumns);
+    totalColumns += maxLocalColsPerMacro[c]!;
+  }
+
+  const groupCoords = new Map<string, BoxGeometry>();
+  const orderedGroupIds: string[] = [];
+  const nodeCoords = new Map<string, NodeCoord>();
+  const orderedNodeIds: string[] = [];
+  const intraEdges: RoutedEdge[] = [];
+
+  for (const grp of sortLaidChildren(laid.children)) {
+    const unitId = grp.id.slice('unit:'.length);
+    const gx = roundCoord(grp.x!);
+    const gy = roundCoord(grp.y!);
+    groupCoords.set(unitId, { x: gx, y: gy, width: roundCoord(grp.width!), height: roundCoord(grp.height!) });
+    orderedGroupIds.push(unitId);
+
+    collectChildCoords(
+      grp.children,
+      localColsByUnit.get(unitId)!.columnById,
+      nodeCoords,
+      orderedNodeIds,
+      globalColOffset[macroColByUnit.get(unitId)!]!,
+      gx,
+      gy,
+    );
+    intraEdges.push(...mapElkEdges(intraEdgesByUnit.get(unitId)!, grp.edges, nodeCoords, nodeCoords, gx, gy));
+  }
+
+  const result: CachedTaskGeometry = {
+    width: Math.max(cfg.paddingX * 2 + cfg.nodeWidth, Math.ceil(laid.width!)),
+    height: Math.max(cfg.paddingY * 2 + cfg.nodeHeight, Math.ceil(laid.height!)),
+    columnCount: totalColumns,
+    orderedNodeIds,
+    nodeCoords,
+    groupCoords,
+    orderedGroupIds,
+    intraEdges,
+    unitEdges: mapElkEdges(directUnitEdges, laid.edges, groupCoords, groupCoords),
+  };
+  setCached(taskGeometryCache, cacheKey, result);
+  return result;
+}
+
+function createEmptyTaskStateCounts(): Record<TaskVisualState, number> {
+  return { integrated: 0, running: 0, ready: 0, pending: 0, blocked: 0, failed: 0 };
+}
+
+function createEmptyUnitStateCounts(): Record<UnitVisualState, number> {
+  return { certified: 0, provisional: 0, 'in-progress': 0, pending: 0, failed: 0 };
+}
+
+export function createEmptyTaskGraphLayout(options?: DagLayoutOptions): TaskGraphLayout {
+  const cfg = { ...DEFAULT_LAYOUT, ...options };
+  return {
+    width: cfg.paddingX * 2 + cfg.nodeWidth,
+    height: cfg.paddingY * 2 + cfg.nodeHeight,
+    columnCount: 0,
+    nodes: [],
+    edges: [],
+    groups: [],
+    stateCounts: createEmptyTaskStateCounts(),
+  };
+}
+
+export function createEmptyUnitGraphLayout(options?: DagLayoutOptions): UnitGraphLayout {
+  const cfg = { ...DEFAULT_UNIT_LAYOUT, ...options };
+  return {
+    width: cfg.paddingX * 2 + cfg.nodeWidth,
+    height: cfg.paddingY * 2 + cfg.nodeHeight,
+    columnCount: 0,
+    nodes: [],
+    edges: [],
+    stateCounts: createEmptyUnitStateCounts(),
+  };
+}
+
+/**
+ * Build a complete left-to-right task dependency graph layout from a
+ * `ProgressSnapshot` using ELK compound-node orthogonal routing.
+ */
+export async function computeTaskGraphLayout(
+  snapshot: ProgressSnapshot,
+  options?: DagLayoutOptions,
+): Promise<TaskGraphLayout> {
+  const cfg = { ...DEFAULT_LAYOUT, ...options };
+  const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
+  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+  const effectiveTasks = augmentWideUnitLifecycleTasks(snapshot.tasks, snapshot.units, unitModes);
+
+  if (effectiveTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
+
+  const stateDetails = resolveEffectiveTaskStateDetails(effectiveTasks, snapshot.units, unitModes);
+  const taskById = new Map<string, TaskProgressEntry>(effectiveTasks.map((t) => [t.taskId, t]));
+  const { depsById, dependentsById } = buildCleanGraphDeps(
+    effectiveTasks,
+    (t) => t.taskId,
+    (t) => t.dependsOn,
+  );
+
+  const geom = await computeTaskGeometryElk(effectiveTasks, snapshot.units, depsById, cfg);
+  const stateCounts = createEmptyTaskStateCounts();
+
+  const nodes: TaskGraphNode[] = geom.orderedNodeIds.map((id) => {
+    const pos = geom.nodeCoords.get(id)!;
     const entry = taskById.get(id)!;
-    const detail = stateDetails.get(id) ?? { state: 'pending' as const };
+    const detail = stateDetails.get(id)!;
     stateCounts[detail.state] += 1;
-    nodes.push({
+    return {
+      id,
       ...pos,
+      dependsOn: depsById.get(id) ?? [],
+      dependents: dependentsById.get(id) ?? [],
       taskId: entry.taskId,
       unitId: entry.unitId,
-      unitName: unitNames.get(entry.unitId) ?? entry.unitId,
+      unitName: unitById.get(entry.unitId)?.name ?? entry.unitId,
       unitExecutionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
+      taskKind: getTaskNodeKind(entry.taskId),
       name: entry.name || entry.taskId,
       state: detail.state,
       rawStatus: entry.status,
@@ -926,77 +1278,90 @@ export function computeTaskGraphLayout(
       ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
       ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
       ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
-    });
-  }
+    };
+  });
 
-  const transitiveEdges = computeTransitiveEdges(laidOut.positioned);
-  const edges: GraphEdge[] = [];
-  for (const node of nodes) {
-    const toPos = laidOut.positioned.get(node.id)!;
-    for (const depId of node.dependsOn) {
-      const fromPos = laidOut.positioned.get(depId);
-      if (!fromPos) continue;
-      const fromState = stateDetails.get(depId)?.state ?? 'pending';
-      const geom = buildEdgePath(fromPos, toPos, fromPos.row + toPos.row);
-      const id = `${depId}->${node.id}`;
-      edges.push({
-        id,
-        from: depId,
-        to: node.id,
-        state: resolveTaskEdgeState(fromState, node.state),
-        ...(transitiveEdges.has(id) ? { transitive: true } : {}),
-        ...geom,
-      });
-    }
-  }
+  const groups: UnitGroupBox[] = geom.orderedGroupIds.map((unitId) => {
+    const box = geom.groupCoords.get(unitId)!;
+    const uEntry = unitById.get(unitId);
+    const leaves = effectiveTasks.filter((t) => t.unitId === unitId && !isLifecycleTaskId(t.taskId));
+    return {
+      unitId,
+      name: uEntry?.name ?? unitId,
+      state: uEntry?.status ?? 'pending',
+      executionMode: unitModes.get(unitId) ?? 'stateful-unit-branch',
+      totalTasks: uEntry?.totalTasks ?? leaves.length,
+      completedTasks: uEntry?.completedTasks ?? leaves.filter((t) => t.status === 'integrated').length,
+      ...box,
+      headerHeight: GROUP_HEADER_HEIGHT,
+    };
+  });
 
-  return {
-    width: laidOut.width,
-    height: laidOut.height,
-    columnCount: laidOut.columnCount,
-    nodes,
-    edges,
-    stateCounts,
-  };
+  const edges: GraphEdge[] = [
+    ...geom.unitEdges.map((e) => ({
+      id: e.id,
+      from: e.from,
+      to: e.to,
+      kind: 'unit' as const,
+      state: resolveUnitEdgeState(
+        unitById.get(e.from)?.status ?? 'pending',
+        unitById.get(e.to)?.status ?? 'pending',
+      ),
+      ...e.geom,
+    })),
+    ...geom.intraEdges.map((e) => ({
+      id: e.id,
+      from: e.from,
+      to: e.to,
+      kind: 'task' as const,
+      state: resolveTaskEdgeState(
+        stateDetails.get(e.from)?.state ?? 'pending',
+        stateDetails.get(e.to)?.state ?? 'pending',
+      ),
+      ...e.geom,
+    })),
+  ];
+
+  return { width: geom.width, height: geom.height, columnCount: geom.columnCount, nodes, edges, groups, stateCounts };
 }
 
 /**
  * Build a complete left-to-right compilation-unit dependency graph layout from
- * a `ProgressSnapshot`.
+ * a `ProgressSnapshot` using ELK orthogonal routing (direct edges only).
  */
-export function computeUnitGraphLayout(
+export async function computeUnitGraphLayout(
   snapshot: ProgressSnapshot,
   options?: DagLayoutOptions,
-): UnitGraphLayout {
+): Promise<UnitGraphLayout> {
+  const cfg = { ...DEFAULT_UNIT_LAYOUT, ...options };
+  if (snapshot.units.length === 0) return createEmptyUnitGraphLayout(cfg);
+
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
   const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
-  const items: RawDagItem[] = snapshot.units.map((u, idx) => ({
-    id: u.unitId,
-    groupOrder: idx,
-    dependsOn: u.dependsOn ?? [],
-  }));
+  const { depsById, dependentsById } = buildCleanGraphDeps(
+    snapshot.units,
+    (u) => u.unitId,
+    (u) => u.dependsOn,
+  );
 
-  const laidOut = layoutLayeredDag(items, {
-    nodeWidth: 244,
-    nodeHeight: 84,
-    ...options,
-  });
+  const geom = await computeFlatGeometryElk(
+    'units',
+    snapshot.units.map((u) => u.unitId).sort(cmp),
+    depsById,
+    cfg,
+    { betweenLayers: 74, nodeNode: 24, edgeNode: 16, edgeEdge: 12 },
+  );
+  const stateCounts = createEmptyUnitStateCounts();
 
-  const stateCounts: Record<UnitVisualState, number> = {
-    certified: 0,
-    provisional: 0,
-    'in-progress': 0,
-    pending: 0,
-    failed: 0,
-  };
-
-  const nodes: UnitGraphNode[] = [];
-  for (const id of laidOut.orderedIds) {
-    const pos = laidOut.positioned.get(id)!;
+  const nodes: UnitGraphNode[] = geom.orderedNodeIds.map((id) => {
+    const pos = geom.nodeCoords.get(id)!;
     const entry = unitById.get(id)!;
     stateCounts[entry.status] += 1;
-    nodes.push({
+    return {
+      id,
       ...pos,
+      dependsOn: depsById.get(id) ?? [],
+      dependents: dependentsById.get(id) ?? [],
       unitId: entry.unitId,
       name: entry.name,
       ...(entry.targetPath !== undefined ? { targetPath: entry.targetPath } : {}),
@@ -1004,36 +1369,20 @@ export function computeUnitGraphLayout(
       executionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
       totalTasks: entry.totalTasks,
       completedTasks: entry.completedTasks,
-    });
-  }
+    };
+  });
 
-  const transitiveUnitEdges = computeTransitiveEdges(laidOut.positioned);
-  const edges: GraphEdge[] = [];
-  for (const node of nodes) {
-    const toPos = laidOut.positioned.get(node.id)!;
-    for (const depId of node.dependsOn) {
-      const fromPos = laidOut.positioned.get(depId);
-      const fromUnit = unitById.get(depId);
-      if (!fromPos || !fromUnit) continue;
-      const geom = buildEdgePath(fromPos, toPos, fromPos.row + toPos.row);
-      const id = `${depId}->${node.id}`;
-      edges.push({
-        id,
-        from: depId,
-        to: node.id,
-        state: resolveUnitEdgeState(fromUnit.status, node.state),
-        ...(transitiveUnitEdges.has(id) ? { transitive: true } : {}),
-        ...geom,
-      });
-    }
-  }
+  const edges: GraphEdge[] = geom.edges.map((e) => ({
+    id: e.id,
+    from: e.from,
+    to: e.to,
+    kind: 'unit' as const,
+    state: resolveUnitEdgeState(
+      unitById.get(e.from)?.status ?? 'pending',
+      unitById.get(e.to)?.status ?? 'pending',
+    ),
+    ...e.geom,
+  }));
 
-  return {
-    width: laidOut.width,
-    height: laidOut.height,
-    columnCount: laidOut.columnCount,
-    nodes,
-    edges,
-    stateCounts,
-  };
+  return { width: geom.width, height: geom.height, columnCount: geom.columnCount, nodes, edges, stateCounts };
 }

@@ -45,7 +45,9 @@ import type {
 } from './progress.js';
 import {
   buildVisualizerPayload,
-  renderMigrationVisualizerHtml,
+  createEmptyVisualizerPayload,
+  renderVisualizerPayloadHtml,
+  type VisualizerPayload,
 } from './visualizer-html.js';
 
 export const DEFAULT_VISUALIZER_HOST = '127.0.0.1';
@@ -905,9 +907,11 @@ export class MigrationVisualizerServer {
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private refreshInFlight = false;
+  private broadcastQueue: Promise<void> = Promise.resolve();
 
   private readonly clients = new Set<ServerResponse>();
   private currentSnapshot: ProgressSnapshot;
+  private currentPayload: VisualizerPayload;
   private lastPayloadJson = '';
 
   constructor(options: MigrationVisualizerServerOptions = {}) {
@@ -925,7 +929,8 @@ export class MigrationVisualizerServer {
         ? options.reporter.getSnapshot()
         : createWaitingSnapshot(this.projectName),
     );
-    this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
+    this.currentPayload = createEmptyVisualizerPayload(this.currentSnapshot);
+    this.lastPayloadJson = JSON.stringify(this.currentPayload);
   }
 
   private withMaxWorkers(snapshot: ProgressSnapshot): ProgressSnapshot {
@@ -943,17 +948,16 @@ export class MigrationVisualizerServer {
     return this.currentSnapshot;
   }
 
-  /**
-   * Push a new snapshot to all connected SSE clients (deduplicating identical
-   * payloads).
-   */
-  broadcast(snapshot: ProgressSnapshot): void {
+  private async applyPayload(snapshot: ProgressSnapshot, emitSse: boolean): Promise<void> {
     const normalized = this.withMaxWorkers(snapshot);
-    const payloadJson = JSON.stringify(buildVisualizerPayload(normalized));
+    const payload = await buildVisualizerPayload(normalized);
+    const payloadJson = JSON.stringify(payload);
     if (payloadJson === this.lastPayloadJson) return;
     this.currentSnapshot = normalized;
+    this.currentPayload = payload;
     this.lastPayloadJson = payloadJson;
 
+    if (!emitSse) return;
     const frame = `event: snapshot\ndata: ${payloadJson}\n\n`;
     for (const res of [...this.clients]) {
       if (res.writableEnded || res.destroyed) {
@@ -965,27 +969,32 @@ export class MigrationVisualizerServer {
   }
 
   /**
+   * Push a new snapshot to all connected SSE clients (deduplicating identical
+   * payloads and preserving FIFO order across async ELK layout passes).
+   */
+  broadcast(snapshot: ProgressSnapshot): void {
+    this.broadcastQueue = this.broadcastQueue
+      .then(() => this.applyPayload(snapshot, true))
+      .catch(() => undefined);
+  }
+
+  /**
    * Start listening for HTTP + SSE connections and attach live telemetry hooks.
    */
   async start(): Promise<VisualizerServerAddress> {
     if (this.address) return this.address;
 
+    let initialSnapshot = this.currentSnapshot;
     if (this.reporter) {
-      this.currentSnapshot = this.withMaxWorkers(this.reporter.getSnapshot());
-      this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
+      initialSnapshot = this.reporter.getSnapshot();
       this.unsubscribe = this.reporter.subscribe((snap) => this.broadcast(snap));
     } else if (this.planPath) {
-      const planSnap = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
-      this.currentSnapshot = this.withMaxWorkers(planSnap);
-      this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
+      initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
     } else if (this.stateDir) {
-      const initial = await loadSnapshotFromStateDir(this.stateDir, this.projectName);
-      if (initial) {
-        this.currentSnapshot = this.withMaxWorkers(initial);
-        this.lastPayloadJson = JSON.stringify(buildVisualizerPayload(this.currentSnapshot));
-      }
+      initialSnapshot = (await loadSnapshotFromStateDir(this.stateDir, this.projectName)) ?? this.currentSnapshot;
       this.attachStateDirWatch();
     }
+    await this.applyPayload(initialSnapshot, false);
 
     const server = createServer((req, res) => {
       this.handleRequest(req, res);
@@ -1117,7 +1126,7 @@ export class MigrationVisualizerServer {
     }
 
     if (path === '/' || path === '/index.html') {
-      const html = renderMigrationVisualizerHtml(this.currentSnapshot, {
+      const html = renderVisualizerPayloadHtml(this.currentPayload, {
         liveEndpoint: '/api/events',
         pollEndpoint: '/api/snapshot',
       });
