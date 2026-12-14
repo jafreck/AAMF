@@ -56,6 +56,81 @@ type LockReadResult =
   | { kind: 'valid'; metadata: Partial<RunLockMetadata>; dev?: number; ino?: number }
   | { kind: 'corrupt'; raw: string; mtimeMs?: number; dev?: number; ino?: number };
 
+export type RunLockInspection =
+  | { readonly state: 'missing' }
+  | { readonly state: 'active'; readonly metadata: Partial<RunLockMetadata> }
+  | { readonly state: 'stale'; readonly metadata: Partial<RunLockMetadata> }
+  | { readonly state: 'corrupt' };
+
+export interface InspectRunLockOptions {
+  readonly hostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const error = err as NodeJS.ErrnoException;
+    return error.code === 'EPERM';
+  }
+}
+
+export function isActiveRunLockMetadata(
+  metadata: Partial<RunLockMetadata>,
+  localHostname: string = hostname(),
+  checkPidAlive: (pid: number) => boolean = isPidAlive,
+): boolean {
+  if (metadata.hostname && metadata.hostname !== localHostname) {
+    return true;
+  }
+  if (typeof metadata.pid !== 'number') {
+    return false;
+  }
+  return checkPidAlive(metadata.pid);
+}
+
+/**
+ * Strictly read-only inspection of a run lock file to determine whether a
+ * migration process currently holds it, crashed with a stale lock, or has
+ * cleanly released it.
+ */
+export async function inspectRunLock(
+  lockPath: string,
+  options: InspectRunLockOptions = {},
+): Promise<RunLockInspection> {
+  let raw: string;
+  try {
+    raw = await readFile(lockPath, 'utf-8');
+  } catch (err) {
+    const error = err as NodeJS.ErrnoException;
+    if (error.code === 'ENOENT') return { state: 'missing' };
+    return { state: 'corrupt' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { state: 'corrupt' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { state: 'corrupt' };
+  }
+
+  const metadata = parsed as Partial<RunLockMetadata>;
+  const localHost = options.hostname ?? hostname();
+  const checkPid = options.isPidAlive ?? isPidAlive;
+  return isActiveRunLockMetadata(metadata, localHost, checkPid)
+    ? { state: 'active', metadata }
+    : { state: 'stale', metadata };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
@@ -232,19 +307,7 @@ export class RunLock {
   }
 
   private isActiveLock(metadata: Partial<RunLockMetadata>): boolean {
-    if (metadata.hostname && metadata.hostname !== this.host) {
-      return true;
-    }
-    if (typeof metadata.pid !== 'number' || !Number.isInteger(metadata.pid) || metadata.pid <= 0) {
-      return false;
-    }
-    try {
-      process.kill(metadata.pid, 0);
-      return true;
-    } catch (err) {
-      const error = err as NodeJS.ErrnoException;
-      return error.code === 'EPERM';
-    }
+    return isActiveRunLockMetadata(metadata, this.host);
   }
 
   private isOwnedByCurrentRun(metadata: Partial<RunLockMetadata>): boolean {

@@ -3130,6 +3130,7 @@ async function runUnitGateOnBranch(input: {
       status: 'blocked',
     });
     ctx.progress.onUnitFailed(unit.id);
+    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
     throw new Error(`Unit "${unit.id}" blocked on deterministic gate failure: ${lastDetError}`);
   }
 
