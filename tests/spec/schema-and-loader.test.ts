@@ -397,6 +397,29 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(customVerification.target.commands.unitBoundaryCheck).toBe(
       'python3 check_exports.py --unit {unit}',
     );
+
+    // Explicit maxFinalRetries (including 0) MUST control maxStage4Rounds when maxStage4Rounds is omitted
+    const zeroRetries = parseMigrationSpec(
+      { ...minimalConfig, verification: { maxFinalRetries: 0 } },
+      workDir,
+    );
+    expect(zeroRetries.verification.maxFinalRetries).toBe(0);
+    expect(zeroRetries.verification.maxStage4Rounds).toBe(1);
+
+    const twoRetries = parseMigrationSpec(
+      { ...minimalConfig, verification: { maxFinalRetries: 2 } },
+      workDir,
+    );
+    expect(twoRetries.verification.maxFinalRetries).toBe(2);
+    expect(twoRetries.verification.maxStage4Rounds).toBe(3);
+
+    // Explicit maxStage4Rounds takes precedence when both are configured
+    const bothSet = parseMigrationSpec(
+      { ...minimalConfig, verification: { maxFinalRetries: 0, maxStage4Rounds: 8 } },
+      workDir,
+    );
+    expect(bothSet.verification.maxFinalRetries).toBe(0);
+    expect(bothSet.verification.maxStage4Rounds).toBe(8);
   });
 
   it('throws clear errors for missing files, invalid JSON, and schema failures', async () => {

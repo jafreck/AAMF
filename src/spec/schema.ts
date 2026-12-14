@@ -203,6 +203,9 @@ export const AuditModeSchema = z.enum(['risk-gated', 'every-task']);
 
 export type AuditMode = z.infer<typeof AuditModeSchema>;
 
+const DEFAULT_MAX_FINAL_RETRIES = 3;
+const DEFAULT_MAX_STAGE4_ROUNDS = 15;
+
 export const VerificationSpecSchema = z.object({
   auditMode: AuditModeSchema.default('risk-gated'),
   sampleRate: z.number().min(0).max(1).default(0.15),
@@ -210,15 +213,21 @@ export const VerificationSpecSchema = z.object({
   maxUnitRetries: z.number().int().min(0).max(20).default(2),
   /** Maximum focused resolver rounds on the frozen unit audit finding queue F_0. */
   maxAuditRounds: z.number().int().min(1).max(10).default(2),
-  maxFinalRetries: z.number().int().min(0).max(20).default(3),
-  /** Maximum iterative full-workspace convergence rounds in Stage 4. */
-  maxStage4Rounds: z.number().int().min(1).max(50).default(15),
-  /** Optional explicit safety ceiling for cross-unit API evolutions per task/unit gate. */
+  maxFinalRetries: z.number().int().min(0).max(20).optional(),
+  /** Maximum iterative full-workspace convergence rounds in Stage 4 (defaults to `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set, otherwise 15). */
+  maxStage4Rounds: z.number().int().min(1).max(50).optional(),
+  /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
   maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
   offlineVerify: z.boolean().default(false),
   commandTimeoutMs: z.number().int().min(1).default(300_000),
-}).strict();
+}).strict().transform((v) => ({
+  ...v,
+  maxFinalRetries: v.maxFinalRetries ?? DEFAULT_MAX_FINAL_RETRIES,
+  maxStage4Rounds:
+    v.maxStage4Rounds
+    ?? (v.maxFinalRetries !== undefined ? 1 + v.maxFinalRetries : DEFAULT_MAX_STAGE4_ROUNDS),
+}));
 
 export type VerificationSpec = z.infer<typeof VerificationSpecSchema>;
 

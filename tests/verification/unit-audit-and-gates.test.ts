@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ObligationLedger,
   STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   buildUnitAuditShards,
   determineUnitCertificationStatus,
@@ -248,6 +249,68 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
         waivers: [{ id: 'W-1', scope: 'missing-export', reason: 'staged rollout' }],
       }),
     ).toBe('provisional');
+
+    // Unified waiver matching: certification AND ObligationLedger settlement MUST agree on
+    // finding ID, category, unit-scoped category, and full `audit-debt:<unitId>:<findingId>` scopes,
+    // and both MUST reject wrong-unit scopes.
+    const matchingScopes = [
+      'missing-export',
+      missingExportFinding.id,
+      `audit-debt:capi:${missingExportFinding.id}`,
+      'audit-debt:capi:missing-export',
+      'audit-debt:capi',
+    ];
+    for (const scope of matchingScopes) {
+      const waiver = { id: `W-${scope}`, scope, reason: 'approved' };
+      expect(
+        determineUnitCertificationStatus({
+          deterministicPassed: true,
+          remainingAuditFindings: [missingExportFinding],
+          auditRoundsExhausted: true,
+          unitId: 'capi',
+          waivers: [waiver],
+        }),
+      ).toBe('provisional');
+      const ledger = new ObligationLedger({ waivers: [waiver] });
+      const obId = `audit-debt:capi:${missingExportFinding.id}`;
+      ledger.seed([
+        {
+          id: obId,
+          kind: 'audit-debt',
+          subject: `[${missingExportFinding.category}] crates/capi/src/lib.rs: ${missingExportFinding.message}`,
+          unitId: 'capi',
+        },
+      ]);
+      expect(ledger.waive(obId, waiver).status).toBe('waived');
+    }
+
+    const wrongUnitScopes = [
+      'audit-debt:other:missing-export',
+      `audit-debt:other:${missingExportFinding.id}`,
+    ];
+    for (const scope of wrongUnitScopes) {
+      const waiver = { id: `W-wrong-${scope}`, scope, reason: 'wrong unit' };
+      expect(
+        determineUnitCertificationStatus({
+          deterministicPassed: true,
+          remainingAuditFindings: [missingExportFinding],
+          auditRoundsExhausted: true,
+          unitId: 'capi',
+          waivers: [waiver],
+        }),
+      ).toBe('blocked');
+      const ledger = new ObligationLedger({ waivers: [waiver] });
+      const obId = `audit-debt:capi:${missingExportFinding.id}`;
+      ledger.seed([
+        {
+          id: obId,
+          kind: 'audit-debt',
+          subject: `[${missingExportFinding.category}] crates/capi/src/lib.rs: ${missingExportFinding.message}`,
+          unitId: 'capi',
+        },
+      ]);
+      expect(() => ledger.waive(obId, waiver)).toThrow(/does not cover/);
+    }
 
     const treeOid = 'a'.repeat(40);
     const baseGates = [

@@ -27,6 +27,7 @@ import {
   buildDiagnosticPack,
   createCommandGate,
   explainAssuranceLevel,
+  findMatchingObligationWaiver,
   validateSynthesizedOracle,
   type BoundGateStep,
 } from '../verification/index.js';
@@ -38,7 +39,8 @@ import {
   type Stage4Output,
 } from './types.js';
 
-const MAX_STAGE4_CONSECUTIVE_STALLS = 2;
+const MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS = 2;
+const MAX_STAGE4_SAME_FAILURE_WITH_EDITS = 4;
 const MAX_INLINE_AUDIT_DEBT_ITEMS = 25;
 const MAX_INLINE_AUDIT_DEBT_CHARS = 4_000;
 
@@ -46,6 +48,34 @@ export interface Stage4FailureSignature {
   readonly failedGateCount: number;
   readonly totalUniqueFindings: number;
   readonly signature: string;
+}
+
+/**
+ * Strip volatile per-run noise (worktree/lease/scratch paths, PIDs, durations,
+ * and timestamps) before hashing Stage 4 failure signatures so identical
+ * failures across different lease directories compare equal.
+ */
+export function normalizeStage4DiagnosticText(text: string): string {
+  return stripVTControlCharacters(text)
+    .replace(/\r\n/g, '\n')
+    // Normalize lease/worktree/diagnostics paths while preserving trailing relative paths
+    .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\](?:worktrees|leases)[/\\][^/\\\s:'"`)\]]+/g, '<WORKTREE>')
+    .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\]stage4-diagnostics[/\\][^/\\\s:'"`)\]]+[/\\]round-\d+/g, '<DIAG_DIR>')
+    .replace(/\/var\/folders\/[^\s:'"`)\]]+\/T\/[^/\s:'"`)\]]+/g, '<TMP_DIR>')
+    .replace(/\/(?:private\/)?tmp\/[^/\s:'"`)\]]+/g, '<TMP_DIR>')
+    .replace(/\bstage4-(?:verify|resolver|audit)-[A-Za-z0-9._-]+/g, '<LEASE_ID>')
+    // Normalize PIDs
+    .replace(/\b(?:pid|process(?:\s+id)?)\s*[:=#]\s*\d+\b/gi, 'pid=<PID>')
+    .replace(/\(\s*pid\s+\d+\s*\)/gi, '(pid <PID>)')
+    // Normalize timestamps (ISO-8601 and HH:MM:SS(.fff))
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<TIMESTAMP>')
+    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\b/g, '<TIME>')
+    // Normalize elapsed durations (e.g. `in 1.45s`, `12.3ms`, `Duration 2.10s`, `1m 04s`)
+    .replace(/\b(?:duration|elapsed|time)\s*[:=]?\s*\d+(?:\.\d+)?\s*(?:ms|s|m)\b/gi, '<DUR>')
+    .replace(/\bin\s+\d+(?:\.\d+)?\s*(?:ms|s|m|us|µs|ns)\b/gi, 'in <DUR>')
+    .replace(/\b\d+m\s*\d+(?:\.\d+)?s\b/g, '<DUR>')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns)\b/g, '<DUR>')
+    .trim();
 }
 
 function extractGateRawStreams(
@@ -84,24 +114,31 @@ function extractGateRawStreams(
 /**
  * Compute a deterministic fingerprint of Stage 4 verification failures across
  * rounds so the convergence loop can distinguish genuine incremental progress
- * from zero-progress stalls.
+ * from stalls.
  */
 export function computeStage4FailureSignature(
   results: readonly GateResult[],
 ): Stage4FailureSignature {
   const failed = results.filter((r) => !r.passed);
-  const pack = buildDiagnosticPack(failed, { maxFindings: 500, maxCommandOutputChars: 16_000 });
+  const uniqueFindings = new Set<string>();
   const gateParts = failed
     .map((r) => {
       const rawStreams = extractGateRawStreams(r)
-        .map((s) => `${s.label}\0${s.stderr}\0${s.stdout}`)
+        .map(
+          (s) =>
+            `${s.label}\0${normalizeStage4DiagnosticText(s.stderr)}\0${normalizeStage4DiagnosticText(s.stdout)}`,
+        )
         .join('\0');
-      const findingPayload = r.findings
-        .map((f) => `${f.category}:${f.id}:${stripVTControlCharacters(f.message)}`)
-        .sort()
-        .join('\n');
+      const normalizedFindings = r.findings
+        .map((f) => `${f.category}:${f.id}:${normalizeStage4DiagnosticText(f.message)}`)
+        .sort();
+      if (normalizedFindings.length === 0) {
+        uniqueFindings.add(`${r.gateName}:<no-findings>`);
+      } else {
+        for (const item of normalizedFindings) uniqueFindings.add(`${r.gateName}:${item}`);
+      }
       const outputHash = createHash('sha256')
-        .update(`${findingPayload}\0${rawStreams}`)
+        .update(`${normalizedFindings.join('\n')}\0${rawStreams}`)
         .digest('hex')
         .slice(0, 12);
       return `${r.gateName}#${r.findings.length}#${outputHash}`;
@@ -110,7 +147,7 @@ export function computeStage4FailureSignature(
   const signature = createHash('sha256').update(gateParts.join('\n')).digest('hex').slice(0, 16);
   return {
     failedGateCount: failed.length,
-    totalUniqueFindings: pack.deduplicatedCount,
+    totalUniqueFindings: uniqueFindings.size,
     signature,
   };
 }
@@ -429,7 +466,14 @@ async function runColdFullVerification(
                     message: `Synthesized oracle failed (exit ${runRes.exitCode})`,
                   },
                 ],
-            evidence: { gateKind: 'oracle', oracleSource: 'synthesized', valid: true },
+            evidence: {
+              gateKind: 'oracle',
+              oracleSource: 'synthesized',
+              valid: true,
+              exitCode: runRes.exitCode,
+              stdout: runRes.stdout,
+              stderr: runRes.stderr,
+            },
           };
         },
       });
@@ -568,14 +612,7 @@ function settleRemainingObligations(
         continue;
       }
       // Attempt explicit operator waiver matching spec.policy.waivers
-      const matchingWaiver = ctx.spec.policy.waivers.find(
-        (w) =>
-          w.scope === '*'
-          || w.scope === ob.id
-          || w.scope === ob.subject
-          || w.scope === `audit-debt:${ob.unitId ?? ''}`
-          || w.scope === 'audit-debt:*',
-      );
+      const matchingWaiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
       if (matchingWaiver) {
         const updated = ctx.obligationLedger.waive(ob.id, matchingWaiver);
         ctx.ledger.upsertObligation(generation, updated);
@@ -766,7 +803,8 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
   let lastVerifiedTree: string | undefined;
   let previousFailureSig: Stage4FailureSignature | undefined;
-  let consecutiveStalledRounds = 0;
+  let consecutiveZeroEditRounds = 0;
+  let consecutiveSameFailureWithEdits = 0;
   let previousStallReminder: string | undefined;
 
   try {
@@ -782,22 +820,21 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
         const currentSig = computeStage4FailureSignature(verifyOutcome.results);
         if (previousFailureSig) {
           if (currentSig.signature === previousFailureSig.signature) {
-            consecutiveStalledRounds += 1;
+            consecutiveSameFailureWithEdits += 1;
             ctx.logger.warn(
-              `Stage 4 round ${attempt}/${maxAttempts} produced identical failure signature (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — stall ${consecutiveStalledRounds}/${MAX_STAGE4_CONSECUTIVE_STALLS}`,
+              `Stage 4 round ${attempt}/${maxAttempts} produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE4_SAME_FAILURE_WITH_EDITS}`,
             );
-            if (consecutiveStalledRounds >= MAX_STAGE4_CONSECUTIVE_STALLS) {
+            if (consecutiveSameFailureWithEdits >= MAX_STAGE4_SAME_FAILURE_WITH_EDITS) {
               const stallPack = buildDiagnosticPack(verifyOutcome.results);
               throw new Error(
-                `Stage 4 convergence stalled after ${consecutiveStalledRounds} consecutive zero-progress round(s) (round ${attempt}/${maxAttempts}): ${stallPack.summary}`,
+                `Stage 4 convergence stalled after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (round ${attempt}/${maxAttempts}): ${stallPack.summary}`,
               );
             }
           } else {
             ctx.logger.info(
               `Stage 4 round ${attempt}/${maxAttempts} progressed: ${previousFailureSig.failedGateCount} -> ${currentSig.failedGateCount} failed gate(s), ${previousFailureSig.totalUniqueFindings} -> ${currentSig.totalUniqueFindings} finding(s)`,
             );
-            consecutiveStalledRounds = 0;
-            previousStallReminder = undefined;
+            consecutiveSameFailureWithEdits = 0;
           }
         }
         previousFailureSig = currentSig;
@@ -823,11 +860,11 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
 
       const extraSections: Record<string, string> = {
         'Stage 4 Full-Workspace Repair Contract': [
-          'You are in **Stage 4 (full-workspace verification)** and have write access to **ALL compilation units and packages** in this workspace.',
-          '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit any upstream and downstream units directly in this worktree.',
-          'If a repair spans multiple subsystems or many missing exports/failures, make clean compiling incremental progress (verified with build/tests) and list what remains in `summary`/`notes` so the next convergence round can continue from your promoted tree.',
+          'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
+          '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
+          'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
         ].join('\n'),
-        'Full Untruncated Verification Log': `The complete, untruncated verification and oracle output for this round is available read-only at \`${diagLogPath}\`. Inspect that file directly when findings or symbol/oracle lists are truncated in the summary below.`,
+        'Full Untruncated Verification Log': `Read-only full verification/oracle output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
       };
 
       const openAuditDebt = ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' });
@@ -842,6 +879,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
 
       if (previousStallReminder) {
         extraSections['Previous Round Stall Reminder'] = previousStallReminder;
+        previousStallReminder = undefined;
       }
 
       const repairLease = await ctx.worktreePool.acquire(verifiedCommit, {
@@ -902,6 +940,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
           ctx.excludeMatcher,
         );
         if (repairedTree !== verifiedTree) {
+          consecutiveZeroEditRounds = 0;
           const diffs = await ctx.gitRepo.diffTrees(verifiedTree, repairedTree);
           const promoted = await ctx.gitRepo.promote(ctx.ledger, {
             generation,
@@ -923,30 +962,25 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
               `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
             );
             previousStallReminder =
-              'Your previous round emitted `apiChangeRequest`, which is ignored in Stage 4. You have full write access to all units/packages in this worktree — apply all upstream and downstream edits directly.';
+              'Your previous round emitted `apiChangeRequest`, which is ignored in Stage 4. Edit upstream and downstream units directly in this worktree.';
           } else if (!resolved.ok) {
             ctx.logger.info(
               `Stage 4 resolver round ${attempt} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
             );
           }
         } else {
-          consecutiveStalledRounds += 1;
-          if (emittedApiReq) {
-            ctx.logger.warn(
-              `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveStalledRounds}/${MAX_STAGE4_CONSECUTIVE_STALLS}`,
-            );
-            previousStallReminder =
-              'Your previous round emitted `apiChangeRequest` and made zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — you already have full write access to ALL units/packages in this worktree. Apply all required fixes directly.';
-          } else {
-            ctx.logger.warn(
-              `Stage 4 resolver round ${attempt} produced zero file edits — stall ${consecutiveStalledRounds}/${MAX_STAGE4_CONSECUTIVE_STALLS}`,
-            );
-            previousStallReminder =
-              'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace to resolve the verification failures.';
-          }
-          if (consecutiveStalledRounds >= MAX_STAGE4_CONSECUTIVE_STALLS) {
+          consecutiveZeroEditRounds += 1;
+          ctx.logger.warn(
+            emittedApiReq
+              ? `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
+              : `Stage 4 resolver round ${attempt} produced zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+          );
+          previousStallReminder = emittedApiReq
+            ? 'Your previous round emitted `apiChangeRequest` with zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — edit all required units directly in this worktree.'
+            : 'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace.';
+          if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
             throw new Error(
-              `Stage 4 convergence stalled after ${consecutiveStalledRounds} consecutive zero-progress round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
+              `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
             );
           }
         }

@@ -1669,5 +1669,351 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       await expect(runtime.run({ until: 'verified' })).rejects.toThrow(/Stage 4 convergence stalled/);
       expect(stallResolverCalls).toBe(2);
     }
+
+    // 6c: Volatile path/PID/timestamp/duration normalization in computeStage4FailureSignature
+    {
+      const sigLease1 = computeStage4FailureSignature([
+        {
+          gateName: 'verified-oracle',
+          tier: 3,
+          passed: false,
+          treeOid: 'a'.repeat(40),
+          durationMs: 10,
+          findings: [
+            {
+              id: 'f1',
+              severity: 'critical',
+              category: 'oracle',
+              message: 'error at /Users/dev/.aamf/worktrees/stage4-verify-verified-11111111/crates/capi/src/lib.rs:42 (pid 12345) at 2026-12-14T09:00:01.123Z finished in 1.42s',
+            },
+          ],
+          evidence: {
+            stderr: 'Compiling in /tmp/run-aaa/worktrees/stage4-verify-verified-11111111/crates/capi/src/lib.rs pid=12345 Duration 2.34s 09:00:01.123',
+            stdout: 'Elapsed: 540ms',
+          },
+        },
+      ]);
+      const sigLease2 = computeStage4FailureSignature([
+        {
+          gateName: 'verified-oracle',
+          tier: 3,
+          passed: false,
+          treeOid: 'b'.repeat(40),
+          durationMs: 99,
+          findings: [
+            {
+              id: 'f1',
+              severity: 'critical',
+              category: 'oracle',
+              message: 'error at /Users/ci/.aamf/worktrees/stage4-verify-verified-99999999/crates/capi/src/lib.rs:42 (pid 67890) at 2026-12-14T10:15:59.999Z finished in 4.88s',
+            },
+          ],
+          evidence: {
+            stderr: 'Compiling in /tmp/run-zzz/worktrees/stage4-verify-verified-99999999/crates/capi/src/lib.rs pid=67890 Duration 9.01s 10:15:59.999',
+            stdout: 'Elapsed: 12ms',
+          },
+        },
+      ]);
+      expect(sigLease1.signature).toBe(sigLease2.signature);
+    }
+
+    // 6d: Multi-step cross-crate repairs where 3 consecutive tree-changing rounds see the EXACT same
+    // oracle failure signature MUST NOT falsely abort as stalled (succeeds on round 4!), while
+    // explicit `maxFinalRetries: 0` honors 0 retries (1 verification attempt, 0 resolver calls).
+    {
+      const root = await makeTempDir('stage4-multistep-same-sig');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-multistep',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 10 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ];
+      let multiStepCalls = 0;
+
+      const handler = makeStandardAgentHandler(units, {
+        resolver: async (req) => {
+          multiStepCalls += 1;
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/core.rs',
+            `// STEP=${multiStepCalls}\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n`,
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: `multi-step edit ${multiStepCalls}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/core.rs'],
+            },
+          };
+        },
+      });
+
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          const content = await readFile(join(req.cwd, 'crates/u1/src/core.rs'), 'utf-8').catch(() => '');
+          // Identical oracle error across steps 0, 1, 2, 3 (3 tree-changing edits); passes on step 4!
+          if (!content.includes('STEP=4')) {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'undefined symbol: capi_export_fn',
+              durationMs: 2,
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 2, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-stage4-multistep',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+      const res = await runtime.run({ until: 'verified' });
+      expect(res.status).toBe('completed');
+      expect(multiStepCalls).toBe(4);
+
+      // And 4 consecutive tree-changing rounds with the EXACT same failure signature DO abort as stalled!
+      const rootStall = await makeTempDir('stage4-multistep-stall');
+      const sourceDirS = join(rootStall, 'source');
+      const targetDirS = join(rootStall, 'target');
+      const stateDirS = join(rootStall, 'state');
+      await mkdir(join(sourceDirS, 'src'), { recursive: true });
+      await writeFile(join(sourceDirS, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+      const specS = parseMigrationSpec({
+        projectName: 'stage4-multistep-stall',
+        source: { path: sourceDirS, language: 'c' },
+        target: {
+          outputPath: targetDirS,
+          language: 'rust',
+          commands: { build: 'mock-build', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 10 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir: stateDirS, confinement: { enabled: false } },
+      });
+      let unchangedEditCalls = 0;
+      const runtimeS = new AamfRuntime(specS, {
+        runId: 'run-stage4-multistep-stall',
+        sandbox: createMockSandbox(
+          makeStandardAgentHandler(units, {
+            resolver: async (req) => {
+              unchangedEditCalls += 1;
+              await writeTargetFile(
+                req.cwd,
+                'crates/u1/src/core.rs',
+                `// UNCHANGED_SIG_EDIT=${unchangedEditCalls}\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n`,
+              );
+              return {
+                json: {
+                  status: 'completed',
+                  summary: `edit ${unchangedEditCalls}`,
+                  resolvedFindingIds: [],
+                  unresolvedFindingIds: [],
+                  modifiedFiles: ['crates/u1/src/core.rs'],
+                },
+              };
+            },
+          }),
+          async (req) => {
+            if (req.command === 'verify-oracle') {
+              return { exitCode: 1, stdout: '', stderr: 'permanent link error: capi_export_fn', durationMs: 1, timedOut: false };
+            }
+            return undefined;
+          },
+        ),
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDirS, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+      await expect(runtimeS.run({ until: 'verified' })).rejects.toThrow(
+        /Stage 4 convergence stalled after 4 consecutive edit round\(s\)/,
+      );
+      expect(unchangedEditCalls).toBe(4);
+    }
+
+    // 6e: Explicit `maxFinalRetries: 0` (without `maxStage4Rounds`) runs 1 verification attempt & 0 resolver calls;
+    // also verifies synthesized oracle failure writes stdout + stderr into diagnostic log!
+    {
+      const root = await makeTempDir('stage4-zero-retries');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-zero-retries',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 0 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ];
+      let zeroRetryResolverCalls = 0;
+
+      const handler = makeStandardAgentHandler(units, {
+        resolver: async () => {
+          zeroRetryResolverCalls += 1;
+          return {
+            json: {
+              status: 'completed',
+              summary: 'should not be called',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: [],
+            },
+          };
+        },
+      });
+
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          return { exitCode: 1, stdout: '', stderr: 'oracle fail', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-stage4-zero-retries',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+      await expect(runtime.run({ until: 'verified' })).rejects.toThrow(/failed after 1 attempt\(s\)/);
+      expect(zeroRetryResolverCalls).toBe(0);
+    }
+
+    // 6f: Synthesized oracle failure includes stdout & stderr in evidence so untruncated log captures them
+    {
+      const root = await makeTempDir('stage4-synth-oracle-streams');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      const mutatedDir = join(root, 'mutated');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await mkdir(mutatedDir, { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-synth-streams',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', synthesize: true },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 3 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ];
+      let synthFixed = false;
+      let diagLogText = '';
+
+      const handler = makeStandardAgentHandler(units, {
+        resolver: async (req) => {
+          const logMatch = /`([^`]+verification-output\.log)`/.exec(req.prompt);
+          if (logMatch?.[1]) {
+            diagLogText = await readFile(logMatch[1], 'utf-8');
+          }
+          synthFixed = true;
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/core.rs',
+            '// SYNTH_FIXED\npub fn core_fn(x: i32) -> i32 { x }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::core_fn(1), 1); } }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'fixed synth oracle',
+              resolvedFindingIds: ['synthesized-oracle:exec-failed'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/core.rs'],
+            },
+          };
+        },
+      });
+
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'synth-verify') {
+          if (req.cwd === sourceDir) {
+            return { exitCode: 0, stdout: 'source ok\n', stderr: '', durationMs: 1, timedOut: false };
+          }
+          // Mutated target must fail for synthesized oracle validation to pass
+          if (req.cwd === mutatedDir) {
+            return { exitCode: 1, stdout: '', stderr: 'mutation caught\n', durationMs: 1, timedOut: false };
+          }
+          if (!synthFixed) {
+            return {
+              exitCode: 1,
+              stdout: 'SYNTH_ORACLE_STDOUT_DETAIL\n',
+              stderr: 'SYNTH_ORACLE_STDERR_DETAIL\n',
+              durationMs: 1,
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: 'synth ok\n', stderr: '', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-stage4-synth-streams',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+        synthesizedOracleConfig: {
+          verifyCommand: 'synth-verify',
+          mutatedTargetDir: mutatedDir,
+          sourceCommitOid: 'src-sha-1234',
+          capturedFromCommitOid: 'src-sha-1234',
+        },
+      });
+
+      const res = await runtime.run({ until: 'verified' });
+      expect(res.status).toBe('completed');
+      expect(diagLogText).toContain('SYNTH_ORACLE_STDOUT_DETAIL');
+      expect(diagLogText).toContain('SYNTH_ORACLE_STDERR_DETAIL');
+    }
   });
 });

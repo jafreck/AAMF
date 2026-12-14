@@ -24,6 +24,10 @@ import type {
   UnitCertStatus,
 } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
+import {
+  findMatchingObligationWaiver,
+  type ObligationWaiverTarget,
+} from './obligation-ledger.js';
 import { computeDeterministicSampleValue, isCommentOnlyLine } from './risk-gate.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
@@ -424,20 +428,20 @@ export function filterCausalReauditFindings(
   return { retainedFindings, droppedUnlinkedFindings };
 }
 
-function isAuditFindingWaived(
-  finding: GateFinding,
-  waivers: readonly OperatorWaiver[] | undefined,
+export function auditFindingToWaiverTarget(
+  finding: Pick<GateFinding, 'id' | 'category' | 'filePath' | 'message'>,
   unitId?: string,
-): boolean {
-  if (!waivers || waivers.length === 0) return false;
-  return waivers.some(
-    (w) =>
-      w.scope === '*'
-      || w.scope === finding.id
-      || w.scope === finding.category
-      || w.scope === 'audit-debt:*'
-      || (unitId !== undefined && w.scope === `audit-debt:${unitId}`),
-  );
+): ObligationWaiverTarget {
+  return {
+    id: unitId !== undefined ? `audit-debt:${unitId}:${finding.id}` : `audit-debt:${finding.id}`,
+    kind: 'audit-debt',
+    subject: finding.filePath
+      ? `[${finding.category}] ${finding.filePath}: ${finding.message}`
+      : `[${finding.category}] ${finding.message}`,
+    ...(unitId !== undefined ? { unitId } : {}),
+    findingId: finding.id,
+    findingCategory: finding.category,
+  };
 }
 
 /**
@@ -453,7 +457,7 @@ export function getStructuralBlockingAuditFindings(
     (f) =>
       (f.severity === 'critical' || f.severity === 'major')
       && STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has(f.category)
-      && !isAuditFindingWaived(f, waivers, unitId),
+      && findMatchingObligationWaiver(waivers, auditFindingToWaiverTarget(f, unitId)) === undefined,
   );
 }
 

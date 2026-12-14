@@ -46,17 +46,96 @@ export interface ObligationLedgerOptions {
   readonly initialRecords?: readonly ObligationRecord[];
 }
 
-function matchesWaiverScope(waiver: OperatorWaiver, rec: ObligationRecord): boolean {
+export interface ObligationWaiverTarget {
+  readonly id: string;
+  readonly kind: ObligationKind;
+  readonly subject: string;
+  readonly unitId?: string;
+  readonly findingId?: string;
+  readonly findingCategory?: string;
+}
+
+function extractAuditDebtFindingInfo(
+  target: Pick<ObligationWaiverTarget, 'id' | 'kind' | 'subject' | 'unitId' | 'findingId' | 'findingCategory'>,
+): { readonly findingId?: string; readonly findingCategory?: string } {
+  let findingId = target.findingId?.trim() || undefined;
+  if (!findingId && target.kind === 'audit-debt') {
+    const unitPrefix = target.unitId ? `audit-debt:${target.unitId}:` : undefined;
+    if (unitPrefix && target.id.startsWith(unitPrefix)) {
+      const rest = target.id.slice(unitPrefix.length);
+      findingId = rest.startsWith('task:') ? rest.replace(/^task:[^:]+:/, '') : rest;
+    } else if (target.id.startsWith('audit-debt:')) {
+      findingId = target.id.slice('audit-debt:'.length);
+    }
+  }
+  let findingCategory = target.findingCategory?.trim() || undefined;
+  if (!findingCategory && target.kind === 'audit-debt') {
+    const subjectCategory = /^\[([^\]\s]+)\]/.exec(target.subject.trim())?.[1];
+    if (subjectCategory) {
+      findingCategory = subjectCategory;
+    } else if (findingId && findingId.includes(':')) {
+      findingCategory = findingId.slice(0, findingId.indexOf(':'));
+    }
+  }
+  return {
+    ...(findingId ? { findingId } : {}),
+    ...(findingCategory ? { findingCategory } : {}),
+  };
+}
+
+/**
+ * Shared authoritative waiver-scope matcher used by both unit certification
+ * (`determineUnitCertificationStatus` / `getStructuralBlockingAuditFindings`)
+ * and `ObligationLedger` settlement so audit waivers behave identically across
+ * Stage 3 and Stage 4.
+ */
+export function matchesObligationWaiverScope(
+  waiver: OperatorWaiver,
+  target: ObligationWaiverTarget,
+): boolean {
   const s = waiver.scope.trim();
-  return (
+  if (
     s === '*'
-    || s === rec.id
-    || s === rec.subject
-    || s === `${rec.kind}:${rec.subject}`
-    || s === `${rec.kind}:${rec.id}`
-    || (rec.unitId !== undefined && s === `${rec.kind}:${rec.unitId}`)
-    || s === `${rec.kind}:*`
-  );
+    || s === target.id
+    || s === target.subject
+    || s === `${target.kind}:${target.subject}`
+    || s === `${target.kind}:${target.id}`
+    || (target.unitId !== undefined && s === `${target.kind}:${target.unitId}`)
+    || s === `${target.kind}:*`
+  ) {
+    return true;
+  }
+  if (target.kind === 'audit-debt') {
+    const { findingId, findingCategory } = extractAuditDebtFindingInfo(target);
+    if (
+      findingId !== undefined
+      && (
+        s === findingId
+        || s === `audit-debt:${findingId}`
+        || (target.unitId !== undefined && s === `audit-debt:${target.unitId}:${findingId}`)
+      )
+    ) {
+      return true;
+    }
+    if (
+      findingCategory !== undefined
+      && (
+        s === findingCategory
+        || s === `audit-debt:${findingCategory}`
+        || (target.unitId !== undefined && s === `audit-debt:${target.unitId}:${findingCategory}`)
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findMatchingObligationWaiver(
+  waivers: readonly OperatorWaiver[] | undefined,
+  target: ObligationWaiverTarget,
+): OperatorWaiver | undefined {
+  return waivers?.find((w) => matchesObligationWaiverScope(w, target));
 }
 
 /** Authoritative lifecycle manager for `ObligationRecord` entries. */
@@ -156,7 +235,7 @@ export class ObligationLedger {
     if (typeof waiver !== 'string' && (waiver.scope !== approved.scope || waiver.reason !== approved.reason)) {
       throw new Error(`Waiver '${waiverId}' does not match operator-configured spec.policy.waivers definition`);
     }
-    if (!matchesWaiverScope(approved, existing)) {
+    if (!matchesObligationWaiverScope(approved, existing)) {
       throw new Error(`Operator waiver '${waiverId}' with scope '${approved.scope}' does not cover obligation '${id}' (${existing.kind}:${existing.subject})`);
     }
     return this.put({ ...this.baseFields(existing), status: 'waived', waiverReason: `${approved.id}: ${approved.reason}` });
