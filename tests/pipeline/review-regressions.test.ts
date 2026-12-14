@@ -1411,12 +1411,21 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         'pub mod actions;',
         '#[cfg(test)]',
         'mod dispatch_tests;',
+        'pub const QUOTE: char = \'"\';',
+        'pub fn lifetime_check<\'a, \'b>(a: &\'a str, _b: &\'b str) -> &\'a str { a }',
         'mod nested {',
-        '    #[path = "custom_leaf.rs"]',
+        '    #[cfg_attr(test, path = r#"custom_leaf.rs"#)]',
         '    mod leaf;',
         '}',
+        '#[path = "custom_dir"]',
+        'mod dir_alias {',
+        '    #[path = "inner.rs"]',
+        '    mod inner;',
+        '}',
         '// #[path = "real_unwired.rs"] mod commented_out;',
+        '/* /* nested "quote */ #[path = "real_unwired.rs"] mod block_commented; */',
         'pub const DOC: &str = "#[path = \\"real_unwired.rs\\"] mod in_string;";',
+        'pub const RAW_DOC: &str = r#"#[path = "real_unwired.rs"] mod in_raw_string;"#;',
         '#[path = "aliased_dir/mod.rs"]',
         'pub mod aliased;',
         '',
@@ -1431,6 +1440,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     await writeTargetFile(root, 'crates/compiler/src/actions/parity_tests.rs', '#[test] fn parity() {}\n');
     await writeTargetFile(root, 'crates/compiler/src/included_helper.rs', 'fn helper() {}\n');
     await writeTargetFile(root, 'crates/compiler/src/nested/custom_leaf.rs', 'pub fn leaf() {}\n');
+    await writeTargetFile(root, 'crates/compiler/src/custom_dir/inner.rs', 'pub fn inner() {}\n');
     await writeTargetFile(root, 'crates/compiler/src/aliased_dir/mod.rs', 'pub mod child;\n');
     await writeTargetFile(root, 'crates/compiler/src/aliased_dir/child.rs', 'pub fn child() {}\n');
     await writeTargetFile(root, 'crates/compiler/src/real_unwired.rs', 'pub fn unwired() {}\n');
@@ -1446,6 +1456,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(libRs).toContain('pub mod real_unwired;');
     expect(libRs).not.toContain('pub mod included_helper;');
     expect(libRs).not.toContain('pub mod aliased_dir;');
+    expect(libRs).not.toContain('pub mod custom_dir;');
     expect(libRs).not.toContain('pub mod nested;');
   });
 

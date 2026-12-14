@@ -2934,77 +2934,8 @@ async function runShardedUnitAuditSweep(
     };
   };
 
-  const shardOutcomes = await Promise.all(
-    shardsToRun.map((shard) => launchShard(shard, attempt, false)),
-  );
-
-  // Targeted per-shard retry on transient non-code auditor errors (e.g. provider refusal
-  // or incomplete positive coverage evidence) without re-running healthy sibling shards.
-  if (options.retryFailedShardsOnce && !ctx.signal?.aborted) {
-    const failedIndices: number[] = [];
-    const failedCategories = new Set<string>();
-    for (let idx = 0; idx < shardOutcomes.length; idx++) {
-      const outcome = shardOutcomes[idx]!;
-      if (!outcome.launched || !outcome.launched.ok) {
-        if (outcome.launched?.errorKind === 'cancelled' || ctx.signal?.aborted) continue;
-        failedIndices.push(idx);
-        failedCategories.add('audit-error');
-        continue;
-      }
-      const rawResult = auditorOutputToGateResult(
-        outcome.gateName,
-        2,
-        treeOid,
-        outcome.durationMs,
-        outcome.launched.output,
-      );
-      const routed = routeAuditFindings(rawResult.findings, unit.targetPath, plan.units);
-      const blockingInUnit = routed.inUnitFindings.filter(
-        (f) => f.severity === 'critical' || f.severity === 'major',
-      );
-      const enforceFullShardCoverage =
-        !isReaudit && !outcome.shard.isSeamAudit && outcome.shard.files.length > 6;
-      const previewRunner = new GateRunner({ waivers: ctx.spec.policy.waivers });
-      const preview = await previewRunner.runAll(treeOid, [
-        {
-          name: outcome.gateName,
-          tier: 2,
-          gateKind: 'semantic-audit',
-          ...(enforceFullShardCoverage ? { expectedCheckedFiles: outcome.shard.files } : {}),
-          run: async () => ({
-            ...rawResult,
-            passed: blockingInUnit.length === 0,
-            findings: [...routed.inUnitFindings],
-          }),
-        },
-      ]);
-      const previewBlocking = preview.results.flatMap((r) =>
-        r.findings.filter((f) => f.severity === 'critical' || f.severity === 'major'),
-      );
-      if (
-        previewBlocking.length > 0
-        && previewBlocking.every((f) => NON_CODE_AUDIT_CATEGORIES.has(f.category))
-      ) {
-        failedIndices.push(idx);
-        for (const f of previewBlocking) failedCategories.add(f.category);
-      }
-    }
-
-    if (failedIndices.length > 0 && !ctx.signal?.aborted) {
-      ctx.logger.warn(
-        `Unit "${unit.id}" audit sweep ${attempt} hit non-code auditor failure on ${failedIndices.length}/${shardOutcomes.length} shard(s) (${[...failedCategories].join(', ')}); retrying failed shard(s) once without invoking resolver`,
-      );
-      const retried = await Promise.all(
-        failedIndices.map((idx) => launchShard(shardOutcomes[idx]!.shard, attempt + 1, true)),
-      );
-      for (let i = 0; i < failedIndices.length; i++) {
-        shardOutcomes[failedIndices[i]!] = retried[i]!;
-      }
-    }
-  }
-
-  // Phase 2: Sequential deterministic fan-in in ascending shardIndex order.
-  for (const { shard, gateName, launched, abortedError, durationMs } of shardOutcomes) {
+  const evaluateShardOutcome = async (outcome: Awaited<ReturnType<typeof launchShard>>) => {
+    const { shard, gateName, launched, abortedError, durationMs } = outcome;
     // Issue 1: Never pass !launched.ok audit-error through filterCausalReauditFindings;
     // treat launch failure or cancellation as a hard audit failure preserving frozenQueue as unresolved!
     if (!launched || !launched.ok) {
@@ -3025,35 +2956,113 @@ async function runShardedUnitAuditSweep(
         findings: [errFinding],
         evidence: { gateKind: 'semantic-audit', status: 'failed' },
       };
-      gateResults.push(failedResult);
-      if (isReaudit && activeReauditFindings.length > 0) {
-        for (const f of activeReauditFindings) {
-          if (!rawInUnitFindings.some((x) => x.id === f.id)) {
-            rawInUnitFindings.push(f);
-          }
-        }
-      } else {
-        rawInUnitFindings.push(errFinding);
-      }
-      continue;
+      const cancelled = launched?.errorKind === 'cancelled' || Boolean(ctx.signal?.aborted);
+      return {
+        gateResults: [failedResult] as readonly GateResult[],
+        blockingFindings: (isReaudit && activeReauditFindings.length > 0
+          ? activeReauditFindings
+          : [errFinding]) as readonly GateFinding[],
+        outOfUnitFindings: [] as ReturnType<typeof routeAuditFindings>['outOfUnitFindings'],
+        apiChangeRequest: undefined as ApiChangeRequest | undefined,
+        retryableNonCodeCategories: cancelled ? [] : ['audit-error'],
+      };
     }
 
-    if (launched.output.apiChangeRequest) {
-      apiChangeRequests.push(launched.output.apiChangeRequest);
-    }
-
-    const rawResult = auditorOutputToGateResult(
-      gateName,
-      2,
-      treeOid,
-      durationMs,
-      launched.output,
-    );
-
+    const rawResult = auditorOutputToGateResult(gateName, 2, treeOid, durationMs, launched.output);
     // Host-enforced finding routing: route ONLY critical/major out-of-unit findings (Issue 7)
     // BEFORE reaching this unit's resolver!
     const routed = routeAuditFindings(rawResult.findings, unit.targetPath, plan.units);
-    for (const outFinding of routed.outOfUnitFindings) {
+
+    // Apply causal re-audit filter on re-audit sweeps
+    let effectiveInUnit = routed.inUnitFindings;
+    if (isReaudit) {
+      const frozenIds = new Set([
+        ...(options.frozenQueue ?? []).map((f) => f.id),
+        ...activeReauditFindings.map((f) => f.id),
+      ]);
+      effectiveInUnit = filterCausalReauditFindings(
+        routed.inUnitFindings,
+        frozenIds,
+        options.resolverChangedFiles ?? new Set<string>(),
+        options.resolverDiffInfo?.changedSymbols ?? new Set<string>(),
+        options.resolverDiffInfo?.changedLinesByFile,
+      ).retainedFindings;
+    }
+
+    const blockingInUnit = effectiveInUnit.filter(
+      (f) => f.severity === 'critical' || f.severity === 'major',
+    );
+    const enforceFullShardCoverage = !isReaudit && !shard.isSeamAudit && shard.files.length > 6;
+    const enforced = await new GateRunner({ waivers: ctx.spec.policy.waivers }).runAll(treeOid, [
+      {
+        name: gateName,
+        tier: 2,
+        gateKind: 'semantic-audit',
+        ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
+        run: async () => ({
+          ...rawResult,
+          passed: blockingInUnit.length === 0,
+          findings: [...effectiveInUnit],
+        }),
+      },
+    ]);
+
+    const enforcedBlocking = enforced.results.flatMap((r) =>
+      r.findings.filter((f) => f.severity === 'critical' || f.severity === 'major'),
+    );
+    const retryableNonCodeCategories =
+      enforcedBlocking.length > 0 && enforcedBlocking.every((f) => NON_CODE_AUDIT_CATEGORIES.has(f.category))
+        ? enforcedBlocking.map((f) => f.category)
+        : [];
+
+    return {
+      gateResults: enforced.results,
+      blockingFindings: enforcedBlocking,
+      outOfUnitFindings: routed.outOfUnitFindings,
+      apiChangeRequest: launched.output.apiChangeRequest,
+      retryableNonCodeCategories,
+    };
+  };
+
+  const evaluatedShards = await Promise.all(
+    shardsToRun.map(async (shard) => ({
+      shard,
+      evaluated: await evaluateShardOutcome(await launchShard(shard, attempt, false)),
+    })),
+  );
+
+  // Targeted per-shard retry on transient non-code auditor errors (e.g. provider refusal
+  // or incomplete positive coverage evidence) without re-running healthy sibling shards.
+  if (options.retryFailedShardsOnce && !ctx.signal?.aborted) {
+    const failedIndices = evaluatedShards
+      .map((entry, idx) => (entry.evaluated.retryableNonCodeCategories.length > 0 ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    if (failedIndices.length > 0) {
+      const failedCategories = new Set(
+        failedIndices.flatMap((idx) => evaluatedShards[idx]!.evaluated.retryableNonCodeCategories),
+      );
+      ctx.logger.warn(
+        `Unit "${unit.id}" audit sweep ${attempt} hit non-code auditor failure on ${failedIndices.length}/${evaluatedShards.length} shard(s) (${[...failedCategories].join(', ')}); retrying failed shard(s) once without invoking resolver`,
+      );
+      const retried = await Promise.all(
+        failedIndices.map(async (idx) =>
+          evaluateShardOutcome(await launchShard(evaluatedShards[idx]!.shard, attempt + 1, true)),
+        ),
+      );
+      for (let i = 0; i < failedIndices.length; i++) {
+        evaluatedShards[failedIndices[i]!]!.evaluated = retried[i]!;
+      }
+    }
+  }
+
+  // Phase 2: Sequential deterministic fan-in in ascending shardIndex order.
+  for (const { evaluated } of evaluatedShards) {
+    if (evaluated.apiChangeRequest) {
+      apiChangeRequests.push(evaluated.apiChangeRequest);
+    }
+
+    for (const outFinding of evaluated.outOfUnitFindings) {
       if (outFinding.finding.severity === 'minor') continue;
       const obId = `routed-audit:${outFinding.target}:${outFinding.owningUnitId ?? 'stage4'}:${outFinding.finding.id}`;
       if (!ctx.obligationLedger.get(obId)) {
@@ -3069,49 +3078,10 @@ async function runShardedUnitAuditSweep(
       }
     }
 
-    // Apply causal re-audit filter on re-audit sweeps
-    let effectiveInUnit = routed.inUnitFindings;
-    if (isReaudit) {
-      const frozenIds = new Set([
-        ...(options.frozenQueue ?? []).map((f) => f.id),
-        ...activeReauditFindings.map((f) => f.id),
-      ]);
-      const causal = filterCausalReauditFindings(
-        routed.inUnitFindings,
-        frozenIds,
-        options.resolverChangedFiles ?? new Set<string>(),
-        options.resolverDiffInfo?.changedSymbols ?? new Set<string>(),
-        options.resolverDiffInfo?.changedLinesByFile,
-      );
-      effectiveInUnit = causal.retainedFindings;
-    }
-
-    const blockingInUnit = effectiveInUnit.filter(
-      (f) => f.severity === 'critical' || f.severity === 'major',
-    );
-    const adjustedResult: GateResult = {
-      ...rawResult,
-      passed: blockingInUnit.length === 0,
-      findings: [...effectiveInUnit],
-    };
-
-    const enforceFullShardCoverage = !isReaudit && !shard.isSeamAudit && shard.files.length > 6;
-    const auditRunner = new GateRunner({ waivers: ctx.spec.policy.waivers });
-    const enforced = await auditRunner.runAll(treeOid, [
-      {
-        name: adjustedResult.gateName,
-        tier: 2,
-        gateKind: 'semantic-audit',
-        ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
-        run: async () => adjustedResult,
-      },
-    ]);
-    gateResults.push(...enforced.results);
-    for (const r of enforced.results) {
-      for (const f of r.findings) {
-        if ((f.severity === 'critical' || f.severity === 'major') && !rawInUnitFindings.some((x) => x.id === f.id)) {
-          rawInUnitFindings.push(f);
-        }
+    gateResults.push(...evaluated.gateResults);
+    for (const f of evaluated.blockingFindings) {
+      if (!rawInUnitFindings.some((x) => x.id === f.id)) {
+        rawInUnitFindings.push(f);
       }
     }
   }

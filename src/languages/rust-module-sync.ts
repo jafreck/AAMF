@@ -58,158 +58,106 @@ function toRustModuleIdent(segment: string): string | undefined {
   return segment;
 }
 
+const RUST_QUOTED_STRING_PATTERN = String.raw`"(?:\\[\s\S]|[^"\\])*"`;
+const RUST_CHAR_LITERAL_PATTERN =
+  String.raw`'(?:\\(?:['"\\nrt0]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\})|[^'\\\n])'`;
+
+function rustRawStringPattern(hashesGroup: string): string {
+  return String.raw`(?<![A-Za-z0-9_])[bc]?r(?=#*")(?<${hashesGroup}>#*)"[\s\S]*?"\k<${hashesGroup}>`;
+}
+
+function rustStringValuePattern(
+  stdGroup: string,
+  rawHashesGroup: string,
+  rawGroup: string,
+): string {
+  return String.raw`(?:"(?<${stdGroup}>(?:\\[\s\S]|[^"\\])*)"|r(?=#*")(?<${rawHashesGroup}>#*)"(?<${rawGroup}>[\s\S]*?)"\k<${rawHashesGroup}>)`;
+}
+
+const RUST_LITERAL_RE = new RegExp(
+  `${rustRawStringPattern('litHashes')}|${RUST_QUOTED_STRING_PATTERN}|${RUST_CHAR_LITERAL_PATTERN}`,
+  'gu',
+);
+
+const RUST_COMMENT_OR_LITERAL_RE = new RegExp(
+  String.raw`\/\/[^\n]*|\/\*|${rustRawStringPattern('comHashes')}|${RUST_QUOTED_STRING_PATTERN}|${RUST_CHAR_LITERAL_PATTERN}`,
+  'gu',
+);
+
+const RUST_BLOCK_COMMENT_DELIM_RE = /\/\*|\*\//g;
+
+function rustAttrAtom(hashesGroup: string): string {
+  return String.raw`(?:${rustRawStringPattern(hashesGroup)}|${RUST_QUOTED_STRING_PATTERN}|${RUST_CHAR_LITERAL_PATTERN}|[^\]"])`;
+}
+
+const RUST_EXPLICIT_REF_RE = new RegExp(
+  [
+    // Skip standalone string/char literals so embedded code never false-positives
+    rustRawStringPattern('skipHashes'),
+    RUST_QUOTED_STRING_PATTERN,
+    RUST_CHAR_LITERAL_PATTERN,
+    // Outer attribute with `path = "..."` / `path = r#"..."#` (including `cfg_attr(..., path = "...")`)
+    String.raw`#\[${rustAttrAtom('attrPreHashes')}*?\bpath\s*=\s*${rustStringValuePattern('attrPath', 'attrHashes', 'attrRawPath')}${rustAttrAtom('attrPostHashes')}*\]`,
+    // `include!("...")` / `include!["..."]` / `include!{"..."}`
+    String.raw`\binclude\s*!\s*[(\[{]\s*${rustStringValuePattern('incPath', 'incHashes', 'incRawPath')}`,
+    // Inline `mod <ident> {`
+    String.raw`\bmod\s+(?:r#)?(?<inlineMod>[A-Za-z_][A-Za-z0-9_]*)\s*\{`,
+    // External `mod <ident>;`
+    String.raw`\bmod\s+(?:r#)?(?<externMod>[A-Za-z_][A-Za-z0-9_]*)\s*;`,
+    // Braces for tracking inline `mod` nesting
+    String.raw`(?<brace>[{}])`,
+  ].join('|'),
+  'gu',
+);
+
 /**
- * Strip Rust line/block comments and string literals so `mod <ident>` checks
- * do not match commented-out declarations.
+ * Strip Rust line (`//`) and arbitrarily nested block (`/* ... *\/`) comments
+ * while leaving string and char literals untouched.
+ */
+function stripRustComments(source: string): string {
+  if (!source.includes('//') && !source.includes('/*')) return source;
+  const parts: string[] = [];
+  let cursor = 0;
+  RUST_COMMENT_OR_LITERAL_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = RUST_COMMENT_OR_LITERAL_RE.exec(source)) !== null) {
+    const token = match[0];
+    if (token.startsWith('//')) {
+      parts.push(source.slice(cursor, match.index));
+      cursor = match.index + token.length;
+    } else if (token === '/*') {
+      parts.push(source.slice(cursor, match.index), ' ');
+      RUST_BLOCK_COMMENT_DELIM_RE.lastIndex = match.index + 2;
+      let depth = 1;
+      let delim: RegExpExecArray | null;
+      while (depth > 0 && (delim = RUST_BLOCK_COMMENT_DELIM_RE.exec(source)) !== null) {
+        depth += delim[0] === '/*' ? 1 : -1;
+      }
+      cursor = depth === 0 ? RUST_BLOCK_COMMENT_DELIM_RE.lastIndex : source.length;
+      RUST_COMMENT_OR_LITERAL_RE.lastIndex = cursor;
+    }
+  }
+  parts.push(source.slice(cursor));
+  return parts.join('');
+}
+
+/**
+ * Strip Rust comments and string/char literals so `mod <ident>` checks
+ * do not match commented-out or stringified declarations.
  */
 function stripRustCommentsAndStrings(source: string): string {
-  const out: string[] = [];
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i]!;
-    const next = i + 1 < len ? source[i + 1]! : '';
-
-    if (ch === '/' && next === '/') {
-      while (i < len && source[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (source[i] === '/' && source[i + 1] === '*') {
-          depth++;
-          i += 2;
-        } else if (source[i] === '*' && source[i + 1] === '/') {
-          depth--;
-          i += 2;
-        } else {
-          if (source[i] === '\n') out.push('\n');
-          i++;
-        }
-      }
-      out.push(' ');
-      continue;
-    }
-    if (ch === '"') {
-      i++;
-      while (i < len && source[i] !== '"') {
-        if (source[i] === '\\' && i + 1 < len) {
-          i += 2;
-        } else {
-          if (source[i] === '\n') out.push('\n');
-          i++;
-        }
-      }
-      if (i < len) i++;
-      out.push('""');
-      continue;
-    }
-    out.push(ch);
-    i++;
-  }
-  return out.join('');
+  return stripRustComments(source).replace(RUST_LITERAL_RE, '""');
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function skipRustWhitespaceAndComments(source: string, start: number): number {
-  let i = start;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i]!;
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
-      i++;
-      continue;
-    }
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2;
-      while (i < len && source[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && source[i + 1] === '*') {
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (source[i] === '/' && source[i + 1] === '*') {
-          depth++;
-          i += 2;
-        } else if (source[i] === '*' && source[i + 1] === '/') {
-          depth--;
-          i += 2;
-        } else {
-          i++;
-        }
-      }
-      continue;
-    }
-    break;
-  }
-  return i;
-}
-
-function readRustStringLiteral(
-  source: string,
-  start: number,
-): { readonly value: string; readonly nextIndex: number } | undefined {
-  const len = source.length;
-  if (start >= len) return undefined;
-
-  // Standard string literal: "..."
-  if (source[start] === '"') {
-    let i = start + 1;
-    let value = '';
-    while (i < len && source[i] !== '"') {
-      if (source[i] === '\\' && i + 1 < len) {
-        const esc = source[i + 1]!;
-        if (esc === 'n') value += '\n';
-        else if (esc === 'r') value += '\r';
-        else if (esc === 't') value += '\t';
-        else value += esc;
-        i += 2;
-      } else {
-        value += source[i]!;
-        i++;
-      }
-    }
-    if (i >= len) return undefined;
-    return { value, nextIndex: i + 1 };
-  }
-
-  // Raw string literal: r"..." or r#"..."#
-  if (source[start] === 'r') {
-    let i = start + 1;
-    let hashes = 0;
-    while (i < len && source[i] === '#') {
-      hashes++;
-      i++;
-    }
-    if (source[i] !== '"') return undefined;
-    i++;
-    const closeSeq = `"${'#'.repeat(hashes)}`;
-    const closeIdx = source.indexOf(closeSeq, i);
-    if (closeIdx === -1) return undefined;
-    return { value: source.slice(i, closeIdx), nextIndex: closeIdx + closeSeq.length };
-  }
-
-  return undefined;
-}
-
-function readRustIdent(
-  source: string,
-  start: number,
-): { readonly ident: string; readonly nextIndex: number } | undefined {
-  const len = source.length;
-  let i = start;
-  if (source.startsWith('r#', i)) i += 2;
-  const identStart = i;
-  if (i >= len || !/[A-Za-z_]/.test(source[i]!)) return undefined;
-  i++;
-  while (i < len && /[A-Za-z0-9_]/.test(source[i]!)) i++;
-  return { ident: source.slice(identStart, i), nextIndex: i };
+function unescapeRustString(raw: string): string {
+  return raw.replace(/\\(.)/g, (_, ch: string) =>
+    ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch,
+  );
 }
 
 /**
@@ -220,188 +168,74 @@ function readRustIdent(
 function extractRustExplicitFileRefs(filePath: string, source: string): string[] {
   const refs: string[] = [];
   const fileDir = dirname(filePath);
-  const len = source.length;
-  let i = 0;
+  const fileName = basename(filePath);
+  const isModRsLike = fileName === 'lib.rs' || fileName === 'main.rs' || fileName === 'mod.rs';
+  const fileStem = fileName.slice(0, -'.rs'.length);
+  const cleaned = stripRustComments(source);
+
   let braceDepth = 0;
-  // Stack of active inline `mod <name> { ... }` blocks and their directory segments.
   const inlineModStack: Array<{ readonly depth: number; readonly dirSegment: string }> = [];
   let pendingPathAttr: string | undefined;
 
-  const currentModBaseDir = (): string =>
-    inlineModStack.length > 0
-      ? resolve(fileDir, ...inlineModStack.map((entry) => entry.dirSegment))
-      : fileDir;
+  const currentModBaseDir = (): string => {
+    if (inlineModStack.length === 0) return fileDir;
+    const segments = inlineModStack.map((entry) => entry.dirSegment);
+    return isModRsLike ? resolve(fileDir, ...segments) : resolve(fileDir, fileStem, ...segments);
+  };
 
-  while (i < len) {
-    const ch = source[i]!;
-    const next = i + 1 < len ? source[i + 1]! : '';
+  for (const match of cleaned.matchAll(RUST_EXPLICIT_REF_RE)) {
+    const groups = match.groups;
+    if (!groups) continue;
 
-    // Comments
-    if (ch === '/' && (next === '/' || next === '*')) {
-      i = skipRustWhitespaceAndComments(source, i);
+    if (groups['attrPath'] !== undefined || groups['attrRawPath'] !== undefined) {
+      const attrPath = groups['attrRawPath'] ?? unescapeRustString(groups['attrPath']!);
+      pendingPathAttr = attrPath;
+      if (attrPath.endsWith('.rs')) {
+        refs.push(resolve(currentModBaseDir(), attrPath));
+      }
       continue;
     }
 
-    // String / byte-string / raw-string literals (skip so embedded code never false-positives)
-    if (ch === '"') {
-      const lit = readRustStringLiteral(source, i);
-      i = lit ? lit.nextIndex : len;
+    if (groups['incPath'] !== undefined || groups['incRawPath'] !== undefined) {
+      const incPath = groups['incRawPath'] ?? unescapeRustString(groups['incPath']!);
+      refs.push(resolve(fileDir, incPath));
       continue;
     }
-    if (ch === 'b' && (next === '"' || next === 'r')) {
-      const lit = readRustStringLiteral(source, i + 1);
-      if (lit) {
-        i = lit.nextIndex;
-        continue;
-      }
-    }
-    if (ch === 'r' && (next === '"' || next === '#')) {
-      const lit = readRustStringLiteral(source, i);
-      if (lit) {
-        i = lit.nextIndex;
-        continue;
-      }
+
+    if (groups['inlineMod'] !== undefined) {
+      braceDepth++;
+      inlineModStack.push({
+        depth: braceDepth,
+        dirSegment: pendingPathAttr ?? groups['inlineMod'],
+      });
+      pendingPathAttr = undefined;
+      continue;
     }
 
-    // Outer attributes: `#[path = "..."]` or `#[cfg_attr(..., path = "...")]`
-    if (ch === '#' && next !== '!') {
-      const openBracket = skipRustWhitespaceAndComments(source, i + 1);
-      if (source[openBracket] === '[') {
-        let j = openBracket + 1;
-        let bracketDepth = 1;
-        let attrPath: string | undefined;
-        while (j < len && bracketDepth > 0) {
-          const ac = source[j]!;
-          const an = j + 1 < len ? source[j + 1]! : '';
-          if (ac === '/' && (an === '/' || an === '*')) {
-            j = skipRustWhitespaceAndComments(source, j);
-            continue;
-          }
-          if (ac === '"') {
-            const lit = readRustStringLiteral(source, j);
-            j = lit ? lit.nextIndex : len;
-            continue;
-          }
-          if (ac === 'r' && (an === '"' || an === '#')) {
-            const lit = readRustStringLiteral(source, j);
-            if (lit) {
-              j = lit.nextIndex;
-              continue;
-            }
-          }
-          if (ac === '[') {
-            bracketDepth++;
-            j++;
-            continue;
-          }
-          if (ac === ']') {
-            bracketDepth--;
-            j++;
-            continue;
-          }
-          if (/[A-Za-z_]/.test(ac)) {
-            const word = readRustIdent(source, j);
-            if (word) {
-              j = word.nextIndex;
-              if (word.ident === 'path') {
-                const eqPos = skipRustWhitespaceAndComments(source, j);
-                if (source[eqPos] === '=') {
-                  const strPos = skipRustWhitespaceAndComments(source, eqPos + 1);
-                  const lit = readRustStringLiteral(source, strPos);
-                  if (lit) {
-                    attrPath = lit.value;
-                    j = lit.nextIndex;
-                  }
-                }
-              }
-              continue;
-            }
-          }
-          j++;
+    if (groups['externMod'] !== undefined) {
+      if (pendingPathAttr !== undefined) {
+        if (!pendingPathAttr.endsWith('.rs')) {
+          refs.push(resolve(currentModBaseDir(), pendingPathAttr));
         }
-        if (attrPath !== undefined) {
-          pendingPathAttr = attrPath;
-          if (attrPath.endsWith('.rs')) {
-            refs.push(resolve(currentModBaseDir(), attrPath));
-          }
-        }
-        i = j;
-        continue;
+      } else if (inlineModStack.length > 0) {
+        const base = currentModBaseDir();
+        refs.push(resolve(base, `${groups['externMod']}.rs`));
+        refs.push(resolve(base, groups['externMod'], 'mod.rs'));
       }
+      pendingPathAttr = undefined;
+      continue;
     }
 
-    // Identifiers: track `include!("...")` and inline `mod <ident> { ... }`
-    if (/[A-Za-z_]/.test(ch)) {
-      const word = readRustIdent(source, i);
-      if (word) {
-        i = word.nextIndex;
-        if (word.ident === 'include') {
-          const bangPos = skipRustWhitespaceAndComments(source, i);
-          if (source[bangPos] === '!') {
-            const openPos = skipRustWhitespaceAndComments(source, bangPos + 1);
-            const delim = source[openPos];
-            if (delim === '(' || delim === '[' || delim === '{') {
-              const strPos = skipRustWhitespaceAndComments(source, openPos + 1);
-              const lit = readRustStringLiteral(source, strPos);
-              if (lit) {
-                refs.push(resolve(fileDir, lit.value));
-                i = lit.nextIndex;
-                continue;
-              }
-            }
-          }
-        } else if (word.ident === 'mod') {
-          const namePos = skipRustWhitespaceAndComments(source, i);
-          const modName = readRustIdent(source, namePos);
-          if (modName) {
-            const afterName = skipRustWhitespaceAndComments(source, modName.nextIndex);
-            const attr = pendingPathAttr;
-            pendingPathAttr = undefined;
-            if (source[afterName] === '{') {
-              braceDepth++;
-              inlineModStack.push({
-                depth: braceDepth,
-                dirSegment: attr ?? modName.ident,
-              });
-              i = afterName + 1;
-              continue;
-            }
-            if (source[afterName] === ';') {
-              if (attr !== undefined) {
-                refs.push(resolve(currentModBaseDir(), attr));
-              }
-              i = afterName + 1;
-              continue;
-            }
-          }
-        } else if (
-          word.ident !== 'pub'
-          && word.ident !== 'unsafe'
-          && word.ident !== 'crate'
-          && word.ident !== 'super'
-          && word.ident !== 'self'
-          && word.ident !== 'in'
-        ) {
-          pendingPathAttr = undefined;
-        }
-        continue;
-      }
-    }
-
-    if (ch === '{') {
+    if (groups['brace'] === '{') {
       braceDepth++;
       pendingPathAttr = undefined;
-    } else if (ch === '}') {
+    } else if (groups['brace'] === '}') {
       if (inlineModStack.length > 0 && inlineModStack[inlineModStack.length - 1]!.depth === braceDepth) {
         inlineModStack.pop();
       }
       if (braceDepth > 0) braceDepth--;
       pendingPathAttr = undefined;
-    } else if (ch === ';') {
-      pendingPathAttr = undefined;
     }
-
-    i++;
   }
 
   return refs;
@@ -416,7 +250,7 @@ async function collectExplicitlyReferencedRsFiles(rsFiles: readonly string[]): P
     } catch {
       continue;
     }
-    if (!source.includes('path') && !source.includes('include')) continue;
+    if (!source.includes('path') && !source.includes('include') && !source.includes('mod')) continue;
     for (const refPath of extractRustExplicitFileRefs(filePath, source)) {
       referenced.add(resolve(refPath));
     }
