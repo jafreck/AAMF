@@ -27,6 +27,7 @@ import {
   type UnitGraphLayout,
 } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
+import { formatUsageCoverage } from './usage.js';
 import type {
   ProgressSnapshot,
   RunProcessStatus,
@@ -368,6 +369,9 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
             '<span class="mini-badge mini-run">● running…</span>'
             + `<span class="card-meta">#${rv.attempt}${rv.model ? ` · ${escapeHtml(rv.model)}` : ''}${escapeHtml(attemptsText)}${liveDur}</span>${outBtn}`;
           notesHtml = `<span>${escapeHtml(`In-flight ${rv.role} (attempt #${rv.attempt}${rv.model ? ` · ${rv.model}` : ''})`)}</span>`;
+        } else if (rv.status === 'unsettled') {
+          resolverHtml = `<span class="mini-badge mini-neutral">Unsettled</span>${outBtn}`;
+          notesHtml = '<span class="muted">No final invocation receipt</span>';
         } else {
           const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
           const sym = rv.status === 'ok' ? '✓' : '✕';
@@ -407,13 +411,13 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
       ? '<div class="stage4-section">'
         + `<div class="stage4-section-head"><span>Finalization &amp; Audit Invocations (${finInvs.length})</span></div>`
         + '<div class="data-table-wrap"><table class="data-table">'
-        + '<thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Cost</th><th></th></tr></thead>'
+        + '<thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Estimated cost</th><th></th></tr></thead>'
         + `<tbody>${finInvs
           .map(
             (inv) =>
               `<tr><td><strong>${escapeHtml(inv.role)}</strong> #${inv.attempt}</td>`
               + `<td class="mono">${escapeHtml(inv.model ?? '—')}</td>`
-              + `<td><span class="mini-badge ${inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : 'mini-fail'}">${escapeHtml(inv.status)}</span></td>`
+              + `<td><span class="mini-badge ${inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : inv.status === 'unsettled' ? 'mini-neutral' : 'mini-fail'}">${escapeHtml(inv.status)}</span></td>`
               + `<td class="mono">${inv.durationMs !== undefined ? escapeHtml(formatDuration(inv.durationMs)) : '—'}</td>`
               + `<td class="mono">${inv.costUsd !== undefined ? escapeHtml(formatCostUsd(inv.costUsd)) : '—'}</td>`
               + `<td>${inv.id ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(inv.id)}">Inspect Output →</button>` : ''}</td></tr>`,
@@ -448,7 +452,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(roundLabel)}</span>`
     + '</div>'
     + '<div class="stage4-head-right">'
-    + `<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 spend: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
+    + `<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 estimate: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
     + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
     + '</div>'
     + '</div>'
@@ -657,7 +661,7 @@ export function renderVisualizerPayloadHtml(
   if (snapshot.totalComputeMs !== undefined && snapshot.totalComputeMs > 0) timeTipParts.push(`Agent compute ${formatCompactDuration(snapshot.totalComputeMs)}`);
   if (snapshot.totalGateMs !== undefined && snapshot.totalGateMs > 0) timeTipParts.push(`Gates ${formatCompactDuration(snapshot.totalGateMs)}`);
   const timeTip = timeTipParts.join(' · ');
-  const spendTip = `${cachePct}% prompt cache hit rate · ${snapshot.invocations} calls`;
+  const spendTip = `${formatUsageCoverage(snapshot.usageCoverage)} · ${snapshot.inputTokens.toLocaleString()} recorded input (${snapshot.cachedTokens.toLocaleString()} cache reads, ${snapshot.cacheWriteTokens.toLocaleString()} cache writes, ${cachePct}% prompt cache hit rate) · ${snapshot.outputTokens.toLocaleString()} output`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -689,9 +693,9 @@ export function renderVisualizerPayloadHtml(
           <span class="kpi-pill-val" id="kpi-active-time">${escapeHtml(formatDuration(activeWallMs))}</span>
         </div>
         <div class="kpi-pill" id="kpi-spend-pill" title="${escapeHtml(spendTip)}">
-          <span class="kpi-pill-label">Spend</span>
+          <span class="kpi-pill-label">Estimated cost</span>
           <span class="kpi-pill-val">${escapeHtml(formatCostUsd(snapshot.costUsd))}</span>
-          <span class="kpi-pill-sub">${cachePct}% cache · ${snapshot.invocations}</span>
+          <span class="kpi-pill-sub">${snapshot.usageCoverage.complete}/${snapshot.invocations} calls fully metered</span>
         </div>
         <button type="button" class="kpi-pill kpi-pill-btn${isRunActive && liveAgentCount > 0 ? ' kpi-pill-active' : ''}" id="active-agents-pill" title="Show all live active agents">
           ${isRunActive && liveAgentCount > 0 ? '<span class="live-dot"></span>' : '<span>○</span>'}

@@ -35,6 +35,31 @@ afterEach(async () => {
 });
 
 describe('observability/node-inspector', () => {
+  it('distinguishes a live pending receipt from an interrupted launch on resume', async () => {
+    const dir = await makeTempDir('unsettled');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.beginInvocation({
+        id: 'pending', generation: 1, stage: 3, taskId: 't', role: 'implementer', model: 'auto', attempt: 1,
+        inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, transportRetries: 0,
+        status: 'failed', error: 'Process interrupted before usage was settled', createdAt: '2026-01-03T00:00:00Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    await writeJson(join(dir, 'run.lock'), { pid: process.pid, acquiredAt: '2026-01-02T00:00:00Z' });
+    const active = await loadNodeDetail(dir, 'tasks', 't');
+    expect(active.invocations[0]).toMatchObject({ pending: true, status: 'running' });
+    expect(active.invocations[0]?.error).toBeUndefined();
+    await writeJson(join(dir, 'run.lock'), { pid: process.pid, acquiredAt: '2026-01-04T00:00:00Z' });
+    const resumed = await loadNodeDetail(dir, 'tasks', 't');
+    expect(resumed.invocations[0]).toMatchObject({
+      pending: true, status: 'unsettled', error: 'Process interrupted before usage was settled', usageStatus: 'unavailable',
+    });
+    expect(resumed.invocations[0]?.completedAt).toBeUndefined();
+  });
+
   it('truncates USD cost cleanly to 2 decimal places without rounding up', () => {
     expect(formatCostUsd(5.4299)).toBe('$5.42');
     expect(formatCostUsd(1.15)).toBe('$1.15');
@@ -119,6 +144,9 @@ describe('observability/node-inspector', () => {
         taskId: 'core-t1',
         unitId: 'core',
         model: 'gpt-6.2-sol',
+        requestedModel: 'auto',
+        usageStatus: 'partial',
+        cacheWriteTokens: 125,
         attempt: 1,
         inputTokens: 1000,
         cachedTokens: 500,
@@ -159,6 +187,11 @@ describe('observability/node-inspector', () => {
     // Seed live running agent log in logs/agents/
     const agentsDir = join(stateDir, 'logs', 'agents');
     await mkdir(agentsDir, { recursive: true });
+    await writeJson(join(agentsDir, 'inv-hist-1.meta.json'), {
+      id: 'inv-hist-1', stage: 'stage3', role: 'implementer', taskId: 'core-t1', unitId: 'core',
+      model: 'auto', attempt: 1, status: 'running', inputTokens: 0, cachedTokens: 0, outputTokens: 0,
+      costUsd: 0, startedAt: '2026-12-12T10:00:55.800Z', logFile: 'inv-hist-1.log',
+    });
     await writeJson(join(agentsDir, 'inv-live-2.meta.json'), {
       id: 'inv-live-2',
       stage: 'stage3',
@@ -194,7 +227,11 @@ describe('observability/node-inspector', () => {
     expect(taskDetail.invocations).toHaveLength(2);
     // Invocations are ordered most recent first
     expect(taskDetail.invocations[0]?.id).toBe('inv-live-2');
-    expect(taskDetail.invocations[1]?.id).toBe('inv-hist-1');
+    expect(taskDetail.invocations[1]).toMatchObject({
+      id: 'inv-hist-1', startedAt: '2026-12-12T10:00:55.800Z', model: 'gpt-6.2-sol', requestedModel: 'auto',
+      inputTokens: 1000, cachedTokens: 500, cacheWriteTokens: 125, outputTokens: 300, costUsd: 0.049,
+      status: 'failed', error: 'build failed', usageStatus: 'partial',
+    });
     expect(taskDetail.selectedInvocationId).toBe('inv-live-2');
     expect(taskDetail.outputFormatted).toContain('Fixing missing variable x...');
     expect(taskDetail.attempts).toHaveLength(1);

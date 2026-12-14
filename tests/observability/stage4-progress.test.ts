@@ -454,6 +454,16 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       await mkdir(agentsDir, { recursive: true });
       await writeFile(join(agentsDir, 'corrupt.meta.json'), '{bad-json', 'utf-8');
       const liveStartedAt = new Date(Date.now() + 5_000).toISOString();
+      const activeLedger = new RunLedger(join(dir, 'run.db'));
+      try {
+        activeLedger.beginInvocation({
+          id: 'inv-live-r3', generation: 0, stage: 4, role: 'resolver', model: 'live-resolver-model', attempt: 1,
+          inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, transportRetries: 0,
+          status: 'failed', error: 'Process interrupted before usage was settled', createdAt: liveStartedAt,
+        });
+      } finally {
+        activeLedger.close();
+      }
       // Already completed invocation meta should be ignored even if status says running
       await writeJson(join(agentsDir, 'inv-r2.meta.json'), {
         id: 'inv-r2',
@@ -519,7 +529,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     const stoppedSnap = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxStage4Rounds: 10 });
     expect(stoppedSnap!.stage4!.status).toBe('failed');
     expect(stoppedSnap!.stage4!.activeInvocation).toBeUndefined();
-    expect(stoppedSnap!.stage4!.rounds[2]?.resolver).toBeUndefined();
+    expect(stoppedSnap!.stage4!.rounds[2]?.resolver).toMatchObject({ id: 'inv-live-r3', status: 'unsettled' });
   });
 
   it('handles cross-unit audit merging, auditing/finalizing/passed states, activeMeta-only start, and missing run.db', async () => {
@@ -871,7 +881,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(html).toContain('class="stage4-panel visible"');
     expect(html).toContain('Resolving (Round 2)');
     expect(html).toContain('Round 2 / 10');
-    expect(html).toContain('Stage 4 spend: $1.42');
+    expect(html).toContain('Stage 4 estimate: $1.42');
     expect(html).toContain('verified-build');
     expect(html).toContain('oracle-verify');
     expect(html).toContain('+5 more finding(s)');

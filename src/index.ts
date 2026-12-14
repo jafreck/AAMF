@@ -20,6 +20,7 @@ import {
   DEFAULT_VISUALIZER_PORT,
   MigrationVisualizerServer,
   createWaitingSnapshot,
+  formatInspectCost,
   loadSnapshotFromPlanFile,
   loadSnapshotFromStateDir,
   openVisualizerInBrowser,
@@ -215,7 +216,7 @@ export function formatInspectResult(view: InspectView, result: InspectResult): s
         `Units: ${ov.certifiedUnitsCount}/${ov.unitsCount} certified`,
         `Tasks: ${ov.integratedTasksCount}/${ov.tasksCount} integrated`,
         `Obligations: ${ov.obligationsOpen} open, ${ov.obligationsUnverified} unverified`,
-        `Total spend: $${ov.costUsd.toFixed(4)}`,
+        `Estimated cost: $${ov.costUsd.toFixed(4)}`,
       ].join('\n');
     }
     case 'safe-points': {
@@ -246,18 +247,8 @@ export function formatInspectResult(view: InspectView, result: InspectResult): s
         .map((o) => `${o.id} [${o.kind}] status=${o.status} subject=${o.subject}`)
         .join('\n');
     }
-    case 'cost': {
-      const cost = result as CostSummary;
-      const lines = [
-        `Invocations: ${cost.invocations}`,
-        `Tokens: input=${cost.inputTokens} cached=${cost.cachedTokens} output=${cost.outputTokens}`,
-        `Total cost: $${cost.costUsd.toFixed(4)}`,
-      ];
-      for (const [role, entry] of Object.entries(cost.byRole)) {
-        lines.push(`  role ${role}: ${entry.invocations} calls, $${entry.costUsd.toFixed(4)}`);
-      }
-      return lines.join('\n');
-    }
+    case 'cost':
+      return formatInspectCost(result as CostSummary);
     case 'failures': {
       const failures = result as FailureSummary;
       return [
@@ -265,6 +256,7 @@ export function formatInspectResult(view: InspectView, result: InspectResult): s
         `Failed attempts: ${failures.failedAttempts.length}`,
         `Failed gates: ${failures.failedGates.length}`,
         `Failed invocations: ${failures.failedInvocations.length}`,
+        `Unsettled invocations: ${failures.unsettledInvocations.length}`,
       ].join('\n');
     }
   }

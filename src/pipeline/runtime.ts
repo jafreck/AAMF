@@ -1306,7 +1306,7 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`No AAMF run ledger found at ${this.dbPath}`);
     }
-    const ledger = new RunLedger(this.dbPath);
+    const ledger = new RunLedger(this.dbPath, { readOnly: true });
     try {
       switch (view) {
         case 'safe-points':
@@ -1373,7 +1373,7 @@ export class AamfRuntime {
       return this.options.runId;
     }
     if (await fileExists(this.dbPath)) {
-      const ledger = new RunLedger(this.dbPath);
+      const ledger = new RunLedger(this.dbPath, { readOnly: true });
       try {
         const meta = ledger.getRunMeta();
         if (meta?.runId) return meta.runId;
@@ -1395,7 +1395,7 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`Cannot locate existing AAMF run ledger at ${this.dbPath}`);
     }
-    const ledger = new RunLedger(this.dbPath);
+    const ledger = new RunLedger(this.dbPath, { readOnly: true });
     try {
       const meta = ledger.getRunMeta();
       if (!meta?.runId) {
@@ -1571,34 +1571,18 @@ export class AamfRuntime {
       agentLogDir: join(this.stateDir, 'logs', 'agents'),
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
       maxTransportRetries: this.options.maxTransportRetries,
+      initialTokenUsage: spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
+      onInvocationStart: record => ledger.beginInvocation({
+        ...record,
+        stage: parseStageNumber(record.stage),
+      }),
       onInvocation: (record) => {
-        progress.recordInvocation(record);
-        const createdMs = Date.parse(record.createdAt);
-        const roundedDurationMs = Math.round(record.durationMs);
-        const startedAt = Number.isFinite(createdMs)
-          ? new Date(createdMs - Math.max(0, roundedDurationMs)).toISOString()
-          : record.createdAt;
         ledger.recordInvocation({
-          id: record.id,
-          generation: record.generation,
+          ...record,
           stage: parseStageNumber(record.stage),
-          role: record.role,
-          taskId: record.taskId,
-          unitId: record.unitId,
-          model: record.model,
-          attempt: record.attempt,
-          inputTokens: record.inputTokens,
-          cachedTokens: record.cachedTokens,
-          outputTokens: record.outputTokens,
-          costUsd: record.costUsd,
-          durationMs: roundedDurationMs,
-          transportRetries: record.transportRetries,
-          status: record.status,
-          error: record.error,
-          sessionId: runOpts.sessionId,
-          startedAt,
-          createdAt: record.createdAt,
+          durationMs: Math.round(record.durationMs),
         });
+        progress.recordInvocation(record);
       },
     });
 

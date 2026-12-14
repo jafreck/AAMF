@@ -586,8 +586,10 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       expect(gateResults.every((g) => g.sessionId === sid && g.durationMs >= 0)).toBe(true);
 
       const invocations = telemetryLedger.listInvocations();
-      expect(invocations.length).toBeGreaterThanOrEqual(8);
+      expect(invocations).toHaveLength(cost.invocations);
       expect(invocations.every((i) => i.sessionId === sid && Boolean(i.startedAt))).toBe(true);
+      expect(telemetryLedger.getFailures().unsettledInvocations).toEqual([]);
+      expect(telemetryLedger.getTokenBudgetUsage().totalTokens).toBe(cost.inputTokens + cost.outputTokens);
 
       const tasks = telemetryLedger.listTasks();
       expect(tasks).toHaveLength(3);

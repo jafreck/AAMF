@@ -105,6 +105,54 @@ function makeCert(unitId: string, generation = 0, status: 'certified' | 'provisi
 }
 
 describe('observability/run-state-projector', () => {
+  it('projects mixed-model receipts and distinguishes pending dispatches across a resumed lock', async () => {
+    const dir = await makeTempDir('metering');
+    const shared = {
+      generation: 0, stage: 3, role: 'implementer' as const, model: 'auto', attempt: 1,
+      inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0,
+      transportRetries: 0, status: 'failed' as const, unitId: 'core',
+    };
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'metered', generation: 0, status: 'running', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40) });
+      ledger.upsertUnit(0, { unitId: 'core', targetPath: 'core', status: 'in-progress' });
+      ledger.recordInvocation({
+        ...shared, id: 'mixed', status: 'ok', requestedModel: 'auto', model: 'mixed',
+        usageStatus: 'partial', inputTokens: 120, cachedTokens: 60, cacheWriteTokens: 15,
+        outputTokens: 20, costUsd: 0.3, durationMs: 1000, createdAt: '2026-01-01T10:00:00Z',
+        usageByModel: {
+          alpha: { input: 100, cachedInput: 60, cacheWriteInput: 5, output: 10, costUsd: 0.2 },
+          beta: { input: 20, cacheWriteInput: 10, output: 10, costUsd: 0.1 },
+        },
+      });
+      ledger.beginInvocation({ ...shared, id: 'interrupted', createdAt: '2026-01-01T11:00:00Z' });
+      ledger.beginInvocation({ ...shared, id: 'in-flight', createdAt: '2026-01-02T11:00:00Z' });
+    } finally {
+      ledger.close();
+    }
+    await writeJson(join(dir, 'run.lock'), { pid: process.pid, acquiredAt: '2026-01-02T10:00:00Z' });
+    const snapshot = await projectRunState(dir);
+    expect(snapshot).toMatchObject({
+      invocations: 3, costBasis: 'estimated', costUsd: 0.3, cacheWriteTokens: 15,
+      usageCoverage: { complete: 0, unknown: 0, partial: 1, unavailable: 2 },
+      activeAgents: [{ id: 'in-flight' }],
+    });
+    const timeline = await loadTimelinePayload(dir);
+    expect(timeline.breakdownByModel).toEqual([
+      expect.objectContaining({ key: 'alpha', inputTokens: 100, cacheWriteTokens: 5, costUsd: 0.2, durationMs: 0 }),
+      expect.objectContaining({ key: 'beta', inputTokens: 20, cacheWriteTokens: 10, costUsd: 0.1, durationMs: 0 }),
+      expect.objectContaining({ key: 'auto', invocations: 2, costUsd: 0 }),
+    ]);
+    expect(timeline.units[0]?.spans.find((s) => s.invocationId === 'interrupted')?.endedAt).toBeUndefined();
+    const history = await loadHistoryPayload(dir);
+    expect(history.invocations).toMatchObject([
+      { id: 'in-flight', status: 'running', pending: true },
+      { id: 'interrupted', status: 'unsettled', pending: true },
+      { id: 'mixed', status: 'ok', requestedModel: 'auto', cacheWriteTokens: 15, usageStatus: 'partial' },
+    ]);
+    expect(history.failures).toEqual([]);
+  });
+
   it('computes active wall time vs calendar span vs paused time across multi-session resumes and crashed sessions', async () => {
     const dir = await makeTempDir('multi-session');
     const plan = makePlan();
@@ -808,6 +856,9 @@ describe('observability/run-state-projector', () => {
     await writeJson(join(dir, 'progress.json'), {
       ...createWaitingSnapshot('json-only-proj', () => Date.parse('2026-12-14T10:00:00.000Z')),
       runId: 'run-json-only',
+      invocations: 2,
+      usageCoverage: undefined,
+      cacheWriteTokens: undefined,
       runStatus: 'running',
       currentStage: 3,
       wallTimeMs: 42_000,
@@ -836,6 +887,7 @@ describe('observability/run-state-projector', () => {
       expect(snap!.tasksRunning).toBe(0);
       expect(snap!.activeWorkers).toBe(0);
       expect(snap!.tasksPublished).toBe(1);
+      expect(snap!.usageCoverage).toEqual({ complete: 0, partial: 0, unavailable: 0, unknown: 2 });
     } finally {
       await lock.release();
     }

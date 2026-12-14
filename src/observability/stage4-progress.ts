@@ -19,6 +19,7 @@ import { inspectRunLock } from '../workspace/run-lock.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
+  isPendingDispatchLive,
   parseStageNumber,
   type AgentMetaLivenessContext,
 } from './node-inspector.js';
@@ -665,7 +666,7 @@ function buildStage4Substeps(params: {
     readonly durationMs: number;
   } => {
     const matched = invocations.filter((i) => matcher(i.role));
-    const active = Boolean(activeInvocation && matcher(activeInvocation.role));
+    const active = Boolean(activeInvocation && matcher(activeInvocation.role)) || matched.some((i) => i.status === 'running');
     return {
       count: matched.length,
       anyOk: matched.some((i) => i.status === 'ok'),
@@ -878,7 +879,6 @@ export async function loadStage4Progress(
 
     const gateDurCol = hasColumn(db, 'gate_results', 'duration_ms') ? 'duration_ms' : '0 AS duration_ms';
     const gateSessCol = hasColumn(db, 'gate_results', 'session_id') ? 'session_id' : 'NULL AS session_id';
-    const invStartedCol = hasColumn(db, 'invocations', 'started_at') ? 'started_at' : 'NULL AS started_at';
 
     const gateRows = db
       .prepare(
@@ -901,7 +901,7 @@ export async function loadStage4Progress(
 
     const invRows = db
       .prepare(
-        `SELECT id, role, attempt, model, duration_ms, cost_usd, status, error, ${invStartedCol}, created_at
+        `SELECT *
          FROM invocations
          WHERE generation = ?
            AND (stage = 4 OR CAST(stage AS TEXT) = 'stage4')
@@ -929,6 +929,7 @@ export async function loadStage4Progress(
 
     invocations = invRows.map((row) => {
       const id = asOptionalString(row['id']);
+      const pending = row['pending'] === 1;
       const model = asOptionalString(row['model']);
       const rawError = asOptionalString(row['error']);
       const durationMs = Math.max(0, asNumber(row['duration_ms']));
@@ -938,10 +939,10 @@ export async function loadStage4Progress(
         ...(id !== undefined ? { id } : {}),
         role: asString(row['role']) || 'resolver',
         attempt: Math.max(1, asNumber(row['attempt']) || 1),
-        status: mapInvocationStatus(asString(row['status'])),
+        status: pending ? 'unsettled' : mapInvocationStatus(asString(row['status'])),
+        sessionId: asOptionalString(row['session_id']),
         ...(model !== undefined ? { model } : {}),
-        durationMs,
-        costUsd: Math.max(0, asNumber(row['cost_usd'])),
+        ...(pending ? {} : { durationMs, costUsd: Math.max(0, asNumber(row['cost_usd'])) }),
         ...(rawError !== undefined ? { error: cleanAndTruncate(rawError, MAX_ERROR_CHARS) } : {}),
         startedAt,
         createdAt,
@@ -985,7 +986,7 @@ export async function loadStage4Progress(
   let activeMeta: Stage4InvocationSummary | undefined;
   if (options.runStatus === 'running') {
     const completedIds = new Set(
-      invocations.map((inv) => inv.id).filter((id): id is string => id !== undefined),
+      invocations.flatMap((inv) => inv.id && inv.status !== 'unsettled' ? [inv.id] : []),
     );
     let lockAcquiredAt: string | undefined;
     let lockPid: number | undefined = options.lockPid;
@@ -1013,6 +1014,14 @@ export async function loadStage4Progress(
       hostname: options.hostname,
       isPidAlive: options.isPidAlive,
     });
+    invocations = invocations.map((inv) => inv.status === 'unsettled'
+      && isPendingDispatchLive(inv.startedAt ?? inv.createdAt, inv.sessionId, options.activeSessionId, lockAcquiredAt)
+      ? { ...inv, status: 'running', error: undefined } : inv);
+    // A durable receipt wins over dispatch metadata even if its log still claims to be live.
+    const metaReceipt = activeMeta && invocations.find((inv) => inv.id === activeMeta?.id);
+    if (metaReceipt) activeMeta = metaReceipt.status === 'running' ? metaReceipt : undefined;
+    activeMeta ??= invocations.findLast((inv) => inv.status === 'running');
+    if (activeMeta?.id) invocations = invocations.filter((inv) => inv.id !== activeMeta?.id);
   }
 
   const mutableRounds = groupGatesIntoRounds(gateEntries);
@@ -1229,4 +1238,3 @@ export async function reconcileStage4Snapshot(
     stage4,
   };
 }
-

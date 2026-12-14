@@ -18,7 +18,10 @@ import {
   isCopilotCliInvocationError,
   parseClaudeJsonEnvelope,
   parseCopilotJsonl,
+  parseCopilotUsageFile,
   parseRetryAfterMs as frameworkParseRetryAfterMs,
+  reconcileTokenUsage,
+  type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
 import type { AgentCapability, AgentRole } from '../spec/contracts.js';
 import type { AgentRuntime } from '../spec/schema.js';
@@ -62,11 +65,15 @@ export interface BackendCommandSpec {
 }
 
 export interface BackendTokenUsage {
+  /** Inclusive of cache reads and cache writes. */
   readonly inputTokens: number;
   readonly cachedTokens: number;
   readonly cacheWriteTokens?: number;
   readonly outputTokens: number;
 }
+
+export type BackendUsageStatus = 'complete' | 'partial' | 'unavailable';
+export type BackendUsageByModel = NonNullable<TokenUsageDetail['byModel']>;
 
 export type BackendFailureKind =
   | 'rate-limit'
@@ -78,6 +85,8 @@ export interface BackendParsedOutput {
   readonly success: boolean;
   readonly textContent: string;
   readonly usage: BackendTokenUsage;
+  readonly usageStatus?: BackendUsageStatus;
+  readonly usageByModel?: BackendUsageByModel;
   readonly failureKind?: BackendFailureKind;
   readonly retryAfterMs?: number;
   readonly error?: string;
@@ -87,7 +96,7 @@ export interface BackendParsedOutput {
 export interface AgentBackendAdapter {
   readonly name: AgentRuntime;
   buildCommand(req: BackendCommandRequest): BackendCommandSpec;
-  parseOutput(stdout: string, stderr: string, exitCode: number): BackendParsedOutput;
+  parseOutput(stdout: string, stderr: string, exitCode: number, receiptText?: string, declaredModel?: string): BackendParsedOutput;
 }
 
 // ─── Capability & MCP Policy Helpers ─────────────────────────────────────────
@@ -314,6 +323,57 @@ const ZERO_USAGE: BackendTokenUsage = Object.freeze({
   outputTokens: 0,
 });
 
+function validCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+interface BackendAccounting {
+  usage: BackendTokenUsage;
+  usageStatus: BackendUsageStatus;
+  usageByModel?: BackendUsageByModel;
+}
+
+function reconciledBreakdown(usage: BackendTokenUsage, byModel?: BackendUsageByModel): BackendUsageByModel | undefined {
+  if (!byModel || Array.isArray(byModel) || typeof byModel !== 'object' || Object.keys(byModel).length === 0) return undefined;
+  let input = 0;
+  let output = 0;
+  let cached = 0;
+  let write = 0;
+  for (const [model, part] of Object.entries(byModel)) {
+    if (!model.trim() || !part) return undefined;
+    const readCount = part.cachedInput ?? 0;
+    const writeCount = part.cacheWriteInput ?? 0;
+    if (![part.input, part.output, readCount, writeCount].every(validCount)
+      || readCount + writeCount > part.input) return undefined;
+    input += part.input;
+    output += part.output;
+    cached += readCount;
+    write += writeCount;
+  }
+  return input === usage.inputTokens && output === usage.outputTokens && cached === usage.cachedTokens
+    && write === (usage.cacheWriteTokens ?? 0) ? byModel : undefined;
+}
+
+function accounting(usage: BackendTokenUsage | undefined, usageStatus: BackendUsageStatus, byModel?: BackendUsageByModel): BackendAccounting {
+  if (!usage || (usageStatus !== 'complete' && usageStatus !== 'partial')
+    || ![usage.inputTokens, usage.cachedTokens, usage.cacheWriteTokens ?? 0, usage.outputTokens].every(validCount)
+    || usage.cachedTokens + (usage.cacheWriteTokens ?? 0) > usage.inputTokens) {
+    return { usage: ZERO_USAGE, usageStatus: 'unavailable' };
+  }
+  const usageByModel = reconciledBreakdown(usage, byModel);
+  return { usage, usageStatus, ...(usageByModel ? { usageByModel } : {}) };
+}
+
+function providerAccounting(detail: TokenUsageDetail | null | undefined) {
+  if (!detail || detail.status === 'estimated') return accounting(undefined, 'unavailable');
+  return accounting({
+    inputTokens: detail.input,
+    outputTokens: detail.output,
+    cachedTokens: detail.cachedInput ?? 0,
+    ...(detail.cacheWriteInput !== undefined ? { cacheWriteTokens: detail.cacheWriteInput } : {}),
+  }, detail.status === 'complete' ? 'complete' : 'partial', detail.byModel);
+}
+
 // ─── Copilot CLI Adapter ─────────────────────────────────────────────────────
 
 export class CopilotBackendAdapter implements AgentBackendAdapter {
@@ -370,20 +430,13 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     };
   }
 
-  parseOutput(stdout: string, stderr: string, exitCode: number): BackendParsedOutput {
-    const jsonl = parseCopilotJsonl(stdout);
+  parseOutput(stdout: string, stderr: string, exitCode: number, receiptText?: string, declaredModel?: string): BackendParsedOutput {
+    const jsonl = parseCopilotJsonl(stdout, declaredModel);
     const textContent = jsonl.isJsonl ? jsonl.textContent : stdout;
-    const rawUsage = jsonl.tokenUsage ?? jsonl.resultSummary?.tokenUsage;
-    const usage: BackendTokenUsage = rawUsage
-      ? {
-          inputTokens: rawUsage.input,
-          cachedTokens: rawUsage.cachedInput ?? 0,
-          ...(rawUsage.cacheWriteInput !== undefined
-            ? { cacheWriteTokens: rawUsage.cacheWriteInput }
-            : {}),
-          outputTokens: rawUsage.output,
-        }
-      : ZERO_USAGE;
+    const parsedReceipt = receiptText ? parseCopilotUsageFile(receiptText, jsonl.model ?? declaredModel) : null;
+    const observed = reconcileTokenUsage(parsedReceipt?.tokenUsage, jsonl.tokenUsage ?? jsonl.resultSummary?.tokenUsage);
+    const counts = providerAccounting(observed);
+    const model = observed?.model ?? jsonl.model ?? declaredModel;
 
     const invocationError = isCopilotCliInvocationError(stderr);
     const resultFailed = jsonl.resultSummary !== undefined && jsonl.resultSummary.exitCode !== 0;
@@ -396,8 +449,8 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       return {
         success: true,
         textContent,
-        usage,
-        ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
+        ...counts,
+        ...(model !== undefined ? { model } : {}),
       };
     }
 
@@ -417,11 +470,11 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     return {
       success: false,
       textContent,
-      usage,
+      ...counts,
       error,
       ...(failureKind !== undefined ? { failureKind } : {}),
       ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
-      ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
+      ...(model !== undefined ? { model } : {}),
     };
   }
 }
@@ -481,27 +534,19 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     };
   }
 
-  parseOutput(stdout: string, stderr: string, exitCode: number): BackendParsedOutput {
-    const envelope = parseClaudeJsonEnvelope(stdout);
+  parseOutput(stdout: string, stderr: string, exitCode: number, _receiptText?: string, declaredModel?: string): BackendParsedOutput {
+    const envelope = parseClaudeJsonEnvelope(stdout, declaredModel);
     const textContent = envelope?.result ?? stdout;
-    const usage: BackendTokenUsage = envelope?.tokenUsage
-      ? {
-          inputTokens: envelope.tokenUsage.input,
-          cachedTokens: envelope.tokenUsage.cachedInput ?? 0,
-          ...(envelope.tokenUsage.cacheWriteInput !== undefined
-            ? { cacheWriteTokens: envelope.tokenUsage.cacheWriteInput }
-            : {}),
-          outputTokens: envelope.tokenUsage.output,
-        }
-      : ZERO_USAGE;
+    const counts = providerAccounting(envelope?.tokenUsage);
+    const model = envelope?.model ?? declaredModel;
 
     const success = exitCode === 0 && !(envelope?.isError ?? false);
     if (success) {
       return {
         success: true,
         textContent,
-        usage,
-        ...(envelope?.model !== undefined ? { model: envelope.model } : {}),
+        ...counts,
+        ...(model !== undefined ? { model } : {}),
       };
     }
 
@@ -511,11 +556,11 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     return {
       success: false,
       textContent,
-      usage,
+      ...counts,
       error,
       ...(transient.failureKind !== undefined ? { failureKind: transient.failureKind } : {}),
       ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
-      ...(envelope?.model !== undefined ? { model: envelope.model } : {}),
+      ...(model !== undefined ? { model } : {}),
     };
   }
 }
@@ -530,6 +575,8 @@ export interface ReplayFixture {
     readonly cacheWriteTokens?: number;
     readonly outputTokens: number;
   };
+  readonly usageStatus?: BackendUsageStatus;
+  readonly usageByModel?: BackendUsageByModel;
   readonly exitCode?: number;
   readonly error?: string;
   readonly failureKind?: BackendFailureKind;
@@ -620,13 +667,15 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
     };
   }
 
-  parseOutput(stdout: string, stderr: string, exitCode: number): BackendParsedOutput {
+  parseOutput(stdout: string, stderr: string, exitCode: number, _receiptText?: string, declaredModel?: string): BackendParsedOutput {
     if (exitCode !== 0) {
       const transient = classifyFailure(stderr);
       return {
         success: false,
         textContent: stdout,
         usage: ZERO_USAGE,
+        usageStatus: 'unavailable',
+        ...(declaredModel ? { model: declaredModel } : {}),
         error: stderr.trim() || `Replay command exited with code ${exitCode}`,
         ...(transient.failureKind !== undefined ? { failureKind: transient.failureKind } : {}),
         ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
@@ -638,7 +687,7 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
       try {
         const parsed = JSON.parse(trimmed) as Partial<ReplayFixture>;
         if (typeof parsed.textContent === 'string' || parsed.error !== undefined) {
-          const usage: BackendTokenUsage = parsed.usage
+          const usage = parsed.usage
             ? {
                 inputTokens: parsed.usage.inputTokens,
                 cachedTokens: parsed.usage.cachedTokens ?? 0,
@@ -647,17 +696,19 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
                   : {}),
                 outputTokens: parsed.usage.outputTokens,
               }
-            : ZERO_USAGE;
+            : undefined;
           const fixtureExit = parsed.exitCode ?? 0;
           const success = fixtureExit === 0 && !parsed.error && !parsed.failureKind;
+          const counts = accounting(usage, parsed.usageStatus ?? 'complete', parsed.usageByModel);
+          const model = parsed.model ?? declaredModel;
           return {
             success,
             textContent: parsed.textContent ?? '',
-            usage,
+            ...counts,
             ...(parsed.error !== undefined ? { error: parsed.error } : {}),
             ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
             ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
-            ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+            ...(model !== undefined ? { model } : {}),
           };
         }
       } catch {
@@ -669,6 +720,8 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
       success: true,
       textContent: stdout,
       usage: ZERO_USAGE,
+      usageStatus: 'unavailable',
+      ...(declaredModel ? { model: declaredModel } : {}),
     };
   }
 }

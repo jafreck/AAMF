@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { RateLimitGate } from '@cadre-dev/framework/runtime';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +16,7 @@ import {
   getReplayCandidateFilenames,
   parseRetryAfterMs,
   reconcileOrphanedAgentMetaFiles,
+  type InvocationEvent,
   writeReplayFixture,
 } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
@@ -408,7 +409,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 });
 
 describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
-  it('routes 100% through SandboxExecutor, enforces read-only writableRoots=[], retries rate limits without incrementing semantic attempt, and records exact USD cost', async () => {
+  it('confines receipt writes, retries without incrementing the semantic attempt, and records each attempt separately', async () => {
     const spec = makeSpec({
       runtime: 'copilot',
       tiers: {
@@ -504,6 +505,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
 
     const invocations: InvocationRecord[] = [];
+    let id = 0;
     const launcher = new AgentLauncher({
       spec,
       sandbox,
@@ -513,7 +515,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         sleepCalls.push(ms);
         currentTime += ms;
       },
-      idGenerator: () => 'inv-fixed-1',
+      idGenerator: () => `inv-fixed-${++id}`,
       onInvocation: (rec) => {
         invocations.push(rec);
       },
@@ -542,14 +544,18 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     expect(recordedRequests).toHaveLength(3);
     for (const req of recordedRequests) {
       expect(req.profile).toBe('online-agent');
-      expect(req.writableRoots).toEqual([]);
+      const path = req.args![req.args!.indexOf('--usage-output-file') + 1]!;
+      expect(req.writableRoots).toEqual([dirname(path)]);
+      expect(req.writableRoots).not.toContain('/work/target');
       expect(req.readableRoots).toEqual(['/work/target', '/work/source']);
     }
     expect(sleepCalls).toEqual([2_000, 2_000]);
 
-    expect(invocations).toHaveLength(1);
-    expect(invocations[0]).toMatchObject({
-      id: 'inv-fixed-1',
+    expect(invocations.map(r => [r.id, r.status, r.durationMs])).toEqual([
+      ['inv-fixed-1', 'failed', 50], ['inv-fixed-2', 'failed', 50], ['inv-fixed-3', 'ok', 200],
+    ]);
+    expect(invocations[2]).toMatchObject({
+      id: 'inv-fixed-3',
       generation: 2,
       stage: 'stage-3-audit',
       role: 'auditor',
@@ -561,10 +567,138 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       cachedTokens: 800_000,
       outputTokens: 100_000,
       transportRetries: 2,
-      durationMs: 300,
+      durationMs: 200,
       status: 'ok',
     });
-    expect(invocations[0]!.costUsd).toBeCloseTo(4.8, 6);
+    expect(invocations[2]!.costUsd).toBeCloseTo(4.8, 6);
+  });
+
+  describe('token accounting', () => {
+    it('does not open a pending receipt when cancelled between admission and dispatch', async () => {
+      const controller = new AbortController();
+      const rateLimitGate = new RateLimitGate({});
+      vi.spyOn(rateLimitGate, 'waitIfPaused').mockImplementation(async () => {
+        queueMicrotask(() => controller.abort());
+        return 0;
+      });
+      const exec = vi.fn(), onInvocationStart = vi.fn();
+      const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec }, rateLimitGate, onInvocationStart });
+      const result = await launcher.launch({ role: 'auditor', generation: 1, stage: 'stage3', cwd: '/work',
+        signal: controller.signal, prompt: await makePrompt('auditor') });
+      expect(result).toMatchObject({ ok: false, errorKind: 'cancelled', invocation: { usageStatus: 'complete', inputTokens: 0 } });
+      expect(onInvocationStart).not.toHaveBeenCalled();
+      expect(exec).not.toHaveBeenCalled();
+    });
+
+    it('prices a surviving cumulative receipt by observed model when the sandbox rejects', async () => {
+      const rows: InvocationRecord[] = [];
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime: 'copilot' }),
+        sandbox: { confined: true, async exec(req) {
+          const args = req.args ?? [];
+          await writeFile(args[args.indexOf('--usage-output-file') + 1]!, JSON.stringify({ modelMetrics: {
+            'claude-haiku-5.5': { usage: { inputTokens: 1_000_000, outputTokens: 0 } },
+            'claude-opus-5.5': { usage: { inputTokens: 1_000_000, outputTokens: 0 } },
+          } }));
+          throw new Error('subprocess collection failed');
+        } },
+        onInvocation: r => { rows.push(r); },
+      });
+      await expect(launcher.launch({ role: 'auditor', stage: 'stage3', generation: 0, cwd: '/work', prompt: await makePrompt('auditor') }))
+        .rejects.toThrow('subprocess collection failed');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ model: 'mixed', status: 'failed', inputTokens: 2_000_000, costUsd: 6, usageStatus: 'complete',
+        usageByModel: { 'claude-haiku-5.5': { costUsd: 1 }, 'claude-opus-5.5': { costUsd: 5 } } });
+    });
+
+    it.each(['timeout', 'cancelled'] as const)('settles observed usage even on %s and enforces the inclusive token limit at the next admission', async end => {
+      const records: InvocationRecord[] = [];
+      const exec = vi.fn(async () => ({
+        exitCode: 1, durationMs: 5, timedOut: end === 'timeout', cancelled: end === 'cancelled', stderr: '',
+        stdout: JSON.stringify({
+          type: 'result', model: 'claude-haiku-5.5',
+          usage: { input_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 5, output_tokens: 5 },
+        }),
+      }));
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime: 'claude-code', tokenBudget: 100 }),
+        sandbox: { confined: true, exec }, initialTokenUsage: { totalTokens: 60, incompleteInvocations: 0 },
+        onInvocation: record => { records.push(record); },
+      });
+      const req = { role: 'auditor' as const, generation: 1, stage: 'stage3', cwd: '/work', prompt: await makePrompt('auditor') };
+      const out = await launcher.launch(req);
+      expect(out).toMatchObject({ ok: false, errorKind: end });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        model: 'claude-haiku-5.5', requestedModel: 'claude-sonnet-4.5',
+        usageStatus: 'complete', inputTokens: 35, cachedTokens: 20, cacheWriteTokens: 5, outputTokens: 5,
+      });
+      expect(records[0]!.costUsd).toBeCloseTo((10 + 20 * 0.1 + 5 * 1.25 + 5 * 5) / 1e6, 9);
+      await expect(launcher.launch(req)).rejects.toThrow('100 / 100 tokens');
+      expect(exec).toHaveBeenCalledTimes(1);
+    });
+
+    it('settles each transport failure before deciding whether a retry fits the token budget', async () => {
+      const req = { role: 'auditor' as const, generation: 0, stage: 'stage3', cwd: '/work', prompt: await makePrompt('auditor') };
+      const exec = vi.fn(async () => ({
+        stdout: JSON.stringify({ type: 'result', usage: { input_tokens: 80, output_tokens: 20 }, is_error: true, result: '503 connection reset' }),
+        stderr: '503 connection reset', exitCode: 1, durationMs: 1, timedOut: false,
+      }));
+      const rows: InvocationRecord[] = [];
+      const options = { spec: makeSpec({ runtime: 'claude-code', tokenBudget: 100 }), sandbox: { confined: true, exec },
+        onInvocation: (row: InvocationRecord) => { rows.push(row); }, baseTransportBackoffMs: 0 };
+      await expect(new AgentLauncher(options).launch(req)).rejects.toThrow('100 / 100 tokens');
+      expect(rows.map(r => [r.status, r.inputTokens, r.outputTokens])).toEqual([['failed', 80, 20]]);
+      await expect(new AgentLauncher({ ...options, initialTokenUsage: { totalTokens: 0, incompleteInvocations: 1 } }).launch(req))
+        .rejects.toThrow('incomplete token usage');
+      expect(exec).toHaveBeenCalledTimes(1);
+    });
+
+    it('correlates one start, settlement, and log per physical attempt even if the retry throws', async () => {
+      const logDir = await mkdtemp(join(tmpdir(), 'aamf-attempt-logs-'));
+      try {
+        const order: string[] = [];
+        const starts: InvocationEvent[] = [], rows: InvocationEvent[] = [];
+        let nextId = 0, now = 0;
+        const exec = vi.fn(async (req: SandboxExecRequest): Promise<SandboxExecResult> => {
+          order.push('exec');
+          req.onOutputChunk?.(`output ${nextId}`, 'stdout');
+          now += 10;
+          if (nextId > 1) throw new Error('sandbox interrupted');
+          return {
+            stdout: JSON.stringify({ type: 'result', usage: { input_tokens: 120, output_tokens: 5 } }),
+            stderr: '503 connection reset', exitCode: 1, durationMs: 2, timedOut: false,
+          };
+        });
+        const launcher = new AgentLauncher({
+          spec: makeSpec({ runtime: 'claude-code' }), sandbox: { confined: true, exec },
+          agentLogDir: logDir, baseTransportBackoffMs: 0, sessionId: 'launcher-session',
+          now: () => now, idGenerator: () => `dispatch-${++nextId}`,
+          onInvocationStart: r => { order.push(`start ${r.id}`); starts.push(r); },
+          onInvocation: r => { order.push(`settle ${r.id}`); rows.push(r); },
+        });
+        await expect(launcher.launch({
+          role: 'auditor', generation: 0, stage: 'stage3', cwd: '/work',
+          prompt: await makePrompt('auditor'), sessionId: 'request-session', pid: 123,
+        })).rejects.toThrow('sandbox interrupted');
+        expect(order).toEqual(['start dispatch-1', 'exec', 'settle dispatch-1', 'start dispatch-2', 'exec', 'settle dispatch-2']);
+        expect(rows.map(r => [r.inputTokens, r.outputTokens, r.usageStatus])).toEqual([[120, 5, 'complete'], [0, 0, 'unavailable']]);
+        for (const [i, row] of rows.entries()) {
+          const startedAt = new Date(i * 10).toISOString();
+          expect(starts[i]).toMatchObject({ id: row.id, startedAt, createdAt: startedAt, sessionId: 'request-session' });
+          expect(row).toMatchObject({ startedAt, createdAt: new Date(i * 10 + 10).toISOString(), sessionId: 'request-session' });
+          expect(await readFile(join(logDir, `${row.id}.log`), 'utf8')).toBe(`output ${i + 1}`);
+          const meta = JSON.parse(await readFile(join(logDir, `${row.id}.meta.json`), 'utf8')) as unknown;
+          expect(meta).toMatchObject({
+            id: row.id, startedAt, completedAt: row.createdAt, transportRetries: i, status: 'failed',
+            pid: 123, sessionId: 'request-session', usageStatus: row.usageStatus, inputTokens: row.inputTokens,
+          });
+        }
+      } finally {
+        await rm(logDir, { recursive: true, force: true });
+      }
+    });
+
   });
 
   it('returns schema and semantic failures cleanly without triggering transport retries', async () => {

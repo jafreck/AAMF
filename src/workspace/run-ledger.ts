@@ -19,7 +19,7 @@ import {
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
-  type InvocationStatus,
+  type InvocationRecord,
   type ObligationKind,
   type ObligationRecord,
   type ObligationStatus,
@@ -234,27 +234,12 @@ export interface GateResultRow {
   readonly createdAt: string;
 }
 
-export interface InvocationLedgerRow {
-  readonly id: string;
-  readonly generation: number;
-  readonly stage: number;
-  readonly role: AgentRole;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly model: string;
-  readonly attempt: number;
-  readonly inputTokens: number;
-  readonly cachedTokens: number;
-  readonly outputTokens: number;
-  readonly costUsd: number;
-  readonly durationMs: number;
-  readonly transportRetries: number;
-  readonly status: InvocationStatus;
-  readonly error?: string;
-  readonly sessionId?: string;
-  readonly startedAt?: string;
-  readonly createdAt: string;
-}
+export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'stage'> & {
+  stage: number;
+  pending?: true;
+  sessionId?: string;
+  startedAt?: string;
+}>;
 
 export interface FlowSnapshotRow {
   readonly flowId: string;
@@ -267,15 +252,75 @@ export interface CostBreakdown {
   readonly costUsd: number;
   readonly inputTokens: number;
   readonly cachedTokens: number;
+  readonly cacheWriteTokens: number;
   readonly outputTokens: number;
   readonly durationMs: number;
   readonly invocations: number;
 }
 
+export type UsageCoverage = Record<NonNullable<InvocationRecord['usageStatus']> | 'unknown', number>;
+
+export function emptyUsageCoverage(): UsageCoverage {
+  return { complete: 0, partial: 0, unavailable: 0, unknown: 0 };
+}
+
 export interface CostSummary extends CostBreakdown {
+  readonly costBasis: 'estimated';
+  readonly usageCoverage: UsageCoverage;
+  /** Model invocation counts indicate participation; a mixed invocation appears under each contributing model. */
   readonly byModel: Record<string, CostBreakdown>;
   readonly byRole: Record<string, CostBreakdown>;
   readonly byStage: Record<number, CostBreakdown>;
+}
+
+export function summarizeInvocationCosts(invocations: readonly InvocationLedgerRow[]): CostSummary {
+  const empty = () => ({
+    costUsd: 0,
+    inputTokens: 0,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    durationMs: 0,
+    invocations: 0,
+  });
+  const total = empty();
+  const usageCoverage = emptyUsageCoverage();
+  const byModel: Record<string, ReturnType<typeof empty>> = Object.create(null) as Record<string, ReturnType<typeof empty>>;
+  const byRole: Record<string, ReturnType<typeof empty>> = {};
+  const byStage: Record<number, ReturnType<typeof empty>> = {};
+
+  const add = (bucket: ReturnType<typeof empty>, inv: Pick<InvocationLedgerRow,
+    'costUsd' | 'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'durationMs'>): void => {
+    bucket.costUsd += inv.costUsd;
+    bucket.inputTokens += inv.inputTokens;
+    bucket.cachedTokens += inv.cachedTokens;
+    bucket.cacheWriteTokens += inv.cacheWriteTokens ?? 0;
+    bucket.outputTokens += inv.outputTokens;
+    bucket.durationMs += inv.durationMs;
+    bucket.invocations += 1;
+  };
+
+  for (const inv of invocations) {
+    add(total, inv);
+    usageCoverage[inv.usageStatus ?? 'unknown']++;
+    const models = Object.entries(inv.usageByModel ?? {});
+    if (models.length === 0) {
+      add(byModel[inv.model] ??= empty(), inv);
+    } else {
+      for (const [model, usage] of models) {
+        add(byModel[model] ??= empty(), {
+          inputTokens: usage.input, cachedTokens: usage.cachedInput ?? 0,
+          cacheWriteTokens: usage.cacheWriteInput, outputTokens: usage.output, costUsd: usage.costUsd,
+          // Wall time cannot be attributed to individual models in a mixed-model invocation.
+          durationMs: models.length === 1 ? inv.durationMs : 0,
+        });
+      }
+    }
+    add(byRole[inv.role] ??= empty(), inv);
+    add(byStage[inv.stage] ??= empty(), inv);
+  }
+
+  return { ...total, costBasis: 'estimated', usageCoverage, byModel, byRole, byStage };
 }
 
 export interface FailureSummary {
@@ -283,6 +328,8 @@ export interface FailureSummary {
   readonly failedAttempts: AttemptRow[];
   readonly failedGates: GateResultRow[];
   readonly failedInvocations: InvocationLedgerRow[];
+  /** Pending receipts may be in flight or interrupted; a terminal outcome is not known. */
+  readonly unsettledInvocations: (Omit<InvocationLedgerRow, 'status' | 'error'> & { readonly status: 'unsettled' })[];
 }
 
 export interface PendingIntentInput {
@@ -356,25 +403,7 @@ export interface RecordGateResultInput {
   readonly createdAt?: string;
 }
 
-export interface RecordInvocationInput {
-  readonly id: string;
-  readonly generation: number;
-  readonly stage: number;
-  readonly role: AgentRole;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly model: string;
-  readonly attempt: number;
-  readonly inputTokens: number;
-  readonly cachedTokens: number;
-  readonly outputTokens: number;
-  readonly costUsd: number;
-  readonly durationMs: number;
-  readonly transportRetries: number;
-  readonly status: InvocationStatus;
-  readonly error?: string;
-  readonly sessionId?: string;
-  readonly startedAt?: string;
+export interface RecordInvocationInput extends Omit<InvocationLedgerRow, 'createdAt' | 'pending'> {
   readonly createdAt?: string;
 }
 
@@ -560,6 +589,12 @@ const SCHEMA_COLUMN_MIGRATIONS: ReadonlyArray<readonly [table: string, column: s
   ['gate_results', 'session_id', 'TEXT'],
   ['invocations', 'session_id', 'TEXT'],
   ['invocations', 'started_at', 'TEXT'],
+  // Nullable metering columns leave pre-metering rows with unknown coverage.
+  ['invocations', 'requested_model', 'TEXT'],
+  ['invocations', 'cache_write_tokens', 'INTEGER'],
+  ['invocations', 'usage_status', "TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable'))"],
+  ['invocations', 'usage_by_model_json', 'TEXT'],
+  ['invocations', 'pending', 'INTEGER NOT NULL DEFAULT 0'],
   ['tasks', 'wip_completed', 'INTEGER NOT NULL DEFAULT 0'],
   ['obligations', 'generation', 'INTEGER NOT NULL DEFAULT 0'],
   ['obligations', 'updated_at', 'TEXT'],
@@ -591,6 +626,21 @@ function optNum(value: unknown): number | undefined {
 
 function parseJson<T>(raw: string): T {
   return JSON.parse(raw) as T;
+}
+
+export type InvocationMetering = Pick<InvocationLedgerRow,
+  'requestedModel' | 'cacheWriteTokens' | 'usageStatus' | 'usageByModel' | 'pending'>;
+
+export function decodeInvocationMetering(row: RawRow): InvocationMetering {
+  return {
+    ...(row['pending'] === 1 ? { pending: true } : {}),
+    ...(row['requested_model'] != null ? { requestedModel: str(row['requested_model']) } : {}),
+    ...(row['cache_write_tokens'] != null ? { cacheWriteTokens: num(row['cache_write_tokens']) } : {}),
+    ...(row['usage_status'] != null ? { usageStatus: str(row['usage_status']) as InvocationRecord['usageStatus'] } : {}),
+    ...(row['usage_by_model_json'] != null ? {
+      usageByModel: parseJson<InvocationRecord['usageByModel']>(str(row['usage_by_model_json'])),
+    } : {}),
+  };
 }
 
 function computeDurationMs(startedAt: string, endedAt: string): number {
@@ -626,7 +676,7 @@ export class RunLedger {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
-    this.migrateSchema();
+    this.withImmediateTx(undefined, () => this.migrateSchema());
   }
 
   private migrateSchema(): void {
@@ -637,6 +687,8 @@ export class RunLedger {
         this.tableColumnsCache.delete(table);
       }
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status)');
+    if (Number(this.getPragma('user_version')) < 2) this.db.exec('PRAGMA user_version = 2');
   }
 
   private hasTable(tableName: string): boolean {
@@ -1388,26 +1440,44 @@ export class RunLedger {
     });
   }
 
-  /**
-   * Append an LLM invocation spend record. Never deleted on rewind so total
-   * run cost accounting remains monotonically accurate.
-   */
+  /** Reserve a receipt before dispatch so a process crash cannot disappear from usage coverage. */
+  beginInvocation(input: RecordInvocationInput): void {
+    this.writeInvocation({ ...input, status: 'failed', usageStatus: 'unavailable' }, true);
+  }
+
+  /** Settle a pending launch, or append its final receipt. Duplicate final receipts are rejected. */
   recordInvocation(input: RecordInvocationInput): void {
+    this.writeInvocation(input, false);
+  }
+
+  private writeInvocation(input: RecordInvocationInput, pending: boolean): void {
     this.withImmediateTx(undefined, () => {
       const createdAt = input.createdAt ?? new Date().toISOString();
       const createdMs = Date.parse(createdAt);
       const startedAt =
         input.startedAt
-        ?? (Number.isFinite(createdMs)
+        ?? (!pending && Number.isFinite(createdMs)
           ? new Date(createdMs - Math.max(0, input.durationMs)).toISOString()
           : createdAt);
-      this.db
+      const { changes } = this.db
         .prepare(
           `INSERT INTO invocations (
              id, generation, stage, role, task_id, unit_id, model, attempt,
              input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
-             transport_retries, status, error, session_id, started_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             transport_retries, status, error, session_id, started_at, created_at, requested_model,
+             cache_write_tokens, usage_status, usage_by_model_json, pending
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             model = excluded.model, requested_model = COALESCE(excluded.requested_model, invocations.requested_model),
+             input_tokens = excluded.input_tokens, cached_tokens = excluded.cached_tokens,
+             cache_write_tokens = excluded.cache_write_tokens, output_tokens = excluded.output_tokens,
+             cost_usd = excluded.cost_usd, duration_ms = excluded.duration_ms, transport_retries = excluded.transport_retries,
+             usage_status = excluded.usage_status, usage_by_model_json = excluded.usage_by_model_json,
+             status = excluded.status, error = excluded.error,
+             session_id = COALESCE(invocations.session_id, excluded.session_id),
+             started_at = COALESCE(invocations.started_at, invocations.created_at),
+             created_at = excluded.created_at, pending = 0
+           WHERE invocations.pending = 1 AND excluded.pending = 0 AND invocations.generation = excluded.generation`,
         )
         .run(
           input.id,
@@ -1429,7 +1499,13 @@ export class RunLedger {
           input.sessionId ?? null,
           startedAt,
           createdAt,
+          input.requestedModel ?? null,
+          input.cacheWriteTokens ?? null,
+          input.usageStatus ?? null,
+          input.usageByModel === undefined ? null : JSON.stringify(input.usageByModel),
+          pending ? 1 : 0,
         );
+      if (changes === 0) throw new Error(`Duplicate or mismatched invocation receipt: ${input.id}`);
     });
   }
 
@@ -2084,66 +2160,21 @@ export class RunLedger {
   }
 
   listInvocations(): InvocationLedgerRow[] {
-    const sessionCol = this.hasColumn('invocations', 'session_id')
-      ? 'session_id'
-      : 'NULL AS session_id';
-    const startedCol = this.hasColumn('invocations', 'started_at')
-      ? 'started_at'
-      : 'NULL AS started_at';
     const rows = this.db
-      .prepare(
-        `SELECT id, generation, stage, role, task_id, unit_id, model, attempt,
-                input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
-                transport_retries, status, error, ${sessionCol}, ${startedCol}, created_at
-         FROM invocations ORDER BY created_at ASC`,
-      )
+      .prepare('SELECT * FROM invocations ORDER BY created_at ASC')
       .all() as RawRow[];
     return rows.map((row) => this.mapInvocation(row));
   }
 
+  getTokenBudgetUsage(): { totalTokens: number; incompleteInvocations: number } {
+    const filter = this.hasColumn('invocations', 'usage_status') ? " FILTER (WHERE usage_status IS NOT 'complete')" : '';
+    const row = this.db.prepare(`SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS total_tokens,
+      COUNT(*)${filter} AS incomplete_invocations FROM invocations`).get()!;
+    return { totalTokens: num(row['total_tokens']), incompleteInvocations: num(row['incomplete_invocations']) };
+  }
+
   getCostSummary(): CostSummary {
-    const rows = this.listInvocations();
-    const empty = (): {
-      costUsd: number;
-      inputTokens: number;
-      cachedTokens: number;
-      outputTokens: number;
-      durationMs: number;
-      invocations: number;
-    } => ({
-      costUsd: 0,
-      inputTokens: 0,
-      cachedTokens: 0,
-      outputTokens: 0,
-      durationMs: 0,
-      invocations: 0,
-    });
-
-    const total = empty();
-    const byModel: Record<string, ReturnType<typeof empty>> = {};
-    const byRole: Record<string, ReturnType<typeof empty>> = {};
-    const byStage: Record<number, ReturnType<typeof empty>> = {};
-
-    const add = (bucket: ReturnType<typeof empty>, inv: InvocationLedgerRow): void => {
-      bucket.costUsd += inv.costUsd;
-      bucket.inputTokens += inv.inputTokens;
-      bucket.cachedTokens += inv.cachedTokens;
-      bucket.outputTokens += inv.outputTokens;
-      bucket.durationMs += inv.durationMs;
-      bucket.invocations += 1;
-    };
-
-    for (const inv of rows) {
-      add(total, inv);
-      const modelBucket = (byModel[inv.model] ??= empty());
-      add(modelBucket, inv);
-      const roleBucket = (byRole[inv.role] ??= empty());
-      add(roleBucket, inv);
-      const stageBucket = (byStage[inv.stage] ??= empty());
-      add(stageBucket, inv);
-    }
-
-    return { ...total, byModel, byRole, byStage };
+    return summarizeInvocationCosts(this.listInvocations());
   }
 
   getFailures(generation?: number): FailureSummary {
@@ -2154,10 +2185,18 @@ export class RunLedger {
       (a) => a.status === 'failed' && (generation === undefined || a.generation === generation),
     );
     const failedGates = this.listGateResults({ generation }).filter((g) => !g.passed);
-    const failedInvocations = this.listInvocations().filter(
-      (i) => i.status !== 'ok' && (generation === undefined || i.generation === generation),
-    );
-    return { failedTasks, failedAttempts, failedGates, failedInvocations };
+    const failedInvocations: InvocationLedgerRow[] = [];
+    const unsettledInvocations: FailureSummary['unsettledInvocations'] = [];
+    for (const inv of this.listInvocations()) {
+      if (generation !== undefined && inv.generation !== generation) continue;
+      if (inv.pending) {
+        const { error: _provisionalError, ...receipt } = inv;
+        unsettledInvocations.push({ ...receipt, status: 'unsettled' });
+      } else if (inv.status !== 'ok') {
+        failedInvocations.push(inv);
+      }
+    }
+    return { failedTasks, failedAttempts, failedGates, failedInvocations, unsettledInvocations };
   }
 
   getPendingIntents(): IntentRow[] {
@@ -2387,9 +2426,11 @@ export class RunLedger {
     const unitId = optStr(row['unit_id']);
     const error = optStr(row['error']);
     const sessionId = optStr(row['session_id']);
-    const startedAt = optStr(row['started_at']);
+    // Pre-telemetry provisional receipts used created_at for the durable dispatch time.
+    const startedAt = optStr(row['started_at']) ?? (row['pending'] === 1 ? optStr(row['created_at']) : undefined);
     return {
       id: str(row['id']),
+      ...decodeInvocationMetering(row),
       generation: num(row['generation']),
       stage: num(row['stage']),
       role: str(row['role']) as AgentRole,
@@ -2403,7 +2444,7 @@ export class RunLedger {
       costUsd: num(row['cost_usd']),
       durationMs: num(row['duration_ms']),
       transportRetries: num(row['transport_retries']),
-      status: str(row['status']) as InvocationStatus,
+      status: str(row['status']) as InvocationRecord['status'],
       ...(error !== undefined ? { error } : {}),
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(startedAt !== undefined ? { startedAt } : {}),

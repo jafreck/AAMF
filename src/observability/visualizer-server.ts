@@ -44,6 +44,7 @@ import type {
   TaskProgressEntry,
   UnitProgressEntry,
 } from './progress.js';
+import { normalizeSnapshotMetering } from './progress.js';
 import {
   buildPlanPreviewSnapshot,
   loadHistoryPayload,
@@ -140,6 +141,7 @@ export function createWaitingSnapshot(
     effectiveParallelWidth: 0,
     serializationRatio: 0,
     invocations: 0,
+    ...normalizeSnapshotMetering({ invocations: 0 }),
     inputTokens: 0,
     cachedTokens: 0,
     outputTokens: 0,
@@ -205,6 +207,7 @@ export function normalizeSnapshotWithPlan(
 
   return {
     ...raw,
+    ...normalizeSnapshotMetering(raw),
     unitsProvisional,
     units,
     tasks,
@@ -451,6 +454,7 @@ export class MigrationVisualizerServer {
     if (await fileExists(dbPath)) {
       const projected = await projectRunState(this.stateDir, {
         fallbackProjectName: this.projectName,
+        expectedLedgerRunId: snapshot.runId,
         maxStage4Rounds: resolvedMaxStage4Rounds,
         embeddedRunStatus: snapshot.runStatus ?? 'running',
       });
@@ -476,6 +480,13 @@ export class MigrationVisualizerServer {
 
         return {
           ...snapshot,
+          invocations: projected.invocations,
+          inputTokens: projected.inputTokens,
+          cachedTokens: projected.cachedTokens,
+          outputTokens: projected.outputTokens,
+          cacheHitRate: projected.cacheHitRate,
+          costUsd: projected.costUsd,
+          ...normalizeSnapshotMetering(projected),
           ...(projected.generation !== undefined ? { generation: projected.generation } : {}),
           ...(projected.activeWallTimeMs !== undefined ? { activeWallTimeMs: projected.activeWallTimeMs } : {}),
           ...(projected.calendarSpanMs !== undefined ? { calendarSpanMs: projected.calendarSpanMs } : {}),
@@ -499,6 +510,7 @@ export class MigrationVisualizerServer {
           ...(projected.stage4 !== undefined ? { stage4: projected.stage4 } : {}),
         };
       }
+      return snapshot;
     }
     if (snapshot.currentStage >= 4) {
       if (snapshot.stage4 === undefined) {
@@ -982,4 +994,3 @@ export class MigrationVisualizerServer {
     sendJson(res, 200, detail);
   }
 }
-

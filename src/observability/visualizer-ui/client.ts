@@ -137,6 +137,21 @@ export function renderVisualizerClientScript(): string {
       return '$' + truncated.toFixed(2);
     }
 
+    function fmtInvocationCost(inv) {
+      return inv.pending || inv.status === 'running' || inv.status === 'unsettled' || inv.usageStatus === 'unavailable'
+        ? '—' : fmtCost(inv.costUsd);
+    }
+
+    function fmtInvocationUsage(inv) {
+      if (inv.status === 'running') return 'Usage pending';
+      if (inv.status === 'unsettled') return 'Unsettled · no final invocation receipt';
+      if (inv.usageStatus === 'unavailable') return 'Usage unavailable';
+      return 'Usage: ' + (inv.usageStatus || 'unknown') + ' · ' + inv.inputTokens.toLocaleString()
+        + ' recorded input (' + inv.cachedTokens.toLocaleString() + ' cache reads'
+        + (inv.cacheWriteTokens != null ? ', ' + inv.cacheWriteTokens.toLocaleString() + ' cache writes' : '')
+        + ') / ' + inv.outputTokens.toLocaleString() + ' output';
+    }
+
     function fmtTimeShort(iso) {
       if (!iso) return '—';
       const d = new Date(iso);
@@ -166,6 +181,11 @@ export function renderVisualizerClientScript(): string {
       return 'running';
     }
 
+    function receiptDataKey(s) {
+      return [s.invocations, s.costUsd, s.inputTokens, s.cachedTokens, s.cacheWriteTokens, s.outputTokens,
+        JSON.stringify(s.usageCoverage), (s.activeAgents || []).map((a) => a.id || '').join(',')].join('|');
+    }
+
     function snapshotDataKey(s) {
       if (!s) return '';
       const s4 = s.stage4 || {};
@@ -178,7 +198,7 @@ export function renderVisualizerClientScript(): string {
         s.tasksFailed || 0,
         s.unitsCertified || 0,
         s.unitsProvisional || 0,
-        s.invocations || 0,
+        receiptDataKey(s),
         s.activeWorkers || 0,
         spLen,
         s4.currentRound != null ? s4.currentRound : '',
@@ -366,11 +386,14 @@ export function renderVisualizerClientScript(): string {
       const spendEl = $('kpi-spend-pill');
       if (spendEl) {
         const cachePct = Math.round((s.cacheHitRate || 0) * 100);
-        spendEl.title = 'Prompt cache hit rate ' + cachePct + '% · ' + (s.invocations || 0) + ' total calls';
+        const cov = s.usageCoverage;
+        spendEl.title = cov.complete + ' complete, ' + cov.partial + ' partial, ' + cov.unavailable + ' unavailable, ' + cov.unknown + ' unknown'
+          + ' · ' + s.inputTokens.toLocaleString() + ' recorded input (' + s.cachedTokens.toLocaleString() + ' cache reads, '
+          + s.cacheWriteTokens.toLocaleString() + ' cache writes, ' + cachePct + '% prompt cache hit rate) · ' + s.outputTokens.toLocaleString() + ' output';
         spendEl.innerHTML =
-          '<span class="kpi-pill-label">Spend</span>'
+          '<span class="kpi-pill-label">Estimated cost</span>'
           + '<span class="kpi-pill-val">' + esc(fmtCost(s.costUsd)) + '</span>'
-          + '<span class="kpi-pill-sub">' + cachePct + '% cache · ' + (s.invocations || 0).toLocaleString() + '</span>';
+          + '<span class="kpi-pill-sub">' + cov.complete + '/' + s.invocations + ' calls fully metered</span>';
       }
 
       // Active Agents Pill
@@ -1116,6 +1139,7 @@ export function renderVisualizerClientScript(): string {
       const stageSig = [
         st.status || '',
         st.invocations || 0,
+        receiptDataKey(s),
         st.activeDurationMs || 0,
         Array.isArray(st.substeps) ? st.substeps.length : 0,
       ].join('|');
@@ -1154,14 +1178,14 @@ export function renderVisualizerClientScript(): string {
         : '<div class="muted">' + (isOnline() ? 'Loading stage artifacts…' : 'Artifact inspection available in live watch mode.') + '</div>';
 
       const invsHtml = d && Array.isArray(d.invocations) && d.invocations.length > 0
-        ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Cost</th><th></th></tr></thead><tbody>'
+        ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Estimated cost</th><th></th></tr></thead><tbody>'
           + d.invocations.map((inv) =>
             '<tr class="clickable-row" data-inspect-kind="invocation" data-inspect-id="' + esc(inv.id) + '">'
             + '<td class="nowrap"><strong>' + esc(inv.role) + '</strong> #' + inv.attempt + '</td>'
             + '<td class="mono nowrap">' + esc(inv.model) + '</td>'
             + '<td class="nowrap"><span class="mini-badge ' + statusBadgeClass(inv.status) + '">' + esc(inv.status) + '</span></td>'
             + '<td class="mono nowrap">' + esc(inv.durationMs != null ? fmtDuration(inv.durationMs) : '—') + '</td>'
-            + '<td class="mono nowrap">' + esc(fmtCost(inv.costUsd)) + '</td>'
+            + '<td class="mono nowrap">' + esc(fmtInvocationCost(inv)) + '</td>'
             + '<td class="nowrap"><button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(inv.id) + '">Stream Output →</button></td>'
             + '</tr>'
           ).join('') + '</tbody></table></div>'
@@ -1189,7 +1213,7 @@ export function renderVisualizerClientScript(): string {
         + '<span class="mini-badge ' + statusBadgeClass(st.status) + '">' + esc(st.status || 'pending') + '</span>'
         + '</div>'
         + '<div class="stage4-head-right">'
-        + '<span class="stage4-meta-text">Active: ' + esc(fmtDuration(st.activeDurationMs || 0)) + ' · Spend: ' + esc(fmtCost(st.costUsd || 0)) + ' · Calls: ' + (st.invocations || 0) + '</span>'
+        + '<span class="stage4-meta-text">Active: ' + esc(fmtDuration(st.activeDurationMs || 0)) + ' · Estimate: ' + esc(fmtCost(st.costUsd || 0)) + ' · Calls: ' + (st.invocations || 0) + '</span>'
         + previewBtn
         + '</div></div>'
         + '<div class="panel-card"><div class="panel-card-head"><span>Stage ' + stageNum + ' Invocations</span></div>' + invsHtml + '</div>'
@@ -1303,6 +1327,9 @@ export function renderVisualizerClientScript(): string {
               : '';
             resolverHtml = '<span class="mini-badge mini-run">● running…</span><span class="card-meta">#' + rv.attempt + (rv.model ? ' · ' + esc(rv.model) : '') + esc(attemptsText) + liveDur + '</span>' + outBtn;
             notesHtml = '<span>In-flight ' + esc(rv.role) + ' (attempt #' + rv.attempt + (rv.model ? ' · ' + esc(rv.model) : '') + ')</span>';
+          } else if (rv.status === 'unsettled') {
+            resolverHtml = '<span class="mini-badge mini-neutral">Unsettled</span>' + outBtn;
+            notesHtml = '<span class="muted">No final invocation receipt</span>';
           } else {
             const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
             const sym = rv.status === 'ok' ? '✓' : '✕';
@@ -1329,7 +1356,7 @@ export function renderVisualizerClientScript(): string {
       const finInvs = Array.isArray(s4.finalizationInvocations) ? [...s4.finalizationInvocations].reverse() : [];
       const finHtml = finInvs.length > 0
         ? '<div class="stage4-section"><div class="stage4-section-head"><span>Finalization &amp; Audit Invocations (' + finInvs.length + ')</span></div>'
-          + '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Cost</th><th></th></tr></thead><tbody>'
+          + '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Estimated cost</th><th></th></tr></thead><tbody>'
           + finInvs.map((inv) =>
               '<tr><td><strong>' + esc(inv.role) + '</strong> #' + inv.attempt + '</td>'
               + '<td class="mono">' + esc(inv.model || '—') + '</td>'
@@ -1378,7 +1405,7 @@ export function renderVisualizerClientScript(): string {
         + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel + sessionRoundNote) + '</span>'
         + '</div>'
         + '<div class="stage4-head-right">'
-        + '<span class="stage4-meta-text" title="' + esc(calTip) + '">Stage 4 spend: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(activeElapsed)) + '</span></span>'
+        + '<span class="stage4-meta-text" title="' + esc(calTip) + '">Stage 4 estimate: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(activeElapsed)) + '</span></span>'
         + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
         + '</div></div>'
         + substepsHtml
@@ -1527,6 +1554,7 @@ export function renderVisualizerClientScript(): string {
           if (silent && nextJson === lastInspectedDetailJson) return;
           const nextDetail = JSON.parse(nextJson);
           const prevInvId = selectedInvocationId || (inspectedDetail && inspectedDetail.selectedInvocationId) || null;
+          const prevInvocations = inspectedDetail && inspectedDetail.invocations;
           lastInspectedDetailJson = nextJson;
           inspectedDetail = nextDetail;
           if (inspectedDetail.selectedInvocationId) selectedInvocationId = inspectedDetail.selectedInvocationId;
@@ -1538,7 +1566,7 @@ export function renderVisualizerClientScript(): string {
 
           if (silent && inspectorTab === 'output') {
             const pre = $('insp-output-pre');
-            if (pre && prevInvId === nextInvId) {
+            if (pre && prevInvId === nextInvId && JSON.stringify(prevInvocations) === JSON.stringify(nextDetail.invocations)) {
               const searchInput = $('insp-out-search');
               const curFilter = searchInput ? searchInput.value : outputSearch;
               pre.textContent = computeDisplayedOutput(inspectedDetail, curFilter);
@@ -1634,7 +1662,7 @@ export function renderVisualizerClientScript(): string {
         + '<span class="mono muted">' + esc(fmtCompact(it.durationMs)) + (it.costUsd > 0 ? ' · ' + esc(fmtCost(it.costUsd)) : '') + '</span></div>'
       ).join('');
       const keyAttr = detailsKey ? ' data-details-key="' + esc(detailsKey) + '"' : '';
-      return '<details class="collapsible-section"' + keyAttr + ' open><summary>Time &amp; Cost Breakdown</summary><div class="collapsible-body">'
+      return '<details class="collapsible-section"' + keyAttr + ' open><summary>Time &amp; Estimated Cost Breakdown</summary><div class="collapsible-body">'
         + '<div class="stacked-bar">' + segs + '</div><div class="breakdown-legend">' + rows + '</div></div></details>';
     }
 
@@ -1651,10 +1679,12 @@ export function renderVisualizerClientScript(): string {
       if (activeMs != null) metrics.push(['Active Time', fmtDuration(activeMs)]);
       if (sum.computeMs != null && sum.computeMs > 0) metrics.push(['Compute Time', fmtCompact(sum.computeMs)]);
       if (sum.gateMs != null && sum.gateMs > 0) metrics.push(['Gate Time', fmtCompact(sum.gateMs)]);
-      if (sum.costUsd != null) metrics.push(['Cost', fmtCost(sum.costUsd)]);
+      if (sum.costUsd != null) metrics.push(['Estimated cost', d.kind === 'invocation' ? fmtInvocationCost({ ...sum, status: d.status }) : fmtCost(sum.costUsd)]);
       if (sum.invocations != null) metrics.push(['Invocations', String(sum.invocations)]);
       if (sum.attempts != null) metrics.push(['Attempts', String(sum.attempts)]);
-      if (sum.model) metrics.push(['Model', String(sum.model)]);
+      if (sum.model) metrics.push(['Model', sum.meteredModels && sum.meteredModels.length ? sum.meteredModels.join(', ') : String(sum.model)]);
+      if (sum.requestedModel && sum.requestedModel !== sum.model) metrics.push(['Requested model', sum.requestedModel]);
+      if (d.kind === 'invocation' && sum.inputTokens != null) metrics.push(['Metering', fmtInvocationUsage({ ...sum, status: d.status })]);
       if (sum.waitReason) metrics.push(['Schedule', String(sum.waitReason)]);
       if (d.kind === 'safe-point' && d.safePoint) {
         metrics.push(['Generation', String(d.safePoint.generation)]);
@@ -1823,14 +1853,15 @@ export function renderVisualizerClientScript(): string {
       const invs = Array.isArray(d.invocations) ? d.invocations : [];
       const selector = invs.length > 1
         ? '<select class="ctrl-select" id="insp-inv-select">'
-          + invs.map((inv) => '<option value="' + esc(inv.id) + '"' + (inv.id === (selectedInvocationId || d.selectedInvocationId) ? ' selected' : '') + '>' + esc(inv.role + ' #' + inv.attempt + ' (' + inv.status + ') · ' + fmtCost(inv.costUsd)) + '</option>').join('')
+          + invs.map((inv) => '<option value="' + esc(inv.id) + '"' + (inv.id === (selectedInvocationId || d.selectedInvocationId) ? ' selected' : '') + '>' + esc(inv.role + ' #' + inv.attempt + ' (' + inv.status + ') · est. ' + fmtInvocationCost(inv)) + '</option>').join('')
           + '</select>'
         : '';
 
       const rawText = outputFormatted ? (d.outputFormatted || d.outputRaw || '') : (d.outputRaw || d.outputFormatted || '');
       const displayed = computeDisplayedOutput(d, outputSearch);
+      const selected = invs.find((inv) => inv.id === (selectedInvocationId || d.selectedInvocationId)) || invs[0];
 
-      return '<div class="output-toolbar">'
+      return (selected ? '<div class="card-meta">' + esc(fmtInvocationUsage(selected)) + '</div>' : '') + '<div class="output-toolbar">'
         + selector
         + '<button type="button" class="ctrl-btn ctrl-btn-sm' + (outputFormatted ? ' active' : '') + '" id="insp-fmt-btn">Formatted</button>'
         + '<button type="button" class="ctrl-btn ctrl-btn-sm' + (!outputFormatted ? ' active' : '') + '" id="insp-raw-btn">Raw</button>'
@@ -1910,7 +1941,7 @@ export function renderVisualizerClientScript(): string {
         pauseGaps: [],
         stages,
         units,
-        breakdownByStage: stages.map((st) => ({ key: 'Stage ' + st.stage, invocations: st.invocations, durationMs: st.activeDurationMs, costUsd: st.costUsd, inputTokens: 0, cachedTokens: 0, outputTokens: 0 })),
+        breakdownByStage: stages.map((st) => ({ key: 'Stage ' + st.stage, invocations: st.invocations, durationMs: st.activeDurationMs, costUsd: st.costUsd })),
         breakdownByRole: [],
         breakdownByModel: [],
       };
@@ -1939,10 +1970,10 @@ export function renderVisualizerClientScript(): string {
         return '<div class="stacked-seg" style="width:' + pct + '%;background:' + PALETTE[i % PALETTE.length] + '" title="' + esc(r.key) + '"></div>';
       }).join('');
       const legend = rows.slice(0, 8).map((r, i) =>
-        '<div class="breakdown-row"><span><span class="breakdown-swatch" style="background:' + PALETTE[i % PALETTE.length] + '"></span><strong>' + esc(r.key) + '</strong> <span class="muted">(' + r.invocations + ')</span></span>'
+        '<div class="breakdown-row"' + (r.inputTokens != null ? ' title="' + esc(r.inputTokens + ' recorded input (' + r.cachedTokens + ' cache reads, ' + r.cacheWriteTokens + ' cache writes), ' + r.outputTokens + ' output') + '"' : '') + '><span><span class="breakdown-swatch" style="background:' + PALETTE[i % PALETTE.length] + '"></span><strong>' + esc(r.key) + '</strong> <span class="muted">(' + r.invocations + ')</span></span>'
         + '<span class="mono muted">' + esc(fmtCompact(r.durationMs)) + ' · ' + esc(fmtCost(r.costUsd)) + '</span></div>'
       ).join('');
-      return '<div class="panel-card"><div class="panel-card-head"><span>' + esc(title) + '</span><span class="card-meta">' + esc(fmtCompact(totalDur)) + ' · ' + esc(fmtCost(totalCost)) + '</span></div>'
+      return '<div class="panel-card"><div class="panel-card-head"><span>' + esc(title) + '</span><span class="card-meta">' + esc(fmtCompact(totalDur)) + ' · est. ' + esc(fmtCost(totalCost)) + '</span></div>'
         + '<div class="stacked-bar">' + segs + '</div><div class="breakdown-legend">' + legend + '</div></div>';
     }
 
@@ -2067,7 +2098,7 @@ export function renderVisualizerClientScript(): string {
       let bodyHtml = '';
       if (historySubTab === 'sessions') {
         const sesTable = data.sessions.length > 0
-          ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th class="nowrap">#</th><th class="nowrap">Command</th><th class="nowrap">Gen</th><th class="nowrap">Status</th><th class="nowrap">Started</th><th class="nowrap">Active</th><th class="nowrap">Calls</th><th class="nowrap">Spend</th><th>Reason</th></tr></thead><tbody>'
+          ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th class="nowrap">#</th><th class="nowrap">Command</th><th class="nowrap">Gen</th><th class="nowrap">Status</th><th class="nowrap">Started</th><th class="nowrap">Active</th><th class="nowrap">Calls</th><th class="nowrap">Estimate</th><th>Reason</th></tr></thead><tbody>'
             + [...data.sessions].reverse().map((ses) =>
                 '<tr class="clickable-row" data-inspect-kind="session" data-inspect-id="' + esc(ses.sessionId) + '">'
                 + '<td class="mono nowrap"><strong>#' + ses.index + '</strong></td>'
@@ -2117,7 +2148,7 @@ export function renderVisualizerClientScript(): string {
           + '<input type="search" class="ctrl-input" id="hist-inv-search" placeholder="Search unit, task, model…" value="' + esc(invSearch) + '" />'
           + '<select class="ctrl-select" id="hist-inv-stage"><option value="all">All stages</option>' + [0,1,2,3,4].map((n) => '<option value="' + n + '"' + (invStageFilter === String(n) ? ' selected' : '') + '>Stage ' + n + '</option>').join('') + '</select>'
           + '<select class="ctrl-select" id="hist-inv-role"><option value="all">All roles</option>' + roles.map((r) => '<option value="' + esc(r) + '"' + (invRoleFilter === r ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>'
-          + '<select class="ctrl-select" id="hist-inv-status"><option value="all">All status</option><option value="ok"' + (invStatusFilter === 'ok' ? ' selected' : '') + '>ok</option><option value="failed"' + (invStatusFilter === 'failed' ? ' selected' : '') + '>failed</option><option value="running"' + (invStatusFilter === 'running' ? ' selected' : '') + '>running</option><option value="cancelled"' + (invStatusFilter === 'cancelled' ? ' selected' : '') + '>cancelled</option></select>'
+          + '<select class="ctrl-select" id="hist-inv-status"><option value="all">All status</option>' + ['ok', 'failed', 'running', 'unsettled', 'cancelled'].map((status) => '<option value="' + status + '"' + (invStatusFilter === status ? ' selected' : '') + '>' + status + '</option>').join('') + '</select>'
           + '<select class="ctrl-select" id="hist-inv-sort"><option value="newest"' + (invSort === 'newest' ? ' selected' : '') + '>Newest</option><option value="duration"' + (invSort === 'duration' ? ' selected' : '') + '>Longest</option><option value="cost"' + (invSort === 'cost' ? ' selected' : '') + '>Highest cost</option></select>'
           + '</div>';
 
@@ -2128,14 +2159,14 @@ export function renderVisualizerClientScript(): string {
           + '<td class="mono nowrap">' + esc(i.taskId || i.unitId || 'workspace') + '</td>'
           + '<td class="mono nowrap">' + esc(trunc(i.model, 22)) + '</td>'
           + '<td class="nowrap"><span class="mini-badge ' + statusBadgeClass(i.status) + '">' + esc(i.status) + '</span></td>'
-          + '<td class="mono nowrap">' + esc(fmtCompact(i.durationMs)) + '</td>'
-          + '<td class="mono nowrap">' + esc(fmtCost(i.costUsd)) + '</td>'
-          + '<td class="mono nowrap" title="' + esc(fmtTimeShort(i.createdAt)) + '">' + esc(fmtTimeCompact(i.createdAt)) + '</td></tr>'
+          + '<td class="mono nowrap">' + (i.durationMs != null ? esc(fmtCompact(i.durationMs)) : '—') + '</td>'
+          + '<td class="mono nowrap" title="' + esc(fmtInvocationUsage(i)) + '">' + esc(fmtInvocationCost(i)) + '</td>'
+          + '<td class="mono nowrap" title="' + esc(fmtTimeShort(i.startedAt)) + '">' + esc(fmtTimeCompact(i.startedAt)) + '</td></tr>'
         ).join('');
 
         bodyHtml = '<div class="panel-card"><div class="panel-card-head"><span>Invocations (' + filtered.length + ' shown)</span>' + controls + '</div>'
           + (filtered.length > 0
-            ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Stage</th><th>Role</th><th>Scope</th><th>Model</th><th>Status</th><th>Duration</th><th>Cost</th><th>Completed</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+            ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Stage</th><th>Role</th><th>Scope</th><th>Model</th><th>Status</th><th>Duration</th><th>Estimated cost</th><th>Started</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
             : '<div class="muted">No matching invocations.</div>')
           + '</div>';
       } else {

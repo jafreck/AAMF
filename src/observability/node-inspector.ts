@@ -27,6 +27,7 @@ import {
   type AttemptRow,
   type GateResultRow,
   type InvocationLedgerRow,
+  type InvocationMetering,
   type RunSessionRow,
 } from '../workspace/run-ledger.js';
 import {
@@ -79,7 +80,7 @@ export interface AgentMetaLivenessContext {
   readonly isPidAlive?: (pid: number) => boolean;
 }
 
-export interface NodeInvocationDetail {
+export interface NodeInvocationDetail extends InvocationMetering {
   readonly id: string;
   readonly role: string;
   readonly stage: string;
@@ -87,7 +88,7 @@ export interface NodeInvocationDetail {
   readonly unitId?: string;
   readonly model: string;
   readonly attempt: number;
-  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
+  readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
   readonly startedAt: string;
   readonly completedAt?: string;
   readonly durationMs?: number;
@@ -773,8 +774,24 @@ export function isAgentMetaLive(
   return true;
 }
 
-function mapLedgerInvocation(row: InvocationLedgerRow, hasLogFile: boolean): NodeInvocationDetail {
+/** A pending dispatch is live only when attributable to the current lock/session. */
+export function isPendingDispatchLive(
+  startedAt: string,
+  sessionId: string | undefined,
+  activeSessionId: string | undefined,
+  lockAcquiredAt: string | undefined,
+): boolean {
+  if (sessionId && activeSessionId && sessionId !== activeSessionId) return false;
+  return lockAcquiredAt
+    ? Date.parse(startedAt) >= Date.parse(lockAcquiredAt)
+    : Boolean(sessionId && sessionId === activeSessionId);
+}
+
+function mapLedgerInvocation(row: InvocationLedgerRow, hasLogFile: boolean, ctx: AgentMetaLivenessContext): NodeInvocationDetail {
   const startedAt = computeInvocationStartedAt(row.createdAt, row.durationMs, row.startedAt);
+  const live = row.pending && ctx.lock.state === 'active'
+    && (ctx.currentGeneration === undefined || ctx.currentGeneration === row.generation)
+    && isPendingDispatchLive(startedAt, row.sessionId, ctx.activeSessionId, ctx.lock.metadata.acquiredAt);
   return {
     id: row.id,
     role: row.role,
@@ -783,15 +800,18 @@ function mapLedgerInvocation(row: InvocationLedgerRow, hasLogFile: boolean): Nod
     ...(row.unitId !== undefined ? { unitId: row.unitId } : {}),
     model: row.model,
     attempt: row.attempt,
-    status: row.status as NodeInvocationDetail['status'],
+    status: row.pending ? live ? 'running' : 'unsettled' : row.status,
     startedAt,
-    completedAt: row.createdAt,
-    durationMs: row.durationMs,
+    ...(row.pending ? { pending: true } : { completedAt: row.createdAt, durationMs: row.durationMs }),
+    requestedModel: row.requestedModel,
+    cacheWriteTokens: row.cacheWriteTokens,
+    usageStatus: row.usageStatus,
+    usageByModel: row.usageByModel,
     inputTokens: row.inputTokens,
     cachedTokens: row.cachedTokens,
     outputTokens: row.outputTokens,
     costUsd: row.costUsd,
-    ...(row.error !== undefined ? { error: row.error } : {}),
+    ...(!live && row.error !== undefined ? { error: row.error } : {}),
     hasLogFile,
     generation: row.generation,
     ...(row.sessionId !== undefined ? { sessionId: row.sessionId } : {}),
@@ -1179,7 +1199,7 @@ async function resolveInvocationsWithLogs(params: {
       if (hasDirectLog && directLogPath !== undefined) {
         logPathById.set(row.id, directLogPath);
       }
-      mergedById.set(row.id, mapLedgerInvocation(row, hasDirectLog));
+      mergedById.set(row.id, mapLedgerInvocation(row, hasDirectLog, livenessCtx));
     }),
   );
 
@@ -1189,35 +1209,32 @@ async function resolveInvocationsWithLogs(params: {
     const hasLog = await fileExists(logPath);
     if (hasLog) logPathById.set(meta.id, logPath);
     const existing = mergedById.get(meta.id);
-    let effectiveStatus: NodeInvocationDetail['status'];
-    if (existing && existing.status !== 'running') {
-      effectiveStatus = existing.status;
-    } else if (meta.status === 'running') {
-      effectiveStatus = isAgentMetaLive(meta, livenessCtx) ? 'running' : 'cancelled';
-    } else {
-      effectiveStatus = meta.status;
+    if (existing) {
+      // Dispatch metadata may still contain the requested model and pre-settlement counters.
+      mergedById.set(meta.id, { ...existing, hasLogFile: hasLog || existing.hasLogFile });
+      continue;
     }
 
     mergedById.set(meta.id, {
       id: meta.id,
       role: meta.role,
       stage: formatStageTag(meta.stage),
-      ...(meta.taskId !== undefined ? { taskId: meta.taskId } : existing?.taskId !== undefined ? { taskId: existing.taskId } : {}),
-      ...(meta.unitId !== undefined ? { unitId: meta.unitId } : existing?.unitId !== undefined ? { unitId: existing.unitId } : {}),
-      model: meta.model || existing?.model || '',
+      taskId: meta.taskId,
+      unitId: meta.unitId,
+      model: meta.model,
       attempt: meta.attempt,
-      status: effectiveStatus,
-      startedAt: meta.startedAt || existing?.startedAt || '',
-      ...(meta.completedAt ?? existing?.completedAt ? { completedAt: meta.completedAt ?? existing?.completedAt } : {}),
-      ...(meta.durationMs ?? existing?.durationMs !== undefined ? { durationMs: meta.durationMs ?? existing?.durationMs } : {}),
-      inputTokens: meta.inputTokens ?? existing?.inputTokens ?? 0,
-      cachedTokens: meta.cachedTokens ?? existing?.cachedTokens ?? 0,
-      outputTokens: meta.outputTokens ?? existing?.outputTokens ?? 0,
-      costUsd: meta.costUsd ?? existing?.costUsd ?? 0,
-      ...(meta.error ?? existing?.error ? { error: meta.error ?? existing?.error } : {}),
-      hasLogFile: hasLog || Boolean(existing?.hasLogFile),
-      ...(existing?.generation ?? meta.generation !== undefined ? { generation: existing?.generation ?? meta.generation } : {}),
-      ...(existing?.sessionId ?? meta.sessionId !== undefined ? { sessionId: existing?.sessionId ?? meta.sessionId } : {}),
+      status: meta.status === 'running' && !isAgentMetaLive(meta, livenessCtx) ? 'cancelled' : meta.status,
+      startedAt: meta.startedAt,
+      completedAt: meta.completedAt,
+      durationMs: meta.durationMs,
+      inputTokens: meta.inputTokens ?? 0,
+      cachedTokens: meta.cachedTokens ?? 0,
+      outputTokens: meta.outputTokens ?? 0,
+      costUsd: meta.costUsd ?? 0,
+      error: meta.error,
+      hasLogFile: hasLog,
+      generation: meta.generation,
+      sessionId: meta.sessionId,
     });
   }
 
@@ -1309,7 +1326,7 @@ export async function loadNodeDetail(
       );
 
       const allInv = ledger.listInvocations();
-      for (const inv of allInv) allCompletedIds.add(inv.id);
+      for (const inv of allInv) if (!inv.pending) allCompletedIds.add(inv.id);
 
       const genOk = (g: number): boolean => includePrior || currentGeneration === undefined || g === currentGeneration;
 
@@ -1857,7 +1874,7 @@ export async function loadEntityInspection(
         );
         const allInv = ledger.listInvocations();
         for (const inv of allInv) {
-          allCompletedIds.add(inv.id);
+          if (!inv.pending) allCompletedIds.add(inv.id);
           if (inv.id === id) dbRow = inv;
         }
         spans = ledger.listSpans().filter((s) => s.invocationId === id);
@@ -1905,10 +1922,14 @@ export async function loadEntityInspection(
               stage: chosen.stage,
               model: chosen.model,
               attempt: chosen.attempt,
-              durationMs: chosen.durationMs ?? 0,
+              durationMs: chosen.durationMs,
+              usageStatus: chosen.status === 'running' ? 'pending' : chosen.usageStatus ?? 'unknown',
+              requestedModel: chosen.requestedModel,
+              meteredModels: Object.keys(chosen.usageByModel ?? {}),
               costUsd: chosen.costUsd,
               inputTokens: chosen.inputTokens,
               cachedTokens: chosen.cachedTokens,
+              cacheWriteTokens: chosen.cacheWriteTokens,
               outputTokens: chosen.outputTokens,
               ...(chosen.taskId !== undefined ? { taskId: chosen.taskId } : {}),
               ...(chosen.unitId !== undefined ? { unitId: chosen.unitId } : {}),
@@ -2020,7 +2041,7 @@ export async function loadEntityInspection(
         );
         const genOk = (g: number): boolean => includePrior || currentGeneration === undefined || g === currentGeneration;
         const allInv = ledger.listInvocations();
-        for (const inv of allInv) allCompletedIds.add(inv.id);
+        for (const inv of allInv) if (!inv.pending) allCompletedIds.add(inv.id);
         dbInvocations = allInv.filter((inv) => inv.stage === stageNum && genOk(inv.generation));
         gates = ledger
           .listGateResults()
@@ -2119,7 +2140,7 @@ export async function loadEntityInspection(
       session = sessions.find((s) => s.sessionId === id);
 
       const allInv = ledger.listInvocations();
-      for (const inv of allInv) allCompletedIds.add(inv.id);
+      for (const inv of allInv) if (!inv.pending) allCompletedIds.add(inv.id);
 
       const sessionStart = session?.startedAt;
       const sessionEnd = session?.endedAt ?? (session?.exitStatus === 'running' ? undefined : session?.lastHeartbeatAt);
@@ -2230,4 +2251,3 @@ export async function loadEntityInspection(
     ...(session !== undefined ? { session } : {}),
   };
 }
-

@@ -78,6 +78,171 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
+  it('reads telemetry-only ledgers without writing, then migrates without inventing token coverage', async () => {
+    const path = join(await makeTempDir('metering-migration'), 'run.db');
+    const old = new DatabaseSync(path);
+    try {
+      old.exec(`CREATE TABLE invocations (
+        id TEXT PRIMARY KEY, generation INTEGER, stage INTEGER, role TEXT, task_id TEXT,
+        unit_id TEXT, model TEXT, attempt INTEGER, input_tokens INTEGER, cached_tokens INTEGER,
+        output_tokens INTEGER, cost_usd REAL, duration_ms INTEGER, transport_retries INTEGER,
+        status TEXT, error TEXT, session_id TEXT, started_at TEXT, created_at TEXT);
+        INSERT INTO invocations VALUES (
+          'legacy', 0, 3, 'implementer', NULL, NULL, 'old-model', 1, 100, 80, 20, 1, 250, 0,
+          'ok', NULL, 'old-session', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.250Z');`);
+    } finally {
+      old.close();
+    }
+
+    for (const readOnly of [true, false, false, true]) {
+      const ledger = new RunLedger(path, { readOnly });
+      try {
+        expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 120, incompleteInvocations: 1 });
+        const [row] = ledger.listInvocations();
+        expect(row).toMatchObject({ sessionId: 'old-session', startedAt: '2026-01-01T00:00:00.000Z' });
+        expect(row).not.toHaveProperty('usageStatus');
+        expect(row).not.toHaveProperty('cacheWriteTokens');
+        expect(ledger.getCostSummary()).toMatchObject({
+          usageCoverage: { complete: 0, partial: 0, unavailable: 0, unknown: 1 },
+          byModel: { 'old-model': { inputTokens: 100, costUsd: 1 } },
+        });
+      } finally {
+        ledger.close();
+      }
+    }
+  });
+
+  it('resumes a metering-only v1 ledger, preserving the original dispatch timestamp and settled usage', async () => {
+    const path = join(await makeTempDir('metering-v1'), 'run.db');
+    const start = '2026-01-01T00:00:00.000Z';
+    const end = '2026-01-01T00:00:03.000Z';
+    const raw = new DatabaseSync(path);
+    try {
+      raw.exec(`CREATE TABLE invocations (
+        id TEXT PRIMARY KEY, generation INTEGER, stage INTEGER, role TEXT, task_id TEXT,
+        unit_id TEXT, model TEXT, attempt INTEGER, input_tokens INTEGER, cached_tokens INTEGER,
+        output_tokens INTEGER, cost_usd REAL, duration_ms INTEGER, transport_retries INTEGER,
+        status TEXT, error TEXT, created_at TEXT, requested_model TEXT, cache_write_tokens INTEGER,
+        usage_status TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable')),
+        usage_by_model_json TEXT, pending INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status);
+        PRAGMA user_version = 1;
+        INSERT INTO invocations VALUES ('paid', 0, 3, 'implementer', NULL, NULL, 'm', 1, 6, 2, 4, 0.1, 100, 0,
+          'ok', NULL, '${start}', 'm', 1, 'complete', NULL, 0);
+        INSERT INTO invocations VALUES ('lost', 0, 3, 'implementer', NULL, NULL, 'm', 2, 0, 0, 0, 0, 0, 0,
+          'failed', 'interrupted', '${start}', 'm', NULL, 'unavailable', NULL, 1);`);
+    } finally {
+      raw.close();
+    }
+
+    const reader = new RunLedger(path, { readOnly: true });
+    try {
+      expect(reader.getPragma('user_version')).toBe(1);
+      expect(reader.getTokenBudgetUsage()).toEqual({ totalTokens: 10, incompleteInvocations: 1 });
+      expect(reader.listInvocations().find(r => r.id === 'lost')).toMatchObject({ pending: true, startedAt: start });
+    } finally {
+      reader.close();
+    }
+
+    const writer = new RunLedger(path);
+    try {
+      expect(writer.getFailures().unsettledInvocations).toMatchObject([{ id: 'lost' }]);
+      writer.recordInvocation({
+        id: 'lost', generation: 0, stage: 3, role: 'implementer', model: 'm', attempt: 2,
+        inputTokens: 8, cachedTokens: 0, outputTokens: 7, costUsd: 0.2, durationMs: 200,
+        transportRetries: 0, status: 'ok', usageStatus: 'complete', createdAt: end,
+      });
+    } finally {
+      writer.close();
+    }
+
+    const reopened = new RunLedger(path, { readOnly: true });
+    try {
+      expect(reopened.getTokenBudgetUsage()).toEqual({ totalTokens: 25, incompleteInvocations: 0 });
+      expect(reopened.listInvocations()).toMatchObject([
+        { id: 'paid', cacheWriteTokens: 1, costUsd: 0.1, usageStatus: 'complete' },
+        { id: 'lost', startedAt: start, createdAt: end, costUsd: 0.2, usageStatus: 'complete' },
+      ]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('settles an interrupted receipt exactly once and attributes mixed models without inflating budget or spend', async () => {
+    const path = join(await makeTempDir('metering-settlement'), 'run.db');
+    const draft = {
+      id: 'dispatch', generation: 0, stage: 3, role: 'implementer', attempt: 1, model: 'requested',
+      inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0,
+      transportRetries: 0, status: 'failed', error: 'Process interrupted before usage was settled',
+    } as const;
+    const start = '2026-01-01T00:00:00.000Z';
+    const end = '2026-01-01T00:00:05.000Z';
+    const dispatch = { ...draft, startedAt: start, createdAt: start, sessionId: 'original' };
+    const launch = new RunLedger(path);
+    try {
+      launch.initRun({ runId: 'mixed', planHash: 'plan', activeCommit: '1'.repeat(40) });
+      expect(launch.getTokenBudgetUsage()).toEqual({ totalTokens: 0, incompleteInvocations: 0 });
+      launch.beginInvocation(dispatch);
+      expect(() => launch.beginInvocation(dispatch)).toThrow();
+    } finally {
+      launch.close();
+    }
+    const ledger = new RunLedger(path);
+    try {
+      expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 0, incompleteInvocations: 1 });
+      expect(ledger.listInvocations()).toMatchObject([{
+        pending: true, usageStatus: 'unavailable', status: 'failed', error: draft.error, startedAt: start, sessionId: 'original',
+      }]);
+      const failures = ledger.getFailures();
+      expect(failures.failedInvocations).toEqual([]);
+      expect(failures.unsettledInvocations).toMatchObject([{ id: draft.id, status: 'unsettled', usageStatus: 'unavailable' }]);
+      expect(failures.unsettledInvocations[0]).not.toHaveProperty('error');
+
+      const usageByModel = {
+        small: { input: 20, output: 5, cachedInput: 3, cacheWriteInput: 4, costUsd: 0.125 },
+        large: { input: 40, output: 10, cachedInput: 6, cacheWriteInput: 9, costUsd: 0.25 },
+      };
+      const final = {
+        ...draft, requestedModel: draft.model, model: 'small', inputTokens: 60, cachedTokens: 9,
+        cacheWriteTokens: 13, outputTokens: 15, costUsd: 0.375, durationMs: 125,
+        status: 'ok', error: undefined, usageStatus: 'complete', usageByModel, createdAt: end,
+      } as const;
+      expect(() => ledger.recordInvocation({ ...final, generation: 1 })).toThrow();
+      ledger.recordInvocation(final);
+      expect(() => ledger.recordInvocation(final)).toThrow();
+      expect(() => ledger.beginInvocation(draft)).toThrow();
+      const [row] = ledger.listInvocations();
+      expect(row).toMatchObject({
+        requestedModel: 'requested', model: 'small', usageByModel, startedAt: start, createdAt: end, sessionId: 'original',
+      });
+      expect(row).not.toHaveProperty('pending');
+      expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 75, incompleteInvocations: 0 });
+
+      ledger.bumpGeneration('2'.repeat(40), 'rewind');
+      ledger.beginInvocation({ ...draft, id: 'lost', generation: 1 });
+      ledger.recordInvocation({ ...draft, id: 'partial', generation: 1, usageStatus: 'partial', inputTokens: 19 });
+      expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 94, incompleteInvocations: 2 });
+      expect(ledger.getFailures(0).unsettledInvocations).toEqual([]);
+      expect(ledger.getFailures(1)).toMatchObject({
+        unsettledInvocations: [{ id: 'lost', status: 'unsettled' }],
+        failedInvocations: [{ id: 'partial', status: 'failed' }],
+      });
+      expect(ledger.getCostSummary()).toMatchObject({
+        invocations: 3, inputTokens: 79, outputTokens: 15, cachedTokens: 9, cacheWriteTokens: 13, costUsd: 0.375,
+        usageCoverage: { complete: 1, partial: 1, unavailable: 1, unknown: 0 },
+        byModel: {
+          small: { invocations: 1, inputTokens: 20, outputTokens: 5, cacheWriteTokens: 4, costUsd: 0.125 },
+          large: { invocations: 1, inputTokens: 40, outputTokens: 10, cacheWriteTokens: 9, costUsd: 0.25 },
+          requested: { invocations: 2, inputTokens: 19, costUsd: 0 },
+        },
+        byRole: { implementer: { invocations: 3, costUsd: 0.375 } },
+        byStage: { 3: { invocations: 3, durationMs: 125 } },
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('opens with WAL, FULL sync, foreign_keys, busy_timeout and persists across reopen', async () => {
     const dir = await makeTempDir('wal');
     const dbPath = join(dir, 'run.db');

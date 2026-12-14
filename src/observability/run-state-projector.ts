@@ -20,11 +20,15 @@ import type { FrozenPlan, ObligationRecord, SafePointRecord } from '../spec/cont
 import { fileExists, readJson } from '../util/fs.js';
 import {
   RunLedger,
+  summarizeInvocationCosts,
   type ActivitySpanRow,
   type AttemptRow,
+  type CostBreakdown,
+  type CostSummary,
   type FlowSnapshotRow,
   type GateResultRow,
   type InvocationLedgerRow,
+  type InvocationMetering,
   type MergeMetricsSnapshot,
   type RunMetaRow,
   type RunSessionRow,
@@ -41,6 +45,7 @@ import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
+  isPendingDispatchLive,
   parseStageNumber,
   readRecentAgentMetaFiles,
   type AgentMetaFileEntry,
@@ -59,6 +64,7 @@ import type {
   UnitProgressEntry,
   UnitProgressStatus,
 } from './progress.js';
+import { normalizeSnapshotMetering } from './progress.js';
 import { STAGE4_LABEL, loadStage4Progress } from './stage4-progress.js';
 
 const PAUSE_GAP_THRESHOLD_MS = 20 * 60 * 1000;
@@ -102,6 +108,8 @@ const CONTAINER_SPAN_KINDS = new Set(['stage', 'unit', 'stage4-round']);
 
 export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly fallbackProjectName?: string;
+  /** Embedded reporters must never be enriched from stale files or a different run. */
+  readonly expectedLedgerRunId?: string;
   readonly maxStage4Rounds?: number;
   readonly embeddedRunStatus?: RunProcessStatus;
   readonly now?: () => number;
@@ -143,14 +151,8 @@ export interface TimelineUnitRow {
   readonly spans: readonly TimelineSpanEntry[];
 }
 
-export interface TimelineBreakdownEntry {
+export interface TimelineBreakdownEntry extends CostBreakdown {
   readonly key: string;
-  readonly invocations: number;
-  readonly durationMs: number;
-  readonly costUsd: number;
-  readonly inputTokens: number;
-  readonly cachedTokens: number;
-  readonly outputTokens: number;
 }
 
 export interface TimelinePayload {
@@ -170,7 +172,7 @@ export interface TimelinePayload {
   readonly breakdownByStage: readonly TimelineBreakdownEntry[];
 }
 
-export interface HistoryInvocationItem {
+export interface HistoryInvocationItem extends InvocationMetering {
   readonly id: string;
   readonly generation: number;
   readonly sessionId?: string;
@@ -183,7 +185,7 @@ export interface HistoryInvocationItem {
   readonly status: string;
   readonly startedAt: string;
   readonly createdAt: string;
-  readonly durationMs: number;
+  readonly durationMs?: number;
   readonly inputTokens: number;
   readonly cachedTokens: number;
   readonly outputTokens: number;
@@ -256,6 +258,7 @@ interface LedgerDataset {
   readonly attempts: readonly AttemptRow[];
   readonly safePoints: readonly SafePointRecord[];
   readonly invocations: readonly InvocationLedgerRow[];
+  readonly cost: CostSummary;
   readonly gates: readonly GateResultRow[];
   readonly obligations: readonly ObligationRecord[];
   readonly sessions: readonly RunSessionRow[];
@@ -334,13 +337,15 @@ function readLedgerDataset(dbPath: string): LedgerDataset | undefined {
     ledger = new RunLedger(dbPath, { readOnly: true });
     const meta = ledger.getRunMeta();
     if (!meta) return undefined;
+    const invocations = ledger.listInvocations();
     return {
       meta,
       units: ledger.listUnits(),
       tasks: ledger.listTasks(),
       attempts: ledger.listAttempts(),
       safePoints: ledger.listSafePoints(),
-      invocations: ledger.listInvocations(),
+      invocations,
+      cost: summarizeInvocationCosts(invocations),
       gates: ledger.listGateResults(),
       obligations: ledger.listObligations(),
       sessions: ledger.listSessions(),
@@ -739,6 +744,7 @@ async function projectActiveAgents(params: {
   readonly spans: readonly ActivitySpanRow[];
   readonly recentMeta: readonly AgentMetaFileEntry[];
   readonly completedIds: ReadonlySet<string>;
+  readonly livePending?: readonly InvocationLedgerRow[];
   readonly nowMs: number;
   readonly localHostname: string;
   readonly checkPidAlive: (pid: number) => boolean;
@@ -766,6 +772,7 @@ async function projectActiveAgents(params: {
     (s) =>
       s.status === 'running'
       && s.generation === currentGeneration
+      && !(s.invocationId && completedIds.has(s.invocationId))
       && (!activeSession || !s.sessionId || s.sessionId === activeSession.sessionId),
   );
 
@@ -822,7 +829,19 @@ async function projectActiveAgents(params: {
     });
   }
 
-  // 2. Add live leaf `activity_spans` not already represented by a `.meta.json`
+  // Dispatch is durable before subprocess metadata/logs are created.
+  for (const inv of params.livePending ?? []) {
+    if (byKey.has(inv.id)) continue;
+    const startedAt = inv.startedAt ?? inv.createdAt;
+    byKey.set(inv.id, {
+      id: inv.id, stage: inv.stage, role: inv.role, model: inv.model, attempt: inv.attempt,
+      unitId: inv.unitId, taskId: inv.taskId, sessionId: inv.sessionId, startedAt,
+      elapsedMs: Math.max(0, nowMs - Date.parse(startedAt)),
+      label: formatActiveAgentLabel(inv), hasLogFile: false,
+    });
+  }
+
+  // Add live leaf `activity_spans` not already represented by a dispatch.
   for (const span of liveSpans) {
     if (CONTAINER_SPAN_KINDS.has(span.kind)) continue;
     if (span.invocationId && byKey.has(span.invocationId)) continue;
@@ -1855,6 +1874,7 @@ export function buildPlanPreviewSnapshot(
     effectiveParallelWidth: planObj.effectiveParallelWidth ?? 0,
     serializationRatio: planObj.serializationRatio ?? 0,
     invocations: 0,
+    ...normalizeSnapshotMetering({ invocations: 0 }),
     inputTokens: 0,
     cachedTokens: 0,
     outputTokens: 0,
@@ -1914,6 +1934,9 @@ async function projectRunStateInternal(
   ]);
 
   const dataset = (await fileExists(dbPath)) ? readLedgerDataset(dbPath) : undefined;
+  if (options.expectedLedgerRunId !== undefined && dataset?.meta.runId !== options.expectedLedgerRunId) {
+    return { lock, nowMs };
+  }
 
   if (dataset) {
     const { meta } = dataset;
@@ -1935,7 +1958,12 @@ async function projectRunStateInternal(
       checkPidAlive,
     });
 
-    const completedIds = new Set(dataset.invocations.map((i) => i.id));
+    const livePending = dataset.invocations.filter((inv) => inv.pending && inv.generation === currentGeneration
+      && lock.state === 'active' && isPendingDispatchLive(
+        inv.startedAt ?? inv.createdAt, inv.sessionId, sessionProj.activeSession?.sessionId, lock.metadata.acquiredAt,
+      ));
+    const pendingIds = new Set(livePending.map((inv) => inv.id));
+    const completedIds = new Set(dataset.invocations.filter((i) => !pendingIds.has(i.id)).map((i) => i.id));
     const { activeAgents: rawActiveAgents, liveSpans } = await projectActiveAgents({
       lock,
       currentGeneration,
@@ -1943,6 +1971,7 @@ async function projectRunStateInternal(
       spans: dataset.spans,
       recentMeta,
       completedIds,
+      livePending,
       nowMs,
       localHostname,
       checkPidAlive,
@@ -2278,12 +2307,9 @@ async function projectRunStateInternal(
       nowMs,
     });
 
-    const totalComputeMs = dataset.invocations.reduce((s, i) => s + Math.max(0, i.durationMs), 0);
+    const { inputTokens, cachedTokens, outputTokens, durationMs: totalComputeMs } = dataset.cost;
     const totalGateMs = dataset.gates.reduce((s, g) => s + Math.max(0, g.durationMs), 0);
-    const inputTokens = dataset.invocations.reduce((s, i) => s + i.inputTokens, 0);
-    const cachedTokens = dataset.invocations.reduce((s, i) => s + i.cachedTokens, 0);
-    const outputTokens = dataset.invocations.reduce((s, i) => s + i.outputTokens, 0);
-    const costUsd = roundNum(dataset.invocations.reduce((s, i) => s + i.costUsd, 0), 6);
+    const costUsd = roundNum(dataset.cost.costUsd, 6);
     const cacheHitRate = inputTokens > 0 ? roundNum(cachedTokens / inputTokens, 4) : 0;
 
     const hasSessionMerge =
@@ -2348,7 +2374,10 @@ async function projectRunStateInternal(
         unitsProvisional,
         effectiveParallelWidth: plan?.effectiveParallelWidth ?? progressJson?.effectiveParallelWidth ?? 0,
         serializationRatio: plan?.serializationRatio ?? progressJson?.serializationRatio ?? 0,
-        invocations: dataset.invocations.length,
+        invocations: dataset.cost.invocations,
+        cacheWriteTokens: dataset.cost.cacheWriteTokens,
+        usageCoverage: dataset.cost.usageCoverage,
+        costBasis: dataset.cost.costBasis,
         inputTokens,
         cachedTokens,
         outputTokens,
@@ -2510,6 +2539,7 @@ async function projectRunStateInternal(
     return {
       snapshot: {
         ...progressJson,
+        ...normalizeSnapshotMetering(progressJson),
         runStatus: liveness.runStatus,
         ...(liveness.runStatusReason !== undefined ? { runStatusReason: liveness.runStatusReason } : {}),
         ...(liveness.runPid !== undefined ? { runPid: liveness.runPid } : {}),
@@ -2634,6 +2664,7 @@ async function projectRunStateInternal(
         effectiveParallelWidth: 0,
         serializationRatio: 0,
         invocations: 0,
+        ...normalizeSnapshotMetering({ invocations: 0 }),
         inputTokens: 0,
         cachedTokens: 0,
         outputTokens: 0,
@@ -2655,40 +2686,15 @@ async function projectRunStateInternal(
 }
 
 function buildBreakdown(
-  invocations: readonly InvocationLedgerRow[],
-  keyFn: (inv: InvocationLedgerRow) => string,
+  buckets: Readonly<Record<string, CostBreakdown>>,
+  prefix = '',
 ): readonly TimelineBreakdownEntry[] {
-  const map = new Map<
-    string,
-    { invocations: number; durationMs: number; costUsd: number; inputTokens: number; cachedTokens: number; outputTokens: number }
-  >();
-  for (const inv of invocations) {
-    const key = keyFn(inv) || 'unknown';
-    const b = map.get(key) ?? {
-      invocations: 0,
-      durationMs: 0,
-      costUsd: 0,
-      inputTokens: 0,
-      cachedTokens: 0,
-      outputTokens: 0,
-    };
-    b.invocations += 1;
-    b.durationMs += Math.max(0, inv.durationMs);
-    b.costUsd += Math.max(0, inv.costUsd);
-    b.inputTokens += inv.inputTokens;
-    b.cachedTokens += inv.cachedTokens;
-    b.outputTokens += inv.outputTokens;
-    map.set(key, b);
-  }
-  return [...map.entries()]
+  return Object.entries(buckets)
     .map(([key, b]) => ({
-      key,
-      invocations: b.invocations,
+      ...b,
+      key: `${prefix}${key}`,
       durationMs: Math.round(b.durationMs),
       costUsd: roundNum(b.costUsd, 6),
-      inputTokens: b.inputTokens,
-      cachedTokens: b.cachedTokens,
-      outputTokens: b.outputTokens,
     }))
     .sort((a, b) => b.costUsd - a.costUsd || b.durationMs - a.durationMs || a.key.localeCompare(b.key));
 }
@@ -2724,6 +2730,7 @@ export async function loadTimelinePayload(
 
   const lockActive = lock.state === 'active';
   const currentGeneration = dataset.meta.generation;
+  const activeIds = new Set(snapshot?.activeAgents?.map((a) => a.id));
 
   const units: TimelineUnitRow[] = (snapshot?.units ?? []).map((u) => {
     const tel = snapshot?.unitTelemetry?.[u.unitId];
@@ -2765,9 +2772,9 @@ export async function loadTimelinePayload(
           invocationId: inv.id,
           ...(inv.sessionId !== undefined ? { sessionId: inv.sessionId } : {}),
           generation: inv.generation,
-          status: inv.status,
+          status: inv.pending ? activeIds.has(inv.id) ? 'running' : 'unsettled' : inv.status,
           startedAt,
-          endedAt: inv.createdAt,
+          ...(!inv.pending ? { endedAt: inv.createdAt } : {}),
           durationMs: Math.max(0, inv.durationMs),
         });
       }
@@ -2798,9 +2805,9 @@ export async function loadTimelinePayload(
     pauseGaps: sessionProj.pauseGaps,
     stages: snapshot?.stages ?? [],
     units,
-    breakdownByRole: buildBreakdown(dataset.invocations, (i) => i.role),
-    breakdownByModel: buildBreakdown(dataset.invocations, (i) => i.model),
-    breakdownByStage: buildBreakdown(dataset.invocations, (i) => `Stage ${i.stage}`),
+    breakdownByRole: buildBreakdown(dataset.cost.byRole),
+    breakdownByModel: buildBreakdown(dataset.cost.byModel),
+    breakdownByStage: buildBreakdown(dataset.cost.byStage, 'Stage '),
   };
 }
 
@@ -2836,6 +2843,7 @@ export async function loadHistoryPayload(
     (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
   );
 
+  const activeIds = new Set(snapshot?.activeAgents?.map((a) => a.id));
   const invocations: HistoryInvocationItem[] = await Promise.all(
     sortedInvs.map(async (inv): Promise<HistoryInvocationItem> => {
       const hasLogFile = await fileExists(join(agentsDir, `${inv.id}.log`));
@@ -2850,15 +2858,19 @@ export async function loadHistoryPayload(
         ...(inv.taskId !== undefined ? { taskId: inv.taskId } : {}),
         model: inv.model,
         attempt: inv.attempt,
-        status: inv.status,
+        status: inv.pending ? activeIds.has(inv.id) ? 'running' : 'unsettled' : inv.status,
         startedAt,
         createdAt: inv.createdAt,
-        durationMs: Math.max(0, inv.durationMs),
+        ...(inv.pending ? { pending: true } : { durationMs: Math.max(0, inv.durationMs) }),
+        requestedModel: inv.requestedModel,
+        usageStatus: inv.usageStatus,
+        usageByModel: inv.usageByModel,
+        cacheWriteTokens: inv.cacheWriteTokens,
         inputTokens: inv.inputTokens,
         cachedTokens: inv.cachedTokens,
         outputTokens: inv.outputTokens,
         costUsd: inv.costUsd,
-        ...(inv.error !== undefined ? { error: inv.error } : {}),
+        ...(!inv.pending && inv.error !== undefined ? { error: inv.error } : {}),
         hasLogFile,
       };
     }),
@@ -2910,7 +2922,7 @@ export async function loadHistoryPayload(
     }
   }
   for (const inv of dataset.invocations) {
-    if (inv.status === 'failed' || inv.status === 'cancelled') {
+    if (!inv.pending && (inv.status === 'failed' || inv.status === 'cancelled')) {
       failures.push({
         kind: 'invocation',
         id: inv.id,

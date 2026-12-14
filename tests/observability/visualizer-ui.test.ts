@@ -104,6 +104,8 @@ function makeRichSnapshot(): ProgressSnapshot {
     unitsCertified: 1,
     unitsProvisional: 0,
     invocations: 35,
+    usageCoverage: { complete: 32, partial: 1, unavailable: 2, unknown: 0 },
+    cacheWriteTokens: 1234,
     cacheHitRate: 0.94,
     costUsd: 21.25,
     units: [
@@ -204,6 +206,10 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(html).toContain('Agent compute 12h 30m');
     expect(html).toContain('Gates 20m');
     expect(html).toContain('$21.25');
+    expect(html).toContain('>Estimated cost<');
+    expect(html).toContain('32/35 calls fully metered');
+    expect(html).toContain('32 complete, 1 partial, 2 unavailable, 0 unknown');
+    expect(html).toContain('1,234 cache writes');
     expect(html).toContain('1 / 8');
 
     // Stage rail durations & costs
@@ -252,7 +258,7 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(js).toContain('restoreDetailsState');
     expect(js).toContain('startFallbackPolling');
     expect(js).toContain('stopFallbackPolling');
-    expect(js).toContain('<option value="cancelled"');
+    expect(js).toContain("['ok', 'failed', 'running', 'unsettled', 'cancelled']");
     expect(js).toContain("esc(kindTag[it.kind] || it.kind)");
     expect(js).toContain("? 'Collapse' : 'Expand'");
     expect(js).toContain("sp.name === 'final' && sp.activeLine !== false");
@@ -337,6 +343,9 @@ describe('observability/visualizer-ui modular renderer', () => {
             findingCount: 5,
             gates: [],
             sessionIndex: 1,
+            resolver: {
+              id: 'interrupted', role: 'resolver', attempt: 1, status: 'unsettled', createdAt: '2026-12-14T15:00:00.000Z',
+            },
           },
           {
             round: 2,
@@ -392,6 +401,9 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(html).toContain('Finalization &amp; Audit Invocations (3)');
     expect(html).toContain('data-open-output="inv-aud-1"');
     expect(html).toContain('R3/6 · 51m · $3.01');
+    expect(html).toContain('Stage 4 estimate: $3.01');
+    expect(html).toContain('>Unsettled</span>');
+    expect(html).toContain('No final invocation receipt</span>');
   });
 
   it('guards final safe-point completion with activeLine !== false and emits exact SVG patching classes', async () => {
