@@ -4537,10 +4537,17 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/blocked on deterministic gate failure/);
     expect(run1ResolverCalls).toBe(1);
     expect(run1LintSawPartialFix).toBe(true);
+    const snapAfterFail = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
+      units: Array<{ unitId: string; status: string }>;
+    };
+    expect(snapAfterFail.units.find((u) => u.unitId === 'core')?.status).toBe('failed');
 
     // Run 2 (resume): MUST hydrate the persisted partial fix (LINT_A_FIXED) from unit-wip,
-    // fix LINT_B in 1 resolver round, and certify `core` without redoing LINT_A!
+    // reset unit status from failed/blocked to in-progress in both progress.json and run.db
+    // even though all tasks are skipped, fix LINT_B in 1 resolver round, and certify `core`!
     let run2ResolverSawPersistedPartialFix = false;
+    let run2UnitStatusDuringGateInProgressJson: string | undefined;
+    let run2UnitStatusDuringGateInLedger: string | undefined;
     const rt2 = new AamfRuntime(spec, {
       runId: 'run-phase3a-partial',
       backend: new MockAdapter(),
@@ -4548,6 +4555,16 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       sandbox: createMockSandbox(
         async (req) => {
           if (req.role === 'resolver') {
+            const snap = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
+              units: Array<{ unitId: string; status: string }>;
+            };
+            run2UnitStatusDuringGateInProgressJson = snap.units.find((u) => u.unitId === 'core')?.status;
+            const l = new RunLedger(join(stateDir, 'run.db'));
+            try {
+              run2UnitStatusDuringGateInLedger = l.getUnit('core')?.status;
+            } finally {
+              l.close();
+            }
             const cur = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
             run2ResolverSawPersistedPartialFix = cur.includes('LINT_A_FIXED') && cur.includes('LINT_B');
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', cur.replace('LINT_B', 'LINT_B_FIXED'));
@@ -4579,6 +4596,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const resumed = await rt2.resume({ until: 'unit:core' });
     expect(resumed.status).toBe('completed');
     expect(run2ResolverSawPersistedPartialFix).toBe(true);
+    expect(run2UnitStatusDuringGateInProgressJson).toBe('in-progress');
+    expect(run2UnitStatusDuringGateInLedger).toBe('in-progress');
     expect(resumed.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
   });
 });

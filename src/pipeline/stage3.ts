@@ -3504,6 +3504,17 @@ async function executeUnitBranch(
   ctx.logger.info(
     `Stage 3 starting unit "${unit.id}" in ${modeDecision.mode} mode (${unitTasks.length} task(s), ~${modeDecision.totalEstimatedLines} lines, maxWidth=${modeDecision.maxParallelWidth})`,
   );
+  const existingUnitRow = ctx.ledger.getUnit(unit.id);
+  ctx.ledger.upsertUnit(generation, {
+    unitId: unit.id,
+    packageName: existingUnitRow?.packageName ?? unit.packageName,
+    targetPath: unit.targetPath,
+    status: 'in-progress',
+    ...(existingUnitRow?.unitVersion ? { unitVersion: existingUnitRow.unitVersion } : {}),
+    ...(existingUnitRow?.unitCommit ? { unitCommit: existingUnitRow.unitCommit } : {}),
+  });
+  ctx.progress.onUnitStarted(unit.id);
+  await ctx.progress.writeSnapshot(ctx.stateDir);
 
   // Hydrate durable Git-only WIP checkpoint for this generation if present and valid.
   // Preserve `rawWip.state.mode` when resuming an in-progress unit so runtime mode-heuristic

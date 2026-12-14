@@ -241,7 +241,9 @@ export class ProgressReporter {
             ? 'certified'
             : unit.status === 'blocked' || unit.status === 'failed'
               ? 'failed'
-              : 'pending';
+              : unit.status === 'in-progress' || unit.status === 'running'
+                ? 'in-progress'
+                : 'pending';
       this.unitStatuses.set(unit.unitId, status);
     }
 
@@ -419,7 +421,8 @@ export class ProgressReporter {
       ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
       status: 'running',
     });
-    if (this.unitStatuses.get(unitId) === 'pending') {
+    const unitStatus = this.unitStatuses.get(unitId);
+    if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
       this.unitStatuses.set(unitId, 'in-progress');
     }
     this.activeWorkers += 1;
@@ -460,6 +463,14 @@ export class ProgressReporter {
       lastError: reason,
     });
     this.emit();
+  }
+
+  onUnitStarted(unitId: string): void {
+    const prev = this.unitStatuses.get(unitId);
+    if (prev !== 'certified' && prev !== 'provisional') {
+      this.unitStatuses.set(unitId, 'in-progress');
+      this.emit();
+    }
   }
 
   onUnitCertified(unitId: string, status: 'certified' | 'provisional' = 'certified'): void {
