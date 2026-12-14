@@ -1397,6 +1397,58 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(libUnchanged).toBe(libAfterWiring);
   });
 
+  it('syncRustModuleTree respects #[path = "..."] and include!("...") without adding duplicate pub mod declarations', async () => {
+    const root = await makeTempDir('rust-explicit-path-and-include');
+    await writeTargetFile(
+      root,
+      'crates/compiler/Cargo.toml',
+      '[package]\nname = "compiler"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    await writeTargetFile(
+      root,
+      'crates/compiler/src/lib.rs',
+      [
+        'pub mod actions;',
+        '#[cfg(test)]',
+        'mod dispatch_tests;',
+        'mod nested {',
+        '    #[path = "custom_leaf.rs"]',
+        '    mod leaf;',
+        '}',
+        '// #[path = "real_unwired.rs"] mod commented_out;',
+        'pub const DOC: &str = "#[path = \\"real_unwired.rs\\"] mod in_string;";',
+        '#[path = "aliased_dir/mod.rs"]',
+        'pub mod aliased;',
+        '',
+      ].join('\n'),
+    );
+    await writeTargetFile(
+      root,
+      'crates/compiler/src/dispatch_tests.rs',
+      '#[path = "actions/parity_tests.rs"]\nmod action_parity;\ninclude!("included_helper.rs");\n',
+    );
+    await writeTargetFile(root, 'crates/compiler/src/actions/mod.rs', 'pub fn run() {}\n');
+    await writeTargetFile(root, 'crates/compiler/src/actions/parity_tests.rs', '#[test] fn parity() {}\n');
+    await writeTargetFile(root, 'crates/compiler/src/included_helper.rs', 'fn helper() {}\n');
+    await writeTargetFile(root, 'crates/compiler/src/nested/custom_leaf.rs', 'pub fn leaf() {}\n');
+    await writeTargetFile(root, 'crates/compiler/src/aliased_dir/mod.rs', 'pub mod child;\n');
+    await writeTargetFile(root, 'crates/compiler/src/aliased_dir/child.rs', 'pub fn child() {}\n');
+    await writeTargetFile(root, 'crates/compiler/src/real_unwired.rs', 'pub fn unwired() {}\n');
+
+    const res = await syncRustModuleTree(root);
+    // Only `real_unwired.rs` should be added to `lib.rs` (commented/stringified #[path] must not hide it).
+    expect(res.declarationsAdded).toBe(1);
+
+    const actionsMod = await readFile(join(root, 'crates/compiler/src/actions/mod.rs'), 'utf-8');
+    expect(actionsMod).not.toContain('parity_tests');
+
+    const libRs = await readFile(join(root, 'crates/compiler/src/lib.rs'), 'utf-8');
+    expect(libRs).toContain('pub mod real_unwired;');
+    expect(libRs).not.toContain('pub mod included_helper;');
+    expect(libRs).not.toContain('pub mod aliased_dir;');
+    expect(libRs).not.toContain('pub mod nested;');
+  });
+
   it('API evolution restores auto-generated Cargo.lock during both maintainer and co-evolution paths', async () => {
     const root = await makeTempDir('api-evo-cargo-lock');
     const sourceDir = join(root, 'source');

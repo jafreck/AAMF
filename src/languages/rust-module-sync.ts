@@ -116,6 +116,314 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function skipRustWhitespaceAndComments(source: string, start: number): number {
+  let i = start;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (source[i] === '/' && source[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (source[i] === '*' && source[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readRustStringLiteral(
+  source: string,
+  start: number,
+): { readonly value: string; readonly nextIndex: number } | undefined {
+  const len = source.length;
+  if (start >= len) return undefined;
+
+  // Standard string literal: "..."
+  if (source[start] === '"') {
+    let i = start + 1;
+    let value = '';
+    while (i < len && source[i] !== '"') {
+      if (source[i] === '\\' && i + 1 < len) {
+        const esc = source[i + 1]!;
+        if (esc === 'n') value += '\n';
+        else if (esc === 'r') value += '\r';
+        else if (esc === 't') value += '\t';
+        else value += esc;
+        i += 2;
+      } else {
+        value += source[i]!;
+        i++;
+      }
+    }
+    if (i >= len) return undefined;
+    return { value, nextIndex: i + 1 };
+  }
+
+  // Raw string literal: r"..." or r#"..."#
+  if (source[start] === 'r') {
+    let i = start + 1;
+    let hashes = 0;
+    while (i < len && source[i] === '#') {
+      hashes++;
+      i++;
+    }
+    if (source[i] !== '"') return undefined;
+    i++;
+    const closeSeq = `"${'#'.repeat(hashes)}`;
+    const closeIdx = source.indexOf(closeSeq, i);
+    if (closeIdx === -1) return undefined;
+    return { value: source.slice(i, closeIdx), nextIndex: closeIdx + closeSeq.length };
+  }
+
+  return undefined;
+}
+
+function readRustIdent(
+  source: string,
+  start: number,
+): { readonly ident: string; readonly nextIndex: number } | undefined {
+  const len = source.length;
+  let i = start;
+  if (source.startsWith('r#', i)) i += 2;
+  const identStart = i;
+  if (i >= len || !/[A-Za-z_]/.test(source[i]!)) return undefined;
+  i++;
+  while (i < len && /[A-Za-z0-9_]/.test(source[i]!)) i++;
+  return { ident: source.slice(identStart, i), nextIndex: i };
+}
+
+/**
+ * Extract absolute paths of `.rs` files explicitly wired by `filePath` via
+ * `#[path = "..."]` / `#[cfg_attr(..., path = "...")]` attributes or
+ * `include!("...")` macros, ignoring occurrences inside comments or strings.
+ */
+function extractRustExplicitFileRefs(filePath: string, source: string): string[] {
+  const refs: string[] = [];
+  const fileDir = dirname(filePath);
+  const len = source.length;
+  let i = 0;
+  let braceDepth = 0;
+  // Stack of active inline `mod <name> { ... }` blocks and their directory segments.
+  const inlineModStack: Array<{ readonly depth: number; readonly dirSegment: string }> = [];
+  let pendingPathAttr: string | undefined;
+
+  const currentModBaseDir = (): string =>
+    inlineModStack.length > 0
+      ? resolve(fileDir, ...inlineModStack.map((entry) => entry.dirSegment))
+      : fileDir;
+
+  while (i < len) {
+    const ch = source[i]!;
+    const next = i + 1 < len ? source[i + 1]! : '';
+
+    // Comments
+    if (ch === '/' && (next === '/' || next === '*')) {
+      i = skipRustWhitespaceAndComments(source, i);
+      continue;
+    }
+
+    // String / byte-string / raw-string literals (skip so embedded code never false-positives)
+    if (ch === '"') {
+      const lit = readRustStringLiteral(source, i);
+      i = lit ? lit.nextIndex : len;
+      continue;
+    }
+    if (ch === 'b' && (next === '"' || next === 'r')) {
+      const lit = readRustStringLiteral(source, i + 1);
+      if (lit) {
+        i = lit.nextIndex;
+        continue;
+      }
+    }
+    if (ch === 'r' && (next === '"' || next === '#')) {
+      const lit = readRustStringLiteral(source, i);
+      if (lit) {
+        i = lit.nextIndex;
+        continue;
+      }
+    }
+
+    // Outer attributes: `#[path = "..."]` or `#[cfg_attr(..., path = "...")]`
+    if (ch === '#' && next !== '!') {
+      const openBracket = skipRustWhitespaceAndComments(source, i + 1);
+      if (source[openBracket] === '[') {
+        let j = openBracket + 1;
+        let bracketDepth = 1;
+        let attrPath: string | undefined;
+        while (j < len && bracketDepth > 0) {
+          const ac = source[j]!;
+          const an = j + 1 < len ? source[j + 1]! : '';
+          if (ac === '/' && (an === '/' || an === '*')) {
+            j = skipRustWhitespaceAndComments(source, j);
+            continue;
+          }
+          if (ac === '"') {
+            const lit = readRustStringLiteral(source, j);
+            j = lit ? lit.nextIndex : len;
+            continue;
+          }
+          if (ac === 'r' && (an === '"' || an === '#')) {
+            const lit = readRustStringLiteral(source, j);
+            if (lit) {
+              j = lit.nextIndex;
+              continue;
+            }
+          }
+          if (ac === '[') {
+            bracketDepth++;
+            j++;
+            continue;
+          }
+          if (ac === ']') {
+            bracketDepth--;
+            j++;
+            continue;
+          }
+          if (/[A-Za-z_]/.test(ac)) {
+            const word = readRustIdent(source, j);
+            if (word) {
+              j = word.nextIndex;
+              if (word.ident === 'path') {
+                const eqPos = skipRustWhitespaceAndComments(source, j);
+                if (source[eqPos] === '=') {
+                  const strPos = skipRustWhitespaceAndComments(source, eqPos + 1);
+                  const lit = readRustStringLiteral(source, strPos);
+                  if (lit) {
+                    attrPath = lit.value;
+                    j = lit.nextIndex;
+                  }
+                }
+              }
+              continue;
+            }
+          }
+          j++;
+        }
+        if (attrPath !== undefined) {
+          pendingPathAttr = attrPath;
+          if (attrPath.endsWith('.rs')) {
+            refs.push(resolve(currentModBaseDir(), attrPath));
+          }
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    // Identifiers: track `include!("...")` and inline `mod <ident> { ... }`
+    if (/[A-Za-z_]/.test(ch)) {
+      const word = readRustIdent(source, i);
+      if (word) {
+        i = word.nextIndex;
+        if (word.ident === 'include') {
+          const bangPos = skipRustWhitespaceAndComments(source, i);
+          if (source[bangPos] === '!') {
+            const openPos = skipRustWhitespaceAndComments(source, bangPos + 1);
+            const delim = source[openPos];
+            if (delim === '(' || delim === '[' || delim === '{') {
+              const strPos = skipRustWhitespaceAndComments(source, openPos + 1);
+              const lit = readRustStringLiteral(source, strPos);
+              if (lit) {
+                refs.push(resolve(fileDir, lit.value));
+                i = lit.nextIndex;
+                continue;
+              }
+            }
+          }
+        } else if (word.ident === 'mod') {
+          const namePos = skipRustWhitespaceAndComments(source, i);
+          const modName = readRustIdent(source, namePos);
+          if (modName) {
+            const afterName = skipRustWhitespaceAndComments(source, modName.nextIndex);
+            const attr = pendingPathAttr;
+            pendingPathAttr = undefined;
+            if (source[afterName] === '{') {
+              braceDepth++;
+              inlineModStack.push({
+                depth: braceDepth,
+                dirSegment: attr ?? modName.ident,
+              });
+              i = afterName + 1;
+              continue;
+            }
+            if (source[afterName] === ';') {
+              if (attr !== undefined) {
+                refs.push(resolve(currentModBaseDir(), attr));
+              }
+              i = afterName + 1;
+              continue;
+            }
+          }
+        } else if (
+          word.ident !== 'pub'
+          && word.ident !== 'unsafe'
+          && word.ident !== 'crate'
+          && word.ident !== 'super'
+          && word.ident !== 'self'
+          && word.ident !== 'in'
+        ) {
+          pendingPathAttr = undefined;
+        }
+        continue;
+      }
+    }
+
+    if (ch === '{') {
+      braceDepth++;
+      pendingPathAttr = undefined;
+    } else if (ch === '}') {
+      if (inlineModStack.length > 0 && inlineModStack[inlineModStack.length - 1]!.depth === braceDepth) {
+        inlineModStack.pop();
+      }
+      if (braceDepth > 0) braceDepth--;
+      pendingPathAttr = undefined;
+    } else if (ch === ';') {
+      pendingPathAttr = undefined;
+    }
+
+    i++;
+  }
+
+  return refs;
+}
+
+async function collectExplicitlyReferencedRsFiles(rsFiles: readonly string[]): Promise<Set<string>> {
+  const referenced = new Set<string>();
+  for (const filePath of rsFiles) {
+    let source: string;
+    try {
+      source = await readFile(filePath, 'utf-8');
+    } catch {
+      continue;
+    }
+    if (!source.includes('path') && !source.includes('include')) continue;
+    for (const refPath of extractRustExplicitFileRefs(filePath, source)) {
+      referenced.add(resolve(refPath));
+    }
+  }
+  return referenced;
+}
+
 function hasModuleDeclaration(source: string, ident: string): boolean {
   const bare = ident.startsWith('r#') ? ident.slice(2) : ident;
   const cleaned = stripRustCommentsAndStrings(source);
@@ -279,9 +587,12 @@ export async function syncRustModuleTree(
     if (!crateRootFile) continue;
 
     const rsFiles = await collectRsFiles(srcDir, srcDir);
+    const explicitlyReferenced = await collectExplicitlyReferencedRsFiles(rsFiles);
     const resolvedRsFiles = onlyFilesSet ? rsFiles.map(file => resolve(file)) : [];
     for (const filePath of rsFiles) {
-      if (onlyFilesSet && !onlyFilesSet.has(resolve(filePath))) continue;
+      const resolvedFilePath = resolve(filePath);
+      if (onlyFilesSet && !onlyFilesSet.has(resolvedFilePath)) continue;
+      if (explicitlyReferenced.has(resolvedFilePath)) continue;
       const rel = relative(srcDir, filePath).replaceAll('\\', '/');
       if (rel === 'lib.rs' || rel === 'main.rs' || rel === 'mod.rs') continue;
 
@@ -326,6 +637,22 @@ export async function syncRustModuleTree(
           parentFile = (!isCrateRootCollision && await pathExistsAsFile(rust2018Sibling))
             ? rust2018Sibling
             : join(parentDir, 'mod.rs');
+        }
+        // If an intermediate ancestor module is already explicitly wired via
+        // `#[path = "..."]` (its `mod.rs` or Rust 2018 `<dir>.rs` is referenced),
+        // never inject a duplicate `pub mod <ancestor>;` into its parent.
+        if (depth < moduleSegments.length - 1) {
+          const ancestorDir = join(srcDir, ...moduleSegments.slice(0, depth + 1));
+          const ancestorModRs = resolve(join(ancestorDir, 'mod.rs'));
+          const ancestorSiblingRs = resolve(dirname(ancestorDir), `${basename(ancestorDir)}.rs`);
+          const isAncestorRootCollision =
+            ancestorSiblingRs === resolve(libRs) || ancestorSiblingRs === resolve(mainRs);
+          if (
+            explicitlyReferenced.has(ancestorModRs)
+            || (!isAncestorRootCollision && explicitlyReferenced.has(ancestorSiblingRs))
+          ) {
+            continue;
+          }
         }
         if (onlyFilesSet && depth < moduleSegments.length - 1) {
           const parentExists = await pathExistsAsFile(parentFile);
