@@ -462,6 +462,11 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
     expect(snap.tasksFailed).toBe(1);
     expect(snap.safePoints).toHaveLength(1);
     expect(snap.units.find((u) => u.unitId === 'u1')?.status).toBe('failed');
+    progress.onUnitStarted('u1');
+    expect(progress.getSnapshot().units.find((u) => u.unitId === 'u1')?.status).toBe('in-progress');
+    progress.onUnitCertified('u1', 'certified');
+    progress.onUnitStarted('u1'); // does not downgrade already-certified unit
+    expect(progress.getSnapshot().units.find((u) => u.unitId === 'u1')?.status).toBe('certified');
     expect(progress.renderMarkdown()).toContain('failed: 1');
     expect(progress.formatSummary()).toContain('Safe points: init');
 
