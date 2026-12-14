@@ -292,6 +292,10 @@ function isolateLastCompleteFencedBlock(content: string, marker: string): string
   return lastBlock;
 }
 
+export function hasCompleteAamfJsonBlock(content: string): boolean {
+  return isolateLastCompleteFencedBlock(content, 'aamf-json') !== null;
+}
+
 export type ParseRoleOutputResult<R extends AgentRole> =
   | { readonly ok: true; readonly data: RoleOutputMap[R] }
   | { readonly ok: false; readonly error: string };

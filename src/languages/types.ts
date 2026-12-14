@@ -191,6 +191,24 @@ export type LanguageBarrelWiringMergeFn = (
 ) => BarrelWiringMergeResult;
 
 /**
+ * Language-specific hook that rewrites a unit test command to run tests
+ * serially (e.g. Cargo `-- --test-threads=1`) to probe whether a failure is
+ * caused by a parallel shared-state race.
+ */
+export type LanguageBuildSerialTestFn = (command: string) => string | undefined;
+
+/**
+ * Language-specific hook that scopes a unit test command to tests belonging to
+ * `ownedPaths` under `unitTargetPath` while preserving parallel execution, to
+ * distinguish cross-module vs. intra-leaf test races.
+ */
+export type LanguageBuildScopedTestFn = (
+  command: string,
+  ownedPaths: readonly string[],
+  unitTargetPath: string,
+) => string | undefined;
+
+/**
  * Pure declarative metadata for a language pack (no runtime/core imports).
  */
 export interface LanguagePackMetadata {
@@ -242,6 +260,8 @@ export interface LanguagePack extends LanguagePackMetadata {
   readonly relaxDeadCodeLintCommand?: LanguageRelaxDeadCodeLintFn;
   readonly scopeUnitLintCommand?: LanguageScopeUnitLintFn;
   readonly mergeBarrelWiring?: LanguageBarrelWiringMergeFn;
+  readonly buildSerialTestCommand?: LanguageBuildSerialTestFn;
+  readonly buildScopedTestCommand?: LanguageBuildScopedTestFn;
 }
 
 /**

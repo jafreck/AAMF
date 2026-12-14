@@ -11,4 +11,5 @@ export * from './rust-module-sync.js';
 export * from './scaffolders.js';
 export * from './unit-manifest.js';
 export * from './lint-policy.js';
+export * from './test-policy.js';
 export * from './registry.js';

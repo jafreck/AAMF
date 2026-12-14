@@ -165,6 +165,84 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(rateLimited.retryAfterMs).toBe(5_000);
   });
 
+  it('classifies truncated Copilot JSONL streams (no result event and no aamf-json) as transport failures retried by AgentLauncher', async () => {
+    const adapter = new CopilotBackendAdapter();
+    const jsonl = (...events: Record<string, unknown>[]) => events.map((e) => JSON.stringify(e)).join('\n');
+
+    const truncated = jsonl({ type: 'assistant.message', data: { messageId: 'm1', content: 'Inspecting...' } });
+    expect(adapter.parseOutput(truncated, '', 0)).toMatchObject({
+      success: false,
+      failureKind: 'transport',
+      error: expect.stringContaining('terminated prematurely without a result event'),
+    });
+
+    const midBlock = jsonl({
+      type: 'assistant.message_delta',
+      data: { messageId: 'm2', deltaContent: '```aamf-json\n{"status":"completed","sum' },
+    });
+    expect(adapter.parseOutput(midBlock, '', 0)).toMatchObject({ success: false, failureKind: 'transport' });
+
+    const partialWithErr = jsonl(
+      { type: 'assistant.message', data: { messageId: 'm3', content: 'Starting...' } },
+      { type: 'session.error', data: { statusCode: 429, message: 'Too many requests', retryAfter: 3 } },
+    );
+    expect(adapter.parseOutput(partialWithErr, '', 0)).toMatchObject({
+      success: false,
+      failureKind: 'rate-limit',
+      retryAfterMs: 3_000,
+      error: expect.stringContaining('Too many requests'),
+    });
+
+    const completeNoResult = jsonl({
+      type: 'assistant.message',
+      data: { messageId: 'm4', content: '```aamf-json\n{"status":"completed","summary":"ok"}\n```' },
+    });
+    expect(adapter.parseOutput(completeNoResult, '', 0).success).toBe(true);
+
+    const okPayload = JSON.stringify({
+      status: 'completed',
+      summary: 'Recovered',
+      taskId: 't-stream',
+      implementedFiles: ['crates/core/src/lib.rs'],
+      testFiles: [],
+      dischargedPlaceholders: [],
+    });
+    let calls = 0;
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(): Promise<SandboxExecResult> {
+        calls += 1;
+        const stdout =
+          calls === 1
+            ? truncated
+            : jsonl(
+                { type: 'assistant.message', data: { messageId: 'm5', content: `\`\`\`aamf-json\n${okPayload}\n\`\`\`` } },
+                { type: 'result', exitCode: 0, usage: { inputTokens: 1000, cachedInputTokens: 500, outputTokens: 200 } },
+              );
+        return { exitCode: 0, stdout, stderr: '', durationMs: 10, timedOut: false };
+      },
+    };
+    const launcher = new AgentLauncher({
+      spec: makeSpec({ runtime: 'copilot' }),
+      sandbox,
+      backend: adapter,
+      maxTransportRetries: 2,
+      sleep: async () => undefined,
+    });
+    const res = await launcher.launch({
+      role: 'implementer',
+      stage: 'stage3',
+      generation: 0,
+      prompt: await makePrompt('implementer'),
+      cwd: process.cwd(),
+      taskId: 't-stream',
+      attempt: 1,
+    });
+    expect(res).toMatchObject({ ok: true, transportRetries: 1 });
+    expect(calls).toBe(2);
+    expect(res.invocation.attempt).toBe(1);
+  });
+
   it('translates capabilities and 3-layer prompts for claude-code and parses Claude JSON envelopes', async () => {
     const adapter = new ClaudeCodeBackendAdapter();
     const auditorPrompt = await makePrompt('auditor');

@@ -24,6 +24,7 @@ import type { AgentCapability, AgentRole } from '../spec/contracts.js';
 import type { AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
+import { hasCompleteAamfJsonBlock } from './role-schemas.js';
 
 // ─── Shared Backend Contracts ────────────────────────────────────────────────
 
@@ -387,9 +388,11 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     const invocationError = isCopilotCliInvocationError(stderr);
     const resultFailed = jsonl.resultSummary !== undefined && jsonl.resultSummary.exitCode !== 0;
     const sessionFailed = jsonl.sessionErrors.length > 0 && textContent.trim().length === 0;
-    const success = exitCode === 0 && !invocationError && !resultFailed && !sessionFailed;
+    const baseOk = exitCode === 0 && !invocationError && !resultFailed && !sessionFailed;
+    const prematureJsonlTermination =
+      baseOk && jsonl.isJsonl && jsonl.resultSummary === undefined && !hasCompleteAamfJsonBlock(textContent);
 
-    if (success) {
+    if (baseOk && !prematureJsonlTermination) {
       return {
         success: true,
         textContent,
@@ -403,14 +406,20 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       .map((e) => e.message)
       .filter((m): m is string => Boolean(m))
       .join('; ');
-    const error = stderr.trim() || sessionErrMsg || `Copilot CLI exited with code ${exitCode}`;
+    const detail = stderr.trim() || sessionErrMsg;
+    const error = prematureJsonlTermination
+      ? `Copilot CLI JSONL stream terminated prematurely without a result event${detail ? `: ${detail}` : ''}`
+      : detail || `Copilot CLI exited with code ${exitCode}`;
+    const failureKind = prematureJsonlTermination
+      ? (transient.failureKind ?? 'transport')
+      : transient.failureKind;
 
     return {
       success: false,
       textContent,
       usage,
       error,
-      ...(transient.failureKind !== undefined ? { failureKind: transient.failureKind } : {}),
+      ...(failureKind !== undefined ? { failureKind } : {}),
       ...(transient.retryAfterMs !== undefined ? { retryAfterMs: transient.retryAfterMs } : {}),
       ...(jsonl.model !== undefined ? { model: jsonl.model } : {}),
     };

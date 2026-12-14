@@ -14,6 +14,10 @@ import {
   BUILT_IN_DEAD_CODE_LINT_RELAXERS,
   BUILT_IN_UNIT_LINT_SCOPERS,
 } from './lint-policy.js';
+import {
+  BUILT_IN_SCOPED_TEST_BUILDERS,
+  BUILT_IN_SERIAL_TEST_BUILDERS,
+} from './test-policy.js';
 import { resolveLanguageMetadata } from './metadata.js';
 import { BUILT_IN_SCAFFOLDERS, scaffoldGeneric } from './scaffolders.js';
 import { BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS } from './unit-manifest.js';
@@ -52,6 +56,8 @@ export function resolveTargetLanguagePack(
     relaxDeadCodeLintCommand: BUILT_IN_DEAD_CODE_LINT_RELAXERS[metadata.id],
     scopeUnitLintCommand: BUILT_IN_UNIT_LINT_SCOPERS[metadata.id],
     mergeBarrelWiring: BUILT_IN_BARREL_WIRING_MERGERS[metadata.id],
+    buildSerialTestCommand: BUILT_IN_SERIAL_TEST_BUILDERS[metadata.id],
+    buildScopedTestCommand: BUILT_IN_SCOPED_TEST_BUILDERS[metadata.id],
   };
 }
 
