@@ -790,6 +790,7 @@ export async function loadSnapshotFromStateDir(
     readOptionalFrozenPlan(resolvedDir),
     inspectRunLock(join(resolvedDir, 'run.lock'), options),
   ]);
+  const lockAcquiredAt = lock.state === 'active' ? (lock.metadata.acquiredAt ?? null) : null;
   const progressJsonPath = join(resolvedDir, 'progress.json');
   const dbPath = join(resolvedDir, 'run.db');
 
@@ -825,6 +826,7 @@ export async function loadSnapshotFromStateDir(
           stateDir: resolvedDir,
           dbPath,
           maxStage4Rounds: options.maxStage4Rounds,
+          lockAcquiredAt,
         });
       }
       const reconciled = reconcileRunLiveness(normalized, lock, {}, baselineUpdatedAt);
@@ -832,6 +834,7 @@ export async function loadSnapshotFromStateDir(
         stateDir: resolvedDir,
         dbPath,
         maxStage4Rounds: options.maxStage4Rounds,
+        lockAcquiredAt,
       });
     } catch {
       // Transient partial read during atomic rename — fall through to retry/ledger
@@ -860,6 +863,7 @@ export async function loadSnapshotFromStateDir(
           stateDir: resolvedDir,
           dbPath,
           maxStage4Rounds: options.maxStage4Rounds,
+          lockAcquiredAt,
         });
       }
     } catch {
@@ -983,11 +987,18 @@ export class MigrationVisualizerServer {
 
   private async applyPayload(snapshot: ProgressSnapshot, emitSse: boolean): Promise<void> {
     let normalized = this.withMaxWorkers(snapshot);
-    if (this.reporter && this.stateDir && normalized.stage4 === undefined && normalized.currentStage >= 4) {
-      normalized = await reconcileStage4Snapshot(normalized, {
-        stateDir: this.stateDir,
-        maxStage4Rounds: this.maxStage4Rounds,
-      });
+    if (this.reporter && this.stateDir && normalized.currentStage >= 4) {
+      if (normalized.stage4 === undefined) {
+        normalized = await reconcileStage4Snapshot(normalized, {
+          stateDir: this.stateDir,
+          maxStage4Rounds: this.maxStage4Rounds,
+        });
+      } else if (normalized.stage4.maxRounds === undefined && this.maxStage4Rounds !== undefined) {
+        normalized = {
+          ...normalized,
+          stage4: { ...normalized.stage4, maxRounds: this.maxStage4Rounds },
+        };
+      }
     }
     const payload = await buildVisualizerPayload(normalized);
     const payloadJson = JSON.stringify(payload);

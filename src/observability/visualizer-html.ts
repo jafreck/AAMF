@@ -396,12 +396,39 @@ function renderLegendHtml(
     .join('');
 }
 
+interface Stage4StatusPresentation {
+  readonly cls: string;
+  readonly label: string;
+  readonly live: boolean;
+  readonly appendRound?: boolean;
+}
+
+const STAGE4_STATUS_META: Readonly<Record<Stage4PhaseStatus, Stage4StatusPresentation>> = Object.freeze({
+  verifying: { cls: 'stage4-status-active', label: 'Verifying', live: true },
+  resolving: { cls: 'stage4-status-resolving', label: 'Resolving', live: true, appendRound: true },
+  auditing: { cls: 'stage4-status-active', label: 'Cross-Unit Audit', live: true },
+  finalizing: { cls: 'stage4-status-active', label: 'Finalizing', live: true },
+  passed: { cls: 'stage4-status-passed', label: 'Passed', live: false },
+  failed: { cls: 'stage4-status-failed', label: 'Failed', live: false },
+});
+
+const STAGE4_GATE_LABELS: readonly {
+  readonly suffix?: string;
+  readonly includes?: string;
+  readonly label: string;
+}[] = Object.freeze([
+  { suffix: '-build', label: 'build' },
+  { suffix: '-lint', label: 'lint' },
+  { suffix: '-test', label: 'test' },
+  { includes: 'oracle', label: 'oracle' },
+  { includes: 'cross-unit-audit', label: 'audit' },
+]);
+
 function shortStage4GateLabel(gateName: string): string {
-  if (gateName === 'verified-build' || gateName.endsWith('-build')) return 'build';
-  if (gateName === 'verified-lint' || gateName.endsWith('-lint')) return 'lint';
-  if (gateName === 'verified-test' || gateName.endsWith('-test')) return 'test';
-  if (gateName === 'oracle-verify' || gateName.includes('oracle')) return 'oracle';
-  if (gateName === 'cross-unit-audit' || gateName.endsWith('-cross-unit-audit')) return 'audit';
+  for (const rule of STAGE4_GATE_LABELS) {
+    if (rule.suffix && gateName.endsWith(rule.suffix)) return rule.label;
+    if (rule.includes && gateName.includes(rule.includes)) return rule.label;
+  }
   return gateName;
 }
 
@@ -409,21 +436,22 @@ function getStage4StatusPresentation(
   status: Stage4PhaseStatus,
   currentRound: number,
 ): { readonly cls: string; readonly label: string; readonly live: boolean } {
-  const roundSuffix = currentRound > 0 ? ` (Round ${currentRound})` : '';
-  switch (status) {
-    case 'verifying':
-      return { cls: 'stage4-status-active', label: 'Verifying', live: true };
-    case 'resolving':
-      return { cls: 'stage4-status-resolving', label: `Resolving${roundSuffix}`, live: true };
-    case 'auditing':
-      return { cls: 'stage4-status-active', label: 'Cross-Unit Audit', live: true };
-    case 'finalizing':
-      return { cls: 'stage4-status-active', label: 'Finalizing', live: true };
-    case 'passed':
-      return { cls: 'stage4-status-passed', label: 'Passed', live: false };
-    case 'failed':
-      return { cls: 'stage4-status-failed', label: 'Failed', live: false };
-  }
+  const base = STAGE4_STATUS_META[status];
+  const label = base.appendRound && currentRound > 0 ? `${base.label} (Round ${currentRound})` : base.label;
+  return { cls: base.cls, label, live: base.live };
+}
+
+function createFallbackStage4View(runStatus: RunProcessStatus): Stage4ProgressView {
+  return {
+    status: runStatus === 'completed' ? 'passed' : runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : 'verifying',
+    currentRound: 0,
+    totalCostUsd: 0,
+    totalDurationMs: 0,
+    elapsedMs: 0,
+    latestGates: [],
+    rounds: [],
+    openObligations: { total: 0, byUnit: [], byKind: {} },
+  };
 }
 
 function renderStage4GateCardHtml(gate: Stage4GateStatus): string {
@@ -470,72 +498,75 @@ function renderStage4GateCardHtml(gate: Stage4GateStatus): string {
 function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
   const statusMeta = getStage4StatusPresentation(s4.status, s4.currentRound);
   const roundLabel =
-    s4.currentRound > 0
-      ? s4.maxRounds !== undefined
-        ? `Round ${s4.currentRound} / ${s4.maxRounds}`
-        : `Round ${s4.currentRound}`
-      : s4.maxRounds !== undefined
-        ? `Round 0 / ${s4.maxRounds}`
+    s4.maxRounds !== undefined
+      ? `Round ${s4.currentRound} / ${s4.maxRounds}`
+      : s4.currentRound > 0
+        ? `Round ${s4.currentRound}`
         : 'Starting…';
 
   const gatesHtml =
     s4.latestGates.length > 0
-      ? s4.latestGates.map((g) => renderStage4GateCardHtml(g)).join('')
+      ? s4.latestGates.map(renderStage4GateCardHtml).join('')
       : '<div class="muted" style="font-size:12px">Cold-cache workspace verification in progress — gate results will appear once the first pass completes.</div>';
 
   const newestRounds = [...s4.rounds].reverse();
-  const roundsRowsHtml =
-    newestRounds.length > 0
-      ? newestRounds
-        .map((r) => {
-          const scopeTag =
-            r.scopeId && r.scopeId !== 'verified'
-              ? ` <span class="stage4-scope-tag">${escapeHtml(r.scopeId)}</span>`
+  const refMs = s4.updatedAt ? Date.parse(s4.updatedAt) : Number.NaN;
+  const roundsRowsHtml = newestRounds
+    .map((r) => {
+      const scopeTag =
+        r.scopeId && r.scopeId !== 'verified'
+          ? ` <span class="stage4-scope-tag">${escapeHtml(r.scopeId)}</span>`
+          : '';
+      const gateBadges = r.gates
+        .map(
+          (g) =>
+            `<span class="stage4-mini-gate ${g.passed ? 'pass' : 'fail'}" title="${escapeHtml(g.gateName)}">${escapeHtml(shortStage4GateLabel(g.gateName))} ${g.passed ? '✓' : '✕'}</span>`,
+        )
+        .join('');
+      let resolverHtml = '<span class="muted">—</span>';
+      let notesHtml = r.passed ? '<span class="muted">All gates passed</span>' : '<span class="muted">—</span>';
+      if (r.resolver) {
+        const rv = r.resolver;
+        const attemptsText = r.resolverAttempts && r.resolverAttempts > 1 ? ` · ${r.resolverAttempts} attempts` : '';
+        if (rv.status === 'running') {
+          const startMs = rv.startedAt ? Date.parse(rv.startedAt) : Number.NaN;
+          const liveDur =
+            rv.startedAt && Number.isFinite(startMs)
+              ? ` · <span data-live-started-at="${escapeHtml(rv.startedAt)}">${escapeHtml(formatDuration(Number.isFinite(refMs) ? Math.max(0, refMs - startMs) : 0))}</span>`
               : '';
-          const gateBadges = r.gates
-            .map(
-              (g) =>
-                `<span class="stage4-mini-gate ${g.passed ? 'pass' : 'fail'}" title="${escapeHtml(g.gateName)}">${escapeHtml(shortStage4GateLabel(g.gateName))} ${g.passed ? '✓' : '✕'}</span>`,
-            )
-            .join('');
-          let resolverHtml = '<span class="muted">—</span>';
-          let notesHtml = r.passed ? '<span class="muted">All gates passed</span>' : '<span class="muted">—</span>';
-          if (r.resolver) {
-            const rv = r.resolver;
-            if (rv.status === 'running') {
-              resolverHtml =
-                '<span class="mini-badge mini-run">● running…</span>'
-                + `<span class="card-meta">#${rv.attempt}${rv.model ? ` · ${escapeHtml(rv.model)}` : ''}</span>`;
-              notesHtml = `<span>${escapeHtml(`In-flight ${rv.role} (attempt #${rv.attempt}${rv.model ? ` · ${rv.model}` : ''})`)}</span>`;
-            } else {
-              const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
-              const sym = rv.status === 'ok' ? '✓' : '✕';
-              const metaParts: string[] = [];
-              if (rv.durationMs !== undefined) metaParts.push(formatDuration(rv.durationMs));
-              if (rv.costUsd !== undefined && rv.costUsd > 0) metaParts.push(formatCostUsd(rv.costUsd));
-              resolverHtml =
-                `<span class="mini-badge ${bCls}">${sym} ${escapeHtml(rv.status)}</span>`
-                + (metaParts.length > 0 ? `<span class="card-meta">${escapeHtml(metaParts.join(' · '))}</span>` : '');
-              if (rv.error) {
-                notesHtml = `<span class="stage4-note-text">${escapeHtml(truncateText(rv.error, 140))}</span>`;
-              } else if (rv.status === 'ok') {
-                notesHtml = '<span class="muted">Workspace edits promoted for next round</span>';
-              }
-            }
+          resolverHtml =
+            '<span class="mini-badge mini-run">● running…</span>'
+            + `<span class="card-meta">#${rv.attempt}${rv.model ? ` · ${escapeHtml(rv.model)}` : ''}${escapeHtml(attemptsText)}${liveDur}</span>`;
+          notesHtml = `<span>${escapeHtml(`In-flight ${rv.role} (attempt #${rv.attempt}${rv.model ? ` · ${rv.model}` : ''})`)}</span>`;
+        } else {
+          const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
+          const sym = rv.status === 'ok' ? '✓' : '✕';
+          const metaParts: string[] = [];
+          if (r.resolverAttempts && r.resolverAttempts > 1) metaParts.push(`${r.resolverAttempts} attempts`);
+          if (rv.durationMs !== undefined) metaParts.push(formatDuration(rv.durationMs));
+          if (rv.costUsd !== undefined && rv.costUsd > 0) metaParts.push(formatCostUsd(rv.costUsd));
+          resolverHtml =
+            `<span class="mini-badge ${bCls}">${sym} ${escapeHtml(rv.status)}</span>`
+            + (metaParts.length > 0 ? `<span class="card-meta">${escapeHtml(metaParts.join(' · '))}</span>` : '');
+          if (rv.error) {
+            notesHtml = `<span class="stage4-note-text">${escapeHtml(truncateText(rv.error, 140))}</span>`;
+          } else if (rv.status === 'ok') {
+            notesHtml = '<span class="muted">Workspace edits promoted for next round</span>';
           }
-          return (
-            `<tr>`
-            + `<td class="stage4-col-round"><strong>#${r.round}</strong>${scopeTag}</td>`
-            + `<td class="stage4-col-tree"><code>${escapeHtml(r.treeOid.slice(0, 8))}</code></td>`
-            + `<td class="stage4-col-gates"><div class="stage4-mini-gates">${gateBadges}</div></td>`
-            + `<td class="stage4-col-findings">${r.findingCount}</td>`
-            + `<td class="stage4-col-resolver"><div class="stage4-resolver-cell">${resolverHtml}</div></td>`
-            + `<td class="stage4-col-notes">${notesHtml}</td>`
-            + '</tr>'
-          );
-        })
-        .join('')
-      : '';
+        }
+      }
+      return (
+        `<tr>`
+        + `<td class="stage4-col-round"><strong>#${r.round}</strong>${scopeTag}</td>`
+        + `<td class="stage4-col-tree"><code>${escapeHtml(r.treeOid.slice(0, 8))}</code></td>`
+        + `<td class="stage4-col-gates"><div class="stage4-mini-gates">${gateBadges}</div></td>`
+        + `<td class="stage4-col-findings">${r.findingCount}</td>`
+        + `<td class="stage4-col-resolver"><div class="stage4-resolver-cell">${resolverHtml}</div></td>`
+        + `<td class="stage4-col-notes">${notesHtml}</td>`
+        + '</tr>'
+      );
+    })
+    .join('');
 
   const ob = s4.openObligations;
   const kindSummary = Object.entries(ob.byKind)
@@ -697,6 +728,8 @@ export function renderVisualizerPayloadHtml(
     unitOrder: UNIT_STATE_ORDER,
     edgeColors: EDGE_COLORS,
     runStatusMeta: RUN_STATUS_META,
+    stage4StatusMeta: STAGE4_STATUS_META,
+    stage4GateLabels: STAGE4_GATE_LABELS,
   });
 
   return `<!DOCTYPE html>
@@ -1512,16 +1545,7 @@ export function renderVisualizerPayloadHtml(
   </section>
 
   <section class="stage4-panel${snapshot.stage4 || snapshot.currentStage >= 4 ? ' visible' : ''}" id="stage4-panel" aria-label="Stage 4 finalization and certification progress">
-    ${snapshot.stage4 ? renderStage4PanelContentHtml(snapshot.stage4) : snapshot.currentStage >= 4 ? renderStage4PanelContentHtml({
-      status: runStatus === 'completed' ? 'passed' : runStatus === 'failed' || runStatus === 'stopped' ? 'failed' : 'verifying',
-      currentRound: 0,
-      totalCostUsd: 0,
-      totalDurationMs: 0,
-      elapsedMs: 0,
-      latestGates: [],
-      rounds: [],
-      openObligations: { total: 0, byUnit: [], byKind: {} },
-    }) : ''}
+    ${snapshot.stage4 ? renderStage4PanelContentHtml(snapshot.stage4) : snapshot.currentStage >= 4 ? renderStage4PanelContentHtml(createFallbackStage4View(runStatus)) : ''}
   </section>
 
   <section class="legend-toolbar" aria-label="State color legend">
@@ -2249,32 +2273,83 @@ export function renderVisualizerPayloadHtml(
     }
 
     function shortStage4Gate(name) {
-      if (name === 'verified-build' || name.endsWith('-build')) return 'build';
-      if (name === 'verified-lint' || name.endsWith('-lint')) return 'lint';
-      if (name === 'verified-test' || name.endsWith('-test')) return 'test';
-      if (name === 'oracle-verify' || name.includes('oracle')) return 'oracle';
-      if (name === 'cross-unit-audit' || name.endsWith('-cross-unit-audit')) return 'audit';
+      for (const rule of CONFIG.stage4GateLabels) {
+        if (rule.suffix && name.endsWith(rule.suffix)) return rule.label;
+        if (rule.includes && name.includes(rule.includes)) return rule.label;
+      }
       return name;
     }
 
     function stage4StatusMeta(status, currentRound) {
-      const suffix = currentRound > 0 ? ' (Round ' + currentRound + ')' : '';
-      if (status === 'verifying') return { cls: 'stage4-status-active', label: 'Verifying', live: true };
-      if (status === 'resolving') return { cls: 'stage4-status-resolving', label: 'Resolving' + suffix, live: true };
-      if (status === 'auditing') return { cls: 'stage4-status-active', label: 'Cross-Unit Audit', live: true };
-      if (status === 'finalizing') return { cls: 'stage4-status-active', label: 'Finalizing', live: true };
-      if (status === 'passed') return { cls: 'stage4-status-passed', label: 'Passed', live: false };
-      return { cls: 'stage4-status-failed', label: 'Failed', live: false };
+      const base = CONFIG.stage4StatusMeta[status] || CONFIG.stage4StatusMeta.failed;
+      const label = base.appendRound && currentRound > 0 ? base.label + ' (Round ' + currentRound + ')' : base.label;
+      return { cls: base.cls, label, live: base.live };
     }
 
     function computeLiveStage4Elapsed(s4, runStatus) {
       if (runStatus === 'running' && s4.startedAt) {
         const startMs = Date.parse(s4.startedAt);
-        if (Number.isFinite(startMs)) {
-          return Math.max(s4.elapsedMs || 0, Date.now() - startMs);
-        }
+        if (Number.isFinite(startMs)) return Math.max(s4.elapsedMs || 0, Date.now() - startMs);
       }
       return s4.elapsedMs || 0;
+    }
+
+    function renderStage4GateCard(g) {
+      const key = 's4:gate:' + g.gateName;
+      const badge = g.passed ? '<span class="mini-badge mini-ok">✓ PASS</span>' : '<span class="mini-badge mini-fail">✕ FAIL</span>';
+      const findingsHtml = !g.passed && g.findings && g.findings.length > 0
+        ? '<details class="stage4-gate-findings" data-collapse-key="' + esc(key) + '"' + (isSectionOpen(key, true) ? ' open' : '') + '>'
+          + '<summary>Failure details (' + g.findingCount + ')</summary><div class="stage4-findings-list">'
+          + g.findings.map((f) =>
+              '<div class="finding-row sev-' + esc(f.severity) + '"><strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong>'
+              + (f.filePath ? ' <code>' + esc(f.filePath) + (f.line != null ? ':' + f.line : '') + '</code>' : '')
+              + ' ' + esc(f.message) + '</div>',
+            ).join('')
+          + (g.findingCount > g.findings.length ? '<div class="card-meta">+' + (g.findingCount - g.findings.length) + ' more finding(s)</div>' : '')
+          + '</div></details>'
+        : '';
+      return '<div class="stage4-gate-card ' + (g.passed ? 'stage4-gate-pass' : 'stage4-gate-fail') + '" data-stage4-gate="' + esc(g.gateName) + '">'
+        + '<div class="stage4-gate-top"><span class="stage4-gate-name" title="' + esc(g.gateName) + '">' + esc(g.gateName) + '</span>' + badge + '</div>'
+        + '<div class="stage4-gate-meta"><span>' + g.findingCount + ' finding' + (g.findingCount === 1 ? '' : 's') + '</span><span>tree ' + esc(String(g.treeOid || '').slice(0, 8)) + '</span></div>'
+        + findingsHtml + '</div>';
+    }
+
+    function renderStage4RoundRow(r) {
+      const scopeTag = r.scopeId && r.scopeId !== 'verified' ? ' <span class="stage4-scope-tag">' + esc(r.scopeId) + '</span>' : '';
+      const gateBadges = (r.gates || []).map((g) =>
+        '<span class="stage4-mini-gate ' + (g.passed ? 'pass' : 'fail') + '" title="' + esc(g.gateName) + '">' + esc(shortStage4Gate(g.gateName)) + ' ' + (g.passed ? '✓' : '✕') + '</span>',
+      ).join('');
+      let resolverHtml = '<span class="muted">—</span>';
+      let notesHtml = r.passed ? '<span class="muted">All gates passed</span>' : '<span class="muted">—</span>';
+      if (r.resolver) {
+        const rv = r.resolver;
+        const attemptsText = r.resolverAttempts > 1 ? ' · ' + r.resolverAttempts + ' attempts' : '';
+        if (rv.status === 'running') {
+          const startMs = rv.startedAt ? Date.parse(rv.startedAt) : NaN;
+          const liveDur = rv.startedAt && Number.isFinite(startMs)
+            ? ' · <span data-live-started-at="' + esc(rv.startedAt) + '">' + esc(fmtDuration(Math.max(0, Date.now() - startMs))) + '</span>'
+            : '';
+          resolverHtml = '<span class="mini-badge mini-run">● running…</span>'
+            + '<span class="card-meta">#' + rv.attempt + (rv.model ? ' · ' + esc(rv.model) : '') + esc(attemptsText) + liveDur + '</span>';
+          notesHtml = '<span>' + esc('In-flight ' + rv.role + ' (attempt #' + rv.attempt + (rv.model ? ' · ' + rv.model : '') + ')') + '</span>';
+        } else {
+          const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
+          const metaParts = [];
+          if (r.resolverAttempts > 1) metaParts.push(r.resolverAttempts + ' attempts');
+          if (rv.durationMs != null) metaParts.push(fmtDuration(rv.durationMs));
+          if (rv.costUsd != null && rv.costUsd > 0) metaParts.push(fmtCost(rv.costUsd));
+          resolverHtml = '<span class="mini-badge ' + bCls + '">' + (rv.status === 'ok' ? '✓ ' : '✕ ') + esc(rv.status) + '</span>'
+            + (metaParts.length > 0 ? '<span class="card-meta">' + esc(metaParts.join(' · ')) + '</span>' : '');
+          if (rv.error) notesHtml = '<span class="stage4-note-text">' + esc(trunc(rv.error, 140)) + '</span>';
+          else if (rv.status === 'ok') notesHtml = '<span class="muted">Workspace edits promoted for next round</span>';
+        }
+      }
+      return '<tr><td class="stage4-col-round"><strong>#' + r.round + '</strong>' + scopeTag + '</td>'
+        + '<td class="stage4-col-tree"><code>' + esc(String(r.treeOid || '').slice(0, 8)) + '</code></td>'
+        + '<td class="stage4-col-gates"><div class="stage4-mini-gates">' + gateBadges + '</div></td>'
+        + '<td class="stage4-col-findings">' + r.findingCount + '</td>'
+        + '<td class="stage4-col-resolver"><div class="stage4-resolver-cell">' + resolverHtml + '</div></td>'
+        + '<td class="stage4-col-notes">' + notesHtml + '</td></tr>';
     }
 
     function renderStage4Panel() {
@@ -2284,13 +2359,8 @@ export function renderVisualizerPayloadHtml(
       const runStatus = resolveClientRunStatus(s);
       const s4 = s.stage4 || (s.currentStage >= 4 ? {
         status: runStatus === 'completed' ? 'passed' : (runStatus === 'failed' || runStatus === 'stopped') ? 'failed' : 'verifying',
-        currentRound: 0,
-        totalCostUsd: 0,
-        totalDurationMs: 0,
-        elapsedMs: 0,
-        latestGates: [],
-        rounds: [],
-        openObligations: { total: 0, byUnit: [], byKind: {} },
+        currentRound: 0, totalCostUsd: 0, totalDurationMs: 0, elapsedMs: 0,
+        latestGates: [], rounds: [], openObligations: { total: 0, byUnit: [], byKind: {} },
       } : null);
 
       if (!s4) {
@@ -2301,124 +2371,37 @@ export function renderVisualizerPayloadHtml(
 
       const prevBody = $('stage4-body');
       const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
-
       const sm = stage4StatusMeta(s4.status, s4.currentRound);
-      const roundLabel = s4.currentRound > 0
-        ? (s4.maxRounds != null ? 'Round ' + s4.currentRound + ' / ' + s4.maxRounds : 'Round ' + s4.currentRound)
-        : (s4.maxRounds != null ? 'Round 0 / ' + s4.maxRounds : 'Starting…');
-      const elapsedMs = computeLiveStage4Elapsed(s4, runStatus);
-
+      const roundLabel = s4.maxRounds != null
+        ? 'Round ' + s4.currentRound + ' / ' + s4.maxRounds
+        : s4.currentRound > 0 ? 'Round ' + s4.currentRound : 'Starting…';
       const gatesHtml = (s4.latestGates && s4.latestGates.length > 0)
-        ? s4.latestGates.map((g) => {
-            const key = 's4:gate:' + g.gateName;
-            const badge = g.passed
-              ? '<span class="mini-badge mini-ok">✓ PASS</span>'
-              : '<span class="mini-badge mini-fail">✕ FAIL</span>';
-            const countText = g.findingCount + ' finding' + (g.findingCount === 1 ? '' : 's');
-            const findingsHtml = !g.passed && g.findings && g.findings.length > 0
-              ? '<details class="stage4-gate-findings" data-collapse-key="' + esc(key) + '"' + (isSectionOpen(key, true) ? ' open' : '') + '>'
-                + '<summary>Failure details (' + g.findingCount + ')</summary>'
-                + '<div class="stage4-findings-list">'
-                + g.findings.map((f) =>
-                    '<div class="finding-row sev-' + esc(f.severity) + '">'
-                    + '<strong>[' + esc(f.severity) + '/' + esc(f.category) + ']</strong>'
-                    + (f.filePath ? ' <code>' + esc(f.filePath) + (f.line != null ? ':' + f.line : '') + '</code>' : '')
-                    + ' ' + esc(f.message)
-                    + '</div>',
-                  ).join('')
-                + (g.findingCount > g.findings.length
-                  ? '<div class="card-meta">+' + (g.findingCount - g.findings.length) + ' more finding(s)</div>'
-                  : '')
-                + '</div></details>'
-              : '';
-            return '<div class="stage4-gate-card ' + (g.passed ? 'stage4-gate-pass' : 'stage4-gate-fail') + '" data-stage4-gate="' + esc(g.gateName) + '">'
-              + '<div class="stage4-gate-top">'
-              + '<span class="stage4-gate-name" title="' + esc(g.gateName) + '">' + esc(g.gateName) + '</span>'
-              + badge
-              + '</div>'
-              + '<div class="stage4-gate-meta"><span>' + esc(countText) + '</span><span>tree ' + esc(String(g.treeOid || '').slice(0, 8)) + '</span></div>'
-              + findingsHtml
-              + '</div>';
-          }).join('')
+        ? s4.latestGates.map(renderStage4GateCard).join('')
         : '<div class="muted" style="font-size:12px">Cold-cache workspace verification in progress — gate results will appear once the first pass completes.</div>';
-
       const newestRounds = [...(s4.rounds || [])].reverse();
-      const roundsRowsHtml = newestRounds.map((r) => {
-        const scopeTag = r.scopeId && r.scopeId !== 'verified'
-          ? ' <span class="stage4-scope-tag">' + esc(r.scopeId) + '</span>'
-          : '';
-        const gateBadges = (r.gates || []).map((g) =>
-          '<span class="stage4-mini-gate ' + (g.passed ? 'pass' : 'fail') + '" title="' + esc(g.gateName) + '">' + esc(shortStage4Gate(g.gateName)) + ' ' + (g.passed ? '✓' : '✕') + '</span>',
-        ).join('');
-        let resolverHtml = '<span class="muted">—</span>';
-        let notesHtml = r.passed ? '<span class="muted">All gates passed</span>' : '<span class="muted">—</span>';
-        if (r.resolver) {
-          const rv = r.resolver;
-          if (rv.status === 'running') {
-            const liveDur = rv.startedAt && Number.isFinite(Date.parse(rv.startedAt))
-              ? ' · ' + fmtDuration(Math.max(0, Date.now() - Date.parse(rv.startedAt)))
-              : '';
-            resolverHtml = '<span class="mini-badge mini-run">● running…</span>'
-              + '<span class="card-meta">#' + rv.attempt + (rv.model ? ' · ' + esc(rv.model) : '') + esc(liveDur) + '</span>';
-            notesHtml = '<span>' + esc('In-flight ' + rv.role + ' (attempt #' + rv.attempt + (rv.model ? ' · ' + rv.model : '') + ')') + '</span>';
-          } else {
-            const bCls = rv.status === 'ok' ? 'mini-ok' : 'mini-fail';
-            const sym = rv.status === 'ok' ? '✓' : '✕';
-            const metaParts = [];
-            if (rv.durationMs != null) metaParts.push(fmtDuration(rv.durationMs));
-            if (rv.costUsd != null && rv.costUsd > 0) metaParts.push(fmtCost(rv.costUsd));
-            resolverHtml = '<span class="mini-badge ' + bCls + '">' + sym + ' ' + esc(rv.status) + '</span>'
-              + (metaParts.length > 0 ? '<span class="card-meta">' + esc(metaParts.join(' · ')) + '</span>' : '');
-            if (rv.error) {
-              notesHtml = '<span class="stage4-note-text">' + esc(trunc(rv.error, 140)) + '</span>';
-            } else if (rv.status === 'ok') {
-              notesHtml = '<span class="muted">Workspace edits promoted for next round</span>';
-            }
-          }
-        }
-        return '<tr>'
-          + '<td class="stage4-col-round"><strong>#' + r.round + '</strong>' + scopeTag + '</td>'
-          + '<td class="stage4-col-tree"><code>' + esc(String(r.treeOid || '').slice(0, 8)) + '</code></td>'
-          + '<td class="stage4-col-gates"><div class="stage4-mini-gates">' + gateBadges + '</div></td>'
-          + '<td class="stage4-col-findings">' + r.findingCount + '</td>'
-          + '<td class="stage4-col-resolver"><div class="stage4-resolver-cell">' + resolverHtml + '</div></td>'
-          + '<td class="stage4-col-notes">' + notesHtml + '</td>'
-          + '</tr>';
-      }).join('');
-
       const ob = s4.openObligations || { total: 0, byUnit: [], byKind: {} };
-      const kindSummary = Object.entries(ob.byKind || {})
-        .sort(([, a], [, b]) => b - a)
-        .map(([k, v]) => k + ': ' + v)
-        .join(' · ');
+      const kindSummary = Object.entries(ob.byKind || {}).sort(([, a], [, b]) => b - a).map(([k, v]) => k + ': ' + v).join(' · ');
       const obChipsHtml = ob.byUnit && ob.byUnit.length > 0
         ? ob.byUnit.map((bucket) => {
-            const title = Object.entries(bucket.byKind || {})
-              .sort(([, a], [, b]) => b - a)
-              .map(([k, v]) => k + ': ' + v)
-              .join(', ');
+            const title = Object.entries(bucket.byKind || {}).sort(([, a], [, b]) => b - a).map(([k, v]) => k + ': ' + v).join(', ');
             return '<span class="stage4-ob-chip" title="' + esc(title) + '"><strong>' + esc(bucket.unitId) + '</strong><span class="stage4-ob-count">' + bucket.count + '</span></span>';
           }).join('')
         : '<span class="mini-badge mini-ok">✓ All obligations closed</span>';
 
       panel.classList.add('visible');
       panel.classList.toggle('collapsed', stage4Collapsed);
-      panel.innerHTML = '<div class="stage4-head">'
-        + '<div class="stage4-head-left">'
+      panel.innerHTML = '<div class="stage4-head"><div class="stage4-head-left">'
         + '<span class="stage4-title">Stage 4: Finalize &amp; Certify</span>'
         + '<span class="pill ' + sm.cls + '" id="stage4-status-pill">' + (sm.live ? '<span class="live-dot"></span>' : '') + esc(sm.label) + '</span>'
-        + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel) + '</span>'
-        + '</div>'
+        + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel) + '</span></div>'
         + '<div class="stage4-head-right">'
-        + '<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 spend: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(elapsedMs)) + '</span></span>'
-        + '<button type="button" class="ctrl-btn" id="stage4-toggle">' + (stage4Collapsed ? 'Show Details' : 'Hide Details') + '</button>'
-        + '</div>'
-        + '</div>'
+        + '<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 spend: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(computeLiveStage4Elapsed(s4, runStatus))) + '</span></span>'
+        + '<button type="button" class="ctrl-btn" id="stage4-toggle">' + (stage4Collapsed ? 'Show Details' : 'Hide Details') + '</button></div></div>'
         + '<div class="stage4-body" id="stage4-body">'
         + '<div class="stage4-section"><div class="stage4-section-head"><span>Latest Verification Gates</span></div><div class="stage4-gates-grid">' + gatesHtml + '</div></div>'
         + (newestRounds.length > 0
           ? '<div class="stage4-section"><div class="stage4-section-head"><span>Convergence Timeline (' + newestRounds.length + ' round' + (newestRounds.length === 1 ? '' : 's') + ', newest first)</span></div>'
-            + '<div class="stage4-table-wrap"><table class="stage4-rounds-table"><thead><tr><th>Round</th><th>Tree</th><th>Gates</th><th>Findings</th><th>Resolver</th><th>Notes</th></tr></thead><tbody>' + roundsRowsHtml + '</tbody></table></div></div>'
+            + '<div class="stage4-table-wrap"><table class="stage4-rounds-table"><thead><tr><th>Round</th><th>Tree</th><th>Gates</th><th>Findings</th><th>Resolver</th><th>Notes</th></tr></thead><tbody>' + newestRounds.map(renderStage4RoundRow).join('') + '</tbody></table></div></div>'
           : '')
         + '<div class="stage4-section"><div class="stage4-section-head"><span>Open Obligations (' + ob.total + ')</span>' + (kindSummary ? '<span class="card-meta">' + esc(kindSummary) + '</span>' : '') + '</div><div class="stage4-ob-chips">' + obChipsHtml + '</div></div>'
         + '</div>';
@@ -2841,14 +2824,20 @@ export function renderVisualizerPayloadHtml(
       es.onerror = () => setConnectionStatus('reconnecting');
     }
 
+    function tickStage4LiveDurations() {
+      const s = current.snapshot;
+      if (!s || !s.stage4 || resolveClientRunStatus(s) !== 'running') return;
+      const el = $('stage4-elapsed');
+      if (el) el.textContent = fmtDuration(computeLiveStage4Elapsed(s.stage4, 'running'));
+      const now = Date.now();
+      document.querySelectorAll('[data-live-started-at]').forEach((node) => {
+        const startMs = Date.parse(node.getAttribute('data-live-started-at') || '');
+        if (Number.isFinite(startMs)) node.textContent = fmtDuration(Math.max(0, now - startMs));
+      });
+    }
+
     if (CONFIG.liveEndpoint || CONFIG.pollEndpoint) {
-      setInterval(() => {
-        const s = current.snapshot;
-        if (s && s.stage4 && resolveClientRunStatus(s) === 'running') {
-          const el = $('stage4-elapsed');
-          if (el) el.textContent = fmtDuration(computeLiveStage4Elapsed(s.stage4, 'running'));
-        }
-      }, 5000);
+      setInterval(tickStage4LiveDurations, 5000);
     }
 
     renderAll(true);

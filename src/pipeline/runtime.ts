@@ -1391,6 +1391,7 @@ export class AamfRuntime {
       projectName: spec.projectName,
       runId,
       maxWorkers: spec.agents.concurrency,
+      maxStage4Rounds: spec.verification.maxStage4Rounds,
     });
 
     const promptAssembler = new PromptAssembler(spec, {

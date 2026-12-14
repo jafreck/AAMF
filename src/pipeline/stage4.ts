@@ -272,6 +272,7 @@ function recordStage4Gates(
       deferralReason: r.deferralReason,
     });
   }
+  ctx.progress.notify();
 }
 
 /**
@@ -539,6 +540,7 @@ async function runCrossUnitAudit(
         extraSections,
       },
     });
+    ctx.progress.notify();
     const launched = await ctx.launcher.launch({
       role: 'auditor',
       stage: 'stage4',
@@ -678,6 +680,7 @@ async function runFinalizationRole(
       },
     });
 
+    ctx.progress.notify();
     const launched = await ctx.launcher.launch({
       role,
       stage: 'stage4',
@@ -913,6 +916,7 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
             })),
           },
         });
+        ctx.progress.notify();
         const resolved = await ctx.launcher.launch({
           role: 'resolver',
           stage: 'stage4',

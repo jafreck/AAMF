@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { fileExists } from '../util/fs.js';
+import { inspectRunLock } from '../workspace/run-lock.js';
 import type {
   ProgressSnapshot,
   RunProcessStatus,
@@ -35,6 +36,7 @@ const MAX_FINDING_MESSAGE_CHARS = 300;
 const MAX_ERROR_CHARS = 300;
 const ROUND_CLUSTER_WINDOW_MS = 15_000;
 const MAX_RECENT_META_FILES = 8;
+const MAX_AGENTS_DIR_CACHE_ENTRIES = 64;
 
 type RawRow = Record<string, unknown>;
 
@@ -46,7 +48,23 @@ interface MutableRound {
   readonly gates: Stage4GateStatus[];
   readonly gateNames: Set<string>;
   resolver?: Stage4InvocationSummary;
+  resolverAttempts: number;
 }
+
+interface ActiveStage4MetaFilter {
+  readonly generation: number;
+  readonly completedIds: ReadonlySet<string>;
+  readonly latestGateAt?: string;
+  readonly lockAcquiredAt?: string;
+}
+
+interface AgentsDirCacheEntry {
+  readonly dirMtimeNs: bigint;
+  readonly filterKey: string;
+  activeFilePath?: string;
+}
+
+const agentsDirCache = new Map<string, AgentsDirCacheEntry>();
 
 export interface LoadStage4ProgressOptions {
   readonly stateDir: string;
@@ -55,12 +73,15 @@ export interface LoadStage4ProgressOptions {
   readonly runStatus: RunProcessStatus;
   readonly safePoints: readonly SafePointSummary[];
   readonly maxStage4Rounds?: number;
+  /** Live `run.lock` `acquiredAt` timestamp (`null` if already inspected and inactive; `undefined` to inspect lazily). */
+  readonly lockAcquiredAt?: string | null;
 }
 
 export interface ReconcileStage4Options {
   readonly stateDir: string;
   readonly dbPath?: string;
   readonly maxStage4Rounds?: number;
+  readonly lockAcquiredAt?: string | null;
 }
 
 function asString(value: unknown): string {
@@ -139,23 +160,106 @@ function mapInvocationStatus(raw: string): Stage4InvocationSummary['status'] {
   return 'failed';
 }
 
+async function parseActiveStage4MetaFile(
+  filePath: string,
+  fallbackMtimeMs: number,
+  filter: ActiveStage4MetaFilter,
+): Promise<Stage4InvocationSummary | undefined> {
+  try {
+    const meta = JSON.parse(await readFile(filePath, 'utf-8')) as Record<string, unknown>;
+    if (meta['status'] !== 'running') return undefined;
+    if (!isStage4MetaStage(meta['stage'])) return undefined;
+
+    const id = asOptionalString(meta['id']);
+    if (id && filter.completedIds.has(id)) return undefined;
+
+    if (
+      typeof meta['generation'] === 'number'
+      && Number.isFinite(meta['generation'])
+      && meta['generation'] !== filter.generation
+    ) {
+      return undefined;
+    }
+
+    const startedAt = asOptionalString(meta['startedAt']) ?? new Date(fallbackMtimeMs).toISOString();
+    const startedAtMs = Date.parse(startedAt);
+    if (Number.isFinite(startedAtMs)) {
+      if (filter.lockAcquiredAt !== undefined) {
+        const lockMs = Date.parse(filter.lockAcquiredAt);
+        if (Number.isFinite(lockMs) && startedAtMs < lockMs) return undefined;
+      }
+      if (filter.latestGateAt !== undefined) {
+        const gateMs = Date.parse(filter.latestGateAt);
+        if (Number.isFinite(gateMs) && startedAtMs < gateMs) return undefined;
+      }
+    }
+
+    const model = asOptionalString(meta['model']);
+    return {
+      ...(id !== undefined ? { id } : {}),
+      role: asString(meta['role']) || 'resolver',
+      attempt: Math.max(1, asNumber(meta['attempt']) || 1),
+      status: 'running',
+      ...(model !== undefined ? { model } : {}),
+      startedAt,
+      createdAt: startedAt,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function storeAgentsDirCache(agentsDir: string, entry: AgentsDirCacheEntry): void {
+  if (agentsDirCache.size >= MAX_AGENTS_DIR_CACHE_ENTRIES && !agentsDirCache.has(agentsDir)) {
+    agentsDirCache.clear();
+  }
+  agentsDirCache.set(agentsDir, entry);
+}
+
 /**
  * Inspect only the newest agent `.meta.json` files under `<stateDir>/logs/agents/`
- * so detecting an in-flight Stage 4 invocation stays O(1) in JSON reads even on
- * large runs with hundreds of historical Stage 3 invocations.
+ * with directory `mtime` caching so steady-state 500ms polls perform a single
+ * `stat(agentsDir)` (plus 1 file read when an active Stage 4 invocation exists).
  */
 async function findActiveStage4Meta(
   stateDir: string,
-  completedIds: ReadonlySet<string>,
+  filter: ActiveStage4MetaFilter,
 ): Promise<Stage4InvocationSummary | undefined> {
   const agentsDir = join(resolve(stateDir), 'logs', 'agents');
+  let dirMtimeNs: bigint;
+  try {
+    dirMtimeNs = (await stat(agentsDir, { bigint: true })).mtimeNs;
+  } catch {
+    agentsDirCache.delete(agentsDir);
+    return undefined;
+  }
+
+  const filterKey = `${filter.generation}|${filter.lockAcquiredAt ?? ''}|${filter.latestGateAt ?? ''}`;
+  const cached = agentsDirCache.get(agentsDir);
+  if (cached && cached.dirMtimeNs === dirMtimeNs && cached.filterKey === filterKey) {
+    if (!cached.activeFilePath) return undefined;
+    try {
+      const fileStat = await stat(cached.activeFilePath);
+      const parsed = await parseActiveStage4MetaFile(cached.activeFilePath, fileStat.mtimeMs, filter);
+      if (parsed) return parsed;
+    } catch {
+      // Cached active file disappeared; invalidate below
+    }
+    cached.activeFilePath = undefined;
+    return undefined;
+  }
+
   let names: string[];
   try {
     names = (await readdir(agentsDir)).filter((f) => f.endsWith('.meta.json'));
   } catch {
+    agentsDirCache.delete(agentsDir);
     return undefined;
   }
-  if (names.length === 0) return undefined;
+  if (names.length === 0) {
+    storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey });
+    return undefined;
+  }
 
   const statEntries = await Promise.all(
     names.map(async (name) => {
@@ -175,27 +279,14 @@ async function findActiveStage4Meta(
     .slice(0, MAX_RECENT_META_FILES);
 
   for (const item of newest) {
-    try {
-      const meta = JSON.parse(await readFile(item.fullPath, 'utf-8')) as Record<string, unknown>;
-      const id = asOptionalString(meta['id']);
-      if (meta['status'] !== 'running') continue;
-      if (!isStage4MetaStage(meta['stage'])) continue;
-      if (id && completedIds.has(id)) continue;
-      const startedAt = asOptionalString(meta['startedAt']) ?? new Date(item.mtimeMs).toISOString();
-      const model = asOptionalString(meta['model']);
-      return {
-        ...(id !== undefined ? { id } : {}),
-        role: asString(meta['role']) || 'resolver',
-        attempt: Math.max(1, asNumber(meta['attempt']) || 1),
-        status: 'running',
-        ...(model !== undefined ? { model } : {}),
-        startedAt,
-        createdAt: startedAt,
-      };
-    } catch {
-      // Skip partially written or unreadable metadata file
+    const parsed = await parseActiveStage4MetaFile(item.fullPath, item.mtimeMs, filter);
+    if (parsed) {
+      storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey, activeFilePath: item.fullPath });
+      return parsed;
     }
   }
+
+  storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey });
   return undefined;
 }
 
@@ -232,6 +323,7 @@ function groupGatesIntoRounds(gates: readonly Stage4GateStatus[]): MutableRound[
         lastGateAt: gate.createdAt,
         gates: [gate],
         gateNames: new Set([gate.gateName]),
+        resolverAttempts: 0,
       });
     }
   }
@@ -262,12 +354,9 @@ function pairResolversWithRounds(
       }
     }
     if (matchedIdx < 0) continue;
-    if (!rounds[matchedIdx]!.resolver) {
-      rounds[matchedIdx]!.resolver = inv;
-    } else {
-      // If multiple resolvers ran after the same verification round, keep the latest
-      rounds[matchedIdx]!.resolver = inv;
-    }
+    const target = rounds[matchedIdx]!;
+    target.resolver = inv;
+    target.resolverAttempts += 1;
   }
 }
 
@@ -278,13 +367,19 @@ function buildLatestGates(rounds: readonly MutableRound[]): readonly Stage4GateS
   for (const gate of latestRound.gates) {
     byName.set(gate.gateName, gate);
   }
-  // Surface the most recent cross-unit audit result on the same tree if it ran in a separate entry
-  for (let i = rounds.length - 2; i >= 0; i -= 1) {
-    const r = rounds[i]!;
-    if (r.treeOid !== latestRound.treeOid) break;
-    for (const gate of r.gates) {
-      if (isAuditGateName(gate.gateName) && !byName.has(gate.gateName)) {
-        byName.set(gate.gateName, gate);
+  // When the latest round consists solely of audit gate(s) on the same tree as
+  // the immediately preceding verification round (e.g. `final-cross-unit-audit`
+  // after `final-e2e-tester`), backfill the non-audit verification gates from
+  // that preceding round without pulling older failed audits forward.
+  const isAuditOnlyLatest =
+    latestRound.gates.length > 0 && latestRound.gates.every((g) => isAuditGateName(g.gateName));
+  if (isAuditOnlyLatest && rounds.length >= 2) {
+    const prevRound = rounds[rounds.length - 2]!;
+    if (prevRound.treeOid === latestRound.treeOid) {
+      for (const gate of prevRound.gates) {
+        if (!isAuditGateName(gate.gateName) && !byName.has(gate.gateName)) {
+          byName.set(gate.gateName, gate);
+        }
       }
     }
   }
@@ -365,11 +460,34 @@ function resolveStage4Status(params: {
   }
 
   if (latestPassed) {
-    const hasAudit = latestGates.some((g) => isAuditGateName(g.gateName));
-    return hasAudit ? 'finalizing' : 'auditing';
+    const hasPassedAudit = latestGates.some((g) => isAuditGateName(g.gateName) && g.passed);
+    return hasPassedAudit ? 'finalizing' : 'auditing';
   }
 
   return 'verifying';
+}
+
+function createMinimalStage4View(params: {
+  readonly runStatus: RunProcessStatus;
+  readonly safePointNames: ReadonlySet<string>;
+  readonly maxStage4Rounds?: number;
+}): Stage4ProgressView {
+  return {
+    status: resolveStage4Status({
+      runStatus: params.runStatus,
+      safePointNames: params.safePointNames,
+      rounds: [],
+      latestGates: [],
+    }),
+    currentRound: 0,
+    ...(params.maxStage4Rounds !== undefined ? { maxRounds: params.maxStage4Rounds } : {}),
+    totalCostUsd: 0,
+    totalDurationMs: 0,
+    elapsedMs: 0,
+    latestGates: [],
+    rounds: [],
+    openObligations: { total: 0, byUnit: [], byKind: {} },
+  };
 }
 
 /**
@@ -382,28 +500,21 @@ export async function loadStage4Progress(
 ): Promise<Stage4ProgressView | undefined> {
   const safePointNames = new Set(options.safePoints.map((sp) => sp.name));
   const hasStage4SafePoint = safePointNames.has('verified') || safePointNames.has('final');
+  const minimalOrUndefined = (): Stage4ProgressView | undefined =>
+    options.currentStage >= 4 || hasStage4SafePoint
+      ? createMinimalStage4View({
+          runStatus: options.runStatus,
+          safePointNames,
+          maxStage4Rounds: options.maxStage4Rounds,
+        })
+      : undefined;
 
   if (!(await fileExists(options.dbPath))) {
-    if (options.currentStage < 4 && !hasStage4SafePoint) return undefined;
-    return {
-      status: resolveStage4Status({
-        runStatus: options.runStatus,
-        safePointNames,
-        rounds: [],
-        latestGates: [],
-      }),
-      currentRound: 0,
-      ...(options.maxStage4Rounds !== undefined ? { maxRounds: options.maxStage4Rounds } : {}),
-      totalCostUsd: 0,
-      totalDurationMs: 0,
-      elapsedMs: 0,
-      latestGates: [],
-      rounds: [],
-      openObligations: { total: 0, byUnit: [], byKind: {} },
-    };
+    return minimalOrUndefined();
   }
 
   let db: DatabaseSync | undefined;
+  let generation = 0;
   let gateStatuses: Stage4GateStatus[] = [];
   let invocations: Stage4InvocationSummary[] = [];
   let openObligations: Stage4OpenObligationsSummary = { total: 0, byUnit: [], byKind: {} };
@@ -414,9 +525,9 @@ export async function loadStage4Progress(
 
     const metaRow = db.prepare('SELECT generation FROM run_meta LIMIT 1').get() as RawRow | undefined;
     if (!metaRow) {
-      return undefined;
+      return minimalOrUndefined();
     }
-    const generation = asNumber(metaRow['generation']);
+    generation = asNumber(metaRow['generation']);
 
     const gateRows = db
       .prepare(
@@ -480,56 +591,47 @@ export async function loadStage4Progress(
     const hasDbStage4Activity =
       gateStatuses.length > 0 || invocations.length > 0 || options.currentStage >= 4 || hasStage4SafePoint;
 
-    if (hasDbStage4Activity) {
-      openObligations = queryOpenObligations(db);
+    if (!hasDbStage4Activity) {
+      return undefined;
     }
+
+    openObligations = queryOpenObligations(db);
   } catch {
-    return undefined;
+    return minimalOrUndefined();
   } finally {
     db?.close();
   }
 
-  const completedIds = new Set(
-    invocations.map((inv) => inv.id).filter((id): id is string => id !== undefined),
-  );
-
-  const shouldProbeActiveMeta =
-    options.runStatus === 'running'
-    && (gateStatuses.length > 0 || invocations.length > 0 || options.currentStage >= 3 || hasStage4SafePoint);
-
-  const activeMeta = shouldProbeActiveMeta
-    ? await findActiveStage4Meta(options.stateDir, completedIds)
-    : undefined;
-
-  if (
-    gateStatuses.length === 0
-    && invocations.length === 0
-    && activeMeta === undefined
-    && options.currentStage < 4
-    && !hasStage4SafePoint
-  ) {
-    return undefined;
+  let latestGateAt: string | undefined;
+  let latestGateMs = Number.NEGATIVE_INFINITY;
+  for (const g of gateStatuses) {
+    const ms = Date.parse(g.createdAt);
+    if (Number.isFinite(ms) && ms > latestGateMs) {
+      latestGateMs = ms;
+      latestGateAt = g.createdAt;
+    }
   }
 
-  // If Stage 4 was only detected via activeMeta (before the first gate finished writing),
-  // fetch open obligations read-only as well.
-  if (
-    activeMeta !== undefined
-    && gateStatuses.length === 0
-    && invocations.length === 0
-    && options.currentStage < 4
-    && !hasStage4SafePoint
-  ) {
-    let obDb: DatabaseSync | undefined;
-    try {
-      obDb = new DatabaseSync(options.dbPath, { open: true, readOnly: true });
-      obDb.exec('PRAGMA busy_timeout = 5000;');
-      openObligations = queryOpenObligations(obDb);
-    } catch {
-      // Ignore read failure
-    } finally {
-      obDb?.close();
+  let activeMeta: Stage4InvocationSummary | undefined;
+  if (options.runStatus === 'running') {
+    const completedIds = new Set(
+      invocations.map((inv) => inv.id).filter((id): id is string => id !== undefined),
+    );
+    let lockAcquiredAt: string | undefined;
+    if (options.lockAcquiredAt !== undefined) {
+      lockAcquiredAt = options.lockAcquiredAt ?? undefined;
+    } else {
+      const inspected = await inspectRunLock(join(resolve(options.stateDir), 'run.lock'));
+      if (inspected.state === 'active') {
+        lockAcquiredAt = asOptionalString(inspected.metadata.acquiredAt);
+      }
     }
+    activeMeta = await findActiveStage4Meta(options.stateDir, {
+      generation,
+      completedIds,
+      latestGateAt,
+      lockAcquiredAt,
+    });
   }
 
   const mutableRounds = groupGatesIntoRounds(gateStatuses);
@@ -558,13 +660,16 @@ export async function loadStage4Progress(
     }
   }
 
+  const activeTs = activeInvocation ? (activeInvocation.startedAt ?? activeInvocation.createdAt) : undefined;
   if (
     activeInvocation?.role === 'resolver'
+    && activeTs !== undefined
     && latestMutable
-    && !latestMutable.resolver
-    && (activeInvocation.startedAt ?? activeInvocation.createdAt) >= latestMutable.startedAt
+    && activeTs >= latestMutable.startedAt
+    && (!latestMutable.resolver || activeTs >= latestMutable.resolver.createdAt)
   ) {
     latestMutable.resolver = activeInvocation;
+    latestMutable.resolverAttempts += 1;
   }
 
   const rounds: Stage4RoundView[] = mutableRounds.map((r, idx) => ({
@@ -576,8 +681,10 @@ export async function loadStage4Progress(
     findingCount: r.gates.reduce((sum, g) => sum + g.findingCount, 0),
     gates: r.gates,
     ...(r.resolver !== undefined ? { resolver: r.resolver } : {}),
+    ...(r.resolverAttempts > 1 ? { resolverAttempts: r.resolverAttempts } : {}),
   }));
 
+  const currentRound = rounds.filter((r) => r.scopeId === 'verified').length;
   const latestGates = buildLatestGates(mutableRounds);
 
   const totalCostUsd =
@@ -613,7 +720,7 @@ export async function loadStage4Progress(
 
   return {
     status,
-    currentRound: rounds.length,
+    currentRound,
     ...(options.maxStage4Rounds !== undefined ? { maxRounds: options.maxStage4Rounds } : {}),
     totalCostUsd,
     totalDurationMs,
@@ -650,6 +757,7 @@ export async function reconcileStage4Snapshot(
     runStatus,
     safePoints: snapshot.safePoints,
     maxStage4Rounds: options.maxStage4Rounds,
+    lockAcquiredAt: options.lockAcquiredAt,
   });
 
   if (!stage4) return snapshot;

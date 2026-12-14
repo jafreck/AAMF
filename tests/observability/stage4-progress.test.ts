@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { get as httpGet, request as httpRequest } from 'node:http';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -453,24 +453,27 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const agentsDir = join(dir, 'logs', 'agents');
       await mkdir(agentsDir, { recursive: true });
       await writeFile(join(agentsDir, 'corrupt.meta.json'), '{bad-json', 'utf-8');
+      const liveStartedAt = new Date(Date.now() + 5_000).toISOString();
       // Already completed invocation meta should be ignored even if status says running
       await writeJson(join(agentsDir, 'inv-r2.meta.json'), {
         id: 'inv-r2',
+        generation: 0,
         stage: 'stage4',
         role: 'resolver',
         model: 'old-model',
         attempt: 2,
         status: 'running',
-        startedAt: '2026-12-14T15:03:05.000Z',
+        startedAt: liveStartedAt,
       });
       await writeJson(join(agentsDir, 'inv-live-r3.meta.json'), {
         id: 'inv-live-r3',
+        generation: 0,
         stage: 'stage4',
         role: 'resolver',
         model: 'live-resolver-model',
         attempt: 1,
         status: 'running',
-        startedAt: '2026-12-14T15:37:02.000Z',
+        startedAt: liveStartedAt,
       });
 
       const snapWithMeta = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxStage4Rounds: 10 });
@@ -548,6 +551,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await mkdir(agentsDir, { recursive: true });
     await writeJson(join(agentsDir, 'auditor-live.meta.json'), {
       id: 'auditor-live',
+      generation: 0,
       stage: 4,
       role: 'auditor',
       model: 'audit-model',
@@ -556,10 +560,22 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       startedAt: '2026-12-14T16:00:00.000Z',
     });
 
+    // Stage 3 with no Stage 4 DB activity does NOT probe logs/agents/
+    expect(
+      await loadStage4Progress({
+        stateDir: dir,
+        dbPath,
+        currentStage: 3,
+        runStatus: 'running',
+        safePoints: [],
+      }),
+    ).toBeUndefined();
+
+    // Once currentStage >= 4, active Stage 4 meta is detected alongside open obligations
     const earlyMetaView = await loadStage4Progress({
       stateDir: dir,
       dbPath,
-      currentStage: 3,
+      currentStage: 4,
       runStatus: 'running',
       safePoints: [],
     });
@@ -834,6 +850,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(html).toContain('oracle-verify');
     expect(html).toContain('+5 more finding(s)');
     expect(html).toContain('● running…');
+    expect(html).toContain('data-live-started-at="2026-12-14T15:05:02.000Z"');
+    expect(html).toContain('"stage4StatusMeta"');
+    expect(html).toContain('"stage4GateLabels"');
+    expect(html).toContain('tickStage4LiveDurations');
     expect(html).toContain('final-e2e-tester');
     expect(html).toContain('Open Obligations (12)');
     expect(html).toContain('class="stage-step stage-active" data-stage="4"');
@@ -961,6 +981,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     const reporter = new ProgressReporter({
       projectName: 'embedded-s4-proj',
       runId: 'run-s4-sse',
+      maxStage4Rounds: 12,
     });
     reporter.setStage(4, 'Stage 4: Finalize & Certify');
     const embeddedSrv = new MigrationVisualizerServer({
@@ -972,7 +993,416 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       heartbeatIntervalMs: 60_000,
     });
     activeServers.push(embeddedSrv);
-    await embeddedSrv.start();
+    const embeddedAddr = await embeddedSrv.start();
     expect(embeddedSrv.getCurrentSnapshot().stage4?.currentRound).toBe(2);
+
+    // Embedded --visualize pushes live Stage 4 SSE updates on reporter.notify() without waiting for recordInvocation
+    const embeddedSse = waitForSseSnapshot(
+      `${embeddedAddr.url}/api/events`,
+      (s) => s.stage4?.currentRound === 3,
+    );
+    try {
+      const ledger3 = new RunLedger(join(dir, 'run.db'));
+      try {
+        recordVerificationPass(ledger3, 0, {
+          treeOid: '3333333333333333333333333333333333333333',
+          createdAt: '2026-12-14T17:05:00.000Z',
+          oraclePassed: false,
+          oracleFindings: [{ id: 'o3', severity: 'critical', category: 'oracle', message: 'fail round 3' }],
+        });
+      } finally {
+        ledger3.close();
+      }
+      reporter.notify();
+      const pushed = await embeddedSse.promise;
+      expect(pushed.stage4?.currentRound).toBe(3);
+      expect(pushed.stage4?.status).toBe('resolving');
+    } finally {
+      embeddedSse.close();
+    }
+
+    // writeSnapshot reconciles live Stage 4 data into static progress.json + progress.html
+    const written = await reporter.writeSnapshot(dir);
+    const staticHtml = await readFile(written.htmlPath, 'utf-8');
+    const staticJson = JSON.parse(await readFile(written.jsonPath, 'utf-8')) as ProgressSnapshot;
+    expect(staticJson.stage4?.currentRound).toBe(3);
+    expect(staticJson.stage4?.maxRounds).toBe(12);
+    expect(staticHtml).toContain('Round 3 / 12');
+    expect(staticHtml).toContain('oracle-verify');
+    expect(staticHtml).not.toContain('Round 0 / 12');
+  });
+
+  it('caches agentsDir scans by mtime, filters stale/cross-generation metas, and returns minimal shell on unreadable run.db', async () => {
+    const dir = await makeTempDir('stage4-cache-and-filter');
+    const dbPath = join(dir, 'run.db');
+
+    // Empty or corrupt run.db: undefined during Stage 3, minimal shell during Stage 4
+    await writeFile(dbPath, 'not-a-valid-sqlite-database', 'utf-8');
+    expect(
+      await loadStage4Progress({
+        stateDir: dir,
+        dbPath,
+        currentStage: 3,
+        runStatus: 'running',
+        safePoints: [],
+      }),
+    ).toBeUndefined();
+    expect(
+      await loadStage4Progress({
+        stateDir: dir,
+        dbPath,
+        currentStage: 4,
+        runStatus: 'running',
+        safePoints: [],
+        maxStage4Rounds: 15,
+      }),
+    ).toMatchObject({ status: 'verifying', currentRound: 0, maxRounds: 15 });
+    await rm(dbPath, { force: true });
+
+    // Empty run_meta table also returns minimal shell at Stage 4
+    const emptyLedger = new RunLedger(dbPath);
+    emptyLedger.close();
+    expect(
+      await loadStage4Progress({
+        stateDir: dir,
+        dbPath,
+        currentStage: 4,
+        runStatus: 'running',
+        safePoints: [],
+      }),
+    ).toMatchObject({ status: 'verifying', currentRound: 0 });
+
+    // Populate generation 1 with a passing gate at T=10:10:00Z
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-filter',
+        planHash: 'f'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 1,
+      });
+      recordVerificationPass(ledger, 1, {
+        treeOid: '1111111111111111111111111111111111111111',
+        createdAt: '2026-12-14T10:10:00.000Z',
+        oraclePassed: true,
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const agentsDir = join(dir, 'logs', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+
+    // 1. Cross-generation meta (generation 0 vs active 1) -> ignored
+    await writeJson(join(agentsDir, 'gen0.meta.json'), {
+      id: 'gen0',
+      generation: 0,
+      stage: 4,
+      role: 'auditor',
+      model: 'wrong-gen',
+      attempt: 1,
+      status: 'running',
+      startedAt: '2026-12-14T10:20:00.000Z',
+    });
+    // 2. Pre-lock crashed meta (startedAt < lockAcquiredAt) -> ignored
+    await writeJson(join(agentsDir, 'pre-lock.meta.json'), {
+      id: 'pre-lock',
+      generation: 1,
+      stage: 4,
+      role: 'auditor',
+      model: 'pre-lock-model',
+      attempt: 1,
+      status: 'running',
+      startedAt: '2026-12-14T10:12:00.000Z',
+    });
+    // 3. Pre-latest-gate orphaned meta (startedAt < latestGateAt 10:10:00Z) -> ignored
+    await writeJson(join(agentsDir, 'pre-gate.meta.json'), {
+      id: 'pre-gate',
+      generation: 1,
+      stage: 4,
+      role: 'resolver',
+      model: 'old-round-model',
+      attempt: 1,
+      status: 'running',
+      startedAt: '2026-12-14T10:05:00.000Z',
+    });
+
+    const filteredOut = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T10:15:00.000Z',
+    });
+    expect(filteredOut?.activeInvocation).toBeUndefined();
+
+    // Also verify pre-gate filter alone (with earlier lockAcquiredAt) rejects pre-gate.meta.json
+    const preGateOnly = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T10:00:00.000Z',
+    });
+    expect(preGateOnly?.activeInvocation?.id).toBe('pre-lock');
+
+    // 4. Caching behavior: write an uncached placeholder file and a valid active file
+    const uncachedPath = join(agentsDir, 'other.meta.json');
+    await writeFile(uncachedPath, JSON.stringify({ id: 'other', status: 'ok', stage: 3 }), 'utf-8');
+    const activePath = join(agentsDir, 'live.meta.json');
+    await writeFile(
+      activePath,
+      JSON.stringify({
+        id: 'live-1',
+        generation: 1,
+        stage: 4,
+        role: 'auditor',
+        model: 'live-model',
+        attempt: 1,
+        status: 'running',
+        startedAt: '2026-12-14T10:25:00.000Z',
+      }),
+      'utf-8',
+    );
+
+    const firstHit = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T10:15:00.000Z',
+    });
+    expect(firstHit?.activeInvocation?.id).toBe('live-1');
+
+    // Overwrite uncached `other.meta.json` in place (does NOT change agentsDir mtime!) ->
+    // cache hit only re-reads `live.meta.json`, so `live-1` remains active without full rescan.
+    await writeFile(
+      uncachedPath,
+      JSON.stringify({
+        id: 'sneaky-in-place',
+        generation: 1,
+        stage: 4,
+        role: 'e2e-tester',
+        model: 'sneaky',
+        attempt: 1,
+        status: 'running',
+        startedAt: '2026-12-14T10:26:00.000Z',
+      }),
+      'utf-8',
+    );
+    const cachedHit = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T10:15:00.000Z',
+    });
+    expect(cachedHit?.activeInvocation?.id).toBe('live-1');
+
+    // Complete the cached active file in place -> cache re-reads it and invalidates activeFilePath cleanly
+    await writeFile(
+      activePath,
+      JSON.stringify({
+        id: 'live-1',
+        generation: 1,
+        stage: 4,
+        role: 'auditor',
+        model: 'live-model',
+        attempt: 1,
+        status: 'ok',
+        startedAt: '2026-12-14T10:25:00.000Z',
+      }),
+      'utf-8',
+    );
+    const afterComplete = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T10:15:00.000Z',
+    });
+    expect(afterComplete?.activeInvocation).toBeUndefined();
+
+    // Creating a new file changes agentsDir mtime -> invalidates cache and detects new active meta
+    await writeJson(join(agentsDir, 'live-2.meta.json'), {
+      id: 'live-2',
+      generation: 1,
+      stage: 4,
+      role: 'e2e-tester',
+      model: 'e2e-model',
+      attempt: 1,
+      status: 'running',
+      startedAt: '2026-12-14T10:30:00.000Z',
+    });
+    const afterNewFile = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T10:15:00.000Z',
+    });
+    expect(afterNewFile?.activeInvocation?.id).toBe('live-2');
+    expect(afterNewFile?.status).toBe('finalizing');
+  });
+
+  it('backfills non-audit gates for final-cross-unit-audit, ignores stale failed audits, excludes final* from currentRound, and tracks zero-edit resolver attempts', async () => {
+    const dir = await makeTempDir('stage4-audit-and-rounds');
+    const dbPath = join(dir, 'run.db');
+    const treeA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const treeF = 'ffffffffffffffffffffffffffffffffffffffff';
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-audit-rounds',
+        planHash: 'a'.repeat(64),
+        activeCommit: treeA,
+        status: 'running',
+        generation: 0,
+      });
+
+      // Round 1 (verified on treeA): passes verification, then FAILS cross-unit-audit
+      recordVerificationPass(ledger, 0, {
+        treeOid: treeA,
+        createdAt: '2026-12-14T11:00:00.000Z',
+        oraclePassed: true,
+      });
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:verified-cross-unit-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: treeA,
+        passed: false,
+        findings: [{ id: 'aud-1', severity: 'critical', category: 'audit', message: 'boundary gap' }],
+        createdAt: '2026-12-14T11:01:00.000Z',
+      });
+      // Two zero-edit resolver attempts after Round 1
+      ledger.recordInvocation({
+        id: 'res-a1',
+        generation: 0,
+        stage: 4,
+        role: 'resolver',
+        model: 'm1',
+        attempt: 1,
+        inputTokens: 1000,
+        cachedTokens: 0,
+        outputTokens: 100,
+        costUsd: 0.05,
+        durationMs: 10_000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T11:02:00.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'res-a2',
+        generation: 0,
+        stage: 4,
+        role: 'resolver',
+        model: 'm1',
+        attempt: 2,
+        inputTokens: 1000,
+        cachedTokens: 0,
+        outputTokens: 100,
+        costUsd: 0.06,
+        durationMs: 12_000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T11:03:00.000Z',
+      });
+
+      // Round 2 (fresh verified pass on SAME treeA): must NOT pull old failed audit forward!
+      recordVerificationPass(ledger, 0, {
+        treeOid: treeA,
+        createdAt: '2026-12-14T11:05:00.000Z',
+        oraclePassed: true,
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const afterRound2 = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 5,
+    });
+    expect(afterRound2?.currentRound).toBe(2);
+    expect(afterRound2?.rounds[0]?.resolver?.id).toBe('res-a2');
+    expect(afterRound2?.rounds[0]?.resolverAttempts).toBe(2);
+    expect(afterRound2?.latestGates.map((g) => g.gateName)).toEqual([
+      'verified-build',
+      'verified-lint',
+      'verified-test',
+      'oracle-verify',
+    ]);
+    // No passed audit yet -> must be 'auditing', NEVER 'finalizing'
+    expect(afterRound2?.status).toBe('auditing');
+
+    // Now add finalization verification (`final-e2e-tester` on treeF) + `final-cross-unit-audit` (`scopeId: 'final'` on treeF)
+    const ledger2 = new RunLedger(dbPath);
+    try {
+      recordVerificationPass(ledger2, 0, {
+        scopeId: 'final-e2e-tester',
+        treeOid: treeF,
+        createdAt: '2026-12-14T11:10:00.000Z',
+        oraclePassed: true,
+      });
+      ledger2.recordGateResult(0, {
+        id: 'stage4:final:final-cross-unit-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'final',
+        gateName: 'final-cross-unit-audit',
+        treeOid: treeF,
+        passed: true,
+        findings: [],
+        createdAt: '2026-12-14T11:12:00.000Z',
+      });
+    } finally {
+      ledger2.close();
+    }
+
+    const afterFinalAudit = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 5,
+    });
+    // Timeline has 4 entries (2 verified + final-e2e-tester + final), but currentRound counts ONLY 'verified' (2)!
+    expect(afterFinalAudit?.rounds).toHaveLength(4);
+    expect(afterFinalAudit?.currentRound).toBe(2);
+    expect(afterFinalAudit?.status).toBe('finalizing');
+    // Audit-only latest round on treeF backfills build/lint/test/oracle from immediately preceding final-e2e-tester round!
+    expect(afterFinalAudit?.latestGates.map((g) => g.gateName)).toEqual([
+      'final-e2e-tester-build',
+      'final-e2e-tester-lint',
+      'final-e2e-tester-test',
+      'oracle-verify',
+      'final-cross-unit-audit',
+    ]);
+
+    const html = await renderMigrationVisualizerHtml({
+      ...createWaitingSnapshot('audit-ui'),
+      runId: 'run-audit-rounds',
+      runStatus: 'running',
+      currentStage: 4,
+      stageLabel: 'Stage 4: Finalize & Certify',
+      stage4: afterFinalAudit!,
+    });
+    expect(html).toContain('Round 2 / 5');
+    expect(html).toContain('2 attempts');
+    expect(html).toContain('final-e2e-tester-build');
+    expect(html).toContain('final-cross-unit-audit');
   });
 });
