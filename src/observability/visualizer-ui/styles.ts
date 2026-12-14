@@ -60,12 +60,14 @@ export function renderVisualizerStyles(): string {
       overflow: hidden;
     }
 
-    /* Row 1: Slim Operator Header (~48px) */
+    /* Row 1: Slim Operator Header (~48px, wraps cleanly on narrow viewports) */
     .top-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      flex-wrap: wrap;
+      column-gap: 10px;
+      row-gap: 6px;
       min-height: 48px;
       padding: 6px 14px;
       background: var(--surface);
@@ -78,7 +80,7 @@ export function renderVisualizerStyles(): string {
       align-items: center;
       gap: 8px;
       min-width: 0;
-      flex-shrink: 1;
+      flex-shrink: 0;
     }
     .project-title {
       margin: 0;
@@ -89,17 +91,22 @@ export function renderVisualizerStyles(): string {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 240px;
+      max-width: 220px;
     }
     .header-kpis {
       display: flex;
       align-items: center;
       gap: 6px;
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      scrollbar-width: none;
+      flex-wrap: wrap;
+      min-width: 0;
     }
-    .header-kpis::-webkit-scrollbar { display: none; }
+    @media (max-width: 1480px) {
+      .header-kpis {
+        order: 3;
+        flex-basis: 100%;
+        padding-top: 2px;
+      }
+    }
     .kpi-pill {
       display: inline-flex;
       align-items: center;

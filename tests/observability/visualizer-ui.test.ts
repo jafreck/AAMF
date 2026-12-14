@@ -161,6 +161,8 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(unitSvg).toContain('dag-bar-run');
     expect(unitSvg).toContain('dag-bar-fail');
     expect(unitSvg).toContain('▲ 4 debt');
+    expect(unitSvg).toContain('4 open Stage 3 audit-debt findings tracked for Stage 4 verification/oracle closure');
+    expect(unitSvg).not.toContain('▲ 2 debt');
     expect(unitSvg).toContain('● Audit 8/22');
     expect(unitSvg).toContain('+1 WIP');
     expect(unitSvg).toContain('15m · $4.50');

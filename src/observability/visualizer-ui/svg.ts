@@ -283,10 +283,11 @@ function renderUnitNodeSvg(node: UnitGraphNode, animateActive = true): string {
   }
   const footerRight = rightParts.join(' · ');
 
-  const debtCount = node.openDebtCount ?? node.openObligationsCount ?? 0;
+  const debtCount = node.openDebtCount ?? 0;
+  const debtTip = `${debtCount} open Stage 3 audit-debt finding${debtCount === 1 ? '' : 's'} tracked for Stage 4 verification/oracle closure`;
   const debtBadge =
     debtCount > 0
-      ? `<g class="dag-debt-badge"><rect x="${node.width - 56}" y="30" width="46" height="15" rx="7.5" fill="#78350f" stroke="#fbbf24" stroke-width="0.7" /><text x="${node.width - 33}" y="40.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fef3c7">▲ ${debtCount} debt</text></g>`
+      ? `<g class="dag-debt-badge"><title>${escapeHtml(debtTip)}</title><rect x="${node.width - 56}" y="30" width="46" height="15" rx="7.5" fill="#78350f" stroke="#fbbf24" stroke-width="0.7" /><text x="${node.width - 33}" y="40.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fef3c7">▲ ${debtCount} debt</text></g>`
       : '<g class="dag-debt-badge"></g>';
 
   const row1Y = barY + 20;

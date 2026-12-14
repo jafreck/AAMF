@@ -633,9 +633,10 @@ export function renderVisualizerClientScript(): string {
             ? Math.min(barW - pubW - wipW, Math.max(4, Math.round((barW * Math.min(n.activeAgentCount, info.total - info.completed)) / info.total)))
             : 0;
           const failW = n.state === 'failed' && pubW + wipW + runW < barW ? Math.min(barW - pubW - wipW - runW, 18) : 0;
-          const debt = n.openDebtCount || n.openObligationsCount || 0;
+          const debt = n.openDebtCount || 0;
+          const debtTip = debt + ' open Stage 3 audit-debt finding' + (debt === 1 ? '' : 's') + ' tracked for Stage 4 verification/oracle closure';
           const debtBadge = debt > 0
-            ? '<g class="dag-debt-badge"><rect x="' + (n.width - 56) + '" y="30" width="46" height="15" rx="7.5" fill="#78350f" stroke="#fbbf24" stroke-width="0.7" /><text x="' + (n.width - 33) + '" y="40.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fef3c7">▲ ' + debt + ' debt</text></g>'
+            ? '<g class="dag-debt-badge"><title>' + esc(debtTip) + '</title><rect x="' + (n.width - 56) + '" y="30" width="46" height="15" rx="7.5" fill="#78350f" stroke="#fbbf24" stroke-width="0.7" /><text x="' + (n.width - 33) + '" y="40.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fef3c7">▲ ' + debt + ' debt</text></g>'
             : '<g class="dag-debt-badge"></g>';
           const showTwo = n.height >= 92 && info.footerRight.length > 0;
           const bx = n.width - 92;
@@ -733,11 +734,12 @@ export function renderVisualizerClientScript(): string {
           if (ptEl) ptEl.textContent = showTwo ? info.progressText : trunc(info.footerRight ? info.completed + '/' + info.total + ' (' + info.pct + '%) · ' + info.footerRight : info.progressText, 34);
           const ftEl = el.querySelector('.dag-unit-footer-text');
           if (ftEl) ftEl.textContent = showTwo ? trunc(info.modeTag + ' · ' + info.footerRight, 32) : '';
-          const debt = n.openDebtCount || n.openObligationsCount || 0;
+          const debt = n.openDebtCount || 0;
           const debtEl = el.querySelector('.dag-debt-badge');
           if (debtEl) {
+            const debtTip = debt + ' open Stage 3 audit-debt finding' + (debt === 1 ? '' : 's') + ' tracked for Stage 4 verification/oracle closure';
             debtEl.innerHTML = debt > 0
-              ? '<rect x="' + (n.width - 56) + '" y="30" width="46" height="15" rx="7.5" fill="#78350f" stroke="#fbbf24" stroke-width="0.7" /><text x="' + (n.width - 33) + '" y="40.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fef3c7">▲ ' + debt + ' debt</text>'
+              ? '<title>' + esc(debtTip) + '</title><rect x="' + (n.width - 56) + '" y="30" width="46" height="15" rx="7.5" fill="#78350f" stroke="#fbbf24" stroke-width="0.7" /><text x="' + (n.width - 33) + '" y="40.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fef3c7">▲ ' + debt + ' debt</text>'
               : '';
           }
           const subEl = el.querySelector('.dag-node-sub');
@@ -2487,11 +2489,27 @@ export function renderVisualizerClientScript(): string {
       });
       viewport.addEventListener('wheel', (ev) => {
         ev.preventDefault();
+        const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 120 : 1;
+        const dx = ev.deltaX * unit;
+        const dy = ev.deltaY * unit;
+
+        if (!ev.ctrlKey && (ev.shiftKey || Math.abs(dx) > Math.abs(dy))) {
+          const panDx = ev.shiftKey && dx === 0 ? dy : dx;
+          const panDy = ev.shiftKey ? 0 : dy;
+          panX -= Math.max(-80, Math.min(80, panDx)) * 0.75;
+          panY -= Math.max(-80, Math.min(80, panDy)) * 0.75;
+          applyTransform();
+          return;
+        }
+
+        const clampedDy = Math.max(-50, Math.min(50, dy));
+        if (clampedDy === 0) return;
+        const sensitivity = ev.ctrlKey ? 0.0045 : 0.0015;
+        const factor = Math.exp(-clampedDy * sensitivity);
+        const next = Math.max(0.03, Math.min(2.5, scale * factor));
         const rect = viewport.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const my = ev.clientY - rect.top;
-        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-        const next = Math.max(0.14, Math.min(2.4, scale * factor));
         panX = mx - ((mx - panX) * next) / scale;
         panY = my - ((my - panY) * next) / scale;
         scale = next;
