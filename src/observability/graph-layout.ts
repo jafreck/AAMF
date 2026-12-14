@@ -203,6 +203,35 @@ export const UNIT_STATE_STYLES: Readonly<Record<UnitVisualState, StateVisualStyl
   },
 });
 
+export interface TaskNodeTelemetry {
+  readonly durationMs?: number;
+  readonly computeMs?: number;
+  readonly costUsd?: number;
+  readonly attempts?: number;
+  readonly invocations?: number;
+  readonly wipCompleted?: boolean;
+  readonly ownedPaths?: readonly string[];
+}
+
+export interface UnitNodeTelemetry {
+  readonly activeWallMs?: number;
+  readonly computeMs?: number;
+  readonly gateMs?: number;
+  readonly costUsd?: number;
+  readonly invocations?: number;
+  readonly activePhase?: string;
+  readonly activeAgentCount?: number;
+  readonly wipCompletedTasks?: number;
+  readonly publishedTasks?: number;
+  readonly openDebtCount?: number;
+  readonly openObligationsCount?: number;
+}
+
+export interface GraphLayoutTelemetry {
+  readonly tasks?: ReadonlyMap<string, TaskNodeTelemetry> | Readonly<Record<string, TaskNodeTelemetry>>;
+  readonly units?: ReadonlyMap<string, UnitNodeTelemetry> | Readonly<Record<string, UnitNodeTelemetry>>;
+}
+
 export interface DagLayoutOptions {
   readonly nodeWidth?: number;
   readonly nodeHeight?: number;
@@ -210,6 +239,7 @@ export interface DagLayoutOptions {
   readonly rowGap?: number;
   readonly paddingX?: number;
   readonly paddingY?: number;
+  readonly telemetry?: GraphLayoutTelemetry;
 }
 
 export interface LayoutNodeBase {
@@ -231,12 +261,21 @@ export interface TaskGraphNode extends LayoutNodeBase {
   readonly unitExecutionMode: UnitExecutionModeVisual;
   readonly taskKind?: TaskNodeKind;
   readonly name: string;
+  readonly displayName: string;
   readonly state: TaskVisualState;
   readonly rawStatus: TaskProgressEntry['status'];
   readonly waitReason?: string;
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
   readonly lastError?: string;
+  readonly externalDependsOn?: readonly string[];
+  readonly externalDependents?: readonly string[];
+  readonly durationMs?: number;
+  readonly computeMs?: number;
+  readonly costUsd?: number;
+  readonly attempts?: number;
+  readonly invocations?: number;
+  readonly wipCompleted?: boolean;
 }
 
 export interface UnitGroupBox {
@@ -251,6 +290,14 @@ export interface UnitGroupBox {
   readonly width: number;
   readonly height: number;
   readonly headerHeight: number;
+  readonly activeWallMs?: number;
+  readonly computeMs?: number;
+  readonly costUsd?: number;
+  readonly activePhase?: string;
+  readonly activeAgentCount?: number;
+  readonly wipCompletedTasks?: number;
+  readonly publishedTasks?: number;
+  readonly openDebtCount?: number;
 }
 
 export interface UnitGraphNode extends LayoutNodeBase {
@@ -261,6 +308,17 @@ export interface UnitGraphNode extends LayoutNodeBase {
   readonly executionMode: UnitExecutionModeVisual;
   readonly totalTasks: number;
   readonly completedTasks: number;
+  readonly activeWallMs?: number;
+  readonly computeMs?: number;
+  readonly gateMs?: number;
+  readonly costUsd?: number;
+  readonly invocations?: number;
+  readonly activePhase?: string;
+  readonly activeAgentCount?: number;
+  readonly wipCompletedTasks?: number;
+  readonly publishedTasks?: number;
+  readonly openDebtCount?: number;
+  readonly openObligationsCount?: number;
 }
 
 export interface GraphEdge {
@@ -284,6 +342,8 @@ export interface TaskGraphLayout {
   readonly edges: readonly GraphEdge[];
   readonly groups: readonly UnitGroupBox[];
   readonly stateCounts: Readonly<Record<TaskVisualState, number>>;
+  readonly plannedStateCounts: Readonly<Record<TaskVisualState, number>>;
+  readonly lifecycleCount: number;
 }
 
 export interface UnitGraphLayout {
@@ -346,6 +406,15 @@ interface CachedTaskGeometry {
   readonly unitEdges: readonly RoutedEdge[];
 }
 
+interface LayoutGeometryConfig {
+  readonly nodeWidth: number;
+  readonly nodeHeight: number;
+  readonly columnGap: number;
+  readonly rowGap: number;
+  readonly paddingX: number;
+  readonly paddingY: number;
+}
+
 interface ElkSpacing {
   readonly betweenLayers: number;
   readonly nodeNode: number;
@@ -353,7 +422,12 @@ interface ElkSpacing {
   readonly edgeEdge: number;
 }
 
-const DEFAULT_LAYOUT: Required<DagLayoutOptions> = Object.freeze({
+type TaskProgressEntryWithOptionalMeta = TaskProgressEntry & {
+  readonly wipCompleted?: boolean;
+  readonly ownedPaths?: readonly string[];
+};
+
+const DEFAULT_LAYOUT: LayoutGeometryConfig = Object.freeze({
   nodeWidth: 244,
   nodeHeight: 76,
   columnGap: 56,
@@ -362,7 +436,7 @@ const DEFAULT_LAYOUT: Required<DagLayoutOptions> = Object.freeze({
   paddingY: 28,
 });
 
-const DEFAULT_UNIT_LAYOUT: Required<DagLayoutOptions> = Object.freeze({
+const DEFAULT_UNIT_LAYOUT: LayoutGeometryConfig = Object.freeze({
   ...DEFAULT_LAYOUT,
   nodeHeight: 84,
 });
@@ -374,9 +448,273 @@ const GROUP_PAD_X = 20;
 const GROUP_PAD_Y = 16;
 const CORNER_RADIUS = 8;
 const MAX_GEOMETRY_CACHE = 16;
+const MIN_MEANINGFUL_LABEL_CHARS = 4;
+const MIN_SHARED_PREFIX_CHARS = 12;
+const LEADING_LABEL_SEP_RE = /^[\s:\-—–/_|·•]+/;
+const UNIT_STOPWORDS = new Set(['the', 'a', 'an', 'of', 'in', 'for', 'and', 'to', 'on', 'with', 'by']);
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const roundCoord = (n: number): number => Math.round(n * 10) / 10;
+
+function resolveGeometryConfig(
+  defaults: LayoutGeometryConfig,
+  options?: DagLayoutOptions,
+): LayoutGeometryConfig {
+  return {
+    nodeWidth: options?.nodeWidth ?? defaults.nodeWidth,
+    nodeHeight: options?.nodeHeight ?? defaults.nodeHeight,
+    columnGap: options?.columnGap ?? defaults.columnGap,
+    rowGap: options?.rowGap ?? defaults.rowGap,
+    paddingX: options?.paddingX ?? defaults.paddingX,
+    paddingY: options?.paddingY ?? defaults.paddingY,
+  };
+}
+
+function lookupTelemetry<T>(
+  source: ReadonlyMap<string, T> | Readonly<Record<string, T>> | undefined,
+  key: string,
+): T | undefined {
+  if (!source) return undefined;
+  if (source instanceof Map) return source.get(key);
+  return Object.prototype.hasOwnProperty.call(source, key)
+    ? (source as Readonly<Record<string, T>>)[key]
+    : undefined;
+}
+
+function stripLeadingSeparators(value: string): string {
+  return value.replace(LEADING_LABEL_SEP_RE, '').trim();
+}
+
+function extractPrimaryFileStem(ownedPaths?: readonly string[]): string | undefined {
+  if (!ownedPaths || ownedPaths.length === 0) return undefined;
+  let fallback: string | undefined;
+  for (const rawPath of ownedPaths) {
+    const trimmed = rawPath.trim();
+    if (!trimmed) continue;
+    const segments = trimmed.split(/[/\\]+/).filter((s) => s.length > 0);
+    const base = segments[segments.length - 1];
+    if (!base) continue;
+    const dotIdx = base.lastIndexOf('.');
+    const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+    if (!stem) continue;
+    if (fallback === undefined) fallback = stem;
+    const lower = stem.toLowerCase();
+    if (lower !== 'mod' && lower !== 'lib' && lower !== 'index') {
+      return stem;
+    }
+  }
+  return fallback;
+}
+
+function isWordBoundaryChar(ch: string | undefined): boolean {
+  return ch === undefined || !/[a-zA-Z0-9]/.test(ch);
+}
+
+/**
+ * Produce a concise, card-friendly display label for a single task by stripping
+ * redundant leading prefixes shared with `unitName` (when the remaining text is
+ * still meaningful, >= 4 chars), falling back to the primary owned file stem or
+ * `taskId` when `taskName` is blank.
+ */
+export function disambiguateTaskLabel(
+  taskName: string,
+  unitName: string,
+  taskId: string,
+  ownedPaths?: readonly string[],
+): string {
+  const trimmed = taskName.trim();
+  if (trimmed.length === 0) {
+    return extractPrimaryFileStem(ownedPaths) ?? taskId;
+  }
+
+  const trimmedUnit = unitName.trim();
+  if (trimmedUnit.length === 0) return trimmed;
+
+  const lowerTask = trimmed.toLowerCase();
+  const lowerUnit = trimmedUnit.toLowerCase();
+
+  // 1. Exact leading match against full unitName at a word boundary
+  if (lowerTask.startsWith(lowerUnit) && isWordBoundaryChar(trimmed[trimmedUnit.length])) {
+    const remainder = stripLeadingSeparators(trimmed.slice(trimmedUnit.length));
+    if (remainder.length >= MIN_MEANINGFUL_LABEL_CHARS) return remainder;
+  }
+
+  // 2. Leading match against non-stopword tokens of unitName
+  const unitWords = new Set(
+    lowerUnit
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length > 0 && !UNIT_STOPWORDS.has(w)),
+  );
+  if (unitWords.size === 0) return trimmed;
+
+  let cursor = 0;
+  let matchedWords = 0;
+  while (cursor < trimmed.length) {
+    const wordMatch = /^[a-zA-Z0-9]+/.exec(trimmed.slice(cursor));
+    if (!wordMatch) break;
+    const word = wordMatch[0]!;
+    if (!unitWords.has(word.toLowerCase())) break;
+    cursor += word.length;
+    matchedWords += 1;
+    const sepMatch = LEADING_LABEL_SEP_RE.exec(trimmed.slice(cursor));
+    if (!sepMatch) break;
+    cursor += sepMatch[0]!.length;
+  }
+
+  if (matchedWords > 0) {
+    const remainder = stripLeadingSeparators(trimmed.slice(cursor));
+    if (remainder.length >= MIN_MEANINGFUL_LABEL_CHARS) return remainder;
+  }
+
+  return trimmed;
+}
+
+interface LabelToken {
+  readonly key: string;
+  readonly end: number;
+}
+
+interface PrefixTrieNode {
+  readonly depth: number;
+  readonly indices: number[];
+  readonly children: Map<string, PrefixTrieNode>;
+}
+
+function tokenizeLabelWords(label: string): LabelToken[] {
+  const tokens: LabelToken[] = [];
+  const re = /[^\s:/—–|·•]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(label)) !== null) {
+    const raw = match[0];
+    const key = raw.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '').toLowerCase();
+    if (key.length > 0) {
+      tokens.push({ key, end: match.index + raw.length });
+    }
+  }
+  return tokens;
+}
+
+function stripSharedWordPrefixes(labels: string[]): void {
+  const tokenized = labels.map((label) => tokenizeLabelWords(label));
+  const root: PrefixTrieNode = { depth: 0, indices: [], children: new Map() };
+
+  for (let i = 0; i < tokenized.length; i += 1) {
+    let curr = root;
+    for (const token of tokenized[i]!) {
+      let next = curr.children.get(token.key);
+      if (!next) {
+        next = { depth: curr.depth + 1, indices: [], children: new Map() };
+        curr.children.set(token.key, next);
+      }
+      next.indices.push(i);
+      curr = next;
+    }
+  }
+
+  const getPrefixCharLen = (node: PrefixTrieNode): number =>
+    tokenized[node.indices[0]!]![node.depth - 1]!.end;
+
+  const stripAtDepth = (idx: number, depth: number): string =>
+    stripLeadingSeparators(labels[idx]!.slice(tokenized[idx]![depth - 1]!.end));
+
+  const visit = (node: PrefixTrieNode): void => {
+    for (const child of node.children.values()) {
+      if (child.indices.length < 2) continue;
+
+      const chain: PrefixTrieNode[] = [child];
+      let curr = child;
+      while (curr.children.size === 1) {
+        const onlyChild = curr.children.values().next().value!;
+        if (onlyChild.indices.length !== child.indices.length) break;
+        chain.push(onlyChild);
+        curr = onlyChild;
+      }
+
+      if (getPrefixCharLen(curr) < MIN_SHARED_PREFIX_CHARS) {
+        visit(curr);
+        continue;
+      }
+
+      // Prefer the deepest prefix >= 12 chars that preserves a >= 4-char remainder for every task in the group;
+      // otherwise use the deepest prefix >= 12 chars and only strip tasks whose remainder is >= 4 chars.
+      let chosen: PrefixTrieNode | undefined;
+      for (let k = chain.length - 1; k >= 0; k -= 1) {
+        const cand = chain[k]!;
+        if (getPrefixCharLen(cand) < MIN_SHARED_PREFIX_CHARS) break;
+        if (cand.indices.every((idx) => stripAtDepth(idx, cand.depth).length >= MIN_MEANINGFUL_LABEL_CHARS)) {
+          chosen = cand;
+          break;
+        }
+      }
+      chosen ??= curr;
+
+      for (const idx of chosen.indices) {
+        const rem = stripAtDepth(idx, chosen.depth);
+        if (rem.length >= MIN_MEANINGFUL_LABEL_CHARS) {
+          labels[idx] = rem;
+        }
+      }
+    }
+  };
+
+  visit(root);
+}
+
+/**
+ * Batch-disambiguate task display labels within a single compilation unit:
+ * 1. Strips redundant leading prefixes shared with `unitName`.
+ * 2. Detects >= 2 tasks sharing a long common word prefix (>= 12 chars) and
+ *    strips that boilerplate prefix so each card's distinguishing suffix is visible.
+ * 3. Falls back to the primary target file stem from `ownedPaths` or `taskId`
+ *    when a stripped label is empty or collides with another task in the unit.
+ */
+export function disambiguateUnitTaskLabels(
+  tasks: readonly { readonly taskId: string; readonly name: string; readonly ownedPaths?: readonly string[] }[],
+  unitName: string,
+): ReadonlyMap<string, string> {
+  if (tasks.length === 0) return new Map();
+
+  const labels = tasks.map((t) => disambiguateTaskLabel(t.name, unitName, t.taskId, t.ownedPaths));
+  if (tasks.length >= 2) {
+    stripSharedWordPrefixes(labels);
+  }
+
+  const labelCounts = new Map<string, number>();
+  for (const label of labels) {
+    const key = label.toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
+  }
+
+  // First fallback pass: replace empty or colliding labels with primary owned file stem or taskId
+  const needsFallback = new Set<number>();
+  for (let i = 0; i < labels.length; i += 1) {
+    const label = labels[i]!;
+    if (label.length === 0 || (labelCounts.get(label.toLowerCase()) ?? 0) > 1) {
+      needsFallback.add(i);
+      labels[i] = extractPrimaryFileStem(tasks[i]!.ownedPaths) ?? tasks[i]!.taskId;
+    }
+  }
+
+  // Second pass: if a file-stem fallback still collides within the unit, fall back to taskId
+  if (needsFallback.size > 0) {
+    const resolvedCounts = new Map<string, number>();
+    for (const label of labels) {
+      const key = label.toLowerCase();
+      resolvedCounts.set(key, (resolvedCounts.get(key) ?? 0) + 1);
+    }
+    for (const idx of needsFallback) {
+      if ((resolvedCounts.get(labels[idx]!.toLowerCase()) ?? 0) > 1) {
+        labels[idx] = tasks[idx]!.taskId;
+      }
+    }
+  }
+
+  const result = new Map<string, string>();
+  for (let i = 0; i < tasks.length; i += 1) {
+    result.set(tasks[i]!.taskId, labels[i]!);
+  }
+  return result;
+}
 
 const ElkCtor =
   (ELKModule as unknown as { readonly default?: new () => ELK }).default
@@ -998,14 +1336,14 @@ function resolveUnitEdgeState(fromState: UnitVisualState, toState: UnitVisualSta
 }
 
 async function computeFlatGeometryElk(
-  tag: 'flat' | 'units',
+  cachePrefix: readonly unknown[],
   ids: readonly string[],
   depsById: ReadonlyMap<string, readonly string[]>,
-  cfg: Required<DagLayoutOptions>,
+  cfg: LayoutGeometryConfig,
   spacing: ElkSpacing,
 ): Promise<CachedFlatGeometry> {
   const directEdges = extractDirectEdges(ids, depsById);
-  const cacheKey = JSON.stringify([tag, cfg, ids, directEdges.map((e) => e.id)]);
+  const cacheKey = JSON.stringify([...cachePrefix, cfg, ids, directEdges.map((e) => e.id)]);
   const cached = flatGeometryCache.get(cacheKey);
   if (cached) return cached;
 
@@ -1037,12 +1375,12 @@ async function computeTaskGeometryElk(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[],
   depsById: ReadonlyMap<string, readonly string[]>,
-  cfg: Required<DagLayoutOptions>,
+  cfg: LayoutGeometryConfig,
 ): Promise<CachedTaskGeometry> {
   // Flat ELK layout when no units are declared
   if (units.length === 0) {
     const ids = tasks.map((t) => t.taskId).sort(cmp);
-    const flat = await computeFlatGeometryElk('flat', ids, depsById, cfg, {
+    const flat = await computeFlatGeometryElk(['flat'], ids, depsById, cfg, {
       betweenLayers: cfg.columnGap,
       nodeNode: cfg.rowGap,
       edgeNode: 14,
@@ -1206,7 +1544,7 @@ function createEmptyUnitStateCounts(): Record<UnitVisualState, number> {
 }
 
 export function createEmptyTaskGraphLayout(options?: DagLayoutOptions): TaskGraphLayout {
-  const cfg = { ...DEFAULT_LAYOUT, ...options };
+  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   return {
     width: cfg.paddingX * 2 + cfg.nodeWidth,
     height: cfg.paddingY * 2 + cfg.nodeHeight,
@@ -1215,11 +1553,13 @@ export function createEmptyTaskGraphLayout(options?: DagLayoutOptions): TaskGrap
     edges: [],
     groups: [],
     stateCounts: createEmptyTaskStateCounts(),
+    plannedStateCounts: createEmptyTaskStateCounts(),
+    lifecycleCount: 0,
   };
 }
 
 export function createEmptyUnitGraphLayout(options?: DagLayoutOptions): UnitGraphLayout {
-  const cfg = { ...DEFAULT_UNIT_LAYOUT, ...options };
+  const cfg = resolveGeometryConfig(DEFAULT_UNIT_LAYOUT, options);
   return {
     width: cfg.paddingX * 2 + cfg.nodeWidth,
     height: cfg.paddingY * 2 + cfg.nodeHeight,
@@ -1227,6 +1567,143 @@ export function createEmptyUnitGraphLayout(options?: DagLayoutOptions): UnitGrap
     nodes: [],
     edges: [],
     stateCounts: createEmptyUnitStateCounts(),
+  };
+}
+
+function buildDisplayNamesByTaskId(
+  tasks: readonly TaskProgressEntry[],
+  unitById: ReadonlyMap<string, UnitProgressEntry>,
+  telemetry?: GraphLayoutTelemetry,
+): Map<string, string> {
+  const displayNames = new Map<string, string>();
+  const leavesByUnit = new Map<string, Array<{
+    readonly taskId: string;
+    readonly name: string;
+    readonly ownedPaths?: readonly string[];
+  }>>();
+
+  for (const entry of tasks) {
+    if (isLifecycleTaskId(entry.taskId)) {
+      displayNames.set(entry.taskId, entry.name || entry.taskId);
+      continue;
+    }
+    const taskTelemetry = lookupTelemetry(telemetry?.tasks, entry.taskId);
+    const ownedPaths = taskTelemetry?.ownedPaths ?? (entry as TaskProgressEntryWithOptionalMeta).ownedPaths;
+    const item = {
+      taskId: entry.taskId,
+      name: entry.name || entry.taskId,
+      ...(ownedPaths !== undefined ? { ownedPaths } : {}),
+    };
+    const list = leavesByUnit.get(entry.unitId);
+    if (list) list.push(item);
+    else leavesByUnit.set(entry.unitId, [item]);
+  }
+
+  for (const [unitId, unitLeaves] of leavesByUnit.entries()) {
+    const unitName = unitById.get(unitId)?.name ?? unitId;
+    const resolved = disambiguateUnitTaskLabels(unitLeaves, unitName);
+    for (const [taskId, label] of resolved.entries()) {
+      displayNames.set(taskId, label);
+    }
+  }
+
+  return displayNames;
+}
+
+function buildTaskNodesAndCounts(opts: {
+  readonly orderedNodeIds: readonly string[];
+  readonly nodeCoords: ReadonlyMap<string, NodeCoord>;
+  readonly taskById: ReadonlyMap<string, TaskProgressEntry>;
+  readonly unitById: ReadonlyMap<string, UnitProgressEntry>;
+  readonly unitModes: ReadonlyMap<string, UnitExecutionModeVisual>;
+  readonly stateDetails: ReadonlyMap<string, ResolvedTaskStateInfo>;
+  readonly displayNames: ReadonlyMap<string, string>;
+  readonly depsById: ReadonlyMap<string, readonly string[]>;
+  readonly dependentsById: ReadonlyMap<string, readonly string[]>;
+  readonly externalDepsById?: ReadonlyMap<string, readonly string[]>;
+  readonly externalDependentsById?: ReadonlyMap<string, readonly string[]>;
+  readonly telemetry?: GraphLayoutTelemetry;
+}): {
+  readonly nodes: TaskGraphNode[];
+  readonly stateCounts: Record<TaskVisualState, number>;
+  readonly plannedStateCounts: Record<TaskVisualState, number>;
+  readonly lifecycleCount: number;
+} {
+  const stateCounts = createEmptyTaskStateCounts();
+  const plannedStateCounts = createEmptyTaskStateCounts();
+  let lifecycleCount = 0;
+
+  const nodes: TaskGraphNode[] = opts.orderedNodeIds.map((id) => {
+    const pos = opts.nodeCoords.get(id)!;
+    const entry = opts.taskById.get(id)!;
+    const detail = opts.stateDetails.get(id)!;
+    const taskKind = getTaskNodeKind(entry.taskId);
+    const taskTelemetry = lookupTelemetry(opts.telemetry?.tasks, entry.taskId);
+    const wipCompleted =
+      taskTelemetry?.wipCompleted ?? (entry as TaskProgressEntryWithOptionalMeta).wipCompleted;
+    const extDeps = opts.externalDepsById?.get(id);
+    const extDependents = opts.externalDependentsById?.get(id);
+
+    stateCounts[detail.state] += 1;
+    if (taskKind === 'task') {
+      plannedStateCounts[detail.state] += 1;
+    } else {
+      lifecycleCount += 1;
+    }
+
+    return {
+      id,
+      ...pos,
+      dependsOn: opts.depsById.get(id) ?? [],
+      dependents: opts.dependentsById.get(id) ?? [],
+      taskId: entry.taskId,
+      unitId: entry.unitId,
+      unitName: opts.unitById.get(entry.unitId)?.name ?? entry.unitId,
+      unitExecutionMode: opts.unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
+      taskKind,
+      name: entry.name || entry.taskId,
+      displayName: opts.displayNames.get(entry.taskId) ?? (entry.name || entry.taskId),
+      state: detail.state,
+      rawStatus: entry.status,
+      ...(detail.waitReason !== undefined ? { waitReason: detail.waitReason } : {}),
+      ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
+      ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
+      ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
+      ...(extDeps !== undefined && extDeps.length > 0 ? { externalDependsOn: extDeps } : {}),
+      ...(extDependents !== undefined && extDependents.length > 0 ? { externalDependents: extDependents } : {}),
+      ...(taskTelemetry?.durationMs !== undefined ? { durationMs: taskTelemetry.durationMs } : {}),
+      ...(taskTelemetry?.computeMs !== undefined ? { computeMs: taskTelemetry.computeMs } : {}),
+      ...(taskTelemetry?.costUsd !== undefined ? { costUsd: taskTelemetry.costUsd } : {}),
+      ...(taskTelemetry?.attempts !== undefined ? { attempts: taskTelemetry.attempts } : {}),
+      ...(taskTelemetry?.invocations !== undefined ? { invocations: taskTelemetry.invocations } : {}),
+      ...(wipCompleted !== undefined ? { wipCompleted } : {}),
+    };
+  });
+
+  return { nodes, stateCounts, plannedStateCounts, lifecycleCount };
+}
+
+function pickUnitGroupTelemetry(t: UnitNodeTelemetry | undefined): Partial<UnitGroupBox> {
+  if (!t) return {};
+  return {
+    ...(t.activeWallMs !== undefined ? { activeWallMs: t.activeWallMs } : {}),
+    ...(t.computeMs !== undefined ? { computeMs: t.computeMs } : {}),
+    ...(t.costUsd !== undefined ? { costUsd: t.costUsd } : {}),
+    ...(t.activePhase !== undefined ? { activePhase: t.activePhase } : {}),
+    ...(t.activeAgentCount !== undefined ? { activeAgentCount: t.activeAgentCount } : {}),
+    ...(t.wipCompletedTasks !== undefined ? { wipCompletedTasks: t.wipCompletedTasks } : {}),
+    ...(t.publishedTasks !== undefined ? { publishedTasks: t.publishedTasks } : {}),
+    ...(t.openDebtCount !== undefined ? { openDebtCount: t.openDebtCount } : {}),
+  };
+}
+
+function pickUnitNodeTelemetry(t: UnitNodeTelemetry | undefined): Partial<UnitGraphNode> {
+  if (!t) return {};
+  return {
+    ...pickUnitGroupTelemetry(t),
+    ...(t.gateMs !== undefined ? { gateMs: t.gateMs } : {}),
+    ...(t.invocations !== undefined ? { invocations: t.invocations } : {}),
+    ...(t.openObligationsCount !== undefined ? { openObligationsCount: t.openObligationsCount } : {}),
   };
 }
 
@@ -1238,7 +1715,7 @@ export async function computeTaskGraphLayout(
   snapshot: ProgressSnapshot,
   options?: DagLayoutOptions,
 ): Promise<TaskGraphLayout> {
-  const cfg = { ...DEFAULT_LAYOUT, ...options };
+  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
   const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
   const effectiveTasks = augmentWideUnitLifecycleTasks(snapshot.tasks, snapshot.units, unitModes);
@@ -1252,39 +1729,27 @@ export async function computeTaskGraphLayout(
     (t) => t.taskId,
     (t) => t.dependsOn,
   );
+  const displayNames = buildDisplayNamesByTaskId(effectiveTasks, unitById, options?.telemetry);
 
   const geom = await computeTaskGeometryElk(effectiveTasks, snapshot.units, depsById, cfg);
-  const stateCounts = createEmptyTaskStateCounts();
-
-  const nodes: TaskGraphNode[] = geom.orderedNodeIds.map((id) => {
-    const pos = geom.nodeCoords.get(id)!;
-    const entry = taskById.get(id)!;
-    const detail = stateDetails.get(id)!;
-    stateCounts[detail.state] += 1;
-    return {
-      id,
-      ...pos,
-      dependsOn: depsById.get(id) ?? [],
-      dependents: dependentsById.get(id) ?? [],
-      taskId: entry.taskId,
-      unitId: entry.unitId,
-      unitName: unitById.get(entry.unitId)?.name ?? entry.unitId,
-      unitExecutionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
-      taskKind: getTaskNodeKind(entry.taskId),
-      name: entry.name || entry.taskId,
-      state: detail.state,
-      rawStatus: entry.status,
-      ...(detail.waitReason !== undefined ? { waitReason: detail.waitReason } : {}),
-      ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
-      ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
-      ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
-    };
+  const { nodes, stateCounts, plannedStateCounts, lifecycleCount } = buildTaskNodesAndCounts({
+    orderedNodeIds: geom.orderedNodeIds,
+    nodeCoords: geom.nodeCoords,
+    taskById,
+    unitById,
+    unitModes,
+    stateDetails,
+    displayNames,
+    depsById,
+    dependentsById,
+    telemetry: options?.telemetry,
   });
 
   const groups: UnitGroupBox[] = geom.orderedGroupIds.map((unitId) => {
     const box = geom.groupCoords.get(unitId)!;
     const uEntry = unitById.get(unitId);
     const leaves = effectiveTasks.filter((t) => t.unitId === unitId && !isLifecycleTaskId(t.taskId));
+    const unitTelemetry = lookupTelemetry(options?.telemetry?.units, unitId);
     return {
       unitId,
       name: uEntry?.name ?? unitId,
@@ -1294,6 +1759,7 @@ export async function computeTaskGraphLayout(
       completedTasks: uEntry?.completedTasks ?? leaves.filter((t) => t.status === 'integrated').length,
       ...box,
       headerHeight: GROUP_HEADER_HEIGHT,
+      ...pickUnitGroupTelemetry(unitTelemetry),
     };
   });
 
@@ -1322,7 +1788,118 @@ export async function computeTaskGraphLayout(
     })),
   ];
 
-  return { width: geom.width, height: geom.height, columnCount: geom.columnCount, nodes, edges, groups, stateCounts };
+  return {
+    width: geom.width,
+    height: geom.height,
+    columnCount: geom.columnCount,
+    nodes,
+    edges,
+    groups,
+    stateCounts,
+    plannedStateCounts,
+    lifecycleCount,
+  };
+}
+
+/**
+ * Build a flat, left-to-right orthogonal ELK task graph layout scoped to a
+ * single compilation unit `unitId` (progressive disclosure drill-down).
+ *
+ * Effective task states and `waitReason` are resolved against the FULL snapshot
+ * first so upstream unit gates and failures remain accurate, while in-graph
+ * `dependsOn`/`dependents` only reference nodes inside `unitId` and cross-unit
+ * links are preserved on `externalDependsOn`/`externalDependents`.
+ */
+export async function computeUnitScopedTaskGraphLayout(
+  snapshot: ProgressSnapshot,
+  unitId: string,
+  options?: DagLayoutOptions,
+): Promise<TaskGraphLayout> {
+  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
+  const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
+  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+  const effectiveTasks = augmentWideUnitLifecycleTasks(snapshot.tasks, snapshot.units, unitModes);
+  const scopedTasks = effectiveTasks.filter((t) => t.unitId === unitId);
+
+  if (scopedTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
+
+  const stateDetails = resolveEffectiveTaskStateDetails(effectiveTasks, snapshot.units, unitModes);
+  const { depsById: fullDepsById, dependentsById: fullDependentsById } = buildCleanGraphDeps(
+    effectiveTasks,
+    (t) => t.taskId,
+    (t) => t.dependsOn,
+  );
+
+  const scopedTaskById = new Map<string, TaskProgressEntry>(scopedTasks.map((t) => [t.taskId, t]));
+  const scopedIds = [...scopedTaskById.keys()].sort(cmp);
+  const scopedIdSet = new Set(scopedIds);
+
+  const localDepsById = new Map<string, string[]>();
+  const localDependentsById = new Map<string, string[]>();
+  const externalDepsById = new Map<string, string[]>();
+  const externalDependentsById = new Map<string, string[]>();
+
+  for (const id of scopedIds) {
+    const allDeps = fullDepsById.get(id) ?? [];
+    const allDependents = fullDependentsById.get(id) ?? [];
+    localDepsById.set(id, allDeps.filter((d) => scopedIdSet.has(d)));
+    externalDepsById.set(id, allDeps.filter((d) => !scopedIdSet.has(d)));
+    localDependentsById.set(id, allDependents.filter((d) => scopedIdSet.has(d)));
+    externalDependentsById.set(id, allDependents.filter((d) => !scopedIdSet.has(d)));
+  }
+
+  const displayNames = buildDisplayNamesByTaskId(scopedTasks, unitById, options?.telemetry);
+  const geom = await computeFlatGeometryElk(
+    ['unit-scoped', unitId],
+    scopedIds,
+    localDepsById,
+    cfg,
+    {
+      betweenLayers: options?.columnGap ?? 68,
+      nodeNode: options?.rowGap ?? 22,
+      edgeNode: 16,
+      edgeEdge: 12,
+    },
+  );
+
+  const { nodes, stateCounts, plannedStateCounts, lifecycleCount } = buildTaskNodesAndCounts({
+    orderedNodeIds: geom.orderedNodeIds,
+    nodeCoords: geom.nodeCoords,
+    taskById: scopedTaskById,
+    unitById,
+    unitModes,
+    stateDetails,
+    displayNames,
+    depsById: localDepsById,
+    dependentsById: localDependentsById,
+    externalDepsById,
+    externalDependentsById,
+    telemetry: options?.telemetry,
+  });
+
+  const edges: GraphEdge[] = geom.edges.map((e) => ({
+    id: e.id,
+    from: e.from,
+    to: e.to,
+    kind: 'task' as const,
+    state: resolveTaskEdgeState(
+      stateDetails.get(e.from)?.state ?? 'pending',
+      stateDetails.get(e.to)?.state ?? 'pending',
+    ),
+    ...e.geom,
+  }));
+
+  return {
+    width: geom.width,
+    height: geom.height,
+    columnCount: geom.columnCount,
+    nodes,
+    edges,
+    groups: [],
+    stateCounts,
+    plannedStateCounts,
+    lifecycleCount,
+  };
 }
 
 /**
@@ -1333,7 +1910,7 @@ export async function computeUnitGraphLayout(
   snapshot: ProgressSnapshot,
   options?: DagLayoutOptions,
 ): Promise<UnitGraphLayout> {
-  const cfg = { ...DEFAULT_UNIT_LAYOUT, ...options };
+  const cfg = resolveGeometryConfig(DEFAULT_UNIT_LAYOUT, options);
   if (snapshot.units.length === 0) return createEmptyUnitGraphLayout(cfg);
 
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
@@ -1345,7 +1922,7 @@ export async function computeUnitGraphLayout(
   );
 
   const geom = await computeFlatGeometryElk(
-    'units',
+    ['units'],
     snapshot.units.map((u) => u.unitId).sort(cmp),
     depsById,
     cfg,
@@ -1356,6 +1933,7 @@ export async function computeUnitGraphLayout(
   const nodes: UnitGraphNode[] = geom.orderedNodeIds.map((id) => {
     const pos = geom.nodeCoords.get(id)!;
     const entry = unitById.get(id)!;
+    const unitTelemetry = lookupTelemetry(options?.telemetry?.units, entry.unitId);
     stateCounts[entry.status] += 1;
     return {
       id,
@@ -1369,6 +1947,7 @@ export async function computeUnitGraphLayout(
       executionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
       totalTasks: entry.totalTasks,
       completedTasks: entry.completedTasks,
+      ...pickUnitNodeTelemetry(unitTelemetry),
     };
   });
 

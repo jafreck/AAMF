@@ -1,26 +1,84 @@
 /**
- * Read-only node detail, live/historical agent output, and runtime log loader
- * for the AAMF migration visualizer.
+ * Read-only node & entity inspection, O(1) live/historical agent output,
+ * chronological execution traces, and exact runtime log filtering for the
+ * AAMF migration visualizer.
  *
  * Reads strictly read-only from `<stateDir>/logs/agents/`, `<stateDir>/logs/migration.log`,
- * `<stateDir>/plan/`, and `<stateDir>/run.db` so inspecting live or completed
- * tasks never acquires locks or disrupts an active migration.
+ * `<stateDir>/plan/`, `<stateDir>/run.lock`, and `<stateDir>/run.db` so inspecting
+ * live or completed runs never acquires locks or disrupts an active migration.
  *
  * @module observability/node-inspector
  */
 
-import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { hostname as osHostname } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   formatAgentOutputStream,
-  readAgentLogMetaFiles,
   readAgentLogTail,
 } from '@cadre-dev/framework/runtime';
-import type { FrozenPlan, GateFinding } from '../spec/contracts.js';
+import type {
+  FrozenPlan,
+  GateFinding,
+  ObligationRecord,
+  SafePointRecord,
+} from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
+import {
+  RunLedger,
+  type ActivitySpanRow,
+  type AttemptRow,
+  type GateResultRow,
+  type InvocationLedgerRow,
+  type RunSessionRow,
+} from '../workspace/run-ledger.js';
+import {
+  inspectRunLock,
+  isPidAlive,
+  type RunLockInspection,
+} from '../workspace/run-lock.js';
 
 export { formatAgentOutputStream, formatAgentOutputStream as formatAgentOutputText };
+
+export interface AgentLogMetaExtended {
+  readonly id: string;
+  readonly stage: string | number;
+  readonly role: string;
+  readonly taskId?: string;
+  readonly unitId?: string;
+  readonly model: string;
+  readonly attempt: number;
+  readonly status: 'running' | 'ok' | 'failed' | 'cancelled';
+  readonly startedAt: string;
+  readonly completedAt?: string;
+  readonly durationMs?: number;
+  readonly inputTokens?: number;
+  readonly cachedTokens?: number;
+  readonly outputTokens?: number;
+  readonly costUsd?: number;
+  readonly error?: string;
+  readonly logFile?: string;
+  readonly sessionId?: string;
+  readonly pid?: number;
+  readonly hostname?: string;
+  readonly generation?: number;
+}
+
+export interface AgentMetaFileEntry {
+  readonly meta: AgentLogMetaExtended;
+  readonly metaPath: string;
+  readonly logPath: string;
+  readonly mtimeMs: number;
+}
+
+export interface AgentMetaLivenessContext {
+  readonly lock: RunLockInspection;
+  readonly activeSessionId?: string;
+  readonly currentGeneration?: number;
+  readonly completedIds?: ReadonlySet<string>;
+  readonly localHostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
+}
 
 export interface NodeInvocationDetail {
   readonly id: string;
@@ -40,6 +98,8 @@ export interface NodeInvocationDetail {
   readonly costUsd: number;
   readonly error?: string;
   readonly hasLogFile: boolean;
+  readonly generation?: number;
+  readonly sessionId?: string;
 }
 
 export interface NodeAttemptDetail {
@@ -47,16 +107,22 @@ export interface NodeAttemptDetail {
   readonly taskId: string;
   readonly status: string;
   readonly createdAt: string;
+  readonly generation?: number;
   readonly summary?: string;
   readonly commandOutput?: string;
   readonly findings: readonly GateFinding[];
 }
 
 export interface NodeGateDetail {
+  readonly id?: string;
   readonly gateName: string;
   readonly scopeId: string;
   readonly passed: boolean;
   readonly createdAt: string;
+  readonly generation?: number;
+  readonly durationMs?: number;
+  readonly sessionId?: string;
+  readonly treeOid?: string;
   readonly findings: readonly GateFinding[];
 }
 
@@ -66,6 +132,16 @@ export interface MigrationLogItem {
   readonly source: string;
   readonly message: string;
   readonly taskId?: string;
+  readonly unitId?: string;
+  readonly stage?: number;
+}
+
+export interface MigrationLogFilter {
+  readonly level?: string;
+  readonly stage?: number;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly tokens?: readonly string[];
 }
 
 export interface NodePlanMetadata {
@@ -74,6 +150,25 @@ export interface NodePlanMetadata {
   readonly ownedPaths: readonly string[];
   readonly symbolNames: readonly string[];
   readonly acceptanceCriteria: readonly string[];
+}
+
+export interface ChronologicalTraceItem {
+  readonly kind: 'invocation' | 'attempt' | 'gate' | 'span';
+  readonly id: string;
+  readonly timestamp: string;
+  readonly endedAt?: string;
+  readonly durationMs?: number;
+  readonly status: string;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly generation?: number;
+  readonly sessionId?: string;
+  readonly role?: string;
+  readonly taskId?: string;
+  readonly unitId?: string;
+  readonly invocationId?: string;
+  readonly costUsd?: number;
+  readonly findingCount?: number;
 }
 
 export interface NodeDetailPayload {
@@ -88,6 +183,71 @@ export interface NodeDetailPayload {
   readonly attempts: readonly NodeAttemptDetail[];
   readonly gates: readonly NodeGateDetail[];
   readonly logs: readonly MigrationLogItem[];
+  readonly trace?: readonly ChronologicalTraceItem[];
+}
+
+export type InspectionEntityKind =
+  | 'stage'
+  | 'session'
+  | 'unit'
+  | 'task'
+  | 'invocation'
+  | 'safe-point';
+
+export interface EntityInspectionOptions {
+  readonly invocationId?: string;
+  readonly includePriorGenerations?: boolean;
+  readonly hostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
+}
+
+export interface StageArtifactSummary {
+  readonly name: string;
+  readonly path: string;
+  readonly exists: boolean;
+  readonly summary?: Record<string, unknown>;
+}
+
+export interface UnitActivityBreakdown {
+  readonly kind: string;
+  readonly label: string;
+  readonly count: number;
+  readonly durationMs: number;
+  readonly costUsd: number;
+}
+
+export interface EntityInspectionTaskItem {
+  readonly taskId: string;
+  readonly name: string;
+  readonly status: string;
+  readonly wipCompleted?: boolean;
+}
+
+export interface EntityInspectionPayload {
+  readonly kind: InspectionEntityKind;
+  readonly id: string;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly status?: string;
+  readonly currentGeneration?: number;
+  readonly summary?: Record<string, unknown>;
+  readonly plan?: NodePlanMetadata;
+  readonly invocations: readonly NodeInvocationDetail[];
+  readonly selectedInvocationId?: string;
+  readonly outputFormatted: string;
+  readonly outputRaw: string;
+  readonly outputTruncated: boolean;
+  readonly attempts: readonly NodeAttemptDetail[];
+  readonly gates: readonly NodeGateDetail[];
+  readonly spans: readonly ActivitySpanRow[];
+  readonly trace: readonly ChronologicalTraceItem[];
+  readonly logs: readonly MigrationLogItem[];
+  readonly artifacts?: readonly StageArtifactSummary[];
+  readonly breakdown?: readonly UnitActivityBreakdown[];
+  readonly obligations?: readonly ObligationRecord[];
+  readonly tasks?: readonly EntityInspectionTaskItem[];
+  readonly safePoint?: SafePointRecord;
+  readonly session?: RunSessionRow;
 }
 
 interface ProposalFileShape {
@@ -102,6 +262,35 @@ interface ProposalFileShape {
 const MAX_AGENT_LOG_CHARS = 64_000;
 const MAX_COMMAND_OUTPUT_CHARS = 12_000;
 const MAX_MIGRATION_LOG_TAIL_BYTES = 512_000;
+const DEFAULT_RECENT_META_LIMIT = 24;
+const LEGACY_META_LOCK_GRACE_MS = 2_000;
+
+const STAGE_TITLES: Readonly<Record<number, string>> = Object.freeze({
+  0: 'Stage 0: Index & Baseline',
+  1: 'Stage 1: Architect & Propose',
+  2: 'Stage 2: Scaffold & Freeze DAG',
+  3: 'Stage 3: Unit-Scoped DAG Build & Certification',
+  4: 'Stage 4: Finalize & Certify',
+});
+
+interface CachedDirListing {
+  readonly dirMtimeMs: number;
+  readonly fileCount: number;
+  readonly recentFiles: readonly string[];
+}
+
+interface CachedParsedMeta {
+  readonly mtimeMs: number;
+  readonly entry: AgentMetaFileEntry;
+}
+
+const recentDirListingCache = new Map<string, CachedDirListing>();
+const parsedMetaFileCache = new Map<string, CachedParsedMeta>();
+
+export function clearAgentMetaCache(): void {
+  recentDirListingCache.clear();
+  parsedMetaFileCache.clear();
+}
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value : '';
@@ -109,6 +298,56 @@ function asString(value: unknown): string {
 
 function asOptionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function asOptionalNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return undefined;
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildTokenBoundaryRegex(token: string): RegExp {
+  return new RegExp(`(?<![A-Za-z0-9_:-])${escapeRegex(token)}(?![A-Za-z0-9_:-])`);
+}
+
+/**
+ * Parse a stage value (`0..4`, `'0'..'4'`, `'stage0'..'stage4'`) into a numeric stage index.
+ */
+export function parseStageNumber(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    const match = /^(?:stage)?(\d+)$/.exec(trimmed);
+    if (match?.[1] !== undefined) return Number(match[1]);
+  }
+  return 0;
+}
+
+function formatStageTag(raw: unknown): string {
+  if (typeof raw === 'string' && raw.startsWith('stage')) return raw;
+  return `stage${parseStageNumber(raw)}`;
+}
+
+/**
+ * Compute an invocation's start timestamp from an explicit `startedAt` column,
+ * falling back to `createdAt - durationMs` for legacy ledgers.
+ */
+export function computeInvocationStartedAt(
+  createdAt: string,
+  durationMs: number,
+  explicitStartedAt?: string,
+): string {
+  if (explicitStartedAt && explicitStartedAt.length > 0 && Number.isFinite(Date.parse(explicitStartedAt))) {
+    return explicitStartedAt;
+  }
+  const endMs = Date.parse(createdAt);
+  if (Number.isFinite(endMs)) {
+    return new Date(endMs - Math.max(0, durationMs)).toISOString();
+  }
+  return createdAt;
 }
 
 /**
@@ -134,11 +373,444 @@ async function readTailUtf8(filePath: string, maxBytes: number): Promise<string>
   return buf.subarray(buf.length - maxBytes).toString('utf-8');
 }
 
+function resolveContainedPath(baseDir: string, relPath: string): string | undefined {
+  if (!relPath || relPath.includes('\0') || isAbsolute(relPath) || relPath.includes('\\')) {
+    return undefined;
+  }
+  const base = resolve(baseDir);
+  const candidate = resolve(base, relPath);
+  const rel = relative(base, candidate);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return undefined;
+  }
+  return candidate;
+}
+
+function isSafeInvocationId(id: string): boolean {
+  return (
+    id.length > 0
+    && id !== '.'
+    && id !== '..'
+    && !id.includes('/')
+    && !id.includes('\\')
+    && !id.includes('\0')
+  );
+}
+
+function parseMetaObject(
+  raw: Record<string, unknown>,
+  metaPath: string,
+  agentsDir: string,
+  mtimeMs: number,
+): AgentMetaFileEntry | undefined {
+  const id = asOptionalString(raw['id']);
+  if (!id || !isSafeInvocationId(id)) return undefined;
+  const statusRaw = asString(raw['status']);
+  const status: AgentLogMetaExtended['status'] =
+    statusRaw === 'running' || statusRaw === 'ok' || statusRaw === 'failed' || statusRaw === 'cancelled'
+      ? statusRaw
+      : 'failed';
+  const stageRaw = raw['stage'];
+  const stage: string | number =
+    typeof stageRaw === 'number' || typeof stageRaw === 'string' ? stageRaw : 'stage0';
+  const taskId = asOptionalString(raw['taskId']);
+  const unitId = asOptionalString(raw['unitId']);
+  const completedAt = asOptionalString(raw['completedAt']);
+  const durationMs = asOptionalNumber(raw['durationMs']);
+  const inputTokens = asOptionalNumber(raw['inputTokens']);
+  const cachedTokens = asOptionalNumber(raw['cachedTokens']);
+  const outputTokens = asOptionalNumber(raw['outputTokens']);
+  const costUsd = asOptionalNumber(raw['costUsd']);
+  const error = asOptionalString(raw['error']);
+  const rawLogFile = asOptionalString(raw['logFile']);
+  const containedLogFile = rawLogFile ? resolveContainedPath(agentsDir, rawLogFile) : undefined;
+  const logFile = containedLogFile !== undefined ? rawLogFile : undefined;
+  const sessionId = asOptionalString(raw['sessionId']);
+  const pid = asOptionalNumber(raw['pid']);
+  const metaHostname = asOptionalString(raw['hostname']);
+  const generation = asOptionalNumber(raw['generation']);
+  const startedAt = asOptionalString(raw['startedAt']) ?? new Date(mtimeMs).toISOString();
+
+  const meta: AgentLogMetaExtended = {
+    id,
+    stage,
+    role: asString(raw['role']) || 'agent',
+    ...(taskId !== undefined ? { taskId } : {}),
+    ...(unitId !== undefined ? { unitId } : {}),
+    model: asString(raw['model']),
+    attempt: Math.max(1, asOptionalNumber(raw['attempt']) ?? 1),
+    status,
+    startedAt,
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(logFile !== undefined ? { logFile } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    ...(metaHostname !== undefined ? { hostname: metaHostname } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+  };
+
+  const logPath = containedLogFile ?? resolveContainedPath(agentsDir, `${id}.log`);
+  if (!logPath) return undefined;
+  return { meta, metaPath, logPath, mtimeMs };
+}
+
+async function readParsedMetaFile(
+  agentsDir: string,
+  metaPath: string,
+): Promise<AgentMetaFileEntry | undefined> {
+  let st;
+  try {
+    st = await stat(metaPath);
+  } catch {
+    parsedMetaFileCache.delete(metaPath);
+    return undefined;
+  }
+  const cached = parsedMetaFileCache.get(metaPath);
+  if (cached && cached.mtimeMs === st.mtimeMs) {
+    return cached.entry;
+  }
+  try {
+    const parsed = JSON.parse(await readFile(metaPath, 'utf-8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const entry = parseMetaObject(parsed as Record<string, unknown>, metaPath, agentsDir, st.mtimeMs);
+    if (!entry) return undefined;
+    if (parsedMetaFileCache.size >= 512) {
+      const oldest = parsedMetaFileCache.keys().next().value;
+      if (oldest !== undefined) parsedMetaFileCache.delete(oldest);
+    }
+    parsedMetaFileCache.set(metaPath, { mtimeMs: st.mtimeMs, entry });
+    return entry;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * O(1) direct read of a single invocation's `.meta.json` by ID.
+ */
+export async function readAgentMetaById(
+  agentsDir: string,
+  invocationId: string,
+): Promise<AgentMetaFileEntry | undefined> {
+  if (!isSafeInvocationId(invocationId)) return undefined;
+  const metaPath = resolveContainedPath(agentsDir, `${invocationId}.meta.json`);
+  if (!metaPath) return undefined;
+  return readParsedMetaFile(agentsDir, metaPath);
+}
+
+/**
+ * Read only the newest `.meta.json` files from `<stateDir>/logs/agents/` using
+ * a directory-mtime + per-file-mtime cache so repeated polls stay O(1) even
+ * with 1,000+ historical invocation logs.
+ */
+export async function readRecentAgentMetaFiles(
+  agentsDir: string,
+  maxFiles = DEFAULT_RECENT_META_LIMIT,
+): Promise<readonly AgentMetaFileEntry[]> {
+  let dirStat;
+  try {
+    dirStat = await stat(agentsDir);
+  } catch {
+    recentDirListingCache.delete(agentsDir);
+    return [];
+  }
+
+  let recentNames: readonly string[];
+  const cachedListing = recentDirListingCache.get(agentsDir);
+  if (cachedListing && cachedListing.dirMtimeMs === dirStat.mtimeMs && cachedListing.recentFiles.length >= Math.min(maxFiles, cachedListing.fileCount)) {
+    recentNames = cachedListing.recentFiles.slice(0, maxFiles);
+  } else {
+    let names: string[];
+    try {
+      names = (await readdir(agentsDir)).filter((f) => f.endsWith('.meta.json'));
+    } catch {
+      return [];
+    }
+    if (names.length === 0) {
+      recentDirListingCache.set(agentsDir, {
+        dirMtimeMs: dirStat.mtimeMs,
+        fileCount: 0,
+        recentFiles: [],
+      });
+      return [];
+    }
+    const statList = await Promise.all(
+      names.map(async (name) => {
+        try {
+          const st = await stat(join(agentsDir, name));
+          return { name, mtimeMs: st.mtimeMs };
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    const sorted = statList
+      .filter((item): item is { name: string; mtimeMs: number } => item !== undefined)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    const cacheLimit = Math.max(maxFiles, DEFAULT_RECENT_META_LIMIT);
+    const topNames = sorted.slice(0, cacheLimit).map((item) => item.name);
+    if (recentDirListingCache.size >= 64) {
+      const oldest = recentDirListingCache.keys().next().value;
+      if (oldest !== undefined) recentDirListingCache.delete(oldest);
+    }
+    recentDirListingCache.set(agentsDir, {
+      dirMtimeMs: dirStat.mtimeMs,
+      fileCount: names.length,
+      recentFiles: topNames,
+    });
+    recentNames = topNames.slice(0, maxFiles);
+  }
+
+  const parsed = await Promise.all(
+    recentNames.map((name) => readParsedMetaFile(agentsDir, join(agentsDir, name))),
+  );
+  return parsed.filter((entry): entry is AgentMetaFileEntry => entry !== undefined);
+}
+
+/**
+ * Determine whether an agent `.meta.json` marked `status === 'running'` is
+ * authentically live right now, filtering out orphaned pre-crash / pre-resume
+ * metadata files.
+ */
+export function isAgentMetaLive(
+  meta: Pick<AgentLogMetaExtended, 'id' | 'status' | 'pid' | 'hostname' | 'sessionId' | 'startedAt' | 'generation'>,
+  ctx: AgentMetaLivenessContext,
+): boolean {
+  if (meta.status !== 'running') return false;
+  if (meta.id && ctx.completedIds?.has(meta.id)) return false;
+  if (ctx.lock.state !== 'active') return false;
+
+  if (
+    ctx.currentGeneration !== undefined
+    && typeof meta.generation === 'number'
+    && meta.generation !== ctx.currentGeneration
+  ) {
+    return false;
+  }
+
+  const localHost = ctx.localHostname ?? osHostname();
+  const checkPid = ctx.isPidAlive ?? isPidAlive;
+
+  if (typeof meta.sessionId === 'string' && ctx.activeSessionId !== undefined) {
+    if (meta.sessionId !== ctx.activeSessionId) return false;
+  }
+
+  if (typeof meta.pid === 'number') {
+    const isRemote = typeof meta.hostname === 'string' && meta.hostname.length > 0 && meta.hostname !== localHost;
+    if (!isRemote) {
+      if (!checkPid(meta.pid)) return false;
+      if (typeof ctx.lock.metadata.pid === 'number' && meta.pid !== ctx.lock.metadata.pid) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (typeof meta.sessionId === 'string') {
+    return true;
+  }
+
+  // Legacy `.meta.json` (neither `pid` nor `sessionId`): cannot predate the current lock acquisition.
+  const lockAcquiredAt = ctx.lock.metadata.acquiredAt;
+  if (typeof lockAcquiredAt === 'string' && lockAcquiredAt.length > 0) {
+    const lockMs = Date.parse(lockAcquiredAt);
+    const metaMs = Date.parse(meta.startedAt);
+    if (Number.isFinite(lockMs) && Number.isFinite(metaMs) && metaMs < lockMs - LEGACY_META_LOCK_GRACE_MS) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function mapLedgerInvocation(row: InvocationLedgerRow, hasLogFile: boolean): NodeInvocationDetail {
+  const startedAt = computeInvocationStartedAt(row.createdAt, row.durationMs, row.startedAt);
+  return {
+    id: row.id,
+    role: row.role,
+    stage: `stage${row.stage}`,
+    ...(row.taskId !== undefined ? { taskId: row.taskId } : {}),
+    ...(row.unitId !== undefined ? { unitId: row.unitId } : {}),
+    model: row.model,
+    attempt: row.attempt,
+    status: row.status as NodeInvocationDetail['status'],
+    startedAt,
+    completedAt: row.createdAt,
+    durationMs: row.durationMs,
+    inputTokens: row.inputTokens,
+    cachedTokens: row.cachedTokens,
+    outputTokens: row.outputTokens,
+    costUsd: row.costUsd,
+    ...(row.error !== undefined ? { error: row.error } : {}),
+    hasLogFile,
+    generation: row.generation,
+    ...(row.sessionId !== undefined ? { sessionId: row.sessionId } : {}),
+  };
+}
+
+function mapLedgerAttempt(row: AttemptRow): NodeAttemptDetail {
+  let summary: string | undefined;
+  let commandOutput: string | undefined;
+  let findings: GateFinding[] = [];
+  if (row.diagnostic) {
+    const diag = row.diagnostic;
+    if (typeof diag['summary'] === 'string') summary = diag['summary'];
+    if (typeof diag['commandOutput'] === 'string') {
+      commandOutput = tailText(diag['commandOutput'], MAX_COMMAND_OUTPUT_CHARS).text;
+    }
+    if (Array.isArray(diag['findings'])) {
+      findings = diag['findings'] as GateFinding[];
+    }
+  }
+  return {
+    attemptId: row.attemptId,
+    taskId: row.taskId,
+    status: row.status,
+    createdAt: row.createdAt,
+    generation: row.generation,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(commandOutput !== undefined ? { commandOutput } : {}),
+    findings,
+  };
+}
+
+function mapLedgerGate(row: GateResultRow): NodeGateDetail {
+  return {
+    id: row.id,
+    gateName: row.gateName,
+    scopeId: row.scopeId,
+    passed: row.passed,
+    createdAt: row.createdAt,
+    generation: row.generation,
+    durationMs: row.durationMs,
+    ...(row.sessionId !== undefined ? { sessionId: row.sessionId } : {}),
+    treeOid: row.treeOid,
+    findings: row.findings,
+  };
+}
+
+function resolveActiveSessionIdFromLedger(
+  sessions: readonly RunSessionRow[],
+  lock: RunLockInspection,
+  localHostname: string,
+  checkPid: (pid: number) => boolean,
+): string | undefined {
+  if (lock.state !== 'active') return undefined;
+  for (let i = sessions.length - 1; i >= 0; i -= 1) {
+    const s = sessions[i]!;
+    if (s.exitStatus !== 'running') continue;
+    const isRemote = s.hostname.length > 0 && s.hostname !== localHostname;
+    if (!isRemote && !checkPid(s.pid)) continue;
+    if (typeof lock.metadata.pid === 'number' && !isRemote && s.pid !== lock.metadata.pid) continue;
+    return s.sessionId;
+  }
+  return undefined;
+}
+
+function buildChronologicalTrace(params: {
+  readonly invocations: readonly NodeInvocationDetail[];
+  readonly attempts: readonly NodeAttemptDetail[];
+  readonly gates: readonly NodeGateDetail[];
+  readonly spans: readonly ActivitySpanRow[];
+}): readonly ChronologicalTraceItem[] {
+  const items: ChronologicalTraceItem[] = [];
+  const invocationIds = new Set(params.invocations.map((i) => i.id));
+
+  for (const inv of params.invocations) {
+    items.push({
+      kind: 'invocation',
+      id: inv.id,
+      timestamp: inv.startedAt,
+      ...(inv.completedAt !== undefined ? { endedAt: inv.completedAt } : {}),
+      ...(inv.durationMs !== undefined ? { durationMs: inv.durationMs } : {}),
+      status: inv.status,
+      title: `${inv.role} (attempt #${inv.attempt})`,
+      subtitle: inv.model || inv.stage,
+      ...(inv.generation !== undefined ? { generation: inv.generation } : {}),
+      ...(inv.sessionId !== undefined ? { sessionId: inv.sessionId } : {}),
+      role: inv.role,
+      ...(inv.taskId !== undefined ? { taskId: inv.taskId } : {}),
+      ...(inv.unitId !== undefined ? { unitId: inv.unitId } : {}),
+      invocationId: inv.id,
+      costUsd: inv.costUsd,
+    });
+  }
+
+  for (const att of params.attempts) {
+    items.push({
+      kind: 'attempt',
+      id: att.attemptId,
+      timestamp: att.createdAt,
+      status: att.status,
+      title: `Attempt ${att.attemptId}`,
+      ...(att.summary !== undefined ? { subtitle: att.summary } : {}),
+      ...(att.generation !== undefined ? { generation: att.generation } : {}),
+      taskId: att.taskId,
+      findingCount: att.findings.length,
+    });
+  }
+
+  for (const gate of params.gates) {
+    items.push({
+      kind: 'gate',
+      id: gate.id ?? `${gate.gateName}:${gate.createdAt}`,
+      timestamp: gate.createdAt,
+      ...(gate.durationMs !== undefined ? { durationMs: gate.durationMs } : {}),
+      status: gate.passed ? 'passed' : 'failed',
+      title: gate.gateName,
+      subtitle: gate.scopeId,
+      ...(gate.generation !== undefined ? { generation: gate.generation } : {}),
+      ...(gate.sessionId !== undefined ? { sessionId: gate.sessionId } : {}),
+      findingCount: gate.findings.length,
+    });
+  }
+
+  for (const span of params.spans) {
+    if (span.invocationId && invocationIds.has(span.invocationId)) continue;
+    items.push({
+      kind: 'span',
+      id: span.spanId,
+      timestamp: span.startedAt,
+      ...(span.endedAt !== undefined ? { endedAt: span.endedAt } : {}),
+      ...(span.durationMs !== undefined ? { durationMs: span.durationMs } : {}),
+      status: span.status,
+      title: span.label ?? span.kind,
+      subtitle: span.kind,
+      generation: span.generation,
+      ...(span.sessionId !== undefined ? { sessionId: span.sessionId } : {}),
+      ...(span.taskId !== undefined ? { taskId: span.taskId } : {}),
+      ...(span.unitId !== undefined ? { unitId: span.unitId } : {}),
+      ...(span.invocationId !== undefined ? { invocationId: span.invocationId } : {}),
+    });
+  }
+
+  const kindOrder: Readonly<Record<ChronologicalTraceItem['kind'], number>> = {
+    span: 0,
+    invocation: 1,
+    gate: 2,
+    attempt: 3,
+  };
+
+  items.sort(
+    (a, b) =>
+      a.timestamp.localeCompare(b.timestamp)
+      || kindOrder[a.kind] - kindOrder[b.kind]
+      || a.id.localeCompare(b.id),
+  );
+  return items;
+}
+
 async function loadNodePlanMetadata(
   stateDir: string,
   mode: 'tasks' | 'units',
   nodeId: string,
-): Promise<{ readonly plan?: NodePlanMetadata; readonly unitTaskIds: readonly string[] }> {
+): Promise<{ readonly plan?: NodePlanMetadata; readonly unitTaskIds: readonly string[]; readonly frozenPlan?: FrozenPlan }> {
   const frozenPath = join(stateDir, 'plan', 'frozen-plan.json');
   if (await fileExists(frozenPath)) {
     try {
@@ -155,6 +827,7 @@ async function loadNodePlanMetadata(
               acceptanceCriteria: task.acceptanceCriteria,
             },
             unitTaskIds: [nodeId],
+            frozenPlan: frozen,
           };
         }
         const lifecyclePrefix = nodeId.startsWith('spine:')
@@ -181,6 +854,7 @@ async function loadNodePlanMetadata(
                 ],
               },
               unitTaskIds: [nodeId],
+              frozenPlan: frozen,
             };
           }
         }
@@ -197,9 +871,11 @@ async function loadNodePlanMetadata(
               acceptanceCriteria: [],
             },
             unitTaskIds: unitTasks.map((t) => t.id),
+            frozenPlan: frozen,
           };
         }
       }
+      return { unitTaskIds: mode === 'tasks' ? [nodeId] : [], frozenPlan: frozen };
     } catch {
       // Fall through to proposal check
     }
@@ -233,12 +909,13 @@ async function loadNodePlanMetadata(
 }
 
 /**
- * Load recent runtime log lines from `<stateDir>/logs/migration.log`.
+ * Load recent runtime log lines from `<stateDir>/logs/migration.log` with exact
+ * structured field matching and word-boundary message matching.
  */
 export async function loadRecentMigrationLogs(
   stateDir: string,
   limit = 120,
-  matchTokens?: readonly string[],
+  filterOrTokens?: readonly string[] | MigrationLogFilter,
 ): Promise<readonly MigrationLogItem[]> {
   const logPath = join(resolve(stateDir), 'logs', 'migration.log');
   if (!(await fileExists(logPath))) return [];
@@ -249,7 +926,21 @@ export async function loadRecentMigrationLogs(
     return [];
   }
 
-  const tokens = matchTokens?.filter((t) => t.length > 0) ?? [];
+  const filter: MigrationLogFilter = Array.isArray(filterOrTokens)
+    ? { tokens: filterOrTokens }
+    : ((filterOrTokens as MigrationLogFilter | undefined) ?? {});
+
+  const levelFilter = filter.level ? filter.level.trim().toLowerCase() : undefined;
+  const stageFilter = filter.stage;
+  const stageRegex = stageFilter !== undefined ? new RegExp(`\\bstage\\s*${stageFilter}\\b`, 'i') : undefined;
+  const unitIdFilter = filter.unitId?.trim() || undefined;
+  const unitRegex = unitIdFilter ? buildTokenBoundaryRegex(unitIdFilter) : undefined;
+  const taskIdFilter = filter.taskId?.trim() || undefined;
+  const taskRegex = taskIdFilter ? buildTokenBoundaryRegex(taskIdFilter) : undefined;
+  const tokenMatchers = (filter.tokens ?? [])
+    .filter((t) => t.length > 0)
+    .map((tok) => ({ tok, regex: buildTokenBoundaryRegex(tok) }));
+
   const items: MigrationLogItem[] = [];
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -257,19 +948,42 @@ export async function loadRecentMigrationLogs(
     try {
       const entry = JSON.parse(trimmed) as Record<string, unknown>;
       const message = typeof entry['message'] === 'string' ? entry['message'] : '';
+      const level = typeof entry['level'] === 'string' ? entry['level'] : 'info';
       const taskId = typeof entry['taskId'] === 'string' ? entry['taskId'] : undefined;
-      if (tokens.length > 0) {
-        const matches = tokens.some(
-          (tok) => taskId === tok || message.includes(`"${tok}"`) || message.includes(tok),
+      const unitId = typeof entry['unitId'] === 'string' ? entry['unitId'] : undefined;
+      const stage =
+        typeof entry['stage'] === 'number' && Number.isFinite(entry['stage'])
+          ? entry['stage']
+          : undefined;
+
+      if (levelFilter && level.toLowerCase() !== levelFilter) continue;
+      if (stageFilter !== undefined) {
+        const matchesStage = stage !== undefined ? stage === stageFilter : (stageRegex?.test(message) ?? false);
+        if (!matchesStage) continue;
+      }
+      if (unitIdFilter) {
+        const matchesUnit = unitId !== undefined ? unitId === unitIdFilter : (unitRegex?.test(message) ?? false);
+        if (!matchesUnit) continue;
+      }
+      if (taskIdFilter) {
+        const matchesTask = taskId !== undefined ? taskId === taskIdFilter : (taskRegex?.test(message) ?? false);
+        if (!matchesTask) continue;
+      }
+      if (tokenMatchers.length > 0) {
+        const matches = tokenMatchers.some(
+          ({ tok, regex }) => taskId === tok || unitId === tok || regex.test(message),
         );
         if (!matches) continue;
       }
+
       items.push({
         timestamp: typeof entry['timestamp'] === 'string' ? entry['timestamp'] : '',
-        level: typeof entry['level'] === 'string' ? entry['level'] : 'info',
+        level,
         source: typeof entry['source'] === 'string' ? entry['source'] : 'runtime',
         message,
         ...(taskId !== undefined ? { taskId } : {}),
+        ...(unitId !== undefined ? { unitId } : {}),
+        ...(stage !== undefined ? { stage } : {}),
       });
     } catch {
       // Skip partial/non-JSON tail line
@@ -278,187 +992,59 @@ export async function loadRecentMigrationLogs(
   return items.slice(-Math.max(1, limit));
 }
 
-function queryLedgerDetails(
-  dbPath: string,
-  mode: 'tasks' | 'units',
-  nodeId: string,
-  scopeTaskIds: readonly string[],
-): {
+async function resolveInvocationsWithLogs(params: {
+  readonly agentsDir: string;
+  readonly dbInvocations: readonly InvocationLedgerRow[];
+  readonly recentMeta: readonly AgentMetaFileEntry[];
+  readonly filterMeta: (meta: AgentLogMetaExtended) => boolean;
+  readonly livenessCtx: AgentMetaLivenessContext;
+}): Promise<{
   readonly invocations: readonly NodeInvocationDetail[];
-  readonly attempts: readonly NodeAttemptDetail[];
-  readonly gates: readonly NodeGateDetail[];
-} {
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const invRows = (
-      mode === 'tasks'
-        ? db
-          .prepare(
-            `SELECT id, stage, role, task_id, unit_id, model, attempt,
-                    input_tokens, cached_tokens, output_tokens, cost_usd,
-                    duration_ms, status, error, created_at
-             FROM invocations WHERE task_id = ? ORDER BY created_at ASC`,
-          )
-          .all(nodeId)
-        : db
-          .prepare(
-            `SELECT id, stage, role, task_id, unit_id, model, attempt,
-                    input_tokens, cached_tokens, output_tokens, cost_usd,
-                    duration_ms, status, error, created_at
-             FROM invocations WHERE unit_id = ? ORDER BY created_at ASC`,
-          )
-          .all(nodeId)
-    ) as Record<string, unknown>[];
-
-    const invocations: NodeInvocationDetail[] = invRows.map((r) => {
-      const taskId = asOptionalString(r['task_id']);
-      const unitId = asOptionalString(r['unit_id']);
-      const error = asOptionalString(r['error']);
-      const createdAt = asString(r['created_at']);
-      return {
-        id: asString(r['id']),
-        role: asString(r['role']),
-        stage: `stage${Number(r['stage'] ?? 0)}`,
-        ...(taskId !== undefined ? { taskId } : {}),
-        ...(unitId !== undefined ? { unitId } : {}),
-        model: asString(r['model']),
-        attempt: Number(r['attempt'] ?? 1),
-        status: asString(r['status']) as NodeInvocationDetail['status'],
-        startedAt: createdAt,
-        completedAt: createdAt,
-        durationMs: Number(r['duration_ms'] ?? 0),
-        inputTokens: Number(r['input_tokens'] ?? 0),
-        cachedTokens: Number(r['cached_tokens'] ?? 0),
-        outputTokens: Number(r['output_tokens'] ?? 0),
-        costUsd: Number(r['cost_usd'] ?? 0),
-        ...(error !== undefined ? { error } : {}),
-        hasLogFile: false,
-      };
-    });
-
-    const taskIds = scopeTaskIds.length > 0 ? scopeTaskIds : mode === 'tasks' ? [nodeId] : [];
-    const attempts: NodeAttemptDetail[] = [];
-    if (taskIds.length > 0) {
-      const placeholders = taskIds.map(() => '?').join(',');
-      const attemptRows = db
-        .prepare(
-          `SELECT attempt_id, task_id, status, diagnostic_json, created_at
-           FROM attempts WHERE task_id IN (${placeholders})
-           ORDER BY created_at DESC LIMIT 25`,
-        )
-        .all(...taskIds) as Record<string, unknown>[];
-      for (const r of attemptRows) {
-        let summary: string | undefined;
-        let commandOutput: string | undefined;
-        let findings: GateFinding[] = [];
-        if (typeof r['diagnostic_json'] === 'string') {
-          try {
-            const diag = JSON.parse(r['diagnostic_json']) as Record<string, unknown>;
-            if (typeof diag['summary'] === 'string') summary = diag['summary'];
-            if (typeof diag['commandOutput'] === 'string') {
-              commandOutput = tailText(diag['commandOutput'], MAX_COMMAND_OUTPUT_CHARS).text;
-            }
-            if (Array.isArray(diag['findings'])) {
-              findings = diag['findings'] as GateFinding[];
-            }
-          } catch {
-            // Ignore malformed diagnostic JSON
-          }
-        }
-        attempts.push({
-          attemptId: asString(r['attempt_id']),
-          taskId: asString(r['task_id']),
-          status: asString(r['status']),
-          createdAt: asString(r['created_at']),
-          ...(summary !== undefined ? { summary } : {}),
-          ...(commandOutput !== undefined ? { commandOutput } : {}),
-          findings,
-        });
-      }
-    }
-
-    const scopeIds = [...new Set([nodeId, ...taskIds])];
-    const gates: NodeGateDetail[] = [];
-    if (scopeIds.length > 0) {
-      const placeholders = scopeIds.map(() => '?').join(',');
-      const gateRows = db
-        .prepare(
-          `SELECT gate_name, scope_id, passed, findings_json, created_at
-           FROM gate_results WHERE scope_id IN (${placeholders})
-           ORDER BY created_at DESC LIMIT 30`,
-        )
-        .all(...scopeIds) as Record<string, unknown>[];
-      for (const r of gateRows) {
-        let findings: GateFinding[] = [];
-        if (typeof r['findings_json'] === 'string') {
-          try {
-            findings = JSON.parse(r['findings_json']) as GateFinding[];
-          } catch {
-            findings = [];
-          }
-        }
-        gates.push({
-          gateName: asString(r['gate_name']),
-          scopeId: asString(r['scope_id']),
-          passed: Number(r['passed']) === 1,
-          createdAt: asString(r['created_at']),
-          findings,
-        });
-      }
-    }
-
-    return { invocations, attempts, gates };
-  } catch {
-    return { invocations: [], attempts: [], gates: [] };
-  } finally {
-    db?.close();
-  }
-}
-
-/**
- * Load full live and historical details, invocations, gate results, agent
- * output stream, and filtered migration log entries for a task or unit.
- */
-export async function loadNodeDetail(
-  stateDir: string,
-  mode: 'tasks' | 'units',
-  nodeId: string,
-  requestedInvocationId?: string,
-): Promise<NodeDetailPayload> {
-  const resolvedDir = resolve(stateDir);
-  const { plan, unitTaskIds } = await loadNodePlanMetadata(resolvedDir, mode, nodeId);
-
-  const dbPath = join(resolvedDir, 'run.db');
-  const fromDb = (await fileExists(dbPath))
-    ? queryLedgerDetails(dbPath, mode, nodeId, unitTaskIds)
-    : { invocations: [], attempts: [], gates: [] };
-
-  const metaFiles = await readAgentLogMetaFiles(join(resolvedDir, 'logs', 'agents'));
-  const matchingMeta = metaFiles.filter(({ meta }) =>
-    mode === 'tasks' ? meta.taskId === nodeId : meta.unitId === nodeId,
-  );
-
+  readonly logPathById: Map<string, string>;
+}> {
+  const { agentsDir, dbInvocations, recentMeta, filterMeta, livenessCtx } = params;
   const logPathById = new Map<string, string>();
   const mergedById = new Map<string, NodeInvocationDetail>();
-  for (const inv of fromDb.invocations) {
-    mergedById.set(inv.id, inv);
-  }
 
-  for (const { meta, logPath } of matchingMeta) {
+  // O(1) direct existence checks for DB invocations
+  await Promise.all(
+    dbInvocations.map(async (row) => {
+      const directLogPath = isSafeInvocationId(row.id)
+        ? resolveContainedPath(agentsDir, `${row.id}.log`)
+        : undefined;
+      const hasDirectLog = directLogPath !== undefined && (await fileExists(directLogPath));
+      if (hasDirectLog && directLogPath !== undefined) {
+        logPathById.set(row.id, directLogPath);
+      }
+      mergedById.set(row.id, mapLedgerInvocation(row, hasDirectLog));
+    }),
+  );
+
+  // Merge recent meta entries (covers in-flight invocations and custom logFile paths)
+  for (const { meta, logPath } of recentMeta) {
+    if (!filterMeta(meta)) continue;
     const hasLog = await fileExists(logPath);
     if (hasLog) logPathById.set(meta.id, logPath);
     const existing = mergedById.get(meta.id);
+    let effectiveStatus: NodeInvocationDetail['status'];
+    if (existing && existing.status !== 'running') {
+      effectiveStatus = existing.status;
+    } else if (meta.status === 'running') {
+      effectiveStatus = isAgentMetaLive(meta, livenessCtx) ? 'running' : 'cancelled';
+    } else {
+      effectiveStatus = meta.status;
+    }
+
     mergedById.set(meta.id, {
       id: meta.id,
       role: meta.role,
-      stage: meta.stage,
-      ...(meta.taskId !== undefined ? { taskId: meta.taskId } : {}),
-      ...(meta.unitId !== undefined ? { unitId: meta.unitId } : {}),
-      model: meta.model,
+      stage: formatStageTag(meta.stage),
+      ...(meta.taskId !== undefined ? { taskId: meta.taskId } : existing?.taskId !== undefined ? { taskId: existing.taskId } : {}),
+      ...(meta.unitId !== undefined ? { unitId: meta.unitId } : existing?.unitId !== undefined ? { unitId: existing.unitId } : {}),
+      model: meta.model || existing?.model || '',
       attempt: meta.attempt,
-      status: existing && existing.status !== 'running' ? existing.status : meta.status,
-      startedAt: meta.startedAt,
+      status: effectiveStatus,
+      startedAt: meta.startedAt || existing?.startedAt || '',
       ...(meta.completedAt ?? existing?.completedAt ? { completedAt: meta.completedAt ?? existing?.completedAt } : {}),
       ...(meta.durationMs ?? existing?.durationMs !== undefined ? { durationMs: meta.durationMs ?? existing?.durationMs } : {}),
       inputTokens: meta.inputTokens ?? existing?.inputTokens ?? 0,
@@ -466,17 +1052,30 @@ export async function loadNodeDetail(
       outputTokens: meta.outputTokens ?? existing?.outputTokens ?? 0,
       costUsd: meta.costUsd ?? existing?.costUsd ?? 0,
       ...(meta.error ?? existing?.error ? { error: meta.error ?? existing?.error } : {}),
-      hasLogFile: hasLog,
+      hasLogFile: hasLog || Boolean(existing?.hasLogFile),
+      ...(existing?.generation ?? meta.generation !== undefined ? { generation: existing?.generation ?? meta.generation } : {}),
+      ...(existing?.sessionId ?? meta.sessionId !== undefined ? { sessionId: existing?.sessionId ?? meta.sessionId } : {}),
     });
   }
 
-  const invocations = [...mergedById.values()].sort((a, b) =>
-    b.startedAt.localeCompare(a.startedAt) || b.attempt - a.attempt,
+  const invocations = [...mergedById.values()].sort(
+    (a, b) => b.startedAt.localeCompare(a.startedAt) || b.attempt - a.attempt || b.id.localeCompare(a.id),
   );
+  return { invocations, logPathById };
+}
 
-  // Pick requested invocation, else latest running invocation with a log, else latest with a log
+async function selectAndReadInvocationTail(
+  invocations: readonly NodeInvocationDetail[],
+  logPathById: ReadonlyMap<string, string>,
+  requestedInvocationId?: string,
+): Promise<{
+  readonly selectedInvocationId?: string;
+  readonly outputFormatted: string;
+  readonly outputRaw: string;
+  readonly outputTruncated: boolean;
+}> {
   let selectedId =
-    requestedInvocationId && logPathById.has(requestedInvocationId)
+    requestedInvocationId && (logPathById.has(requestedInvocationId) || invocations.some((i) => i.id === requestedInvocationId))
       ? requestedInvocationId
       : undefined;
   if (!selectedId) {
@@ -485,24 +1084,842 @@ export async function loadNodeDetail(
     selectedId = runningWithLog?.id ?? latestWithLog?.id ?? invocations[0]?.id;
   }
 
-  const tail = selectedId && logPathById.has(selectedId)
-    ? await readAgentLogTail(logPathById.get(selectedId)!, MAX_AGENT_LOG_CHARS)
+  const logPath = selectedId ? logPathById.get(selectedId) : undefined;
+  const tail = logPath
+    ? await readAgentLogTail(logPath, MAX_AGENT_LOG_CHARS)
     : { raw: '', formatted: '', truncated: false };
 
+  return {
+    ...(selectedId !== undefined ? { selectedInvocationId: selectedId } : {}),
+    outputFormatted: tail.formatted,
+    outputRaw: tail.raw,
+    outputTruncated: tail.truncated,
+  };
+}
+
+/**
+ * Load full live and historical details, invocations, gate results, agent
+ * output stream, chronological trace, and filtered migration log entries for
+ * a task or unit.
+ */
+export async function loadNodeDetail(
+  stateDir: string,
+  mode: 'tasks' | 'units',
+  nodeId: string,
+  requestedInvocationId?: string,
+  options?: { readonly includePriorGenerations?: boolean; readonly hostname?: string; readonly isPidAlive?: (pid: number) => boolean },
+): Promise<NodeDetailPayload> {
+  const resolvedDir = resolve(stateDir);
+  const agentsDir = join(resolvedDir, 'logs', 'agents');
+  const dbPath = join(resolvedDir, 'run.db');
+  const includePrior = options?.includePriorGenerations ?? true;
+
+  const [{ plan, unitTaskIds }, lock, recentMeta] = await Promise.all([
+    loadNodePlanMetadata(resolvedDir, mode, nodeId),
+    inspectRunLock(join(resolvedDir, 'run.lock'), {
+      hostname: options?.hostname,
+      isPidAlive: options?.isPidAlive,
+    }),
+    readRecentAgentMetaFiles(agentsDir),
+  ]);
+
+  let dbInvocations: InvocationLedgerRow[] = [];
+  let attempts: NodeAttemptDetail[] = [];
+  let gates: NodeGateDetail[] = [];
+  let spans: ActivitySpanRow[] = [];
+  let currentGeneration: number | undefined;
+  let activeSessionId: string | undefined;
+  const allCompletedIds = new Set<string>();
+
+  if (await fileExists(dbPath)) {
+    let ledger: RunLedger | undefined;
+    try {
+      ledger = new RunLedger(dbPath, { readOnly: true });
+      const meta = ledger.getRunMeta();
+      currentGeneration = meta?.generation;
+      const sessions = ledger.listSessions();
+      activeSessionId = resolveActiveSessionIdFromLedger(
+        sessions,
+        lock,
+        options?.hostname ?? osHostname(),
+        options?.isPidAlive ?? isPidAlive,
+      );
+
+      const allInv = ledger.listInvocations();
+      for (const inv of allInv) allCompletedIds.add(inv.id);
+
+      const genOk = (g: number): boolean => includePrior || currentGeneration === undefined || g === currentGeneration;
+
+      dbInvocations = allInv.filter(
+        (inv) =>
+          genOk(inv.generation)
+          && (mode === 'tasks' ? inv.taskId === nodeId : inv.unitId === nodeId),
+      );
+
+      const taskIds = unitTaskIds.length > 0 ? unitTaskIds : mode === 'tasks' ? [nodeId] : [];
+      const taskIdSet = new Set(taskIds);
+      if (taskIds.length > 0) {
+        const rawAttempts =
+          taskIds.length === 1
+            ? ledger.listAttempts(taskIds[0]!)
+            : ledger.listAttempts().filter((a) => taskIdSet.has(a.taskId));
+        attempts = rawAttempts
+          .filter((a) => genOk(a.generation))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          .slice(0, 25)
+          .map(mapLedgerAttempt);
+      }
+
+      const scopeIds = new Set([nodeId, ...taskIds]);
+      gates = ledger
+        .listGateResults()
+        .filter((g) => genOk(g.generation) && scopeIds.has(g.scopeId))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 30)
+        .map(mapLedgerGate);
+
+      spans = ledger
+        .listSpans(mode === 'tasks' ? { taskId: nodeId } : { unitId: nodeId })
+        .filter((s) => genOk(s.generation));
+    } catch {
+      // Fall back to empty DB details on unreadable ledger
+    } finally {
+      ledger?.close();
+    }
+  }
+
+  const livenessCtx: AgentMetaLivenessContext = {
+    lock,
+    ...(activeSessionId !== undefined ? { activeSessionId } : {}),
+    ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+    completedIds: allCompletedIds,
+    ...(options?.hostname !== undefined ? { localHostname: options.hostname } : {}),
+    ...(options?.isPidAlive !== undefined ? { isPidAlive: options.isPidAlive } : {}),
+  };
+
+  const { invocations, logPathById } = await resolveInvocationsWithLogs({
+    agentsDir,
+    dbInvocations,
+    recentMeta,
+    filterMeta: (meta) => {
+      if (!includePrior && currentGeneration !== undefined && typeof meta.generation === 'number' && meta.generation !== currentGeneration) {
+        return false;
+      }
+      return mode === 'tasks' ? meta.taskId === nodeId : meta.unitId === nodeId;
+    },
+    livenessCtx,
+  });
+
+  const output = await selectAndReadInvocationTail(invocations, logPathById, requestedInvocationId);
   const matchTokens = mode === 'tasks' ? [nodeId] : [nodeId, ...unitTaskIds];
   const logs = await loadRecentMigrationLogs(resolvedDir, 80, matchTokens);
+  const trace = buildChronologicalTrace({ invocations, attempts, gates, spans });
 
   return {
     mode,
     nodeId,
     ...(plan !== undefined ? { plan } : {}),
     invocations,
-    ...(selectedId !== undefined ? { selectedInvocationId: selectedId } : {}),
-    outputFormatted: tail.formatted,
-    outputRaw: tail.raw,
-    outputTruncated: tail.truncated,
-    attempts: fromDb.attempts,
-    gates: fromDb.gates,
+    ...(output.selectedInvocationId !== undefined ? { selectedInvocationId: output.selectedInvocationId } : {}),
+    outputFormatted: output.outputFormatted,
+    outputRaw: output.outputRaw,
+    outputTruncated: output.outputTruncated,
+    attempts,
+    gates,
     logs,
+    trace,
   };
 }
+
+function classifyUnitActivityKind(
+  item: { readonly role?: string; readonly taskId?: string; readonly spanKind?: string },
+): { readonly kind: string; readonly label: string } {
+  if (item.spanKind) {
+    if (item.spanKind === 'unit-gate-det') return { kind: 'unit-gate-det', label: 'Unit Deterministic Gates' };
+    if (item.spanKind === 'unit-gate-audit' || item.spanKind === 'unit-audit-shard') {
+      return { kind: 'unit-gate-audit', label: 'Unit Semantic Audit' };
+    }
+    if (item.spanKind === 'unit-resolver') return { kind: 'resolver', label: 'Unit Resolver' };
+    if (item.spanKind === 'unit-wip-health') return { kind: 'unit-wip-health', label: 'WIP Health Checks' };
+    if (item.spanKind === 'api-evolution') return { kind: 'api-evolution', label: 'API Evolution' };
+    if (item.spanKind === 'unit-publish') return { kind: 'unit-publish', label: 'Unit Publish' };
+  }
+  const role = item.role ?? 'agent';
+  if (item.taskId?.startsWith('spine:')) return { kind: 'spine', label: 'JIT Unit Spine' };
+  if (item.taskId?.startsWith('integrate:')) return { kind: 'integrate', label: 'Final Unit Integration' };
+  if (role === 'implementer') return { kind: 'implementer', label: 'Implementer' };
+  if (role === 'auditor') {
+    return item.taskId
+      ? { kind: 'task-audit', label: 'Task Audit' }
+      : { kind: 'unit-gate-audit', label: 'Unit Semantic Audit' };
+  }
+  if (role === 'resolver') return { kind: 'resolver', label: 'Unit Resolver' };
+  if (role === 'api-evolver' || role === 'evolution') {
+    return { kind: 'api-evolution', label: 'API Evolution' };
+  }
+  return { kind: role, label: role };
+}
+
+function computeUnitBreakdown(
+  invocations: readonly NodeInvocationDetail[],
+  gates: readonly NodeGateDetail[],
+  spans: readonly ActivitySpanRow[],
+): readonly UnitActivityBreakdown[] {
+  const buckets = new Map<string, { label: string; count: number; durationMs: number; costUsd: number }>();
+  const add = (kind: string, label: string, durationMs: number, costUsd: number): void => {
+    const existing = buckets.get(kind) ?? { label, count: 0, durationMs: 0, costUsd: 0 };
+    existing.count += 1;
+    existing.durationMs += Math.max(0, durationMs);
+    existing.costUsd += Math.max(0, costUsd);
+    buckets.set(kind, existing);
+  };
+
+  for (const inv of invocations) {
+    const { kind, label } = classifyUnitActivityKind({ role: inv.role, taskId: inv.taskId });
+    add(kind, label, inv.durationMs ?? 0, inv.costUsd);
+  }
+
+  for (const gate of gates) {
+    if ((gate.durationMs ?? 0) > 0) {
+      const isUnitGate = gate.gateName.startsWith('unit-');
+      add(
+        isUnitGate ? 'unit-gate-det' : 'task-gate',
+        isUnitGate ? 'Unit Deterministic Gates' : 'Task Verification Gates',
+        gate.durationMs ?? 0,
+        0,
+      );
+    }
+  }
+
+  // Include non-invocation spans that have recorded durations (e.g. unit-wip-health, api-evolution, unit-publish)
+  for (const span of spans) {
+    if (span.invocationId || span.kind === 'unit' || span.kind === 'stage') continue;
+    if (span.kind === 'unit-gate-det' && buckets.has('unit-gate-det')) continue;
+    if (span.kind === 'unit-gate-audit' && buckets.has('unit-gate-audit')) continue;
+    const { kind, label } = classifyUnitActivityKind({ spanKind: span.kind });
+    add(kind, label, span.durationMs ?? 0, 0);
+  }
+
+  return [...buckets.entries()]
+    .map(([kind, b]) => ({
+      kind,
+      label: b.label,
+      count: b.count,
+      durationMs: Math.round(b.durationMs),
+      costUsd: Math.round(b.costUsd * 1_000_000) / 1_000_000,
+    }))
+    .sort((a, b) => b.durationMs - a.durationMs || b.costUsd - a.costUsd || a.kind.localeCompare(b.kind));
+}
+
+async function loadStageArtifacts(stateDir: string, stage: number): Promise<readonly StageArtifactSummary[]> {
+  interface ArtifactCandidate {
+    readonly name: string;
+    readonly relPath: string;
+    readonly fallbackRelPath?: string;
+  }
+  const candidates: ArtifactCandidate[] =
+    stage === 0
+      ? [
+          {
+            name: 'source-summary.json',
+            relPath: join('analysis', 'source-summary.json'),
+            fallbackRelPath: join('plan', 'source-summary.json'),
+          },
+          { name: 'file-sccs.json', relPath: join('analysis', 'file-sccs.json') },
+        ]
+      : stage === 1
+        ? [
+            { name: 'architecture-proposal.json', relPath: join('plan', 'architecture-proposal.json') },
+            { name: 'architecture.md', relPath: join('plan', 'architecture.md') },
+            { name: 'patterns.md', relPath: join('plan', 'patterns.md') },
+            { name: 'charter.md', relPath: join('plan', 'charter.md') },
+            { name: 'boundary-review.json', relPath: join('plan', 'boundary-review.json') },
+            { name: 'scheduling-refinement.json', relPath: join('plan', 'scheduling-refinement.json') },
+          ]
+        : stage === 2
+          ? [
+              { name: 'frozen-plan.json', relPath: join('plan', 'frozen-plan.json') },
+              { name: 'parallel-width.json', relPath: join('plan', 'parallel-width.json') },
+            ]
+          : stage === 4
+            ? [
+                { name: 'report.json', relPath: join('reports', 'report.json') },
+                { name: 'report.md', relPath: join('reports', 'report.md') },
+              ]
+            : [];
+
+  return Promise.all(
+    candidates.map(async ({ name, relPath, fallbackRelPath }): Promise<StageArtifactSummary> => {
+      let resolvedRelPath = relPath;
+      let fullPath = join(stateDir, resolvedRelPath);
+      let exists = await fileExists(fullPath);
+      if (!exists && fallbackRelPath !== undefined) {
+        const fallbackFull = join(stateDir, fallbackRelPath);
+        if (await fileExists(fallbackFull)) {
+          resolvedRelPath = fallbackRelPath;
+          fullPath = fallbackFull;
+          exists = true;
+        }
+      }
+      if (!exists || !name.endsWith('.json')) {
+        return { name, path: resolvedRelPath, exists };
+      }
+      try {
+        const parsed = await readJson<Record<string, unknown>>(fullPath);
+        const summary: Record<string, unknown> = {};
+        if (Array.isArray(parsed['units'])) summary['units'] = parsed['units'].length;
+        if (Array.isArray(parsed['tasks'])) summary['tasks'] = parsed['tasks'].length;
+        if (Array.isArray(parsed['files'])) summary['files'] = parsed['files'].length;
+        if (Array.isArray(parsed['sccs'])) summary['sccs'] = parsed['sccs'].length;
+        if (typeof parsed['totalLines'] === 'number') summary['totalLines'] = parsed['totalLines'];
+        if (typeof parsed['effectiveParallelWidth'] === 'number') {
+          summary['effectiveParallelWidth'] = parsed['effectiveParallelWidth'];
+        }
+        if (typeof parsed['planHash'] === 'string') {
+          summary['planHash'] = parsed['planHash'].slice(0, 12);
+        }
+        if (typeof parsed['assuranceLevel'] === 'string') {
+          summary['assuranceLevel'] = parsed['assuranceLevel'];
+        }
+        return {
+          name,
+          path: resolvedRelPath,
+          exists: true,
+          ...(Object.keys(summary).length > 0 ? { summary } : {}),
+        };
+      } catch {
+        return { name, path: resolvedRelPath, exists: true };
+      }
+    }),
+  );
+}
+
+function gateBelongsToStage(gate: GateResultRow, stage: number): boolean {
+  if (stage === 4) {
+    return (
+      gate.id.startsWith('stage4:')
+      || gate.scopeKind === 'workspace'
+      || (gate.scopeKind === 'stage' && !['stage0', 'stage1', 'stage2', 'stage3'].includes(gate.scopeId))
+    );
+  }
+  if (stage === 3) {
+    return gate.scopeKind === 'task' || gate.scopeKind === 'unit' || gate.scopeId === 'stage3';
+  }
+  const tag = `stage${stage}`;
+  return gate.scopeId === tag || gate.id.startsWith(`${tag}:`) || gate.gateName.startsWith(`${tag}-`);
+}
+
+/**
+ * Unified read-only entity inspector supporting all 6 visualizer entity kinds:
+ * `stage`, `session`, `unit`, `task`, `invocation`, and `safe-point`.
+ */
+export async function loadEntityInspection(
+  stateDir: string,
+  kind: InspectionEntityKind,
+  id: string,
+  opts: EntityInspectionOptions = {},
+): Promise<EntityInspectionPayload> {
+  const resolvedDir = resolve(stateDir);
+  const agentsDir = join(resolvedDir, 'logs', 'agents');
+  const dbPath = join(resolvedDir, 'run.db');
+  const includePrior = opts.includePriorGenerations ?? true;
+
+  if (kind === 'unit' || kind === 'task') {
+    const mode = kind === 'unit' ? 'units' : 'tasks';
+    const detail = await loadNodeDetail(resolvedDir, mode, id, opts.invocationId, {
+      includePriorGenerations: includePrior,
+      hostname: opts.hostname,
+      isPidAlive: opts.isPidAlive,
+    });
+
+    let currentGeneration: number | undefined;
+    let spans: ActivitySpanRow[] = [];
+    let obligations: ObligationRecord[] | undefined;
+    let tasks: EntityInspectionTaskItem[] | undefined;
+    let status: string | undefined;
+    let summary: Record<string, unknown> | undefined;
+
+    if (await fileExists(dbPath)) {
+      let ledger: RunLedger | undefined;
+      try {
+        ledger = new RunLedger(dbPath, { readOnly: true });
+        currentGeneration = ledger.getRunMeta()?.generation;
+        const genOk = (g: number): boolean => includePrior || currentGeneration === undefined || g === currentGeneration;
+        spans = ledger
+          .listSpans(kind === 'task' ? { taskId: id } : { unitId: id })
+          .filter((s) => genOk(s.generation));
+
+        if (kind === 'unit') {
+          const unitRow = ledger.getUnit(id);
+          status = unitRow?.cert?.status ?? unitRow?.status;
+          obligations = ledger.listObligations({ unitId: id });
+          const unitTasks = ledger.listTasks({ unitId: id });
+          const frozenPath = join(resolvedDir, 'plan', 'frozen-plan.json');
+          const taskNames = new Map<string, string>();
+          if (await fileExists(frozenPath)) {
+            try {
+              const fp = await readJson<FrozenPlan>(frozenPath);
+              for (const t of fp.tasks) taskNames.set(t.id, t.name);
+            } catch {
+              // Ignore unreadable plan
+            }
+          }
+          tasks = unitTasks.map((t) => ({
+            taskId: t.taskId,
+            name: taskNames.get(t.taskId) ?? t.taskId,
+            status: t.status,
+            ...(t.wipCompleted && t.status !== 'integrated' ? { wipCompleted: true } : {}),
+          }));
+          summary = {
+            unitVersion: unitRow?.unitVersion ?? 0,
+            targetPath: unitRow?.targetPath,
+            invocations: detail.invocations.length,
+            costUsd: Math.round(detail.invocations.reduce((s, i) => s + i.costUsd, 0) * 1_000_000) / 1_000_000,
+            computeMs: detail.invocations.reduce((s, i) => s + (i.durationMs ?? 0), 0),
+            gateMs: detail.gates.reduce((s, g) => s + (g.durationMs ?? 0), 0),
+            openObligations: obligations.filter((o) => o.status === 'open').length,
+          };
+        } else {
+          const taskRow = ledger.getTask(id);
+          status = taskRow?.status;
+          summary = {
+            unitId: taskRow?.unitId,
+            wipCompleted: Boolean(taskRow?.wipCompleted) && taskRow?.status !== 'integrated',
+            invocations: detail.invocations.length,
+            attempts: detail.attempts.length,
+            costUsd: Math.round(detail.invocations.reduce((s, i) => s + i.costUsd, 0) * 1_000_000) / 1_000_000,
+            computeMs: detail.invocations.reduce((s, i) => s + (i.durationMs ?? 0), 0),
+          };
+        }
+      } catch {
+        // Ignore read failure
+      } finally {
+        ledger?.close();
+      }
+    }
+
+    const breakdown = kind === 'unit' ? computeUnitBreakdown(detail.invocations, detail.gates, spans) : undefined;
+    return {
+      kind,
+      id,
+      title: kind === 'unit' ? `Unit ${id}` : `Task ${id}`,
+      ...(detail.plan?.description !== undefined ? { subtitle: detail.plan.description } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(detail.plan !== undefined ? { plan: detail.plan } : {}),
+      invocations: detail.invocations,
+      ...(detail.selectedInvocationId !== undefined ? { selectedInvocationId: detail.selectedInvocationId } : {}),
+      outputFormatted: detail.outputFormatted,
+      outputRaw: detail.outputRaw,
+      outputTruncated: detail.outputTruncated,
+      attempts: detail.attempts,
+      gates: detail.gates,
+      spans,
+      trace: detail.trace ?? [],
+      logs: detail.logs,
+      ...(breakdown !== undefined ? { breakdown } : {}),
+      ...(obligations !== undefined ? { obligations } : {}),
+      ...(tasks !== undefined ? { tasks } : {}),
+    };
+  }
+
+  const lock = await inspectRunLock(join(resolvedDir, 'run.lock'), {
+    hostname: opts.hostname,
+    isPidAlive: opts.isPidAlive,
+  });
+
+  if (kind === 'invocation') {
+    let dbRow: InvocationLedgerRow | undefined;
+    let currentGeneration: number | undefined;
+    let activeSessionId: string | undefined;
+    let spans: ActivitySpanRow[] = [];
+    const allCompletedIds = new Set<string>();
+
+    if (await fileExists(dbPath)) {
+      let ledger: RunLedger | undefined;
+      try {
+        ledger = new RunLedger(dbPath, { readOnly: true });
+        currentGeneration = ledger.getRunMeta()?.generation;
+        activeSessionId = resolveActiveSessionIdFromLedger(
+          ledger.listSessions(),
+          lock,
+          opts.hostname ?? osHostname(),
+          opts.isPidAlive ?? isPidAlive,
+        );
+        const allInv = ledger.listInvocations();
+        for (const inv of allInv) {
+          allCompletedIds.add(inv.id);
+          if (inv.id === id) dbRow = inv;
+        }
+        spans = ledger.listSpans().filter((s) => s.invocationId === id);
+      } catch {
+        // Ignore unreadable DB
+      } finally {
+        ledger?.close();
+      }
+    }
+
+    const directMeta = await readAgentMetaById(agentsDir, id);
+    const livenessCtx: AgentMetaLivenessContext = {
+      lock,
+      ...(activeSessionId !== undefined ? { activeSessionId } : {}),
+      ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+      completedIds: allCompletedIds,
+      ...(opts.hostname !== undefined ? { localHostname: opts.hostname } : {}),
+      ...(opts.isPidAlive !== undefined ? { isPidAlive: opts.isPidAlive } : {}),
+    };
+
+    const { invocations, logPathById } = await resolveInvocationsWithLogs({
+      agentsDir,
+      dbInvocations: dbRow ? [dbRow] : [],
+      recentMeta: directMeta ? [directMeta] : [],
+      filterMeta: (m) => m.id === id,
+      livenessCtx,
+    });
+    const output = await selectAndReadInvocationTail(invocations, logPathById, id);
+    const chosen = invocations[0];
+    const logTokens = [id, chosen?.taskId, chosen?.unitId].filter((v): v is string => Boolean(v));
+    const logs = logTokens.length > 0 ? await loadRecentMigrationLogs(resolvedDir, 60, logTokens) : [];
+    const trace = buildChronologicalTrace({ invocations, attempts: [], gates: [], spans });
+
+    return {
+      kind: 'invocation',
+      id,
+      title: chosen ? `${chosen.role} · ${chosen.stage}` : `Invocation ${id}`,
+      ...(chosen?.model ? { subtitle: chosen.model } : {}),
+      ...(chosen?.status !== undefined ? { status: chosen.status } : {}),
+      ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+      ...(chosen
+        ? {
+            summary: {
+              role: chosen.role,
+              stage: chosen.stage,
+              model: chosen.model,
+              attempt: chosen.attempt,
+              durationMs: chosen.durationMs ?? 0,
+              costUsd: chosen.costUsd,
+              inputTokens: chosen.inputTokens,
+              cachedTokens: chosen.cachedTokens,
+              outputTokens: chosen.outputTokens,
+              ...(chosen.taskId !== undefined ? { taskId: chosen.taskId } : {}),
+              ...(chosen.unitId !== undefined ? { unitId: chosen.unitId } : {}),
+              ...(chosen.sessionId !== undefined ? { sessionId: chosen.sessionId } : {}),
+              ...(chosen.generation !== undefined ? { generation: chosen.generation } : {}),
+              ...(chosen.error !== undefined ? { error: chosen.error } : {}),
+            },
+          }
+        : {}),
+      invocations,
+      ...(output.selectedInvocationId !== undefined ? { selectedInvocationId: output.selectedInvocationId } : {}),
+      outputFormatted: output.outputFormatted,
+      outputRaw: output.outputRaw,
+      outputTruncated: output.outputTruncated,
+      attempts: [],
+      gates: [],
+      spans,
+      trace,
+      logs,
+    };
+  }
+
+  if (kind === 'safe-point') {
+    let safePoint: SafePointRecord | undefined;
+    let currentGeneration: number | undefined;
+    let gates: NodeGateDetail[] = [];
+
+    if (await fileExists(dbPath)) {
+      let ledger: RunLedger | undefined;
+      try {
+        ledger = new RunLedger(dbPath, { readOnly: true });
+        currentGeneration = ledger.getRunMeta()?.generation;
+        safePoint = ledger.getSafePoint(id);
+        if (safePoint) {
+          const spTree = safePoint.treeOid;
+          gates = ledger
+            .listGateResults()
+            .filter((g) => g.treeOid === spTree)
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+            .slice(0, 30)
+            .map(mapLedgerGate);
+        }
+      } catch {
+        // Ignore unreadable DB
+      } finally {
+        ledger?.close();
+      }
+    }
+
+    const certifiedCount = safePoint?.unitCerts.filter((c) => c.status === 'certified').length ?? 0;
+    const provisionalCount = safePoint?.unitCerts.filter((c) => c.status === 'provisional').length ?? 0;
+    const trace = buildChronologicalTrace({ invocations: [], attempts: [], gates, spans: [] });
+
+    return {
+      kind: 'safe-point',
+      id,
+      title: `Safe Point: ${id}`,
+      ...(safePoint ? { subtitle: `${safePoint.kind} · gen ${safePoint.generation}` } : {}),
+      ...(safePoint ? { status: safePoint.kind } : {}),
+      ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+      ...(safePoint
+        ? {
+            summary: {
+              name: safePoint.name,
+              kind: safePoint.kind,
+              generation: safePoint.generation,
+              commitOid: safePoint.commitOid,
+              treeOid: safePoint.treeOid,
+              createdAt: safePoint.createdAt,
+              unitCertCount: safePoint.unitCerts.length,
+              certifiedUnits: certifiedCount,
+              provisionalUnits: provisionalCount,
+            },
+          }
+        : {}),
+      invocations: [],
+      outputFormatted: '',
+      outputRaw: '',
+      outputTruncated: false,
+      attempts: [],
+      gates,
+      spans: [],
+      trace,
+      logs: await loadRecentMigrationLogs(resolvedDir, 40, [id]),
+      ...(safePoint !== undefined ? { safePoint } : {}),
+    };
+  }
+
+  if (kind === 'stage') {
+    const stageNum = parseStageNumber(id);
+    const recentMeta = await readRecentAgentMetaFiles(agentsDir);
+    let dbInvocations: InvocationLedgerRow[] = [];
+    let gates: NodeGateDetail[] = [];
+    let spans: ActivitySpanRow[] = [];
+    let currentGeneration: number | undefined;
+    let activeSessionId: string | undefined;
+    const allCompletedIds = new Set<string>();
+
+    if (await fileExists(dbPath)) {
+      let ledger: RunLedger | undefined;
+      try {
+        ledger = new RunLedger(dbPath, { readOnly: true });
+        currentGeneration = ledger.getRunMeta()?.generation;
+        activeSessionId = resolveActiveSessionIdFromLedger(
+          ledger.listSessions(),
+          lock,
+          opts.hostname ?? osHostname(),
+          opts.isPidAlive ?? isPidAlive,
+        );
+        const genOk = (g: number): boolean => includePrior || currentGeneration === undefined || g === currentGeneration;
+        const allInv = ledger.listInvocations();
+        for (const inv of allInv) allCompletedIds.add(inv.id);
+        dbInvocations = allInv.filter((inv) => inv.stage === stageNum && genOk(inv.generation));
+        gates = ledger
+          .listGateResults()
+          .filter((g) => genOk(g.generation) && gateBelongsToStage(g, stageNum))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          .slice(0, 50)
+          .map(mapLedgerGate);
+        spans = ledger.listSpans({ stage: stageNum }).filter((s) => genOk(s.generation));
+      } catch {
+        // Ignore unreadable DB
+      } finally {
+        ledger?.close();
+      }
+    }
+
+    const livenessCtx: AgentMetaLivenessContext = {
+      lock,
+      ...(activeSessionId !== undefined ? { activeSessionId } : {}),
+      ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+      completedIds: allCompletedIds,
+      ...(opts.hostname !== undefined ? { localHostname: opts.hostname } : {}),
+      ...(opts.isPidAlive !== undefined ? { isPidAlive: opts.isPidAlive } : {}),
+    };
+
+    const [{ invocations, logPathById }, artifacts, logs] = await Promise.all([
+      resolveInvocationsWithLogs({
+        agentsDir,
+        dbInvocations,
+        recentMeta,
+        filterMeta: (m) =>
+          parseStageNumber(m.stage) === stageNum
+          && (includePrior || currentGeneration === undefined || m.generation === undefined || m.generation === currentGeneration),
+        livenessCtx,
+      }),
+      loadStageArtifacts(resolvedDir, stageNum),
+      loadRecentMigrationLogs(resolvedDir, 100, { stage: stageNum }),
+    ]);
+
+    const output = await selectAndReadInvocationTail(invocations, logPathById, opts.invocationId);
+    const trace = buildChronologicalTrace({ invocations, attempts: [], gates, spans });
+    const costUsd = Math.round(invocations.reduce((s, i) => s + i.costUsd, 0) * 1_000_000) / 1_000_000;
+    const computeMs = invocations.reduce((s, i) => s + (i.durationMs ?? 0), 0);
+    const gateMs = gates.reduce((s, g) => s + (g.durationMs ?? 0), 0);
+
+    return {
+      kind: 'stage',
+      id: String(stageNum),
+      title: STAGE_TITLES[stageNum] ?? `Stage ${stageNum}`,
+      ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+      summary: {
+        stage: stageNum,
+        invocations: invocations.length,
+        activeInvocations: invocations.filter((i) => i.status === 'running').length,
+        costUsd,
+        computeMs,
+        gateMs,
+        gates: gates.length,
+        spans: spans.length,
+      },
+      invocations,
+      ...(output.selectedInvocationId !== undefined ? { selectedInvocationId: output.selectedInvocationId } : {}),
+      outputFormatted: output.outputFormatted,
+      outputRaw: output.outputRaw,
+      outputTruncated: output.outputTruncated,
+      attempts: [],
+      gates,
+      spans,
+      trace,
+      logs,
+      artifacts,
+    };
+  }
+
+  // kind === 'session'
+  const recentMeta = await readRecentAgentMetaFiles(agentsDir);
+  let session: RunSessionRow | undefined;
+  let currentGeneration: number | undefined;
+  let activeSessionId: string | undefined;
+  let dbInvocations: InvocationLedgerRow[] = [];
+  let gates: NodeGateDetail[] = [];
+  let spans: ActivitySpanRow[] = [];
+  const allCompletedIds = new Set<string>();
+
+  if (await fileExists(dbPath)) {
+    let ledger: RunLedger | undefined;
+    try {
+      ledger = new RunLedger(dbPath, { readOnly: true });
+      currentGeneration = ledger.getRunMeta()?.generation;
+      const sessions = ledger.listSessions();
+      activeSessionId = resolveActiveSessionIdFromLedger(
+        sessions,
+        lock,
+        opts.hostname ?? osHostname(),
+        opts.isPidAlive ?? isPidAlive,
+      );
+      session = sessions.find((s) => s.sessionId === id);
+
+      const allInv = ledger.listInvocations();
+      for (const inv of allInv) allCompletedIds.add(inv.id);
+
+      const sessionStart = session?.startedAt;
+      const sessionEnd = session?.endedAt ?? (session?.exitStatus === 'running' ? undefined : session?.lastHeartbeatAt);
+      const inWindow = (ts: string): boolean => {
+        if (!sessionStart) return false;
+        if (ts < sessionStart) return false;
+        if (sessionEnd && ts > sessionEnd) return false;
+        return true;
+      };
+
+      dbInvocations = allInv.filter(
+        (inv) => inv.sessionId === id || (inv.sessionId === undefined && inWindow(inv.createdAt)),
+      );
+      gates = ledger
+        .listGateResults()
+        .filter((g) => g.sessionId === id || (g.sessionId === undefined && inWindow(g.createdAt)))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 50)
+        .map(mapLedgerGate);
+      spans = ledger.listSpans({ sessionId: id });
+    } catch {
+      // Ignore unreadable DB
+    } finally {
+      ledger?.close();
+    }
+  }
+
+  const livenessCtx: AgentMetaLivenessContext = {
+    lock,
+    ...(activeSessionId !== undefined ? { activeSessionId } : {}),
+    ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+    completedIds: allCompletedIds,
+    ...(opts.hostname !== undefined ? { localHostname: opts.hostname } : {}),
+    ...(opts.isPidAlive !== undefined ? { isPidAlive: opts.isPidAlive } : {}),
+  };
+
+  const { invocations, logPathById } = await resolveInvocationsWithLogs({
+    agentsDir,
+    dbInvocations,
+    recentMeta,
+    filterMeta: (m) => m.sessionId === id,
+    livenessCtx,
+  });
+  const output = await selectAndReadInvocationTail(invocations, logPathById, opts.invocationId);
+  const trace = buildChronologicalTrace({ invocations, attempts: [], gates, spans });
+
+  const allLogs = await loadRecentMigrationLogs(resolvedDir, 400);
+  const sessionLogs = session
+    ? allLogs
+        .filter((l) => {
+          if (!l.timestamp) return false;
+          if (l.timestamp < session.startedAt) return false;
+          const end = session.endedAt ?? (session.exitStatus === 'running' ? undefined : session.lastHeartbeatAt);
+          if (end && l.timestamp > end) return false;
+          return true;
+        })
+        .slice(-100)
+    : [];
+
+  const durationMs = session
+    ? Math.max(
+        0,
+        Date.parse(session.endedAt ?? (session.sessionId === activeSessionId ? new Date().toISOString() : session.lastHeartbeatAt))
+          - Date.parse(session.startedAt),
+      )
+    : 0;
+
+  return {
+    kind: 'session',
+    id,
+    title: session ? `Session ${session.command} (PID ${session.pid})` : `Session ${id}`,
+    ...(session?.exitReason !== undefined ? { subtitle: session.exitReason } : {}),
+    ...(session !== undefined ? { status: session.sessionId === activeSessionId ? 'running' : session.exitStatus === 'running' ? 'crashed' : session.exitStatus } : {}),
+    ...(currentGeneration !== undefined ? { currentGeneration } : {}),
+    ...(session
+      ? {
+          summary: {
+            sessionId: session.sessionId,
+            generation: session.generation,
+            pid: session.pid,
+            hostname: session.hostname,
+            command: session.command,
+            ...(session.fromSafePoint !== undefined ? { fromSafePoint: session.fromSafePoint } : {}),
+            startedAt: session.startedAt,
+            lastHeartbeatAt: session.lastHeartbeatAt,
+            ...(session.endedAt !== undefined ? { endedAt: session.endedAt } : {}),
+            durationMs,
+            exitStatus: session.sessionId === activeSessionId ? 'running' : session.exitStatus === 'running' ? 'crashed' : session.exitStatus,
+            ...(session.exitReason !== undefined ? { exitReason: session.exitReason } : {}),
+            mergeWaitMs: session.mergeWaitMs,
+            rebaseRetries: session.rebaseRetries,
+            discardedCandidates: session.discardedCandidates,
+            invocations: invocations.length,
+            costUsd: Math.round(invocations.reduce((s, i) => s + i.costUsd, 0) * 1_000_000) / 1_000_000,
+          },
+        }
+      : {}),
+    invocations,
+    ...(output.selectedInvocationId !== undefined ? { selectedInvocationId: output.selectedInvocationId } : {}),
+    outputFormatted: output.outputFormatted,
+    outputRaw: output.outputRaw,
+    outputTruncated: output.outputTruncated,
+    attempts: [],
+    gates,
+    spans,
+    trace,
+    logs: sessionLogs,
+    ...(session !== undefined ? { session } : {}),
+  };
+}
+

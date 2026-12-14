@@ -31,7 +31,7 @@ import {
   type SandboxExecResult,
   type SandboxExecutor,
 } from '../../src/spec/index.js';
-import { GitWorkspaceRepo, type CostSummary } from '../../src/workspace/index.js';
+import { GitWorkspaceRepo, RunLedger, type CostSummary } from '../../src/workspace/index.js';
 import {
   AamfRuntime,
   type OverviewInspectResult,
@@ -540,6 +540,62 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     // Verify Stage 4 report artifacts were written
     const reportMd = await readFile(res.stage4!.reportMarkdownPath, 'utf-8');
     expect(reportMd).toContain('`differentially-verified`');
+
+    // Verify unified SQLite telemetry: sessions, spans across stages 0..4, gate duration/session,
+    // invocation startedAt/sessionId, and WIP task completion flags
+    const telemetryLedger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const sessions = telemetryLedger.listSessions();
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]).toMatchObject({
+        command: 'run',
+        exitStatus: 'completed',
+        generation: 0,
+      });
+      expect(sessions[0]?.endedAt).toBeDefined();
+      const sid = sessions[0]!.sessionId;
+
+      const spans = telemetryLedger.listSpans({ sessionId: sid });
+      expect(spans.length).toBeGreaterThan(10);
+      expect(spans.every((s) => s.status === 'ok' && s.durationMs !== undefined)).toBe(true);
+      const spanKinds = new Set(spans.map((s) => s.kind));
+      for (const expectedKind of [
+        'stage',
+        'stage0-index',
+        'stage0-oracle',
+        'stage1-architect',
+        'stage1-refine',
+        'stage2-scaffold',
+        'stage2-build',
+        'unit',
+        'task',
+        'unit-gate-det',
+        'unit-gate-audit',
+        'unit-audit-shard',
+        'stage4-round',
+        'stage4-verify',
+        'stage4-audit',
+        'stage4-e2e',
+        'stage4-docs',
+      ]) {
+        expect(spanKinds.has(expectedKind)).toBe(true);
+      }
+
+      const gateResults = telemetryLedger.listGateResults();
+      expect(gateResults.length).toBeGreaterThan(0);
+      expect(gateResults.every((g) => g.sessionId === sid && g.durationMs >= 0)).toBe(true);
+
+      const invocations = telemetryLedger.listInvocations();
+      expect(invocations.length).toBeGreaterThanOrEqual(8);
+      expect(invocations.every((i) => i.sessionId === sid && Boolean(i.startedAt))).toBe(true);
+
+      const tasks = telemetryLedger.listTasks();
+      expect(tasks).toHaveLength(3);
+      expect(tasks.every((t) => t.status === 'integrated' && t.wipCompleted === false)).toBe(true);
+      expect(spanKinds.has('unit-publish')).toBe(true);
+    } finally {
+      telemetryLedger.close();
+    }
   });
 
   it('auto-skips contract-designer for trivial single-unit acyclic plans in Stage 2', async () => {

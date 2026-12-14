@@ -3,14 +3,18 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  clearAgentMetaCache,
   formatAgentOutputText,
   formatCostUsd,
+  isAgentMetaLive,
+  loadEntityInspection,
   loadNodeDetail,
   loadRecentMigrationLogs,
+  readAgentMetaById,
 } from '../../src/observability/index.js';
-import type { FrozenPlan } from '../../src/spec/contracts.js';
+import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
-import { RunLedger } from '../../src/workspace/index.js';
+import { RunLedger, RunLock } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'node-inspector');
 const createdDirs: string[] = [];
@@ -253,5 +257,530 @@ describe('observability/node-inspector', () => {
     const propDetail = await loadNodeDetail(proposalDir, 'units', 'u-prop');
     expect(propDetail.plan?.sourceFiles).toEqual(['a.c']);
     expect(propDetail.invocations).toEqual([]);
+  });
+
+  it('prevents orphaned .meta.json from hijacking completed invocation selection, filters logs accurately, and supports all 6 loadEntityInspection kinds', async () => {
+    clearAgentMetaCache();
+    const stateDir = await makeTempDir('entity-inspect');
+    const plan: FrozenPlan = {
+      planHash: 'p'.repeat(64),
+      units: [
+        { id: 'core', name: 'Core Library', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ],
+      tasks: [
+        {
+          id: 'core-t01',
+          unitId: 'core',
+          name: 'Core T01',
+          description: 'Port core t01',
+          sourceFiles: ['src/core.c'],
+          symbolNames: ['core_t01'],
+          ownedPaths: ['crates/core/src/t01.rs'],
+          dependsOn: [],
+          difficulty: 'low',
+          estimatedLines: 100,
+          acceptanceCriteria: [],
+        },
+        {
+          id: 'core-t010',
+          unitId: 'core',
+          name: 'Core T010',
+          description: 'Port core t010',
+          sourceFiles: ['src/core10.c'],
+          symbolNames: ['core_t010'],
+          ownedPaths: ['crates/core/src/t010.rs'],
+          dependsOn: ['core-t01'],
+          difficulty: 'low',
+          estimatedLines: 100,
+          acceptanceCriteria: [],
+        },
+      ],
+      effectiveParallelWidth: 1,
+      serializationRatio: 0.5,
+      createdAt: '2026-12-14T08:00:00.000Z',
+    };
+
+    await mkdir(join(stateDir, 'analysis'), { recursive: true });
+    await mkdir(join(stateDir, 'plan'), { recursive: true });
+    await mkdir(join(stateDir, 'reports'), { recursive: true });
+    await writeJson(join(stateDir, 'analysis', 'source-summary.json'), { files: ['a.c', 'b.c'], totalLines: 500 });
+    await writeJson(join(stateDir, 'analysis', 'file-sccs.json'), { sccs: [['a.c'], ['b.c']] });
+    await writeJson(join(stateDir, 'plan', 'architecture-proposal.json'), { units: plan.units });
+    await writeFile(join(stateDir, 'plan', 'architecture.md'), '# Architecture\n', 'utf-8');
+    await writeFile(join(stateDir, 'plan', 'patterns.md'), '# Patterns\n', 'utf-8');
+    await writeFile(join(stateDir, 'plan', 'charter.md'), '# Charter\n', 'utf-8');
+    await writeJson(join(stateDir, 'plan', 'boundary-review.json'), { units: plan.units });
+    await writeJson(join(stateDir, 'plan', 'scheduling-refinement.json'), { decision: 'skipped' });
+    await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), plan);
+    await writeJson(join(stateDir, 'plan', 'parallel-width.json'), { effectiveParallelWidth: 1 });
+    await writeJson(join(stateDir, 'reports', 'report.json'), { assuranceLevel: 'verified' });
+    await writeFile(join(stateDir, 'reports', 'report.md'), '# Migration Report\n', 'utf-8');
+
+    const cert: UnitCertificate = {
+      unitId: 'core',
+      generation: 1,
+      planHash: plan.planHash,
+      treeOid: 'c'.repeat(40),
+      commitOid: 'a'.repeat(40),
+      status: 'certified',
+      unitVersion: 1,
+      dependencyVersions: {},
+      evidenceClass: 'unit-tests-only',
+      prerequisiteContracts: {},
+      checks: [],
+      certifiedAt: '2026-12-14T10:10:00.000Z',
+    };
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-ent-1',
+        planHash: plan.planHash,
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-ent-1',
+        generation: 0,
+        pid: 11111,
+        hostname: 'ent-host',
+        command: 'run',
+        startedAt: '2026-12-14T09:00:00.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'inv-gen0-old',
+        generation: 0,
+        stage: 3,
+        role: 'implementer',
+        taskId: 'core-t01',
+        unitId: 'core',
+        model: 'old-model',
+        attempt: 1,
+        inputTokens: 100,
+        cachedTokens: 0,
+        outputTokens: 50,
+        costUsd: 0.02,
+        durationMs: 5000,
+        transportRetries: 0,
+        status: 'failed',
+        error: 'gen0 fail',
+        sessionId: 'ses-ent-1',
+        createdAt: '2026-12-14T09:05:00.000Z',
+      });
+      ledger.endSession('ses-ent-1', {
+        status: 'stopped',
+        endedAt: '2026-12-14T09:10:00.000Z',
+        mergeMetrics: { mergeQueueWaitMs: 500, rebaseRetries: 1, discardedCandidates: 0 },
+      });
+
+      // Rewind to generation 1
+      ledger.bumpGeneration('a'.repeat(40), 'retry');
+      ledger.startSession({
+        sessionId: 'ses-ent-2',
+        generation: 1,
+        pid: process.pid,
+        hostname: 'ent-host',
+        command: 'resume',
+        startedAt: '2026-12-14T10:00:00.000Z',
+      });
+
+      ledger.upsertUnit(1, { unitId: 'core', targetPath: 'crates/core', status: 'certified', cert });
+      ledger.upsertTask(1, { taskId: 'core-t01', unitId: 'core', ownedPaths: ['crates/core/src/t01.rs'], dependsOn: [], status: 'integrated', integratedCommit: 'a'.repeat(40) });
+      ledger.upsertTask(1, { taskId: 'core-t010', unitId: 'core', ownedPaths: ['crates/core/src/t010.rs'], dependsOn: ['core-t01'], status: 'pending', wipCompleted: true });
+
+      ledger.recordInvocation({
+        id: 'inv-stage1-arch',
+        generation: 1,
+        stage: 1,
+        role: 'architect',
+        model: 'opus',
+        attempt: 1,
+        inputTokens: 2000,
+        cachedTokens: 1000,
+        outputTokens: 500,
+        costUsd: 0.3,
+        durationMs: 20_000,
+        transportRetries: 0,
+        status: 'ok',
+        sessionId: 'ses-ent-2',
+        createdAt: '2026-12-14T10:01:00.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'inv-gen1-ok',
+        generation: 1,
+        stage: 3,
+        role: 'implementer',
+        taskId: 'core-t01',
+        unitId: 'core',
+        model: 'sonnet',
+        attempt: 1,
+        inputTokens: 1500,
+        cachedTokens: 1000,
+        outputTokens: 400,
+        costUsd: 0.1,
+        durationMs: 10_000,
+        transportRetries: 0,
+        status: 'ok',
+        sessionId: 'ses-ent-2',
+        createdAt: '2026-12-14T10:05:00.000Z',
+      });
+      ledger.recordInvocation({
+        id: 'inv-gen1-audit',
+        generation: 1,
+        stage: 3,
+        role: 'auditor',
+        unitId: 'core',
+        model: 'sonnet',
+        attempt: 1,
+        inputTokens: 800,
+        cachedTokens: 400,
+        outputTokens: 200,
+        costUsd: 0.05,
+        durationMs: 4000,
+        transportRetries: 0,
+        status: 'ok',
+        sessionId: 'ses-ent-2',
+        createdAt: '2026-12-14T10:06:00.000Z',
+      });
+      ledger.recordGateResult(1, {
+        id: 'gate-u-det',
+        scopeKind: 'unit',
+        scopeId: 'core',
+        gateName: 'unit-build:core',
+        treeOid: 'c'.repeat(40),
+        passed: true,
+        findings: [],
+        durationMs: 2500,
+        sessionId: 'ses-ent-2',
+        createdAt: '2026-12-14T10:07:00.000Z',
+      });
+      const spanId = ledger.startSpan({
+        sessionId: 'ses-ent-2',
+        generation: 1,
+        stage: 3,
+        kind: 'unit-wip-health',
+        unitId: 'core',
+        label: 'WIP Health',
+        startedAt: '2026-12-14T10:06:30.000Z',
+      });
+      ledger.endSpan(spanId, { status: 'ok', endedAt: '2026-12-14T10:06:45.000Z' });
+      ledger.upsertObligation(1, { id: 'ob-u1', kind: 'audit-debt', subject: 'check edge', unitId: 'core', status: 'open' });
+      ledger.recordSafePoint(1, {
+        name: 'cut-1',
+        generation: 1,
+        kind: 'cut',
+        commitOid: 'a'.repeat(40),
+        treeOid: 'c'.repeat(40),
+        unitCerts: [cert],
+        createdAt: '2026-12-14T10:10:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const agentsDir = join(stateDir, 'logs', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    // Completed invocation log for inv-gen1-ok
+    await writeFile(
+      join(agentsDir, 'inv-gen1-ok.log'),
+      `${JSON.stringify({ type: 'assistant.message', data: { content: 'Completed core-t01 cleanly.' } })}\n`,
+      'utf-8',
+    );
+    await writeFile(
+      join(agentsDir, 'inv-stage1-arch.log'),
+      `${JSON.stringify({ type: 'assistant.message', data: { content: 'Proposed 1 unit.' } })}\n`,
+      'utf-8',
+    );
+    // Orphaned pre-resume running .meta.json from dead PID — must be reported 'cancelled' and NOT hijack selection!
+    await writeJson(join(agentsDir, 'inv-orphan-dead.meta.json'), {
+      id: 'inv-orphan-dead',
+      stage: 'stage3',
+      role: 'implementer',
+      taskId: 'core-t01',
+      unitId: 'core',
+      model: 'dead-model',
+      attempt: 1,
+      status: 'running',
+      pid: 999999,
+      hostname: 'ent-host',
+      sessionId: 'ses-ent-1',
+      generation: 0,
+      startedAt: '2026-12-14T09:04:00.000Z',
+      logFile: 'inv-orphan-dead.log',
+    });
+    await writeFile(join(agentsDir, 'inv-orphan-dead.log'), 'orphaned stream\n', 'utf-8');
+
+    // Structured migration.log with core-t01 vs core-t010 boundary test
+    await writeFile(
+      join(stateDir, 'logs', 'migration.log'),
+      [
+        JSON.stringify({ timestamp: '2026-12-14T10:00:10.000Z', level: 'info', source: 'runtime', stage: 1, message: 'Stage 1 architect started' }),
+        JSON.stringify({ timestamp: '2026-12-14T10:04:50.000Z', level: 'warn', source: 'runtime', unitId: 'core', taskId: 'core-t01', message: 'Task "core-t01" warning' }),
+        JSON.stringify({ timestamp: '2026-12-14T10:05:10.000Z', level: 'info', source: 'runtime', unitId: 'core', taskId: 'core-t010', message: 'Task "core-t010" info' }),
+        JSON.stringify({ timestamp: '2026-12-14T10:05:20.000Z', level: 'info', source: 'runtime', message: 'Mentioning core-t010 without taskId field' }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    // Exact log filtering: core-t01 MUST NOT match core-t010!
+    const exactT01Logs = await loadRecentMigrationLogs(stateDir, 50, { taskId: 'core-t01' });
+    expect(exactT01Logs).toHaveLength(1);
+    expect(exactT01Logs[0]?.taskId).toBe('core-t01');
+
+    const warnLogs = await loadRecentMigrationLogs(stateDir, 50, { level: 'warn', unitId: 'core' });
+    expect(warnLogs).toHaveLength(1);
+
+    const stage1Logs = await loadRecentMigrationLogs(stateDir, 50, { stage: 1 });
+    expect(stage1Logs).toHaveLength(1);
+
+    // Active lock for session 2
+    const lock = new RunLock({
+      lockPath: join(stateDir, 'run.lock'),
+      projectName: 'ent-proj',
+      runId: 'run-ent-1',
+      hostname: 'ent-host',
+    });
+    await lock.acquire();
+    try {
+      const inspectOpts = { hostname: 'ent-host', isPidAlive: (pid: number) => pid === process.pid };
+
+      // 1. Task inspection: orphan is 'cancelled', inv-gen1-ok is selected, startedAt = createdAt - durationMs
+      const taskInsp = await loadEntityInspection(stateDir, 'task', 'core-t01', inspectOpts);
+      expect(taskInsp.kind).toBe('task');
+      expect(taskInsp.selectedInvocationId).toBe('inv-gen1-ok');
+      expect(taskInsp.outputFormatted).toContain('Completed core-t01 cleanly.');
+      const orphanInv = taskInsp.invocations.find((i) => i.id === 'inv-orphan-dead');
+      expect(orphanInv?.status).toBe('cancelled');
+      const okInv = taskInsp.invocations.find((i) => i.id === 'inv-gen1-ok');
+      expect(okInv?.startedAt).toBe('2026-12-14T10:04:50.000Z');
+      expect(okInv?.generation).toBe(1);
+      expect(okInv?.sessionId).toBe('ses-ent-2');
+      expect(taskInsp.trace.length).toBeGreaterThanOrEqual(2);
+
+      // includePriorGenerations: false filters out gen 0 invocations!
+      const currentGenTask = await loadEntityInspection(stateDir, 'task', 'core-t01', {
+        ...inspectOpts,
+        includePriorGenerations: false,
+      });
+      expect(currentGenTask.invocations.map((i) => i.id)).toEqual(['inv-gen1-ok']);
+
+      // 2. Unit inspection: breakdown + obligations + tasks + gates with durationMs
+      const unitInsp = await loadEntityInspection(stateDir, 'unit', 'core', inspectOpts);
+      expect(unitInsp.kind).toBe('unit');
+      expect(unitInsp.breakdown?.length).toBeGreaterThanOrEqual(3);
+      expect(unitInsp.obligations).toHaveLength(1);
+      expect(unitInsp.tasks).toHaveLength(2);
+      expect(unitInsp.gates[0]?.durationMs).toBe(2500);
+
+      // 3. Stage inspection (Stages 0, 1, 2, 4)
+      const stage1Insp = await loadEntityInspection(stateDir, 'stage', '1', inspectOpts);
+      expect(stage1Insp.kind).toBe('stage');
+      expect(stage1Insp.invocations.map((i) => i.id)).toEqual(['inv-stage1-arch']);
+      expect(stage1Insp.outputFormatted).toContain('Proposed 1 unit.');
+      expect(stage1Insp.artifacts?.find((a) => a.name === 'architecture-proposal.json')?.exists).toBe(true);
+      expect(stage1Insp.logs).toHaveLength(1);
+
+      const stage0Insp = await loadEntityInspection(stateDir, 'stage', '0', inspectOpts);
+      expect(stage0Insp.artifacts?.find((a) => a.name === 'source-summary.json')?.summary).toMatchObject({ files: 2, totalLines: 500 });
+      expect(stage0Insp.artifacts?.find((a) => a.name === 'file-sccs.json')?.summary).toMatchObject({ sccs: 2 });
+      expect(stage1Insp.artifacts?.find((a) => a.name === 'architecture.md')?.exists).toBe(true);
+      expect(stage1Insp.artifacts?.find((a) => a.name === 'patterns.md')?.exists).toBe(true);
+      expect(stage1Insp.artifacts?.find((a) => a.name === 'charter.md')?.exists).toBe(true);
+      expect(stage1Insp.artifacts?.find((a) => a.name === 'boundary-review.json')?.exists).toBe(true);
+      expect(stage1Insp.artifacts?.find((a) => a.name === 'scheduling-refinement.json')?.exists).toBe(true);
+      const stage2Insp = await loadEntityInspection(stateDir, 'stage', '2', inspectOpts);
+      expect(stage2Insp.artifacts?.find((a) => a.name === 'frozen-plan.json')?.summary).toMatchObject({ units: 1, tasks: 2 });
+      expect(stage2Insp.artifacts?.find((a) => a.name === 'parallel-width.json')?.summary).toMatchObject({ effectiveParallelWidth: 1 });
+      const stage4Insp = await loadEntityInspection(stateDir, 'stage', '4', inspectOpts);
+      expect(stage4Insp.artifacts?.find((a) => a.name === 'report.json')?.summary).toMatchObject({ assuranceLevel: 'verified' });
+      expect(stage4Insp.artifacts?.find((a) => a.name === 'report.md')?.exists).toBe(true);
+
+      // Integrated task with legacy stale wip_completed=1 never reports wipCompleted: true in inspection
+      const rwLedger = new RunLedger(join(stateDir, 'run.db'));
+      try {
+        rwLedger.markTaskWipCompleted(1, 'core-t01', 'core', true);
+      } finally {
+        rwLedger.close();
+      }
+      const taskAfterStaleWip = await loadEntityInspection(stateDir, 'task', 'core-t01', inspectOpts);
+      expect(taskAfterStaleWip.summary?.['wipCompleted']).toBe(false);
+      const unitAfterStaleWip = await loadEntityInspection(stateDir, 'unit', 'core', inspectOpts);
+      expect(unitAfterStaleWip.tasks?.find((t) => t.taskId === 'core-t01')?.wipCompleted).toBeUndefined();
+
+      // 4. Session inspection
+      const sesInsp = await loadEntityInspection(stateDir, 'session', 'ses-ent-2', inspectOpts);
+      expect(sesInsp.kind).toBe('session');
+      expect(sesInsp.session?.sessionId).toBe('ses-ent-2');
+      expect(sesInsp.invocations).toHaveLength(3);
+      expect(sesInsp.summary?.['exitStatus']).toBe('running');
+
+      // 5. Direct invocation inspection (O(1) lookup)
+      const invInsp = await loadEntityInspection(stateDir, 'invocation', 'inv-stage1-arch', inspectOpts);
+      expect(invInsp.kind).toBe('invocation');
+      expect(invInsp.selectedInvocationId).toBe('inv-stage1-arch');
+      expect(invInsp.outputFormatted).toContain('Proposed 1 unit.');
+      expect(invInsp.summary?.['role']).toBe('architect');
+
+      // 6. Safe-point inspection
+      const spInsp = await loadEntityInspection(stateDir, 'safe-point', 'cut-1', inspectOpts);
+      expect(spInsp.kind).toBe('safe-point');
+      expect(spInsp.safePoint?.name).toBe('cut-1');
+      expect(spInsp.summary).toMatchObject({ unitCertCount: 1, certifiedUnits: 1, provisionalUnits: 0 });
+      expect(spInsp.gates).toHaveLength(1);
+
+      // 7. Unit breakdown covers spine, integrate, task-audit, resolver, api-evolver, task-gate, and publish spans
+      const ledgerExtra = new RunLedger(join(stateDir, 'run.db'));
+      try {
+        for (const [id, role, taskId, ts] of [
+          ['inv-spine', 'implementer', 'spine:core', '2026-12-14T10:02:00.000Z'],
+          ['inv-int', 'implementer', 'integrate:core', '2026-12-14T10:08:00.000Z'],
+          ['inv-taud', 'auditor', 'core-t01', '2026-12-14T10:05:30.000Z'],
+          ['inv-ures', 'resolver', undefined, '2026-12-14T10:06:10.000Z'],
+          ['inv-aevo', 'api-evolver', undefined, '2026-12-14T10:06:20.000Z'],
+          ['inv-legacy-no-ses', 'implementer', 'core-t01', '2026-12-14T09:03:00.000Z'],
+        ] as const) {
+          ledgerExtra.recordInvocation({
+            id,
+            generation: 1,
+            stage: 3,
+            role: role as 'implementer',
+            ...(taskId !== undefined ? { taskId } : {}),
+            unitId: 'core',
+            model: 'sonnet',
+            attempt: 1,
+            inputTokens: 100,
+            cachedTokens: 0,
+            outputTokens: 50,
+            costUsd: 0.01,
+            durationMs: 1000,
+            transportRetries: 0,
+            status: 'ok',
+            ...(id === 'inv-legacy-no-ses' ? {} : { sessionId: 'ses-ent-2' }),
+            createdAt: ts,
+          });
+        }
+        ledgerExtra.recordGateResult(1, {
+          id: 'gate-t-det',
+          scopeKind: 'task',
+          scopeId: 'core-t01',
+          gateName: 'task-build:core-t01',
+          treeOid: 'c'.repeat(40),
+          passed: true,
+          findings: [],
+          durationMs: 1200,
+          createdAt: '2026-12-14T09:04:00.000Z',
+        });
+        const pubSpan = ledgerExtra.startSpan({
+          sessionId: 'ses-ent-2',
+          generation: 1,
+          stage: 3,
+          kind: 'unit-publish',
+          unitId: 'core',
+          startedAt: '2026-12-14T10:08:10.000Z',
+        });
+        ledgerExtra.endSpan(pubSpan, { status: 'ok', endedAt: '2026-12-14T10:08:12.000Z' });
+      } finally {
+        ledgerExtra.close();
+      }
+
+      const fullUnit = await loadEntityInspection(stateDir, 'unit', 'core', inspectOpts);
+      const breakdownKinds = new Set(fullUnit.breakdown?.map((b) => b.kind));
+      expect(breakdownKinds.has('spine')).toBe(true);
+      expect(breakdownKinds.has('integrate')).toBe(true);
+      expect(breakdownKinds.has('task-audit')).toBe(true);
+      expect(breakdownKinds.has('resolver')).toBe(true);
+      expect(breakdownKinds.has('api-evolution')).toBe(true);
+      expect(breakdownKinds.has('unit-publish')).toBe(true);
+      expect(breakdownKinds.has('task-gate')).toBe(true);
+
+      // Ended session 1 matches legacy (no sessionId) invocation & gate by timestamp window
+      const ses1Insp = await loadEntityInspection(stateDir, 'session', 'ses-ent-1', inspectOpts);
+      expect(ses1Insp.invocations.some((i) => i.id === 'inv-legacy-no-ses')).toBe(true);
+      expect(ses1Insp.gates.some((g) => g.gateName === 'task-build:core-t01')).toBe(true);
+
+      // Direct isAgentMetaLive edge cases: remote host, mismatched lock PID, sessionId-only
+      expect(
+        isAgentMetaLive(
+          { id: 'r1', status: 'running', pid: 42, hostname: 'remote-box', startedAt: '2026-12-14T10:00:00.000Z' },
+          { lock: { state: 'active', metadata: { pid: 100 } }, localHostname: 'local-box', isPidAlive: () => false },
+        ),
+      ).toBe(true);
+      expect(
+        isAgentMetaLive(
+          { id: 'r2', status: 'running', pid: 42, hostname: 'local-box', startedAt: '2026-12-14T10:00:00.000Z' },
+          { lock: { state: 'active', metadata: { pid: 100 } }, localHostname: 'local-box', isPidAlive: () => true },
+        ),
+      ).toBe(false);
+      expect(
+        isAgentMetaLive(
+          { id: 'r3', status: 'running', sessionId: 'ses-a', startedAt: '2026-12-14T10:00:00.000Z' },
+          { lock: { state: 'active', metadata: {} }, activeSessionId: 'ses-a' },
+        ),
+      ).toBe(true);
+    } finally {
+      await lock.release();
+    }
+  });
+
+  it('rejects path traversal invocation IDs and out-of-directory logFile paths without reading outside agentsDir', async () => {
+    const stateDir = await makeTempDir('path-traversal-guard');
+    const agentsDir = join(stateDir, 'logs', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+
+    // Place decoy meta and log files outside agentsDir
+    const outsideSecret = 'TOP_SECRET_OUTSIDE_AGENTS_DIR';
+    await writeJson(join(stateDir, 'logs', 'secret.meta.json'), {
+      id: 'secret',
+      stage: 'stage1',
+      role: 'architect',
+      model: 'claude',
+      attempt: 1,
+      status: 'ok',
+      startedAt: '2026-12-14T10:00:00.000Z',
+    });
+    await writeFile(join(stateDir, 'outside-secret.log'), `${outsideSecret}\n`, 'utf-8');
+
+    // Place a valid meta file inside agentsDir with a traversal logFile pointing outside agentsDir
+    await writeJson(join(agentsDir, 'inv-bad-log.meta.json'), {
+      id: 'inv-bad-log',
+      stage: 'stage1',
+      role: 'architect',
+      model: 'claude',
+      attempt: 1,
+      status: 'ok',
+      startedAt: '2026-12-14T10:00:00.000Z',
+      logFile: '../../outside-secret.log',
+    });
+
+    // Traversal invocation IDs must return undefined / safe empty detail
+    expect(await readAgentMetaById(agentsDir, '../../etc/passwd')).toBeUndefined();
+    expect(await readAgentMetaById(agentsDir, '../secret')).toBeUndefined();
+    expect(await readAgentMetaById(agentsDir, '..\\secret')).toBeUndefined();
+    expect(await readAgentMetaById(agentsDir, '/etc/passwd')).toBeUndefined();
+    expect(await readAgentMetaById(agentsDir, '')).toBeUndefined();
+
+    const traversalInsp = await loadEntityInspection(stateDir, 'invocation', '../../etc/passwd');
+    expect(traversalInsp.kind).toBe('invocation');
+    expect(traversalInsp.invocations).toHaveLength(0);
+    expect(traversalInsp.outputFormatted).toBe('');
+    expect(traversalInsp.outputRaw).toBe('');
+
+    const decoyInsp = await loadEntityInspection(stateDir, 'invocation', '../secret');
+    expect(decoyInsp.invocations).toHaveLength(0);
+    expect(decoyInsp.outputFormatted).toBe('');
+    expect(decoyInsp.outputRaw).toBe('');
+
+    // Valid invocation with traversal logFile must NOT read outside agentsDir
+    const parsedBadLog = await readAgentMetaById(agentsDir, 'inv-bad-log');
+    expect(parsedBadLog).toBeDefined();
+    expect(parsedBadLog?.meta.logFile).toBeUndefined();
+    expect(parsedBadLog?.logPath.startsWith(agentsDir)).toBe(true);
+
+    const badLogInsp = await loadEntityInspection(stateDir, 'invocation', 'inv-bad-log');
+    expect(badLogInsp.invocations).toHaveLength(1);
+    expect(badLogInsp.outputFormatted).toBe('');
+    expect(badLogInsp.outputRaw).toBe('');
+    expect(badLogInsp.outputRaw).not.toContain(outsideSecret);
   });
 });
