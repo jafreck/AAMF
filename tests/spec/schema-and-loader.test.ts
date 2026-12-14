@@ -81,6 +81,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       maxAuditRounds: 2,
       maxFinalRetries: 3,
       maxStage4Rounds: 15,
+      stage4ParallelWidth: 3,
       offlineVerify: false,
       commandTimeoutMs: 300_000,
     });
@@ -375,6 +376,8 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       { ...minimalConfig, verification: { maxAuditRounds: 0 } },
       { ...minimalConfig, verification: { maxStage4Rounds: 0 } },
       { ...minimalConfig, verification: { maxStage4Rounds: 51 } },
+      { ...minimalConfig, verification: { stage4ParallelWidth: 0 } },
+      { ...minimalConfig, verification: { stage4ParallelWidth: 9 } },
       { ...minimalConfig, verification: { maxApiEvolutionsPerUnit: 0 } },
       { ...minimalConfig, agents: { concurrency: 0 } },
       { ...minimalConfig, agents: { budgetUsd: -10 } },
@@ -390,9 +393,10 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         ...minimalConfig.target,
         commands: { unitBoundaryCheck: 'python3 check_exports.py --unit {unit}' },
       },
-      verification: { maxStage4Rounds: 20, maxApiEvolutionsPerUnit: 12 },
+      verification: { maxStage4Rounds: 20, stage4ParallelWidth: 5, maxApiEvolutionsPerUnit: 12 },
     }, workDir);
     expect(customVerification.verification.maxStage4Rounds).toBe(20);
+    expect(customVerification.verification.stage4ParallelWidth).toBe(5);
     expect(customVerification.verification.maxApiEvolutionsPerUnit).toBe(12);
     expect(customVerification.target.commands.unitBoundaryCheck).toBe(
       'python3 check_exports.py --unit {unit}',

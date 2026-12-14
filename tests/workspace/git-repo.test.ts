@@ -518,4 +518,78 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       ledger.close();
     }
   });
+
+  it('performs clean 3-way tree merges and reports conflicted paths without mutating working trees', async () => {
+    const dir = await makeTempDir('merge-trees');
+    const targetRoot = join(dir, 'target');
+    const stateDir = join(dir, 'state');
+    const baseDir = join(dir, 'base');
+    const oursDir = join(dir, 'ours');
+    const theirsDir = join(dir, 'theirs');
+    const matDir = join(dir, 'mat');
+    await Promise.all([
+      mkdir(baseDir, { recursive: true }),
+      mkdir(oursDir, { recursive: true }),
+      mkdir(theirsDir, { recursive: true }),
+    ]);
+
+    const repo = new GitWorkspaceRepo({
+      targetRoot,
+      stateDir,
+      runId: 'run-merge-trees',
+    });
+    await repo.ensureRepository();
+
+    // Base tree: shared.txt (5 lines) + a.txt + b.txt
+    const sharedBase = 'line1\nline2\nline3\nline4\nline5\n';
+    await writeFile(join(baseDir, 'shared.txt'), sharedBase);
+    await writeFile(join(baseDir, 'a.txt'), 'a-base\n');
+    await writeFile(join(baseDir, 'b.txt'), 'b-base\n');
+    const baseTree = await repo.writeTreeFromDir(baseDir);
+
+    // Ours edits a.txt and top of shared.txt
+    await writeFile(join(oursDir, 'shared.txt'), 'line1-ours\nline2\nline3\nline4\nline5\n');
+    await writeFile(join(oursDir, 'a.txt'), 'a-ours\n');
+    await writeFile(join(oursDir, 'b.txt'), 'b-base\n');
+    const oursTree = await repo.writeTreeFromDir(oursDir);
+
+    // Theirs edits b.txt and bottom of shared.txt (non-overlapping)
+    await writeFile(join(theirsDir, 'shared.txt'), 'line1\nline2\nline3\nline4\nline5-theirs\n');
+    await writeFile(join(theirsDir, 'a.txt'), 'a-base\n');
+    await writeFile(join(theirsDir, 'b.txt'), 'b-theirs\n');
+    const theirsTree = await repo.writeTreeFromDir(theirsDir);
+
+    // Fast-path identity checks
+    expect(await repo.mergeTrees(baseTree, baseTree, theirsTree)).toEqual({
+      clean: true,
+      treeOid: theirsTree,
+      conflictedPaths: [],
+    });
+    expect(await repo.mergeTrees(baseTree, oursTree, baseTree)).toEqual({
+      clean: true,
+      treeOid: oursTree,
+      conflictedPaths: [],
+    });
+
+    // Clean 3-way merge of disjoint files + non-overlapping hunks in shared.txt
+    const merged = await repo.mergeTrees(baseTree, oursTree, theirsTree);
+    expect(merged.clean).toBe(true);
+    expect(merged.conflictedPaths).toEqual([]);
+    expect(merged.treeOid).toBeDefined();
+
+    await repo.materializeTreeToDir(merged.treeOid!, matDir);
+    expect(await readFile(join(matDir, 'a.txt'), 'utf-8')).toBe('a-ours\n');
+    expect(await readFile(join(matDir, 'b.txt'), 'utf-8')).toBe('b-theirs\n');
+    expect(await readFile(join(matDir, 'shared.txt'), 'utf-8')).toBe(
+      'line1-ours\nline2\nline3\nline4\nline5-theirs\n',
+    );
+
+    // Conflicting edits to the same line in shared.txt -> fail closed with conflictedPaths
+    await writeFile(join(theirsDir, 'shared.txt'), 'line1-conflict\nline2\nline3\nline4\nline5\n');
+    const conflictTree = await repo.writeTreeFromDir(theirsDir);
+    const conflictRes = await repo.mergeTrees(baseTree, oursTree, conflictTree);
+    expect(conflictRes.clean).toBe(false);
+    expect(conflictRes.treeOid).toBeUndefined();
+    expect(conflictRes.conflictedPaths).toEqual(['shared.txt']);
+  });
 });

@@ -32,12 +32,27 @@ import {
   type BoundGateStep,
 } from '../verification/index.js';
 import {
+  areDeterministicGatesPassing,
+  buildStage4FailureManifestJson,
+  extractGateRawStreams,
+  formatStage4FailureSummaryMarkdown,
+  normalizeStage4DiagnosticText,
+  partitionStage4FailureClusters,
+  runStage4ParallelWave,
+} from './stage4-waves.js';
+import {
   auditorOutputToGateResult,
   materializeDeclaredAssets,
   parseStopBoundary,
   type PipelineContext,
   type Stage4Output,
 } from './types.js';
+
+export { normalizeStage4DiagnosticText } from './stage4-waves.js';
+
+function resolveStage4CacheKey(ctx: PipelineContext): string {
+  return ctx.cacheKey ?? 'stage4-verify';
+}
 
 const MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS = 2;
 const MAX_STAGE4_SAME_FAILURE_WITH_EDITS = 4;
@@ -48,67 +63,6 @@ export interface Stage4FailureSignature {
   readonly failedGateCount: number;
   readonly totalUniqueFindings: number;
   readonly signature: string;
-}
-
-/**
- * Strip volatile per-run noise (worktree/lease/scratch paths, PIDs, durations,
- * and timestamps) before hashing Stage 4 failure signatures so identical
- * failures across different lease directories compare equal.
- */
-export function normalizeStage4DiagnosticText(text: string): string {
-  return stripVTControlCharacters(text)
-    .replace(/\r\n/g, '\n')
-    // Normalize lease/worktree/diagnostics paths while preserving trailing relative paths
-    .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\](?:worktrees|leases)[/\\][^/\\\s:'"`)\]]+/g, '<WORKTREE>')
-    .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\]stage4-diagnostics[/\\][^/\\\s:'"`)\]]+[/\\]round-\d+/g, '<DIAG_DIR>')
-    .replace(/\/var\/folders\/[^\s:'"`)\]]+\/T\/[^/\s:'"`)\]]+/g, '<TMP_DIR>')
-    .replace(/\/(?:private\/)?tmp\/[^/\s:'"`)\]]+/g, '<TMP_DIR>')
-    .replace(/\bstage4-(?:verify|resolver|audit)-[A-Za-z0-9._-]+/g, '<LEASE_ID>')
-    // Normalize PIDs
-    .replace(/\b(?:pid|process(?:\s+id)?)\s*[:=#]\s*\d+\b/gi, 'pid=<PID>')
-    .replace(/\(\s*pid\s+\d+\s*\)/gi, '(pid <PID>)')
-    // Normalize timestamps (ISO-8601 and HH:MM:SS(.fff))
-    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<TIMESTAMP>')
-    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\b/g, '<TIME>')
-    // Normalize elapsed durations (e.g. `in 1.45s`, `12.3ms`, `Duration 2.10s`, `1m 04s`)
-    .replace(/\b(?:duration|elapsed|time)\s*[:=]?\s*\d+(?:\.\d+)?\s*(?:ms|s|m)\b/gi, '<DUR>')
-    .replace(/\bin\s+\d+(?:\.\d+)?\s*(?:ms|s|m|us|µs|ns)\b/gi, 'in <DUR>')
-    .replace(/\b\d+m\s*\d+(?:\.\d+)?s\b/g, '<DUR>')
-    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns)\b/g, '<DUR>')
-    .trim();
-}
-
-function extractGateRawStreams(
-  gate: GateResult,
-): readonly { readonly label: string; readonly stderr: string; readonly stdout: string }[] {
-  const streams: Array<{ label: string; stderr: string; stdout: string }> = [];
-  const topStderr =
-    typeof gate.evidence?.['stderr'] === 'string'
-      ? stripVTControlCharacters(gate.evidence['stderr']).trim()
-      : '';
-  const topStdout =
-    typeof gate.evidence?.['stdout'] === 'string'
-      ? stripVTControlCharacters(gate.evidence['stdout']).trim()
-      : '';
-  if (topStderr || topStdout) {
-    streams.push({ label: gate.gateName, stderr: topStderr, stdout: topStdout });
-  }
-  const outputs = gate.evidence?.['outputs'];
-  if (outputs && typeof outputs === 'object' && !Array.isArray(outputs)) {
-    for (const key of Object.keys(outputs as Record<string, unknown>).sort()) {
-      const entry = (outputs as Record<string, unknown>)[key];
-      if (!entry || typeof entry !== 'object') continue;
-      const rec = entry as Record<string, unknown>;
-      const stderr =
-        typeof rec['stderr'] === 'string' ? stripVTControlCharacters(rec['stderr']).trim() : '';
-      const stdout =
-        typeof rec['stdout'] === 'string' ? stripVTControlCharacters(rec['stdout']).trim() : '';
-      if (stderr || stdout) {
-        streams.push({ label: `${gate.gateName}:${key}`, stderr, stdout });
-      }
-    }
-  }
-  return streams;
 }
 
 /**
@@ -277,22 +231,37 @@ function recordStage4Gates(
 
 /**
  * Execute ALL workspace verification gates (build, strict lint, full tests,
- * and oracle) in a cold-cache worktree under `offline-verify` confinement.
+ * and oracle) under `offline-verify` confinement.
+ *
+ * When `options.warmCache` is true and the target language pack defines a
+ * `cacheSeed`, acquires a CoW-warmed worktree and promotes updated build
+ * artifacts back to the Stage 4 seed after a passing build. Cold passes
+ * explicitly omit `cacheSeed`/`cacheKey` for clean certification.
  */
-async function runColdFullVerification(
+async function runFullVerification(
   ctx: PipelineContext,
   commitOid: string,
   treeOid: string,
   scopeLabel: string,
+  options?: { readonly warmCache?: boolean },
 ): Promise<FullVerifyOutcome> {
-  // Cold-cache worktree: explicitly omit cacheSeed and cacheKey!
+  const warmCache = options?.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
+  const stage4CacheKey = resolveStage4CacheKey(ctx);
   const lease = await ctx.worktreePool.acquire(commitOid, {
-    leaseId: `stage4-${scopeLabel}-${randomUUID().slice(0, 8)}`,
+    leaseId: `stage4-${scopeLabel}-${warmCache ? 'warm' : 'cold'}-${randomUUID().slice(0, 8)}`,
+    ...(warmCache
+      ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: stage4CacheKey }
+      : {}),
   });
+  if (lease.cacheDir) {
+    await ensureDir(lease.cacheDir);
+  }
 
   try {
     const steps: BoundGateStep[] = [];
     const offline = ctx.spec.verification.offlineVerify;
+    const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
+    const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
 
     if (ctx.spec.target.commands.build) {
       steps.push(
@@ -309,7 +278,8 @@ async function runColdFullVerification(
             ),
             cwd: lease.path,
             sandbox: ctx.sandbox,
-            writableRoots: [lease.path],
+            writableRoots,
+            ...(gateEnv ? { env: gateEnv } : {}),
             timeoutMs: ctx.spec.verification.commandTimeoutMs,
             signal: ctx.signal,
             targetLanguage: ctx.spec.target.language,
@@ -336,7 +306,8 @@ async function runColdFullVerification(
             ),
             cwd: lease.path,
             sandbox: ctx.sandbox,
-            writableRoots: [lease.path],
+            writableRoots,
+            ...(gateEnv ? { env: gateEnv } : {}),
             timeoutMs: ctx.spec.verification.commandTimeoutMs,
             signal: ctx.signal,
             targetLanguage: ctx.spec.target.language,
@@ -364,7 +335,8 @@ async function runColdFullVerification(
             ),
             cwd: lease.path,
             sandbox: ctx.sandbox,
-            writableRoots: [lease.path],
+            writableRoots,
+            ...(gateEnv ? { env: gateEnv } : {}),
             timeoutMs: ctx.spec.verification.commandTimeoutMs,
             signal: ctx.signal,
             targetLanguage: ctx.spec.target.language,
@@ -396,6 +368,8 @@ async function runColdFullVerification(
             mode: 'full',
             sourceRoot: ctx.spec.source.path,
             requireBaselineManifest: ctx.hasCapturedBaseline ?? false,
+            ...(gateEnv ? { env: gateEnv } : {}),
+            ...(lease.cacheDir ? { writableRoots } : {}),
             signal: ctx.signal,
           }),
       });
@@ -440,9 +414,10 @@ async function runColdFullVerification(
             shell: true,
             cwd: lease.path,
             profile: 'offline-verify',
-            writableRoots: [lease.path],
+            writableRoots,
             readableRoots: [baselineDir, lease.path, ctx.spec.source.path],
             env: {
+              ...(gateEnv ?? {}),
               AAMF_SOURCE_PATH: ctx.spec.source.path,
               AAMF_TARGET_PATH: lease.path,
               AAMF_ORACLE_DIR: baselineDir,
@@ -486,6 +461,15 @@ async function runColdFullVerification(
     });
     const summary = await runner.runAll(treeOid, steps);
     recordStage4Gates(ctx, ctx.getGeneration(), scopeLabel, summary.results);
+
+    if (warmCache && lease.cacheDir && ctx.languagePack.cacheSeed) {
+      const buildGate = summary.results.find((r) => r.evidence?.['gateKind'] === 'build');
+      if (!buildGate || buildGate.passed) {
+        await ctx.worktreePool
+          .promoteSeed(lease.cacheDir, stage4CacheKey, ctx.languagePack.cacheSeed)
+          .catch(() => undefined);
+      }
+    }
 
     if (summary.passed) {
       if (hasOperatorOracle) {
@@ -721,8 +705,10 @@ async function runFinalizationRole(
       activeTree = promoted.treeOid;
     }
 
-    // Re-verify ALL build, lint, test, and oracle gates on the exact resulting tree
-    const verifyOutcome = await runColdFullVerification(ctx, activeCommit, activeTree, `final-${role}`);
+    // Re-verify ALL build, lint, test, and oracle gates cold on the exact resulting tree
+    const verifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, `final-${role}`, {
+      warmCache: false,
+    });
     if (!verifyOutcome.passed) {
       const pack = buildDiagnosticPack(verifyOutcome.results);
       throw new Error(`Stage 4 post-${role} verification failed: ${pack.summary}`);
@@ -803,13 +789,15 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
     }
   }
 
-  // 1. Cold-cache full verification + iterative full-workspace convergence loop (re-running ALL gates!)
+  // 1. Round 1 cold full verification -> warm incremental convergence rounds -> mandatory cold-cache certification
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
+  const stage4CacheKey = resolveStage4CacheKey(ctx);
   let lastVerifiedTree: string | undefined;
   let previousFailureSig: Stage4FailureSignature | undefined;
   let consecutiveZeroEditRounds = 0;
   let consecutiveSameFailureWithEdits = 0;
   let previousStallReminder: string | undefined;
+  let forceSerialNextRound = false;
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -817,10 +805,27 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
       verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
 
       if (!verifyOutcome || lastVerifiedTree !== verifiedTree) {
-        verifyOutcome = await runColdFullVerification(ctx, verifiedCommit, verifiedTree, 'verified');
+        const useWarmVerify = attempt > 1 && ctx.languagePack.cacheSeed !== undefined;
+        verifyOutcome = await runFullVerification(ctx, verifiedCommit, verifiedTree, 'verified', {
+          warmCache: useWarmVerify,
+        });
         lastVerifiedTree = verifiedTree;
         await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-        if (verifyOutcome.passed) break;
+
+        if (verifyOutcome.passed) {
+          if (!useWarmVerify) break;
+          ctx.logger.info(
+            `Stage 4 round ${attempt}/${maxAttempts} warm verification passed; running mandatory cold-cache final certification`,
+          );
+          verifyOutcome = await runFullVerification(ctx, verifiedCommit, verifiedTree, 'verified', {
+            warmCache: false,
+          });
+          await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+          if (verifyOutcome.passed) break;
+          ctx.logger.warn(
+            `Stage 4 cold-cache final certification failed after warm pass (round ${attempt}/${maxAttempts}); continuing convergence loop`,
+          );
+        }
 
         const currentSig = computeStage4FailureSignature(verifyOutcome.results);
         if (previousFailureSig) {
@@ -852,34 +857,115 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
         );
       }
 
-      ctx.logger.warn(
-        `Stage 4 verification failed (round ${attempt}/${maxAttempts}); invoking full-workspace resolver`,
-      );
-
-      // Persist full untruncated verification/oracle diagnostics in a read-only scratch directory
-      // outside the worktree so `writeTreeFromDir` can never commit scratch logs into the target repo.
+      // Persist full untruncated verification/oracle diagnostics AND a grouped failure summary
+      // in a read-only scratch directory outside the worktree so `writeTreeFromDir` can never
+      // commit scratch logs into the target repo.
       const roundDiagDir = join(stage4DiagRoot, `round-${attempt}`);
       await ensureDir(roundDiagDir);
       const diagLogPath = join(roundDiagDir, 'verification-output.log');
-      await writeFile(diagLogPath, formatFullStage4Diagnostics(verifyOutcome.results), 'utf-8');
-
-      const extraSections: Record<string, string> = {
-        'Stage 4 Full-Workspace Repair Contract': [
-          'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
-          '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
-          'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
-        ].join('\n'),
-        'Full Untruncated Verification Log': `Read-only full verification/oracle output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
-      };
+      const failureSummaryPath = join(roundDiagDir, 'failure-summary.md');
+      const failureManifestPath = join(roundDiagDir, 'failure-clusters.json');
 
       const openAuditDebt = ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' });
+      const effectiveWaveWidth = Math.min(
+        ctx.spec.verification.stage4ParallelWidth,
+        ctx.spec.agents.concurrency,
+      );
+      const deterministicGatesPassed = areDeterministicGatesPassing(verifyOutcome.results);
+      const failurePartition = partitionStage4FailureClusters({
+        results: verifyOutcome.results,
+        maxClusters: effectiveWaveWidth,
+        units: ctx.frozenPlan?.units,
+        openAuditDebt,
+      });
+
+      await Promise.all([
+        writeFile(diagLogPath, formatFullStage4Diagnostics(verifyOutcome.results), 'utf-8'),
+        writeFile(
+          failureSummaryPath,
+          formatStage4FailureSummaryMarkdown(failurePartition, verifyOutcome.results),
+          'utf-8',
+        ),
+        writeFile(
+          failureManifestPath,
+          `${JSON.stringify(buildStage4FailureManifestJson(failurePartition, verifyOutcome.results), null, 2)}\n`,
+          'utf-8',
+        ),
+      ]);
+
+      let openAuditDebtInline: string | undefined;
       if (openAuditDebt.length > 0) {
         const debtLogPath = join(roundDiagDir, 'open-audit-debt.md');
         const formattedDebt = formatOpenAuditDebtSummary(openAuditDebt, debtLogPath);
         if (formattedDebt.truncated) {
           await writeFile(debtLogPath, formattedDebt.full, 'utf-8');
         }
-        extraSections['Open Audit-Debt Obligations'] = formattedDebt.inline;
+        openAuditDebtInline = formattedDebt.inline;
+      }
+
+      const canRunParallelWave =
+        !forceSerialNextRound
+        && effectiveWaveWidth >= 2
+        && deterministicGatesPassed
+        && failurePartition.clusters.length >= 2;
+
+      if (canRunParallelWave) {
+        const waveRes = await runStage4ParallelWave({
+          ctx,
+          attempt,
+          maxAttempts,
+          verifiedCommit,
+          verifiedTree,
+          clusters: failurePartition.clusters,
+          pack,
+          roundDiagDir,
+          diagLogPath,
+          failureSummaryPath,
+          failureManifestPath,
+          stage4CacheKey,
+          ...(openAuditDebtInline ? { openAuditDebtSection: openAuditDebtInline } : {}),
+        });
+        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+
+        if (waveRes.promotedCount > 0) {
+          verifiedCommit = waveRes.mergedCommit;
+          verifiedTree = waveRes.mergedTree;
+          consecutiveZeroEditRounds = 0;
+          forceSerialNextRound = false;
+        } else {
+          consecutiveZeroEditRounds += 1;
+          forceSerialNextRound = true;
+          previousStallReminder =
+            'The previous parallel convergence wave promoted zero candidates (workers made no edits, conflicted on 3-way merge, or regressed build/lint/test). Apply concrete compiling fixes serially in this worktree.';
+          if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+            throw new Error(
+              `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
+            );
+          }
+        }
+        continue;
+      }
+
+      forceSerialNextRound = false;
+      ctx.logger.warn(
+        `Stage 4 verification failed (round ${attempt}/${maxAttempts}); invoking full-workspace resolver`,
+      );
+
+      const extraSections: Record<string, string> = {
+        'Stage 4 Full-Workspace Repair Contract': [
+          'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
+          '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
+          'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
+          'Prefer fast targeted repro commands (single test / filtered case) while iterating before running the full test suite.',
+        ].join('\n'),
+        'Full Untruncated Verification Log & Failure Map': [
+          `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`). Start here to see all distinct failing families.`,
+          `- Read-only full verification/oracle output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
+        ].join('\n'),
+      };
+
+      if (openAuditDebtInline) {
+        extraSections['Open Audit-Debt Obligations'] = openAuditDebtInline;
       }
 
       if (previousStallReminder) {
@@ -889,8 +975,9 @@ export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
 
       const repairLease = await ctx.worktreePool.acquire(verifiedCommit, {
         leaseId: `stage4-resolver-a${attempt}-${randomUUID().slice(0, 6)}`,
-        cacheSeed: ctx.languagePack.cacheSeed,
-        cacheKey: ctx.cacheKey,
+        ...(ctx.languagePack.cacheSeed
+          ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: stage4CacheKey }
+          : {}),
       });
       if (repairLease.cacheDir) {
         await ensureDir(repairLease.cacheDir);

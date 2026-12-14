@@ -216,6 +216,8 @@ export const VerificationSpecSchema = z.object({
   maxFinalRetries: z.number().int().min(0).max(20).optional(),
   /** Maximum iterative full-workspace convergence rounds in Stage 4 (defaults to `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set, otherwise 15). */
   maxStage4Rounds: z.number().int().min(1).max(50).optional(),
+  /** Maximum concurrent resolvers in a Stage 4 parallel convergence wave (1 disables parallel waves). */
+  stage4ParallelWidth: z.number().int().min(1).max(8).default(3),
   /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
   maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */

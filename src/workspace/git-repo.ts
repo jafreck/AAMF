@@ -128,6 +128,12 @@ export interface TreeEntry {
   readonly oid: string;
 }
 
+export interface MergeTreesResult {
+  readonly clean: boolean;
+  readonly treeOid?: string;
+  readonly conflictedPaths: readonly string[];
+}
+
 export interface PromoteRequest {
   readonly opId?: string;
   readonly generation: number;
@@ -1205,6 +1211,50 @@ export class GitWorkspaceRepo {
   async readBlob(blobOid: string): Promise<string> {
     await this.ensureRepository();
     return this.runGit(['cat-file', 'blob', blobOid]);
+  }
+
+  /**
+   * Perform an in-memory 3-way Git tree merge (`baseTree` -> `oursTree` + `theirsTree`)
+   * using `git merge-tree --write-tree` without touching any working tree or index.
+   */
+  async mergeTrees(
+    baseTreeOid: string,
+    oursTreeOid: string,
+    theirsTreeOid: string,
+  ): Promise<MergeTreesResult> {
+    await this.ensureRepository();
+    if (oursTreeOid === baseTreeOid) {
+      return { clean: true, treeOid: theirsTreeOid, conflictedPaths: [] };
+    }
+    if (theirsTreeOid === baseTreeOid || oursTreeOid === theirsTreeOid) {
+      return { clean: true, treeOid: oursTreeOid, conflictedPaths: [] };
+    }
+
+    try {
+      const stdout = await this.runGit([
+        'merge-tree',
+        '--write-tree',
+        '--name-only',
+        '--no-messages',
+        '-z',
+        `--merge-base=${baseTreeOid}`,
+        oursTreeOid,
+        theirsTreeOid,
+      ]);
+      const treeOid = stdout.split('\0')[0]?.trim();
+      if (!treeOid) {
+        throw new Error('git merge-tree returned an empty tree OID');
+      }
+      return { clean: true, treeOid, conflictedPaths: [] };
+    } catch (err) {
+      const execErr = err as { code?: number | string; stdout?: string };
+      if (execErr.code === 1 && typeof execErr.stdout === 'string') {
+        const parts = execErr.stdout.split('\0').filter((s) => s.length > 0);
+        const conflictedPaths = [...new Set(parts.slice(1))].sort();
+        return { clean: false, conflictedPaths };
+      }
+      throw err;
+    }
   }
 
   // ─── Internal Git Primitives ──────────────────────────────────────────────
