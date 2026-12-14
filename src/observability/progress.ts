@@ -682,14 +682,10 @@ export class ProgressReporter {
     },
   ): void {
     if (isSyntheticLifecycleTaskId(taskId)) {
-      const prevLifecycle = this.lifecycleStatuses.get(taskId);
       this.lifecycleStatuses.set(taskId, 'running');
       const unitStatus = this.unitStatuses.get(unitId);
       if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
         this.unitStatuses.set(unitId, 'in-progress');
-      }
-      if (prevLifecycle !== 'running') {
-        this.activeWorkers += 1;
       }
       this.emit();
       return;
@@ -709,18 +705,11 @@ export class ProgressReporter {
     if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
       this.unitStatuses.set(unitId, 'in-progress');
     }
-    if (prev?.status !== 'running') {
-      this.activeWorkers += 1;
-    }
     this.emit();
   }
 
   onTaskCompleted(taskId: string, unitId: string): void {
     if (isSyntheticLifecycleTaskId(taskId)) {
-      const prevLifecycle = this.lifecycleStatuses.get(taskId);
-      if (prevLifecycle === 'running' && this.activeWorkers > 0) {
-        this.activeWorkers -= 1;
-      }
       this.lifecycleStatuses.set(taskId, 'integrated');
       if (this.unitStatuses.get(unitId) === 'pending') {
         this.unitStatuses.set(unitId, 'in-progress');
@@ -729,9 +718,6 @@ export class ProgressReporter {
       return;
     }
     const prev = this.taskStatuses.get(taskId);
-    if (prev?.status === 'running' && this.activeWorkers > 0) {
-      this.activeWorkers -= 1;
-    }
     this.taskStatuses.set(taskId, {
       unitId,
       name: prev?.name ?? taskId,
@@ -748,18 +734,11 @@ export class ProgressReporter {
 
   onTaskFailed(taskId: string, unitId: string, reason: string): void {
     if (isSyntheticLifecycleTaskId(taskId)) {
-      const prevLifecycle = this.lifecycleStatuses.get(taskId);
-      if (prevLifecycle === 'running' && this.activeWorkers > 0) {
-        this.activeWorkers -= 1;
-      }
       this.lifecycleStatuses.set(taskId, 'failed');
       this.emit();
       return;
     }
     const prev = this.taskStatuses.get(taskId);
-    if (prev?.status === 'running' && this.activeWorkers > 0) {
-      this.activeWorkers -= 1;
-    }
     this.taskStatuses.set(taskId, {
       unitId,
       name: prev?.name ?? taskId,
@@ -990,6 +969,13 @@ export class ProgressReporter {
     lines.push('Interactive visualization: [`progress.html`](./progress.html)', '');
 
     return lines.join('\n');
+  }
+
+  async writeJsonSnapshot(stateDir: string): Promise<string> {
+    await ensureDir(stateDir);
+    const jsonPath = join(stateDir, 'progress.json');
+    await writeJson(jsonPath, this.getSnapshot());
+    return jsonPath;
   }
 
   async writeSnapshot(stateDir: string): Promise<{

@@ -811,7 +811,7 @@ describe('observability/run-state-projector', () => {
     expect(byName.get('final')?.activeLine).toBe(false);
   });
 
-  it('prevents synthetic spine:/integrate: tasks from polluting ProgressReporter tasksTotal while tracking activeWorkers', () => {
+  it('prevents synthetic spine:/integrate: tasks from polluting ProgressReporter tasksTotal while keeping activeWorkers driven by setActiveWorkers', () => {
     const reporter = new ProgressReporter({
       projectName: 'wide-proj',
       runId: 'run-wide-1',
@@ -822,29 +822,37 @@ describe('observability/run-state-projector', () => {
     reporter.onTaskStarted('spine:app', 'app');
     let snap = reporter.getSnapshot();
     expect(snap.tasksTotal).toBe(3);
-    expect(snap.activeWorkers).toBe(1);
+    expect(snap.activeWorkers).toBe(0);
+    expect(snap.lifecycleTasks?.['spine:app']).toBe('running');
     expect(snap.units.find((u) => u.unitId === 'app')?.status).toBe('in-progress');
     expect(snap.tasks.some((t) => t.taskId === 'spine:app')).toBe(false);
 
+    reporter.setActiveWorkers(1);
+    expect(reporter.getSnapshot().activeWorkers).toBe(1);
+
     reporter.onTaskCompleted('spine:app', 'app');
+    reporter.setActiveWorkers(0);
     snap = reporter.getSnapshot();
     expect(snap.tasksTotal).toBe(3);
+    expect(snap.lifecycleTasks?.['spine:app']).toBe('integrated');
     expect(snap.activeWorkers).toBe(0);
 
     reporter.onTaskStarted('integrate:app', 'app');
-    expect(reporter.getSnapshot().activeWorkers).toBe(1);
+    expect(reporter.getSnapshot().lifecycleTasks?.['integrate:app']).toBe('running');
     reporter.onTaskFailed('integrate:app', 'app', 'seam mismatch');
     snap = reporter.getSnapshot();
     expect(snap.tasksTotal).toBe(3);
     expect(snap.tasksFailed).toBe(0);
-    expect(snap.activeWorkers).toBe(0);
+    expect(snap.lifecycleTasks?.['integrate:app']).toBe('failed');
     expect(snap.tasks.some((t) => t.taskId === 'integrate:app')).toBe(false);
 
-    // setRunStatus clears running lifecycle tasks cleanly too
+    // setRunStatus clears activeWorkers and running lifecycle tasks cleanly too
     reporter.onTaskStarted('spine:core', 'core');
-    expect(reporter.getSnapshot().activeWorkers).toBe(1);
+    reporter.setActiveWorkers(2);
+    expect(reporter.getSnapshot().activeWorkers).toBe(2);
     reporter.setRunStatus('stopped', 'halted');
     expect(reporter.getSnapshot().activeWorkers).toBe(0);
+    expect(reporter.getSnapshot().lifecycleTasks?.['spine:core']).toBe('pending');
   });
 
   it('handles progress.json-only stateDir without run.db and empty timeline/history fallbacks', async () => {
@@ -924,6 +932,7 @@ describe('observability/run-state-projector', () => {
         ledger.upsertUnit(0, { unitId: uid, targetPath: `crates/${uid}`, status: 'in-progress' });
       }
       ledger.upsertTask(0, { taskId: 'impl-t1', unitId: 'u-impl', ownedPaths: [], dependsOn: [], status: 'pending' });
+      ledger.upsertTask(0, { taskId: 'local-gate-t2', unitId: 'u-impl', ownedPaths: [], dependsOn: [], status: 'pending' });
       ledger.startSpan({ sessionId: 'ses-p', generation: 0, stage: 3, kind: 'unit-wip-health', unitId: 'u-wip', startedAt: '2026-12-14T12:01:00.000Z' });
       ledger.startSpan({ sessionId: 'ses-p', generation: 0, stage: 3, kind: 'unit-gate-det', unitId: 'u-det', startedAt: '2026-12-14T12:01:00.000Z' });
       ledger.startSpan({ sessionId: 'ses-p', generation: 0, stage: 3, kind: 'unit-publish', unitId: 'u-pub', startedAt: '2026-12-14T12:01:00.000Z' });
@@ -973,6 +982,31 @@ describe('observability/run-state-projector', () => {
     expect(snap!.unitTelemetry?.['u-spine']?.activePhase).toBe('Spine');
     expect(snap!.unitTelemetry?.['u-int']?.activePhase).toBe('Integrate');
     expect(snap!.unitTelemetry?.['u-impl']?.activePhase).toBe('Implementing 1');
+    // Deterministic/container spans (u-wip, u-det, u-pub, u-api) must NOT inflate activeAgents or activeWorkers
+    expect(snap!.activeWorkers).toBe(3);
+    expect(snap!.activeAgents?.map((a) => a.id).sort()).toEqual(['a-impl', 'a-int', 'a-spine']);
+
+    // Running tasks in progress.json without live .meta.json (e.g. verifying locally) must NOT fabricate activeAgents
+    await writeJson(join(dir, 'progress.json'), {
+      ...createWaitingSnapshot('phases-proj', () => Date.parse('2026-12-14T12:01:30.000Z')),
+      runId: 'run-phases',
+      runStatus: 'running',
+      currentStage: 3,
+      activeWorkers: 3,
+      tasks: [
+        { taskId: 'impl-t1', unitId: 'u-impl', name: 'Impl T1', dependsOn: [], status: 'running' },
+        { taskId: 'local-gate-t2', unitId: 'u-impl', name: 'Local Gate T2', dependsOn: [], status: 'running' },
+      ],
+    });
+    const snapWithLocalGateTask = await projectRunState(dir, {
+      fallbackProjectName: 'phases-proj',
+      hostname: 'ph-host',
+      isPidAlive: (pid) => pid === 77777,
+      now: () => Date.parse('2026-12-14T12:02:00.000Z'),
+    });
+    expect(snapWithLocalGateTask!.activeWorkers).toBe(3);
+    expect(snapWithLocalGateTask!.activeAgents?.map((a) => a.id).sort()).toEqual(['a-impl', 'a-int', 'a-spine']);
+    expect(snapWithLocalGateTask!.tasksRunning).toBe(2);
 
     // ProgressReporter.hydrateFromLedger preserves wipCompleted and skips synthetic spine: tasks
     const wipDir = await makeTempDir('wip-fallback');
