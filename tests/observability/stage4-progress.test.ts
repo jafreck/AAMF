@@ -475,6 +475,16 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         status: 'running',
         startedAt: liveStartedAt,
       });
+      // Legacy pre-lock orphan meta (no pid/sessionId, predating current lock) must be ignored
+      await writeJson(join(agentsDir, 'inv-orphan-legacy.meta.json'), {
+        id: 'inv-orphan-legacy',
+        stage: 'stage4',
+        role: 'resolver',
+        model: 'orphan-model',
+        attempt: 9,
+        status: 'running',
+        startedAt: '2026-12-14T12:00:00.000Z',
+      });
       await writeJson(join(agentsDir, 'inv-live-r3.meta.json'), {
         id: 'inv-live-r3',
         generation: 0,
@@ -483,6 +493,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         model: 'live-resolver-model',
         attempt: 1,
         status: 'running',
+        pid: process.pid,
         startedAt: liveStartedAt,
       });
 
@@ -495,6 +506,21 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         status: 'running',
       });
       expect(snapWithMeta!.stage4!.rounds[2]?.resolver?.model).toBe('live-resolver-model');
+      // Verify enriched Stage 4 telemetry: findingsDelta, activeElapsedMs vs calendarElapsedMs, openObligations.items, substeps
+      expect(snapWithMeta!.stage4!.rounds[0]?.findingsDelta).toBeUndefined();
+      expect(snapWithMeta!.stage4!.rounds[1]?.findingsDelta).toBe(0);
+      expect(snapWithMeta!.stage4!.rounds[2]?.findingsDelta).toBe(6);
+      expect(snapWithMeta!.stage4!.calendarElapsedMs).toBeGreaterThan(snapWithMeta!.stage4!.activeElapsedMs!);
+      expect(snapWithMeta!.stage4!.openObligations.items).toHaveLength(6);
+      expect(snapWithMeta!.stage4!.substeps?.map((s) => s.key)).toEqual([
+        'verify',
+        'cross-unit-audit',
+        'obligations',
+        'e2e',
+        'docs',
+        'polish',
+        'final',
+      ]);
     } finally {
       await lock.release();
     }
@@ -1414,5 +1440,371 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(html).toContain('2 attempts');
     expect(html).toContain('final-e2e-tester-build');
     expect(html).toContain('final-cross-unit-audit');
+  });
+
+  it('tracks multi-session Stage 4 rounds, activeElapsedMs, finalizationInvocations, and rejects dead/mismatched orphan metas', async () => {
+    const dir = await makeTempDir('stage4-sessions-finalization');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-s4-ses',
+        planHash: 'f'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      // Session 1: 10:00 -> 10:15 (Round 1)
+      recordVerificationPass(ledger, 0, {
+        treeOid: '1111111111111111111111111111111111111111',
+        createdAt: '2026-12-14T10:05:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [
+          { id: 'f1', severity: 'critical', category: 'oracle', message: 'err 1' },
+          { id: 'f2', severity: 'critical', category: 'oracle', message: 'err 2' },
+        ],
+      });
+      // 2-hour pause (10:15 -> 12:15)
+      // Session 2: 12:15 -> 12:30 (Round 2 passes + auditor + e2e-tester + doc-writer + refactorer)
+      recordVerificationPass(ledger, 0, {
+        treeOid: '2222222222222222222222222222222222222222',
+        createdAt: '2026-12-14T12:16:00.000Z',
+        oraclePassed: true,
+      });
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:verified-cross-unit-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: '2222222222222222222222222222222222222222',
+        passed: true,
+        findings: [],
+        durationMs: 6000,
+        sessionId: 'ses-2',
+        createdAt: '2026-12-14T12:17:00.000Z',
+      });
+      for (const [id, role, ts] of [
+        ['inv-aud', 'auditor', '2026-12-14T12:17:00.000Z'],
+        ['inv-e2e', 'e2e-tester', '2026-12-14T12:20:00.000Z'],
+        ['inv-doc', 'doc-writer', '2026-12-14T12:23:00.000Z'],
+        ['inv-ref', 'refactorer', '2026-12-14T12:26:00.000Z'],
+      ] as const) {
+        ledger.recordInvocation({
+          id,
+          generation: 0,
+          stage: 4,
+          role,
+          model: 'sonnet',
+          attempt: 1,
+          inputTokens: 1000,
+          cachedTokens: 500,
+          outputTokens: 200,
+          costUsd: 0.1,
+          durationMs: 60_000,
+          transportRetries: 0,
+          status: 'ok',
+          sessionId: 'ses-2',
+          createdAt: ts,
+        });
+      }
+    } finally {
+      ledger.close();
+    }
+
+    const agentsDir = join(dir, 'logs', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    await writeFile(join(agentsDir, 'inv-e2e.log'), 'e2e output\n', 'utf-8');
+    // Dead-PID orphan & mismatched-session orphan must both be ignored!
+    await writeJson(join(agentsDir, 'dead-s4.meta.json'), {
+      id: 'dead-s4', stage: 4, role: 'resolver', model: 'm', attempt: 1, status: 'running',
+      pid: 999999, hostname: 'h1', sessionId: 'ses-2', startedAt: '2026-12-14T12:27:00.000Z',
+    });
+    await writeJson(join(agentsDir, 'wrong-ses-s4.meta.json'), {
+      id: 'wrong-ses-s4', stage: 4, role: 'resolver', model: 'm', attempt: 1, status: 'running',
+      pid: 12345, hostname: 'h1', sessionId: 'ses-1', startedAt: '2026-12-14T12:27:00.000Z',
+    });
+
+    const view = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T12:18:00.000Z' }],
+      lockAcquiredAt: '2026-12-14T12:15:00.000Z',
+      lockPid: 12345,
+      activeSessionId: 'ses-2',
+      hostname: 'h1',
+      isPidAlive: (pid) => pid === 12345,
+      now: () => Date.parse('2026-12-14T12:27:00.000Z'),
+      sessions: [
+        {
+          sessionId: 'ses-1', index: 1, generation: 0, pid: 11111, hostname: 'h1', command: 'run',
+          startedAt: '2026-12-14T10:00:00.000Z', lastHeartbeatAt: '2026-12-14T10:15:00.000Z',
+          endedAt: '2026-12-14T10:15:00.000Z', durationMs: 15 * 60_000, exitStatus: 'stopped',
+          invocations: 0, costUsd: 0,
+        },
+        {
+          sessionId: 'ses-2', index: 2, generation: 0, pid: 12345, hostname: 'h1', command: 'resume',
+          startedAt: '2026-12-14T12:15:00.000Z', lastHeartbeatAt: '2026-12-14T12:26:00.000Z',
+          durationMs: 11 * 60_000, exitStatus: 'running', pauseBeforeMs: 2 * 60 * 60_000,
+          invocations: 4, costUsd: 0.4,
+        },
+      ],
+    });
+
+    expect(view).toBeDefined();
+    expect(view!.activeInvocation).toBeUndefined();
+    expect(view!.rounds[0]?.sessionId).toBe('ses-1');
+    expect(view!.rounds[0]?.sessionIndex).toBe(1);
+    expect(view!.rounds[1]?.sessionId).toBe('ses-2');
+    expect(view!.rounds[1]?.sessionIndex).toBe(2);
+    expect(view!.rounds[1]?.findingsDelta).toBe(-2);
+    expect(view!.currentSessionRound).toBe(1);
+    // Active elapsed (~22m) excludes the 2-hour pause between sessions and includes in-flight `now`!
+    expect(view!.calendarElapsedMs!).toBeGreaterThan(2 * 60 * 60_000);
+    expect(view!.activeElapsedMs!).toBeLessThan(30 * 60_000);
+
+    // Advancing `now` by 60s while runStatus === 'running' advances both activeElapsedMs and calendarElapsedMs by 60s
+    const laterView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T12:18:00.000Z' }],
+      lockAcquiredAt: '2026-12-14T12:15:00.000Z',
+      lockPid: 12345,
+      activeSessionId: 'ses-2',
+      hostname: 'h1',
+      isPidAlive: (pid) => pid === 12345,
+      now: () => Date.parse('2026-12-14T12:28:00.000Z'),
+      sessions: [
+        {
+          sessionId: 'ses-1', index: 1, generation: 0, pid: 11111, hostname: 'h1', command: 'run',
+          startedAt: '2026-12-14T10:00:00.000Z', lastHeartbeatAt: '2026-12-14T10:15:00.000Z',
+          endedAt: '2026-12-14T10:15:00.000Z', durationMs: 15 * 60_000, exitStatus: 'stopped',
+          invocations: 0, costUsd: 0,
+        },
+        {
+          sessionId: 'ses-2', index: 2, generation: 0, pid: 12345, hostname: 'h1', command: 'resume',
+          startedAt: '2026-12-14T12:15:00.000Z', lastHeartbeatAt: '2026-12-14T12:26:00.000Z',
+          durationMs: 11 * 60_000, exitStatus: 'running', pauseBeforeMs: 2 * 60 * 60_000,
+          invocations: 4, costUsd: 0.4,
+        },
+      ],
+    });
+    expect(laterView!.activeElapsedMs! - view!.activeElapsedMs!).toBe(60_000);
+    expect(laterView!.calendarElapsedMs! - view!.calendarElapsedMs!).toBe(60_000);
+    expect(view!.finalizationInvocations?.map((i) => i.role)).toEqual([
+      'auditor',
+      'e2e-tester',
+      'doc-writer',
+      'refactorer',
+    ]);
+    expect(view!.finalizationInvocations?.find((i) => i.id === 'inv-e2e')?.hasLogFile).toBe(true);
+    expect(view!.substeps?.find((s) => s.key === 'e2e')?.status).toBe('done');
+    expect(view!.substeps?.find((s) => s.key === 'docs')?.status).toBe('done');
+    expect(view!.substeps?.find((s) => s.key === 'polish')?.status).toBe('done');
+
+    // Direct reconcileStage4Snapshot without explicit sessions exercises gap-clustering activeElapsedMs fallback
+    const reconciled = await reconcileStage4Snapshot(
+      {
+        ...createWaitingSnapshot('s4-rec', () => Date.parse('2026-12-14T09:00:00.000Z')),
+        runId: 'run-s4-ses',
+        runStatus: 'running',
+        currentStage: 3,
+      },
+      { stateDir: dir, dbPath },
+    );
+    expect(reconciled.currentStage).toBe(4);
+    expect(reconciled.stage4?.activeElapsedMs).toBeLessThan(reconciled.stage4!.calendarElapsedMs!);
+
+    // Failed finalization invocations surface 'failed' substep statuses when run exits failed
+    const failDir = await makeTempDir('stage4-failed-substeps');
+    const failDb = join(failDir, 'run.db');
+    const failLedger = new RunLedger(failDb);
+    try {
+      failLedger.initRun({
+        runId: 'run-s4-fail',
+        planHash: 'f'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'failed',
+        generation: 0,
+      });
+      for (const [id, role, ts] of [
+        ['f-e2e', 'e2e-tester', '2026-12-14T12:00:00.000Z'],
+        ['f-doc', 'doc-writer', '2026-12-14T12:01:00.000Z'],
+        ['f-ref', 'refactorer', '2026-12-14T12:02:00.000Z'],
+      ] as const) {
+        failLedger.recordInvocation({
+          id,
+          generation: 0,
+          stage: 4,
+          role,
+          model: 'sonnet',
+          attempt: 1,
+          inputTokens: 100,
+          cachedTokens: 0,
+          outputTokens: 50,
+          costUsd: 0.01,
+          durationMs: 1000,
+          transportRetries: 0,
+          status: 'failed',
+          error: 'boom',
+          createdAt: ts,
+        });
+      }
+    } finally {
+      failLedger.close();
+    }
+    const failView = await loadStage4Progress({
+      stateDir: failDir,
+      dbPath: failDb,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(failView?.substeps?.find((s) => s.key === 'e2e')?.status).toBe('failed');
+    expect(failView?.substeps?.find((s) => s.key === 'docs')?.status).toBe('failed');
+    expect(failView?.substeps?.find((s) => s.key === 'polish')?.status).toBe('failed');
+    expect(failView?.substeps?.find((s) => s.key === 'final')?.status).toBe('failed');
+  });
+
+  it('keeps obligations substep pending during Stage 4 verification/audit and only activates or closes it after cross-unit-audit passes (Bug #4)', async () => {
+    const dir = await makeTempDir('stage4-obligations-substep');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-s4-ob',
+        planHash: 'o'.repeat(64),
+        activeCommit: tree1,
+        status: 'running',
+        generation: 0,
+      });
+      // Open obligations exist while Stage 4 is still in Verification & Convergence
+      ledger.upsertObligation(0, { id: 'ob-1', kind: 'audit-debt', subject: 'debt A', unitId: 'api', status: 'open' });
+      ledger.upsertObligation(0, { id: 'ob-2', kind: 'entry-point', subject: 'main', status: 'open' });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T15:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'f1', severity: 'critical', category: 'oracle', message: 'mismatch' }],
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // 1. Active verification/resolver round with open obligations: verify='active', audit='pending', obligations='pending'
+    const verifyingView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(verifyingView?.openObligations.total).toBe(2);
+    expect(verifyingView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('active');
+    expect(verifyingView?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('pending');
+    expect(verifyingView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
+
+    // 2. Failed during verification with open obligations: obligations MUST stay 'pending' (not 'failed')
+    const failedVerifyView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(failedVerifyView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('failed');
+    expect(failedVerifyView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
+
+    // 3. Verification passes, now running cross-unit-audit: verify='done', audit='active', obligations='pending'
+    const ledger2 = new RunLedger(dbPath);
+    try {
+      recordVerificationPass(ledger2, 0, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T15:05:00.000Z',
+        oraclePassed: true,
+      });
+    } finally {
+      ledger2.close();
+    }
+    const auditingView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(auditingView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('done');
+    expect(auditingView?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('active');
+    expect(auditingView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
+
+    // 4. Cross-unit-audit passes while obligations are still open: obligations becomes 'active' when running, 'failed' on failure
+    const ledger3 = new RunLedger(dbPath);
+    try {
+      ledger3.recordGateResult(0, {
+        id: 'stage4:verified:verified-cross-unit-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        createdAt: '2026-12-14T15:06:00.000Z',
+      });
+    } finally {
+      ledger3.close();
+    }
+    const postAuditRunning = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(postAuditRunning?.substeps?.find((s) => s.key === 'verify')?.status).toBe('done');
+    expect(postAuditRunning?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('done');
+    expect(postAuditRunning?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('active');
+
+    const postAuditFailed = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(postAuditFailed?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('failed');
+
+    // 5. Verified safe point marks obligations 'done'
+    const verifiedSafePointView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T15:07:00.000Z' }],
+    });
+    expect(verifiedSafePointView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('done');
+
+    // 6. All obligations discharged after cross-unit-audit passes marks obligations 'done' even before safe point
+    const ledger4 = new RunLedger(dbPath);
+    try {
+      ledger4.upsertObligation(0, { id: 'ob-1', kind: 'audit-debt', subject: 'debt A', unitId: 'api', status: 'discharged' });
+      ledger4.upsertObligation(0, { id: 'ob-2', kind: 'entry-point', subject: 'main', status: 'discharged' });
+    } finally {
+      ledger4.close();
+    }
+    const allDischargedView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(allDischargedView?.openObligations.total).toBe(0);
+    expect(allDischargedView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('done');
   });
 });

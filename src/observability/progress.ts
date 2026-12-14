@@ -20,6 +20,7 @@ import type {
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
+import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
 import { reconcileStage4Snapshot } from './stage4-progress.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
@@ -56,6 +57,7 @@ export interface TaskProgressEntry {
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
   readonly status: TaskProgressStatus;
+  readonly wipCompleted?: boolean;
   readonly lastError?: string;
 }
 
@@ -73,6 +75,67 @@ export interface SafePointSummary {
   readonly name: string;
   readonly kind: SafePointKind;
   readonly recordedAt: string;
+  readonly generation?: number;
+  readonly commitOid?: string;
+  readonly treeOid?: string;
+  readonly activeLine?: boolean;
+}
+
+export interface ActiveAgentSummary {
+  readonly id?: string;
+  readonly stage: number;
+  readonly role: string;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly attempt?: number;
+  readonly model?: string;
+  readonly startedAt: string;
+  readonly elapsedMs: number;
+  readonly label: string;
+  readonly hasLogFile: boolean;
+  readonly sessionId?: string;
+}
+
+export interface StageSubstepSummary {
+  readonly kind: string;
+  readonly label: string;
+  readonly status: string;
+  readonly durationMs: number;
+  readonly count: number;
+}
+
+export interface StageProgressSummary {
+  readonly stage: number;
+  readonly shortLabel: string;
+  readonly title: string;
+  readonly status: 'pending' | 'active' | 'done' | 'failed' | 'stopped';
+  readonly activeDurationMs: number;
+  readonly computeMs: number;
+  readonly gateMs: number;
+  readonly costUsd: number;
+  readonly invocations: number;
+  readonly startedAt?: string;
+  readonly endedAt?: string;
+  readonly substeps: readonly StageSubstepSummary[];
+}
+
+export interface SessionSummary {
+  readonly sessionId: string;
+  readonly index: number;
+  readonly generation: number;
+  readonly pid: number;
+  readonly hostname: string;
+  readonly command: string;
+  readonly fromSafePoint?: string;
+  readonly startedAt: string;
+  readonly lastHeartbeatAt: string;
+  readonly endedAt?: string;
+  readonly durationMs: number;
+  readonly exitStatus: 'running' | 'completed' | 'failed' | 'stopped' | 'crashed';
+  readonly exitReason?: string;
+  readonly pauseBeforeMs?: number;
+  readonly invocations: number;
+  readonly costUsd: number;
 }
 
 export type Stage4PhaseStatus =
@@ -104,6 +167,7 @@ export interface Stage4GateStatus {
 
 export interface Stage4InvocationSummary {
   readonly id?: string;
+  readonly sessionId?: string;
   readonly role: string;
   readonly attempt: number;
   readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
@@ -113,6 +177,7 @@ export interface Stage4InvocationSummary {
   readonly error?: string;
   readonly startedAt?: string;
   readonly createdAt: string;
+  readonly hasLogFile?: boolean;
 }
 
 export interface Stage4RoundView {
@@ -125,6 +190,10 @@ export interface Stage4RoundView {
   readonly gates: readonly Stage4GateStatus[];
   readonly resolver?: Stage4InvocationSummary;
   readonly resolverAttempts?: number;
+  readonly sessionId?: string;
+  readonly sessionIndex?: number;
+  readonly verifyDurationMs?: number;
+  readonly findingsDelta?: number;
 }
 
 export interface Stage4ObligationBucket {
@@ -133,10 +202,25 @@ export interface Stage4ObligationBucket {
   readonly byKind: Readonly<Record<string, number>>;
 }
 
+export interface Stage4ObligationItem {
+  readonly id: string;
+  readonly kind: string;
+  readonly unitId: string;
+  readonly subject: string;
+}
+
 export interface Stage4OpenObligationsSummary {
   readonly total: number;
   readonly byUnit: readonly Stage4ObligationBucket[];
   readonly byKind: Readonly<Record<string, number>>;
+  readonly items?: readonly Stage4ObligationItem[];
+}
+
+export interface Stage4SubstepSummary {
+  readonly key: string;
+  readonly label: string;
+  readonly status: 'pending' | 'active' | 'done' | 'failed';
+  readonly durationMs: number;
 }
 
 export interface Stage4ProgressView {
@@ -146,17 +230,23 @@ export interface Stage4ProgressView {
   readonly totalCostUsd: number;
   readonly totalDurationMs: number;
   readonly elapsedMs: number;
+  readonly activeElapsedMs?: number;
+  readonly calendarElapsedMs?: number;
+  readonly currentSessionRound?: number;
   readonly startedAt?: string;
   readonly updatedAt?: string;
   readonly latestGates: readonly Stage4GateStatus[];
   readonly rounds: readonly Stage4RoundView[];
   readonly activeInvocation?: Stage4InvocationSummary;
   readonly openObligations: Stage4OpenObligationsSummary;
+  readonly substeps?: readonly Stage4SubstepSummary[];
+  readonly finalizationInvocations?: readonly Stage4InvocationSummary[];
 }
 
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
+  readonly generation?: number;
   readonly runStatus?: RunProcessStatus;
   readonly runStatusReason?: string;
   readonly runPid?: number;
@@ -165,10 +255,21 @@ export interface ProgressSnapshot {
   readonly startedAt: string;
   readonly updatedAt: string;
   readonly wallTimeMs: number;
+  readonly activeWallTimeMs?: number;
+  readonly calendarSpanMs?: number;
+  readonly pausedTimeMs?: number;
+  readonly totalComputeMs?: number;
+  readonly totalGateMs?: number;
+  readonly sessionCount?: number;
+  readonly sessions?: readonly SessionSummary[];
+  readonly activeAgents?: readonly ActiveAgentSummary[];
+  readonly stages?: readonly StageProgressSummary[];
   readonly activeWorkers: number;
   readonly maxWorkers?: number;
   readonly tasksTotal: number;
   readonly tasksCompleted: number;
+  readonly tasksPublished?: number;
+  readonly tasksWipCompleted?: number;
   readonly tasksFailed: number;
   readonly tasksRunning: number;
   readonly unitsTotal: number;
@@ -191,7 +292,11 @@ export interface ProgressSnapshot {
   readonly safePoints: readonly SafePointSummary[];
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
+  /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
+  readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
   readonly stage4?: Stage4ProgressView;
+  readonly unitTelemetry?: Readonly<Record<string, UnitNodeTelemetry>>;
+  readonly taskTelemetry?: Readonly<Record<string, TaskNodeTelemetry>>;
 }
 
 export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;
@@ -212,7 +317,12 @@ interface InternalTaskState {
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
   readonly status: TaskProgressStatus;
+  readonly wipCompleted?: boolean;
   readonly lastError?: string;
+}
+
+function isSyntheticLifecycleTaskId(taskId: string): boolean {
+  return taskId.startsWith('spine:') || taskId.startsWith('integrate:');
 }
 
 interface InternalUnitMeta {
@@ -226,6 +336,16 @@ function round(value: number, decimals = 4): number {
   return Math.round(value * factor) / factor;
 }
 
+export function normalizeSnapshotMetering(
+  snapshot: Pick<ProgressSnapshot, 'invocations'> & Partial<Pick<ProgressSnapshot, 'cacheWriteTokens' | 'usageCoverage'>>,
+): Pick<ProgressSnapshot, 'costBasis' | 'cacheWriteTokens' | 'usageCoverage'> {
+  return {
+    costBasis: 'estimated',
+    cacheWriteTokens: snapshot.cacheWriteTokens ?? 0,
+    usageCoverage: snapshot.usageCoverage ?? { ...emptyUsageCoverage(), unknown: snapshot.invocations },
+  };
+}
+
 export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
@@ -235,6 +355,7 @@ export class ProgressReporter {
   private startedAtMs: number;
   private startedAtIso: string;
 
+  private generation = 0;
   private currentStage = 0;
   private stageLabel = 'Stage 0: Index & Baseline';
   private runStatus: RunProcessStatus = 'running';
@@ -258,6 +379,7 @@ export class ProgressReporter {
   private readonly unitMeta = new Map<string, InternalUnitMeta>();
   private readonly unitStatuses = new Map<string, UnitProgressStatus>();
   private readonly taskStatuses = new Map<string, InternalTaskState>();
+  private readonly lifecycleStatuses = new Map<string, TaskProgressStatus>();
   private readonly safePoints: SafePointSummary[] = [];
   private readonly listeners = new Set<ProgressSnapshotListener>();
 
@@ -294,6 +416,7 @@ export class ProgressReporter {
     options?: { readonly stage?: number },
   ): void {
     const meta = ledger.getRunMeta();
+    this.generation = meta?.generation ?? 0;
     if (meta?.createdAt) {
       this.applyStartedAt(meta.createdAt);
     }
@@ -307,18 +430,45 @@ export class ProgressReporter {
     this.outputTokens = cost.outputTokens;
     this.costUsd = cost.costUsd;
 
+    const ledgerUnits = ledger.listUnits();
+    const unitById = new Map(ledgerUnits.map((u) => [u.unitId, u]));
     const safePoints = ledger.listSafePoints();
     this.safePoints.length = 0;
     for (const sp of safePoints) {
+      let activeLine = false;
+      if (sp.generation === this.generation) {
+        activeLine = true;
+      } else if (sp.generation < this.generation) {
+        if (sp.name === 'final' || sp.name === 'verified') {
+          activeLine = false;
+        } else if (sp.kind === 'cut') {
+          activeLine =
+            sp.unitCerts.length > 0
+            && sp.unitCerts.every((cert) => {
+              const currentUnit = unitById.get(cert.unitId);
+              if (!currentUnit) return false;
+              return (
+                (currentUnit.cert?.commitOid !== undefined && currentUnit.cert.commitOid === cert.commitOid)
+                || (currentUnit.certTree !== undefined && currentUnit.certTree === cert.treeOid)
+              );
+            });
+        } else {
+          activeLine = true;
+        }
+      }
       this.safePoints.push({
         name: sp.name,
         kind: sp.kind,
         recordedAt: sp.createdAt,
+        generation: sp.generation,
+        commitOid: sp.commitOid,
+        treeOid: sp.treeOid,
+        activeLine,
       });
     }
 
     this.activeWorkers = 0;
-    for (const unit of ledger.listUnits()) {
+    for (const unit of ledgerUnits) {
       if (!this.unitMeta.has(unit.unitId)) {
         this.unitMeta.set(unit.unitId, {
           name: unit.packageName ?? unit.unitId,
@@ -340,9 +490,11 @@ export class ProgressReporter {
     }
 
     for (const task of ledger.listTasks()) {
+      if (isSyntheticLifecycleTaskId(task.taskId)) continue;
       const prev = this.taskStatuses.get(task.taskId);
+      const isWipDone = Boolean(task.wipCompleted) && task.status !== 'integrated';
       const status: TaskProgressStatus =
-        task.status === 'integrated'
+        task.status === 'integrated' || isWipDone
           ? 'integrated'
           : task.status === 'failed'
             ? 'failed'
@@ -354,6 +506,7 @@ export class ProgressReporter {
         ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
         ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
         status,
+        ...(isWipDone ? { wipCompleted: true } : {}),
         ...(prev?.lastError !== undefined && status === 'failed' ? { lastError: prev.lastError } : {}),
       });
       if (status === 'integrated' && this.unitStatuses.get(task.unitId) === 'pending') {
@@ -366,8 +519,9 @@ export class ProgressReporter {
       return;
     }
 
-    const spNames = new Set(safePoints.map((sp) => sp.name));
-    const hasCut = safePoints.some((sp) => sp.kind === 'cut');
+    const activeSafePoints = this.safePoints.filter((sp) => sp.activeLine !== false);
+    const spNames = new Set(activeSafePoints.map((sp) => sp.name));
+    const hasCut = activeSafePoints.some((sp) => sp.kind === 'cut');
     const hasUnitProgress = [...this.unitStatuses.values()].some((s) => s !== 'pending')
       || [...this.taskStatuses.values()].some((t) => t.status !== 'pending');
     if (spNames.has('final') || spNames.has('verified')) {
@@ -429,6 +583,11 @@ export class ProgressReporter {
       for (const [taskId, entry] of this.taskStatuses.entries()) {
         if (entry.status === 'running') {
           this.taskStatuses.set(taskId, { ...entry, status: 'pending' });
+        }
+      }
+      for (const [lifecycleId, lcStatus] of this.lifecycleStatuses.entries()) {
+        if (lcStatus === 'running') {
+          this.lifecycleStatuses.set(lifecycleId, 'pending');
         }
       }
     }
@@ -522,6 +681,19 @@ export class ProgressReporter {
       readonly estimatedLines?: number;
     },
   ): void {
+    if (isSyntheticLifecycleTaskId(taskId)) {
+      const prevLifecycle = this.lifecycleStatuses.get(taskId);
+      this.lifecycleStatuses.set(taskId, 'running');
+      const unitStatus = this.unitStatuses.get(unitId);
+      if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
+        this.unitStatuses.set(unitId, 'in-progress');
+      }
+      if (prevLifecycle !== 'running') {
+        this.activeWorkers += 1;
+      }
+      this.emit();
+      return;
+    }
     const prev = this.taskStatuses.get(taskId);
     const difficulty = prev?.difficulty ?? meta?.difficulty;
     const estimatedLines = prev?.estimatedLines ?? meta?.estimatedLines;
@@ -537,11 +709,25 @@ export class ProgressReporter {
     if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
       this.unitStatuses.set(unitId, 'in-progress');
     }
-    this.activeWorkers += 1;
+    if (prev?.status !== 'running') {
+      this.activeWorkers += 1;
+    }
     this.emit();
   }
 
   onTaskCompleted(taskId: string, unitId: string): void {
+    if (isSyntheticLifecycleTaskId(taskId)) {
+      const prevLifecycle = this.lifecycleStatuses.get(taskId);
+      if (prevLifecycle === 'running' && this.activeWorkers > 0) {
+        this.activeWorkers -= 1;
+      }
+      this.lifecycleStatuses.set(taskId, 'integrated');
+      if (this.unitStatuses.get(unitId) === 'pending') {
+        this.unitStatuses.set(unitId, 'in-progress');
+      }
+      this.emit();
+      return;
+    }
     const prev = this.taskStatuses.get(taskId);
     if (prev?.status === 'running' && this.activeWorkers > 0) {
       this.activeWorkers -= 1;
@@ -561,6 +747,15 @@ export class ProgressReporter {
   }
 
   onTaskFailed(taskId: string, unitId: string, reason: string): void {
+    if (isSyntheticLifecycleTaskId(taskId)) {
+      const prevLifecycle = this.lifecycleStatuses.get(taskId);
+      if (prevLifecycle === 'running' && this.activeWorkers > 0) {
+        this.activeWorkers -= 1;
+      }
+      this.lifecycleStatuses.set(taskId, 'failed');
+      this.emit();
+      return;
+    }
     const prev = this.taskStatuses.get(taskId);
     if (prev?.status === 'running' && this.activeWorkers > 0) {
       this.activeWorkers -= 1;
@@ -598,7 +793,13 @@ export class ProgressReporter {
   onSafePointRecorded(name: string, kind: SafePointKind, recordedAt?: string): void {
     const timestamp = recordedAt ?? new Date(this.nowFn()).toISOString();
     const existingIdx = this.safePoints.findIndex((sp) => sp.name === name);
-    const entry: SafePointSummary = { name, kind, recordedAt: timestamp };
+    const entry: SafePointSummary = {
+      name,
+      kind,
+      recordedAt: timestamp,
+      generation: this.generation,
+      activeLine: true,
+    };
     if (existingIdx >= 0) {
       this.safePoints[existingIdx] = entry;
     } else {
@@ -645,6 +846,7 @@ export class ProgressReporter {
         ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
         ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
         status: entry.status,
+        ...(entry.wipCompleted !== undefined ? { wipCompleted: entry.wipCompleted } : {}),
         ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
       });
       unitTaskTotals.set(entry.unitId, (unitTaskTotals.get(entry.unitId) ?? 0) + 1);
@@ -681,6 +883,7 @@ export class ProgressReporter {
     return {
       projectName: this.projectName,
       runId: this.runId,
+      generation: this.generation,
       runStatus: this.runStatus,
       ...(this.runStatusReason !== undefined ? { runStatusReason: this.runStatusReason } : {}),
       currentStage: this.currentStage,
@@ -714,6 +917,9 @@ export class ProgressReporter {
       safePoints: [...this.safePoints],
       units,
       tasks,
+      ...(this.lifecycleStatuses.size > 0
+        ? { lifecycleTasks: Object.fromEntries([...this.lifecycleStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) }
+        : {}),
     };
   }
 

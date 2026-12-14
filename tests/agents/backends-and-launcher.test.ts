@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -15,6 +15,8 @@ import {
   createBackendAdapter,
   getReplayCandidateFilenames,
   parseRetryAfterMs,
+  reconcileOrphanedAgentMetaFiles,
+  type InvocationEvent,
   writeReplayFixture,
 } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
@@ -652,17 +654,49 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       expect(exec).toHaveBeenCalledTimes(1);
     });
 
-    it('keeps spend from a previous transport attempt when the next sandbox call throws', async () => {
-      const exec = vi.fn<() => Promise<SandboxExecResult>>()
-        .mockResolvedValueOnce({ stdout: JSON.stringify({ type: 'result', usage: { input_tokens: 120, output_tokens: 5 } }),
-          stderr: '503 connection reset', exitCode: 1, durationMs: 2, timedOut: false })
-        .mockRejectedValueOnce(new Error('sandbox interrupted'));
-      const rows: InvocationRecord[] = [];
-      const launcher = new AgentLauncher({ spec: makeSpec({runtime: 'claude-code'}), sandbox: {confined: true, exec},
-        baseTransportBackoffMs: 0, onInvocation: r => { rows.push(r); } });
-      await expect(launcher.launch({role: 'auditor', generation: 0, stage: 'stage3', cwd: '/work', prompt: await makePrompt('auditor')}))
-        .rejects.toThrow('sandbox interrupted');
-      expect(rows.map(r => [r.inputTokens, r.outputTokens, r.usageStatus])).toEqual([[120, 5, 'complete'], [0, 0, 'unavailable']]);
+    it('correlates one start, settlement, and log per physical attempt even if the retry throws', async () => {
+      const logDir = await mkdtemp(join(tmpdir(), 'aamf-attempt-logs-'));
+      try {
+        const order: string[] = [];
+        const starts: InvocationEvent[] = [], rows: InvocationEvent[] = [];
+        let nextId = 0, now = 0;
+        const exec = vi.fn(async (req: SandboxExecRequest): Promise<SandboxExecResult> => {
+          order.push('exec');
+          req.onOutputChunk?.(`output ${nextId}`, 'stdout');
+          now += 10;
+          if (nextId > 1) throw new Error('sandbox interrupted');
+          return {
+            stdout: JSON.stringify({ type: 'result', usage: { input_tokens: 120, output_tokens: 5 } }),
+            stderr: '503 connection reset', exitCode: 1, durationMs: 2, timedOut: false,
+          };
+        });
+        const launcher = new AgentLauncher({
+          spec: makeSpec({ runtime: 'claude-code' }), sandbox: { confined: true, exec },
+          agentLogDir: logDir, baseTransportBackoffMs: 0, sessionId: 'launcher-session',
+          now: () => now, idGenerator: () => `dispatch-${++nextId}`,
+          onInvocationStart: r => { order.push(`start ${r.id}`); starts.push(r); },
+          onInvocation: r => { order.push(`settle ${r.id}`); rows.push(r); },
+        });
+        await expect(launcher.launch({
+          role: 'auditor', generation: 0, stage: 'stage3', cwd: '/work',
+          prompt: await makePrompt('auditor'), sessionId: 'request-session', pid: 123,
+        })).rejects.toThrow('sandbox interrupted');
+        expect(order).toEqual(['start dispatch-1', 'exec', 'settle dispatch-1', 'start dispatch-2', 'exec', 'settle dispatch-2']);
+        expect(rows.map(r => [r.inputTokens, r.outputTokens, r.usageStatus])).toEqual([[120, 5, 'complete'], [0, 0, 'unavailable']]);
+        for (const [i, row] of rows.entries()) {
+          const startedAt = new Date(i * 10).toISOString();
+          expect(starts[i]).toMatchObject({ id: row.id, startedAt, createdAt: startedAt, sessionId: 'request-session' });
+          expect(row).toMatchObject({ startedAt, createdAt: new Date(i * 10 + 10).toISOString(), sessionId: 'request-session' });
+          expect(await readFile(join(logDir, `${row.id}.log`), 'utf8')).toBe(`output ${i + 1}`);
+          const meta = JSON.parse(await readFile(join(logDir, `${row.id}.meta.json`), 'utf8')) as unknown;
+          expect(meta).toMatchObject({
+            id: row.id, startedAt, completedAt: row.createdAt, transportRetries: i, status: 'failed',
+            pid: 123, sessionId: 'request-session', usageStatus: row.usageStatus, inputTokens: row.inputTokens,
+          });
+        }
+      } finally {
+        await rm(logDir, { recursive: true, force: true });
+      }
     });
 
   });
@@ -1268,6 +1302,203 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       expect(meta['completedAt']).toEqual(expect.any(String));
       expect(meta['taskId']).toBe('t-reject');
       expect(meta['logFile']).toBe('inv-reject-1.log');
+    } finally {
+      await rm(logDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enriches agent .meta.json with sessionId, pid, and generation and reconciles orphaned running meta files', async () => {
+    const logDir = join(process.cwd(), 'tmp', 'agent-tests', `orphan-sweep-${Date.now()}`);
+    await mkdir(logDir, { recursive: true });
+    try {
+      // 1. Missing directory returns 0 gracefully
+      expect(await reconcileOrphanedAgentMetaFiles(join(logDir, 'nonexistent'))).toBe(0);
+
+      // 2. AgentLauncher enriches .meta.json with sessionId, pid, generation
+      const spec = makeSpec({ runtime: 'copilot' });
+      const prompt = await makePrompt('implementer');
+      const okStdout = [
+        JSON.stringify({
+          type: 'assistant.message',
+          data: {
+            content: [
+              '```aamf-json',
+              JSON.stringify({
+                status: 'completed',
+                summary: 'Done',
+                taskId: 't-meta',
+                implementedFiles: ['src/a.rs'],
+                testFiles: [],
+                outputFiles: ['src/a.rs'],
+              }),
+              '```',
+            ].join('\n'),
+          },
+        }),
+        JSON.stringify({ type: 'result', exitCode: 0, usage: { inputTokens: 50, cachedInputTokens: 0, outputTokens: 10 } }),
+      ].join('\n');
+
+      let runningMetaSnapshot: Record<string, unknown> | undefined;
+      const launcher = new AgentLauncher({
+        spec,
+        agentLogDir: logDir,
+        sessionId: 'sess-current',
+        pid: 42424,
+        idGenerator: () => 'inv-enriched-1',
+        sandbox: {
+          confined: true,
+          exec: vi.fn(async (): Promise<SandboxExecResult> => {
+            // Wait for start() + patch chain to settle so we can assert running metadata deterministically
+            const metaPath = join(logDir, 'inv-enriched-1.meta.json');
+            for (let i = 0; i < 40; i += 1) {
+              const raw = await readFile(metaPath, 'utf-8').catch(() => undefined);
+              if (raw) {
+                const parsed = JSON.parse(raw) as Record<string, unknown>;
+                runningMetaSnapshot = parsed;
+                if (typeof parsed['pid'] === 'number' && parsed['sessionId'] === 'sess-current') {
+                  break;
+                }
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+            return { exitCode: 0, stdout: okStdout, stderr: '', durationMs: 30, timedOut: false };
+          }),
+        },
+      });
+
+      const res = await launcher.launch({
+        role: 'implementer',
+        stage: 'stage3',
+        generation: 2,
+        prompt,
+        cwd: '/work/target',
+        taskId: 't-meta',
+        unitId: 'core',
+        attempt: 1,
+      });
+      expect(res.ok).toBe(true);
+      expect(runningMetaSnapshot).toMatchObject({
+        status: 'running',
+        sessionId: 'sess-current',
+        pid: 42424,
+        generation: 2,
+      });
+
+      const finalMeta = JSON.parse(
+        await readFile(join(logDir, 'inv-enriched-1.meta.json'), 'utf-8'),
+      ) as Record<string, unknown>;
+      expect(finalMeta).toMatchObject({
+        status: 'ok',
+        sessionId: 'sess-current',
+        pid: 42424,
+        generation: 2,
+      });
+
+      // 3. Orphan sweep cases
+      const baseMeta = {
+        stage: 'stage3',
+        role: 'implementer',
+        model: 'claude-sonnet-5.5',
+        attempt: 1,
+        status: 'running',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        logFile: 'x.log',
+      };
+
+      // Dead PID on local host -> reconciled
+      await writeFile(
+        join(logDir, 'dead-pid.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'dead-pid', pid: 99991, hostname: 'host-a', sessionId: 'old-sess' }),
+      );
+      // Recycled PID from a prior sessionId on local host -> reconciled BEFORE PID liveness check!
+      await writeFile(
+        join(logDir, 'recycled-pid.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'recycled-pid', pid: 11111, hostname: 'host-a', sessionId: 'other-sess' }),
+      );
+      // Legacy file with alive PID and no sessionId -> kept running
+      await writeFile(
+        join(logDir, 'alive-pid.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'alive-pid', pid: 11111, hostname: 'host-a' }),
+      );
+      // Current sessionId -> skipped even if PID check would say dead
+      await writeFile(
+        join(logDir, 'current-sess.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'current-sess', pid: 99992, hostname: 'host-a', sessionId: 'sess-current' }),
+      );
+      // Remote host -> skipped
+      await writeFile(
+        join(logDir, 'remote-host.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'remote-host', pid: 99993, hostname: 'host-remote', sessionId: 'rem-sess' }),
+      );
+      // Legacy file without pid older than lockAcquiredAt -> reconciled
+      await writeFile(
+        join(logDir, 'legacy-old.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'legacy-old', startedAt: '2026-01-01T00:00:00.000Z' }),
+      );
+      // Legacy file without pid newer than lockAcquiredAt -> kept running
+      await writeFile(
+        join(logDir, 'legacy-new.meta.json'),
+        JSON.stringify({ ...baseMeta, id: 'legacy-new', startedAt: '2026-01-02T00:00:00.000Z' }),
+      );
+
+      const count = await reconcileOrphanedAgentMetaFiles(logDir, {
+        localHostname: 'host-a',
+        isPidAlive: (pid) => pid === 11111,
+        currentSessionId: 'sess-current',
+        lockAcquiredAt: '2026-01-01T12:00:00.000Z',
+      });
+      expect(count).toBe(3);
+
+      const deadAfter = JSON.parse(await readFile(join(logDir, 'dead-pid.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(deadAfter['status']).toBe('cancelled');
+      expect(deadAfter['completedAt']).toEqual(expect.any(String));
+      expect(deadAfter['error']).toBe('Process exited before agent invocation completed');
+
+      const recycledAfter = JSON.parse(await readFile(join(logDir, 'recycled-pid.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(recycledAfter['status']).toBe('cancelled');
+
+      const legacyOldAfter = JSON.parse(await readFile(join(logDir, 'legacy-old.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(legacyOldAfter['status']).toBe('cancelled');
+      expect(legacyOldAfter['error']).toBe('Process exited before agent invocation completed');
+
+      const aliveAfter = JSON.parse(await readFile(join(logDir, 'alive-pid.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(aliveAfter['status']).toBe('running');
+      const currentAfter = JSON.parse(await readFile(join(logDir, 'current-sess.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(currentAfter['status']).toBe('running');
+      const remoteAfter = JSON.parse(await readFile(join(logDir, 'remote-host.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(remoteAfter['status']).toBe('running');
+      const legacyNewAfter = JSON.parse(await readFile(join(logDir, 'legacy-new.meta.json'), 'utf-8')) as Record<string, unknown>;
+      expect(legacyNewAfter['status']).toBe('running');
+
+      // 4. Unwritable agentLogDir (startMetaChain failure) never masks agent result or throws
+      const blockingFile = join(logDir, 'not-a-dir');
+      await writeFile(blockingFile, 'file-blocker', 'utf-8');
+      const badLogLauncher = new AgentLauncher({
+        spec,
+        agentLogDir: blockingFile,
+        sessionId: 'sess-current',
+        sandbox: {
+          confined: true,
+          exec: vi.fn(async (): Promise<SandboxExecResult> => ({
+            exitCode: 0,
+            stdout: okStdout,
+            stderr: '',
+            durationMs: 10,
+            timedOut: false,
+          })),
+        },
+      });
+      const badLogRes = await badLogLauncher.launch({
+        role: 'implementer',
+        stage: 'stage3',
+        generation: 0,
+        prompt,
+        cwd: '/work/target',
+        taskId: 't-badlog',
+        unitId: 'core',
+        attempt: 1,
+      });
+      expect(badLogRes.ok).toBe(true);
     } finally {
       await rm(logDir, { recursive: true, force: true });
     }
