@@ -1238,6 +1238,84 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ledger.close();
     }
   });
+
+  it('lists lightweight gate summaries and extracts latest flow status without full JSON parsing', async () => {
+    const dir = await makeTempDir('lightweight-queries');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    try {
+      const c0 = '1'.repeat(40);
+      const t0 = '2'.repeat(40);
+      ledger.initRun({ runId: 'run-lw', planHash: 'h'.repeat(64), activeCommit: c0, generation: 0 });
+
+      ledger.recordGateResult(0, {
+        id: 'gate-pass',
+        scopeKind: 'unit',
+        scopeId: 'u1',
+        gateName: 'unit-build',
+        treeOid: t0,
+        passed: true,
+        findings: [],
+        evidence: { stdout: 'x'.repeat(10_000) },
+        durationMs: 250,
+        sessionId: 'sess-1',
+      });
+      ledger.recordGateResult(0, {
+        id: 'gate-fail',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'oracle-verify',
+        treeOid: t0,
+        passed: false,
+        findings: [
+          { id: 'f1', severity: 'critical', category: 'oracle', message: 'first mismatch' },
+          { id: 'f2', severity: 'major', category: 'oracle', message: 'second mismatch' },
+        ],
+        evidence: { stderr: 'y'.repeat(10_000) },
+        durationMs: 1200,
+        sessionId: 'sess-1',
+      });
+
+      const summaries = ledger.listGateResultSummaries();
+      expect(summaries).toHaveLength(2);
+      expect(summaries.find((g) => g.id === 'gate-pass')).toMatchObject({
+        passed: true,
+        findingCount: 0,
+        durationMs: 250,
+        sessionId: 'sess-1',
+      });
+      expect(summaries.find((g) => g.id === 'gate-pass')?.firstFindingMessage).toBeUndefined();
+      expect(summaries.find((g) => g.id === 'gate-fail')).toMatchObject({
+        passed: false,
+        findingCount: 2,
+        firstFindingMessage: 'first mismatch',
+        durationMs: 1200,
+      });
+
+      // Filtered summaries
+      expect(ledger.listGateResultSummaries({ scopeKind: 'unit', scopeId: 'u1' })).toHaveLength(1);
+
+      // Flow status extraction (string error, object error, generation preference & fallback)
+      expect(ledger.getLatestFlowStatus(0)).toBeUndefined();
+      ledger.saveFlowSnapshot(0, 'flow-main', { status: 'failed', error: { message: '  stage 4 failed  ' } });
+      expect(ledger.getLatestFlowStatus(0)).toMatchObject({
+        status: 'failed',
+        error: 'stage 4 failed',
+      });
+      // Falls back across generations when requested generation has no row
+      expect(ledger.getLatestFlowStatus(99)).toMatchObject({
+        status: 'failed',
+        error: 'stage 4 failed',
+      });
+      ledger.saveFlowSnapshot(0, 'flow-main', { status: 'running', error: 'transient warning' });
+      expect(ledger.getLatestFlowStatus(0)).toMatchObject({
+        status: 'running',
+        error: 'transient warning',
+      });
+    } finally {
+      ledger.close();
+    }
+  });
 });
 
 describe('RunLock & RunLockSet', () => {
