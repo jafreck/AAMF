@@ -1576,6 +1576,10 @@ export class AamfRuntime {
         ...record,
         stage: parseStageNumber(record.stage),
       }),
+      onActiveCountChange: async (count) => {
+        progress.setActiveWorkers(count);
+        await progress.writeJsonSnapshot(this.stateDir).catch(() => undefined);
+      },
       onInvocation: (record) => {
         ledger.recordInvocation({
           ...record,

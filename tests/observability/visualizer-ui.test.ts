@@ -253,8 +253,11 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(() => new Script(js)).not.toThrow();
     expect(js).toContain('patchGraphSvgInPlace');
     expect(js).toContain('renderStage4ActiveBanner');
+    expect(js).toContain('renderStage4FanoutPanel');
     expect(js).toContain('renderStage4WaveDetailsRow');
-    expect(js).toContain('data-collapse-key');
+    expect(js).toContain('data-details-key="s4-wave:r');
+    expect(js).not.toContain('data-collapse-key');
+    expect(js).toContain('appendWithChildren');
     expect(js).toContain('stage4WaveOutcomeMeta');
     expect(js).toContain('prevScrollTop');
     expect(js).toContain('trace-item-child');

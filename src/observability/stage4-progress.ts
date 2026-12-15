@@ -68,6 +68,7 @@ interface InternalStage4Span {
   readonly kind: string;
   readonly label?: string;
   readonly invocationId?: string;
+  readonly sessionId?: string;
   readonly status: string;
   readonly startedAt: string;
   readonly endedAt?: string;
@@ -529,15 +530,35 @@ function isTerminalWaveOutcomeStatus(value: unknown): value is Exclude<Stage4Wav
   );
 }
 
+function isStage4SpanLive(
+  span: InternalStage4Span,
+  isRunLive: boolean,
+  activeSessionId: string | undefined,
+  lockAcquiredAt: string | undefined,
+): boolean {
+  if (!isRunLive || span.status !== 'running') return false;
+  if (span.sessionId && activeSessionId) {
+    return span.sessionId === activeSessionId;
+  }
+  if ((!span.sessionId || !activeSessionId) && lockAcquiredAt) {
+    const spanMs = Date.parse(span.startedAt);
+    const lockMs = Date.parse(lockAcquiredAt);
+    if (Number.isFinite(spanMs) && Number.isFinite(lockMs) && spanMs < lockMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function buildWaveSummaryFromSpans(params: {
   readonly waveSpan: InternalStage4Span;
   readonly workerSpans: readonly InternalStage4Span[];
   readonly mergeSpan?: InternalStage4Span;
-  readonly isRunLive: boolean;
+  readonly isWaveLive: boolean;
   readonly invocationsById: ReadonlyMap<string, Stage4InvocationSummary>;
   readonly activeResolvers: readonly Stage4InvocationSummary[];
 }): Stage4WaveSummary {
-  const { waveSpan, workerSpans, mergeSpan, isRunLive, invocationsById, activeResolvers } = params;
+  const { waveSpan, workerSpans, mergeSpan, isWaveLive, invocationsById, activeResolvers } = params;
 
   const outcomeByClusterId = new Map<string, Record<string, unknown>>();
   const outcomeByIndex = new Map<number, Record<string, unknown>>();
@@ -580,7 +601,7 @@ function buildWaveSummaryFromSpans(params: {
         ?? asOptionalString(mergeOutcome?.['invocationId']);
       let matchedInv = invocationId ? invocationsById.get(invocationId) : undefined;
 
-      if (!matchedInv && ws.status === 'running' && isRunLive) {
+      if (!matchedInv && ws.status === 'running' && isWaveLive) {
         const candidateIdx = activeResolvers.findIndex(
           (inv, idx) => !claimedActiveIndices.has(idx) && (!inv.id || !invocationId || inv.id === invocationId),
         );
@@ -596,8 +617,8 @@ function buildWaveSummaryFromSpans(params: {
       let status: Stage4WaveWorkerStatus;
       if (isTerminalWaveOutcomeStatus(rawMergeStatus)) {
         status = rawMergeStatus;
-      } else if (ws.status === 'running' && isRunLive) {
-        status = 'running';
+      } else if (ws.status === 'running') {
+        status = isWaveLive ? 'running' : 'failed';
       } else if (ws.status === 'failed' || ws.status === 'cancelled' || rawWorkerStatus === 'failed') {
         status = 'failed';
       } else if (rawWorkerStatus === 'no-edits') {
@@ -655,7 +676,7 @@ function buildWaveSummaryFromSpans(params: {
       const clusterIndex = asOptionalNumber(rec['clusterIndex']) ?? i;
       const clusterId = asOptionalString(rec['clusterId']) ?? `cluster-${clusterIndex + 1}`;
       const label = asOptionalString(rec['label']) ?? clusterId;
-      const matchedInv = activeResolvers[i];
+      const matchedInv = isWaveLive ? activeResolvers[i] : undefined;
       workers.push({
         clusterId,
         clusterIndex,
@@ -663,7 +684,11 @@ function buildWaveSummaryFromSpans(params: {
         families: asStringArray(rec['families']),
         itemCount: Math.max(0, asNumber(rec['itemCount'])),
         targetUnits: asStringArray(rec['targetUnits']),
-        status: waveSpan.status === 'running' && isRunLive ? 'running' : 'completed',
+        status: waveSpan.status === 'running'
+          ? (isWaveLive ? 'running' : 'failed')
+          : waveSpan.status === 'ok'
+            ? 'completed'
+            : 'failed',
         ...(matchedInv?.id !== undefined ? { invocationId: matchedInv.id } : {}),
         ...(matchedInv?.model !== undefined ? { model: matchedInv.model } : {}),
         startedAt: matchedInv?.startedAt ?? waveSpan.startedAt,
@@ -673,11 +698,19 @@ function buildWaveSummaryFromSpans(params: {
 
   let mergeStatus: Stage4WaveSummary['mergeStatus'];
   if (mergeSpan) {
-    mergeStatus = mergeSpan.status === 'running' && isRunLive ? 'merging' : 'completed';
-  } else if (waveSpan.status !== 'running' || !isRunLive) {
+    if (mergeSpan.status === 'running' && isWaveLive) {
+      mergeStatus = 'merging';
+    } else if (mergeSpan.status === 'ok') {
+      mergeStatus = 'completed';
+    } else {
+      mergeStatus = 'failed';
+    }
+  } else if (waveSpan.status === 'ok') {
     mergeStatus = 'completed';
-  } else {
+  } else if (isWaveLive) {
     mergeStatus = 'pending';
+  } else {
+    mergeStatus = 'failed';
   }
 
   const runningCount = workers.filter((w) => w.status === 'running').length;
@@ -704,9 +737,9 @@ function attachWavesToRounds(params: {
   readonly spans: readonly InternalStage4Span[];
   readonly invocations: readonly Stage4InvocationSummary[];
   readonly activeInvocations: readonly Stage4InvocationSummary[];
-  readonly isRunLive: boolean;
+  readonly isSpanLive: (span: InternalStage4Span) => boolean;
 }): void {
-  const { rounds, spans, invocations, activeInvocations, isRunLive } = params;
+  const { rounds, spans, invocations, activeInvocations, isSpanLive } = params;
   if (rounds.length === 0) return;
 
   const invocationsById = new Map<string, Stage4InvocationSummary>();
@@ -751,13 +784,14 @@ function attachWavesToRounds(params: {
 
     const target = rounds[matchedIdx]!;
     const isLatestRound = matchedIdx === rounds.length - 1;
+    const isWaveLive = isLatestRound && isSpanLive(waveSpan);
     target.wave = buildWaveSummaryFromSpans({
       waveSpan,
       workerSpans: workerSpansByParent.get(waveSpan.spanId) ?? [],
       mergeSpan: mergeSpanByParent.get(waveSpan.spanId),
-      isRunLive,
+      isWaveLive,
       invocationsById,
-      activeResolvers: isLatestRound ? activeResolvers : [],
+      activeResolvers: isWaveLive ? activeResolvers : [],
     });
   }
 
@@ -1267,10 +1301,14 @@ export async function loadStage4Progress(
       )
       .all(generation) as RawRow[];
 
+    const spanSessCol =
+      hasTable(db, 'activity_spans') && hasColumn(db, 'activity_spans', 'session_id')
+        ? 'session_id'
+        : 'NULL AS session_id';
     const spanRows = hasTable(db, 'activity_spans')
       ? (db
           .prepare(
-            `SELECT span_id, parent_span_id, kind, label, invocation_id, status, started_at, ended_at, duration_ms, meta_json
+            `SELECT span_id, parent_span_id, kind, label, invocation_id, ${spanSessCol}, status, started_at, ended_at, duration_ms, meta_json
              FROM activity_spans
              WHERE generation = ?
                AND stage = 4
@@ -1324,6 +1362,7 @@ export async function loadStage4Progress(
       const parentSpanId = asOptionalString(row['parent_span_id']);
       const label = asOptionalString(row['label']);
       const invocationId = asOptionalString(row['invocation_id']);
+      const sessionId = asOptionalString(row['session_id']);
       const endedAt = asOptionalString(row['ended_at']);
       const durationMs = asOptionalNumber(row['duration_ms']);
       const meta = parseMetaJson(row['meta_json']);
@@ -1333,6 +1372,7 @@ export async function loadStage4Progress(
         kind: asString(row['kind']),
         ...(label !== undefined ? { label } : {}),
         ...(invocationId !== undefined ? { invocationId } : {}),
+        ...(sessionId !== undefined ? { sessionId } : {}),
         status: asString(row['status']) || 'running',
         startedAt: asString(row['started_at']),
         ...(endedAt !== undefined ? { endedAt } : {}),
@@ -1380,11 +1420,11 @@ export async function loadStage4Progress(
   }
 
   let activeInvocations: Stage4InvocationSummary[] = [];
+  let lockAcquiredAt: string | undefined;
   if (options.runStatus === 'running') {
     const completedIds = new Set(
       invocations.flatMap((inv) => inv.id && inv.status !== 'unsettled' ? [inv.id] : []),
     );
-    let lockAcquiredAt: string | undefined;
     let lockPid: number | undefined = options.lockPid;
     if (options.lockAcquiredAt !== undefined) {
       lockAcquiredAt = options.lockAcquiredAt ?? undefined;
@@ -1454,12 +1494,16 @@ export async function loadStage4Progress(
   const latestMutableFailed =
     latestMutable !== undefined && latestMutable.gates.some((g) => !g.passed);
 
+  const isRunLive = options.runStatus === 'running';
+  const isSpanLive = (span: InternalStage4Span): boolean =>
+    isStage4SpanLive(span, isRunLive, options.activeSessionId, lockAcquiredAt);
+
   if (
     activeInvocations.length === 0
-    && options.runStatus === 'running'
+    && isRunLive
     && latestMutable
     && latestMutableFailed
-    && !stage4Spans.some((sp) => sp.kind === 'stage4-wave-merge' && sp.status === 'running')
+    && !stage4Spans.some((sp) => sp.kind === 'stage4-wave-merge' && isSpanLive(sp))
   ) {
     const hasCompletedAfter = invocations.some((inv) => inv.createdAt >= latestMutable.lastGateAt);
     if (!hasCompletedAfter) {
@@ -1480,7 +1524,7 @@ export async function loadStage4Progress(
     spans: stage4Spans,
     invocations,
     activeInvocations,
-    isRunLive: options.runStatus === 'running',
+    isSpanLive,
   });
 
   const activeInvocation: Stage4InvocationSummary | undefined =

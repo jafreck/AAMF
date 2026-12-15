@@ -886,9 +886,19 @@ function buildChronologicalTrace(params: {
   readonly spans: readonly ActivitySpanRow[];
 }): readonly ChronologicalTraceItem[] {
   const items: ChronologicalTraceItem[] = [];
-  const invocationIds = new Set(params.invocations.map((i) => i.id));
+  const invocationById = new Map(params.invocations.map((i) => [i.id, i]));
+  const waveWorkerInvocationIds = new Set<string>();
+  for (const span of params.spans) {
+    if (span.kind !== 'stage4-wave-worker') continue;
+    const workerInvId =
+      span.invocationId ?? (typeof span.meta?.['invocationId'] === 'string' ? span.meta['invocationId'] : undefined);
+    if (workerInvId) waveWorkerInvocationIds.add(workerInvId);
+  }
+  const emittedInvocationIds = new Set<string>();
 
   for (const inv of params.invocations) {
+    if (waveWorkerInvocationIds.has(inv.id)) continue;
+    emittedInvocationIds.add(inv.id);
     const baseSubtitle = inv.model || inv.stage;
     const subtitle = inv.taskId
       ? (baseSubtitle ? `${inv.taskId} · ${baseSubtitle}` : inv.taskId)
@@ -955,13 +965,15 @@ function buildChronologicalTrace(params: {
   }
 
   for (const span of params.spans) {
-    if (span.invocationId && invocationIds.has(span.invocationId)) continue;
+    if (span.kind !== 'stage4-wave-worker' && span.invocationId && emittedInvocationIds.has(span.invocationId)) continue;
     const metaInvocationId =
       span.invocationId ?? (typeof span.meta?.['invocationId'] === 'string' ? span.meta['invocationId'] : undefined);
+    const linkedInv = metaInvocationId ? invocationById.get(metaInvocationId) : undefined;
     const metaCostUsd =
       typeof span.meta?.['costUsd'] === 'number' && Number.isFinite(span.meta['costUsd'])
         ? span.meta['costUsd']
-        : undefined;
+        : linkedInv?.costUsd;
+    const durationMs = span.durationMs ?? linkedInv?.durationMs;
     let subtitle = span.taskId ? `${span.taskId} · ${span.kind}` : span.kind;
     if (span.kind === 'stage4-wave') {
       const count = typeof span.meta?.['clusterCount'] === 'number' ? span.meta['clusterCount'] : undefined;
@@ -992,7 +1004,7 @@ function buildChronologicalTrace(params: {
       ...(span.parentSpanId !== undefined ? { parentSpanId: span.parentSpanId } : {}),
       timestamp: span.startedAt,
       ...(span.endedAt !== undefined ? { endedAt: span.endedAt } : {}),
-      ...(span.durationMs !== undefined ? { durationMs: span.durationMs } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
       status: span.status,
       title: span.label ?? span.kind,
       subtitle,

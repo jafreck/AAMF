@@ -812,7 +812,7 @@ describe('observability/run-state-projector', () => {
     expect(byName.get('final')?.activeLine).toBe(false);
   });
 
-  it('prevents synthetic spine:/integrate: tasks from polluting ProgressReporter tasksTotal while tracking activeWorkers', () => {
+  it('prevents synthetic spine:/integrate: tasks from polluting ProgressReporter tasksTotal while keeping activeWorkers driven by setActiveWorkers', () => {
     const reporter = new ProgressReporter({
       projectName: 'wide-proj',
       runId: 'run-wide-1',
@@ -823,29 +823,37 @@ describe('observability/run-state-projector', () => {
     reporter.onTaskStarted('spine:app', 'app');
     let snap = reporter.getSnapshot();
     expect(snap.tasksTotal).toBe(3);
-    expect(snap.activeWorkers).toBe(1);
+    expect(snap.activeWorkers).toBe(0);
+    expect(snap.lifecycleTasks?.['spine:app']).toBe('running');
     expect(snap.units.find((u) => u.unitId === 'app')?.status).toBe('in-progress');
     expect(snap.tasks.some((t) => t.taskId === 'spine:app')).toBe(false);
 
+    reporter.setActiveWorkers(1);
+    expect(reporter.getSnapshot().activeWorkers).toBe(1);
+
     reporter.onTaskCompleted('spine:app', 'app');
+    reporter.setActiveWorkers(0);
     snap = reporter.getSnapshot();
     expect(snap.tasksTotal).toBe(3);
+    expect(snap.lifecycleTasks?.['spine:app']).toBe('integrated');
     expect(snap.activeWorkers).toBe(0);
 
     reporter.onTaskStarted('integrate:app', 'app');
-    expect(reporter.getSnapshot().activeWorkers).toBe(1);
+    expect(reporter.getSnapshot().lifecycleTasks?.['integrate:app']).toBe('running');
     reporter.onTaskFailed('integrate:app', 'app', 'seam mismatch');
     snap = reporter.getSnapshot();
     expect(snap.tasksTotal).toBe(3);
     expect(snap.tasksFailed).toBe(0);
-    expect(snap.activeWorkers).toBe(0);
+    expect(snap.lifecycleTasks?.['integrate:app']).toBe('failed');
     expect(snap.tasks.some((t) => t.taskId === 'integrate:app')).toBe(false);
 
-    // setRunStatus clears running lifecycle tasks cleanly too
+    // setRunStatus clears activeWorkers and running lifecycle tasks cleanly too
     reporter.onTaskStarted('spine:core', 'core');
-    expect(reporter.getSnapshot().activeWorkers).toBe(1);
+    reporter.setActiveWorkers(2);
+    expect(reporter.getSnapshot().activeWorkers).toBe(2);
     reporter.setRunStatus('stopped', 'halted');
     expect(reporter.getSnapshot().activeWorkers).toBe(0);
+    expect(reporter.getSnapshot().lifecycleTasks?.['spine:core']).toBe('pending');
   });
 
   it('handles progress.json-only stateDir without run.db and empty timeline/history fallbacks', async () => {
@@ -925,6 +933,7 @@ describe('observability/run-state-projector', () => {
         ledger.upsertUnit(0, { unitId: uid, targetPath: `crates/${uid}`, status: 'in-progress' });
       }
       ledger.upsertTask(0, { taskId: 'impl-t1', unitId: 'u-impl', ownedPaths: [], dependsOn: [], status: 'pending' });
+      ledger.upsertTask(0, { taskId: 'local-gate-t2', unitId: 'u-impl', ownedPaths: [], dependsOn: [], status: 'pending' });
       ledger.startSpan({ sessionId: 'ses-p', generation: 0, stage: 3, kind: 'unit-wip-health', unitId: 'u-wip', startedAt: '2026-12-14T12:01:00.000Z' });
       ledger.startSpan({ sessionId: 'ses-p', generation: 0, stage: 3, kind: 'unit-gate-det', unitId: 'u-det', startedAt: '2026-12-14T12:01:00.000Z' });
       ledger.startSpan({ sessionId: 'ses-p', generation: 0, stage: 3, kind: 'unit-publish', unitId: 'u-pub', startedAt: '2026-12-14T12:01:00.000Z' });
@@ -974,6 +983,31 @@ describe('observability/run-state-projector', () => {
     expect(snap!.unitTelemetry?.['u-spine']?.activePhase).toBe('Spine');
     expect(snap!.unitTelemetry?.['u-int']?.activePhase).toBe('Integrate');
     expect(snap!.unitTelemetry?.['u-impl']?.activePhase).toBe('Implementing 1');
+    // Deterministic/container spans (u-wip, u-det, u-pub, u-api) must NOT inflate activeAgents or activeWorkers
+    expect(snap!.activeWorkers).toBe(3);
+    expect(snap!.activeAgents?.map((a) => a.id).sort()).toEqual(['a-impl', 'a-int', 'a-spine']);
+
+    // Running tasks in progress.json without live .meta.json (e.g. verifying locally) must NOT fabricate activeAgents
+    await writeJson(join(dir, 'progress.json'), {
+      ...createWaitingSnapshot('phases-proj', () => Date.parse('2026-12-14T12:01:30.000Z')),
+      runId: 'run-phases',
+      runStatus: 'running',
+      currentStage: 3,
+      activeWorkers: 3,
+      tasks: [
+        { taskId: 'impl-t1', unitId: 'u-impl', name: 'Impl T1', dependsOn: [], status: 'running' },
+        { taskId: 'local-gate-t2', unitId: 'u-impl', name: 'Local Gate T2', dependsOn: [], status: 'running' },
+      ],
+    });
+    const snapWithLocalGateTask = await projectRunState(dir, {
+      fallbackProjectName: 'phases-proj',
+      hostname: 'ph-host',
+      isPidAlive: (pid) => pid === 77777,
+      now: () => Date.parse('2026-12-14T12:02:00.000Z'),
+    });
+    expect(snapWithLocalGateTask!.activeWorkers).toBe(3);
+    expect(snapWithLocalGateTask!.activeAgents?.map((a) => a.id).sort()).toEqual(['a-impl', 'a-int', 'a-spine']);
+    expect(snapWithLocalGateTask!.tasksRunning).toBe(2);
 
     // ProgressReporter.hydrateFromLedger preserves wipCompleted and skips synthetic spine: tasks
     const wipDir = await makeTempDir('wip-fallback');
@@ -1711,6 +1745,24 @@ describe('observability/run-state-projector', () => {
         endedAt: '2026-12-14T18:01:43.000Z',
         meta: { invocationId: 'inv-gamma', costUsd: 0.25, workerStatus: 'candidate' },
       });
+      ledger.recordInvocation({
+        id: 'inv-gamma',
+        generation: 0,
+        stage: 4,
+        role: 'resolver',
+        model: 'sonnet',
+        attempt: 1,
+        inputTokens: 1000,
+        cachedTokens: 500,
+        outputTokens: 200,
+        costUsd: 0.25,
+        durationMs: 40_000,
+        transportRetries: 0,
+        status: 'ok',
+        sessionId: 'ses-wave',
+        startedAt: '2026-12-14T18:01:03.000Z',
+        createdAt: '2026-12-14T18:01:43.000Z',
+      });
       const mergeSpan = ledger.startSpan({
         sessionId: 'ses-wave',
         generation: 0,
@@ -1724,6 +1776,16 @@ describe('observability/run-state-projector', () => {
         status: 'ok',
         endedAt: '2026-12-14T18:01:55.000Z',
         meta: { promotedCount: 2, skippedCount: 1 },
+      });
+      // Deterministic running merge span must NOT be emitted as an LLM activeAgent
+      ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-merge',
+        parentSpanId: waveId,
+        label: 'Live deterministic merge check',
+        startedAt: '2026-12-14T18:01:58.000Z',
       });
     } finally {
       ledger.close();
@@ -1750,7 +1812,8 @@ describe('observability/run-state-projector', () => {
       now: () => Date.parse('2026-12-14T18:02:00.000Z'),
     });
     expect(snap).toBeDefined();
-    // 1 live .meta.json matched to Cluster 1 + 1 live leaf span for Cluster 2 (stage4-wave container NOT emitted as an agent!)
+    // 1 live .meta.json matched to Cluster 1 + 1 live leaf span for Cluster 2
+    // (stage4-wave container and deterministic stage4-wave-merge are NOT emitted as LLM activeAgents!)
     expect(snap!.activeWorkers).toBe(2);
     expect(snap!.activeAgents!.map((a) => a.label)).toEqual([
       'Cluster 1/3: alpha',
@@ -1768,13 +1831,99 @@ describe('observability/run-state-projector', () => {
     });
     const waveTrace = stage4Detail.trace.find((t) => t.id === waveId);
     expect(waveTrace?.subtitle).toBe('stage4-wave · 3 clusters');
+    // No duplicate INV row alongside stage4-wave-worker SPAN for inv-gamma
+    const gammaRows = stage4Detail.trace.filter((t) => t.invocationId === 'inv-gamma' || t.id === 'inv-gamma');
+    expect(gammaRows).toHaveLength(1);
+    expect(gammaRows[0]?.kind).toBe('span');
     const childTraces = stage4Detail.trace.filter((t) => t.parentSpanId === waveId);
-    expect(childTraces).toHaveLength(4); // 3 worker children + 1 merge child
+    expect(childTraces).toHaveLength(5); // 3 worker children + 2 merge children
     expect(childTraces.find((t) => t.title.includes('gamma'))).toMatchObject({
       invocationId: 'inv-gamma',
       costUsd: 0.25,
       subtitle: 'gamma · 2 items · candidate',
     });
     expect(childTraces.find((t) => t.title.includes('3-way merge'))?.subtitle).toBe('2 promoted · 1 deferred');
+  });
+
+  it('preserves activePhase for live spine/integrate/task spans during local verification without inflating activeAgents', async () => {
+    const dir = await makeTempDir('span-local-verify-phases');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'run-v', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running', generation: 0 });
+      ledger.startSession({ sessionId: 'ses-v', generation: 0, pid: 88888, hostname: 'v-host', command: 'run', startedAt: '2026-12-14T12:00:00.000Z' });
+      for (const uid of ['u-sp', 'u-in', 'u-tk']) {
+        ledger.upsertUnit(0, { unitId: uid, targetPath: `crates/${uid}`, status: 'in-progress' });
+      }
+      ledger.startSpan({ sessionId: 'ses-v', generation: 0, stage: 3, kind: 'spine', unitId: 'u-sp', taskId: 'spine:u-sp', startedAt: '2026-12-14T12:01:00.000Z' });
+      ledger.startSpan({ sessionId: 'ses-v', generation: 0, stage: 3, kind: 'integrate', unitId: 'u-in', taskId: 'integrate:u-in', startedAt: '2026-12-14T12:01:00.000Z' });
+      ledger.startSpan({ sessionId: 'ses-v', generation: 0, stage: 3, kind: 'task', unitId: 'u-tk', taskId: 'u-tk-t1', startedAt: '2026-12-14T12:01:00.000Z' });
+    } finally {
+      ledger.close();
+    }
+    await writeJson(join(dir, 'run.lock'), {
+      version: 1, projectName: 'v-proj', runId: 'run-v', pid: 88888, hostname: 'v-host', acquiredAt: '2026-12-14T12:00:00.000Z',
+    });
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'v-proj',
+      hostname: 'v-host',
+      isPidAlive: (pid) => pid === 88888,
+      now: () => Date.parse('2026-12-14T12:02:00.000Z'),
+    });
+    expect(snap!.activeWorkers).toBe(0);
+    expect(snap!.activeAgents).toEqual([]);
+    expect(snap!.unitTelemetry?.['u-sp']?.activePhase).toBe('Spine');
+    expect(snap!.unitTelemetry?.['u-in']?.activePhase).toBe('Integrate');
+    expect(snap!.unitTelemetry?.['u-tk']?.activePhase).toBe('Verifying 1');
+  });
+
+  it('serializes ProgressReporter progress.json writes and preserves cached stage4 across writeJsonSnapshot', async () => {
+    const dir = await makeTempDir('progress-json-ordering');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'run-ord', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running', generation: 0 });
+      ledger.recordGateResult(0, {
+        id: 'g-s4',
+        scopeKind: 'final',
+        scopeId: 'verified',
+        gateName: 'verified-build',
+        passed: true,
+        treeOid: 'b'.repeat(40),
+        durationMs: 120,
+        findings: [],
+        createdAt: '2026-12-14T12:01:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const reporter = new ProgressReporter({ projectName: 'ord-proj', runId: 'run-ord', maxWorkers: 4 });
+    reporter.setStage(4, 'Stage 4: Finalize & Certify');
+    reporter.setActiveWorkers(2);
+
+    // Overlap a full writeSnapshot (which reconciles Stage 4 + renders HTML) with rapid activeWorkers transitions
+    const fullWrite = reporter.writeSnapshot(dir);
+    reporter.setActiveWorkers(1);
+    const jsonWrite1 = reporter.writeJsonSnapshot(dir);
+    reporter.setActiveWorkers(0);
+    const jsonWrite2 = reporter.writeJsonSnapshot(dir);
+    await Promise.all([fullWrite, jsonWrite1, jsonWrite2]);
+
+    const { readJson } = await import('../../src/util/fs.js');
+    const persisted = await readJson<{ activeWorkers: number; stage4?: { rounds: readonly unknown[] } }>(join(dir, 'progress.json'));
+    expect(persisted.activeWorkers).toBe(0);
+    expect(persisted.stage4?.rounds).toHaveLength(1);
+
+    // Subsequent writeJsonSnapshot still preserves cached stage4, and rewinding stage < 4 clears it
+    reporter.setActiveWorkers(1);
+    await reporter.writeJsonSnapshot(dir);
+    const persistedAgain = await readJson<{ activeWorkers: number; stage4?: { rounds: readonly unknown[] } }>(join(dir, 'progress.json'));
+    expect(persistedAgain.activeWorkers).toBe(1);
+    expect(persistedAgain.stage4?.rounds).toHaveLength(1);
+
+    reporter.setStage(3, 'Stage 3');
+    await reporter.writeJsonSnapshot(dir);
+    const rewound = await readJson<{ stage4?: unknown }>(join(dir, 'progress.json'));
+    expect(rewound.stage4).toBeUndefined();
   });
 });

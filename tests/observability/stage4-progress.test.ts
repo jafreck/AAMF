@@ -2120,8 +2120,9 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(html).toContain('Wave · 3 clusters · 2 running');
     expect(html).toContain('Wave · 3 clusters · 1/3 merged');
     expect(html).not.toContain('3 attempts');
-    expect(html).toContain('data-collapse-key="s4-wave:r2" open');
-    expect(html).toContain('data-collapse-key="s4-wave:r1"');
+    expect(html).toContain('data-details-key="s4-wave:r2" open');
+    expect(html).toContain('data-details-key="s4-wave:r1"');
+    expect(html).not.toContain('data-collapse-key');
     expect(html).toContain('wave-pill-merged');
     expect(html).toContain('wave-pill-conflicted');
     expect(html).toContain('wave-pill-regressed');
@@ -2169,5 +2170,144 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(fbHtml).toContain('3 workers running');
     expect(fbHtml).toContain('Worker 1');
     expect(fbHtml).toContain('Worker 3');
+
+    // Legacy pre-PR #431 Stage4ProgressView without activeInvocations never throws in SSR
+    const legacyS4 = { ...s4, activeInvocations: undefined } as unknown as Stage4ProgressView;
+    const legacyHtml = await renderMigrationVisualizerHtml({ ...reconciled, stage4: legacyS4 });
+    expect(legacyHtml).toContain('Stage 4: Finalize &amp; Certify');
+  });
+
+  it('rejects crashed prior-session running wave/merge spans after Session 2 resumes and maps abandoned spans to failed when dead', async () => {
+    const dir = await makeTempDir('stage4-wave-crashed-session');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-s4-crash',
+        planHash: 'c'.repeat(64),
+        activeCommit: tree1,
+        status: 'running',
+        generation: 0,
+      });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T10:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'r1 fail' }],
+      });
+      // Session 1 crashed mid-wave with running wave, worker, and merge spans
+      const s1WaveId = ledger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave',
+        label: 'Stage 4 parallel wave round 1 (2 clusters)',
+        startedAt: '2026-12-14T10:01:00.000Z',
+        meta: { attempt: 1, clusterCount: 2, verifiedTree: tree1 },
+      });
+      ledger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-worker',
+        parentSpanId: s1WaveId,
+        label: 'Cluster 1/2: alpha',
+        startedAt: '2026-12-14T10:01:01.000Z',
+        meta: { clusterId: 'cluster-1', clusterIndex: 0, label: 'alpha', families: ['alpha'], itemCount: 3 },
+      });
+      const doneW2 = ledger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-worker',
+        parentSpanId: s1WaveId,
+        label: 'Cluster 2/2: beta',
+        startedAt: '2026-12-14T10:01:02.000Z',
+        meta: { clusterId: 'cluster-2', clusterIndex: 1, label: 'beta', families: ['beta'], itemCount: 2 },
+      });
+      ledger.endSpan(doneW2, {
+        status: 'ok',
+        endedAt: '2026-12-14T10:01:30.000Z',
+        meta: { workerStatus: 'no-edits', durationMs: 28_000 },
+      });
+      ledger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-merge',
+        parentSpanId: s1WaveId,
+        label: 'Serialized 3-way merge & verification',
+        startedAt: '2026-12-14T10:01:35.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // 1. Resumed Session 2 (activeSessionId = 'ses-2'): Session 1's running wave/worker/merge spans must NOT stay live
+    const resumed = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      activeSessionId: 'ses-2',
+      lockAcquiredAt: '2026-12-14T11:00:00.000Z',
+      now: () => Date.parse('2026-12-14T11:05:00.000Z'),
+    });
+    expect(resumed).toBeDefined();
+    expect(resumed!.rounds[0]?.wave).toMatchObject({
+      clusterCount: 2,
+      runningCount: 0,
+      mergeStatus: 'failed',
+    });
+    expect(resumed!.rounds[0]?.wave?.workers.map((w) => w.status)).toEqual(['failed', 'no-edits']);
+    // Crashed Session-1 merge span must NOT suppress Session-2's active resolver heuristic
+    expect(resumed!.activeInvocations).toHaveLength(1);
+    expect(resumed!.activeInvocations[0]?.role).toBe('resolver');
+
+    // 2. Same pre-lock rejection when activeSessionId is absent (relying on lockAcquiredAt)
+    const resumedByLock = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      lockAcquiredAt: '2026-12-14T11:00:00.000Z',
+      now: () => Date.parse('2026-12-14T11:05:00.000Z'),
+    });
+    expect(resumedByLock!.rounds[0]?.wave).toMatchObject({
+      runningCount: 0,
+      mergeStatus: 'failed',
+    });
+    expect(resumedByLock!.rounds[0]?.wave?.workers.map((w) => w.status)).toEqual(['failed', 'no-edits']);
+
+    // 3. Inspected while dead (runStatus === 'failed'): abandoned running spans map to 'failed', never 'completed' or 'merging'
+    const dead = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(dead!.rounds[0]?.wave).toMatchObject({
+      clusterCount: 2,
+      runningCount: 0,
+      mergeStatus: 'failed',
+    });
+    expect(dead!.rounds[0]?.wave?.workers.map((w) => w.status)).toEqual(['failed', 'no-edits']);
+
+    const deadHtml = await renderMigrationVisualizerHtml({
+      ...createWaitingSnapshot('dead-wave-proj'),
+      runId: 'run-s4-crash',
+      runStatus: 'failed',
+      currentStage: 4,
+      stage4: dead!,
+    });
+    const deadMarkup = deadHtml.split('<script>')[0] ?? '';
+    expect(deadMarkup).toContain('Wave · 2 clusters · interrupted');
+    expect(deadMarkup).toContain('3-way merge did not complete');
+    expect(deadMarkup).not.toContain('id="stage4-fanout-panel"');
   });
 });

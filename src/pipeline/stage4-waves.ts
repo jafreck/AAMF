@@ -1219,7 +1219,7 @@ export async function runStage4ParallelWave(
   const candidates = workerOutcomes
     .filter((o): o is Extract<WaveWorkerOutcome, { status: 'candidate' }> => o.status === 'candidate')
     .sort((a, b) => a.cluster.clusterIndex - b.cluster.clusterIndex);
-  const noEditCount = workerOutcomes.filter((o) => o.status === 'no-edits').length;
+  let noEditCount = workerOutcomes.filter((o) => o.status === 'no-edits').length;
   const failedCount = workerOutcomes.filter((o) => o.status === 'failed').length;
 
   // 3. Serialized 3-way merge & fast warm deterministic regression gate
@@ -1323,6 +1323,7 @@ export async function runStage4ParallelWave(
                 continue;
               }
               if (mergeRes.treeOid === mergedTree) {
+                noEditCount += 1;
                 outcomeByCluster.set(candidate.cluster.clusterIndex, {
                   clusterId: candidate.cluster.clusterId,
                   clusterIndex: candidate.cluster.clusterIndex,

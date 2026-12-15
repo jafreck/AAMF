@@ -346,9 +346,85 @@ function renderStage4WorkerDurationHtml(worker: Stage4WaveWorkerSummary, refMs: 
   return parts.length > 0 ? `<span>${escapeHtml(parts.join(' · '))}</span>` : '';
 }
 
+function normalizeActiveInvocationsAsWave(activeInvs: readonly Stage4InvocationSummary[]): Stage4WaveSummary {
+  return {
+    clusterCount: activeInvs.length,
+    runningCount: activeInvs.length,
+    promotedCount: 0,
+    skippedCount: 0,
+    mergeStatus: 'pending',
+    workers: activeInvs.map((inv, idx) => ({
+      clusterId: `worker-${idx + 1}`,
+      clusterIndex: idx,
+      label: `${inv.role} #${inv.attempt}`,
+      families: [],
+      itemCount: 0,
+      targetUnits: [],
+      status: 'running',
+      ...(inv.id !== undefined ? { invocationId: inv.id } : {}),
+      ...(inv.model !== undefined ? { model: inv.model } : {}),
+      ...(inv.startedAt !== undefined ? { startedAt: inv.startedAt } : {}),
+    })),
+  };
+}
+
+function renderStage4FanoutPanelHtml(
+  wave: Stage4WaveSummary,
+  roundNumber: number | undefined,
+  refMs: number,
+): string {
+  const runningText =
+    wave.runningCount > 0
+      ? `${wave.runningCount} worker${wave.runningCount === 1 ? '' : 's'} running`
+      : `All ${wave.clusterCount} workers finished`;
+  const mergeText =
+    wave.mergeStatus === 'merging'
+      ? 'Merge: merging & verifying…'
+      : wave.mergeStatus === 'completed'
+        ? `Merge: ${wave.promotedCount} promoted · ${wave.skippedCount} deferred`
+        : wave.mergeStatus === 'failed'
+          ? 'Merge: interrupted'
+          : 'Merge: pending';
+  const cardsHtml = wave.workers
+    .map((w) => {
+      const durHtml = renderStage4WorkerDurationHtml(w, refMs);
+      const modelHtml = w.model ? `<span class="stage4-model-pill" title="${escapeHtml(w.model)}">${escapeHtml(w.model)}</span>` : '';
+      const outBtn = w.invocationId
+        ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(w.invocationId)}">Inspect →</button>`
+        : '';
+      const chipsHtml = w.families.length > 0 || w.itemCount > 0
+        ? renderStage4FamilyChipsHtml(w.families, w.itemCount)
+        : '';
+      return (
+        `<div class="stage4-worker-card worker-${escapeHtml(w.status)}">`
+        + '<div class="stage4-worker-top">'
+        + `<span class="stage4-worker-label" title="${escapeHtml(w.label)}"><span class="stage4-worker-idx">W${w.clusterIndex + 1}</span>${escapeHtml(w.label)}</span>`
+        + renderStage4WavePillHtml(w.status)
+        + '</div>'
+        + chipsHtml
+        + `<div class="stage4-worker-foot"><span>${modelHtml}${modelHtml && durHtml ? ' ' : ''}${durHtml}</span>${outBtn}</div>`
+        + '</div>'
+      );
+    })
+    .join('');
+
+  return (
+    '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
+    + '<div class="stage4-fanout-head">'
+    + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
+    + '<div class="stage4-fanout-pills">'
+    + `<span class="pill pill-mono">${escapeHtml(runningText)}</span>`
+    + `<span class="pill pill-mono">${escapeHtml(mergeText)}</span>`
+    + (roundNumber !== undefined ? `<span class="card-meta">Round #${roundNumber} · ${wave.clusterCount} clusters</span>` : '')
+    + '</div></div>'
+    + `<div class="stage4-fanout-grid">${cardsHtml}</div>`
+    + '</div>'
+  );
+}
+
 function renderStage4ActiveBannerHtml(s4: Stage4ProgressView, refMs: number): string {
   const activeInvs: readonly Stage4InvocationSummary[] =
-    s4.activeInvocations.length > 0
+    Array.isArray(s4.activeInvocations) && s4.activeInvocations.length > 0
       ? s4.activeInvocations
       : s4.activeInvocation
         ? [s4.activeInvocation]
@@ -360,84 +436,11 @@ function renderStage4ActiveBannerHtml(s4: Stage4ProgressView, refMs: number): st
   );
 
   if (isActiveWave && latestWave) {
-    const runningText =
-      latestWave.runningCount > 0
-        ? `${latestWave.runningCount} worker${latestWave.runningCount === 1 ? '' : 's'} running`
-        : `All ${latestWave.clusterCount} workers finished`;
-    const mergeText =
-      latestWave.mergeStatus === 'merging'
-        ? 'Merge: merging & verifying…'
-        : latestWave.mergeStatus === 'completed'
-          ? `Merge: ${latestWave.promotedCount} promoted · ${latestWave.skippedCount} deferred`
-          : 'Merge: pending';
-    const cardsHtml = latestWave.workers
-      .map((w) => {
-        const durHtml = renderStage4WorkerDurationHtml(w, refMs);
-        const modelHtml = w.model ? `<span class="stage4-model-pill" title="${escapeHtml(w.model)}">${escapeHtml(w.model)}</span>` : '';
-        const outBtn = w.invocationId
-          ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(w.invocationId)}">Inspect →</button>`
-          : '';
-        return (
-          `<div class="stage4-worker-card worker-${escapeHtml(w.status)}">`
-          + '<div class="stage4-worker-top">'
-          + `<span class="stage4-worker-label" title="${escapeHtml(w.label)}"><span class="stage4-worker-idx">W${w.clusterIndex + 1}</span>${escapeHtml(w.label)}</span>`
-          + renderStage4WavePillHtml(w.status)
-          + '</div>'
-          + renderStage4FamilyChipsHtml(w.families, w.itemCount)
-          + `<div class="stage4-worker-foot"><span>${modelHtml}${modelHtml && durHtml ? ' ' : ''}${durHtml}</span>${outBtn}</div>`
-          + '</div>'
-        );
-      })
-      .join('');
-
-    return (
-      '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
-      + '<div class="stage4-fanout-head">'
-      + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
-      + '<div class="stage4-fanout-pills">'
-      + `<span class="pill pill-mono">${escapeHtml(runningText)}</span>`
-      + `<span class="pill pill-mono">${escapeHtml(mergeText)}</span>`
-      + (latestRound ? `<span class="card-meta">Round #${latestRound.round} · ${latestWave.clusterCount} clusters</span>` : '')
-      + '</div></div>'
-      + `<div class="stage4-fanout-grid">${cardsHtml}</div>`
-      + '</div>'
-    );
+    return renderStage4FanoutPanelHtml(latestWave, latestRound?.round, refMs);
   }
 
   if (activeInvs.length > 1) {
-    const cardsHtml = activeInvs
-      .map((inv, idx) => {
-        const startMs = inv.startedAt ? Date.parse(inv.startedAt) : Number.NaN;
-        const durHtml = inv.startedAt
-          ? `<span data-live-started-at="${escapeHtml(inv.startedAt)}">${escapeHtml(formatDuration(Number.isFinite(startMs) && Number.isFinite(refMs) ? Math.max(0, refMs - startMs) : 0))}</span>`
-          : '';
-        const modelHtml = inv.model ? `<span class="stage4-model-pill" title="${escapeHtml(inv.model)}">${escapeHtml(inv.model)}</span>` : '';
-        const outBtn = inv.id
-          ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(inv.id)}">Inspect →</button>`
-          : '';
-        return (
-          '<div class="stage4-worker-card worker-running">'
-          + '<div class="stage4-worker-top">'
-          + `<span class="stage4-worker-label"><span class="stage4-worker-idx">W${idx + 1}</span>${escapeHtml(inv.role)} #${inv.attempt}</span>`
-          + renderStage4WavePillHtml('running')
-          + '</div>'
-          + `<div class="stage4-worker-foot"><span>${modelHtml}${modelHtml && durHtml ? ' ' : ''}${durHtml}</span>${outBtn}</div>`
-          + '</div>'
-        );
-      })
-      .join('');
-
-    return (
-      '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
-      + '<div class="stage4-fanout-head">'
-      + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
-      + '<div class="stage4-fanout-pills">'
-      + `<span class="pill pill-mono">${activeInvs.length} workers running</span>`
-      + '<span class="pill pill-mono">Merge: pending</span>'
-      + '</div></div>'
-      + `<div class="stage4-fanout-grid">${cardsHtml}</div>`
-      + '</div>'
-    );
+    return renderStage4FanoutPanelHtml(normalizeActiveInvocationsAsWave(activeInvs), undefined, refMs);
   }
 
   if (activeInvs.length === 1) {
@@ -496,21 +499,23 @@ function renderStage4WaveDetailsRowHtml(r: Stage4RoundView, wave: Stage4WaveSumm
 
   const noEditCount = wave.workers.filter((w) => w.status === 'no-edits').length;
   const failedCount = wave.workers.filter((w) => w.status === 'failed').length;
+  const extra: string[] = [];
+  if (noEditCount > 0) extra.push(`${noEditCount} no edits`);
+  if (failedCount > 0) extra.push(`${failedCount} failed`);
   let mergeText: string;
   if (wave.mergeStatus === 'merging') {
     mergeText = '<span class="live-dot"></span> Merging &amp; verifying…';
   } else if (wave.mergeStatus === 'pending') {
     mergeText = `Pending 3-way merge (${wave.runningCount} worker${wave.runningCount === 1 ? '' : 's'} running)`;
+  } else if (wave.mergeStatus === 'failed') {
+    mergeText = `3-way merge did not complete${extra.length > 0 ? ` · ${extra.join(' · ')}` : ''}`;
   } else {
-    const extra: string[] = [];
-    if (noEditCount > 0) extra.push(`${noEditCount} no edits`);
-    if (failedCount > 0) extra.push(`${failedCount} failed`);
     mergeText = `3-way merge: ${wave.promotedCount} promoted · ${wave.skippedCount} deferred${extra.length > 0 ? ` · ${extra.join(' · ')}` : ''}`;
   }
 
   return (
     '<tr class="stage4-wave-detail-row"><td colspan="6">'
-    + `<details class="stage4-wave-details collapsible-section" data-collapse-key="s4-wave:r${r.round}"${isActiveWave ? ' open' : ''}>`
+    + `<details class="stage4-wave-details collapsible-section" data-details-key="s4-wave:r${r.round}"${isActiveWave ? ' open' : ''}>`
     + `<summary>Fan-Out / Fan-In · ${wave.clusterCount} cluster lanes → 3-way merge</summary>`
     + `<div class="stage4-wave-lanes">${lanesHtml}</div>`
     + `<div class="stage4-wave-merge-bar${wave.mergeStatus === 'merging' ? ' merge-active' : ''}">`
@@ -592,7 +597,9 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
             ? `${w.runningCount} running`
             : w.mergeStatus === 'merging'
               ? 'merging…'
-              : `${w.promotedCount}/${w.clusterCount} merged`;
+              : w.mergeStatus === 'failed'
+                ? 'interrupted'
+                : `${w.promotedCount}/${w.clusterCount} merged`;
         const dotsHtml = w.workers
           .map((worker) => {
             const m = STAGE4_WAVE_OUTCOME_META[worker.status] ?? STAGE4_WAVE_OUTCOME_META.completed;
@@ -607,7 +614,9 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
             ? '<span>Serialized 3-way merge &amp; verification…</span>'
             : w.runningCount > 0
               ? `<span>Parallel fan-out active (${w.runningCount}/${w.clusterCount} workers running)</span>`
-              : `<span class="muted">3-way merge: ${w.promotedCount} promoted · ${w.skippedCount} deferred</span>`;
+              : w.mergeStatus === 'failed'
+                ? '<span class="muted">Wave interrupted before 3-way merge completed</span>'
+                : `<span class="muted">3-way merge: ${w.promotedCount} promoted · ${w.skippedCount} deferred</span>`;
         waveDetailRowHtml = renderStage4WaveDetailsRowHtml(r, w, isActiveWave, refMs);
       } else if (r.resolver) {
         const rv = r.resolver;

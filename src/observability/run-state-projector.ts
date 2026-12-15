@@ -107,7 +107,20 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'stage4-polish': 'Idiomatic Polish',
 });
 
-const CONTAINER_SPAN_KINDS = new Set(['stage', 'unit', 'stage4-round', 'stage4-wave']);
+/** Span kinds that wrap a single LLM agent invocation (excluding container, task, and deterministic spans). */
+const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
+  'stage1-architect': 'architect',
+  'stage1-refine': 'architect',
+  'stage2-scaffold': 'scaffolder',
+  'unit-audit-shard': 'auditor',
+  'unit-resolver': 'resolver',
+  'stage4-audit': 'auditor',
+  'stage4-resolver': 'resolver',
+  'stage4-wave-worker': 'resolver',
+  'stage4-e2e': 'e2e-tester',
+  'stage4-docs': 'doc-writer',
+  'stage4-polish': 'refactorer',
+});
 
 export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly fallbackProjectName?: string;
@@ -857,12 +870,12 @@ async function projectActiveAgents(params: {
     });
   }
 
-  // Add live leaf `activity_spans` not already represented by a dispatch.
+  // 2. Add live single-agent `activity_spans` not already represented by a dispatch or `.meta.json`
   for (const span of liveSpans) {
-    if (CONTAINER_SPAN_KINDS.has(span.kind)) continue;
+    const role = AGENT_SPAN_ROLES[span.kind];
+    if (!role) continue;
     if (span.invocationId && byKey.has(span.invocationId)) continue;
     if (claimedWaveSpanIds.has(span.spanId)) continue;
-    const role = inferRoleFromSpanKind(span.kind);
     const alreadyCovered =
       span.kind !== 'stage4-wave-worker'
       && [...byKey.values()].some(
@@ -899,17 +912,6 @@ async function projectActiveAgents(params: {
     (a, b) => a.stage - b.stage || a.startedAt.localeCompare(b.startedAt) || a.label.localeCompare(b.label),
   );
   return { activeAgents, liveSpans };
-}
-
-function inferRoleFromSpanKind(kind: string): string {
-  if (kind === 'stage1-architect' || kind === 'stage1-refine') return 'architect';
-  if (kind === 'stage2-scaffold') return 'scaffolder';
-  if (kind === 'unit-audit-shard' || kind === 'unit-gate-audit' || kind === 'stage4-audit') return 'auditor';
-  if (kind === 'unit-resolver' || kind === 'stage4-resolver' || kind === 'stage4-wave-worker') return 'resolver';
-  if (kind === 'stage4-wave-merge') return 'wave-merge';
-  if (kind === 'api-evolution') return 'api-evolver';
-  if (kind === 'task') return 'implementer';
-  return kind;
 }
 
 function inferGateStage(gate: GateResultRow): number {
@@ -1481,12 +1483,14 @@ function deriveUnitActivePhase(
   if (hasKind('unit-gate-det')) return 'Unit Gates';
   if (hasKind('unit-publish')) return 'Publishing';
   if (hasKind('api-evolution')) return 'API Evolution';
-  if (liveUnitAgents.some((a) => a.taskId === `spine:${unitId}`)) return 'Spine';
-  if (liveUnitAgents.some((a) => a.taskId === `integrate:${unitId}`)) return 'Integrate';
+  if (hasKind('spine') || liveUnitAgents.some((a) => a.taskId === `spine:${unitId}`)) return 'Spine';
+  if (hasKind('integrate') || liveUnitAgents.some((a) => a.taskId === `integrate:${unitId}`)) return 'Integrate';
   const liveAuditors = liveUnitAgents.filter((a) => a.role === 'auditor');
   if (liveAuditors.length > 0) return `Audit (${liveAuditors.length})`;
   const liveImpls = liveUnitAgents.filter((a) => a.role === 'implementer' || a.taskId !== undefined);
   if (liveImpls.length > 0) return `Implementing ${liveImpls.length}`;
+  const liveTaskSpans = liveUnitSpans.filter((s) => s.kind === 'task');
+  if (liveTaskSpans.length > 0) return `Verifying ${liveTaskSpans.length}`;
   return undefined;
 }
 
@@ -2137,26 +2141,7 @@ async function projectRunStateInternal(
         };
       });
 
-    // Supplement activeAgents with any running task not already covered by a span/meta
-    const activeAgents: ActiveAgentSummary[] = [...rawActiveAgents];
-    if (lock.state === 'active') {
-      const coveredTasks = new Set(activeAgents.map((a) => a.taskId).filter(Boolean));
-      for (const t of tasks) {
-        if (t.status === 'running' && !coveredTasks.has(t.taskId)) {
-          activeAgents.push({
-            stage: 3,
-            role: 'implementer',
-            unitId: t.unitId,
-            taskId: t.taskId,
-            startedAt: progressJson?.updatedAt ?? meta.updatedAt,
-            elapsedMs: Math.max(0, nowMs - Date.parse(progressJson?.updatedAt ?? meta.updatedAt)),
-            label: `implementer · ${t.taskId}`,
-            hasLogFile: false,
-            ...(sessionProj.activeSession !== undefined ? { sessionId: sessionProj.activeSession.sessionId } : {}),
-          });
-        }
-      }
-    }
+    const activeAgents = rawActiveAgents;
 
     const unitTotals = new Map<string, number>();
     const unitCompleted = new Map<string, number>();
@@ -2381,7 +2366,11 @@ async function projectRunStateInternal(
         sessions: sessionProj.sessions,
         activeAgents,
         stages,
-        activeWorkers: lock.state === 'active' ? activeAgents.length : 0,
+        activeWorkers: lock.state === 'active'
+          ? (activeAgents.length > 0
+              ? activeAgents.length
+              : (canTrustProgressRunning ? (progressJson?.activeWorkers ?? 0) : 0))
+          : 0,
         ...(maxWorkers !== undefined ? { maxWorkers } : {}),
         tasksTotal: tasks.length,
         tasksCompleted,
@@ -2507,21 +2496,6 @@ async function projectRunStateInternal(
         checkPidAlive,
       });
       activeAgents.push(...metaAgents);
-      const covered = new Set(activeAgents.map((a) => a.taskId).filter(Boolean));
-      for (const t of tasks) {
-        if (t.status === 'running' && !covered.has(t.taskId)) {
-          activeAgents.push({
-            stage: progressJson.currentStage,
-            role: 'implementer',
-            unitId: t.unitId,
-            taskId: t.taskId,
-            startedAt: progressJson.updatedAt,
-            elapsedMs: Math.max(0, nowMs - (Number.isFinite(progressUpdatedMs) ? progressUpdatedMs : nowMs)),
-            label: `implementer · ${t.taskId}`,
-            hasLogFile: false,
-          });
-        }
-      }
     }
 
     const tasksPublished = tasks.filter((t) => t.status === 'integrated' && !t.wipCompleted).length;
@@ -2572,7 +2546,11 @@ async function projectRunStateInternal(
         sessions: [],
         activeAgents,
         stages,
-        activeWorkers: lock.state === 'active' ? activeAgents.length : 0,
+        activeWorkers: lock.state === 'active'
+          ? (activeAgents.length > 0
+              ? activeAgents.length
+              : (canTrustRunning ? (progressJson.activeWorkers ?? 0) : 0))
+          : 0,
         tasksTotal: tasks.length,
         tasksCompleted,
         tasksPublished,

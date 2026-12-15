@@ -1100,6 +1100,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     });
     termReporter.setPlanSummary(plan);
     termReporter.onTaskStarted('t1', 'core');
+    termReporter.setActiveWorkers(1);
     expect(termReporter.getSnapshot().activeWorkers).toBe(1);
     termReporter.setRunStatus('failed', 'gate error');
     const termSnap = termReporter.getSnapshot();

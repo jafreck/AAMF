@@ -38,6 +38,7 @@ import {
   ApiChangeRequestSchema,
   STAGE3_MAX_DYNAMIC_BYTES,
   type ApiChangeRequest,
+  type AssembledPrompt,
   type DiagnosticPack as PromptDiagnosticPack,
 } from '../agents/index.js';
 import {
@@ -765,6 +766,50 @@ function validateUnitScopedDiffs(
  * + `unitTest`, overlays ONLY the resolver's diffs onto `pureTreeOid` (zero
  * temp-wiring leakage), and fails closed by restoring `pureTreeOid` on error.
  */
+type Stage3WorkerLimit = ReturnType<typeof pLimit>;
+
+function launchUnitResolver(input: {
+  readonly ctx: PipelineContext;
+  readonly unitId: string;
+  readonly generation: number;
+  readonly prompt: AssembledPrompt;
+  readonly worktreePath: string;
+  readonly cacheDir?: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly attempt: number;
+  readonly label: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
+  readonly workerLimit?: Stage3WorkerLimit;
+}) {
+  const run = () =>
+    runWithSpan(
+      input.ctx,
+      {
+        stage: 3,
+        kind: 'unit-resolver',
+        unitId: input.unitId,
+        label: input.label,
+        ...(input.meta ? { meta: input.meta } : {}),
+      },
+      () =>
+        input.ctx.launcher.launch({
+          role: 'resolver',
+          stage: 'stage3',
+          generation: input.generation,
+          prompt: input.prompt,
+          cwd: input.worktreePath,
+          writableDirs: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
+          readOnlyDirs: [input.ctx.spec.source.path],
+          unitId: input.unitId,
+          attempt: input.attempt,
+          mcpServers: input.ctx.getMcpServers(),
+          signal: input.ctx.signal,
+          extraEnv: input.env,
+        }),
+    );
+  return input.workerLimit ? input.workerLimit(run) : run();
+}
+
 async function runBoundedUnitResolver(input: {
   readonly ctx: PipelineContext;
   readonly unit: CompilationUnitSpec;
@@ -780,36 +825,9 @@ async function runBoundedUnitResolver(input: {
   readonly initialCommandOutput: string;
   readonly initialFindings?: readonly GateFinding[];
   readonly requireDiff?: boolean;
+  readonly workerLimit?: Stage3WorkerLimit;
 }): Promise<string> {
-  return runWithSpan(
-    input.ctx,
-    {
-      stage: 3,
-      kind: 'unit-resolver',
-      unitId: input.unit.id,
-      label: `${input.label}: ${input.unit.id}`,
-    },
-    () => runBoundedUnitResolverImpl(input),
-  );
-}
-
-async function runBoundedUnitResolverImpl(input: {
-  readonly ctx: PipelineContext;
-  readonly unit: CompilationUnitSpec;
-  readonly label: string;
-  readonly gatePrefix: string;
-  readonly worktreePath: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly cacheDir?: string;
-  readonly pureTreeOid: string;
-  readonly wiredTreeOid: string;
-  readonly extraSections: Readonly<Record<string, string>>;
-  readonly initialReason: string;
-  readonly initialCommandOutput: string;
-  readonly initialFindings?: readonly GateFinding[];
-  readonly requireDiff?: boolean;
-}): Promise<string> {
-  const { ctx, unit, label, gatePrefix, worktreePath, env, cacheDir, pureTreeOid, wiredTreeOid } = input;
+  const { ctx, unit, label, gatePrefix, worktreePath, env, cacheDir, pureTreeOid, wiredTreeOid, workerLimit } = input;
   const generation = ctx.getGeneration();
   const maxRounds = 2;
   let currentWiredTreeOid = wiredTreeOid;
@@ -829,19 +847,18 @@ async function runBoundedUnitResolverImpl(input: {
         ...(lastFindings && lastFindings.length > 0 ? { findings: lastFindings } : {}),
       },
     });
-    const resolved = await ctx.launcher.launch({
-      role: 'resolver',
-      stage: 'stage3',
+    const resolved = await launchUnitResolver({
+      ctx,
+      unitId: unit.id,
       generation,
       prompt,
-      cwd: worktreePath,
-      writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
-      readOnlyDirs: [ctx.spec.source.path],
-      unitId: unit.id,
+      worktreePath,
+      cacheDir,
+      env,
       attempt: round,
-      mcpServers: ctx.getMcpServers(),
-      signal: ctx.signal,
-      extraEnv: env,
+      label: `${label}: ${unit.id} (round ${round}/${maxRounds})`,
+      meta: { round, phase: gatePrefix },
+      workerLimit,
     });
     if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
       await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
@@ -939,6 +956,7 @@ async function verifyAndRepairWipUnit(input: {
   readonly wiringEntries: readonly UnitWipWiringEntry[];
   readonly wiringOptions?: DeclarativeWiringOptions;
   readonly upstreamChangelogDiff?: string;
+  readonly workerLimit?: Stage3WorkerLimit;
 }): Promise<{ readonly treeOid: string; readonly repaired: boolean }> {
   return runWithSpan(
     input.ctx,
@@ -964,8 +982,9 @@ async function verifyAndRepairWipUnitImpl(input: {
   readonly wiringEntries: readonly UnitWipWiringEntry[];
   readonly wiringOptions?: DeclarativeWiringOptions;
   readonly upstreamChangelogDiff?: string;
+  readonly workerLimit?: Stage3WorkerLimit;
 }): Promise<{ readonly treeOid: string; readonly repaired: boolean }> {
-  const { ctx, unit, mode, integrateDone, worktreePath, env, cacheDir, pureTreeOid, wiringEntries, wiringOptions, upstreamChangelogDiff } = input;
+  const { ctx, unit, mode, integrateDone, worktreePath, env, cacheDir, pureTreeOid, wiringEntries, wiringOptions, upstreamChangelogDiff, workerLimit } = input;
   const generation = ctx.getGeneration();
   const needsTempWiring = mode === 'wide-unit' && !integrateDone;
 
@@ -1035,6 +1054,7 @@ async function verifyAndRepairWipUnitImpl(input: {
     initialReason: initialPack.summary,
     initialCommandOutput: initialPack.commandOutput ?? initialPack.summary,
     initialFindings: initialPack.findings,
+    workerLimit,
   });
   ctx.logger.info(`WIP health repair succeeded for unit "${unit.id}"`);
   return { treeOid: repairedPureTreeOid, repaired: true };
@@ -3280,7 +3300,8 @@ async function runShardedUnitAuditSweep(
     readonly auditedFileBlobs?: Readonly<Record<string, string>>;
     /** Retry individual shards that fail with non-code auditor errors once before finalizing. */
     readonly retryFailedShardsOnce?: boolean;
-  } = {},
+    readonly workerLimit: Stage3WorkerLimit;
+  },
 ): Promise<{
   readonly gateResults: readonly GateResult[];
   readonly inUnitBlockingFindings: readonly GateFinding[];
@@ -3316,7 +3337,8 @@ async function runShardedUnitAuditSweepImpl(
     readonly auditedFileBlobs?: Readonly<Record<string, string>>;
     /** Retry individual shards that fail with non-code auditor errors once before finalizing. */
     readonly retryFailedShardsOnce?: boolean;
-  } = {},
+    readonly workerLimit: Stage3WorkerLimit;
+  },
   auditSpanId?: string,
 ): Promise<{
   readonly gateResults: readonly GateResult[];
@@ -3422,7 +3444,7 @@ async function runShardedUnitAuditSweepImpl(
   }
 
   // Phase 1: Parallel read-only fan-out across shards on the shared pinned worktree.
-  // Concurrency is bounded globally by AgentLauncher's deadlock-free semaphore.
+  // Concurrency is bounded globally by Stage 3's shared workerLimit and AgentLauncher's semaphore.
   const launchShard = async (
     shard: InternalShard,
     shardAttempt: number,
@@ -3491,35 +3513,49 @@ async function runShardedUnitAuditSweepImpl(
       };
     }
 
-    const launched = await runWithSpan(
-      ctx,
-      {
-        stage: 3,
-        kind: 'unit-audit-shard',
-        ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
-        unitId: unit.id,
-        label: `Audit shard ${shard.label}: ${unit.id}`,
-        meta: {
-          shardIndex: shard.shardIndex,
-          totalShards: shard.totalShards,
-          attempt: shardAttempt,
-          retry: isShardRetry,
-        },
-      },
-      () =>
-        ctx.launcher.launch({
-          role: 'auditor',
-          stage: 'stage3',
-          generation,
-          prompt,
-          cwd: worktreePath,
-          readOnlyDirs: [worktreePath, ctx.spec.source.path],
+    const launched = await options.workerLimit(() => {
+      if (ctx.signal?.aborted) {
+        return Promise.resolve(undefined);
+      }
+      return runWithSpan(
+        ctx,
+        {
+          stage: 3,
+          kind: 'unit-audit-shard',
+          ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
           unitId: unit.id,
-          attempt: shardAttempt,
-          mcpServers: ctx.getMcpServers(),
-          signal: ctx.signal,
-        }),
-    );
+          label: `Audit shard ${shard.label}: ${unit.id}`,
+          meta: {
+            shardIndex: shard.shardIndex,
+            totalShards: shard.totalShards,
+            attempt: shardAttempt,
+            retry: isShardRetry,
+          },
+        },
+        () =>
+          ctx.launcher.launch({
+            role: 'auditor',
+            stage: 'stage3',
+            generation,
+            prompt,
+            cwd: worktreePath,
+            readOnlyDirs: [worktreePath, ctx.spec.source.path],
+            unitId: unit.id,
+            attempt: shardAttempt,
+            mcpServers: ctx.getMcpServers(),
+            signal: ctx.signal,
+          }),
+      );
+    });
+    if (!launched) {
+      return {
+        shard,
+        gateName,
+        launched: undefined,
+        abortedError: 'Audit shard cancelled',
+        durationMs: Date.now() - auditStart,
+      };
+    }
 
     return {
       shard,
@@ -3699,8 +3735,9 @@ async function runUnitGateOnBranch(input: {
   readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string) => Promise<void>;
   readonly workspacePackageNames: readonly string[];
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+  readonly workerLimit: Stage3WorkerLimit;
 }): Promise<UnitGateOutcome> {
-  const { ctx, plan, unit, worktreePath, env, cacheDir, workspacePackageNames, auditedFileBlobs } = input;
+  const { ctx, plan, unit, worktreePath, env, cacheDir, workspacePackageNames, auditedFileBlobs, workerLimit } = input;
   const generation = ctx.getGeneration();
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
@@ -3723,16 +3760,18 @@ async function runUnitGateOnBranch(input: {
       }
       return { merged: false, note };
     }
-    const evo = await runWithSpan(
-      ctx,
-      {
-        stage: 3,
-        kind: 'api-evolution',
-        unitId: unit.id,
-        label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
-        meta: { targetUnit: req.targetUnit, attempt, source: sourceLabel },
-      },
-      () => input.apiEvolution.evolve(unit.id, req, attempt),
+    const evo = await workerLimit(() =>
+      runWithSpan(
+        ctx,
+        {
+          stage: 3,
+          kind: 'api-evolution',
+          unitId: unit.id,
+          label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
+          meta: { targetUnit: req.targetUnit, attempt, source: sourceLabel },
+        },
+        () => input.apiEvolution.evolve(unit.id, req, attempt),
+      ),
     );
     unitApiBudget.recordOutcome(evo.merged, unitGateBudgetScope);
     if (evo.merged) {
@@ -3792,31 +3831,19 @@ async function runUnitGateOnBranch(input: {
           findings: pack.findings,
         },
       });
-      const resolved = await runWithSpan(
+      const resolved = await launchUnitResolver({
         ctx,
-        {
-          stage: 3,
-          kind: 'unit-resolver',
-          unitId: unit.id,
-          label: `Unit deterministic resolver: ${unit.id} (attempt ${attempt})`,
-          meta: { attempt, phase: 'deterministic' },
-        },
-        () =>
-          ctx.launcher.launch({
-            role: 'resolver',
-            stage: 'stage3',
-            generation,
-            prompt: resolverPrompt,
-            cwd: worktreePath,
-            writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
-            readOnlyDirs: [ctx.spec.source.path],
-            unitId: unit.id,
-            attempt,
-            mcpServers: ctx.getMcpServers(),
-            signal: ctx.signal,
-            extraEnv: env,
-          }),
-      );
+        unitId: unit.id,
+        generation,
+        prompt: resolverPrompt,
+        worktreePath,
+        cacheDir,
+        env,
+        attempt,
+        label: `Unit deterministic resolver: ${unit.id} (attempt ${attempt})`,
+        meta: { attempt, phase: 'deterministic' },
+        workerLimit,
+      });
 
       if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
         throw new Error(`Unit "${unit.id}" resolver cancelled: ${resolved.error}`);
@@ -3937,6 +3964,7 @@ async function runUnitGateOnBranch(input: {
   const sweep1 = await runShardedUnitAuditSweep(ctx, plan, unit, worktreePath, activeTreeOid, 1, {
     ...(auditedFileBlobs ? { auditedFileBlobs } : {}),
     retryFailedShardsOnce: true,
+    workerLimit,
   });
   recordGateResultsToLedger(ctx, generation, 'unit', unit.id, sweep1.gateResults);
   let latestAuditResults = sweep1.gateResults;
@@ -3990,31 +4018,19 @@ async function runUnitGateOnBranch(input: {
         findings: chunkFindings,
       },
     });
-    const resolved = await runWithSpan(
+    const resolved = await launchUnitResolver({
       ctx,
-      {
-        stage: 3,
-        kind: 'unit-resolver',
-        unitId: unit.id,
-        label: `Unit audit resolver: ${unit.id}${chunkLabel}`,
-        meta: { round, phase: 'audit' },
-      },
-      () =>
-        ctx.launcher.launch({
-          role: 'resolver',
-          stage: 'stage3',
-          generation,
-          prompt: resolverPrompt,
-          cwd: worktreePath,
-          writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
-          readOnlyDirs: [ctx.spec.source.path],
-          unitId: unit.id,
-          attempt: round,
-          mcpServers: ctx.getMcpServers(),
-          signal: ctx.signal,
-          extraEnv: env,
-        }),
-    );
+      unitId: unit.id,
+      generation,
+      prompt: resolverPrompt,
+      worktreePath,
+      cacheDir,
+      env,
+      attempt: round,
+      label: `Unit audit resolver: ${unit.id}${chunkLabel}`,
+      meta: { round, phase: 'audit' },
+      workerLimit,
+    });
 
     if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
       throw new Error(`Unit "${unit.id}" audit resolver cancelled: ${resolved.error}`);
@@ -4176,31 +4192,19 @@ async function runUnitGateOnBranch(input: {
           findings: failPack.findings,
         },
       });
-      const repaired = await runWithSpan(
+      const repaired = await launchUnitResolver({
         ctx,
-        {
-          stage: 3,
-          kind: 'unit-resolver',
-          unitId: unit.id,
-          label: `Unit audit deterministic repair: ${unit.id}${chunkLabel}`,
-          meta: { round, repairAttempt, phase: 'audit-det-repair' },
-        },
-        () =>
-          ctx.launcher.launch({
-            role: 'resolver',
-            stage: 'stage3',
-            generation,
-            prompt: repairPrompt,
-            cwd: worktreePath,
-            writableDirs: [worktreePath, ...(cacheDir ? [cacheDir] : [])],
-            readOnlyDirs: [ctx.spec.source.path],
-            unitId: unit.id,
-            attempt: round + repairAttempt,
-            mcpServers: ctx.getMcpServers(),
-            signal: ctx.signal,
-            extraEnv: env,
-          }),
-      );
+        unitId: unit.id,
+        generation,
+        prompt: repairPrompt,
+        worktreePath,
+        cacheDir,
+        env,
+        attempt: round + repairAttempt,
+        label: `Unit audit deterministic repair: ${unit.id}${chunkLabel}`,
+        meta: { round, repairAttempt, phase: 'audit-det-repair' },
+        workerLimit,
+      });
       if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
         throw new Error(`Unit "${unit.id}" deterministic repair cancelled: ${repaired.error}`);
       }
@@ -4335,6 +4339,7 @@ async function runUnitGateOnBranch(input: {
         activeFindings: remainingFindings,
         resolverChangedFiles: new Set(cumulativeRoundChangedFiles),
         resolverDiffInfo,
+        workerLimit,
       },
     );
     cumulativeRoundChangedFiles.clear();
@@ -4404,6 +4409,7 @@ async function executeUnitBranch(
   safeCuts: string[],
   cutCounter: { value: number },
   workspacePackageNames: readonly string[],
+  workerLimit: Stage3WorkerLimit,
   stageSpanId?: string,
 ): Promise<UnitCertificate> {
   return runWithSpan(
@@ -4424,6 +4430,7 @@ async function executeUnitBranch(
         safeCuts,
         cutCounter,
         workspacePackageNames,
+        workerLimit,
       ),
   );
 }
@@ -4436,6 +4443,7 @@ async function executeUnitBranchImpl(
   safeCuts: string[],
   cutCounter: { value: number },
   workspacePackageNames: readonly string[],
+  workerLimit: Stage3WorkerLimit,
 ): Promise<UnitCertificate> {
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
@@ -4634,6 +4642,7 @@ async function executeUnitBranchImpl(
           wiringEntries: collectedLeafWiringEntries,
           wiringOptions,
           upstreamChangelogDiff,
+          workerLimit,
         });
         forkCommit = rebased.newBaseCommit;
         forkTreeOid = rebased.newBaseTreeOid;
@@ -4663,6 +4672,7 @@ async function executeUnitBranchImpl(
             pureTreeOid: currentUnitTreeOid,
             wiringEntries: collectedLeafWiringEntries,
             wiringOptions,
+            workerLimit,
           });
           if (health.repaired) {
             currentUnitTreeOid = health.treeOid;
@@ -4710,21 +4720,23 @@ async function executeUnitBranchImpl(
       // Default Mode: sequential tasks on unit branch with full `unit.targetPath/**` ownership
       for (const task of unitTasks) {
         if (completedTaskSet.has(task.id)) continue;
-        const taskRes = await runTaskOnUnitBranch({
-          ctx,
-          plan,
-          unit,
-          task,
-          worktreePath: lease.path,
-          env: lease.env,
-          cacheDir: lease.cacheDir,
-          allowedWritePaths: [unit.targetPath],
-          checkpointTreeOid: currentUnitTreeOid,
-          apiEvolution,
-          apiBudget: unitApiBudget,
-          onUnitRebased,
-          workspacePackageNames,
-        });
+        const taskRes = await workerLimit(() =>
+          runTaskOnUnitBranch({
+            ctx,
+            plan,
+            unit,
+            task,
+            worktreePath: lease.path,
+            env: lease.env,
+            cacheDir: lease.cacheDir,
+            allowedWritePaths: [unit.targetPath],
+            checkpointTreeOid: currentUnitTreeOid,
+            apiEvolution,
+            apiBudget: unitApiBudget,
+            onUnitRebased,
+            workspacePackageNames,
+          }),
+        );
         const candidateCompleted = [...completedTaskSet, task.id];
         const candidateDischarged = new Set(dischargedObligationSet);
         for (const obId of taskRes.dischargedObligationIds) candidateDischarged.add(obId);
@@ -4789,22 +4801,24 @@ async function executeUnitBranchImpl(
           estimatedLines: 200,
           acceptanceCriteria: [`Unit "${unit.id}" compiles cleanly with internal state/dispatch spine ready for leaf tasks`],
         };
-        const spineRes = await runTaskOnUnitBranch({
-          ctx,
-          plan,
-          unit,
-          task: spineTask,
-          worktreePath: lease.path,
-          env: lease.env,
-          cacheDir: lease.cacheDir,
-          allowedWritePaths: [unit.targetPath],
-          checkpointTreeOid: currentUnitTreeOid,
-          apiEvolution,
-          apiBudget: unitApiBudget,
-          onUnitRebased,
-          extraTaskSections: spineExtraSections,
-          workspacePackageNames,
-        });
+        const spineRes = await workerLimit(() =>
+          runTaskOnUnitBranch({
+            ctx,
+            plan,
+            unit,
+            task: spineTask,
+            worktreePath: lease.path,
+            env: lease.env,
+            cacheDir: lease.cacheDir,
+            allowedWritePaths: [unit.targetPath],
+            checkpointTreeOid: currentUnitTreeOid,
+            apiEvolution,
+            apiBudget: unitApiBudget,
+            onUnitRebased,
+            extraTaskSections: spineExtraSections,
+            workspacePackageNames,
+          }),
+        );
         const candidateDischarged = new Set(dischargedObligationSet);
         for (const obId of spineRes.dischargedObligationIds) candidateDischarged.add(obId);
         currentUnitCommit = await persistWipCheckpoint(
@@ -4880,7 +4894,6 @@ async function executeUnitBranchImpl(
         });
         return { treeOid: res.treeOid, epoch: res.epoch };
       };
-      const leafLimit = pLimit(Math.max(1, ctx.spec.agents.concurrency));
       const leafDone = new Map<string, Promise<void>>();
       let stepBFatalError: unknown;
       const shouldStopStepB = (): boolean =>
@@ -4911,7 +4924,7 @@ async function executeUnitBranchImpl(
             .filter((p): p is Promise<void> => p !== undefined);
           await Promise.all(depPromises);
           if (shouldStopStepB()) return;
-          await leafLimit(async () => {
+          await workerLimit(async () => {
             if (shouldStopStepB()) return;
             try {
               await runAndMergeStepBLeaf({
@@ -5089,22 +5102,24 @@ async function executeUnitBranchImpl(
             estimatedLines: 150,
             acceptanceCriteria: [`All leaf modules in "${unit.id}" are wired and pass unit tests`],
           };
-          const intRes = await runTaskOnUnitBranch({
-            ctx,
-            plan,
-            unit,
-            task: integrateTask,
-            worktreePath: lease.path,
-            env: lease.env,
-            cacheDir: lease.cacheDir,
-            allowedWritePaths: [unit.targetPath],
-            checkpointTreeOid: currentUnitTreeOid,
-            apiEvolution,
-            apiBudget: unitApiBudget,
-            onUnitRebased,
-            ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
-            workspacePackageNames,
-          });
+          const intRes = await workerLimit(() =>
+            runTaskOnUnitBranch({
+              ctx,
+              plan,
+              unit,
+              task: integrateTask,
+              worktreePath: lease.path,
+              env: lease.env,
+              cacheDir: lease.cacheDir,
+              allowedWritePaths: [unit.targetPath],
+              checkpointTreeOid: currentUnitTreeOid,
+              apiEvolution,
+              apiBudget: unitApiBudget,
+              onUnitRebased,
+              ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
+              workspacePackageNames,
+            }),
+          );
           const candidateDischarged = new Set(dischargedObligationSet);
           for (const obId of intRes.dischargedObligationIds) candidateDischarged.add(obId);
           currentUnitCommit = await persistWipCheckpoint(
@@ -5151,6 +5166,7 @@ async function executeUnitBranchImpl(
       },
       workspacePackageNames,
       ...(Object.keys(auditedFileBlobsMap).length > 0 ? { auditedFileBlobs: auditedFileBlobsMap } : {}),
+      workerLimit,
     });
     currentUnitTreeOid = gateOutcome.treeOid;
 
@@ -5244,31 +5260,19 @@ async function executeUnitBranchImpl(
             findings: pack.findings,
           },
         });
-        const resolved = await runWithSpan(
+        const resolved = await launchUnitResolver({
           ctx,
-          {
-            stage: 3,
-            kind: 'unit-resolver',
-            unitId: unit.id,
-            label: `Unit rebase resolver: ${unit.id}`,
-            meta: { phase: 'publish-rebase' },
-          },
-          () =>
-            ctx.launcher.launch({
-              role: 'resolver',
-              stage: 'stage3',
-              generation,
-              prompt,
-              cwd: rebaseCtx.worktreePath,
-              writableDirs: [rebaseCtx.worktreePath, ...(rebaseCtx.cacheDir ? [rebaseCtx.cacheDir] : [])],
-              readOnlyDirs: [ctx.spec.source.path],
-              unitId: unit.id,
-              attempt: 1,
-              mcpServers: ctx.getMcpServers(),
-              signal: ctx.signal,
-              extraEnv: rebaseCtx.env,
-            }),
-        );
+          unitId: unit.id,
+          generation,
+          prompt,
+          worktreePath: rebaseCtx.worktreePath,
+          cacheDir: rebaseCtx.cacheDir,
+          env: rebaseCtx.env,
+          attempt: 1,
+          label: `Unit rebase resolver: ${unit.id}`,
+          meta: { phase: 'publish-rebase' },
+          workerLimit,
+        });
         if (!resolved.ok) {
           return { passed: false, gateResults: detCheck.results, summary: resolved.error };
         }
@@ -5564,6 +5568,10 @@ async function runStage3Impl(ctx: PipelineContext, stageSpanId: string): Promise
     .map((u) => u.packageName ?? u.id)
     .filter((n): n is string => Boolean(n));
 
+  // Shared global admission limiter across all concurrent Stage 3 units so
+  // total running tasks + unit-gate agents never exceeds `spec.agents.concurrency`.
+  const workerLimit = pLimit(Math.max(1, ctx.spec.agents.concurrency));
+
   const unitCerts = await runUnitDagStage3(
     effectivePlan,
     async (unit) =>
@@ -5575,6 +5583,7 @@ async function runStage3Impl(ctx: PipelineContext, stageSpanId: string): Promise
         safeCuts,
         cutCounter,
         workspacePackageNames,
+        workerLimit,
         stageSpanId,
       ),
     {
