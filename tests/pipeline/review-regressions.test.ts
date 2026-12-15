@@ -5,8 +5,9 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -31,17 +32,17 @@ import {
   type UnitCertificate,
 } from '../../src/spec/index.js';
 import {
-  GitWorkspaceRepo,
   MergeQueue,
   RunLedger,
-  WorktreePool,
 } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
 import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-review-regressions');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'v31-review-regressions');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -198,13 +199,14 @@ function createFakeSourceIndex(
   };
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
-describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
+describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
   it('Issue 1: re-audit launch error preserves frozenQueue as unresolved (never falsely certifies)', async () => {
     const root = await makeTempDir('issue1-reaudit-err');
     const sourceDir = join(root, 'source');
@@ -228,6 +230,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
 
     let auditCalls = 0;
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-issue1',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -287,12 +290,12 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     const root = await makeTempDir('issue3-4-recovery-rewind');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
-    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-i34' });
+    const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-i34' });
     const init = await repo.initIntegration({ planHash: 'plan-i34' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     ledger.initRun({ runId: 'run-i34', planHash: 'plan-i34', activeCommit: init.commitOid });
     const gitDir = await repo.getGitDir();
-    const pool = new WorktreePool({ gitDir, stateDir, runId: 'run-i34' });
+    const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: 'run-i34' });
     const queue = new MergeQueue({ gitRepo: repo, ledger, worktreePool: pool });
 
     try {
@@ -449,6 +452,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
 
     let stage4AuditSawRouted = false;
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-issue7',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -541,6 +545,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let sawAppFixOnReaudit = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-i68',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -650,6 +655,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     const sourceIndexService = createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]);
     let failTest = true;
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-i10',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -691,6 +697,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     failTest = false;
     let restoredNested = '';
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-i10',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -715,12 +722,12 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     const root = await makeTempDir('issue3-api-evo-crash');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
-    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-i3-evo' });
+    const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-i3-evo' });
     const init = await repo.initIntegration({ planHash: 'plan-i3-evo' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     ledger.initRun({ runId: 'run-i3-evo', planHash: 'plan-i3-evo', activeCommit: init.commitOid });
     const gitDir = await repo.getGitDir();
-    const pool = new WorktreePool({ gitDir, stateDir, runId: 'run-i3-evo' });
+    const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: 'run-i3-evo' });
     const queue = new MergeQueue({ gitRepo: repo, ledger, worktreePool: pool });
 
     try {
@@ -863,6 +870,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let stepCSawWiredLib = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-i1b5',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -1006,6 +1014,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
 
     let appPassAudit = false;
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-i12',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -1233,6 +1242,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let reauditSawFrozenQueue = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-task-retry-f0',
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
       backend: new MockAdapter(),
@@ -1423,6 +1433,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let appAttempts = 0;
     let depCoEvolved = false;
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-api-evo-lockfile',
       sourceIndexService: createFakeSourceIndex(sourceDir, [
         { path: 'src/core.c', symbol: 'core_fn' },
@@ -1547,6 +1558,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let m1Attempt2SawCleanLib = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wide-temp-wiring',
       sourceIndexService: createFakeSourceIndex(sourceDir, [
         { path: 'src/m1.c', symbol: 'm1_fn', lines: 500 },
@@ -1587,7 +1599,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
             if (stem === 'm1' && req.attempt === 2) {
               const lib = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8');
               const checkLedger = new RunLedger(join(stateDir, 'run.db'));
-              const checkRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-temp-wiring' });
+              const checkRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-temp-wiring' });
               let pinnedLib = '';
               try {
                 const latest = req.taskId ? checkLedger.getLatestAttempt(req.taskId, 1) ?? checkLedger.getLatestAttempt(req.taskId, 0) : undefined;
@@ -1692,6 +1704,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     // Run 1: unit `b` fails and pins its authoredTree BEFORE unit `a` finishes certifying onto integration
     let bShouldFailBuild = true;
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-hydrate-fresh-base',
       sourceIndexService,
       backend: new MockAdapter(),
@@ -1748,6 +1761,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let ubResumeAttempts = 0;
     let ubAttempt2SawUaFile = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-hydrate-fresh-base',
       sourceIndexService,
       backend: new MockAdapter(),
@@ -1811,6 +1825,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let taskAuditCalls = 0;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-task-audit-bound',
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
       backend: new MockAdapter(),
@@ -1931,6 +1946,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
 
       // Run 1: certify `core`, complete spine + leaf `a` in `wide` (saving Wide-Unit WIP), then crash on leaf `b`!
       const rt1 = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: `run-rw-${opts.label}`,
         backend: new MockAdapter(),
         sourceIndexService,
@@ -1988,7 +2004,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       await expect(rt1.run({ until: 'unit:wide' })).rejects.toThrow();
 
       // Inspect saved WIP and optionally advance integration tip (core -> v2) to test liveTip !== forkCommit!
-      const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: `run-rw-${opts.label}` });
+      const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: `run-rw-${opts.label}` });
       const ledger = new RunLedger(join(stateDir, 'run.db'));
       const runMeta = ledger.getRunMeta()!;
       const savedWipBefore = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
@@ -1998,7 +2014,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       let advancedTipCommit = origForkCommit;
       if (opts.advanceTipBeforeResume) {
         const gitDir = await gitRepo.getGitDir();
-        const pool = new WorktreePool({ gitDir, stateDir, runId: `run-rw-${opts.label}` });
+        const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: `run-rw-${opts.label}` });
         const tip = await gitRepo.getTipCommit();
         const l = await pool.acquire(tip);
         await writeTargetFile(l.path, 'crates/core/src/core.rs', '// CORE_V2_ON_INTEGRATION\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
@@ -2026,6 +2042,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       let wipAfterRepairForkCommit = '';
 
       const rt2 = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: `run-rw-${opts.label}`,
         backend: new MockAdapter(),
         sourceIndexService,
@@ -2161,6 +2178,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let attempt4SawRejectedNote = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-auditor-preserve',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -2280,7 +2298,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(attempt3SawChangelog).toBe(true);
     expect(attempt3SawPriorSection).toBe(true);
     const appCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'app');
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-auditor-preserve' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-auditor-preserve' });
     const appEntries = await gitRepo.readTreeEntries(appCert!.treeOid);
     // helper.rs from attempt 1 MUST be present in the merged tree!
     expect(appEntries.has('crates/app/src/helper.rs')).toBe(true);
@@ -2300,6 +2318,7 @@ describe('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     let rejAppImplCalls = 0;
     let rejAppAuditCalls = 0;
     const rtRej = new AamfRuntime(rejSpec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-auditor-rejected',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -14,7 +15,7 @@ import {
 } from '../../src/workspace/index.js';
 import type { PromotionReceipt, UnitCertificate } from '../../src/spec/contracts.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'workspace-tests', 'run-ledger');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'run-ledger');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {
@@ -1074,6 +1075,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(ro.listInvocations()).toMatchObject([{ id: 'i1', durationMs: 500 }]);
       expect(ro.listInvocations()[0]?.sessionId).toBeUndefined();
       expect(ro.listInvocations()[0]?.startedAt).toBeUndefined();
+      expect(ro.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
     } finally {
       ro.close();
     }
@@ -1229,11 +1231,85 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(gen1).toBe(1);
       expect(ledger.getRunMeta()?.status).toBe('stopped');
 
-      // bumpGeneration preserves 'running' status
+      // bumpGeneration preserves 'running' status and clears pending Stage 4 handoffs
+      ledger.saveStage4PendingHandoff(1, {
+        scopeLabel: 'verified',
+        sourceRound: 51,
+        baseTreeOid: t1,
+        blockedFindings: [
+          {
+            findingId: '8ea5811070ca',
+            rawFindingId: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
+            gateName: 'verified-cross-unit-audit',
+            subject: 'crates/compiler/src/pragma.rs:506',
+            clusterId: 'cluster-2',
+            clusterLabel: 'compiler',
+            requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+          },
+        ],
+      });
+      expect(ledger.loadStage4PendingHandoff(1, 'verified')?.blockedFindings).toHaveLength(1);
+      expect(ledger.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
+      expect(() =>
+        ledger.saveStage4PendingHandoff(0, {
+          scopeLabel: 'verified',
+          sourceRound: 51,
+          baseTreeOid: t1,
+          blockedFindings: [
+            {
+              findingId: 'f1',
+              clusterId: 'cluster-1',
+              clusterLabel: 'u1',
+              requiredPaths: ['crates/u2/src/lib.rs'],
+            },
+          ],
+        }),
+      ).toThrow(StaleGenerationError);
+
       ledger.updateRunStatus(1, 'running');
       const gen2 = ledger.bumpGeneration(c0, 'rewind while running');
       expect(gen2).toBe(2);
       expect(ledger.getRunMeta()?.status).toBe('running');
+      expect(ledger.loadStage4PendingHandoff(1, 'verified')).toBeUndefined();
+      expect(ledger.loadStage4PendingHandoff(2, 'verified')).toBeUndefined();
+
+      ledger.saveStage4PendingHandoff(2, {
+        scopeLabel: 'verified',
+        sourceRound: 3,
+        baseTreeOid: t1,
+        blockedFindings: [
+          {
+            findingId: 'f2',
+            clusterId: 'cluster-1',
+            clusterLabel: 'u1',
+            requiredPaths: ['crates/u2/src/lib.rs'],
+          },
+        ],
+      });
+      expect(ledger.loadStage4PendingHandoff(2, 'verified')?.sourceRound).toBe(3);
+      ledger.clearStage4PendingHandoff(2, 'verified');
+      expect(ledger.loadStage4PendingHandoff(2, 'verified')).toBeUndefined();
+
+      // Malformed JSON or schema-invalid handoff rows return undefined instead of throwing
+      const rawDb = new DatabaseSync(ledger.dbPath);
+      try {
+        rawDb
+          .prepare(
+            `INSERT INTO stage4_pending_handoffs (scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run('corrupt-json', 2, 1, t1, '{truncated-json', new Date().toISOString());
+        rawDb
+          .prepare(
+            `INSERT INTO stage4_pending_handoffs (scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run('bad-schema', 2, 1, t1, JSON.stringify({ scopeLabel: 'bad-schema' }), new Date().toISOString());
+      } finally {
+        rawDb.close();
+      }
+      expect(ledger.loadStage4PendingHandoff(2, 'corrupt-json')).toBeUndefined();
+      expect(ledger.loadStage4PendingHandoff(2, 'bad-schema')).toBeUndefined();
     } finally {
       ledger.close();
     }

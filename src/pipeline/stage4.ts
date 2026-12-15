@@ -18,22 +18,32 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { ReportGenerator } from '../observability/report.js';
 import { countStage4VerifiedRounds } from '../observability/stage4-progress.js';
-import type { GateFinding, GateResult, ObligationRecord, UnitCertificate } from '../spec/contracts.js';
+import type {
+  CompilationUnitSpec,
+  GateFinding,
+  GateResult,
+  ObligationRecord,
+  Stage4OwnershipBlockedFinding,
+  Stage4PendingSerialHandoff,
+  UnitCertificate,
+} from '../spec/contracts.js';
 import { resolveSourceAssetRole } from '../spec/schema.js';
 import { ensureDir } from '../util/fs.js';
 import {
   GateRunner,
   buildDiagnosticPack,
+  computeFindingId,
   explainAssuranceLevel,
   findMatchingObligationWaiver,
   isTestFilePath,
+  normalizeDiagnosticMessage,
   validateSynthesizedOracle,
   type BoundGateStep,
 } from '../verification/index.js';
 import {
   buildStage4SourceContextSection,
-  countChangedProductionLines,
   createStage4CrossUnitAuditState,
+  evaluateStage4DiffAuditTrigger,
   formatDiffAuditFindingsSection,
   runShardedCrossUnitAudit,
   runStage4DiffAudit,
@@ -44,8 +54,10 @@ import {
   buildStage4DeterministicGateSteps,
   buildStage4FailureManifestJson,
   extractGateRawStreams,
+  extractStage4FailureItems,
   formatStage4FailureSummaryMarkdown,
   isPureTimeoutOracleFailure,
+  mergeOwnershipBlockedFindings,
   normalizeStage4DiagnosticText,
   partitionStage4FailureClusters,
   runStage4ParallelWave,
@@ -75,6 +87,168 @@ export interface Stage4FailureSignature {
   readonly failedGateCount: number;
   readonly totalUniqueFindings: number;
   readonly signature: string;
+}
+
+export interface ReconcileStage4PendingHandoffResult {
+  /** Blocked findings whose gate was evaluated and still reports them as failing. */
+  readonly activeInCurrentRound: readonly Stage4OwnershipBlockedFinding[];
+  /** Blocked findings whose gate was not evaluated in this round (retained durably). */
+  readonly deferredUntilGateRuns: readonly Stage4OwnershipBlockedFinding[];
+  /** Blocked findings empirically cleared by verification in this round. */
+  readonly cleared: readonly Stage4OwnershipBlockedFinding[];
+}
+
+/**
+ * Reconcile a persisted Stage 4 ownership-blocked handoff against live
+ * verification results so ONLY verification — never a worker's self-reported
+ * resolution — clears pending cross-boundary repairs.
+ */
+export function reconcileStage4PendingHandoff(
+  handoff: Stage4PendingSerialHandoff,
+  roundResults: readonly GateResult[],
+  units?: readonly CompilationUnitSpec[],
+  openAuditDebt?: readonly ObligationRecord[],
+): ReconcileStage4PendingHandoffResult {
+  const evaluatedGateNames = new Set(roundResults.map((r) => r.gateName));
+  const failedGatesByName = new Map(
+    roundResults.filter((r) => !r.passed).map((r) => [r.gateName, r]),
+  );
+
+  const activeFindingIdsByGate = new Map<string, Set<string>>();
+  const activeSubjectsByGate = new Map<string, Set<string>>();
+  const allActiveFindingIds = new Set<string>();
+  const allActiveSubjects = new Set<string>();
+
+  const addGateId = (gateName: string, id: string): void => {
+    let set = activeFindingIdsByGate.get(gateName);
+    if (!set) {
+      set = new Set<string>();
+      activeFindingIdsByGate.set(gateName, set);
+    }
+    set.add(id);
+    allActiveFindingIds.add(id);
+  };
+  const addGateSubject = (gateName: string, subject: string): void => {
+    let set = activeSubjectsByGate.get(gateName);
+    if (!set) {
+      set = new Set<string>();
+      activeSubjectsByGate.set(gateName, set);
+    }
+    set.add(subject);
+    allActiveSubjects.add(subject);
+  };
+
+  for (const gate of failedGatesByName.values()) {
+    if (gate.findings.length === 0) {
+      addGateId(gate.gateName, `${gate.gateName}:fallback`);
+    }
+    for (const f of gate.findings) {
+      addGateId(gate.gateName, f.id);
+      addGateId(
+        gate.gateName,
+        computeFindingId(
+          gate.gateName,
+          f.category,
+          f.filePath,
+          normalizeDiagnosticMessage(f.message),
+        ),
+      );
+    }
+  }
+
+  for (const item of extractStage4FailureItems(roundResults, units, openAuditDebt)) {
+    addGateSubject(item.gateName, item.subject);
+    if (item.findingId) addGateId(item.gateName, item.findingId);
+    if (item.diagnosticFindingId) addGateId(item.gateName, item.diagnosticFindingId);
+  }
+
+  const openDebtIds = new Set<string>();
+  if (openAuditDebt !== undefined) {
+    for (const ob of openAuditDebt) {
+      openDebtIds.add(ob.id);
+      if (ob.unitId) openDebtIds.add(`${ob.unitId}:${ob.id}`);
+    }
+  }
+
+  const activeInCurrentRound: Stage4OwnershipBlockedFinding[] = [];
+  const deferredUntilGateRuns: Stage4OwnershipBlockedFinding[] = [];
+  const cleared: Stage4OwnershipBlockedFinding[] = [];
+
+  for (const b of handoff.blockedFindings) {
+    if (b.gateName === 'open-audit-debt') {
+      if (openAuditDebt === undefined) {
+        deferredUntilGateRuns.push(b);
+        continue;
+      }
+      const debtActive =
+        openDebtIds.has(b.findingId)
+        || (b.rawFindingId !== undefined && openDebtIds.has(b.rawFindingId))
+        || (b.subject !== undefined && openDebtIds.has(b.subject));
+      if (debtActive) activeInCurrentRound.push(b);
+      else cleared.push(b);
+      continue;
+    }
+
+    if (b.gateName && !evaluatedGateNames.has(b.gateName)) {
+      deferredUntilGateRuns.push(b);
+      continue;
+    }
+    if (b.gateName && !failedGatesByName.has(b.gateName)) {
+      cleared.push(b);
+      continue;
+    }
+
+    const failedGate = b.gateName ? failedGatesByName.get(b.gateName) : undefined;
+    const gateIds = b.gateName ? activeFindingIdsByGate.get(b.gateName) : allActiveFindingIds;
+    const gateSubjects = b.gateName ? activeSubjectsByGate.get(b.gateName) : allActiveSubjects;
+
+    const idMatch = Boolean(
+      gateIds?.has(b.findingId)
+      || (b.rawFindingId !== undefined && gateIds?.has(b.rawFindingId)),
+    );
+    // Only fall back to subject matching when no structured rawFindingId is present
+    // (e.g. raw-stream test failures like `alpha1.test`), preventing false retention
+    // when a different structured finding remains in the same file or line.
+    const subjectMatch =
+      b.rawFindingId === undefined
+      && b.subject !== undefined
+      && Boolean(gateSubjects?.has(b.subject));
+    const coarseGateMatch = Boolean(
+      failedGate
+      && failedGate.findings.length === 0
+      && (gateSubjects?.size ?? 0) === 0,
+    );
+
+    if (idMatch || subjectMatch || coarseGateMatch) {
+      activeInCurrentRound.push(b);
+    } else if (failedGate?.evidence?.['auditorInvocationFailed'] === true) {
+      // Do not clear a pending audit handoff when one or more audit shards errored
+      // and could not empirically re-verify the finding.
+      deferredUntilGateRuns.push(b);
+    } else {
+      cleared.push(b);
+    }
+  }
+
+  return { activeInCurrentRound, deferredUntilGateRuns, cleared };
+}
+
+function formatPendingOwnershipHandoffSection(
+  sourceRound: number,
+  blockedFindings: readonly Stage4OwnershipBlockedFinding[],
+): string {
+  const lines: string[] = [
+    `A prior parallel convergence wave (round ${sourceRound}) deferred ${blockedFindings.length} ownership-blocked finding(s) that required edits outside their assigned cluster boundaries.`,
+    'You now have **full-workspace write access** on the latest merged tree (preserving sibling workers\' promoted edits). Apply the cross-boundary fixes directly in the required paths below:',
+  ];
+  for (const b of blockedFindings) {
+    const loc = b.subject ? ` (${b.subject})` : '';
+    const note = b.note ? ` — ${b.note}` : '';
+    lines.push(
+      `- \`${b.findingId}\`${loc} [from cluster \`${b.clusterLabel}\`]: edit ${b.requiredPaths.map((p) => `\`${p}\``).join(', ')}${note}`,
+    );
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -648,6 +822,13 @@ async function runStage4ConvergenceLoop(
   let previousStallReminder: string | undefined;
   let pendingDiffAuditFindings: readonly GateFinding[] = [];
   let forceSerialNextRound = false;
+  let pendingSerialHandoff: Stage4PendingSerialHandoff | undefined =
+    ctx.ledger.loadStage4PendingHandoff(generation, scopeLabel);
+  if (pendingSerialHandoff) {
+    ctx.logger.info(
+      `Stage 4 (${scopeLabel}): restored ${pendingSerialHandoff.blockedFindings.length} pending ownership-blocked finding(s) from round ${pendingSerialHandoff.sourceRound} for serial follow-up`,
+    );
+  }
 
   const hasOperatorOracle = Boolean(
     ctx.spec.oracle.verifyCommand
@@ -743,6 +924,10 @@ async function runStage4ConvergenceLoop(
 
               if (verifyOutcome.passed) {
                 lastColdCertifiedTree = activeTree;
+                if (pendingSerialHandoff) {
+                  ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
+                  pendingSerialHandoff = undefined;
+                }
                 return 'passed';
               }
 
@@ -752,6 +937,10 @@ async function runStage4ConvergenceLoop(
                 `Stage 4 cold-cache final certification (${scopeLabel}) failed after warm pass (${roundLabel}); continuing convergence loop`,
               );
             } else {
+              if (pendingSerialHandoff) {
+                ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
+                pendingSerialHandoff = undefined;
+              }
               return 'passed';
             }
           }
@@ -864,8 +1053,48 @@ async function runStage4ConvergenceLoop(
 
         const diffAuditFindingsForRound = pendingDiffAuditFindings;
 
+        const fullPack = pack.truncatedFindings > 0
+          ? buildDiagnosticPack(roundResults, { maxFindings: Number.MAX_SAFE_INTEGER })
+          : pack;
+
+        let activeBlockedFindings: readonly Stage4OwnershipBlockedFinding[] = [];
+        let pendingHandoffSourceRound: number | undefined;
+        if (pendingSerialHandoff) {
+          const reconciled = reconcileStage4PendingHandoff(
+            pendingSerialHandoff,
+            roundResults,
+            ctx.frozenPlan?.units,
+            isAuditOnlyFailure ? clusterOpenAuditDebt : undefined,
+          );
+          activeBlockedFindings = reconciled.activeInCurrentRound;
+          pendingHandoffSourceRound = pendingSerialHandoff.sourceRound;
+          const remaining = [
+            ...reconciled.activeInCurrentRound,
+            ...reconciled.deferredUntilGateRuns,
+          ];
+          if (remaining.length === 0) {
+            ctx.logger.info(
+              `Stage 4 ${roundLabel} (${scopeLabel}): verification cleared all ${reconciled.cleared.length} pending ownership-blocked finding(s); clearing serial handoff`,
+            );
+            ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
+            pendingSerialHandoff = undefined;
+          } else if (reconciled.cleared.length > 0) {
+            ctx.logger.info(
+              `Stage 4 ${roundLabel} (${scopeLabel}): verification cleared ${reconciled.cleared.length} pending ownership-blocked finding(s); ${remaining.length} remain pending`,
+            );
+            pendingSerialHandoff = ctx.ledger.saveStage4PendingHandoff(generation, {
+              scopeLabel,
+              sourceRound: pendingSerialHandoff.sourceRound,
+              baseTreeOid: activeTree,
+              blockedFindings: remaining,
+            });
+          }
+        }
+
+        const hasActiveOwnershipHandoff = activeBlockedFindings.length > 0;
         const canRunParallelWave =
           !forceSerialNextRound
+          && !hasActiveOwnershipHandoff
           && effectiveWaveWidth >= 2
           && deterministicGatesPassed
           && failurePartition.clusters.length >= 2;
@@ -914,6 +1143,7 @@ async function runStage4ConvergenceLoop(
                 verifiedTree: activeTree,
                 clusters: failurePartition.clusters,
                 pack: wavePack,
+                allFindings: wavePack.findings,
                 roundDiagDir,
                 diagLogPath,
                 failureSummaryPath,
@@ -932,11 +1162,31 @@ async function runStage4ConvergenceLoop(
                 activeTree = waveRes.mergedTree;
                 consecutiveZeroEditRounds = 0;
                 forceSerialNextRound = false;
-              } else {
+              }
+
+              if (waveRes.ownershipBlockedFindings.length > 0) {
+                const mergedBlocked = mergeOwnershipBlockedFindings([
+                  pendingSerialHandoff?.blockedFindings,
+                  waveRes.ownershipBlockedFindings,
+                ]);
+                pendingSerialHandoff = ctx.ledger.saveStage4PendingHandoff(generation, {
+                  scopeLabel,
+                  sourceRound: globalRound,
+                  baseTreeOid: activeTree,
+                  blockedFindings: mergedBlocked,
+                });
+                ctx.logger.info(
+                  `Stage 4 ${roundLabel} (${scopeLabel}): ${waveRes.ownershipBlockedFindings.length} finding(s) reported ownership-blocked across cluster boundaries; queued durable full-workspace serial follow-up on tree ${activeTree.slice(0, 12)}`,
+                );
+              }
+
+              if (waveRes.promotedCount === 0) {
                 consecutiveZeroEditRounds += 1;
                 forceSerialNextRound = true;
                 previousStallReminder =
-                  'The previous parallel convergence wave promoted zero candidates (workers made no edits, conflicted on 3-way merge, or regressed build/lint/test). Apply concrete compiling fixes serially in this worktree.';
+                  waveRes.ownershipBlockedFindings.length > 0
+                    ? 'The previous parallel convergence wave produced zero promotions because cluster workers reported ownership-blocked findings requiring edits outside their assigned paths. Apply the cross-boundary fixes serially with full-workspace access.'
+                    : 'The previous parallel convergence wave promoted zero candidates (workers made no edits, conflicted on 3-way merge, or regressed build/lint/test). Apply concrete compiling fixes serially in this worktree.';
                 if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
                   throw new Error(
                     `${stallPrefix} after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
@@ -951,7 +1201,9 @@ async function runStage4ConvergenceLoop(
             ? `cross-unit audit (${scopeLabel})`
             : `verification (${scopeLabel})`;
           ctx.logger.warn(
-            `Stage 4 ${failureKindLabel} failed (${roundLabel}); invoking full-workspace resolver`,
+            hasActiveOwnershipHandoff
+              ? `Stage 4 ${failureKindLabel} has ${activeBlockedFindings.length} pending ownership-blocked finding(s) (${roundLabel}); invoking full-workspace serial resolver on merged tree ${activeTree.slice(0, 12)}`
+              : `Stage 4 ${failureKindLabel} failed (${roundLabel}); invoking full-workspace resolver`,
           );
 
           await runWithSpan(
@@ -961,7 +1213,16 @@ async function runStage4ConvergenceLoop(
               kind: 'stage4-resolver',
               ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
               label: `Stage 4 resolver round ${globalRound}`,
-              meta: { round: globalRound, attempt: globalRound, sessionAttempt, maxAttempts, scopeLabel },
+              meta: {
+                round: globalRound,
+                attempt: globalRound,
+                sessionAttempt,
+                maxAttempts,
+                scopeLabel,
+                ...(hasActiveOwnershipHandoff
+                  ? { ownershipHandoffCount: activeBlockedFindings.length }
+                  : {}),
+              },
             },
             async () => {
               const extraSections: Record<string, string> = {
@@ -977,16 +1238,48 @@ async function runStage4ConvergenceLoop(
                 ].join('\n'),
               };
 
+              if (hasActiveOwnershipHandoff) {
+                extraSections['Ownership-Blocked Findings From Prior Parallel Wave'] =
+                  formatPendingOwnershipHandoffSection(
+                    pendingHandoffSourceRound ?? globalRound,
+                    activeBlockedFindings,
+                  );
+              }
+
+              let serialFindings = pack.findings;
+              if (hasActiveOwnershipHandoff) {
+                const activeBlockedIdSet = new Set<string>();
+                for (const b of activeBlockedFindings) {
+                  activeBlockedIdSet.add(b.findingId);
+                  if (b.rawFindingId) activeBlockedIdSet.add(b.rawFindingId);
+                }
+                const prioritized = fullPack.findings.filter(
+                  (f) =>
+                    activeBlockedIdSet.has(f.id)
+                    || (f.rawId !== undefined && activeBlockedIdSet.has(f.rawId)),
+                );
+                const prioritizedIds = new Set(prioritized.map((f) => f.id));
+                const remainder = pack.findings.filter((f) => !prioritizedIds.has(f.id));
+                serialFindings = [...prioritized, ...remainder].slice(
+                  0,
+                  Math.max(pack.findings.length, prioritized.length),
+                );
+              }
+
               const serialTargetUnitIds = [
                 ...new Set([
                   ...failurePartition.families.flatMap((f) => f.targetUnits),
                   ...failurePartition.clusters.flatMap((c) => c.targetUnits),
                 ]),
               ];
+              const handoffRequiredPaths = hasActiveOwnershipHandoff
+                ? activeBlockedFindings.flatMap((b) => b.requiredPaths)
+                : [];
               const sourceContextSection = buildStage4SourceContextSection({
                 plan: ctx.frozenPlan,
                 targetUnitIds: serialTargetUnitIds,
-                findings: [...pack.findings, ...diffAuditFindingsForRound],
+                findings: [...serialFindings, ...diffAuditFindingsForRound],
+                ...(handoffRequiredPaths.length > 0 ? { changedPaths: handoffRequiredPaths } : {}),
               });
               if (sourceContextSection) {
                 extraSections['Upstream Source Context'] = sourceContextSection;
@@ -1027,13 +1320,14 @@ async function runStage4ConvergenceLoop(
                       ? `Stage 4 cross-unit audit (${scopeLabel}) failed (${roundLabel})`
                       : `Stage 4 full verification / oracle (${scopeLabel}) failed (${roundLabel})`,
                     commandOutput: pack.commandOutput ?? pack.summary,
-                    findings: pack.findings.map((f) => ({
+                    findings: serialFindings.map((f) => ({
                       id: f.id,
                       severity: f.severity,
                       category: f.category,
                       message: f.message,
                       ...(f.filePath ? { filePath: f.filePath } : {}),
                       ...(f.line !== undefined ? { line: f.line } : {}),
+                      ...(f.repairPaths && f.repairPaths.length > 0 ? { repairPaths: [...f.repairPaths] } : {}),
                       ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
                     })),
                   },
@@ -1123,12 +1417,7 @@ async function runStage4ConvergenceLoop(
 
         if (activeTree !== roundStartTree) {
           pendingDiffAuditFindings = [];
-          const diffAuditMinLines = ctx.spec.verification.stage4DiffAuditMinLines;
-          if (
-            includeCrossUnitAudit
-            && !isAuditOnlyFailure
-            && diffAuditMinLines > 0
-          ) {
+          if (includeCrossUnitAudit && !isAuditOnlyFailure) {
             const roundDiffs = await ctx.gitRepo.diffTrees(roundStartTree, activeTree);
             const productionCandidatePaths = roundDiffs
               .map((d) => d.path)
@@ -1140,16 +1429,21 @@ async function runStage4ConvergenceLoop(
                 productionCandidatePaths,
                 512_000,
               );
-              const diffStats = countChangedProductionLines(fullPatch, roundDiffs);
-              if (diffStats.changedProductionLines >= diffAuditMinLines) {
+              const trigger = evaluateStage4DiffAuditTrigger({
+                diffs: roundDiffs,
+                patch: fullPatch,
+                plan: ctx.frozenPlan,
+                languagePack: ctx.languagePack,
+              });
+              if (trigger.shouldAudit) {
                 const diffAuditRes = await runStage4DiffAudit({
                   ctx,
                   commitOid: activeCommit,
                   treeOid: activeTree,
                   scopeLabel,
                   round: globalRound,
-                  changedProductionFiles: diffStats.changedProductionFiles,
-                  changedProductionLines: diffStats.changedProductionLines,
+                  changedProductionFiles: trigger.changedProductionFiles,
+                  triggerReasons: trigger.reasons,
                   patch: fullPatch,
                   ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
                 });
@@ -1207,6 +1501,7 @@ async function rollbackIntegrationToTree(
   scopeLabel: string,
 ): Promise<void> {
   try {
+    ctx.ledger.clearStage4PendingHandoff(ctx.getGeneration(), scopeLabel);
     const currentCommit = await ctx.gitRepo.getTipCommit();
     const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
     if (currentTree === baseTree) return;

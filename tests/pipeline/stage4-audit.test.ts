@@ -5,8 +5,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -27,9 +28,9 @@ import {
   buildStage4CrossUnitAuditShards,
   buildStage4SourceContextSection,
   buildStage4WorkspaceUnitPrefix,
-  countChangedProductionLines,
   createStage4CrossUnitAuditState,
   didChangesInvalidateShard,
+  evaluateStage4DiffAuditTrigger,
   partitionStage4FailureClusters,
   resolveStage4AuditFreezeAfterSweeps,
   runShardedCrossUnitAudit,
@@ -52,9 +53,11 @@ import {
 } from '../../src/spec/index.js';
 import { extractChangedDiffInfo } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'stage4-audit');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage4-audit');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -69,7 +72,8 @@ async function writeTargetFile(cwd: string, relPath: string, content: string): P
   await writeFile(full, content, 'utf-8');
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -284,7 +288,7 @@ function createMockSandbox(
 
 // ─── 1. Unit Tests: Shard Partitioning, Invalidation & Causal Freeze ─────────
 
-describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
+describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
   it('falls back to a single workspace shard for missing or single-unit plans', () => {
     const spec = makeMinimalSpec();
     const obs: ObligationRecord[] = [
@@ -830,6 +834,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     );
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-sharded-freeze-e2e',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1084,6 +1089,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-relaxed-then-strict',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1770,6 +1776,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     };
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-partial-shard-recovery',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1795,7 +1802,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
 
   // ─── 4. Source Grounding & Incremental Diff-Scoped Stage 4 Audit ─────────
 
-  it('buildStage4SourceContextSection resolves sourceFiles + boundaryContracts from targetUnitIds, findings, and changedPaths, caps large lists, and returns undefined when unmatched', () => {
+  it('buildStage4SourceContextSection resolves sourceFiles + boundaryContracts from targetUnitIds, findings (filePath & repairPaths), and changedPaths, caps large lists, and returns undefined when unmatched', () => {
     expect(buildStage4SourceContextSection({})).toBeUndefined();
     expect(
       buildStage4SourceContextSection({ plan: makePlan([]), targetUnitIds: ['core'] }),
@@ -1809,6 +1816,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: manyFiles, dependsOn: [] },
         { id: 'sql', name: 'SQL', targetPath: 'crates/sql', sourceFiles: secondUnitFiles, dependsOn: ['core'] },
         { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: thirdUnitFiles, dependsOn: ['sql'] },
+        { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/catalog.c'], dependsOn: ['core'] },
         { id: 'unused', name: 'Unused', targetPath: 'crates/unused', sourceFiles: ['src/unused.c'], dependsOn: [] },
       ]),
       boundaryContracts: [
@@ -1817,6 +1825,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
           contract: `Core contract #${i + 1}`,
           ...(i === 0 ? { sharedTypes: ['PageId', 'Txn'] } : {}),
         })),
+        { unitId: 'engine', contract: 'Engine catalog contract' },
         { unitId: 'unused', contract: 'Must not appear' },
       ],
     };
@@ -1830,7 +1839,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
       }),
     ).toBeUndefined();
 
-    // Match api via targetUnitIds, core via findings[].filePath, sql via changedPaths
+    // Match api via targetUnitIds, core via findings[].filePath, engine via findings[].repairPaths, sql via changedPaths
     const section = buildStage4SourceContextSection({
       plan,
       targetUnitIds: ['api'],
@@ -1840,153 +1849,180 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
           severity: 'major',
           category: 'parity',
           filePath: 'crates/core/src/page.rs',
-          message: 'Page mismatch',
+          repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+          message: 'Page/catalog mismatch',
         },
       ],
       changedPaths: ['crates/sql/src/parser.rs:42'],
     });
 
     expect(section).toBeDefined();
-    // Units sorted alphabetically: api (5 files), core (20 files shown, +5 more), sql (15 files left in 40 total budget, +10 more)
+    // Units sorted alphabetically: api (5), core (20, +5 more), engine (1), sql (14 left in 40 total budget, +11 more)
     expect(section).toContain('`api` (`crates/api`)');
     expect(section).toContain('`src/api_1.c`');
     expect(section).toContain('`core` (`crates/core`)');
     expect(section).toContain('`src/core_20.c`');
     expect(section).not.toContain('`src/core_21.c`');
     expect(section).toContain('... (+5 more; use Lore MCP to inspect)');
+    expect(section).toContain('`engine` (`crates/engine`)');
+    expect(section).toContain('`src/catalog.c`');
     expect(section).toContain('`sql` (`crates/sql`)');
-    expect(section).toContain('`src/sql_15.c`');
-    expect(section).not.toContain('`src/sql_16.c`');
-    expect(section).toContain('... (+10 more; use Lore MCP to inspect)');
+    expect(section).toContain('`src/sql_14.c`');
+    expect(section).not.toContain('`src/sql_15.c`');
+    expect(section).toContain('... (+11 more; use Lore MCP to inspect)');
     expect(section).not.toContain('crates/unused');
     // Boundary contracts capped at 10 and exclude unmatched units
     expect(section).toContain('Core contract #1 (shared types: PageId, Txn)');
     expect(section).toContain('Core contract #10');
     expect(section).not.toContain('Core contract #11');
-    expect(section).toContain('... (+1 more boundary contract(s))');
+    expect(section).toContain('... (+2 more boundary contract(s))');
     expect(section).not.toContain('Must not appear');
     // Grounding rule present
     expect(section).toContain('mounted read-only');
   });
 
-  it('countChangedProductionLines counts added/removed production diff lines while excluding test files', () => {
-    const patch = [
+  it('evaluateStage4DiffAuditTrigger fires strictly on structural and hard-risk signals with zero magic line counts', () => {
+    const plan = makePlan([
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'sql', name: 'SQL', targetPath: 'crates/sql', sourceFiles: ['src/sql.c'], dependsOn: ['core'] },
+      { id: 'capi', name: 'C-API', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: ['sql'], isPublicBoundary: true },
+    ]);
+
+    // 1. Single-unit safe-Rust modification (plus comments mentioning unsafe/Mutex) -> NO trigger
+    const safePatch = [
       'diff --git a/crates/core/src/engine.rs b/crates/core/src/engine.rs',
       '--- a/crates/core/src/engine.rs',
       '+++ b/crates/core/src/engine.rs',
-      '@@ -1,3 +1,5 @@',
-      ' fn keep() {}',
-      '-fn old_impl() -> i32 { 1 }',
-      '+fn new_impl() -> i32 { 2 }',
-      '+// ++ comment line',
-      '--- sql comment removed',
-      'diff --git a/crates/core/tests/integration.rs b/crates/core/tests/integration.rs',
-      '--- a/crates/core/tests/integration.rs',
-      '+++ b/crates/core/tests/integration.rs',
-      '@@ -0,0 +1,4 @@',
-      '+// 4 test lines ignored',
-      '+fn t1() {}',
-      '+fn t2() {}',
-      '+fn t3() {}',
-      'diff --git a/tests/root_suite.rs b/tests/root_suite.rs',
-      '--- a/tests/root_suite.rs',
-      '+++ b/tests/root_suite.rs',
-      '@@ -0,0 +1,2 @@',
-      '+fn root_t1() {}',
-      '+fn root_t2() {}',
-      'diff --git a/src/__tests__/helper.ts b/src/__tests__/helper.ts',
-      '--- a/src/__tests__/helper.ts',
-      '+++ b/src/__tests__/helper.ts',
-      '@@ -0,0 +1,2 @@',
-      '+export const x = 1;',
-      '+export const y = 2;',
-      'diff --git a/src/foo_test.go b/src/foo_test.go',
-      '--- a/src/foo_test.go',
-      '+++ b/src/foo_test.go',
-      '@@ -0,0 +1,2 @@',
-      '+func TestFoo() {}',
-      '+func TestBar() {}',
-      'diff --git a/src/foo.test.ts b/src/foo.test.ts',
-      '--- a/src/foo.test.ts',
-      '+++ b/src/foo.test.ts',
-      '@@ -0,0 +1,1 @@',
-      '+it("works", () => {});',
-      'diff --git a/src/foo.spec.js b/src/foo.spec.js',
-      '--- a/src/foo.spec.js',
-      '+++ b/src/foo.spec.js',
-      '@@ -0,0 +1,1 @@',
-      '+describe("x", () => {});',
-      'diff --git a/crates/sql/src/deleted.rs b/crates/sql/src/deleted.rs',
-      '--- a/crates/sql/src/deleted.rs',
-      '+++ /dev/null',
-      '@@ -1,2 +0,0 @@',
-      '-pub fn gone_1() {}',
-      '-pub fn gone_2() {}',
+      '@@ -1,2 +1,5 @@',
+      '+// Note: avoids unsafe and Mutex and #[repr(C)]',
+      '+pub fn compute(x: i32) -> i32 { x + 1 }',
     ].join('\n');
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [{ path: 'crates/core/src/engine.rs', status: 'M' }],
+        patch: safePatch,
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: false,
+      reasons: [],
+      changedProductionFiles: ['crates/core/src/engine.rs'],
+    });
 
-    const res = countChangedProductionLines(patch, [
-      { path: 'crates/core/src/engine.rs' },
-      { path: 'crates/core/tests/integration.rs' },
-      { path: 'crates/sql/src/deleted.rs' },
-    ]);
-    // 4 lines in engine.rs (1 -, 2 +, 1 --- in-hunk) + 2 lines in deleted.rs = 6
-    expect(res.changedProductionLines).toBe(6);
-    expect(res.changedProductionFiles).toEqual([
-      'crates/core/src/engine.rs',
-      'crates/sql/src/deleted.rs',
-    ]);
+    // 2. Test-only addition (even adding unsafe/Mutex) -> NO trigger
+    const testOnlyPatch = [
+      'diff --git a/crates/core/tests/foo_test.rs b/crates/core/tests/foo_test.rs',
+      '--- /dev/null',
+      '+++ b/crates/core/tests/foo_test.rs',
+      '@@ -0,0 +1,2 @@',
+      '+unsafe fn test_helper() {}',
+      '+let m = std::sync::Mutex::new(0);',
+    ].join('\n');
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [{ path: 'crates/core/tests/foo_test.rs', status: 'A' }],
+        patch: testOnlyPatch,
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: false,
+      reasons: [],
+      changedProductionFiles: [],
+    });
+
+    // 2b. Safe production edit + unsafe test addition in same round -> still NO trigger
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [
+          { path: 'crates/core/src/engine.rs', status: 'M' },
+          { path: 'crates/core/tests/foo_test.rs', status: 'A' },
+        ],
+        patch: `${safePatch}\n${testOnlyPatch}`,
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: false,
+      reasons: [],
+      changedProductionFiles: ['crates/core/src/engine.rs'],
+    });
+
+    // 3. New production file added -> triggers 'new-production-file'
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [{ path: 'crates/core/src/new_mod.rs', status: 'A' }],
+        patch: 'diff --git a/crates/core/src/new_mod.rs b/crates/core/src/new_mod.rs\n+++ b/crates/core/src/new_mod.rs\n+pub fn fresh() {}\n',
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: true,
+      reasons: ['new-production-file'],
+      changedProductionFiles: ['crates/core/src/new_mod.rs'],
+    });
+
+    // 4. Cross-unit seam edit spanning 2 units -> triggers 'cross-unit-seam-edit'
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [
+          { path: 'crates/core/src/engine.rs', status: 'M' },
+          { path: 'crates/sql/src/parser.rs', status: 'M' },
+        ],
+        patch: safePatch,
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: true,
+      reasons: ['cross-unit-seam-edit'],
+      changedProductionFiles: ['crates/core/src/engine.rs', 'crates/sql/src/parser.rs'],
+    });
+
+    // 5. Public-boundary unit edit -> triggers 'public-boundary-edit'
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [{ path: 'crates/capi/src/lib.rs', status: 'M' }],
+        patch: 'diff --git a/crates/capi/src/lib.rs b/crates/capi/src/lib.rs\n+++ b/crates/capi/src/lib.rs\n+pub fn api_ok() -> i32 { 0 }\n',
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: true,
+      reasons: ['public-boundary-edit'],
+      changedProductionFiles: ['crates/capi/src/lib.rs'],
+    });
+
+    // 6. Single-unit hard risk: Mutex, unsafe, #[cfg(target_os = ...)], #[repr(C)]
+    for (const [snippet, expectedReason] of [
+      ['+let lock = Mutex::new(1);', 'concurrency-unsafe-or-platform'],
+      ['+unsafe { ptr::read(p) }', 'concurrency-unsafe-or-platform'],
+      ['+#[cfg(target_os = "linux")]', 'concurrency-unsafe-or-platform'],
+      ['+#[repr(C)]', 'wire-format-or-external-abi'],
+    ] as const) {
+      const patch = [
+        'diff --git a/crates/core/src/engine.rs b/crates/core/src/engine.rs',
+        '--- a/crates/core/src/engine.rs',
+        '+++ b/crates/core/src/engine.rs',
+        '@@ -1 +1,2 @@',
+        snippet,
+      ].join('\n');
+      const res = evaluateStage4DiffAuditTrigger({
+        diffs: [{ path: 'crates/core/src/engine.rs', status: 'M' }],
+        patch,
+        plan,
+      });
+      expect(res.shouldAudit).toBe(true);
+      expect(res.reasons).toContain(expectedReason);
+    }
+
+    // 7. Language pack custom ffiPatterns also trigger via shared risk-gate helper
+    const packRes = evaluateStage4DiffAuditTrigger({
+      diffs: [{ path: 'crates/core/src/engine.rs', status: 'M' }],
+      patch: 'diff --git a/crates/core/src/engine.rs b/crates/core/src/engine.rs\n+++ b/crates/core/src/engine.rs\n+custom_native_bridge();\n',
+      plan,
+      languagePack: { policyPatterns: { ffiPatterns: ['custom_native_bridge'] } },
+    });
+    expect(packRes.shouldAudit).toBe(true);
+    expect(packRes.reasons).toContain('concurrency-unsafe-or-platform');
   });
 
-  it('countChangedProductionLines handles C-quoted Git paths, b/dev/null fallbacks, timestamps, and in-hunk --- a/ +++ b/ lines', () => {
-    const patch = [
-      // 1. C-quoted UTF-8 octal path + escaped quotes + timestamp on ---/+++
-      'diff --git "a/crates/caf\\303\\251/src/\\"lib\\".rs" "b/crates/caf\\303\\251/src/\\"lib\\".rs"',
-      '--- "a/crates/caf\\303\\251/src/\\"lib\\".rs"\t2026-12-15 00:00:00 +0000',
-      '+++ "b/crates/caf\\303\\251/src/\\"lib\\".rs"\t2026-12-15 00:00:01 +0000',
-      '@@ -1,2 +1,3 @@',
-      ' fn keep() {}',
-      '--- a/tests/fake_removed.rs',
-      '+++ b/tests/fake_added.rs',
-      '+fn still_in_quoted_prod_file() {}',
-      // 2. C-quoted test path must be excluded
-      'diff --git "a/crates/caf\\303\\251/tests/it.rs" "b/crates/caf\\303\\251/tests/it.rs"',
-      '--- "a/crates/caf\\303\\251/tests/it.rs"',
-      '+++ "b/crates/caf\\303\\251/tests/it.rs"',
-      '@@ -0,0 +1,2 @@',
-      '+++ b/crates/core/src/should_not_switch_to_prod.rs',
-      '+fn test_only_line() {}',
-      // 3. Deleted production file using b/dev/null (no ---/+++ headers) falls back to a/ path
-      'diff --git a/crates/core/src/gone.rs b/dev/null',
-      '@@ -1,2 +0,0 @@',
-      '-pub fn gone_a() {}',
-      '-pub fn gone_b() {}',
-      // 4. Plain unified diff (no diff --git) transitioning cleanly after hunk ends
-      '--- a/crates/core/src/plain_a.rs\t2026-12-15 00:00:00 +0000',
-      '+++ b/crates/core/src/plain_a.rs\t2026-12-15 00:00:01 +0000',
-      '@@ -1 +1,2 @@',
-      '--- a/should_stay_in_plain_a.rs',
-      '+++ b/tests/should_stay_in_plain_a.rs',
-      '+fn plain_a_added() {}',
-      '--- a/crates/core/src/plain_b_test.rs',
-      '+++ b/crates/core/src/plain_b_test.rs',
-      '@@ -0,0 +1 @@',
-      '+fn ignored_test_suffix() {}',
-    ].join('\n');
-
-    const res = countChangedProductionLines(patch);
-    // Quoted prod file: 3 changed lines (--- a/..., +++ b/..., +fn still_in_quoted_prod_file)
-    // Quoted test file: 0 (in-hunk +++ b/crates/core/... NOT misparsed as file header!)
-    // b/dev/null deleted prod file: 2 changed lines
-    // plain_a.rs: 3 changed lines; then hunk ends so plain_b_test.rs IS parsed as header and excluded (0 lines)!
-    expect(res.changedProductionLines).toBe(8);
-    expect(res.changedProductionFiles).toEqual([
-      'crates/café/src/"lib".rs',
-      'crates/core/src/gone.rs',
-      'crates/core/src/plain_a.rs',
-    ]);
-  });
-
-  it('runStage4DiffAudit filters waivers & minor findings, includes Upstream Source Context, tolerates transient failures, and respects cancellation', async () => {
+  it('runStage4DiffAudit filters waivers & minor findings, includes triggerReasons and Upstream Source Context, tolerates transient failures, and respects cancellation', async () => {
     const spec = makeMinimalSpec({
       waivers: [
         { id: 'w-diff', scope: 'audit-debt:core:waived-1', reason: 'Known variance' },
@@ -2053,19 +2089,25 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
       scopeLabel: 'verified',
       round: 1,
       changedProductionFiles: ['crates/core/src/lib.rs'],
-      changedProductionLines: 300,
+      triggerReasons: ['new-production-file', 'concurrency-unsafe-or-platform'],
       patch: 'diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs\n+fn x() {}\n',
     });
 
     expect(spanKinds).toEqual(['stage4-diff-audit']);
     expect(leaseReleased).toBe(1);
     expect(capturedTargetFiles).toEqual(['crates/core/src/lib.rs']);
-    expect(capturedSections?.['Diff-Scoped Stage 4 Audit Scope']).toContain('300 changed production line(s)');
+    expect(capturedSections?.['Diff-Scoped Stage 4 Audit Scope']).toContain(
+      'triggered by: new-production-file, concurrency-unsafe-or-platform',
+    );
     expect(capturedSections?.['Upstream Source Context']).toContain('`src/core.c`');
     expect(res1.blockingFindings.map((f) => f.id)).toEqual(['real-bug']);
     expect(res1.gateResult?.gateName).toBe('verified-diff-audit');
     expect(res1.gateResult?.passed).toBe(false);
     expect(res1.gateResult?.findings.map((f) => f.id)).toEqual(['real-bug']);
+    expect(res1.gateResult?.evidence?.triggerReasons).toEqual([
+      'new-production-file',
+      'concurrency-unsafe-or-platform',
+    ]);
 
     // 2. Transient provider failure returns empty blockingFindings without throwing
     const res2 = await runStage4DiffAudit({
@@ -2079,7 +2121,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
       scopeLabel: 'verified',
       round: 2,
       changedProductionFiles: ['crates/core/src/lib.rs'],
-      changedProductionLines: 300,
+      triggerReasons: ['new-production-file'],
       patch: '+fn x() {}\n',
     });
     expect(res2.blockingFindings).toEqual([]);
@@ -2097,7 +2139,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         scopeLabel: 'verified',
         round: 3,
         changedProductionFiles: ['crates/core/src/lib.rs'],
-        changedProductionLines: 300,
+        triggerReasons: ['new-production-file'],
         patch: '+fn x() {}\n',
       }),
     ).rejects.toThrow(/cancelled/i);
@@ -2137,7 +2179,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
       scopeLabel: 'verified',
       round: 4,
       changedProductionFiles: ['crates/core/src/lib.rs'],
-      changedProductionLines: 300,
+      triggerReasons: ['public-boundary-edit'],
       patch: mixedPatch,
     });
 
@@ -2159,7 +2201,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     }
   });
 
-  it('triggers Stage 4 diff-scoped audit only above stage4DiffAuditMinLines, grounds serial resolvers with Upstream Source Context, forwards blocking findings once, and tolerates transient diff-audit errors', async () => {
+  it('triggers Stage 4 diff-scoped audit on structural/risk-gate signals, grounds serial resolvers with Upstream Source Context, forwards blocking findings once, and tolerates transient diff-audit errors', async () => {
     const root = await makeTempDir('stage4-diff-audit-e2e');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2181,7 +2223,6 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         sampleRate: 0,
         maxStage4Rounds: 6,
         stage4ParallelWidth: 1,
-        stage4DiffAuditMinLines: 20,
       },
       policy: {
         waivers: [
@@ -2231,7 +2272,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         if (req.role === 'auditor') {
           if (req.prompt.includes('Diff-Scoped Stage 4 Audit Scope')) {
             diffAuditPrompts.push(req.prompt);
-            // Diff audit #1 (after Round 1 large production edit): returns 1 waived + 1 real blocking finding
+            // Diff audit #1 (after Round 1 new production file + Mutex): returns 1 waived + 1 real blocking finding
             if (diffAuditPrompts.length === 1) {
               return {
                 json: {
@@ -2259,14 +2300,14 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
                 },
               };
             }
-            // Diff audit #2 (after Round 3 large production edit): transient failure -> MUST NOT abort convergence!
+            // Diff audit #2 (after Round 3 #[repr(C)] hard-risk edit): transient failure -> MUST NOT abort convergence!
             return { failExit: 1, stderr: 'transient 422 provider error' };
           }
 
           if (req.prompt.includes('Cross-Unit Final Audit Scope')) {
             crossUnitAuditCalls += 1;
             const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-            // Fail first cross-unit audit to verify isAuditOnlyFailure large edit does NOT trigger duplicate diff audit!
+            // Fail first cross-unit audit to verify isAuditOnlyFailure new production file does NOT trigger duplicate diff audit!
             if (!content.includes('AUDIT_FINAL_OK')) {
               return {
                 json: {
@@ -2312,23 +2353,37 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
           resolverPrompts.push(req.prompt);
           const idx = resolverPrompts.length;
           if (idx === 1) {
-            // Round 1: substantial production edit (>= 20 lines) -> triggers diff audit #1!
-            const bigBody = Array.from({ length: 25 }, (_, i) => `pub fn helper_${i}() -> i32 { ${i} }`).join('\n');
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ROUND_1\n${bigBody}\npub fn run_u1() -> i32 { 1 }\n`);
+            // Round 1: new production file + Mutex -> triggers diff audit #1!
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/impl_u1.rs',
+              '// ROUND_1\nuse std::sync::Mutex;\npub fn run_u1() -> i32 { let _m = Mutex::new(1); 1 }\n',
+            );
+            await writeTargetFile(req.cwd, 'crates/u1/src/hook.rs', 'pub fn hook_fn() -> i32 { 1 }\n');
           } else if (idx === 2) {
-            // Round 2: tiny production edit (< 20 lines) + huge test file (30 lines) -> MUST NOT trigger diff audit!
+            // Round 2: single-unit safe-Rust modification + new test file -> MUST NOT trigger diff audit!
             const existing = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', existing.replace('// ROUND_1', '// ROUND_2'));
-            const bigTests = Array.from({ length: 30 }, (_, i) => `#[test] fn t_${i}() { assert_eq!(1, 1); }`).join('\n');
-            await writeTargetFile(req.cwd, 'crates/u1/tests/big_test.rs', `${bigTests}\n`);
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/tests/big_test.rs',
+              '#[test] fn t_1() { let _m = std::sync::Mutex::new(0); assert_eq!(1, 1); }\n',
+            );
           } else if (idx === 3) {
-            // Round 3: substantial production edit (>= 20 lines) fixing oracle -> triggers diff audit #2 (transient error, tolerated!)
-            const bigBody2 = Array.from({ length: 25 }, (_, i) => `pub fn helper_v2_${i}() -> i32 { ${i + 1} }`).join('\n');
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ORACLE_PASS\n${bigBody2}\npub fn run_u1() -> i32 { 42 }\n`);
+            // Round 3: wire/ABI hard-risk edit (#[repr(C)]) fixing oracle -> triggers diff audit #2 (transient error, tolerated!)
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/impl_u1.rs',
+              '// ORACLE_PASS\n#[repr(C)]\npub struct WireHdr { pub magic: u32 }\npub fn run_u1() -> i32 { 42 }\n',
+            );
           } else {
-            // Round 4 (isAuditOnlyFailure): substantial production edit (>= 20 lines) -> MUST NOT trigger duplicate diff audit!
-            const bigBody3 = Array.from({ length: 25 }, (_, i) => `pub fn helper_v3_${i}() -> i32 { ${i + 2} }`).join('\n');
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ORACLE_PASS AUDIT_FINAL_OK\n${bigBody3}\npub fn run_u1() -> i32 { 42 }\n`);
+            // Round 4 (isAuditOnlyFailure): new production file -> MUST NOT trigger duplicate diff audit!
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/impl_u1.rs',
+              '// ORACLE_PASS AUDIT_FINAL_OK\npub fn run_u1() -> i32 { 42 }\n',
+            );
+            await writeTargetFile(req.cwd, 'crates/u1/src/audit_fix.rs', 'pub fn audit_fix() {}\n');
           }
           return {
             json: {
@@ -2374,10 +2429,12 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(crossUnitAuditCalls).toBe(2);
-    // Only Round 1 and Round 3 triggered diff-audit (NOT Round 2 small+test-only edit, NOT Round 4 isAuditOnlyFailure!)
+    // Only Round 1 (new-production-file + concurrency) and Round 3 (wire-format-or-external-abi) triggered diff-audit!
     expect(diffAuditPrompts).toHaveLength(2);
+    expect(diffAuditPrompts[0]).toContain('triggered by: new-production-file, concurrency-unsafe-or-platform');
     expect(diffAuditPrompts[0]).toContain('Upstream Source Context');
     expect(diffAuditPrompts[0]).toContain('`src/core.c`');
+    expect(diffAuditPrompts[1]).toContain('triggered by: wire-format-or-external-abi');
 
     expect(resolverPrompts).toHaveLength(4);
     // Every serial resolver received Upstream Source Context with mapped source file & boundary contract
@@ -2406,8 +2463,8 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     }
   });
 
-  it('disables incremental Stage 4 diff-scoped audit when stage4DiffAuditMinLines is 0', async () => {
-    const root = await makeTempDir('stage4-diff-audit-disabled');
+  it('skips incremental Stage 4 diff-scoped audit for large single-unit safe-Rust modifications without structural or hard-risk signals', async () => {
+    const root = await makeTempDir('stage4-diff-audit-safe-skip');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -2415,7 +2472,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
 
     const spec = parseMigrationSpec({
-      projectName: 'stage4-diff-audit-disabled',
+      projectName: 'stage4-diff-audit-safe-skip',
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
@@ -2428,12 +2485,10 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         sampleRate: 0,
         maxStage4Rounds: 3,
         stage4ParallelWidth: 1,
-        stage4DiffAuditMinLines: 0,
       },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
     });
-    expect(spec.verification.stage4DiffAuditMinLines).toBe(0);
 
     const units: CompilationUnitSpec[] = [
       { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
@@ -2483,12 +2538,13 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
           };
         }
         if (req.role === 'resolver') {
+          // 300 lines of purely safe single-unit Rust -> zero structural/risk signals -> MUST NOT trigger diff audit!
           const bigBody = Array.from({ length: 300 }, (_, i) => `pub fn fn_${i}() -> i32 { ${i} }`).join('\n');
           await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ORACLE_PASS\n${bigBody}\npub fn run_u1() -> i32 { 42 }\n`);
           return {
             json: {
               status: 'completed',
-              summary: 'Large fix',
+              summary: 'Large safe fix',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
               modifiedFiles: ['crates/u1/src/impl_u1.rs'],
@@ -2510,7 +2566,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     );
 
     const runtime = new AamfRuntime(spec, {
-      runId: 'run-diff-audit-disabled',
+      runId: 'run-diff-audit-safe-skip',
       sandbox,
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
@@ -2545,7 +2601,6 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         sampleRate: 0,
         maxStage4Rounds: 6,
         stage4ParallelWidth: 1,
-        stage4DiffAuditMinLines: 15,
       },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
@@ -2622,17 +2677,17 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
           resolverPrompts.push(req.prompt);
           const idx = resolverPrompts.length;
           if (idx === 1) {
-            // Round 1: substantial production edit -> triggers diff audit producing `diff-survive-zero-edit`
-            const body = Array.from({ length: 20 }, (_, i) => `pub fn h_${i}() -> i32 { ${i} }`).join('\n');
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// R1\n${body}\npub fn run_u1() -> i32 { 1 }\n`);
+            // Round 1: adds new production file -> triggers diff audit producing `diff-survive-zero-edit`
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// R1\npub fn run_u1() -> i32 { 1 }\n');
+            await writeTargetFile(req.cwd, 'crates/u1/src/extra.rs', 'pub fn extra() -> i32 { 1 }\n');
           } else if (idx === 2) {
             // Round 2: ZERO edits -> pendingDiffAuditFindings MUST be retained for Round 3!
           } else if (idx === 3) {
-            // Round 3: tiny production edit (< 15 lines) -> promotes edit & clears pendingDiffAuditFindings!
+            // Round 3: single-unit safe edit -> promotes edit & clears pendingDiffAuditFindings without re-triggering diff audit!
             const existing = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', existing.replace('// R1', '// R3'));
           } else {
-            // Round 4: tiny edit fixing oracle
+            // Round 4: safe edit fixing oracle
             const existing = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', existing.replace('// R3', '// ORACLE_PASS'));
           }

@@ -11,8 +11,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -46,10 +47,12 @@ import {
   resolveUnitPackageName,
 } from '../../src/pipeline/index.js';
 import { externalDepsGuardGate } from '../../src/verification/index.js';
-import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../src/workspace/index.js';
+import { RunLedger, SandboxService } from '../../src/workspace/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'edge-cases');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'edge-cases');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -64,7 +67,8 @@ async function writeTargetFile(cwd: string, relPath: string, content: string): P
   await writeFile(full, content, 'utf-8');
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -649,6 +653,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     // Stage 1: architect fails every repair round -> throws
     const rtArchFail = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-arch-fail',
       sandbox: createMockSandbox(async () => ({ fail: 'architect crashed' })),
       backend: new MockAdapter(),
@@ -670,6 +675,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       pipeline: { stateDir: stateDir2, confinement: { enabled: false } },
     });
     const rtS2Fail = new AamfRuntime(spec2, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-s2-fail',
       sandbox: createMockSandbox(
         async (req) => {
@@ -951,6 +957,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     const capturedPrompts: { role: AgentRole; prompt: string; taskId?: string }[] = [];
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-scc-splits',
       sandbox: createMockSandbox(async (req) => {
         capturedPrompts.push({ role: req.role, prompt: req.prompt, taskId: req.taskId });
@@ -1066,6 +1073,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let failTest = true;
     let sawRunningSnapshot = false;
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-att-resume',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1138,7 +1146,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     // Verify failed attempt tree was pinned in Git and recorded in SQLite
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-att-resume', autoInit: false });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-att-resume', autoInit: false });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
     let persistedTaskId = '';
     let persistedTree = '';
@@ -1171,6 +1179,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let restoredContentOnDisk = '';
     let resumeImplementerPrompt = '';
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-att-resume',
       logger,
       backend: new MockAdapter(),
@@ -1324,6 +1333,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     }
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-loc-bnd',
       backend: new RecordingAdapter(),
       sourceIndexService,
@@ -1476,6 +1486,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let appSawEvolvedCoreOnDisk = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-api-evo',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1640,6 +1651,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let sawFrozenQueuePrompt = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-ug-causal',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -1832,6 +1844,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const spySandbox = new SpySandboxService(makeAgentDelegate());
     const addPortSpy = vi.spyOn(spySandbox, 'addAllowedLoopbackPort');
     const rtCopilot = new AamfRuntime(makeRuntimeSpec('copilot', stateDir), {
+      ...fakeWs.runtimeOptions,
       runId: 'run-tidx-copilot',
       sandbox: spySandbox,
       backend: new McpCapturingAdapter(),
@@ -1867,6 +1880,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // 2. When targetIndex.start() throws, Stage 3 logs a warning and still succeeds
     const stateDir2 = join(root, 'state-fail-start');
     const rtWarn = new AamfRuntime(makeRuntimeSpec('copilot', stateDir2), {
+      ...fakeWs.runtimeOptions,
       runId: 'run-tidx-warn',
       sandbox: makeAgentDelegate(),
       backend: new MockAdapter(),
@@ -1887,6 +1901,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let replayServerStarts = 0;
     const stateDir3 = join(root, 'state-replay-default');
     const rtReplay = new AamfRuntime(makeRuntimeSpec('replay', stateDir3), {
+      ...fakeWs.runtimeOptions,
       runId: 'run-tidx-replay',
       sandbox: makeAgentDelegate(),
       backend: new MockAdapter(),
@@ -1949,6 +1964,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let u3ImplInvoked = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-lead-deadlock',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -2074,6 +2090,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     let sawPartialFixOnNextAudit = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-assets-partial',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),

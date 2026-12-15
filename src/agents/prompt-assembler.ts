@@ -367,8 +367,12 @@ function compileDiagnosticPackSection(pack: DiagnosticPack): string {
           ? ` (${f.filePath}:${f.line})`
           : ` (${f.filePath})`
         : '';
+      const repair =
+        f.repairPaths && f.repairPaths.length > 0
+          ? ` [repair: ${f.repairPaths.join(', ')}]`
+          : '';
       const fix = f.suggestedFix ? ` — Suggested fix: ${f.suggestedFix}` : '';
-      lines.push(`- [\`${f.id}\`] **${f.severity.toUpperCase()}** (${f.category})${loc}: ${f.message}${fix}`);
+      lines.push(`- [\`${f.id}\`] **${f.severity.toUpperCase()}** (${f.category})${loc}${repair}: ${f.message}${fix}`);
     }
     sections.push(lines.join('\n'));
   }

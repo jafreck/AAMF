@@ -12,6 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { AuditorOutput } from '../agents/index.js';
+import type { LanguagePackMetadata } from '../languages/types.js';
 import type {
   CompilationUnitSpec,
   FrozenPlan,
@@ -23,6 +24,7 @@ import { resolveSourceAssetRole, type MigrationSpec } from '../spec/schema.js';
 import {
   STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   auditFindingToWaiverTarget,
+  detectProductionDiffHardRisk,
   enforcePositiveEvidence,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
@@ -47,18 +49,6 @@ const MAX_TOTAL_SOURCE_FILES = 40;
 const MAX_BOUNDARY_CONTRACTS = 10;
 const MAX_DIFF_AUDIT_FILES_LISTED = 40;
 const MAX_DIFF_AUDIT_PATCH_CHARS = 16_000;
-const DIFF_HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-const GIT_C_ESCAPES: Readonly<Record<string, number>> = {
-  a: 0x07,
-  b: 0x08,
-  t: 0x09,
-  n: 0x0a,
-  v: 0x0b,
-  f: 0x0c,
-  r: 0x0d,
-  '"': 0x22,
-  '\\': 0x5c,
-};
 const LEAF_EXCLUSION_RULE =
   '- Do NOT re-litigate internal algorithms of already-certified leaf units unless a public boundary export, ABI contract, interface implementation, or cross-unit seam is broken.';
 const RETRYABLE_ERROR_KINDS = new Set([
@@ -842,8 +832,18 @@ function aggregateShardOutcomes(
       const existingIdx = dedupIndex.get(dupKey);
       if (existingIdx !== undefined) {
         const existing = aggregatedFindings[existingIdx]!;
+        const mergedRepairPaths =
+          existing.repairPaths || f.repairPaths
+            ? [...new Set([...(existing.repairPaths ?? []), ...(f.repairPaths ?? [])])].sort()
+            : undefined;
         if (SEVERITY_RANK[f.severity] > SEVERITY_RANK[existing.severity]) {
-          aggregatedFindings[existingIdx] = { ...f, id: existing.id };
+          aggregatedFindings[existingIdx] = {
+            ...f,
+            id: existing.id,
+            ...(mergedRepairPaths && mergedRepairPaths.length > 0 ? { repairPaths: mergedRepairPaths } : {}),
+          };
+        } else if (mergedRepairPaths && mergedRepairPaths.length > 0) {
+          aggregatedFindings[existingIdx] = { ...existing, repairPaths: mergedRepairPaths };
         }
         continue;
       }
@@ -1014,8 +1014,16 @@ export interface BuildStage4SourceContextInput {
   readonly changedPaths?: readonly string[];
 }
 
-export interface ChangedProductionLinesResult {
-  readonly changedProductionLines: number;
+export interface EvaluateStage4DiffAuditTriggerInput {
+  readonly diffs: readonly Pick<TreeDiffEntry, 'path' | 'status'>[];
+  readonly patch: string;
+  readonly plan?: Pick<FrozenPlan, 'units'>;
+  readonly languagePack?: Pick<LanguagePackMetadata, 'policyPatterns'>;
+}
+
+export interface Stage4DiffAuditTriggerResult {
+  readonly shouldAudit: boolean;
+  readonly reasons: readonly string[];
   readonly changedProductionFiles: readonly string[];
 }
 
@@ -1026,7 +1034,7 @@ export interface RunStage4DiffAuditInput {
   readonly scopeLabel: string;
   readonly round: number;
   readonly changedProductionFiles: readonly string[];
-  readonly changedProductionLines: number;
+  readonly triggerReasons: readonly string[];
   readonly patch: string;
   readonly parentSpanId?: string;
 }
@@ -1074,9 +1082,14 @@ export function buildStage4SourceContextSection(
     if (unitById.has(unitId)) matchedUnitIds.add(unitId);
   }
   for (const finding of input.findings ?? []) {
-    if (!finding.filePath) continue;
-    const matched = findMostSpecificUnitForPath(finding.filePath, unitsByPathDesc);
-    if (matched) matchedUnitIds.add(matched.id);
+    if (finding.filePath) {
+      const matched = findMostSpecificUnitForPath(finding.filePath, unitsByPathDesc);
+      if (matched) matchedUnitIds.add(matched.id);
+    }
+    for (const repairPath of finding.repairPaths ?? []) {
+      const matched = findMostSpecificUnitForPath(repairPath, unitsByPathDesc);
+      if (matched) matchedUnitIds.add(matched.id);
+    }
   }
   for (const changedPath of input.changedPaths ?? []) {
     const matched = findMostSpecificUnitForPath(changedPath, unitsByPathDesc);
@@ -1137,128 +1150,15 @@ export function buildStage4SourceContextSection(
   return lines.join('\n');
 }
 
-function decodeGitCQuotedString(quoted: string): string {
-  const inner = quoted.slice(1, -1);
-  const bytes: number[] = [];
-  for (let i = 0; i < inner.length; i++) {
-    if (inner[i] === '\\' && i + 1 < inner.length) {
-      const oct = /^[0-7]{3}/.exec(inner.slice(i + 1));
-      if (oct) {
-        bytes.push(Number.parseInt(oct[0], 8) & 0xff);
-        i += 3;
-        continue;
-      }
-      const next = inner[i + 1]!;
-      const mapped = GIT_C_ESCAPES[next];
-      if (mapped !== undefined) {
-        bytes.push(mapped);
-      } else {
-        for (const b of Buffer.from(next, 'utf8')) bytes.push(b);
-      }
-      i += 1;
-      continue;
-    }
-    const code = inner.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < inner.length) {
-      for (const b of Buffer.from(inner.slice(i, i + 2), 'utf8')) bytes.push(b);
-      i += 1;
-      continue;
-    }
-    for (const b of Buffer.from(inner[i]!, 'utf8')) bytes.push(b);
-  }
-  return Buffer.from(bytes).toString('utf8');
-}
-
-function parseGitHeaderPath(
-  raw: string,
-  prefix: 'a/' | 'b/',
-  stripTimestamp = false,
-): string | undefined {
-  let token = raw;
-  if (stripTimestamp) {
-    const tabIdx = token.indexOf('\t');
-    if (tabIdx >= 0) token = token.slice(0, tabIdx);
-  }
-  token = token.trim();
-  if (!token) return undefined;
-  const decoded =
-    token.length >= 2 && token.startsWith('"') && token.endsWith('"')
-      ? decodeGitCQuotedString(token)
-      : token;
-  if (decoded === '/dev/null' || decoded === 'dev/null') return undefined;
-  const unprefixed = decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded;
-  if (unprefixed === '/dev/null' || unprefixed === 'dev/null') return undefined;
-  const norm = normalizeRelPath(unprefixed);
-  if (!norm || norm === '/dev/null' || norm === 'dev/null') return undefined;
-  return norm;
-}
-
-function parseDiffGitHeader(
-  line: string,
-): { readonly oldPath?: string; readonly newPath?: string } | undefined {
-  if (!line.startsWith('diff --git ')) return undefined;
-  const rest = line.slice('diff --git '.length);
-  let tokA: string;
-  let tokB: string;
-
-  if (rest.startsWith('"')) {
-    let end = -1;
-    for (let i = 1; i < rest.length; i++) {
-      if (rest[i] === '\\') {
-        i += 1;
-        continue;
-      }
-      if (rest[i] === '"') {
-        end = i;
-        break;
-      }
-    }
-    if (end < 0 || rest[end + 1] !== ' ') return undefined;
-    tokA = rest.slice(0, end + 1);
-    tokB = rest.slice(end + 2);
-  } else if (rest.endsWith('"') && rest.includes(' "')) {
-    const sep = rest.indexOf(' "');
-    tokA = rest.slice(0, sep);
-    tokB = rest.slice(sep + 1);
-  } else {
-    let sep = -1;
-    if (rest.length % 2 === 1) {
-      const mid = (rest.length - 1) / 2;
-      if (
-        rest[mid] === ' '
-        && rest.startsWith('a/')
-        && rest.slice(mid + 1).startsWith('b/')
-        && rest.slice(2, mid) === rest.slice(mid + 3)
-      ) {
-        sep = mid;
-      }
-    }
-    if (sep < 0) {
-      sep = rest.endsWith(' /dev/null')
-        ? rest.length - ' /dev/null'.length
-        : rest.lastIndexOf(' b/');
-    }
-    if (sep < 0) return undefined;
-    tokA = rest.slice(0, sep);
-    tokB = rest.slice(sep + 1);
-  }
-
-  const oldPath = parseGitHeaderPath(tokA, 'a/');
-  const newPath = parseGitHeaderPath(tokB, 'b/');
-  return {
-    ...(oldPath ? { oldPath } : {}),
-    ...(newPath ? { newPath } : {}),
-  };
-}
-
 function stripTestFileDiffSections(patch: string): string {
   if (!patch.includes('diff --git ')) return patch;
   const kept: string[] = [];
   let skipping = false;
   for (const line of patch.split(/\r?\n/)) {
-    const header = parseDiffGitHeader(line);
-    if (header) {
-      const filePath = header.newPath ?? header.oldPath;
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/.exec(line);
+      const rawPath = m?.[2] && m[2] !== 'dev/null' ? m[2] : m?.[1];
+      const filePath = rawPath ? normalizeRelPath(rawPath) : undefined;
       skipping = filePath !== undefined && isTestFilePath(filePath);
     }
     if (!skipping) {
@@ -1282,101 +1182,63 @@ function truncateDiffPatch(patch: string, maxChars: number): string {
 }
 
 /**
- * Count added and removed content lines across non-test production files in a
- * unified Git diff patch.
+ * Pure, zero-magic-number structural + hard-risk trigger for Stage 4
+ * incremental diff-scoped audits. Fires iff non-test production files changed
+ * and at least one deterministic signal holds:
+ * 1. A new production file was added (`status === 'A'`).
+ * 2. Production edits span `>= 2` compilation units (`cross-unit-seam-edit`).
+ * 3. Any edited production file falls in an `isPublicBoundary` unit or the
+ *    production diff adds hard-risk wire/ABI or concurrency/unsafe/platform code.
  */
-export function countChangedProductionLines(
-  patch: string,
-  diffs?: readonly Pick<TreeDiffEntry, 'path'>[],
-): ChangedProductionLinesResult {
-  const productionFiles = new Set<string>();
-  for (const d of diffs ?? []) {
-    const norm = normalizeRelPath(d.path);
-    if (norm && !isTestFilePath(norm)) {
-      productionFiles.add(norm);
-    }
+export function evaluateStage4DiffAuditTrigger(
+  input: EvaluateStage4DiffAuditTriggerInput,
+): Stage4DiffAuditTriggerResult {
+  const prodDiffs = input.diffs
+    .map((d) => ({ path: normalizeRelPath(d.path), status: d.status }))
+    .filter((d) => d.path.length > 0 && !isTestFilePath(d.path));
+
+  const changedProductionFiles = [...new Set(prodDiffs.map((d) => d.path))].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  if (changedProductionFiles.length === 0) {
+    return { shouldAudit: false, reasons: [], changedProductionFiles: [] };
   }
 
-  let changedProductionLines = 0;
-  let currentFile: string | undefined;
-  let currentIsProduction = false;
-  let inHunk = false;
-  let remainingOld = 0;
-  let remainingNew = 0;
+  const reasons: string[] = [];
 
-  for (const line of patch.split(/\r?\n/)) {
-    const diffHeader = parseDiffGitHeader(line);
-    if (diffHeader) {
-      inHunk = false;
-      remainingOld = 0;
-      remainingNew = 0;
-      currentFile = diffHeader.newPath ?? diffHeader.oldPath;
-      currentIsProduction = currentFile !== undefined && !isTestFilePath(currentFile);
-      continue;
+  if (prodDiffs.some((d) => d.status === 'A')) {
+    reasons.push('new-production-file');
+  }
+
+  const unitsByPathDesc = input.plan?.units
+    ? sortUnitsByTargetPathDesc(input.plan.units)
+    : [];
+  const touchedUnits = new Map<string, CompilationUnitSpec>();
+  for (const filePath of changedProductionFiles) {
+    const matched = findMostSpecificUnitForPath(filePath, unitsByPathDesc);
+    if (matched) touchedUnits.set(matched.id, matched);
+  }
+  if (touchedUnits.size >= 2) {
+    reasons.push('cross-unit-seam-edit');
+  }
+  if ([...touchedUnits.values()].some((u) => u.isPublicBoundary === true)) {
+    reasons.push('public-boundary-edit');
+  }
+
+  if (input.patch.trim().length > 0) {
+    const diffRisk = detectProductionDiffHardRisk(input.patch, input.languagePack);
+    if (diffRisk.hasWireOrAbi) {
+      reasons.push('wire-format-or-external-abi');
     }
-
-    const hunkMatch = DIFF_HUNK_HEADER_RE.exec(line);
-    if (hunkMatch) {
-      remainingOld = hunkMatch[2] !== undefined ? Number.parseInt(hunkMatch[2], 10) : 1;
-      remainingNew = hunkMatch[4] !== undefined ? Number.parseInt(hunkMatch[4], 10) : 1;
-      inHunk = remainingOld > 0 || remainingNew > 0;
-      continue;
-    }
-
-    if (!inHunk) {
-      if (line.startsWith('--- ')) {
-        const parsed = parseGitHeaderPath(line.slice(4), 'a/', true);
-        if (parsed) {
-          currentFile = parsed;
-          currentIsProduction = !isTestFilePath(parsed);
-        }
-        continue;
-      }
-      if (line.startsWith('+++ ')) {
-        const parsed = parseGitHeaderPath(line.slice(4), 'b/', true);
-        if (parsed) {
-          currentFile = parsed;
-          currentIsProduction = !isTestFilePath(parsed);
-        }
-        continue;
-      }
-      continue;
-    }
-
-    if (line.startsWith('\\')) {
-      continue;
-    }
-
-    if (line.startsWith(' ') || line === '') {
-      if (remainingOld > 0) remainingOld -= 1;
-      if (remainingNew > 0) remainingNew -= 1;
-      if (remainingOld === 0 && remainingNew === 0) inHunk = false;
-      continue;
-    }
-
-    if (line.startsWith('-')) {
-      if (remainingOld > 0) remainingOld -= 1;
-      if (currentFile && currentIsProduction) {
-        changedProductionLines += 1;
-        productionFiles.add(currentFile);
-      }
-      if (remainingOld === 0 && remainingNew === 0) inHunk = false;
-      continue;
-    }
-
-    if (line.startsWith('+')) {
-      if (remainingNew > 0) remainingNew -= 1;
-      if (currentFile && currentIsProduction) {
-        changedProductionLines += 1;
-        productionFiles.add(currentFile);
-      }
-      if (remainingOld === 0 && remainingNew === 0) inHunk = false;
+    if (diffRisk.hasConcurrencyUnsafeOrPlatform) {
+      reasons.push('concurrency-unsafe-or-platform');
     }
   }
 
   return {
-    changedProductionLines,
-    changedProductionFiles: [...productionFiles].sort((a, b) => a.localeCompare(b)),
+    shouldAudit: reasons.length > 0,
+    reasons,
+    changedProductionFiles,
   };
 }
 
@@ -1389,7 +1251,7 @@ export function formatDiffAuditFindingsSection(
 ): string | undefined {
   if (findings.length === 0) return undefined;
   const lines = [
-    'The previous round promoted a substantial production diff and an incremental diff-scoped audit flagged the following blocking defect(s). Address them directly while resolving the remaining failures:',
+    'An incremental diff-scoped audit of the previous round\'s promoted production diff flagged the following blocking defect(s). Address them directly while resolving the remaining failures:',
     ...findings.map((f) => {
       const loc = f.filePath
         ? ` (${f.filePath}${f.line !== undefined ? `:${f.line}` : ''})`
@@ -1403,8 +1265,8 @@ export function formatDiffAuditFindingsSection(
 
 /**
  * Run a focused, resilient, advisory diff-scoped Stage 4 audit on a newly
- * promoted substantial production edit so newly introduced seam bugs are
- * surfaced to the next convergence round while the diff is fresh.
+ * promoted high-risk or seam-spanning production edit so newly introduced bugs
+ * are surfaced to the next convergence round while the diff is fresh.
  */
 export async function runStage4DiffAudit(
   input: RunStage4DiffAuditInput,
@@ -1416,7 +1278,7 @@ export async function runStage4DiffAudit(
     scopeLabel,
     round,
     changedProductionFiles,
-    changedProductionLines,
+    triggerReasons,
     patch,
     parentSpanId,
   } = input;
@@ -1424,6 +1286,8 @@ export async function runStage4DiffAudit(
   if (ctx.signal?.aborted) {
     throw new Error(`Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) cancelled`);
   }
+
+  const reasonList = triggerReasons.join(', ') || 'production-diff';
 
   return runWithSpan(
     ctx,
@@ -1435,13 +1299,16 @@ export async function runStage4DiffAudit(
       meta: {
         scopeLabel,
         round,
-        changedProductionLines,
+        triggerReasons: [...triggerReasons],
         changedProductionFileCount: changedProductionFiles.length,
       },
     },
     async () => {
       const start = Date.now();
       const gateName = `${scopeLabel}-diff-audit`;
+      ctx.logger.info(
+        `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) triggered by [${reasonList}] across ${changedProductionFiles.length} production file(s)`,
+      );
       const lease = await ctx.worktreePool.acquire(commitOid, {
         leaseId: `stage4-diff-audit-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
       });
@@ -1453,7 +1320,7 @@ export async function runStage4DiffAudit(
 
         const extraSections: Record<string, string> = {
           'Diff-Scoped Stage 4 Audit Scope': [
-            `Incremental diff-scoped Stage 4 audit of ${changedProductionLines} changed production line(s) across ${changedProductionFiles.length} non-test file(s) on tree \`${treeOid}\` (round ${round}).`,
+            `Incremental diff-scoped Stage 4 audit of ${changedProductionFiles.length} changed production file(s) on tree \`${treeOid}\` (round ${round}; triggered by: ${reasonList}).`,
             `Changed production files: ${listedFiles.map((f) => `\`${f}\``).join(', ')}${omittedFiles > 0 ? `, ... (+${omittedFiles} more)` : ''}`,
             'Inspect **strictly** for critical or major bugs introduced by this diff:',
             '- Missing production hooks, registrations, or cross-module wiring.',
@@ -1561,7 +1428,7 @@ export async function runStage4DiffAudit(
 
         if (blockingFindings.length > 0) {
           ctx.logger.warn(
-            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) flagged ${blockingFindings.length} blocking finding(s) in ${changedProductionLines} changed production line(s); forwarding to next round`,
+            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}, triggers: ${reasonList}) flagged ${blockingFindings.length} blocking finding(s) across ${changedProductionFiles.length} production file(s); forwarding to next round`,
           );
         }
 
@@ -1574,7 +1441,7 @@ export async function runStage4DiffAudit(
             gateKind: 'diff-audit',
             status: passed ? 'passed' : 'failed',
             round,
-            changedProductionLines,
+            triggerReasons: [...triggerReasons],
             changedProductionFiles: [...changedProductionFiles],
             waivedCount,
           },

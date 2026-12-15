@@ -223,11 +223,6 @@ export const VerificationSpecSchema = z.object({
    * strict frozen causal filtering (defaults to 1 for < 10 units, 2 for >= 10 units).
    */
   stage4AuditFreezeAfterSweeps: z.number().int().min(1).max(5).optional(),
-  /**
-   * Minimum changed non-test production lines in a promoted Stage 4 repair round
-   * to trigger an advisory incremental diff-scoped audit (0 disables).
-   */
-  stage4DiffAuditMinLines: z.number().int().min(0).max(50_000).default(250),
   /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
   maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */

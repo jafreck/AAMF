@@ -16,12 +16,12 @@ import type {
   FlowCheckpointSnapshot,
 } from '@cadre-dev/framework/flow';
 import type { PromotionReceipt } from '../spec/contracts.js';
-import type { GitWorkspaceRepo } from '../workspace/git-repo.js';
+import type { WorkspaceGitRepo } from '../workspace/git-repo.js';
 import type { RunLedger } from '../workspace/run-ledger.js';
 
 export interface LedgerCheckpointAdapterOptions {
   readonly ledger: RunLedger;
-  readonly gitRepo: GitWorkspaceRepo;
+  readonly gitRepo: WorkspaceGitRepo;
   readonly getExpectedGeneration: () => number;
 }
 
@@ -52,7 +52,7 @@ function toSerializableSnapshot<TContext>(
  * commit, returning receipts strictly in chronological order.
  */
 export async function collectActiveLineReceipts(
-  gitRepo: GitWorkspaceRepo,
+  gitRepo: WorkspaceGitRepo,
 ): Promise<ActiveLineReceipts> {
   const tip = await gitRepo.getRef(gitRepo.integrationRef);
   if (!tip) {

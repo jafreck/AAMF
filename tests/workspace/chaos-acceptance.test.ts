@@ -19,6 +19,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -32,7 +33,7 @@ import {
 import type { GateResult, UnitCertificate } from '../../src/spec/contracts.js';
 
 const execFileAsync = promisify(execFile);
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'workspace-tests', 'chaos-acceptance');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'chaos-acceptance');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {

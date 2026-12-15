@@ -25,12 +25,12 @@ import type { Logger } from '../logging/logger.js';
 import {
   CasConflictError,
   type ExcludeMatcher,
-  type GitWorkspaceRepo,
   type TreeDiffEntry,
   type TreeEntry,
+  type WorkspaceGitRepo,
 } from './git-repo.js';
 import { StaleGenerationError, type RunLedger } from './run-ledger.js';
-import type { WorktreePool } from './worktree-pool.js';
+import type { WorkspaceWorktreePool } from './worktree-pool.js';
 
 export class OwnershipViolationError extends Error {
   readonly taskId: string;
@@ -100,9 +100,9 @@ export class StaleUnitEpochError extends Error {
 }
 
 export interface MergeQueueOptions {
-  readonly gitRepo: GitWorkspaceRepo;
+  readonly gitRepo: WorkspaceGitRepo;
   readonly ledger: RunLedger;
-  readonly worktreePool: WorktreePool;
+  readonly worktreePool: WorkspaceWorktreePool;
   readonly languagePack?: LanguagePack;
   readonly excludeMatcher?: ExcludeMatcher;
   readonly maxRebaseAttempts?: number;
@@ -230,7 +230,7 @@ export function isPathInsidePrefix(filePath: string, prefixPath: string): boolea
  * `ontoBaseTree` without touching any files outside `allowedPaths`.
  */
 export async function overlayScopedDelta(
-  gitRepo: GitWorkspaceRepo,
+  gitRepo: WorkspaceGitRepo,
   fromBaseTree: string,
   fromTargetTree: string,
   ontoBaseTree: string,
@@ -297,7 +297,7 @@ function findStaleUpstreams(
  * without ever contending on the global integration `MergeQueue`.
  */
 export class UnitLocalMergeQueue {
-  private readonly gitRepo: GitWorkspaceRepo;
+  private readonly gitRepo: WorkspaceGitRepo;
   private readonly unitId: string;
   private readonly unitTargetPath: string;
   private readonly lock = pLimit(1);
@@ -308,7 +308,7 @@ export class UnitLocalMergeQueue {
   private rebaseEpoch = 0;
 
   constructor(options: {
-    readonly gitRepo: GitWorkspaceRepo;
+    readonly gitRepo: WorkspaceGitRepo;
     readonly unitId: string;
     readonly unitTargetPath: string;
     readonly initialCommit: string;
@@ -558,9 +558,9 @@ export class UnitLocalMergeQueue {
 }
 
 export class MergeQueue {
-  private readonly gitRepo: GitWorkspaceRepo;
+  private readonly gitRepo: WorkspaceGitRepo;
   private readonly ledger: RunLedger;
-  private readonly worktreePool: WorktreePool;
+  private readonly worktreePool: WorkspaceWorktreePool;
   private readonly languagePack?: LanguagePack;
   private readonly maxRebaseAttempts: number;
   private readonly onPublished?: (receipt: PromotionReceipt) => Promise<void> | void;

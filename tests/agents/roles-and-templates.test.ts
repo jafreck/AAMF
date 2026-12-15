@@ -307,4 +307,62 @@ describe('roles, templates, and schemas', () => {
       expect(schemaErr.error).toContain('schema validation failed');
     }
   });
+
+  it('validates ResolverOutputSchema blockedFindings and GateFindingSchema repairPaths', () => {
+    const defaultBlocked = ResolverOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Fixed local bug',
+      resolvedFindingIds: ['f1'],
+      unresolvedFindingIds: ['f2'],
+    });
+    expect(defaultBlocked.success).toBe(true);
+    if (defaultBlocked.success) {
+      expect(defaultBlocked.data.blockedFindings).toEqual([]);
+    }
+
+    const withBlocked = ResolverOutputSchema.safeParse({
+      status: 'failed',
+      summary: 'Requires sibling-owned engine edits',
+      unresolvedFindingIds: ['8ea5811070ca'],
+      blockedFindings: [
+        {
+          findingId: '8ea5811070ca',
+          reason: 'ownership',
+          requiredPaths: ['crates/sqlite-engine/src/runtime/catalog.rs'],
+          note: 'Live CompileHost implementation is in sibling-owned engine crate',
+        },
+      ],
+    });
+    expect(withBlocked.success).toBe(true);
+    if (withBlocked.success) {
+      expect(withBlocked.data.blockedFindings).toHaveLength(1);
+      expect(withBlocked.data.blockedFindings[0]?.reason).toBe('ownership');
+    }
+
+    const invalidReason = ResolverOutputSchema.safeParse({
+      status: 'failed',
+      summary: 'bad reason',
+      blockedFindings: [{ findingId: 'f1', reason: 'unknown-reason', requiredPaths: ['a.rs'] }],
+    });
+    expect(invalidReason.success).toBe(false);
+
+    const auditWithRepairPaths = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Found unwired CompileHost hook',
+      passed: false,
+      coverage: { checkedFiles: ['crates/compiler/src/pragma.rs'], checkedSymbols: ['lower_pragma'] },
+      findings: [
+        {
+          id: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
+          severity: 'critical',
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 506,
+          repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+          message: 'ConnectionRuntime inherits error default for busy_timeout',
+        },
+      ],
+    });
+    expect(auditWithRepairPaths.success).toBe(true);
+  });
 });

@@ -131,10 +131,28 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
 
 export type AuditorOutput = z.infer<typeof AuditorOutputSchema>;
 
+export const BlockedFindingReasonSchema = z.enum([
+  'ownership',
+  'external-dependency',
+  'contract-mismatch',
+]);
+
+export type BlockedFindingReason = z.infer<typeof BlockedFindingReasonSchema>;
+
+export const ResolverBlockedFindingSchema = z.object({
+  findingId: z.string().min(1),
+  reason: BlockedFindingReasonSchema,
+  requiredPaths: z.array(z.string().min(1)).default([]),
+  note: z.string().min(1).optional(),
+}).strict();
+
+export type ResolverBlockedFinding = z.infer<typeof ResolverBlockedFindingSchema>;
+
 export const ResolverOutputSchema = z.object({
   ...BaseRoleOutputFields,
   resolvedFindingIds: z.array(z.string().min(1)).default([]),
   unresolvedFindingIds: z.array(z.string().min(1)).default([]),
+  blockedFindings: z.array(ResolverBlockedFindingSchema).default([]),
   modifiedFiles: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
