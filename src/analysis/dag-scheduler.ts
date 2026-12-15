@@ -154,6 +154,7 @@ const DIFFICULTY_WEIGHT_MULTIPLIER: Readonly<Record<TaskSpec['difficulty'], numb
 };
 const WIDE_UNIT_SPINE_WEIGHT = TASK_BASE_OVERHEAD_LINES + 200;
 const WIDE_UNIT_INTEGRATE_WEIGHT = TASK_BASE_OVERHEAD_LINES + 150;
+const ZERO_SPINE_INTEGRATE_WEIGHT = 200;
 
 /**
  * Duration-weight proxy (in line-equivalents) for a single Stage 3 task.
@@ -753,6 +754,7 @@ export function estimateUnitDagCriticalPath(
 export function computeStage3SchedulePriorities(
   plan: FrozenPlan,
   wideUnitThresholds?: WideUnitModeThresholds,
+  unitModeOverrides?: ReadonlyMap<string, UnitExecutionMode>,
 ): Stage3SchedulePriorities {
   const unitIds = plan.units.map((u) => u.id);
   const unitDeps = new Map<string, readonly string[]>(
@@ -780,8 +782,10 @@ export function computeStage3SchedulePriorities(
     readonly intraTaskPriorities: ReadonlyMap<string, IntraUnitTaskPriority>;
     readonly statefulIndexByTaskId: ReadonlyMap<string, number>;
     readonly statefulSuffixWeight: readonly number[];
-    readonly spineWeight: number;
-    readonly integrateWeight: number;
+    readonly maxIntraTail: number;
+    readonly maxIntraSteps: number;
+    readonly wideSpineWeight: number;
+    readonly wideIntegrateWeight: number;
     readonly gateWeight: number;
     readonly unitSerializedCost: number;
     readonly unitSerialSteps: number;
@@ -799,36 +803,47 @@ export function computeStage3SchedulePriorities(
     const rawTasks = tasksByUnit.get(unit.id) ?? [];
     const intraTaskPriorities = computeIntraUnitTaskPriorities(rawTasks);
     const orderedTasks = orderUnitTasksWithPriorities(rawTasks, intraTaskPriorities);
-    const modeDecision = classifyUnitExecutionMode(orderedTasks, wideUnitThresholds);
-    const zeroSpine = modeDecision.mode === 'wide-unit' && modeDecision.zeroSpine === true;
-    const spineWeight = modeDecision.mode === 'wide-unit' && !zeroSpine ? WIDE_UNIT_SPINE_WEIGHT : 0;
-    const integrateWeight = modeDecision.mode === 'wide-unit' && !zeroSpine ? WIDE_UNIT_INTEGRATE_WEIGHT : 0;
+    const rawModeDecision = classifyUnitExecutionMode(orderedTasks, wideUnitThresholds);
+    const overrideMode = unitModeOverrides?.get(unit.id);
+    const effectiveMode: UnitExecutionMode = overrideMode ?? rawModeDecision.mode;
+    const zeroSpine =
+      effectiveMode === 'wide-unit'
+      && rawModeDecision.mode === 'wide-unit'
+      && rawModeDecision.zeroSpine === true;
+    const modeDecision: UnitExecutionModeDecision =
+      overrideMode && overrideMode !== rawModeDecision.mode
+        ? {
+            mode: effectiveMode,
+            maxParallelWidth: rawModeDecision.maxParallelWidth,
+            totalEstimatedLines: rawModeDecision.totalEstimatedLines,
+            taskCount: rawModeDecision.taskCount,
+          }
+        : rawModeDecision;
+    const wideSpineWeight = zeroSpine ? 0 : WIDE_UNIT_SPINE_WEIGHT;
+    const wideIntegrateWeight = zeroSpine ? ZERO_SPINE_INTEGRATE_WEIGHT : WIDE_UNIT_INTEGRATE_WEIGHT;
     const gateWeight = TASK_BASE_OVERHEAD_LINES + Math.round(0.15 * modeDecision.totalEstimatedLines);
 
     const statefulIndexByTaskId = new Map<string, number>();
     const statefulSuffixWeight = new Array<number>(orderedTasks.length + 1).fill(0);
+    let maxIntraTail = 0;
+    let maxIntraSteps = 0;
     for (let i = orderedTasks.length - 1; i >= 0; i--) {
       const t = orderedTasks[i]!;
+      const ip = intraTaskPriorities.get(t.id)!;
       statefulIndexByTaskId.set(t.id, i);
-      statefulSuffixWeight[i] =
-        intraTaskPriorities.get(t.id)!.selfWeight + statefulSuffixWeight[i + 1]!;
+      statefulSuffixWeight[i] = ip.selfWeight + statefulSuffixWeight[i + 1]!;
+      if (ip.intraCriticalPathTail > maxIntraTail) maxIntraTail = ip.intraCriticalPathTail;
+      if (ip.intraSerialSteps > maxIntraSteps) maxIntraSteps = ip.intraSerialSteps;
     }
 
     let unitSerializedCost: number;
     let unitSerialSteps: number;
-    if (modeDecision.mode === 'stateful-unit-branch') {
+    if (effectiveMode === 'stateful-unit-branch') {
       unitSerializedCost = statefulSuffixWeight[0]! + gateWeight;
       unitSerialSteps = orderedTasks.length + 1;
     } else {
-      let maxIntraTail = 0;
-      let maxIntraSteps = 0;
-      for (const t of orderedTasks) {
-        const ip = intraTaskPriorities.get(t.id)!;
-        if (ip.intraCriticalPathTail > maxIntraTail) maxIntraTail = ip.intraCriticalPathTail;
-        if (ip.intraSerialSteps > maxIntraSteps) maxIntraSteps = ip.intraSerialSteps;
-      }
-      unitSerializedCost = spineWeight + maxIntraTail + integrateWeight + gateWeight;
-      unitSerialSteps = (zeroSpine ? 0 : 2) + maxIntraSteps + 1;
+      unitSerializedCost = wideSpineWeight + maxIntraTail + wideIntegrateWeight + gateWeight;
+      unitSerialSteps = (zeroSpine ? 0 : 1) + maxIntraSteps + 1 + 1;
     }
 
     internalByUnit.set(unit.id, {
@@ -839,8 +854,10 @@ export function computeStage3SchedulePriorities(
       intraTaskPriorities,
       statefulIndexByTaskId,
       statefulSuffixWeight,
-      spineWeight,
-      integrateWeight,
+      maxIntraTail,
+      maxIntraSteps,
+      wideSpineWeight,
+      wideIntegrateWeight,
       gateWeight,
       unitSerializedCost,
       unitSerialSteps,
@@ -988,10 +1005,12 @@ export function computeStage3SchedulePriorities(
   const getWideSpinePriority = (unitId: string): WorkPriorityKey => {
     const u = requireUnit(unitId);
     return {
-      criticalPathTail: u.unitCriticalPathTail,
-      remainingSerialSteps: u.unitSerialStepsTail,
+      criticalPathTail:
+        u.wideSpineWeight + u.maxIntraTail + u.wideIntegrateWeight + u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps:
+        (u.zeroSpine ? 0 : 1) + u.maxIntraSteps + 1 + 1 + u.downstreamUnitSerialSteps,
       downstreamTransitiveWork: u.orderedTasks.length + u.downstreamTransitiveTasks,
-      selfWeight: u.spineWeight,
+      selfWeight: u.wideSpineWeight,
       workId: `spine:${unitId}`,
     };
   };
@@ -1003,8 +1022,8 @@ export function computeStage3SchedulePriorities(
       return getUnitGatePriority(unitId, `leaf:${taskId}`);
     }
     return {
-      criticalPathTail: ip.intraCriticalPathTail + u.integrateWeight + u.gateWeight + u.downstreamUnitTail,
-      remainingSerialSteps: ip.intraSerialSteps + (u.zeroSpine ? 0 : 1) + 1 + u.downstreamUnitSerialSteps,
+      criticalPathTail: ip.intraCriticalPathTail + u.wideIntegrateWeight + u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps: ip.intraSerialSteps + 1 + 1 + u.downstreamUnitSerialSteps,
       downstreamTransitiveWork: ip.intraDownstreamCount + u.downstreamTransitiveTasks,
       selfWeight: ip.selfWeight,
       workId: `leaf:${unitId}:${taskId}`,
@@ -1014,10 +1033,10 @@ export function computeStage3SchedulePriorities(
   const getWideIntegratePriority = (unitId: string): WorkPriorityKey => {
     const u = requireUnit(unitId);
     return {
-      criticalPathTail: u.integrateWeight + u.gateWeight + u.downstreamUnitTail,
-      remainingSerialSteps: (u.zeroSpine ? 0 : 1) + 1 + u.downstreamUnitSerialSteps,
+      criticalPathTail: u.wideIntegrateWeight + u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps: 2 + u.downstreamUnitSerialSteps,
       downstreamTransitiveWork: u.downstreamTransitiveTasks,
-      selfWeight: u.integrateWeight,
+      selfWeight: u.wideIntegrateWeight,
       workId: `integrate:${unitId}`,
     };
   };
@@ -1061,6 +1080,22 @@ interface PriorityWaiter {
   readonly onAbort?: () => void;
 }
 
+export interface PriorityWorkerLease {
+  /**
+   * Transition an already-held slot to `nextPriority` with zero microtask gap
+   * when no strictly higher-priority non-aborted waiter is queued. If a
+   * strictly higher-priority waiter is waiting, awaits `onBeforeWait`, releases
+   * the slot to the highest-priority waiter, and re-enqueues at `nextPriority`.
+   */
+  yieldTo(
+    nextPriority: WorkPriorityKey,
+    signal?: AbortSignal,
+    onBeforeWait?: () => Promise<void> | void,
+  ): Promise<void>;
+  /** Idempotently release the held worker slot. */
+  release(): void;
+}
+
 /**
  * Global priority-ordered work-slot scheduler replacing FIFO `p-limit`.
  *
@@ -1086,11 +1121,122 @@ export class PriorityWorkerPool {
     return this.queue.length;
   }
 
+  async acquire(
+    priority: WorkPriorityKey,
+    signal?: AbortSignal,
+    onBeforeWait?: () => Promise<void> | void,
+  ): Promise<PriorityWorkerLease> {
+    if (signal?.aborted) {
+      throw createPriorityPoolAbortError(signal);
+    }
+    if (this.active >= this.capacity && onBeforeWait) {
+      await onBeforeWait();
+      if (signal?.aborted) {
+        throw createPriorityPoolAbortError(signal);
+      }
+    }
+    await this.waitForSlot(priority, signal);
+    if (signal?.aborted) {
+      this.releaseSlot();
+      throw createPriorityPoolAbortError(signal);
+    }
+
+    let released = false;
+    let held = true;
+    let yielding = false;
+
+    const release = (): void => {
+      released = true;
+      if (!held) return;
+      held = false;
+      this.releaseSlot();
+    };
+
+    const yieldTo = async (
+      nextPriority: WorkPriorityKey,
+      yieldSignal?: AbortSignal,
+      yieldOnBeforeWait?: () => Promise<void> | void,
+    ): Promise<void> => {
+      if (released) {
+        throw new Error('PriorityWorkerLease has already been released');
+      }
+      if (!held || yielding) {
+        throw new Error('PriorityWorkerLease cannot yield while already yielding or not holding a slot');
+      }
+      if (yieldSignal?.aborted) {
+        release();
+        throw createPriorityPoolAbortError(yieldSignal);
+      }
+
+      const topWaiter = this.peekBestWaiter();
+      if (!topWaiter || compareWorkPriority(nextPriority, topWaiter.priority) <= 0) {
+        return;
+      }
+
+      yielding = true;
+      try {
+        if (yieldOnBeforeWait) {
+          try {
+            await yieldOnBeforeWait();
+          } catch (err) {
+            release();
+            throw err;
+          }
+        }
+        if (released) {
+          throw new Error('PriorityWorkerLease has already been released');
+        }
+        if (yieldSignal?.aborted) {
+          release();
+          throw createPriorityPoolAbortError(yieldSignal);
+        }
+
+        const topAfter = this.peekBestWaiter();
+        if (!topAfter || compareWorkPriority(nextPriority, topAfter.priority) <= 0) {
+          return;
+        }
+
+        held = false;
+        this.releaseSlot();
+        await this.waitForSlot(nextPriority, yieldSignal);
+        if (released) {
+          this.releaseSlot();
+          throw new Error('PriorityWorkerLease has already been released');
+        }
+        if (yieldSignal?.aborted) {
+          released = true;
+          this.releaseSlot();
+          throw createPriorityPoolAbortError(yieldSignal);
+        }
+        held = true;
+      } finally {
+        yielding = false;
+      }
+    };
+
+    return { yieldTo, release };
+  }
+
   async run<T>(
     priority: WorkPriorityKey,
     fn: () => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    const lease = await this.acquire(priority, signal);
+    try {
+      if (signal?.aborted) {
+        throw createPriorityPoolAbortError(signal);
+      }
+      return await fn();
+    } finally {
+      lease.release();
+    }
+  }
+
+  private async waitForSlot(
+    priority: WorkPriorityKey,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (signal?.aborted) {
       throw createPriorityPoolAbortError(signal);
     }
@@ -1126,18 +1272,30 @@ export class PriorityWorkerPool {
           signal.addEventListener('abort', waiter.onAbort, { once: true });
         }
       });
+      if (signal?.aborted) {
+        this.releaseSlot();
+        throw createPriorityPoolAbortError(signal);
+      }
     } else {
       this.active += 1;
     }
+  }
 
-    try {
-      if (signal?.aborted) {
-        throw createPriorityPoolAbortError(signal);
+  private peekBestWaiter(): PriorityWaiter | undefined {
+    let best: PriorityWaiter | undefined;
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      const w = this.queue[i]!;
+      if (w.signal?.aborted) {
+        this.queue.splice(i, 1);
+        if (w.onAbort) w.signal.removeEventListener('abort', w.onAbort);
+        w.abort();
+        continue;
       }
-      return await fn();
-    } finally {
-      this.releaseSlot();
+      if (!best || compareWorkPriority(w.priority, best.priority) < 0) {
+        best = w;
+      }
     }
+    return best;
   }
 
   private releaseSlot(): void {

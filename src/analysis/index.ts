@@ -98,6 +98,7 @@ export {
   topologicalOrderOrThrow,
   type IntraUnitTaskPriority,
   type ParallelWidthReport,
+  type PriorityWorkerLease,
   type Stage3SchedulePriorities,
   type Stage3UnitScheduleInfo,
   type UnitDagCriticalPathReport,

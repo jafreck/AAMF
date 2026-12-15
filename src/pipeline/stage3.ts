@@ -32,7 +32,9 @@ import {
   normalizeSourcePath,
   runUnitDagStage3,
   sliceTaskContext,
+  type PriorityWorkerLease,
   type Stage3SchedulePriorities,
+  type UnitExecutionMode,
   type WorkPriorityKey,
 } from '../analysis/index.js';
 import {
@@ -774,38 +776,32 @@ function launchUnitResolver(input: {
   readonly attempt: number;
   readonly label: string;
   readonly meta?: Readonly<Record<string, unknown>>;
-  readonly workerPool?: PriorityWorkerPool;
-  readonly priority?: WorkPriorityKey;
 }) {
-  const run = () =>
-    runWithSpan(
-      input.ctx,
-      {
-        stage: 3,
-        kind: 'unit-resolver',
+  return runWithSpan(
+    input.ctx,
+    {
+      stage: 3,
+      kind: 'unit-resolver',
+      unitId: input.unitId,
+      label: input.label,
+      ...(input.meta ? { meta: input.meta } : {}),
+    },
+    () =>
+      input.ctx.launcher.launch({
+        role: 'resolver',
+        stage: 'stage3',
+        generation: input.generation,
+        prompt: input.prompt,
+        cwd: input.worktreePath,
+        writableDirs: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
+        readOnlyDirs: [input.ctx.spec.source.path],
         unitId: input.unitId,
-        label: input.label,
-        ...(input.meta ? { meta: input.meta } : {}),
-      },
-      () =>
-        input.ctx.launcher.launch({
-          role: 'resolver',
-          stage: 'stage3',
-          generation: input.generation,
-          prompt: input.prompt,
-          cwd: input.worktreePath,
-          writableDirs: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
-          readOnlyDirs: [input.ctx.spec.source.path],
-          unitId: input.unitId,
-          attempt: input.attempt,
-          mcpServers: input.ctx.getMcpServers(),
-          signal: input.ctx.signal,
-          extraEnv: input.env,
-        }),
-    );
-  return input.workerPool && input.priority
-    ? input.workerPool.run(input.priority, run, input.ctx.signal)
-    : run();
+        attempt: input.attempt,
+        mcpServers: input.ctx.getMcpServers(),
+        signal: input.ctx.signal,
+        extraEnv: input.env,
+      }),
+  );
 }
 
 async function runBoundedUnitResolver(input: {
@@ -3291,6 +3287,10 @@ async function runShardedUnitAuditSweep(
     readonly retryFailedShardsOnce?: boolean;
     readonly workerPool: PriorityWorkerPool;
     readonly schedulePriorities: Stage3SchedulePriorities;
+    /** Releases the caller's held unit slot (invoked once shard 0 completes in multi-shard sweeps). */
+    readonly releaseSlot?: () => void;
+    /** True when the caller currently holds a unit worker slot on entry. */
+    readonly callerHoldsSlot?: boolean;
   },
 ): Promise<{
   readonly gateResults: readonly GateResult[];
@@ -3329,6 +3329,8 @@ async function runShardedUnitAuditSweepImpl(
     readonly retryFailedShardsOnce?: boolean;
     readonly workerPool: PriorityWorkerPool;
     readonly schedulePriorities: Stage3SchedulePriorities;
+    readonly releaseSlot?: () => void;
+    readonly callerHoldsSlot?: boolean;
   },
   auditSpanId?: string,
 ): Promise<{
@@ -3436,7 +3438,9 @@ async function runShardedUnitAuditSweepImpl(
 
   // Phase 1: Parallel read-only fan-out across shards on the shared pinned worktree.
   // Concurrency is bounded globally by Stage 3's shared PriorityWorkerPool and AgentLauncher's semaphore.
-  const launchShard = async (
+  // Prompts are prepared first while the caller still holds its unit slot, then all shards enqueue
+  // synchronously into `workerPool` before `onShardsQueued` releases the caller's slot straight to shard 0.
+  const prepareShard = async (
     shard: InternalShard,
     shardAttempt: number,
     isShardRetry: boolean,
@@ -3452,9 +3456,11 @@ async function runShardedUnitAuditSweepImpl(
       return {
         shard,
         gateName,
-        launched: undefined,
-        abortedError: 'Audit shard cancelled',
-        durationMs: Date.now() - auditStart,
+        shardAttempt,
+        isShardRetry,
+        auditStart,
+        prompt: undefined as AssembledPrompt | undefined,
+        abortedError: 'Audit shard cancelled' as string | undefined,
       };
     }
 
@@ -3498,10 +3504,99 @@ async function runShardedUnitAuditSweepImpl(
       return {
         shard,
         gateName,
-        launched: undefined,
-        abortedError: 'Audit shard cancelled',
-        durationMs: Date.now() - auditStart,
+        shardAttempt,
+        isShardRetry,
+        auditStart,
+        prompt: undefined as AssembledPrompt | undefined,
+        abortedError: 'Audit shard cancelled' as string | undefined,
       };
+    }
+
+    return {
+      shard,
+      gateName,
+      shardAttempt,
+      isShardRetry,
+      auditStart,
+      prompt,
+      abortedError: undefined as string | undefined,
+    };
+  };
+
+  type PreparedShard = Awaited<ReturnType<typeof prepareShard>>;
+
+  const runPreparedShardDirect = (prepared: PreparedShard) => {
+    const { shard, gateName, shardAttempt, isShardRetry, auditStart, prompt, abortedError } = prepared;
+    if (!prompt || abortedError || ctx.signal?.aborted) {
+      return Promise.resolve({
+        shard,
+        gateName,
+        launched: undefined,
+        abortedError: abortedError ?? 'Audit shard cancelled',
+        durationMs: Date.now() - auditStart,
+      });
+    }
+    return runWithSpan(
+      ctx,
+      {
+        stage: 3,
+        kind: 'unit-audit-shard',
+        ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
+        unitId: unit.id,
+        label: `Audit shard ${shard.label}: ${unit.id}`,
+        meta: {
+          shardIndex: shard.shardIndex,
+          totalShards: shard.totalShards,
+          attempt: shardAttempt,
+          retry: isShardRetry,
+        },
+      },
+      () =>
+        ctx.launcher.launch({
+          role: 'auditor',
+          stage: 'stage3',
+          generation,
+          prompt,
+          cwd: worktreePath,
+          readOnlyDirs: [worktreePath, ctx.spec.source.path],
+          unitId: unit.id,
+          attempt: shardAttempt,
+          mcpServers: ctx.getMcpServers(),
+          signal: ctx.signal,
+        }),
+    ).then(
+      (launched) => ({
+        shard,
+        gateName,
+        launched,
+        abortedError: undefined,
+        durationMs: Date.now() - auditStart,
+      }),
+      (err: unknown) => {
+        if (ctx.signal?.aborted) {
+          return {
+            shard,
+            gateName,
+            launched: undefined,
+            abortedError: 'Audit shard cancelled',
+            durationMs: Date.now() - auditStart,
+          };
+        }
+        throw err;
+      },
+    );
+  };
+
+  const executePreparedShard = (prepared: PreparedShard) => {
+    const { shard, gateName, shardAttempt, isShardRetry, auditStart, prompt, abortedError } = prepared;
+    if (!prompt || abortedError || ctx.signal?.aborted) {
+      return Promise.resolve({
+        shard,
+        gateName,
+        launched: undefined,
+        abortedError: abortedError ?? 'Audit shard cancelled',
+        durationMs: Date.now() - auditStart,
+      });
     }
 
     const shardPriority = options.schedulePriorities.getUnitGatePriority(
@@ -3510,9 +3605,11 @@ async function runShardedUnitAuditSweepImpl(
         ? `audit:${shardAttempt}:${shard.shardIndex}:retry`
         : `audit:${shardAttempt}:${shard.shardIndex}`,
     );
-    let launched;
-    try {
-      launched = await options.workerPool.run(
+
+    // Invoke `workerPool.run` synchronously before any `await` so sibling shards are pushed
+    // into `PriorityWorkerPool`'s queue immediately.
+    return options.workerPool
+      .run(
         shardPriority,
         () => {
           if (ctx.signal?.aborted) {
@@ -3549,39 +3646,42 @@ async function runShardedUnitAuditSweepImpl(
           );
         },
         ctx.signal,
+      )
+      .then(
+        (launched) => {
+          if (!launched) {
+            return {
+              shard,
+              gateName,
+              launched: undefined,
+              abortedError: 'Audit shard cancelled',
+              durationMs: Date.now() - auditStart,
+            };
+          }
+          return {
+            shard,
+            gateName,
+            launched,
+            abortedError: undefined,
+            durationMs: Date.now() - auditStart,
+          };
+        },
+        (err: unknown) => {
+          if (ctx.signal?.aborted) {
+            return {
+              shard,
+              gateName,
+              launched: undefined,
+              abortedError: 'Audit shard cancelled',
+              durationMs: Date.now() - auditStart,
+            };
+          }
+          throw err;
+        },
       );
-    } catch (err) {
-      if (ctx.signal?.aborted) {
-        return {
-          shard,
-          gateName,
-          launched: undefined,
-          abortedError: 'Audit shard cancelled',
-          durationMs: Date.now() - auditStart,
-        };
-      }
-      throw err;
-    }
-    if (!launched) {
-      return {
-        shard,
-        gateName,
-        launched: undefined,
-        abortedError: 'Audit shard cancelled',
-        durationMs: Date.now() - auditStart,
-      };
-    }
-
-    return {
-      shard,
-      gateName,
-      launched,
-      abortedError: undefined,
-      durationMs: Date.now() - auditStart,
-    };
   };
 
-  const evaluateShardOutcome = async (outcome: Awaited<ReturnType<typeof launchShard>>) => {
+  const evaluateShardOutcome = async (outcome: Awaited<ReturnType<typeof executePreparedShard>>) => {
     const { shard, gateName, launched, abortedError, durationMs } = outcome;
     // Issue 1: Never pass !launched.ok audit-error through filterCausalReauditFindings;
     // treat launch failure or cancellation as a hard audit failure preserving frozenQueue as unresolved!
@@ -3671,10 +3771,32 @@ async function runShardedUnitAuditSweepImpl(
     };
   };
 
+  const preparedShards = await Promise.all(
+    shardsToRun.map((shard) => prepareShard(shard, attempt, false)),
+  );
+  let slotStillHeld = Boolean(options.callerHoldsSlot);
+  let shardLaunchPromises: Array<ReturnType<typeof executePreparedShard>>;
+  if (slotStillHeld && preparedShards.length === 1) {
+    // Single-shard sweep: run shard 0 directly on the held unit slot and keep the slot
+    // held seamlessly into evaluation/publication (zero gap, zero priority inversion).
+    shardLaunchPromises = [runPreparedShardDirect(preparedShards[0]!)];
+  } else if (slotStillHeld && preparedShards.length > 1) {
+    // Multi-shard sweep: enqueue sibling shards 1..N-1 synchronously, run shard 0 on the
+    // held unit slot, and release the unit slot as soon as shard 0 completes so queued
+    // sibling shards win the slot immediately (deadlock-free at concurrency=1).
+    const siblingPromises = preparedShards.slice(1).map((prepared) => executePreparedShard(prepared));
+    const shard0Promise = runPreparedShardDirect(preparedShards[0]!).finally(() => {
+      slotStillHeld = false;
+      options.releaseSlot?.();
+    });
+    shardLaunchPromises = [shard0Promise, ...siblingPromises];
+  } else {
+    shardLaunchPromises = preparedShards.map((prepared) => executePreparedShard(prepared));
+  }
   const evaluatedShards = await Promise.all(
-    shardsToRun.map(async (shard) => ({
-      shard,
-      evaluated: await evaluateShardOutcome(await launchShard(shard, attempt, false)),
+    shardLaunchPromises.map(async (launchPromise, idx) => ({
+      shard: shardsToRun[idx]!,
+      evaluated: await evaluateShardOutcome(await launchPromise),
     })),
   );
 
@@ -3692,10 +3814,24 @@ async function runShardedUnitAuditSweepImpl(
       ctx.logger.warn(
         `Unit "${unit.id}" audit sweep ${attempt} hit non-code auditor failure on ${failedIndices.length}/${evaluatedShards.length} shard(s) (${[...failedCategories].join(', ')}); retrying failed shard(s) once without invoking resolver`,
       );
+      const retriedPrepared = await Promise.all(
+        failedIndices.map((idx) => prepareShard(evaluatedShards[idx]!.shard, attempt + 1, true)),
+      );
+      let retryLaunchPromises: Array<ReturnType<typeof executePreparedShard>>;
+      if (slotStillHeld && retriedPrepared.length === 1) {
+        retryLaunchPromises = [runPreparedShardDirect(retriedPrepared[0]!)];
+      } else if (slotStillHeld && retriedPrepared.length > 1) {
+        const siblingRetries = retriedPrepared.slice(1).map((prepared) => executePreparedShard(prepared));
+        const retry0 = runPreparedShardDirect(retriedPrepared[0]!).finally(() => {
+          slotStillHeld = false;
+          options.releaseSlot?.();
+        });
+        retryLaunchPromises = [retry0, ...siblingRetries];
+      } else {
+        retryLaunchPromises = retriedPrepared.map((prepared) => executePreparedShard(prepared));
+      }
       const retried = await Promise.all(
-        failedIndices.map(async (idx) =>
-          evaluateShardOutcome(await launchShard(evaluatedShards[idx]!.shard, attempt + 1, true)),
-        ),
+        retryLaunchPromises.map(async (p) => evaluateShardOutcome(await p)),
       );
       for (let i = 0; i < failedIndices.length; i++) {
         evaluatedShards[failedIndices[i]!]!.evaluated = retried[i]!;
@@ -3740,9 +3876,13 @@ async function runUnitGateOnBranch(input: {
   readonly ctx: PipelineContext;
   readonly plan: FrozenPlan;
   readonly unit: CompilationUnitSpec;
-  readonly worktreePath: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly cacheDir?: string;
+  readonly ensureLease: (activeTreeOid: string) => Promise<WorktreeLease>;
+  readonly releaseLease: () => Promise<void>;
+  readonly acquireOrYieldSlot: (
+    priority: WorkPriorityKey,
+    onBeforeWait?: () => Promise<void> | void,
+  ) => Promise<PriorityWorkerLease>;
+  readonly releaseSlot: () => void;
   readonly currentTreeOid: string;
   readonly apiEvolution: ApiEvolutionCoordinator;
   readonly apiBudget: ApiEvolutionBudget;
@@ -3753,7 +3893,19 @@ async function runUnitGateOnBranch(input: {
   readonly workerPool: PriorityWorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
 }): Promise<UnitGateOutcome> {
-  const { ctx, plan, unit, worktreePath, env, cacheDir, workspacePackageNames, auditedFileBlobs, workerPool, schedulePriorities } = input;
+  const {
+    ctx,
+    plan,
+    unit,
+    ensureLease,
+    releaseLease,
+    acquireOrYieldSlot,
+    releaseSlot,
+    workspacePackageNames,
+    auditedFileBlobs,
+    workerPool,
+    schedulePriorities,
+  } = input;
   const generation = ctx.getGeneration();
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
@@ -3776,21 +3928,20 @@ async function runUnitGateOnBranch(input: {
       }
       return { merged: false, note };
     }
-    const evo = await workerPool.run(
+    await acquireOrYieldSlot(
       schedulePriorities.getUnitGatePriority(unit.id, `api-evo:${attempt}:${sourceLabel}`),
-      () =>
-        runWithSpan(
-          ctx,
-          {
-            stage: 3,
-            kind: 'api-evolution',
-            unitId: unit.id,
-            label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
-            meta: { targetUnit: req.targetUnit, attempt, source: sourceLabel },
-          },
-          () => input.apiEvolution.evolve(unit.id, req, attempt),
-        ),
-      ctx.signal,
+      releaseLease,
+    );
+    const evo = await runWithSpan(
+      ctx,
+      {
+        stage: 3,
+        kind: 'api-evolution',
+        unitId: unit.id,
+        label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
+        meta: { targetUnit: req.targetUnit, attempt, source: sourceLabel },
+      },
+      () => input.apiEvolution.evolve(unit.id, req, attempt),
     );
     unitApiBudget.recordOutcome(evo.merged, unitGateBudgetScope);
     if (evo.merged) {
@@ -3813,13 +3964,20 @@ async function runUnitGateOnBranch(input: {
 
   // Phase 3A: Deterministic Gates (build, test, lint, static policy, placeholders, oracle slice)
   for (let attempt = 1; attempt <= maxDeterministicAttempts; attempt++) {
+    if (attempt > 1) {
+      await acquireOrYieldSlot(
+        schedulePriorities.getUnitGatePriority(unit.id, `det-gate:${attempt}`),
+        releaseLease,
+      );
+    }
+    const detLease = await ensureLease(activeTreeOid);
     const det = await runUnitDeterministicGates(
       ctx,
       unit,
-      worktreePath,
+      detLease.path,
       activeTreeOid,
-      env,
-      cacheDir,
+      detLease.env,
+      detLease.cacheDir,
       workspacePackageNames,
     );
     detResults = det.results;
@@ -3836,6 +3994,11 @@ async function runUnitGateOnBranch(input: {
     if (attempt >= maxDeterministicAttempts) break;
 
     for (let constraintRetry = 0; constraintRetry < 2; constraintRetry++) {
+      await acquireOrYieldSlot(
+        schedulePriorities.getUnitGatePriority(unit.id, `det-resolver:${attempt}:${constraintRetry}`),
+        releaseLease,
+      );
+      const resolverLease = await ensureLease(activeTreeOid);
       const resolverPrompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
         unitId: unit.id,
@@ -3855,17 +4018,12 @@ async function runUnitGateOnBranch(input: {
         unitId: unit.id,
         generation,
         prompt: resolverPrompt,
-        worktreePath,
-        cacheDir,
-        env,
+        worktreePath: resolverLease.path,
+        cacheDir: resolverLease.cacheDir,
+        env: resolverLease.env,
         attempt,
         label: `Unit deterministic resolver: ${unit.id} (attempt ${attempt})`,
         meta: { attempt, phase: 'deterministic' },
-        workerPool,
-        priority: schedulePriorities.getUnitGatePriority(
-          unit.id,
-          `det-resolver:${attempt}:${constraintRetry}`,
-        ),
       });
 
       if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
@@ -3874,7 +4032,7 @@ async function runUnitGateOnBranch(input: {
       const canPreservePartial = isPreservablePartialResolver(resolved);
       if (!resolved.ok && !canPreservePartial) {
         lastDetError = resolved.error;
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resolverLease.path);
         break;
       }
 
@@ -3882,7 +4040,7 @@ async function runUnitGateOnBranch(input: {
       const finalized = await finalizeScopedUnitEdit({
         ctx,
         unit,
-        worktreePath,
+        worktreePath: resolverLease.path,
         baseTreeOid: activeTreeOid,
         allowedPaths: [unit.targetPath],
         wiringDelta: resolverOut.wiringDelta,
@@ -3899,6 +4057,7 @@ async function runUnitGateOnBranch(input: {
         );
         if (evo.merged && evo.rebasedTreeOid) {
           let nextTreeOid = evo.rebasedTreeOid;
+          const postEvoLease = await ensureLease(evo.rebasedTreeOid);
           if (hasValidScopedEdits) {
             nextTreeOid = await overlayScopedDelta(
               ctx.gitRepo,
@@ -3907,7 +4066,7 @@ async function runUnitGateOnBranch(input: {
               evo.rebasedTreeOid,
               [unit.targetPath],
             );
-            await ctx.gitRepo.materializeTreeToDir(nextTreeOid, worktreePath);
+            await ctx.gitRepo.materializeTreeToDir(nextTreeOid, postEvoLease.path);
             ctx.logger.info(
               `Unit "${unit.id}" deterministic resolver preserved and rebased ${finalized.diffs.length} scoped file edit(s) onto evolved upstream`,
             );
@@ -3918,13 +4077,14 @@ async function runUnitGateOnBranch(input: {
         }
         if (evo.note) lastDetError = evo.note;
         if (hasValidScopedEdits) {
+          const postEvoLease = await ensureLease(finalized.treeOid);
           const recheckDet = await runUnitDeterministicGates(
             ctx,
             unit,
-            worktreePath,
+            postEvoLease.path,
             finalized.treeOid,
-            env,
-            cacheDir,
+            postEvoLease.env,
+            postEvoLease.cacheDir,
             workspacePackageNames,
           );
           recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
@@ -3940,7 +4100,8 @@ async function runUnitGateOnBranch(input: {
             break;
           }
         }
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+        const resetLease = await ensureLease(activeTreeOid);
+        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resetLease.path);
         if (constraintRetry === 0) {
           ctx.logger.info(
             `Unit "${unit.id}" retrying deterministic resolver (attempt ${attempt}) once with API Evolution Constraints injected`,
@@ -3963,7 +4124,7 @@ async function runUnitGateOnBranch(input: {
           lastDetError = resolved.error;
         }
       } else {
-        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+        await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resolverLease.path);
       }
       break;
     }
@@ -3984,11 +4145,18 @@ async function runUnitGateOnBranch(input: {
   }
 
   // Phase 3B: Sharded, Bounded, Causal Audit (Sweep 1 freezes F_0; <= maxAuditRounds resolver rounds)
-  const sweep1 = await runShardedUnitAuditSweep(ctx, plan, unit, worktreePath, activeTreeOid, 1, {
+  await acquireOrYieldSlot(
+    schedulePriorities.getUnitGatePriority(unit.id, 'audit:1:0'),
+    releaseLease,
+  );
+  const sweep1Lease = await ensureLease(activeTreeOid);
+  const sweep1 = await runShardedUnitAuditSweep(ctx, plan, unit, sweep1Lease.path, activeTreeOid, 1, {
     ...(auditedFileBlobs ? { auditedFileBlobs } : {}),
     retryFailedShardsOnce: true,
     workerPool,
     schedulePriorities,
+    releaseSlot,
+    callerHoldsSlot: true,
   });
   recordGateResultsToLedger(ctx, generation, 'unit', unit.id, sweep1.gateResults);
   let latestAuditResults = sweep1.gateResults;
@@ -4029,6 +4197,11 @@ async function runUnitGateOnBranch(input: {
         readonly evidenceClass: EvidenceClass;
       }
   > => {
+    await acquireOrYieldSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, `audit-resolver:${round}:${chunkLabel}`),
+      releaseLease,
+    );
+    const chunkLease = await ensureLease(activeTreeOid);
     const resolverPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
@@ -4047,17 +4220,12 @@ async function runUnitGateOnBranch(input: {
       unitId: unit.id,
       generation,
       prompt: resolverPrompt,
-      worktreePath,
-      cacheDir,
-      env,
+      worktreePath: chunkLease.path,
+      cacheDir: chunkLease.cacheDir,
+      env: chunkLease.env,
       attempt: round,
       label: `Unit audit resolver: ${unit.id}${chunkLabel}`,
       meta: { round, phase: 'audit' },
-      workerPool,
-      priority: schedulePriorities.getUnitGatePriority(
-        unit.id,
-        `audit-resolver:${round}:${chunkLabel}`,
-      ),
     });
 
     if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
@@ -4073,7 +4241,7 @@ async function runUnitGateOnBranch(input: {
       && resolved.output !== undefined
       && resolved.output.resolvedFindingIds.length > 0;
     if (!resolved.ok && !isPartial && !hasApiChangeRequest) {
-      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, chunkLease.path);
       return { status: 'skipped' };
     }
 
@@ -4081,7 +4249,7 @@ async function runUnitGateOnBranch(input: {
     let finalized = await finalizeScopedUnitEdit({
       ctx,
       unit,
-      worktreePath,
+      worktreePath: chunkLease.path,
       baseTreeOid: activeTreeOid,
       allowedPaths: [unit.targetPath],
       wiringDelta: resolverOut.wiringDelta,
@@ -4098,6 +4266,7 @@ async function runUnitGateOnBranch(input: {
       );
       if (evo.merged && evo.rebasedTreeOid) {
         if (hasValidScopedEdits) {
+          const postEvoLease = await ensureLease(evo.rebasedTreeOid);
           const candidateWithEdits = await overlayScopedDelta(
             ctx.gitRepo,
             activeTreeOid,
@@ -4105,14 +4274,14 @@ async function runUnitGateOnBranch(input: {
             evo.rebasedTreeOid,
             [unit.targetPath],
           );
-          await ctx.gitRepo.materializeTreeToDir(candidateWithEdits, worktreePath);
+          await ctx.gitRepo.materializeTreeToDir(candidateWithEdits, postEvoLease.path);
           const rebasedDet = await runUnitDeterministicGates(
             ctx,
             unit,
-            worktreePath,
+            postEvoLease.path,
             candidateWithEdits,
-            env,
-            cacheDir,
+            postEvoLease.env,
+            postEvoLease.cacheDir,
             workspacePackageNames,
           );
           recordGateResultsToLedger(ctx, generation, 'unit', unit.id, rebasedDet.results);
@@ -4130,19 +4299,20 @@ async function runUnitGateOnBranch(input: {
           ctx.logger.info(
             `Unit "${unit.id}" audit resolver${chunkLabel} partial edits did not pass deterministic gates after rebase onto evolved upstream; continuing from clean rebased tree`,
           );
-          await ctx.gitRepo.materializeTreeToDir(evo.rebasedTreeOid, worktreePath);
+          await ctx.gitRepo.materializeTreeToDir(evo.rebasedTreeOid, postEvoLease.path);
         }
         return { status: 'rebased', treeOid: evo.rebasedTreeOid };
       }
 
       if (hasValidScopedEdits) {
+        const postEvoLease = await ensureLease(finalized.treeOid);
         const recheckDet = await runUnitDeterministicGates(
           ctx,
           unit,
-          worktreePath,
+          postEvoLease.path,
           finalized.treeOid,
-          env,
-          cacheDir,
+          postEvoLease.env,
+          postEvoLease.cacheDir,
           workspacePackageNames,
         );
         recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
@@ -4166,7 +4336,8 @@ async function runUnitGateOnBranch(input: {
         }
       }
 
-      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      const resetLease = await ensureLease(activeTreeOid);
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resetLease.path);
       if (allowConstraintRetry) {
         ctx.logger.info(
           `Unit "${unit.id}" retrying audit resolver chunk${chunkLabel} once with API Evolution Constraints injected`,
@@ -4177,7 +4348,7 @@ async function runUnitGateOnBranch(input: {
     }
 
     if (finalized.violation) {
-      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, chunkLease.path);
       return { status: 'skipped' };
     }
 
@@ -4186,10 +4357,10 @@ async function runUnitGateOnBranch(input: {
     let recheckDet = await runUnitDeterministicGates(
       ctx,
       unit,
-      worktreePath,
+      chunkLease.path,
       finalized.treeOid,
-      env,
-      cacheDir,
+      chunkLease.env,
+      chunkLease.cacheDir,
       workspacePackageNames,
     );
     recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
@@ -4199,6 +4370,11 @@ async function runUnitGateOnBranch(input: {
       !recheckDet.passed && repairAttempt <= MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS;
       repairAttempt++
     ) {
+      await acquireOrYieldSlot(
+        schedulePriorities.getUnitGatePriority(unit.id, `audit-det-repair:${round}:${repairAttempt}`),
+        releaseLease,
+      );
+      const repairLease = await ensureLease(finalized.treeOid);
       const failPack = buildDiagnosticPack(recheckDet.failedResults);
       ctx.logger.warn(
         `Unit "${unit.id}" audit resolver edit${chunkLabel} failed deterministic recheck (${failPack.summary}); running localized deterministic repair ${repairAttempt}/${MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS} on candidate tree`,
@@ -4225,48 +4401,43 @@ async function runUnitGateOnBranch(input: {
         unitId: unit.id,
         generation,
         prompt: repairPrompt,
-        worktreePath,
-        cacheDir,
-        env,
+        worktreePath: repairLease.path,
+        cacheDir: repairLease.cacheDir,
+        env: repairLease.env,
         attempt: round + repairAttempt,
         label: `Unit audit deterministic repair: ${unit.id}${chunkLabel}`,
         meta: { round, repairAttempt, phase: 'audit-det-repair' },
-        workerPool,
-        priority: schedulePriorities.getUnitGatePriority(
-          unit.id,
-          `audit-det-repair:${round}:${repairAttempt}`,
-        ),
       });
       if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
         throw new Error(`Unit "${unit.id}" deterministic repair cancelled: ${repaired.error}`);
       }
       const canPreservePartialRepair = isPreservablePartialResolver(repaired);
       if (!repaired.ok && !canPreservePartialRepair) {
-        await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, worktreePath);
+        await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, repairLease.path);
         continue;
       }
       const repairOut = repaired.ok ? repaired.output : repaired.output!;
       const repairedFinalized = await finalizeScopedUnitEdit({
         ctx,
         unit,
-        worktreePath,
+        worktreePath: repairLease.path,
         baseTreeOid: activeTreeOid,
         allowedPaths: [unit.targetPath],
         wiringDelta: repairOut.wiringDelta,
         wiringOptions,
       });
       if (repairedFinalized.violation) {
-        await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, worktreePath);
+        await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, repairLease.path);
         continue;
       }
       finalized = repairedFinalized;
       recheckDet = await runUnitDeterministicGates(
         ctx,
         unit,
-        worktreePath,
+        repairLease.path,
         finalized.treeOid,
-        env,
-        cacheDir,
+        repairLease.env,
+        repairLease.cacheDir,
         workspacePackageNames,
       );
       recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
@@ -4276,7 +4447,8 @@ async function runUnitGateOnBranch(input: {
       ctx.logger.warn(
         `Unit "${unit.id}" rolling back audit resolver chunk${chunkLabel} after deterministic repair failed`,
       );
-      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, worktreePath);
+      const rollbackLease = await ensureLease(activeTreeOid);
+      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, rollbackLease.path);
       return { status: 'skipped' };
     }
 
@@ -4359,11 +4531,16 @@ async function runUnitGateOnBranch(input: {
     const combinedUnitPatch = cumulativeRoundPatches.join('\n');
     const resolverDiffInfo = combinedUnitPatch ? extractChangedDiffInfo(combinedUnitPatch) : undefined;
 
+    await acquireOrYieldSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, `audit:${round + 1}:0`),
+      releaseLease,
+    );
+    const reauditLease = await ensureLease(activeTreeOid);
     const reaudit = await runShardedUnitAuditSweep(
       ctx,
       plan,
       unit,
-      worktreePath,
+      reauditLease.path,
       activeTreeOid,
       round + 1,
       {
@@ -4373,6 +4550,8 @@ async function runUnitGateOnBranch(input: {
         resolverDiffInfo,
         workerPool,
         schedulePriorities,
+        releaseSlot,
+        callerHoldsSlot: true,
       },
     );
     cumulativeRoundChangedFiles.clear();
@@ -4434,6 +4613,12 @@ async function runUnitGateOnBranch(input: {
 
 // ─── Unit Branch Executor (Stateful Default vs. Wide-Unit Mode) ──────────────
 
+type LoadedUnitWip = {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly state: UnitWipState;
+};
+
 async function executeUnitBranch(
   ctx: PipelineContext,
   plan: FrozenPlan,
@@ -4444,6 +4629,7 @@ async function executeUnitBranch(
   workspacePackageNames: readonly string[],
   workerPool: PriorityWorkerPool,
   schedulePriorities: Stage3SchedulePriorities,
+  preloadedWip?: LoadedUnitWip | null,
   stageSpanId?: string,
 ): Promise<UnitCertificate> {
   return runWithSpan(
@@ -4466,6 +4652,7 @@ async function executeUnitBranch(
         workspacePackageNames,
         workerPool,
         schedulePriorities,
+        preloadedWip,
       ),
   );
 }
@@ -4480,6 +4667,7 @@ async function executeUnitBranchImpl(
   workspacePackageNames: readonly string[],
   workerPool: PriorityWorkerPool,
   schedulePriorities: Stage3SchedulePriorities,
+  preloadedWip?: LoadedUnitWip | null,
 ): Promise<UnitCertificate> {
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
@@ -4492,25 +4680,13 @@ async function executeUnitBranchImpl(
   const unitTaskIdSet = new Set(unitTasks.map((t) => t.id));
   const modeDecision = unitScheduleInfo.modeDecision;
 
-  ctx.logger.info(
-    `Stage 3 starting unit "${unit.id}" in ${modeDecision.mode} mode (${unitTasks.length} task(s), ~${modeDecision.totalEstimatedLines} lines, maxWidth=${modeDecision.maxParallelWidth}, cpTail=${unitScheduleInfo.unitCriticalPathTail}, serialSteps=${unitScheduleInfo.unitSerialStepsTail})`,
-  );
-  const existingUnitRow = ctx.ledger.getUnit(unit.id);
-  ctx.ledger.upsertUnit(generation, {
-    unitId: unit.id,
-    packageName: existingUnitRow?.packageName ?? unit.packageName,
-    targetPath: unit.targetPath,
-    status: 'in-progress',
-    ...(existingUnitRow?.unitVersion ? { unitVersion: existingUnitRow.unitVersion } : {}),
-    ...(existingUnitRow?.unitCommit ? { unitCommit: existingUnitRow.unitCommit } : {}),
-  });
-  ctx.progress.onUnitStarted(unit.id);
-  await ctx.progress.writeSnapshot(ctx.stateDir);
-
   // Hydrate durable Git-only WIP checkpoint for this generation if present and valid.
   // Preserve `rawWip.state.mode` when resuming an in-progress unit so runtime mode-heuristic
   // upgrades never discard already-verified WIP tasks on resume.
-  const rawWip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash });
+  const rawWip =
+    preloadedWip !== undefined
+      ? (preloadedWip ?? undefined)
+      : await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash });
   const loadedWip =
     rawWip && rawWip.state.completedTaskIds.every((id) => unitTaskIdSet.has(id))
       ? rawWip
@@ -4619,12 +4795,52 @@ async function executeUnitBranchImpl(
   };
 
   let unitLease: WorktreeLease | undefined;
+  let unitSlot: PriorityWorkerLease | undefined;
   let baseInitialized = loadedWip !== undefined;
   let baseInitPromise: Promise<void> | undefined;
+
+  const releaseUnitSlot = (): void => {
+    const active = unitSlot;
+    unitSlot = undefined;
+    active?.release();
+  };
+
+  const acquireOrYieldUnitSlot = async (
+    priority: WorkPriorityKey,
+    onBeforeWait?: () => Promise<void> | void,
+  ): Promise<PriorityWorkerLease> => {
+    if (unitSlot) {
+      try {
+        await unitSlot.yieldTo(priority, ctx.signal, onBeforeWait);
+        return unitSlot;
+      } catch (err) {
+        unitSlot = undefined;
+        throw err;
+      }
+    }
+    const acquired = await workerPool.acquire(priority, ctx.signal, onBeforeWait);
+    unitSlot = acquired;
+    return acquired;
+  };
 
   const ensureBaseInitialized = (): Promise<void> => {
     if (!baseInitPromise) {
       baseInitPromise = (async () => {
+        ctx.logger.info(
+          `Stage 3 starting unit "${unit.id}" in ${effectiveMode} mode (${unitTasks.length} task(s), ~${modeDecision.totalEstimatedLines} lines, maxWidth=${modeDecision.maxParallelWidth}, cpTail=${unitScheduleInfo.unitCriticalPathTail}, serialSteps=${unitScheduleInfo.unitSerialStepsTail})`,
+        );
+        const existingUnitRow = ctx.ledger.getUnit(unit.id);
+        ctx.ledger.upsertUnit(generation, {
+          unitId: unit.id,
+          packageName: existingUnitRow?.packageName ?? unit.packageName,
+          targetPath: unit.targetPath,
+          status: 'in-progress',
+          ...(existingUnitRow?.unitVersion ? { unitVersion: existingUnitRow.unitVersion } : {}),
+          ...(existingUnitRow?.unitCommit ? { unitCommit: existingUnitRow.unitCommit } : {}),
+        });
+        ctx.progress.onUnitStarted(unit.id);
+        await ctx.progress.writeSnapshot(ctx.stateDir);
+
         if (!baseInitialized) {
           const rawPinned = await readUnitDependencyVersions(ctx, unit, '');
           forkCommit = await ctx.gitRepo.getTipCommit();
@@ -4640,8 +4856,9 @@ async function executeUnitBranchImpl(
     return baseInitPromise;
   };
 
-  const ensureUnitLease = async (): Promise<WorktreeLease> => {
+  const ensureUnitLease = async (overrideTreeOid?: string): Promise<WorktreeLease> => {
     await ensureBaseInitialized();
+    const targetTreeOid = overrideTreeOid || currentUnitTreeOid;
     if (unitLease) return unitLease;
     const acquired = await ctx.worktreePool.acquire(forkCommit, {
       leaseId: `unit-${unit.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-${randomUUID().slice(0, 6)}`,
@@ -4652,8 +4869,8 @@ async function executeUnitBranchImpl(
       if (acquired.cacheDir) {
         await ensureDir(acquired.cacheDir);
       }
-      if (currentUnitTreeOid !== forkTreeOid) {
-        await ctx.gitRepo.materializeTreeToDir(currentUnitTreeOid, acquired.path);
+      if (targetTreeOid !== forkTreeOid) {
+        await ctx.gitRepo.materializeTreeToDir(targetTreeOid, acquired.path);
       }
       unitLease = acquired;
       return acquired;
@@ -4740,83 +4957,78 @@ async function executeUnitBranchImpl(
                   ? schedulePriorities.getWideIntegratePriority(unit.id)
                   : schedulePriorities.getUnitGatePriority(unit.id, 'wip-resume');
 
-        await workerPool.run(
-          resumePriority,
-          async () => {
-            const lease = await ensureUnitLease();
-            const liveTip = await ctx.gitRepo.getTipCommit();
-            if (liveTip !== forkCommit) {
-              ctx.logger.info(
-                `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)) — rebasing onto latest integration tip`,
-              );
-              const oldForkTreeOid = forkTreeOid;
-              const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
-              const rebased = await rebaseUnitWorktreeOntoFreshTip(
-                ctx,
-                unit,
-                forkTreeOid,
-                currentUnitTreeOid,
-                lease.path,
-              );
-              const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(
-                oldForkTreeOid,
-                rebased.newBaseTreeOid,
-              );
-              const health = await verifyAndRepairWipUnit({
-                ctx,
-                unit,
-                mode: effectiveMode,
-                integrateDone,
-                worktreePath: lease.path,
-                env: lease.env,
-                cacheDir: lease.cacheDir,
-                pureTreeOid: rebased.rebasedTreeOid,
-                wiringEntries: collectedLeafWiringEntries,
-                wiringOptions,
-                upstreamChangelogDiff,
-              });
-              forkCommit = rebased.newBaseCommit;
-              forkTreeOid = rebased.newBaseTreeOid;
+        await acquireOrYieldUnitSlot(resumePriority, releaseUnitLease);
+        const lease = await ensureUnitLease();
+        const liveTip = await ctx.gitRepo.getTipCommit();
+        if (liveTip !== forkCommit) {
+          ctx.logger.info(
+            `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)) — rebasing onto latest integration tip`,
+          );
+          const oldForkTreeOid = forkTreeOid;
+          const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
+          const rebased = await rebaseUnitWorktreeOntoFreshTip(
+            ctx,
+            unit,
+            forkTreeOid,
+            currentUnitTreeOid,
+            lease.path,
+          );
+          const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(
+            oldForkTreeOid,
+            rebased.newBaseTreeOid,
+          );
+          const health = await verifyAndRepairWipUnit({
+            ctx,
+            unit,
+            mode: effectiveMode,
+            integrateDone,
+            worktreePath: lease.path,
+            env: lease.env,
+            cacheDir: lease.cacheDir,
+            pureTreeOid: rebased.rebasedTreeOid,
+            wiringEntries: collectedLeafWiringEntries,
+            wiringOptions,
+            upstreamChangelogDiff,
+          });
+          forkCommit = rebased.newBaseCommit;
+          forkTreeOid = rebased.newBaseTreeOid;
+          currentUnitTreeOid = health.treeOid;
+          pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, forkCommit);
+          currentUnitCommit = await persistWipCheckpoint(
+            currentUnitTreeOid,
+            health.repaired
+              ? `aamf: unit-wip ${unit.id} rebase and repair on resume`
+              : `aamf: unit-wip ${unit.id} rebase on resume`,
+          );
+          await refreshUpstreamLayer2Signatures(currentUnitTreeOid);
+        } else {
+          ctx.logger.info(
+            `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}) — skipping ${completedTaskSet.size} verified task(s)`
+            + (spineDone ? ', spine done' : '')
+            + (integrateDone ? ', integration done' : ''),
+          );
+          if ((completedTaskSet.size > 0 || spineDone) && !integrateDone) {
+            const health = await verifyAndRepairWipUnit({
+              ctx,
+              unit,
+              mode: effectiveMode,
+              integrateDone,
+              worktreePath: lease.path,
+              env: lease.env,
+              cacheDir: lease.cacheDir,
+              pureTreeOid: currentUnitTreeOid,
+              wiringEntries: collectedLeafWiringEntries,
+              wiringOptions,
+            });
+            if (health.repaired) {
               currentUnitTreeOid = health.treeOid;
-              pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, forkCommit);
               currentUnitCommit = await persistWipCheckpoint(
                 currentUnitTreeOid,
-                health.repaired
-                  ? `aamf: unit-wip ${unit.id} rebase and repair on resume`
-                  : `aamf: unit-wip ${unit.id} rebase on resume`,
+                `aamf: unit-wip ${unit.id} repair on resume`,
               );
-              await refreshUpstreamLayer2Signatures(currentUnitTreeOid);
-            } else {
-              ctx.logger.info(
-                `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}) — skipping ${completedTaskSet.size} verified task(s)`
-                + (spineDone ? ', spine done' : '')
-                + (integrateDone ? ', integration done' : ''),
-              );
-              if ((completedTaskSet.size > 0 || spineDone) && !integrateDone) {
-                const health = await verifyAndRepairWipUnit({
-                  ctx,
-                  unit,
-                  mode: effectiveMode,
-                  integrateDone,
-                  worktreePath: lease.path,
-                  env: lease.env,
-                  cacheDir: lease.cacheDir,
-                  pureTreeOid: currentUnitTreeOid,
-                  wiringEntries: collectedLeafWiringEntries,
-                  wiringOptions,
-                });
-                if (health.repaired) {
-                  currentUnitTreeOid = health.treeOid;
-                  currentUnitCommit = await persistWipCheckpoint(
-                    currentUnitTreeOid,
-                    `aamf: unit-wip ${unit.id} repair on resume`,
-                  );
-                }
-              }
             }
-          },
-          ctx.signal,
-        );
+          }
+        }
       } else {
         ctx.logger.info(
           `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}) — skipping ${completedTaskSet.size} verified task(s)`
@@ -4827,7 +5039,7 @@ async function executeUnitBranchImpl(
     }
 
     const onUnitRebased = async (activeTreeOid: string): Promise<{ readonly rebasedTreeOid: string }> => {
-      const activeLease = await ensureUnitLease();
+      const activeLease = await ensureUnitLease(activeTreeOid);
       const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
       const rebased = await rebaseUnitWorktreeOntoFreshTip(
         ctx,
@@ -4869,28 +5081,23 @@ async function executeUnitBranchImpl(
         ctx.logger.debug(
           `Stage 3 scheduling stateful task "${task.id}" in unit "${unit.id}" (cpTail=${taskPriority.criticalPathTail}, serialSteps=${taskPriority.remainingSerialSteps})`,
         );
-        const taskRes = await workerPool.run(
-          taskPriority,
-          async () => {
-            const lease = await ensureUnitLease();
-            return runTaskOnUnitBranch({
-              ctx,
-              plan,
-              unit,
-              task,
-              worktreePath: lease.path,
-              env: lease.env,
-              cacheDir: lease.cacheDir,
-              allowedWritePaths: [unit.targetPath],
-              checkpointTreeOid: currentUnitTreeOid,
-              apiEvolution,
-              apiBudget: unitApiBudget,
-              onUnitRebased,
-              workspacePackageNames,
-            });
-          },
-          ctx.signal,
-        );
+        await acquireOrYieldUnitSlot(taskPriority, releaseUnitLease);
+        const lease = await ensureUnitLease();
+        const taskRes = await runTaskOnUnitBranch({
+          ctx,
+          plan,
+          unit,
+          task,
+          worktreePath: lease.path,
+          env: lease.env,
+          cacheDir: lease.cacheDir,
+          allowedWritePaths: [unit.targetPath],
+          checkpointTreeOid: currentUnitTreeOid,
+          apiEvolution,
+          apiBudget: unitApiBudget,
+          onUnitRebased,
+          workspacePackageNames,
+        });
         const candidateCompleted = [...completedTaskSet, task.id];
         const candidateDischarged = new Set(dischargedObligationSet);
         for (const obId of taskRes.dischargedObligationIds) candidateDischarged.add(obId);
@@ -4959,29 +5166,24 @@ async function executeUnitBranchImpl(
         ctx.logger.debug(
           `Stage 3 scheduling wide-unit spine for "${unit.id}" (cpTail=${spinePriority.criticalPathTail}, serialSteps=${spinePriority.remainingSerialSteps})`,
         );
-        const spineRes = await workerPool.run(
-          spinePriority,
-          async () => {
-            const lease = await ensureUnitLease();
-            return runTaskOnUnitBranch({
-              ctx,
-              plan,
-              unit,
-              task: spineTask,
-              worktreePath: lease.path,
-              env: lease.env,
-              cacheDir: lease.cacheDir,
-              allowedWritePaths: [unit.targetPath],
-              checkpointTreeOid: currentUnitTreeOid,
-              apiEvolution,
-              apiBudget: unitApiBudget,
-              onUnitRebased,
-              extraTaskSections: spineExtraSections,
-              workspacePackageNames,
-            });
-          },
-          ctx.signal,
-        );
+        await acquireOrYieldUnitSlot(spinePriority, releaseUnitLease);
+        const spineLease = await ensureUnitLease();
+        const spineRes = await runTaskOnUnitBranch({
+          ctx,
+          plan,
+          unit,
+          task: spineTask,
+          worktreePath: spineLease.path,
+          env: spineLease.env,
+          cacheDir: spineLease.cacheDir,
+          allowedWritePaths: [unit.targetPath],
+          checkpointTreeOid: currentUnitTreeOid,
+          apiEvolution,
+          apiBudget: unitApiBudget,
+          onUnitRebased,
+          extraTaskSections: spineExtraSections,
+          workspacePackageNames,
+        });
         const candidateDischarged = new Set(dischargedObligationSet);
         for (const obId of spineRes.dischargedObligationIds) candidateDischarged.add(obId);
         currentUnitCommit = await persistWipCheckpoint(
@@ -5006,11 +5208,12 @@ async function executeUnitBranchImpl(
       }
 
       // Step B: Parallel leaf sub-branches merged via UnitLocalMergeQueue (never blocking other units!)
-      // Release the unit worktree before Step B so wide units never hold an idle worktree while
-      // Step B leaves acquire their own slot-bound `leafLease`s.
+      // Release both the unit worktree and unit worker slot before Step B so wide units never hold
+      // an idle worktree or deadlock at concurrency=1 while Step B leaves acquire their own slots.
       const hasRemainingStepBLeaves = unitTasks.some((t) => !completedTaskSet.has(t.id));
       if (hasRemainingStepBLeaves) {
         await releaseUnitLease();
+        releaseUnitSlot();
 
         let localQueuePromise: Promise<UnitLocalMergeQueue> | undefined;
         const ensureStepBQueue = (): Promise<UnitLocalMergeQueue> => {
@@ -5033,49 +5236,60 @@ async function executeUnitBranchImpl(
 
         const getPriorLeafWiringDeltas = (): readonly DeclarativeWiringDelta[] =>
           collectedLeafWiringEntries.map((entry) => entry.delta);
-        const rebaseUnitStepB = async (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
-          const localQueue = await ensureStepBQueue();
-          const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
-          const liveTip = await ctx.gitRepo.getTipCommit();
-          const liveTipTree = await ctx.gitRepo.getCommitTree(liveTip);
-          const res = await localQueue.rebaseOntoFreshTip({
-            newBaseCommit: liveTip,
-            newBaseTreeOid: liveTipTree,
-            onRebased: async ({ prevForkTreeOid, newBaseCommit, newBaseTreeOid, rebasedTreeOid }) => {
-              const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(
-                prevForkTreeOid,
-                newBaseTreeOid,
-              );
-              const health = await withTempUnitLease(newBaseCommit, 'rebase', (tempLease) =>
-                verifyAndRepairWipUnit({
-                  ctx,
-                  unit,
-                  mode: effectiveMode,
-                  integrateDone,
-                  worktreePath: tempLease.path,
-                  env: tempLease.env,
-                  cacheDir: tempLease.cacheDir,
-                  pureTreeOid: rebasedTreeOid,
-                  wiringEntries: collectedLeafWiringEntries,
-                  wiringOptions,
-                  upstreamChangelogDiff,
-                }),
-              );
-              const savedCommit = await persistWipCheckpoint(
-                health.treeOid,
-                health.repaired
-                  ? `aamf: unit-wip ${unit.id} step-b rebase and repair`
-                  : `aamf: unit-wip ${unit.id} step-b rebase`,
-                { forkCommit: newBaseCommit, forkTreeOid: newBaseTreeOid },
-              );
-              forkCommit = newBaseCommit;
-              forkTreeOid = newBaseTreeOid;
-              pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, forkCommit);
-              await refreshUpstreamLayer2Signatures(health.treeOid);
-              return { treeOid: health.treeOid, commitOid: savedCommit };
-            },
-          });
-          return { treeOid: res.treeOid, epoch: res.epoch };
+        // Serialize Step B rebases per unit across the entire read-tip -> rebaseOntoFreshTip
+        // critical section so concurrent upstream API evolutions can never regress `forkCommit`.
+        let stepBRebaseChain: Promise<void> = Promise.resolve();
+        const rebaseUnitStepB = (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
+          const run = async (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
+            const localQueue = await ensureStepBQueue();
+            const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
+            const liveTip = await ctx.gitRepo.getTipCommit();
+            const liveTipTree = await ctx.gitRepo.getCommitTree(liveTip);
+            const res = await localQueue.rebaseOntoFreshTip({
+              newBaseCommit: liveTip,
+              newBaseTreeOid: liveTipTree,
+              onRebased: async ({ prevForkTreeOid, newBaseCommit, newBaseTreeOid, rebasedTreeOid }) => {
+                const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(
+                  prevForkTreeOid,
+                  newBaseTreeOid,
+                );
+                const health = await withTempUnitLease(newBaseCommit, 'rebase', (tempLease) =>
+                  verifyAndRepairWipUnit({
+                    ctx,
+                    unit,
+                    mode: effectiveMode,
+                    integrateDone,
+                    worktreePath: tempLease.path,
+                    env: tempLease.env,
+                    cacheDir: tempLease.cacheDir,
+                    pureTreeOid: rebasedTreeOid,
+                    wiringEntries: collectedLeafWiringEntries,
+                    wiringOptions,
+                    upstreamChangelogDiff,
+                  }),
+                );
+                const savedCommit = await persistWipCheckpoint(
+                  health.treeOid,
+                  health.repaired
+                    ? `aamf: unit-wip ${unit.id} step-b rebase and repair`
+                    : `aamf: unit-wip ${unit.id} step-b rebase`,
+                  { forkCommit: newBaseCommit, forkTreeOid: newBaseTreeOid },
+                );
+                forkCommit = newBaseCommit;
+                forkTreeOid = newBaseTreeOid;
+                pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, forkCommit);
+                await refreshUpstreamLayer2Signatures(health.treeOid);
+                return { treeOid: health.treeOid, commitOid: savedCommit };
+              },
+            });
+            return { treeOid: res.treeOid, epoch: res.epoch };
+          };
+          const chained = stepBRebaseChain.then(run, run);
+          stepBRebaseChain = chained.then(
+            () => undefined,
+            () => undefined,
+          );
+          return chained;
         };
 
         const intraRemainingDeps = new Map<string, Set<string>>();
@@ -5253,163 +5467,155 @@ async function executeUnitBranchImpl(
         ctx.logger.debug(
           `Stage 3 scheduling wide-unit integration for "${unit.id}" (cpTail=${integratePriority.criticalPathTail}, serialSteps=${integratePriority.remainingSerialSteps})`,
         );
-        await workerPool.run(
-          integratePriority,
-          async () => {
-            const lease = await ensureUnitLease();
-            let stepCPreWired = false;
-            if (collectedLeafWiringEntries.length > 0) {
-              for (const entry of collectedLeafWiringEntries) {
-                await applyDeclarativeWiring(
-                  lease.path,
-                  entry.delta,
-                  { added: [], modified: [], deleted: [] },
-                  ctx.languagePack,
-                  unit.targetPath,
-                  ctx.logger,
-                  wiringOptions,
-                );
-              }
-              stepCPreWired = true;
-            }
-            if (ctx.languagePack.syncModuleTree) {
-              const syncRes = await ctx.languagePack.syncModuleTree(
-                join(lease.path, unit.targetPath),
-                ctx.logger,
-              );
-              if (syncRes.filesUpdated.length > 0) {
-                stepCPreWired = true;
-              }
-            }
-            if (stepCPreWired) {
-              currentUnitTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
-            }
+        await acquireOrYieldUnitSlot(integratePriority, releaseUnitLease);
+        const lease = await ensureUnitLease();
+        let stepCPreWired = false;
+        if (collectedLeafWiringEntries.length > 0) {
+          for (const entry of collectedLeafWiringEntries) {
+            await applyDeclarativeWiring(
+              lease.path,
+              entry.delta,
+              { added: [], modified: [], deleted: [] },
+              ctx.languagePack,
+              unit.targetPath,
+              ctx.logger,
+              wiringOptions,
+            );
+          }
+          stepCPreWired = true;
+        }
+        if (ctx.languagePack.syncModuleTree) {
+          const syncRes = await ctx.languagePack.syncModuleTree(
+            join(lease.path, unit.targetPath),
+            ctx.logger,
+          );
+          if (syncRes.filesUpdated.length > 0) {
+            stepCPreWired = true;
+          }
+        }
+        if (stepCPreWired) {
+          currentUnitTreeOid = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
+        }
 
-            // In Zero-Spine Parallel Leaf Mode, skip the Step C LLM pass ONLY when the language pack
-            // provides deterministic module-tree wiring (never for TS/JS barrel re-exports), no
-            // Step B parallel test races were deferred, and deterministic build/tests pass cleanly.
-            let deterministicStepCPassed = false;
-            const canSkipStepCLlm =
-              effectiveZeroSpine
-              && collectedParallelTestRaceNotes.length === 0
-              && Boolean(ctx.languagePack.syncModuleTree)
-              && !GLOB_REEXPORT_MODULE_PACKS.has(ctx.languagePack.id);
-            if (canSkipStepCLlm) {
-              const detStepC = await runUnitCommandGates({
-                ctx,
-                unit,
-                worktreePath: lease.path,
-                treeOid: currentUnitTreeOid,
-                env: lease.env,
-                cacheDir: lease.cacheDir,
-                namePrefix: 'zero-spine-integrate',
-                tier: 1,
-              });
-              if (detStepC.results.length > 0) {
-                recordGateResultsToLedger(ctx, generation, 'unit', unit.id, detStepC.results);
-              }
-              if (detStepC.passed) {
-                ctx.logger.info(
-                  `Stage 3 unit "${unit.id}" Zero-Spine deterministic Step C passed build/tests; skipping LLM integration pass`,
-                );
-                currentUnitCommit = await persistWipCheckpoint(
-                  currentUnitTreeOid,
-                  `aamf: unit ${unit.id} zero-spine deterministic integration`,
-                  { integrateDone: true },
-                );
-                integrateDone = true;
-                deterministicStepCPassed = true;
-              }
-            }
+        // In Zero-Spine Parallel Leaf Mode, skip the Step C LLM pass ONLY when the language pack
+        // provides deterministic module-tree wiring (never for TS/JS barrel re-exports), no
+        // Step B parallel test races were deferred, and deterministic build/tests pass cleanly.
+        let deterministicStepCPassed = false;
+        const canSkipStepCLlm =
+          effectiveZeroSpine
+          && collectedParallelTestRaceNotes.length === 0
+          && Boolean(ctx.languagePack.syncModuleTree)
+          && !GLOB_REEXPORT_MODULE_PACKS.has(ctx.languagePack.id);
+        if (canSkipStepCLlm) {
+          const detStepC = await runUnitCommandGates({
+            ctx,
+            unit,
+            worktreePath: lease.path,
+            treeOid: currentUnitTreeOid,
+            env: lease.env,
+            cacheDir: lease.cacheDir,
+            namePrefix: 'zero-spine-integrate',
+            tier: 1,
+          });
+          if (detStepC.results.length > 0) {
+            recordGateResultsToLedger(ctx, generation, 'unit', unit.id, detStepC.results);
+          }
+          if (detStepC.passed) {
+            ctx.logger.info(
+              `Stage 3 unit "${unit.id}" Zero-Spine deterministic Step C passed build/tests; skipping LLM integration pass`,
+            );
+            currentUnitCommit = await persistWipCheckpoint(
+              currentUnitTreeOid,
+              `aamf: unit ${unit.id} zero-spine deterministic integration`,
+              { integrateDone: true },
+            );
+            integrateDone = true;
+            deterministicStepCPassed = true;
+          }
+        }
 
-            if (!deterministicStepCPassed) {
-              const integrateExtraSections: Record<string, string> | undefined =
-                collectedParallelTestRaceNotes.length > 0
-                  ? {
-                      'Deferred Cross-Module Parallel Test Races': [
-                        'One or more Step B leaf tasks encountered a cross-module parallel `task-test` race (passing serially with single-threaded execution and passing in leaf-scoped parallel execution, while failing under full parallel unit tests).',
-                        'Locate and serialize all unguarded process-global state mutations in this unit\'s tests (including `src/lib.rs` / spine tests and sibling leaf tests, e.g. via a shared `Mutex` test guard) so full parallel unit tests pass reliably at Step C and Unit Gate:',
-                        ...collectedParallelTestRaceNotes.map((note) => `- ${note}`),
-                      ].join('\n'),
-                    }
-                  : undefined;
-              const integrateTask: TaskSpec = {
-                id: `integrate:${unit.id}`,
-                unitId: unit.id,
-                name: `Final Unit Integration: ${unit.name}`,
-                description: `Wire and clean up all internal seams across "${unit.targetPath}" after parallel leaf merges so the unit builds and passes all unit tests cohesively.`,
-                sourceFiles: unit.sourceFiles.slice(0, 8),
-                symbolNames: [],
-                ownedPaths: [unit.targetPath],
-                dependsOn: unitTasks.map((t) => t.id),
-                difficulty: 'medium',
-                estimatedLines: 150,
-                acceptanceCriteria: [`All leaf modules in "${unit.id}" are wired and pass unit tests`],
-              };
-              const intRes = await runTaskOnUnitBranch({
-                ctx,
-                plan,
-                unit,
-                task: integrateTask,
-                worktreePath: lease.path,
-                env: lease.env,
-                cacheDir: lease.cacheDir,
-                allowedWritePaths: [unit.targetPath],
-                checkpointTreeOid: currentUnitTreeOid,
-                apiEvolution,
-                apiBudget: unitApiBudget,
-                onUnitRebased,
-                ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
-                workspacePackageNames,
-              });
-              const candidateDischarged = new Set(dischargedObligationSet);
-              for (const obId of intRes.dischargedObligationIds) candidateDischarged.add(obId);
-              currentUnitCommit = await persistWipCheckpoint(
-                intRes.treeOid,
-                `aamf: unit ${unit.id} final-integration`,
-                {
-                  integrateDone: true,
-                  dischargedObligationIds: [...candidateDischarged],
-                },
-              );
-              integrateDone = true;
-              for (const obId of intRes.dischargedObligationIds) dischargedObligationSet.add(obId);
-              currentUnitTreeOid = intRes.treeOid;
-              await finalizeVerifiedTask({
-                ctx,
-                generation,
-                unitId: unit.id,
-                taskId: integrateTask.id,
-                res: intRes,
-                checkpointTreeOid: currentUnitTreeOid,
-              });
-            }
-          },
-          ctx.signal,
-        );
+        if (!deterministicStepCPassed) {
+          const integrateExtraSections: Record<string, string> | undefined =
+            collectedParallelTestRaceNotes.length > 0
+              ? {
+                  'Deferred Cross-Module Parallel Test Races': [
+                    'One or more Step B leaf tasks encountered a cross-module parallel `task-test` race (passing serially with single-threaded execution and passing in leaf-scoped parallel execution, while failing under full parallel unit tests).',
+                    'Locate and serialize all unguarded process-global state mutations in this unit\'s tests (including `src/lib.rs` / spine tests and sibling leaf tests, e.g. via a shared `Mutex` test guard) so full parallel unit tests pass reliably at Step C and Unit Gate:',
+                    ...collectedParallelTestRaceNotes.map((note) => `- ${note}`),
+                  ].join('\n'),
+                }
+              : undefined;
+          const integrateTask: TaskSpec = {
+            id: `integrate:${unit.id}`,
+            unitId: unit.id,
+            name: `Final Unit Integration: ${unit.name}`,
+            description: `Wire and clean up all internal seams across "${unit.targetPath}" after parallel leaf merges so the unit builds and passes all unit tests cohesively.`,
+            sourceFiles: unit.sourceFiles.slice(0, 8),
+            symbolNames: [],
+            ownedPaths: [unit.targetPath],
+            dependsOn: unitTasks.map((t) => t.id),
+            difficulty: 'medium',
+            estimatedLines: 150,
+            acceptanceCriteria: [`All leaf modules in "${unit.id}" are wired and pass unit tests`],
+          };
+          const intRes = await runTaskOnUnitBranch({
+            ctx,
+            plan,
+            unit,
+            task: integrateTask,
+            worktreePath: lease.path,
+            env: lease.env,
+            cacheDir: lease.cacheDir,
+            allowedWritePaths: [unit.targetPath],
+            checkpointTreeOid: currentUnitTreeOid,
+            apiEvolution,
+            apiBudget: unitApiBudget,
+            onUnitRebased,
+            ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
+            workspacePackageNames,
+          });
+          const candidateDischarged = new Set(dischargedObligationSet);
+          for (const obId of intRes.dischargedObligationIds) candidateDischarged.add(obId);
+          currentUnitCommit = await persistWipCheckpoint(
+            intRes.treeOid,
+            `aamf: unit ${unit.id} final-integration`,
+            {
+              integrateDone: true,
+              dischargedObligationIds: [...candidateDischarged],
+            },
+          );
+          integrateDone = true;
+          for (const obId of intRes.dischargedObligationIds) dischargedObligationSet.add(obId);
+          currentUnitTreeOid = intRes.treeOid;
+          await finalizeVerifiedTask({
+            ctx,
+            generation,
+            unitId: unit.id,
+            taskId: integrateTask.id,
+            res: intRes,
+            checkpointTreeOid: currentUnitTreeOid,
+          });
+        }
       }
     }
 
-    // Acquire unit worktree lazily if not already held (e.g. unit resumed directly at Unit Gate)
-    if (!unitLease) {
-      await workerPool.run(
-        schedulePriorities.getUnitGatePriority(unit.id, 'gate-init'),
-        async () => {
-          await ensureUnitLease();
-        },
-        ctx.signal,
-      );
-    }
-    const gateLease = await ensureUnitLease();
+    // Transition smoothly into Unit Gate (zero-gap continuation if already holding `unitSlot`
+    // and no strictly higher-priority waiter is queued; otherwise yield/acquire cleanly).
+    await acquireOrYieldUnitSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, 'gate-init'),
+      releaseUnitLease,
+    );
+    await ensureBaseInitialized();
 
     // Run Sharded, Bounded, Causal Unit Gate on the unit branch
     const gateOutcome = await runUnitGateOnBranch({
       ctx,
       plan,
       unit,
-      worktreePath: gateLease.path,
-      env: gateLease.env,
-      cacheDir: gateLease.cacheDir,
+      ensureLease: ensureUnitLease,
+      releaseLease: releaseUnitLease,
+      acquireOrYieldSlot: acquireOrYieldUnitSlot,
+      releaseSlot: releaseUnitSlot,
       currentTreeOid: currentUnitTreeOid,
       apiEvolution,
       apiBudget: unitApiBudget,
@@ -5427,6 +5633,15 @@ async function executeUnitBranchImpl(
       schedulePriorities,
     });
     currentUnitTreeOid = gateOutcome.treeOid;
+
+    // Ensure unit slot is held through atomic publication so certified unit state is
+    // visible to subsequent units before releasing capacity (at concurrency=1, this
+    // guarantees strict unit publication ordering without re-entering workerPool in
+    // `reverifyAfterRebase`).
+    await acquireOrYieldUnitSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, 'publish'),
+      releaseUnitLease,
+    );
 
     // Publish atomically onto integration + refs/aamf/runs/<runId>/units/<unitId>
     // with ZERO TOCTOU dependency-vector rebase/re-verify!
@@ -5529,8 +5744,6 @@ async function executeUnitBranchImpl(
           attempt: 1,
           label: `Unit rebase resolver: ${unit.id}`,
           meta: { phase: 'publish-rebase' },
-          workerPool,
-          priority: schedulePriorities.getUnitGatePriority(unit.id, 'publish-rebase'),
         });
         if (!resolved.ok) {
           return { passed: false, gateResults: detCheck.results, summary: resolved.error };
@@ -5690,7 +5903,11 @@ async function executeUnitBranchImpl(
     await ctx.progress.writeSnapshot(ctx.stateDir);
     return cert;
   } finally {
-    await releaseUnitLease();
+    try {
+      await releaseUnitLease();
+    } finally {
+      releaseUnitSlot();
+    }
   }
 }
 
@@ -5827,15 +6044,47 @@ async function runStage3Impl(ctx: PipelineContext, stageSpanId: string): Promise
     .map((u) => u.packageName ?? u.id)
     .filter((n): n is string => Boolean(n));
 
+  // Preload durable WIP checkpoints for non-precompleted units so resume mode overrides
+  // feed directly into `computeStage3SchedulePriorities` without double-reading Git refs.
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+  const taskIdsByUnit = new Map<string, Set<string>>(effectivePlan.units.map((u) => [u.id, new Set()]));
+  for (const t of effectivePlan.tasks) {
+    taskIdsByUnit.get(t.unitId)?.add(t.id);
+  }
+  const preloadedWipByUnit = new Map<string, LoadedUnitWip | null>();
+  const unitModeOverrides = new Map<string, UnitExecutionMode>();
+  for (const unit of effectivePlan.units) {
+    if (preCompletedUnitIds.has(unit.id)) continue;
+    const rawWip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash });
+    const unitTaskIdSet = taskIdsByUnit.get(unit.id) ?? new Set<string>();
+    const validWip =
+      rawWip && rawWip.state.completedTaskIds.every((id) => unitTaskIdSet.has(id))
+        ? rawWip
+        : null;
+    preloadedWipByUnit.set(unit.id, validWip);
+    if (validWip) {
+      unitModeOverrides.set(unit.id, validWip.state.mode);
+    }
+  }
+
   // Shared global priority work-slot scheduler across all concurrent Stage 3 units so
   // total running tasks + unit-gate agents never exceeds `spec.agents.concurrency` and
   // the most-serialized remaining critical-path work always wins contested slots.
   const schedulePriorities = computeStage3SchedulePriorities(
     effectivePlan,
     ctx.spec.pipeline.wideUnit,
+    unitModeOverrides.size > 0 ? unitModeOverrides : undefined,
   );
   const workerPool = new PriorityWorkerPool(ctx.spec.agents.concurrency);
 
+  // Decouple ready-unit admission from worker capacity for multi-worker runs (`concurrency > 1`):
+  // Stage 3 concurrency is globally bounded by `workerPool` and worktrees are acquired lazily upon
+  // winning a slot, so every dependency-ready unit can enqueue its next work item immediately.
+  // At `concurrency === 1`, keep unit admission serial so a single worker never thrashes warm
+  // worktrees/build caches mid-unit between sibling units with zero parallelism gain.
+  const unitAdmissionConcurrency =
+    ctx.spec.agents.concurrency <= 1 ? 1 : Math.max(1, effectivePlan.units.length);
   const unitCerts = await runUnitDagStage3(
     effectivePlan,
     async (unit) =>
@@ -5849,10 +6098,11 @@ async function runStage3Impl(ctx: PipelineContext, stageSpanId: string): Promise
         workspacePackageNames,
         workerPool,
         schedulePriorities,
+        preloadedWipByUnit.get(unit.id) ?? null,
         stageSpanId,
       ),
     {
-      concurrency: ctx.spec.agents.concurrency,
+      concurrency: unitAdmissionConcurrency,
       signal: ctx.signal,
       preCompletedUnitIds,
       wideUnitThresholds: ctx.spec.pipeline.wideUnit,
