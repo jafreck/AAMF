@@ -3490,4 +3490,188 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       expect(cluster0MergeStartedBeforeStragglerFinished).toBe(true);
     }
   });
+
+  it('delivers shared Layer 2 charter/patterns/architecture and full per-cluster findings (>25 total) without global truncation to Stage 4 wave workers and workspace-seam auditor', async () => {
+    const root = await makeTempDir('stage4-layer2-and-full-findings');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-layer2-findings',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: ['u1'], isPublicBoundary: true },
+    ];
+
+    const waveWorkerLayer2s: string[] = [];
+    const waveFindingCounts = new Map<string, number>();
+    let workspaceSeamSawLayer2 = false;
+    let workspaceSeamSawDischargedSourceOb = false;
+    let u1SawLastSuggestedFix = false;
+    let u2SawLastSuggestedFix = false;
+
+    const handler = makeStandardAgentHandler(units, {
+      architect: async () => ({
+        json: {
+          status: 'completed',
+          summary: 'Arch with charter & patterns',
+          outputFiles: [],
+          units,
+          charter: '## Charter Contract\nUse CHARTER_INVARIANT_MARKER across all units.',
+          patterns: '## Patterns Guide\nAlways apply PATTERNS_INVARIANT_MARKER.',
+          boundaryContracts: [{ unitId: 'u2', contract: 'BOUNDARY_CONTRACT_MARKER', sharedTypes: ['SharedVal'] }],
+          ownershipSketch: {},
+        },
+      }),
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage3 ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] },
+              findings: [],
+            },
+          };
+        }
+        if (req.prompt.includes('workspace-seam')) {
+          if (
+            req.prompt.includes('CHARTER_INVARIANT_MARKER')
+            && req.prompt.includes('PATTERNS_INVARIANT_MARKER')
+            && req.prompt.includes('BOUNDARY_CONTRACT_MARKER')
+          ) {
+            workspaceSeamSawLayer2 = true;
+          }
+          if (req.prompt.includes('source-file, discharged')) {
+            workspaceSeamSawDischargedSourceOb = true;
+          }
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          if (!u1.includes('U1_ALL_16_FIXED')) {
+            return {
+              json: {
+                status: 'completed',
+                summary: '16 u1 findings',
+                outputFiles: [],
+                passed: false,
+                coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+                findings: Array.from({ length: 16 }, (_, i) => ({
+                  id: `parity:u1:bug-${String(i + 1).padStart(2, '0')}`,
+                  severity: 'critical' as const,
+                  category: 'parity',
+                  filePath: 'crates/u1/src/impl_u1.rs',
+                  line: i + 1,
+                  message: `u1 defect #${i + 1}`,
+                  suggestedFix: `U1_FIX_HINT_${i + 1}`,
+                })),
+              },
+            };
+          }
+          return {
+            json: { status: 'completed', summary: 'ws clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] }, findings: [] },
+          };
+        }
+        // public-boundary:u2 shard emits 16 findings -> 32 total findings (>25 default pack cap!)
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        if (!u2.includes('U2_ALL_16_FIXED')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: '16 u2 findings',
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs'], checkedSymbols: ['run_u2'] },
+              findings: Array.from({ length: 16 }, (_, i) => ({
+                id: `parity:u2:bug-${String(i + 1).padStart(2, '0')}`,
+                severity: 'critical' as const,
+                category: 'parity',
+                filePath: 'crates/u2/src/impl_u2.rs',
+                line: i + 1,
+                message: `u2 defect #${i + 1}`,
+                suggestedFix: `U2_FIX_HINT_${i + 1}`,
+              })),
+            },
+          };
+        }
+        return {
+          json: { status: 'completed', summary: 'u2 clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs'], checkedSymbols: ['run_u2'] }, findings: [] },
+        };
+      },
+      resolver: async (req) => {
+        const layers = req.prompt.split('\n\n---\n\n');
+        // Layer 1 + Layer 2 + Layer 3 => 3 layers!
+        expect(layers).toHaveLength(3);
+        const layer2 = layers[1]!;
+        expect(layer2).toContain('CHARTER_INVARIANT_MARKER');
+        expect(layer2).toContain('PATTERNS_INVARIANT_MARKER');
+        expect(layer2).toContain('BOUNDARY_CONTRACT_MARKER');
+        expect(layer2).toContain('`u1` (Alpha) at `crates/u1`');
+        expect(layer2).toContain('`u2` (Beta) at `crates/u2`');
+        expect(layer2).not.toContain('src/alpha.c');
+        waveWorkerLayer2s.push(layer2);
+
+        const findingsSection = req.prompt.split('### Findings\n')[1]?.split('\n\n### ')[0] ?? '';
+        const structuredCount = findingsSection.split('\n').filter((l) => l.startsWith('- [')).length;
+
+        if (req.prompt.includes('`unit:u1`')) {
+          waveFindingCounts.set('u1', structuredCount);
+          if (req.prompt.includes('U1_FIX_HINT_16')) u1SawLastSuggestedFix = true;
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// U1_ALL_16_FIXED\npub fn run_u1() -> i32 { 1 }\n');
+        } else {
+          waveFindingCounts.set('u2', structuredCount);
+          if (req.prompt.includes('U2_FIX_HINT_16')) u2SawLastSuggestedFix = true;
+          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_ALL_16_FIXED\npub fn run_u2() -> i32 { 2 }\n');
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'fixed all 16 cluster findings',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: [],
+          },
+        };
+      },
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-layer2-full-findings',
+      sandbox: createMockSandbox(handler),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(workspaceSeamSawLayer2).toBe(true);
+    expect(workspaceSeamSawDischargedSourceOb).toBe(false);
+    // Both concurrent wave workers received byte-identical Layer 2 for KV-cache sharing
+    expect(waveWorkerLayer2s).toHaveLength(2);
+    expect(waveWorkerLayer2s[0]).toBe(waveWorkerLayer2s[1]);
+    // Both workers received ALL 16 of their findings with suggestedFix (32 total > global 25 cap!)
+    expect(waveFindingCounts.get('u1')).toBe(16);
+    expect(waveFindingCounts.get('u2')).toBe(16);
+    expect(u1SawLastSuggestedFix).toBe(true);
+    expect(u2SawLastSuggestedFix).toBe(true);
+  });
 });

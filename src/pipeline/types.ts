@@ -21,6 +21,7 @@ import type {
   ArchitectOutput,
   McpServerConfig,
   PromptAssembler,
+  UnitPrefixInput,
 } from '../agents/index.js';
 import { applyOfflineVerifyFlag } from '../languages/registry.js';
 import type { LanguagePack } from '../languages/types.js';
@@ -1277,6 +1278,102 @@ export function registerUnitPrefixesForPlan(
       ...(upstreamApiSignatures ? { upstreamApiSignatures } : {}),
     });
   }
+}
+
+/**
+ * Build a deterministic, run-invariant Layer 2 workspace prefix for Stage 4
+ * full-workspace / multi-unit invocations (wave workers, lint-rescue, serial
+ * resolvers, `workspace-seam` auditor, and finalization roles).
+ *
+ * Intentionally omits per-unit `sourceFiles` so large repositories stay compact
+ * and every Stage 4 invocation shares an identical Layer 1 + Layer 2 prefix for
+ * KV-cache reuse across concurrent workers and rounds.
+ */
+export function buildStage4WorkspaceUnitPrefix(
+  ctx: Pick<PipelineContext, 'frozenPlan' | 'proposal' | 'charterMd' | 'patternsMd'>,
+): UnitPrefixInput | undefined {
+  const plan = ctx.frozenPlan;
+  let architecture: string | undefined;
+  let crossUnitContracts: string | undefined;
+
+  if (plan && plan.units.length > 0) {
+    const sortedUnits = [...plan.units].sort((a, b) => a.id.localeCompare(b.id));
+    architecture = sortedUnits
+      .map((u) => {
+        const deps = u.dependsOn.length > 0 ? u.dependsOn.join(', ') : 'none';
+        const boundaryTag = u.isPublicBoundary ? ' [public-boundary]' : '';
+        return `- \`${u.id}\` (${u.name}) at \`${u.targetPath}\` — depends on: ${deps}${boundaryTag}`;
+      })
+      .join('\n');
+
+    const cycleBreaks = (
+      plan.cycleBreaks && plan.cycleBreaks.length > 0
+        ? plan.cycleBreaks
+        : (ctx.proposal?.cycleBreaks ?? [])
+    )
+      .slice()
+      .sort(
+        (a, b) =>
+          a.fromUnit.localeCompare(b.fromUnit)
+          || a.toUnit.localeCompare(b.toUnit)
+          || a.contract.localeCompare(b.contract),
+      );
+
+    const boundaries: BoundaryContract[] = [];
+    const seenBoundary = new Set<string>();
+    for (const bc of plan.boundaryContracts ?? []) {
+      const key = `${bc.unitId}\0${bc.contract}`;
+      if (seenBoundary.has(key)) continue;
+      seenBoundary.add(key);
+      boundaries.push(bc);
+    }
+    for (const u of sortedUnits) {
+      if (!u.externalContract) continue;
+      const key = `${u.id}\0${u.externalContract}`;
+      if (seenBoundary.has(key)) continue;
+      seenBoundary.add(key);
+      boundaries.push({ unitId: u.id, contract: u.externalContract });
+    }
+    boundaries.sort(
+      (a, b) => a.unitId.localeCompare(b.unitId) || a.contract.localeCompare(b.contract),
+    );
+
+    const contractLines: string[] = [];
+    if (cycleBreaks.length > 0) {
+      contractLines.push('### Explicit Cross-Unit Cycle Breaks');
+      for (const cb of cycleBreaks) {
+        const extraUnits = cb.units && cb.units.length > 0 ? ` [units: ${cb.units.join(', ')}]` : '';
+        contractLines.push(`- \`${cb.fromUnit}\` <-> \`${cb.toUnit}\`${extraUnits}: ${cb.contract}`);
+      }
+    }
+    if (boundaries.length > 0) {
+      if (contractLines.length > 0) contractLines.push('');
+      contractLines.push('### Cross-Unit Boundary Contracts');
+      for (const bc of boundaries) {
+        const types =
+          bc.sharedTypes && bc.sharedTypes.length > 0
+            ? ` (shared types: ${bc.sharedTypes.join(', ')})`
+            : '';
+        contractLines.push(`- \`${bc.unitId}\`: ${bc.contract}${types}`);
+      }
+    }
+    if (contractLines.length > 0) {
+      crossUnitContracts = contractLines.join('\n');
+    }
+  }
+
+  const charterMd = ctx.charterMd?.trim() ? ctx.charterMd : undefined;
+  const patternsMd = ctx.patternsMd?.trim() ? ctx.patternsMd : undefined;
+  if (!architecture && !crossUnitContracts && !charterMd && !patternsMd) {
+    return undefined;
+  }
+
+  return {
+    ...(architecture ? { architecture } : {}),
+    ...(crossUnitContracts ? { crossUnitContracts } : {}),
+    ...(charterMd ? { charterMd } : {}),
+    ...(patternsMd ? { patternsMd } : {}),
+  };
 }
 
 /** Build a synthetic GateResult from a read-only AuditorOutput bound to `treeOid`. */
