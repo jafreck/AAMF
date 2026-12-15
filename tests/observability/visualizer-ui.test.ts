@@ -416,7 +416,8 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(html).toContain('data-open-output="inv-s4-r3"');
     expect(html).toContain('Finalization &amp; Audit Invocations (3)');
     expect(html).toContain('data-open-output="inv-aud-1"');
-    expect(html).toContain('R3/6 · 51m · $3.01');
+    expect(html).toContain('R3 · 51m · $3.01');
+    expect(html).not.toContain('R3/6 · 51m · $3.01');
     expect(html).toContain('Stage 4 estimate: $3.01');
     expect(html).toContain('>Unsettled</span>');
     expect(html).toContain('No final invocation receipt</span>');

@@ -17,6 +17,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { ReportGenerator } from '../observability/report.js';
+import { countStage4VerifiedRounds } from '../observability/stage4-progress.js';
 import type { GateResult, ObligationRecord, UnitCertificate } from '../spec/contracts.js';
 import { resolveSourceAssetRole } from '../spec/schema.js';
 import { ensureDir } from '../util/fs.js';
@@ -787,6 +788,34 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
   }
 
   // 1. Round 1 cold full verification -> warm incremental convergence rounds -> mandatory cold-cache certification
+  const priorGateRounds = countStage4VerifiedRounds(
+    ctx.ledger.listGateResults({ generation, scopeId: 'verified' }),
+  );
+  let maxPriorStage4RoundSpan = 0;
+  for (const span of ctx.ledger.listSpans({ generation, stage: 4 })) {
+    if (span.kind !== 'stage4-round') continue;
+    const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
+    if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorStage4RoundSpan) {
+      maxPriorStage4RoundSpan = Math.floor(rawRound);
+    }
+  }
+  let maxPriorStage4ResolverAttempt = 0;
+  for (const inv of ctx.ledger.listInvocations()) {
+    if (inv.generation !== generation || inv.stage !== 4 || inv.role !== 'resolver') continue;
+    if (Number.isFinite(inv.attempt) && inv.attempt > maxPriorStage4ResolverAttempt) {
+      maxPriorStage4ResolverAttempt = Math.floor(inv.attempt);
+    }
+  }
+  const priorVerifiedRounds = Math.max(
+    priorGateRounds,
+    maxPriorStage4RoundSpan,
+    maxPriorStage4ResolverAttempt,
+  );
+  if (priorVerifiedRounds > 0) {
+    ctx.logger.info(
+      `Stage 4 resuming after ${priorVerifiedRounds} prior round(s); per-invocation budget is ${maxAttempts} round(s)`,
+    );
+  }
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
   const stage4CacheKey = resolveStage4CacheKey(ctx);
   let lastVerifiedTree: string | undefined;
@@ -797,22 +826,28 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
   let forceSerialNextRound = false;
 
   try {
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let sessionAttempt = 1; sessionAttempt <= maxAttempts; sessionAttempt++) {
+      const globalRound = priorVerifiedRounds + sessionAttempt;
+      const roundLabel =
+        priorVerifiedRounds > 0
+          ? `round ${globalRound} (session ${sessionAttempt}/${maxAttempts})`
+          : `round ${globalRound}/${maxAttempts}`;
+
       const roundStatus = await runWithSpan(
         ctx,
         {
           stage: 4,
           kind: 'stage4-round',
           ...(stageSpanId ? { parentSpanId: stageSpanId } : {}),
-          label: `Stage 4 round ${attempt}/${maxAttempts}`,
-          meta: { attempt, maxAttempts },
+          label: `Stage 4 ${roundLabel}`,
+          meta: { round: globalRound, attempt: globalRound, sessionAttempt, maxAttempts },
         },
         async (roundSpanId): Promise<'passed' | 'continue'> => {
           verifiedCommit = await ctx.gitRepo.getTipCommit();
           verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
 
           if (!verifyOutcome || lastVerifiedTree !== verifiedTree) {
-            const useWarmVerify = attempt > 1 && ctx.languagePack.cacheSeed !== undefined;
+            const useWarmVerify = sessionAttempt > 1 && ctx.languagePack.cacheSeed !== undefined;
             verifyOutcome = await runFullVerification(ctx, verifiedCommit, verifiedTree, 'verified', {
               warmCache: useWarmVerify,
               ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
@@ -823,7 +858,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             if (verifyOutcome.passed) {
               if (!useWarmVerify) return 'passed';
               ctx.logger.info(
-                `Stage 4 round ${attempt}/${maxAttempts} warm verification passed; running mandatory cold-cache final certification`,
+                `Stage 4 ${roundLabel} warm verification passed; running mandatory cold-cache final certification`,
               );
               verifyOutcome = await runFullVerification(ctx, verifiedCommit, verifiedTree, 'verified', {
                 warmCache: false,
@@ -832,7 +867,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
               if (verifyOutcome.passed) return 'passed';
               ctx.logger.warn(
-                `Stage 4 cold-cache final certification failed after warm pass (round ${attempt}/${maxAttempts}); continuing convergence loop`,
+                `Stage 4 cold-cache final certification failed after warm pass (${roundLabel}); continuing convergence loop`,
               );
             }
 
@@ -841,17 +876,17 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               if (currentSig.signature === previousFailureSig.signature) {
                 consecutiveSameFailureWithEdits += 1;
                 ctx.logger.warn(
-                  `Stage 4 round ${attempt}/${maxAttempts} produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE4_SAME_FAILURE_WITH_EDITS}`,
+                  `Stage 4 ${roundLabel} produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE4_SAME_FAILURE_WITH_EDITS}`,
                 );
                 if (consecutiveSameFailureWithEdits >= MAX_STAGE4_SAME_FAILURE_WITH_EDITS) {
                   const stallPack = buildDiagnosticPack(verifyOutcome.results);
                   throw new Error(
-                    `Stage 4 convergence stalled after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (round ${attempt}/${maxAttempts}): ${stallPack.summary}`,
+                    `Stage 4 convergence stalled after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (${roundLabel}): ${stallPack.summary}`,
                   );
                 }
               } else {
                 ctx.logger.info(
-                  `Stage 4 round ${attempt}/${maxAttempts} progressed: ${previousFailureSig.failedGateCount} -> ${currentSig.failedGateCount} failed gate(s), ${previousFailureSig.totalUniqueFindings} -> ${currentSig.totalUniqueFindings} finding(s)`,
+                  `Stage 4 ${roundLabel} progressed: ${previousFailureSig.failedGateCount} -> ${currentSig.failedGateCount} failed gate(s), ${previousFailureSig.totalUniqueFindings} -> ${currentSig.totalUniqueFindings} finding(s)`,
                 );
                 consecutiveSameFailureWithEdits = 0;
               }
@@ -860,16 +895,18 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
           }
 
           const pack = buildDiagnosticPack(verifyOutcome.results);
-          if (attempt >= maxAttempts) {
+          if (sessionAttempt >= maxAttempts) {
             throw new Error(
-              `Stage 4 cold-cache verification failed after ${maxAttempts} attempt(s): ${pack.summary}`,
+              priorVerifiedRounds > 0
+                ? `Stage 4 cold-cache verification failed after ${maxAttempts} attempt(s) (${roundLabel}): ${pack.summary}`
+                : `Stage 4 cold-cache verification failed after ${maxAttempts} attempt(s): ${pack.summary}`,
             );
           }
 
           // Persist full untruncated verification/oracle diagnostics AND a grouped failure summary
           // in a read-only scratch directory outside the worktree so `writeTreeFromDir` can never
           // commit scratch logs into the target repo.
-          const roundDiagDir = join(stage4DiagRoot, `round-${attempt}`);
+          const roundDiagDir = join(stage4DiagRoot, `round-${globalRound}`);
           await ensureDir(roundDiagDir);
           const diagLogPath = join(roundDiagDir, 'verification-output.log');
           const failureSummaryPath = join(roundDiagDir, 'failure-summary.md');
@@ -925,9 +962,12 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                 stage: 4,
                 kind: 'stage4-wave',
                 ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-                label: `Stage 4 parallel wave round ${attempt} (${failurePartition.clusters.length} clusters)`,
+                label: `Stage 4 parallel wave round ${globalRound} (${failurePartition.clusters.length} clusters)`,
                 meta: {
-                  attempt,
+                  round: globalRound,
+                  attempt: globalRound,
+                  sessionAttempt,
+                  maxAttempts,
                   clusterCount: failurePartition.clusters.length,
                   verifiedTree,
                   clusters: failurePartition.clusters.map((c) => ({
@@ -943,8 +983,10 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               async (waveSpanId) => {
                 const waveRes = await runStage4ParallelWave({
                   ctx,
-                  attempt,
+                  attempt: globalRound,
+                  sessionAttempt,
                   maxAttempts,
+                  roundLabel,
                   verifiedCommit,
                   verifiedTree,
                   clusters: failurePartition.clusters,
@@ -971,7 +1013,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                     'The previous parallel convergence wave promoted zero candidates (workers made no edits, conflicted on 3-way merge, or regressed build/lint/test). Apply concrete compiling fixes serially in this worktree.';
                   if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
                     throw new Error(
-                      `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
+                      `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
                     );
                   }
                 }
@@ -982,7 +1024,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
 
           forceSerialNextRound = false;
           ctx.logger.warn(
-            `Stage 4 verification failed (round ${attempt}/${maxAttempts}); invoking full-workspace resolver`,
+            `Stage 4 verification failed (${roundLabel}); invoking full-workspace resolver`,
           );
 
           await runWithSpan(
@@ -991,8 +1033,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               stage: 4,
               kind: 'stage4-resolver',
               ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-              label: `Stage 4 resolver round ${attempt}`,
-              meta: { attempt },
+              label: `Stage 4 resolver round ${globalRound}`,
+              meta: { round: globalRound, attempt: globalRound, sessionAttempt, maxAttempts },
             },
             async () => {
               const extraSections: Record<string, string> = {
@@ -1018,7 +1060,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               }
 
               const repairLease = await ctx.worktreePool.acquire(verifiedCommit, {
-                leaseId: `stage4-resolver-a${attempt}-${randomUUID().slice(0, 6)}`,
+                leaseId: `stage4-resolver-a${globalRound}-${randomUUID().slice(0, 6)}`,
                 ...(ctx.languagePack.cacheSeed
                   ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: stage4CacheKey }
                   : {}),
@@ -1031,8 +1073,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                     extraSections,
                   },
                   diagnosticPack: {
-                    attempt,
-                    reason: `Stage 4 full verification / oracle failed (round ${attempt}/${maxAttempts})`,
+                    attempt: globalRound,
+                    reason: `Stage 4 full verification / oracle failed (${roundLabel})`,
                     commandOutput: pack.commandOutput ?? pack.summary,
                     findings: pack.findings.map((f) => ({
                       id: f.id,
@@ -1053,18 +1095,18 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                   cwd: repairLease.path,
                   writableDirs: [repairLease.path, ...(repairLease.cacheDir ? [repairLease.cacheDir] : [])],
                   readOnlyDirs: [ctx.spec.source.path, roundDiagDir],
-                  attempt,
+                  attempt: globalRound,
                   mcpServers: ctx.getMcpServers(),
                   signal: ctx.signal,
                   extraEnv: repairLease.env,
                 });
                 if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-                  throw new Error(`Stage 4 resolver cancelled on attempt ${attempt}: ${resolved.error}`);
+                  throw new Error(`Stage 4 resolver cancelled on attempt ${globalRound}: ${resolved.error}`);
                 }
                 const canPreservePartial =
                   !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
                 if (!resolved.ok && !canPreservePartial) {
-                  throw new Error(`Stage 4 resolver failed on attempt ${attempt}: ${resolved.error}`);
+                  throw new Error(`Stage 4 resolver failed on attempt ${globalRound}: ${resolved.error}`);
                 }
 
                 const resolverOut = resolved.ok ? resolved.output : resolved.output!;
@@ -1088,34 +1130,34 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                       modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
                       deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
                     },
-                    subject: `aamf: stage4 repair attempt ${attempt}`,
+                    subject: `aamf: stage4 repair attempt ${globalRound}`,
                   });
                   verifiedCommit = promoted.commitOid;
                   verifiedTree = promoted.treeOid;
                   if (emittedApiReq) {
                     ctx.logger.warn(
-                      `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
+                      `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
                     );
                     previousStallReminder =
                       'Your previous round emitted `apiChangeRequest`, which is ignored in Stage 4. Edit upstream and downstream units directly in this worktree.';
                   } else if (!resolved.ok) {
                     ctx.logger.info(
-                      `Stage 4 resolver round ${attempt} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
+                      `Stage 4 resolver ${roundLabel} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
                     );
                   }
                 } else {
                   consecutiveZeroEditRounds += 1;
                   ctx.logger.warn(
                     emittedApiReq
-                      ? `Stage 4 resolver round ${attempt} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
-                      : `Stage 4 resolver round ${attempt} produced zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+                      ? `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
+                      : `Stage 4 resolver ${roundLabel} produced zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
                   );
                   previousStallReminder = emittedApiReq
                     ? 'Your previous round emitted `apiChangeRequest` with zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — edit all required units directly in this worktree.'
                     : 'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace.';
                   if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
                     throw new Error(
-                      `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (round ${attempt}/${maxAttempts}): ${pack.summary}`,
+                      `Stage 4 convergence stalled after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
                     );
                   }
                 }

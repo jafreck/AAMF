@@ -7,8 +7,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   MigrationVisualizerServer,
   ProgressReporter,
+  countStage4VerifiedRounds,
   createWaitingSnapshot,
   findActiveStage4Metas,
+  formatStage4RoundPillLabel,
+  formatStage4StepperRoundLabel,
   loadSnapshotFromStateDir,
   loadStage4Progress,
   reconcileStage4Snapshot,
@@ -16,6 +19,7 @@ import {
   type ProgressSnapshot,
   type Stage4ProgressView,
 } from '../../src/observability/index.js';
+import { renderVisualizerClientScript } from '../../src/observability/visualizer-ui/client.js';
 import type { FrozenPlan } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, RunLock } from '../../src/workspace/index.js';
@@ -2309,5 +2313,678 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(deadMarkup).toContain('Wave · 2 clusters · interrupted');
     expect(deadMarkup).toContain('3-way merge did not complete');
     expect(deadMarkup).not.toContain('id="stage4-fanout-panel"');
+  });
+
+  it('formats #stage4-round-pill honestly in both SSR and client script across single-session, resumed, and >maxRounds states', async () => {
+    // Extract and evaluate the client-side `formatStage4RoundPillLabel` directly from the embedded script
+    const clientSource = renderVisualizerClientScript();
+    const fnMatch = clientSource.match(/function formatStage4RoundPillLabel\(s4\) \{[\s\S]*?\n    \}/);
+    expect(fnMatch?.[0]).toBeTruthy();
+    const clientFormat = new Script(`(${fnMatch![0]})`).runInNewContext({}) as (
+      s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
+    ) => string;
+
+    const cases: Array<{
+      readonly name: string;
+      readonly input: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>;
+      readonly expected: string;
+    }> = [
+      {
+        name: 'fresh round 0 with budget',
+        input: { currentRound: 0, currentSessionRound: 0, maxRounds: 50, rounds: [] },
+        expected: 'Round 0 / 50',
+      },
+      {
+        name: 'fresh round 0 without budget',
+        input: { currentRound: 0, currentSessionRound: 0, rounds: [] },
+        expected: 'Starting…',
+      },
+      {
+        name: 'single-session run',
+        input: { currentRound: 4, currentSessionRound: 4, maxRounds: 50, rounds: [] },
+        expected: 'Round 4 / 50',
+      },
+      {
+        name: 'resumed multi-session run under maxRounds',
+        input: { currentRound: 34, currentSessionRound: 4, maxRounds: 50, rounds: [] },
+        expected: 'Round 34 · session 4/50',
+      },
+      {
+        name: 'resumed multi-session run exceeding maxRounds',
+        input: { currentRound: 54, currentSessionRound: 4, maxRounds: 50, rounds: [] },
+        expected: 'Round 54 · session 4/50',
+      },
+      {
+        name: 'resumed session before first round completes',
+        input: { currentRound: 30, currentSessionRound: 0, maxRounds: 50, rounds: [] },
+        expected: 'Round 30 · session 0/50',
+      },
+      {
+        name: 'resumed run without maxRounds',
+        input: { currentRound: 34, currentSessionRound: 4, rounds: [] },
+        expected: 'Round 34 · session 4',
+      },
+      {
+        name: 'legacy snapshot with currentRound > maxRounds and no sessionRound',
+        input: { currentRound: 54, maxRounds: 50, rounds: [] },
+        expected: 'Round 54 (budget 50/session)',
+      },
+    ];
+
+    for (const tc of cases) {
+      expect(formatStage4RoundPillLabel(tc.input), `SSR helper: ${tc.name}`).toBe(tc.expected);
+      expect(clientFormat(tc.input), `client script: ${tc.name}`).toBe(tc.expected);
+    }
+
+    // Verify rendered SSR HTML #stage4-round-pill for single-session, resumed, and >maxRounds
+    const makeBaseS4 = (
+      overrides: Partial<Stage4ProgressView>,
+    ): Stage4ProgressView => ({
+      status: 'resolving',
+      currentRound: 4,
+      currentSessionRound: 4,
+      maxRounds: 50,
+      totalCostUsd: 0,
+      totalDurationMs: 0,
+      elapsedMs: 0,
+      latestGates: [],
+      rounds: [],
+      activeInvocations: [],
+      openObligations: { total: 0, byUnit: [], byKind: {} },
+      ...overrides,
+    });
+
+    for (const [overrides, expectedPill, forbidden] of [
+      [{ currentRound: 4, currentSessionRound: 4, maxRounds: 50 }, 'Round 4 / 50', '· session'],
+      [{ currentRound: 34, currentSessionRound: 4, maxRounds: 50 }, 'Round 34 · session 4/50', 'Round 34 / 50'],
+      [{ currentRound: 54, currentSessionRound: 4, maxRounds: 50 }, 'Round 54 · session 4/50', 'Round 54 / 50'],
+    ] as const) {
+      const html = await renderMigrationVisualizerHtml({
+        ...createWaitingSnapshot('pill-proj'),
+        runId: 'run-pill',
+        runStatus: 'running',
+        currentStage: 4,
+        stage4: makeBaseS4(overrides),
+      });
+      const markup = html.split('<script>')[0] ?? '';
+      const pillMatch = markup.match(/<span class="pill pill-mono" id="stage4-round-pill">([^<]*)<\/span>/);
+      expect(pillMatch?.[1]).toBe(expectedPill);
+      expect(pillMatch?.[1]).not.toContain(forbidden);
+      expect(markup).not.toContain('(session R');
+    }
+  });
+
+  it('tracks currentSessionRound accurately across legacy resolver.attempt resets, lockAcquiredAt boundaries, and stage4-round spans', async () => {
+    // 1. Legacy resumed DB: NO session_id on gate_results, NO run_sessions (single synthetic session),
+    //    rounds 1..30 had resolver attempts 1..30, rounds 31..34 reset to resolver attempts 1..4
+    const legacyDir = await makeTempDir('stage4-legacy-attempt-reset');
+    const legacyDb = join(legacyDir, 'run.db');
+    const legacyLedger = new RunLedger(legacyDb);
+    try {
+      legacyLedger.initRun({
+        runId: 'run-legacy-reset',
+        planHash: 'a'.repeat(64),
+        activeCommit: 'b'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      const baseMs = Date.parse('2026-12-14T10:00:00.000Z');
+      for (let i = 1; i <= 34; i += 1) {
+        const treeOid = i.toString(16).padStart(40, '0');
+        const gateIso = new Date(baseMs + i * 60_000).toISOString();
+        const invIso = new Date(baseMs + i * 60_000 + 30_000).toISOString();
+        recordVerificationPass(legacyLedger, 0, {
+          treeOid,
+          createdAt: gateIso,
+          oraclePassed: false,
+          oracleFindings: [{ id: `o-${i}`, severity: 'critical', category: 'oracle', message: `fail ${i}` }],
+        });
+        legacyLedger.recordInvocation({
+          id: `inv-legacy-${i}`,
+          generation: 0,
+          stage: 4,
+          role: 'resolver',
+          model: 'sonnet',
+          attempt: i <= 30 ? i : i - 30,
+          inputTokens: 1000,
+          cachedTokens: 0,
+          outputTokens: 100,
+          costUsd: 0.05,
+          durationMs: 10_000,
+          transportRetries: 0,
+          status: 'ok',
+          createdAt: invIso,
+        });
+      }
+    } finally {
+      legacyLedger.close();
+    }
+
+    const legacyView = await loadStage4Progress({
+      stateDir: legacyDir,
+      dbPath: legacyDb,
+      currentStage: 4,
+      runStatus: 'failed',
+      safePoints: [],
+      maxStage4Rounds: 50,
+      // Single synthesized pseudo-session covering the entire run (as projectSessions produces on <20m resume)
+      sessions: [
+        {
+          sessionId: 'pseudo-1',
+          index: 1,
+          generation: 0,
+          pid: 0,
+          hostname: 'h1',
+          command: 'run',
+          startedAt: '2026-12-14T10:00:00.000Z',
+          lastHeartbeatAt: '2026-12-14T11:00:00.000Z',
+          endedAt: '2026-12-14T11:00:00.000Z',
+          durationMs: 3_600_000,
+          exitStatus: 'failed',
+          invocations: 34,
+          costUsd: 1.7,
+        },
+      ],
+    });
+    expect(legacyView?.currentRound).toBe(34);
+    expect(legacyView?.currentSessionRound).toBe(4);
+    expect(formatStage4RoundPillLabel(legacyView!)).toBe('Round 34 · session 4/50');
+
+    // 2. Legacy live resumed DB without resolver attempts: splits cleanly on lockAcquiredAt boundary
+    const lockDir = await makeTempDir('stage4-lock-boundary');
+    const lockDb = join(lockDir, 'run.db');
+    const lockLedger = new RunLedger(lockDb);
+    try {
+      lockLedger.initRun({
+        runId: 'run-lock-split',
+        planHash: 'c'.repeat(64),
+        activeCommit: 'd'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      for (const [idx, ts] of [
+        [1, '2026-12-14T10:00:00.000Z'],
+        [2, '2026-12-14T10:05:00.000Z'],
+        [3, '2026-12-14T10:10:00.000Z'],
+        [4, '2026-12-14T10:20:00.000Z'],
+        [5, '2026-12-14T10:25:00.000Z'],
+      ] as const) {
+        recordVerificationPass(lockLedger, 0, {
+          treeOid: idx.toString(16).padStart(40, 'a'),
+          createdAt: ts,
+          oraclePassed: false,
+          oracleFindings: [{ id: `l-${idx}`, severity: 'critical', category: 'oracle', message: `fail ${idx}` }],
+        });
+      }
+    } finally {
+      lockLedger.close();
+    }
+
+    const lockView = await loadStage4Progress({
+      stateDir: lockDir,
+      dbPath: lockDb,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 50,
+      lockAcquiredAt: '2026-12-14T10:15:00.000Z',
+    });
+    expect(lockView?.currentRound).toBe(5);
+    expect(lockView?.currentSessionRound).toBe(2);
+    expect(formatStage4RoundPillLabel(lockView!)).toBe('Round 5 · session 2/50');
+
+    // 3. Modern resumed DB with `stage4-round` span `meta.sessionAttempt` & >maxRounds cumulative count
+    const spanDir = await makeTempDir('stage4-span-session-attempt');
+    const spanDb = join(spanDir, 'run.db');
+    const spanLedger = new RunLedger(spanDb);
+    try {
+      spanLedger.initRun({
+        runId: 'run-span-session',
+        planHash: 'e'.repeat(64),
+        activeCommit: 'f'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      const startMs = Date.parse('2026-12-14T12:00:00.000Z');
+      for (let i = 1; i <= 54; i += 1) {
+        const isSes2 = i > 50;
+        const sesId = isSes2 ? 'ses-2' : 'ses-1';
+        const sessionAttempt = isSes2 ? i - 50 : i;
+        const spStart = new Date(startMs + i * 60_000).toISOString();
+        const gateAt = new Date(startMs + i * 60_000 + 5_000).toISOString();
+        const spEnd = new Date(startMs + i * 60_000 + 50_000).toISOString();
+        const spId = spanLedger.startSpan({
+          sessionId: sesId,
+          generation: 0,
+          stage: 4,
+          kind: 'stage4-round',
+          label: isSes2 ? `Stage 4 round ${i} (session ${sessionAttempt}/50)` : `Stage 4 round ${i}/50`,
+          startedAt: spStart,
+          meta: { round: i, attempt: i, sessionAttempt, maxAttempts: 50 },
+        });
+        recordVerificationPass(spanLedger, 0, {
+          treeOid: i.toString(16).padStart(40, 'b'),
+          createdAt: gateAt,
+          oraclePassed: false,
+          oracleFindings: [{ id: `s-${i}`, severity: 'critical', category: 'oracle', message: `fail ${i}` }],
+        });
+        spanLedger.endSpan(spId, { status: 'ok', endedAt: spEnd });
+      }
+    } finally {
+      spanLedger.close();
+    }
+
+    const spanView = await loadStage4Progress({
+      stateDir: spanDir,
+      dbPath: spanDb,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 50,
+      activeSessionId: 'ses-2',
+    });
+    expect(spanView?.currentRound).toBe(54);
+    expect(spanView?.currentSessionRound).toBe(4);
+    expect(formatStage4RoundPillLabel(spanView!)).toBe('Round 54 · session 4/50');
+
+    // When a brand-new Session 3 starts before recording any gates, currentSessionRound resets cleanly to 0
+    const ses3StartView = await loadStage4Progress({
+      stateDir: spanDir,
+      dbPath: spanDb,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 50,
+      activeSessionId: 'ses-3',
+    });
+    expect(ses3StartView?.currentRound).toBe(54);
+    expect(ses3StartView?.currentSessionRound).toBe(0);
+    expect(formatStage4RoundPillLabel(ses3StartView!)).toBe('Round 54 · session 0/50');
+  });
+
+  it('merges warm-pass + mandatory cold certification on the same tree into one round while splitting cold-fail retries, prior failing rounds, and resumes', async () => {
+    const dir = await makeTempDir('stage4-warm-cold-cert');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+    const tree3 = '3'.repeat(40);
+
+    const recordGates = (
+      ledger: RunLedger,
+      opts: {
+        readonly treeOid: string;
+        readonly createdAt: string;
+        readonly sessionId?: string;
+        readonly durationMs: number;
+        readonly lintPassed?: boolean;
+        readonly oraclePassed: boolean;
+      },
+    ) => {
+      const gates: Array<{ readonly name: string; readonly passed: boolean; readonly findings: Array<{ id: string; severity: 'critical'; category: string; message: string }> }> = [
+        { name: 'verified-build', passed: true, findings: [] },
+        {
+          name: 'verified-lint',
+          passed: opts.lintPassed ?? true,
+          findings: opts.lintPassed === false ? [{ id: 'l1', severity: 'critical', category: 'lint', message: 'cold lint fail' }] : [],
+        },
+        { name: 'verified-test', passed: true, findings: [] },
+        {
+          name: 'oracle-verify',
+          passed: opts.oraclePassed,
+          findings: opts.oraclePassed ? [] : [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'cold oracle fail' }],
+        },
+      ];
+      for (const g of gates) {
+        ledger.recordGateResult(0, {
+          id: `stage4:verified:${g.name}:${randomUUID().slice(0, 8)}`,
+          scopeKind: 'stage',
+          scopeId: 'verified',
+          gateName: g.name,
+          treeOid: opts.treeOid,
+          passed: g.passed,
+          findings: g.findings,
+          durationMs: opts.durationMs,
+          ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+          createdAt: opts.createdAt,
+        });
+      }
+    };
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-warm-cold',
+        planHash: 'a'.repeat(64),
+        activeCommit: tree3,
+        status: 'completed',
+        generation: 0,
+      });
+
+      // Round 1 (ses-1, tree1): warm PASS + mandatory cold FAIL (even 2 minutes later) -> MUST stay 1 round (failing) with summed duration
+      recordGates(ledger, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T10:00:00.000Z',
+        sessionId: 'ses-1',
+        durationMs: 1_000,
+        oraclePassed: true,
+      });
+      recordGates(ledger, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T10:02:00.000Z',
+        sessionId: 'ses-1',
+        durationMs: 3_000,
+        lintPassed: false,
+        oraclePassed: false,
+      });
+
+      // Round 2 (ses-1, tree1): re-verifying same tree AFTER a failing round MUST open a new round (not merge!)
+      recordGates(ledger, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T10:03:00.000Z',
+        sessionId: 'ses-1',
+        durationMs: 2_000,
+        oraclePassed: false,
+      });
+
+      // Round 3 (ses-1, tree2): warm PASS + mandatory cold PASS -> MUST stay 1 round (passing) with summed duration
+      recordGates(ledger, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T10:05:00.000Z',
+        sessionId: 'ses-1',
+        durationMs: 1_500,
+        oraclePassed: true,
+      });
+      recordGates(ledger, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T10:07:30.000Z',
+        sessionId: 'ses-1',
+        durationMs: 4_500,
+        oraclePassed: true,
+      });
+
+      // Round 4 (ses-2, tree2): resumed session re-verifying the SAME all-passing tree2 MUST open a new round!
+      recordGates(ledger, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T10:08:00.000Z',
+        sessionId: 'ses-2',
+        durationMs: 2_500,
+        oraclePassed: true,
+      });
+
+      // Verify countStage4VerifiedRounds agrees identically with loadStage4Progress
+      expect(countStage4VerifiedRounds(ledger.listGateResults({ generation: 0, scopeId: 'verified' }))).toBe(4);
+    } finally {
+      ledger.close();
+    }
+
+    const view = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'completed',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T10:09:00.000Z' }],
+      maxStage4Rounds: 10,
+      activeSessionId: 'ses-2',
+    });
+
+    expect(view).toBeDefined();
+    expect(view!.currentRound).toBe(4);
+    expect(view!.rounds).toHaveLength(4);
+
+    // Round 1: warm pass + cold fail merged in place -> failed round with summed verifyDurationMs (4*1000 + 4*3000 = 16000)
+    expect(view!.rounds[0]!.passed).toBe(false);
+    expect(view!.rounds[0]!.verifyDurationMs).toBe(16_000);
+    expect(view!.rounds[0]!.findingCount).toBe(2);
+    expect(view!.rounds[0]!.gates.find((g) => g.gateName === 'verified-lint')?.passed).toBe(false);
+    expect(view!.rounds[0]!.gates.find((g) => g.gateName === 'oracle-verify')?.passed).toBe(false);
+
+    // Round 2: new round after prior failing round on same tree
+    expect(view!.rounds[1]!.passed).toBe(false);
+    expect(view!.rounds[1]!.verifyDurationMs).toBe(8_000);
+
+    // Round 3: warm pass + cold pass merged in place -> passing round with summed verifyDurationMs (4*1500 + 4*4500 = 24000)
+    expect(view!.rounds[2]!.passed).toBe(true);
+    expect(view!.rounds[2]!.verifyDurationMs).toBe(24_000);
+    expect(view!.rounds[2]!.sessionId).toBe('ses-1');
+
+    // Round 4: new session re-verifying tree2 -> distinct round in ses-2
+    expect(view!.rounds[3]!.passed).toBe(true);
+    expect(view!.rounds[3]!.verifyDurationMs).toBe(10_000);
+    expect(view!.rounds[3]!.sessionId).toBe('ses-2');
+    expect(view!.currentSessionRound).toBe(1);
+  });
+
+  it('does not misattribute stage4-round spans for adjacent rounds <2s apart or resumes within 2s of Session 1 last gate', async () => {
+    const dir = await makeTempDir('stage4-span-containment');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+    const tree3 = '3'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-span-tight',
+        planHash: 'b'.repeat(64),
+        activeCommit: tree3,
+        status: 'running',
+        generation: 0,
+      });
+
+      // Session 1 Round 1: span [10:00:00.000, 10:00:00.600], gate at 10:00:00.300 (NO sessionId on gate to test pure timestamp matching!)
+      const sp1 = ledger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-round',
+        label: 'Stage 4 round 1/50',
+        startedAt: '2026-12-14T10:00:00.000Z',
+        meta: { round: 1, attempt: 1, sessionAttempt: 1, maxAttempts: 50 },
+      });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T10:00:00.300Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'f1', severity: 'critical', category: 'oracle', message: 'r1 fail' }],
+      });
+      ledger.endSpan(sp1, { status: 'ok', endedAt: '2026-12-14T10:00:00.600Z' });
+
+      // Session 1 Round 2 (<1s after Round 1!): span [10:00:00.700, 10:00:01.300], gate at 10:00:01.000
+      const sp2 = ledger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-round',
+        label: 'Stage 4 round 2/50',
+        startedAt: '2026-12-14T10:00:00.700Z',
+        meta: { round: 2, attempt: 2, sessionAttempt: 2, maxAttempts: 50 },
+      });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T10:00:01.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'f2', severity: 'critical', category: 'oracle', message: 'r2 fail' }],
+      });
+      ledger.endSpan(sp2, { status: 'failed', endedAt: '2026-12-14T10:00:01.300Z' });
+
+      // Session 2 resumes within 1 second of Session 1's last gate! Span [10:00:01.800, 10:00:02.400], gate at 10:00:02.100
+      const sp3 = ledger.startSpan({
+        sessionId: 'ses-2',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-round',
+        label: 'Stage 4 round 3 (session 1/50)',
+        startedAt: '2026-12-14T10:00:01.800Z',
+        meta: { round: 3, attempt: 3, sessionAttempt: 1, maxAttempts: 50 },
+      });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree3,
+        createdAt: '2026-12-14T10:00:02.100Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'f3', severity: 'critical', category: 'oracle', message: 'r3 fail' }],
+      });
+      ledger.endSpan(sp3, { status: 'ok', endedAt: '2026-12-14T10:00:02.400Z' });
+    } finally {
+      ledger.close();
+    }
+
+    const view = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 50,
+      activeSessionId: 'ses-2',
+    });
+
+    expect(view).toBeDefined();
+    expect(view!.rounds).toHaveLength(3);
+    // Rounds 1 & 2 MUST stay attributed to ses-1 (never overwritten by ses-2's span < 2s away!)
+    expect(view!.rounds[0]!.sessionId).toBe('ses-1');
+    expect(view!.rounds[1]!.sessionId).toBe('ses-1');
+    expect(view!.rounds[2]!.sessionId).toBe('ses-2');
+    expect(view!.currentRound).toBe(3);
+    expect(view!.currentSessionRound).toBe(1);
+
+    // Also verify fallback ±2_000ms picks the NEAREST span when no span strictly contains the gate
+    const jitterDir = await makeTempDir('stage4-span-nearest-fallback');
+    const jitterDb = join(jitterDir, 'run.db');
+    const jLedger = new RunLedger(jitterDb);
+    try {
+      jLedger.initRun({
+        runId: 'run-span-jitter',
+        planHash: 'c'.repeat(64),
+        activeCommit: tree1,
+        status: 'running',
+        generation: 0,
+      });
+      // Span 1 ends at 10:00:00.500 (distance 100ms from gate at 10:00:00.600)
+      const js1 = jLedger.startSpan({
+        sessionId: 'ses-1',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-round',
+        startedAt: '2026-12-14T10:00:00.000Z',
+        meta: { round: 1, attempt: 1, sessionAttempt: 1, maxAttempts: 50 },
+      });
+      jLedger.endSpan(js1, { status: 'ok', endedAt: '2026-12-14T10:00:00.500Z' });
+      // Gate slightly outside Span 1 (100ms after end), 800ms before Span 2
+      recordVerificationPass(jLedger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T10:00:00.600Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'j1', severity: 'critical', category: 'oracle', message: 'jitter fail' }],
+      });
+      // Span 2 starts at 10:00:01.400 (distance 800ms from gate — still within ±2s, must NOT overwrite Span 1!)
+      const js2 = jLedger.startSpan({
+        sessionId: 'ses-2',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-round',
+        startedAt: '2026-12-14T10:00:01.400Z',
+        meta: { round: 2, attempt: 2, sessionAttempt: 1, maxAttempts: 50 },
+      });
+      jLedger.endSpan(js2, { status: 'ok', endedAt: '2026-12-14T10:00:02.000Z' });
+    } finally {
+      jLedger.close();
+    }
+
+    const jitterView = await loadStage4Progress({
+      stateDir: jitterDir,
+      dbPath: jitterDb,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 50,
+    });
+    expect(jitterView?.rounds[0]?.sessionId).toBe('ses-1');
+  });
+
+  it('formats top-bar Stage 4 stepper subtitle honestly in both SSR and client script across single-session, resumed, and >maxRounds states', async () => {
+    const clientSource = renderVisualizerClientScript();
+    const fnMatch = clientSource.match(/function formatStage4StepperRoundLabel\(s4\) \{[\s\S]*?\n    \}/);
+    expect(fnMatch?.[0]).toBeTruthy();
+    const clientFormat = new Script(`(${fnMatch![0]})`).runInNewContext({}) as (
+      s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
+    ) => string;
+
+    const cases: Array<{
+      readonly name: string;
+      readonly input: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>;
+      readonly expected: string;
+    }> = [
+      {
+        name: 'fresh round 0',
+        input: { currentRound: 0, currentSessionRound: 0, maxRounds: 50, rounds: [] },
+        expected: 'init',
+      },
+      {
+        name: 'single-session run',
+        input: { currentRound: 4, currentSessionRound: 4, maxRounds: 50, rounds: [] },
+        expected: 'R4/50',
+      },
+      {
+        name: 'resumed multi-session run under maxRounds',
+        input: { currentRound: 36, currentSessionRound: 6, maxRounds: 50, rounds: [] },
+        expected: 'R36 · S6/50',
+      },
+      {
+        name: 'resumed multi-session run exceeding maxRounds',
+        input: { currentRound: 54, currentSessionRound: 4, maxRounds: 50, rounds: [] },
+        expected: 'R54 · S4/50',
+      },
+      {
+        name: 'resumed run without maxRounds',
+        input: { currentRound: 36, currentSessionRound: 6, rounds: [] },
+        expected: 'R36 · S6',
+      },
+      {
+        name: 'legacy snapshot with currentRound > maxRounds and no sessionRound',
+        input: { currentRound: 54, maxRounds: 50, rounds: [] },
+        expected: 'R54',
+      },
+    ];
+
+    for (const tc of cases) {
+      expect(formatStage4StepperRoundLabel(tc.input), `SSR stepper helper: ${tc.name}`).toBe(tc.expected);
+      expect(clientFormat(tc.input), `client stepper helper: ${tc.name}`).toBe(tc.expected);
+    }
+
+    const makeBaseS4 = (overrides: Partial<Stage4ProgressView>): Stage4ProgressView => ({
+      status: 'resolving',
+      currentRound: 4,
+      currentSessionRound: 4,
+      maxRounds: 50,
+      totalCostUsd: 1.25,
+      totalDurationMs: 60_000,
+      elapsedMs: 60_000,
+      activeElapsedMs: 60_000,
+      latestGates: [],
+      rounds: [],
+      activeInvocations: [],
+      openObligations: { total: 0, byUnit: [], byKind: {} },
+      ...overrides,
+    });
+
+    for (const [overrides, expectedSubPrefix, forbidden] of [
+      [{ currentRound: 4, currentSessionRound: 4, maxRounds: 50 }, 'R4/50 · ', '· S'],
+      [{ currentRound: 36, currentSessionRound: 6, maxRounds: 50 }, 'R36 · S6/50 · ', 'R36/50'],
+      [{ currentRound: 54, currentSessionRound: 4, maxRounds: 50 }, 'R54 · S4/50 · ', 'R54/50'],
+      [{ currentRound: 54, currentSessionRound: undefined, maxRounds: 50 }, 'R54 · ', 'R54/50'],
+    ] as const) {
+      const html = await renderMigrationVisualizerHtml({
+        ...createWaitingSnapshot('stepper-proj'),
+        runId: 'run-stepper',
+        runStatus: 'running',
+        currentStage: 4,
+        stage4: makeBaseS4(overrides),
+      });
+      const markup = html.split('<script>')[0] ?? '';
+      const stepMatch = markup.match(/<button[^>]*data-stage="4"[^>]*>[\s\S]*?<span class="stage-meta-sub">([^<]*)<\/span>/);
+      expect(stepMatch?.[1]).toBeTruthy();
+      expect(stepMatch![1]!.startsWith(expectedSubPrefix)).toBe(true);
+      expect(stepMatch![1]).not.toContain(forbidden);
+    }
   });
 });

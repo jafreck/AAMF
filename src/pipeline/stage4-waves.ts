@@ -148,7 +148,9 @@ export interface Stage4WaveClusterOutcome {
 export interface Stage4ParallelWaveInput {
   readonly ctx: PipelineContext;
   readonly attempt: number;
+  readonly sessionAttempt?: number;
   readonly maxAttempts: number;
+  readonly roundLabel?: string;
   readonly verifiedCommit: string;
   readonly verifiedTree: string;
   readonly clusters: readonly Stage4FailureCluster[];
@@ -1010,12 +1012,14 @@ export async function runStage4ParallelWave(
   input: Stage4ParallelWaveInput,
 ): Promise<Stage4ParallelWaveResult> {
   const { ctx, attempt, maxAttempts, verifiedCommit, verifiedTree, clusters, parentSpanId } = input;
+  const sessionAttempt = input.sessionAttempt ?? attempt;
+  const roundLabel = input.roundLabel ?? `round ${attempt}/${maxAttempts}`;
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const totalWorkers = clusters.length;
 
   ctx.logger.info(
-    `Stage 4 round ${attempt}/${maxAttempts}: launching parallel convergence wave with ${totalWorkers} cluster worker(s) [${clusters.map((c) => `${c.label}(${c.items.length})`).join(', ')}]`,
+    `Stage 4 ${roundLabel}: launching parallel convergence wave with ${totalWorkers} cluster worker(s) [${clusters.map((c) => `${c.label}(${c.items.length})`).join(', ')}]`,
   );
   ctx.progress.notify();
 
@@ -1031,7 +1035,10 @@ export async function runStage4ParallelWave(
             ...(parentSpanId ? { parentSpanId } : {}),
             label: `Cluster ${idx + 1}/${totalWorkers}: ${cluster.label}`,
             meta: {
+              round: attempt,
               attempt,
+              sessionAttempt,
+              maxAttempts,
               clusterId: cluster.clusterId,
               clusterIndex: idx,
               totalClusters: totalWorkers,
@@ -1078,7 +1085,7 @@ export async function runStage4ParallelWave(
                 taskContext: { extraSections },
                 diagnosticPack: {
                   attempt,
-                  reason: `Stage 4 parallel wave worker ${idx + 1}/${totalWorkers} (cluster ${cluster.label}, round ${attempt}/${maxAttempts})`,
+                  reason: `Stage 4 parallel wave worker ${idx + 1}/${totalWorkers} (cluster ${cluster.label}, ${roundLabel})`,
                   commandOutput: input.pack.commandOutput ?? input.pack.summary,
                   findings: input.pack.findings.map((f) => ({
                     id: f.id,
@@ -1269,7 +1276,10 @@ export async function runStage4ParallelWave(
       ...(parentSpanId ? { parentSpanId } : {}),
       label: 'Serialized 3-way merge & verification',
       meta: {
+        round: attempt,
         attempt,
+        sessionAttempt,
+        maxAttempts,
         candidateCount: candidates.length,
         clusterCount: totalWorkers,
       },
@@ -1438,7 +1448,7 @@ export async function runStage4ParallelWave(
   ctx.progress.notify();
 
   ctx.logger.info(
-    `Stage 4 round ${attempt}/${maxAttempts} parallel wave: ${promotedCount}/${candidates.length} cluster(s) merged cleanly (${skippedCount} conflicted/regressed, ${noEditCount} zero-edit, ${failedCount} failed)`,
+    `Stage 4 ${roundLabel} parallel wave: ${promotedCount}/${candidates.length} cluster(s) merged cleanly (${skippedCount} conflicted/regressed, ${noEditCount} zero-edit, ${failedCount} failed)`,
   );
 
   return {
