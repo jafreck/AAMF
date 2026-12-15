@@ -84,13 +84,23 @@ export {
 } from './context-slicer.js';
 
 export {
+  PriorityWorkerPool,
   classifyUnitExecutionMode,
+  compareWorkPriority,
   computeEffectiveParallelWidth,
+  computeIntraUnitTaskPriorities,
+  computeStage3SchedulePriorities,
+  computeTaskDurationWeight,
   computeUnitPriorities,
   estimateUnitDagCriticalPath,
+  orderUnitTasksByCriticalPath,
   runUnitDagStage3,
   topologicalOrderOrThrow,
+  type IntraUnitTaskPriority,
   type ParallelWidthReport,
+  type PriorityWorkerLease,
+  type Stage3SchedulePriorities,
+  type Stage3UnitScheduleInfo,
   type UnitDagCriticalPathReport,
   type UnitDagCriticalPathUnitEstimate,
   type UnitDagSchedulerOptions,
@@ -98,6 +108,7 @@ export {
   type UnitExecutionModeDecision,
   type UnitPriorityInfo,
   type WideUnitModeThresholds,
+  type WorkPriorityKey,
 } from './dag-scheduler.js';
 
 export {
