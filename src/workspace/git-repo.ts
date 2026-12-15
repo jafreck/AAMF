@@ -37,6 +37,107 @@ const UNIT_WIP_BEGIN = '---AAMF-UNIT-WIP-BEGIN---';
 const UNIT_WIP_END = '---AAMF-UNIT-WIP-END---';
 const ZERO_OID_SHA1 = '0'.repeat(40);
 const MAX_GIT_BUFFER = 64 * 1024 * 1024;
+const MAX_COMMIT_CACHE = 4096;
+const MAX_TREE_CACHE = 2048;
+const MAX_BLOB_CACHE = 1024;
+const MAX_CACHED_BLOB_CHARS = 262_144;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.size >= maxSize && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function compareGitTreeEntry(
+  a: { readonly name: string; readonly isDir: boolean },
+  b: { readonly name: string; readonly isDir: boolean },
+): number {
+  const ba = Buffer.from(a.name, 'utf-8');
+  const bb = Buffer.from(b.name, 'utf-8');
+  const len = Math.min(ba.length, bb.length);
+  for (let i = 0; i < len; i++) {
+    if (ba[i]! !== bb[i]!) return ba[i]! - bb[i]!;
+  }
+  const ca = ba.length > len ? ba[len]! : (a.isDir ? 0x2f : 0);
+  const cb = bb.length > len ? bb[len]! : (b.isDir ? 0x2f : 0);
+  return ca - cb;
+}
+
+export function compareGitTreePaths(a: string, b: string): number {
+  const pa = a.split('/');
+  const pb = b.split('/');
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const aIsDir = i < pa.length - 1;
+    const bIsDir = i < pb.length - 1;
+    if (pa[i] === pb[i] && aIsDir === bIsDir) continue;
+    return compareGitTreeEntry({ name: pa[i]!, isDir: aIsDir }, { name: pb[i]!, isDir: bIsDir });
+  }
+  return pa.length - pb.length;
+}
+
+function modeCategory(mode: string): 'symlink' | 'gitlink' | 'file' {
+  if (mode === '120000') return 'symlink';
+  if (mode === '160000') return 'gitlink';
+  return 'file';
+}
+
+export function diffTreeEntriesInMemory(
+  base: ReadonlyMap<string, TreeEntry>,
+  target: ReadonlyMap<string, TreeEntry>,
+  zeroOid = ZERO_OID_SHA1,
+): TreeDiffEntry[] {
+  const results: TreeDiffEntry[] = [];
+  for (const [path, baseEntry] of base) {
+    const targetEntry = target.get(path);
+    if (!targetEntry) {
+      results.push({
+        path,
+        status: 'D',
+        oldMode: baseEntry.mode,
+        newMode: '000000',
+        oldOid: baseEntry.oid,
+        newOid: zeroOid,
+      });
+    } else if (baseEntry.mode !== targetEntry.mode || baseEntry.oid !== targetEntry.oid) {
+      const status = modeCategory(baseEntry.mode) !== modeCategory(targetEntry.mode) ? 'T' : 'M';
+      results.push({
+        path,
+        status,
+        oldMode: baseEntry.mode,
+        newMode: targetEntry.mode,
+        oldOid: baseEntry.oid,
+        newOid: targetEntry.oid,
+      });
+    }
+  }
+  for (const [path, targetEntry] of target) {
+    if (!base.has(path)) {
+      results.push({
+        path,
+        status: 'A',
+        oldMode: '000000',
+        newMode: targetEntry.mode,
+        oldOid: zeroOid,
+        newOid: targetEntry.oid,
+      });
+    }
+  }
+  results.sort((a, b) => compareGitTreePaths(a.path, b.path));
+  return results;
+}
+
+function entriesFingerprint(entries: ReadonlyMap<string, TreeEntry>): string {
+  const sortedPaths = [...entries.keys()].sort();
+  const lines: string[] = [];
+  for (const path of sortedPaths) {
+    const entry = entries.get(path)!;
+    lines.push(`${entry.mode} ${entry.oid}\t${path}\0`);
+  }
+  return lines.join('');
+}
 
 export class CasConflictError extends Error {
   readonly ref: string;
@@ -263,6 +364,60 @@ function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipS
   return checked.data;
 }
 
+export type WorkspaceGitRepo = Pick<
+  GitWorkspaceRepo,
+  | 'targetRoot'
+  | 'stateDir'
+  | 'runId'
+  | 'authorName'
+  | 'authorEmail'
+  | 'autoInit'
+  | 'setFaultInjector'
+  | 'integrationRef'
+  | 'safePointRef'
+  | 'unitCertRef'
+  | 'unitRef'
+  | 'unitVersionRef'
+  | 'baselineRef'
+  | 'attemptRef'
+  | 'unitWipRef'
+  | 'ensureRepository'
+  | 'getGitDir'
+  | 'getEmptyTreeOid'
+  | 'initIntegration'
+  | 'getRef'
+  | 'getTipCommit'
+  | 'getCommitTree'
+  | 'getCommitParents'
+  | 'isAncestor'
+  | 'promote'
+  | 'reconcile'
+  | 'recordSafePoint'
+  | 'getUnitTip'
+  | 'updateUnitRef'
+  | 'createLocalCheckpointCommit'
+  | 'recordUnitCertificate'
+  | 'storeBaseline'
+  | 'pinAttemptTree'
+  | 'clearAttemptRef'
+  | 'clearAllAttemptRefs'
+  | 'saveUnitWip'
+  | 'loadUnitWip'
+  | 'clearUnitWip'
+  | 'clearAllUnitWipRefs'
+  | 'rewindToSafePoint'
+  | 'readReceipt'
+  | 'listReceiptsSince'
+  | 'writeTreeFromDir'
+  | 'readTreeEntries'
+  | 'buildTreeFromEntries'
+  | 'materializeTreeToDir'
+  | 'diffTrees'
+  | 'diffTreesPatch'
+  | 'readBlob'
+  | 'mergeTrees'
+>;
+
 export class GitWorkspaceRepo {
   readonly targetRoot: string;
   readonly stateDir: string;
@@ -273,6 +428,12 @@ export class GitWorkspaceRepo {
   private faultInjector?: FaultInjector;
   private resolvedGitDir?: string;
   private cachedEmptyTreeOid?: string;
+  private readonly commitTreeCache = new Map<string, string>();
+  private readonly commitParentsCache = new Map<string, readonly string[]>();
+  private readonly commitMessageCache = new Map<string, string>();
+  private readonly treeEntriesCache = new Map<string, ReadonlyMap<string, TreeEntry>>();
+  private readonly entriesToTreeCache = new Map<string, string>();
+  private readonly blobCache = new Map<string, string>();
 
   constructor(options: GitWorkspaceRepoOptions) {
     this.targetRoot = resolve(options.targetRoot);
@@ -366,6 +527,8 @@ export class GitWorkspaceRepo {
     if (this.cachedEmptyTreeOid) return this.cachedEmptyTreeOid;
     const oid = (await this.runGit(['hash-object', '-t', 'tree', '--stdin'], { stdin: '' })).trim();
     this.cachedEmptyTreeOid = oid;
+    this.treeEntriesCache.set(oid, new Map());
+    this.entriesToTreeCache.set('', oid);
     return oid;
   }
 
@@ -429,13 +592,20 @@ export class GitWorkspaceRepo {
   }
 
   async getCommitTree(commitOid: string): Promise<string> {
-    const out = await this.runGit(['rev-parse', `${commitOid}^{tree}`]);
-    return out.trim();
+    const cached = this.commitTreeCache.get(commitOid);
+    if (cached !== undefined) return cached;
+    const out = (await this.runGit(['rev-parse', `${commitOid}^{tree}`])).trim();
+    setBounded(this.commitTreeCache, commitOid, out, MAX_COMMIT_CACHE);
+    return out;
   }
 
   async getCommitParents(commitOid: string): Promise<string[]> {
+    const cached = this.commitParentsCache.get(commitOid);
+    if (cached !== undefined) return [...cached];
     const out = (await this.runGit(['show', '-s', '--format=%P', commitOid])).trim();
-    return out.length === 0 ? [] : out.split(/\s+/);
+    const parents = out.length === 0 ? [] : out.split(/\s+/);
+    setBounded(this.commitParentsCache, commitOid, parents, MAX_COMMIT_CACHE);
+    return [...parents];
   }
 
   async isAncestor(ancestorCommit: string, descendantCommit: string): Promise<boolean> {
@@ -653,16 +823,24 @@ export class GitWorkspaceRepo {
         (receipt.kind === 'unit-publish' || receipt.kind === 'api-evolution')
         && receipt.unitId
       ) {
+        const refUpdates: string[] = [];
         const ver = receipt.unitMeta?.unitVersion ?? Math.max(1, ledger.getUnit(receipt.unitId)?.unitVersion ?? 1);
-        await this.updateUnitRef(receipt.unitId, commitOid, ver);
-        await this.runGit(['update-ref', this.unitCertRef(receipt.unitId), commitOid]);
+        refUpdates.push(
+          `update ${this.unitRef(receipt.unitId)} ${commitOid}`,
+          `update ${this.unitVersionRef(receipt.unitId, ver)} ${commitOid}`,
+          `update ${this.unitCertRef(receipt.unitId)} ${commitOid}`,
+        );
         for (const dep of receipt.unitMeta?.upgradedDependents ?? []) {
           if (dep.coEvolved) {
             const depVer = dep.unitVersion ?? Math.max(1, ledger.getUnit(dep.unitId)?.unitVersion ?? 1);
-            await this.updateUnitRef(dep.unitId, commitOid, depVer);
-            await this.runGit(['update-ref', this.unitCertRef(dep.unitId), commitOid]);
+            refUpdates.push(
+              `update ${this.unitRef(dep.unitId)} ${commitOid}`,
+              `update ${this.unitVersionRef(dep.unitId, depVer)} ${commitOid}`,
+              `update ${this.unitCertRef(dep.unitId)} ${commitOid}`,
+            );
           }
         }
+        await this.updateRefsBatch(refUpdates);
       }
 
       replayedCommits.push(commitOid);
@@ -731,12 +909,34 @@ export class GitWorkspaceRepo {
     expectedOldOid?: string,
   ): Promise<void> {
     await this.ensureRepository();
+    const uRef = this.unitRef(unitId);
+    const vRef = this.unitVersionRef(unitId, version);
     if (expectedOldOid !== undefined) {
-      await this.updateRefCas(this.unitRef(unitId), commitOid, expectedOldOid);
-    } else {
-      await this.runGit(['update-ref', this.unitRef(unitId), commitOid]);
+      const oldArg = expectedOldOid.length > 0 ? expectedOldOid : ZERO_OID_SHA1;
+      try {
+        await this.updateRefsBatch([
+          `update ${uRef} ${commitOid} ${oldArg}`,
+          `update ${vRef} ${commitOid}`,
+        ]);
+      } catch (err) {
+        const actualTip = await this.getRef(uRef).catch(() => undefined);
+        const stderr = (err as { stderr?: string }).stderr ?? (err as Error).message;
+        if (
+          stderr.includes('cannot lock ref') ||
+          stderr.includes('is at') ||
+          stderr.includes('expected') ||
+          actualTip !== expectedOldOid
+        ) {
+          throw new CasConflictError(uRef, expectedOldOid, actualTip);
+        }
+        throw err;
+      }
+      return;
     }
-    await this.runGit(['update-ref', this.unitVersionRef(unitId, version), commitOid]);
+    await this.updateRefsBatch([
+      `update ${uRef} ${commitOid}`,
+      `update ${vRef} ${commitOid}`,
+    ]);
   }
 
   /**
@@ -757,8 +957,11 @@ export class GitWorkspaceRepo {
     input: { readonly generation: number; readonly cert: UnitCertificate },
   ): Promise<void> {
     await this.ensureRepository();
-    await this.runGit(['update-ref', this.unitCertRef(input.cert.unitId), input.cert.commitOid]);
-    await this.updateUnitRef(input.cert.unitId, input.cert.commitOid, input.cert.unitVersion);
+    await this.updateRefsBatch([
+      `update ${this.unitCertRef(input.cert.unitId)} ${input.cert.commitOid}`,
+      `update ${this.unitRef(input.cert.unitId)} ${input.cert.commitOid}`,
+      `update ${this.unitVersionRef(input.cert.unitId, input.cert.unitVersion)} ${input.cert.commitOid}`,
+    ]);
     ledger.recordUnitCertificate(input.generation, input.cert);
   }
 
@@ -806,11 +1009,12 @@ export class GitWorkspaceRepo {
     const prefix = `refs/aamf/runs/${this.runId}/attempts`;
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
     if (!raw) return;
-    for (const ref of raw.split('\n')) {
-      const trimmed = ref.trim();
-      if (!trimmed) continue;
-      await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
-    }
+    const deletes = raw
+      .split('\n')
+      .map((r) => r.trim())
+      .filter((r) => r.length > 0)
+      .map((r) => `delete ${r}`);
+    await this.updateRefsBatch(deletes).catch(() => undefined);
   }
 
   /**
@@ -863,7 +1067,7 @@ export class GitWorkspaceRepo {
     const commitOid = await this.getRef(ref);
     if (!commitOid) return undefined;
     try {
-      const message = await this.runGit(['show', '-s', '--format=%B', commitOid]);
+      const message = await this.readCommitMessage(commitOid);
       const state = extractUnitWipFromMessage(commitOid, message);
       if (
         state.runId !== this.runId
@@ -908,11 +1112,12 @@ export class GitWorkspaceRepo {
     const prefix = `refs/aamf/runs/${this.runId}`;
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
     if (!raw) return;
-    for (const ref of raw.split('\n')) {
-      const trimmed = ref.trim();
-      if (!trimmed || !/\/gen-\d+\/unit-wip\//.test(trimmed)) continue;
-      await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
-    }
+    const deletes = raw
+      .split('\n')
+      .map((r) => r.trim())
+      .filter((r) => r.length > 0 && /\/gen-\d+\/unit-wip\//.test(r))
+      .map((r) => `delete ${r}`);
+    await this.updateRefsBatch(deletes).catch(() => undefined);
   }
 
   /**
@@ -994,25 +1199,31 @@ export class GitWorkspaceRepo {
       `refs/aamf/runs/${this.runId}/unit-versions`,
       `refs/aamf/runs/${this.runId}/certs`,
     ];
-    for (const prefix of prefixes) {
-      const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
-      if (!raw) continue;
+    const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim();
+    const commands: string[] = [];
+    const preserved = new Map<string, string>();
+    for (const cert of preservedUnitCerts) {
+      preserved.set(this.unitCertRef(cert.unitId), cert.commitOid);
+      preserved.set(this.unitRef(cert.unitId), cert.commitOid);
+      preserved.set(this.unitVersionRef(cert.unitId, cert.unitVersion), cert.commitOid);
+    }
+    if (raw) {
       for (const ref of raw.split('\n')) {
         const trimmed = ref.trim();
-        if (!trimmed) continue;
-        await this.runGit(['update-ref', '-d', trimmed]).catch(() => undefined);
+        if (!trimmed || preserved.has(trimmed)) continue;
+        commands.push(`delete ${trimmed}`);
       }
     }
-    for (const cert of preservedUnitCerts) {
-      await this.runGit(['update-ref', this.unitCertRef(cert.unitId), cert.commitOid]);
-      await this.updateUnitRef(cert.unitId, cert.commitOid, cert.unitVersion);
+    for (const [ref, oid] of preserved) {
+      commands.push(`update ${ref} ${oid}`);
     }
+    await this.updateRefsBatch(commands);
   }
 
   // ─── Receipt Inspection ───────────────────────────────────────────────────
 
   async readReceipt(commitOid: string): Promise<PromotionReceipt> {
-    const message = await this.runGit(['show', '-s', '--format=%B', commitOid]);
+    const message = await this.readCommitMessage(commitOid);
     return extractReceiptFromMessage(commitOid, message);
   }
 
@@ -1098,9 +1309,16 @@ export class GitWorkspaceRepo {
 
   async readTreeEntries(treeOid: string): Promise<Map<string, TreeEntry>> {
     await this.ensureRepository();
+    const cached = this.treeEntriesCache.get(treeOid);
+    if (cached !== undefined) {
+      return new Map(cached);
+    }
     const out = await this.runGit(['ls-tree', '-r', '-z', treeOid]);
     const map = new Map<string, TreeEntry>();
-    if (out.length === 0) return map;
+    if (out.length === 0) {
+      setBounded(this.treeEntriesCache, treeOid, new Map(), MAX_TREE_CACHE);
+      return map;
+    }
     for (const record of out.split('\0')) {
       if (record.length === 0) continue;
       const tabIdx = record.indexOf('\t');
@@ -1111,6 +1329,7 @@ export class GitWorkspaceRepo {
       const path = record.slice(tabIdx + 1);
       map.set(path, { mode, oid });
     }
+    setBounded(this.treeEntriesCache, treeOid, new Map(map), MAX_TREE_CACHE);
     return map;
   }
 
@@ -1120,20 +1339,23 @@ export class GitWorkspaceRepo {
       return this.getEmptyTreeOid();
     }
 
+    const fp = entriesFingerprint(entries);
+    const cachedTree = this.entriesToTreeCache.get(fp);
+    if (cachedTree !== undefined) {
+      return cachedTree;
+    }
+
     const tmpIndex = join(this.stateDir, 'git-tmp', `index-${randomUUID()}`);
     await ensureDir(dirname(tmpIndex));
     try {
-      const lines: string[] = [];
-      const sortedPaths = [...entries.keys()].sort();
-      for (const path of sortedPaths) {
-        const entry = entries.get(path)!;
-        lines.push(`${entry.mode} ${entry.oid}\t${path}\0`);
-      }
       await this.runGit(['update-index', '-z', '--index-info'], {
-        stdin: lines.join(''),
+        stdin: fp,
         env: { GIT_INDEX_FILE: tmpIndex },
       });
-      return (await this.runGit(['write-tree'], { env: { GIT_INDEX_FILE: tmpIndex } })).trim();
+      const treeOid = (await this.runGit(['write-tree'], { env: { GIT_INDEX_FILE: tmpIndex } })).trim();
+      setBounded(this.entriesToTreeCache, fp, treeOid, MAX_TREE_CACHE);
+      setBounded(this.treeEntriesCache, treeOid, new Map(entries), MAX_TREE_CACHE);
+      return treeOid;
     } finally {
       await rm(tmpIndex, { force: true }).catch(() => undefined);
     }
@@ -1170,6 +1392,11 @@ export class GitWorkspaceRepo {
   async diffTrees(baseTree: string, targetTree: string): Promise<TreeDiffEntry[]> {
     await this.ensureRepository();
     if (baseTree === targetTree) return [];
+    const baseEntries = this.treeEntriesCache.get(baseTree);
+    const targetEntries = this.treeEntriesCache.get(targetTree);
+    if (baseEntries !== undefined && targetEntries !== undefined) {
+      return diffTreeEntriesInMemory(baseEntries, targetEntries, '0'.repeat(baseTree.length));
+    }
     const out = await this.runGit(['diff-tree', '-r', '-z', '--no-renames', baseTree, targetTree]);
     if (out.length === 0) return [];
 
@@ -1210,7 +1437,13 @@ export class GitWorkspaceRepo {
 
   async readBlob(blobOid: string): Promise<string> {
     await this.ensureRepository();
-    return this.runGit(['cat-file', 'blob', blobOid]);
+    const cached = this.blobCache.get(blobOid);
+    if (cached !== undefined) return cached;
+    const text = await this.runGit(['cat-file', 'blob', blobOid]);
+    if (text.length <= MAX_CACHED_BLOB_CHARS) {
+      setBounded(this.blobCache, blobOid, text, MAX_BLOB_CACHE);
+    }
+    return text;
   }
 
   /**
@@ -1282,7 +1515,26 @@ export class GitWorkspaceRepo {
         GIT_COMMITTER_DATE: gitDate,
       },
     });
-    return out.trim();
+    const commitOid = out.trim();
+    setBounded(this.commitTreeCache, commitOid, treeOid, MAX_COMMIT_CACHE);
+    setBounded(this.commitParentsCache, commitOid, [...parents], MAX_COMMIT_CACHE);
+    setBounded(this.commitMessageCache, commitOid, message, MAX_COMMIT_CACHE);
+    return commitOid;
+  }
+
+  private async readCommitMessage(commitOid: string): Promise<string> {
+    const cached = this.commitMessageCache.get(commitOid);
+    if (cached !== undefined) return cached;
+    const message = await this.runGit(['show', '-s', '--format=%B', commitOid]);
+    setBounded(this.commitMessageCache, commitOid, message, MAX_COMMIT_CACHE);
+    return message;
+  }
+
+  private async updateRefsBatch(commands: readonly string[]): Promise<void> {
+    if (commands.length === 0) return;
+    await this.runGit(['update-ref', '--stdin'], {
+      stdin: `${commands.join('\n')}\n`,
+    });
   }
 
   private async updateRefCas(ref: string, newOid: string, expectedOldOid: string): Promise<void> {

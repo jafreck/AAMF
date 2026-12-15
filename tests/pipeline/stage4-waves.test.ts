@@ -10,8 +10,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -41,7 +42,8 @@ import {
   partitionStage4FailureClusters,
   resolveClusterPathBoundaries,
 } from '../../src/pipeline/index.js';
-import { GitWorkspaceRepo, RunLedger } from '../../src/workspace/index.js';
+import { RunLedger } from '../../src/workspace/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 import {
   parseMigrationSpec,
   type AgentRole,
@@ -54,8 +56,9 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'stage4-waves');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage4-waves');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -70,7 +73,8 @@ async function writeTargetFile(cwd: string, relPath: string, content: string): P
   await writeFile(full, content, 'utf-8');
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -601,7 +605,7 @@ describe('Stage 4 failure clustering and manifest formatting', () => {
 
 // ─── Pipeline Tests: Warm Verify + Cold Certification + Parallel Waves ──────
 
-describe('Stage 4 warm verification, cold certification, and parallel convergence waves', () => {
+describe.concurrent('Stage 4 warm verification, cold certification, and parallel convergence waves', () => {
   it('runs Round 1 cold -> Round 2 warm -> mandatory cold-cache certification, and recovers if cold catches a stale-cache bug', async () => {
     const root = await makeTempDir('warm-and-cold-cert');
     const sourceDir = join(root, 'source');
@@ -675,6 +679,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-warm-cold-cert',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -810,6 +815,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-disjoint',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -932,6 +938,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-conflict',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1056,6 +1063,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-regression',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1155,6 +1163,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-broken-build-serial',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1274,6 +1283,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-lockfile',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1383,6 +1393,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-cancel',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1535,6 +1546,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wave-spans',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1674,6 +1686,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
 
     const makeRuntime = () =>
       new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-resume-monotonic',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -1852,6 +1865,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
 
     const makeRuntime = () =>
       new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-resume-zero-edit',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -2088,6 +2102,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-verified-audit-retry',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -2161,6 +2176,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     };
 
     const runtimeA = new AamfRuntime(specA, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-audit-crash',
       sandbox: sandboxA,
       backend: new MockBackendAdapter(),
@@ -2236,6 +2252,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       },
     });
     const runtimeB = new AamfRuntime(specB, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-audit-budget-one',
       sandbox: createMockSandbox(handlerB),
       backend: new MockBackendAdapter(),
@@ -2405,6 +2422,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-finalization-retry',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -2565,6 +2583,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     };
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-audit-schema-semantic',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -2664,6 +2683,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
 
     const makeRuntime = () =>
       new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-finalization-rollback',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -2677,7 +2697,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     expect(resolverAttemptCount).toBe(3);
 
     // Integration tip MUST have been rolled back to the exact certified safe/verified tree!
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-finalization-rollback' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-finalization-rollback' });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
       const verifiedSp = ledgerCheck.getSafePoint('verified');
@@ -2828,6 +2848,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-no-debt-wave',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -3049,6 +3070,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wave-isolation-guards',
       sandbox: createMockSandbox(handler),
       backend: new MockBackendAdapter(),
@@ -3173,6 +3195,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wave-lint-rescue',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -3290,6 +3313,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-defer-cold',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -3389,6 +3413,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-timeout-retry',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -3476,6 +3501,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-pipelined-merge',
         sandbox,
         backend: new MockBackendAdapter(),

@@ -26,6 +26,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
@@ -52,11 +53,13 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 import { computeDeterministicSampleValue } from '../../src/verification/index.js';
-import { GitWorkspaceRepo, RunLedger } from '../../src/workspace/index.js';
+import { RunLedger } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'benchmarks-escape-rate');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'benchmarks-escape-rate');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -72,6 +75,7 @@ async function writeTargetFile(cwd: string, relPath: string, content: string): P
 }
 
 afterEach(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -413,6 +417,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     );
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'bench-tiny-python',
       sandbox,
       backend,
@@ -764,6 +769,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: `bench-zstd-${auditMode}`,
         sandbox,
         backend,
@@ -782,7 +788,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       expect(widthJson.effectiveParallelWidth).toBeGreaterThan(1);
 
       // Inspect final certified Git tree for ZERO escaped defects!
-      const gitRepo = new GitWorkspaceRepo({
+      const gitRepo = fakeWs.createGitRepo({
         targetRoot: targetDir,
         stateDir,
         runId: `bench-zstd-${auditMode}`,
@@ -844,12 +850,15 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       };
     }
 
-    // Run BOTH modes on the identical cyclic zstd-shaped codebase:
+    // Run all three independent scenarios concurrently on the identical cyclic zstd-shaped codebase:
     //  - `every-task` baseline
-    //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.0 so low-risk defers to Unit Gate,
-    //    plus a deterministic sampling verification with sampleRate = 0.5 below!)
-    const everyTask = await runZstdScenario('every-task', 0);
-    const riskGated = await runZstdScenario('risk-gated', 0);
+    //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.0 so low-risk defers to Unit Gate)
+    //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.5)
+    const [everyTask, riskGated, sampledRun] = await Promise.all([
+      runZstdScenario('every-task', 0),
+      runZstdScenario('risk-gated', 0),
+      runZstdScenario('risk-gated', 0.5),
+    ]);
 
     // 1. ZERO escaped defects in BOTH modes!
     expect(everyTask.escapedDefects).toEqual([]);
@@ -897,7 +906,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     // 6. Reproducible deterministic hash sampling check:
     //    verify `sampleRate = 0.5` deterministically selects the exact subset of tasks whose
     //    `computeDeterministicSampleValue(planHash, taskId) < 0.5`!
-    const sampledRun = await runZstdScenario('risk-gated', 0.5);
     expect(sampledRun.escapedDefects).toEqual([]);
     const deferredIds = new Set(
       sampledRun.deferredTaskGates.map((g) => g.gateName.replace(/^task-audit:/, '')),

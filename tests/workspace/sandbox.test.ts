@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -10,7 +11,7 @@ import {
   buildMacSeatbeltProfile,
 } from '../../src/workspace/index.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'workspace-tests', 'sandbox');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'sandbox');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {

@@ -67,12 +67,16 @@ import {
   type CostSummary,
   type FailureSummary,
   type FaultInjector,
+  type GitWorkspaceRepoOptions,
   type RunMetaRow,
   type SessionCommand,
   type SessionExitStatus,
   type TaskRow,
   type TreeEntry,
   type UnitRow,
+  type WorkspaceGitRepo,
+  type WorkspaceWorktreePool,
+  type WorktreePoolOptions,
 } from '../workspace/index.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import {
@@ -129,6 +133,8 @@ export interface AamfRuntimeOptions {
   readonly maxTransportRetries?: number;
   readonly synthesizedOracleConfig?: PipelineContext['synthesizedOracleConfig'];
   readonly faultInjector?: FaultInjector;
+  readonly createGitRepo?: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
+  readonly createWorktreePool?: (options: WorktreePoolOptions) => WorkspaceWorktreePool;
 }
 
 export interface VisualizerRunOptions {
@@ -1325,12 +1331,15 @@ export class AamfRuntime {
           const meta = ledger.getRunMeta();
           let integrationTip: string | undefined;
           if (meta) {
-            const gitRepo = new GitWorkspaceRepo({
+            const gitRepoOpts: GitWorkspaceRepoOptions = {
               targetRoot: this.spec.target.outputPath,
               stateDir: this.stateDir,
               runId: meta.runId,
               autoInit: false,
-            });
+            };
+            const gitRepo = this.options.createGitRepo
+              ? this.options.createGitRepo(gitRepoOpts)
+              : new GitWorkspaceRepo(gitRepoOpts);
             integrationTip = await gitRepo.getRef(gitRepo.integrationRef).catch(() => undefined);
           }
           const units = ledger.listUnits();
@@ -1508,16 +1517,16 @@ export class AamfRuntime {
       readonly sessionId?: string;
     },
   ): Promise<{
-    readonly gitRepo: GitWorkspaceRepo;
+    readonly gitRepo: WorkspaceGitRepo;
     readonly ledger: RunLedger;
-    readonly worktreePool: WorktreePool;
+    readonly worktreePool: WorkspaceWorktreePool;
     readonly targetIndex?: TargetIndexService;
     readonly ctx: PipelineContext;
   }> {
     const languagePack = resolveTargetLanguagePack(spec.target.language, spec.languages);
     const excludeMatcher = createLanguageExcludeMatcher(languagePack);
 
-    const gitRepo = new GitWorkspaceRepo({
+    const gitRepoOpts: GitWorkspaceRepoOptions = {
       targetRoot: spec.target.outputPath,
       stateDir: this.stateDir,
       runId,
@@ -1525,15 +1534,21 @@ export class AamfRuntime {
       authorEmail: spec.target.git.authorEmail,
       autoInit: spec.target.git.autoInit,
       ...(this.options.faultInjector ? { faultInjector: this.options.faultInjector } : {}),
-    });
+    };
+    const gitRepo = this.options.createGitRepo
+      ? this.options.createGitRepo(gitRepoOpts)
+      : new GitWorkspaceRepo(gitRepoOpts);
     const gitDir = await gitRepo.ensureRepository();
 
     const ledger = new RunLedger(this.dbPath);
-    const worktreePool = new WorktreePool({
+    const worktreePoolOpts: WorktreePoolOptions = {
       gitDir,
       stateDir: this.stateDir,
       runId,
-    });
+    };
+    const worktreePool = this.options.createWorktreePool
+      ? this.options.createWorktreePool(worktreePoolOpts)
+      : new WorktreePool(worktreePoolOpts);
 
     const existingBaselineDir = join(this.stateDir, 'oracle-baseline');
     const baselineAlreadyFrozen =
@@ -1844,7 +1859,7 @@ export class AamfRuntime {
   }
 
   private async resolveAdoptPatch(
-    gitRepo: GitWorkspaceRepo,
+    gitRepo: WorkspaceGitRepo,
     refOrPatch: string,
   ): Promise<string> {
     // 1. Explicit Git commit / ref inside target repo

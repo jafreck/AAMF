@@ -55,11 +55,11 @@ import {
 import {
   isPathInsidePrefix,
   type ExcludeMatcher,
-  type GitWorkspaceRepo,
   type MergeQueue,
   type RunLedger,
   type SpanStatus,
-  type WorktreePool,
+  type WorkspaceGitRepo,
+  type WorkspaceWorktreePool,
 } from '../workspace/index.js';
 export { isPathInsidePrefix, overlayScopedDelta } from '../workspace/index.js';
 import { ensureDir } from '../util/fs.js';
@@ -174,10 +174,10 @@ export interface PipelineContext {
   readonly spec: MigrationSpec;
   readonly runId: string;
   readonly stateDir: string;
-  readonly gitRepo: GitWorkspaceRepo;
+  readonly gitRepo: WorkspaceGitRepo;
   readonly ledger: RunLedger;
   readonly sandbox: SandboxExecutor;
-  readonly worktreePool: WorktreePool;
+  readonly worktreePool: WorkspaceWorktreePool;
   readonly mergeQueue: MergeQueue;
   readonly promptAssembler: PromptAssembler;
   readonly launcher: AgentLauncher;
