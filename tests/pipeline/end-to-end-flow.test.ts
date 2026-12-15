@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import {
   buildCodebaseSummary,
   openDb,
@@ -38,7 +39,7 @@ import {
 } from '../../src/pipeline/index.js';
 
 const execFileAsync = promisify(execFile);
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'end-to-end');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'end-to-end');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {
@@ -65,7 +66,7 @@ async function gitIn(cwd: string, args: string[]): Promise<string> {
   return stdout.trim();
 }
 
-afterEach(async () => {
+afterAll(async () => {
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);

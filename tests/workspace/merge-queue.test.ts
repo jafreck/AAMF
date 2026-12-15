@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -18,7 +19,7 @@ import {
 import type { LanguagePack } from '../../src/languages/types.js';
 import type { GateResult } from '../../src/spec/contracts.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'workspace-tests', 'merge-queue');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'merge-queue');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {

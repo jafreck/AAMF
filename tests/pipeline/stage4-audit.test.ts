@@ -5,8 +5,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -49,9 +50,11 @@ import {
 } from '../../src/spec/index.js';
 import { extractChangedDiffInfo } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'stage4-audit');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage4-audit');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -66,7 +69,8 @@ async function writeTargetFile(cwd: string, relPath: string, content: string): P
   await writeFile(full, content, 'utf-8');
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -281,7 +285,7 @@ function createMockSandbox(
 
 // ─── 1. Unit Tests: Shard Partitioning, Invalidation & Causal Freeze ─────────
 
-describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
+describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
   it('falls back to a single workspace shard for missing or single-unit plans', () => {
     const spec = makeMinimalSpec();
     const obs: ObligationRecord[] = [
@@ -827,6 +831,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     );
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-sharded-freeze-e2e',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1081,6 +1086,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-relaxed-then-strict',
       sandbox,
       backend: new MockBackendAdapter(),
@@ -1767,6 +1773,7 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     };
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-partial-shard-recovery',
       sandbox,
       backend: new MockBackendAdapter(),

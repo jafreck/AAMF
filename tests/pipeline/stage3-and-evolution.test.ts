@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import { Logger } from '../../src/logging/logger.js';
 import {
@@ -27,18 +28,22 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 import {
-  GitWorkspaceRepo,
   MergeQueue,
   RunLedger,
   UnitLocalMergeQueue,
-  WorktreePool,
 } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/index.js';
 import { AamfRuntime, sanitizeStepBLeafWiringDelta } from '../../src/pipeline/index.js';
 import { ApiEvolutionCoordinator } from '../../src/pipeline/api-evolution.js';
+import {
+  FakeGitWorkspaceRepo,
+  FakeWorktreePool,
+  createKeyedFakeWorkspace,
+} from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'v31-stage3');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'v31-stage3');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 function awaitBarrier<T>(promise: Promise<T>, label: string, timeoutMs = 20_000): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -211,14 +216,15 @@ function createFakeSourceIndex(
   };
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
 describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
-  it('runs Wide-Unit Mode (JIT Spine -> Parallel Leaf Sub-Branches via UnitLocalMergeQueue -> Final Integration) + Progressive Oracle Slice', async () => {
+  it.concurrent('runs Wide-Unit Mode (JIT Spine -> Parallel Leaf Sub-Branches via UnitLocalMergeQueue -> Final Integration) + Progressive Oracle Slice', async () => {
     const root = await makeTempDir('wide-unit');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -253,6 +259,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const events: string[] = [];
     let sliceOracleRan = false;
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wide',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -323,7 +330,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(cert?.evidenceClass).toBe('differential-oracle');
   });
 
-  it('exercises Breaking Co-Evolution Path (core -> depA broken -> scoped resolver updates [core, depA] atomically)', async () => {
+  it.concurrent('exercises Breaking Co-Evolution Path (core -> depA broken -> scoped resolver updates [core, depA] atomically)', async () => {
     const root = await makeTempDir('breaking-co-evo');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -351,6 +358,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let sawCoEvolutionResolverPrompt = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-coevo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -450,16 +458,16 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(depACert?.dependencyVersions['core']).toBe(coreCert?.commitOid);
   });
 
-  it('prevents TOCTOU on MergeQueue.submitUnitBranch by rebasing + re-verifying outside writerLock when upstream evolves in flight', async () => {
+  it.concurrent('prevents TOCTOU on MergeQueue.submitUnitBranch by rebasing + re-verifying outside writerLock when upstream evolves in flight', async () => {
     const root = await makeTempDir('toctou-rebase');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
-    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-toctou' });
+    const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-toctou' });
     const init = await repo.initIntegration({ planHash: 'plan-toctou' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     ledger.initRun({ runId: 'run-toctou', planHash: 'plan-toctou', activeCommit: init.commitOid });
     const gitDir = await repo.getGitDir();
-    const pool = new WorktreePool({ gitDir, stateDir, runId: 'run-toctou' });
+    const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: 'run-toctou' });
     const queue = new MergeQueue({ gitRepo: repo, ledger, worktreePool: pool });
 
     try {
@@ -542,7 +550,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('discharges provisional unit audit-debt in Stage 4 when operator differential oracle passes (and via operator waiver)', async () => {
+  it.concurrent('discharges provisional unit audit-debt in Stage 4 when operator differential oracle passes (and via operator waiver)', async () => {
     const runWithOracleOrWaiver = async (mode: 'oracle' | 'waiver') => {
       const root = await makeTempDir(`stage4-provisional-${mode}`);
       const sourceDir = join(root, 'source');
@@ -572,6 +580,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: `run-prov-${mode}`,
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -636,7 +645,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(withWaiver.stage4?.assuranceLevel).toBe('built-and-audited');
   });
 
-  it('runs concurrent API evolutions targeting distinct upstream units (core & vfs) in parallel without global lock blocking', async () => {
+  it.concurrent('runs concurrent API evolutions targeting distinct upstream units (core & vfs) in parallel without global lock blocking', async () => {
     const root = await makeTempDir('concurrent-api-evo');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -668,6 +677,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-conc-evo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -744,7 +754,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'vfs')?.unitVersion).toBe(2);
   });
 
-  it('blocks a unit on deterministic build/test failure (status=blocked) and refuses Stage 3 certification', async () => {
+  it.concurrent('blocks a unit on deterministic build/test failure (status=blocked) and refuses Stage 3 certification', async () => {
     const root = await makeTempDir('unit-blocked-det');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -772,6 +782,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-blocked',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -817,7 +828,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('runs multi-shard Unit Gate audits concurrently (bounded by agents.concurrency) with deterministic ascending shard fan-in', async () => {
+  it.concurrent('runs multi-shard Unit Gate audits concurrently (bounded by agents.concurrency) with deterministic ascending shard fan-in', async () => {
     const root = await makeTempDir('parallel-audit-shards');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -857,6 +868,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-shards',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -963,7 +975,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     ]);
   });
 
-  it('preserves deterministic order, causal re-audit filtering, and !launched.ok frozenQueue handling across concurrent audit shards', async () => {
+  it.concurrent('preserves deterministic order, causal re-audit filtering, and !launched.ok frozenQueue handling across concurrent audit shards', async () => {
     const root = await makeTempDir('parallel-audit-reaudit-err');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -994,6 +1006,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-parallel-reaudit',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
@@ -1224,7 +1237,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(reauditChecks[1]?.findings).toEqual([]);
   });
 
-  it('resumes an unpublished stateful unit from its Git WIP ref without re-running or re-auditing previously passed tasks', async () => {
+  it.concurrent('resumes an unpublished stateful unit from its Git WIP ref without re-running or re-auditing previously passed tasks', async () => {
     const root = await makeTempDir('wip-stateful-resume');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1325,6 +1338,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // Run 1: t01 fails audit attempt 1, passes attempt 2 (saved to WIP), then t02 crashes!
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-stateful',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1332,7 +1346,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
     await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/simulated crash/);
 
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-stateful' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-stateful' });
     expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeDefined();
     expect(await gitRepo.getRef(gitRepo.attemptRef(firstTaskId))).toBeUndefined();
 
@@ -1341,6 +1355,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const run2Executed: string[] = [];
     let secondTaskSawVerifiedFirstFile = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-stateful',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1354,7 +1369,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeUndefined();
   });
 
-  it('resumes Wide-Unit Mode from Git WIP ref skipping spine and completed leaves while preserving merge-ordered wiringDeltas', async () => {
+  it.concurrent('resumes Wide-Unit Mode from Git WIP ref skipping spine and completed leaves while preserving merge-ordered wiringDeltas', async () => {
     const root = await makeTempDir('wip-wide-resume');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1464,6 +1479,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // Run 1: spine + leaf1 complete and checkpoint to WIP; leaf2 crashes
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-wide',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1471,7 +1487,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
     await expect(rt1.run({ until: 'unit:vm' })).rejects.toThrow(/simulated wide-leaf crash/);
 
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-wide' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-wide' });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
     const planHash = ledgerCheck.getRunMeta()!.planHash;
     ledgerCheck.close();
@@ -1483,6 +1499,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // Run 2 (resume): spine & leaf1 MUST NOT re-run; leaf1's wiringDelta MUST be applied before integrate!
     crashSecondLeaf = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-wide',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1497,7 +1514,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(await gitRepo.getRef(gitRepo.unitWipRef('vm', 0))).toBeUndefined();
   });
 
-  it('invalidates unpublished unit WIP on retry() so operator guidance re-executes the target task', async () => {
+  it.concurrent('invalidates unpublished unit WIP on retry() so operator guidance re-executes the target task', async () => {
     const root = await makeTempDir('wip-retry-invalidation');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1572,6 +1589,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     };
 
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-retry',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1582,6 +1600,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // Retry firstTaskId with guidance: must clear unpublished WIP and re-run firstTaskId with guidance!
     crashSecond = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-retry',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1593,7 +1612,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(retryGuidanceSeen).toBe(true);
   });
 
-  it('detects transitive upstream API evolution on WIP resume and rebases without re-running verified tasks', async () => {
+  it.concurrent('detects transitive upstream API evolution on WIP resume and rebases without re-running verified tasks', async () => {
     const root = await makeTempDir('wip-transitive-evo');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1683,6 +1702,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     };
 
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-transitive',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1691,7 +1711,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     await expect(rt1.run({ until: 'verified' })).rejects.toThrow(/crash mid-app/);
 
     // Simulate transitive fast API evolution of `core` while `app` was paused (mid's unit ref stays unchanged!)
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-transitive' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-transitive' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
       const tip = await gitRepo.getTipCommit();
@@ -1734,6 +1754,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // rebases WIP onto evolved `integration` tip without re-running `app1`, and completes `app2` seeing `evolved_helper`!
     crashSecondAppTask = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-transitive',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -1745,7 +1766,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(app2SawEvolvedCore).toBe(true);
   });
 
-  it('temporarily wires already-merged sibling leaf modules and prior wiringDeltas during Wide-Unit Step B leaf verification', async () => {
+  it.concurrent('temporarily wires already-merged sibling leaf modules and prior wiringDeltas during Wide-Unit Step B leaf verification', async () => {
     const root = await makeTempDir('wide-unit-sibling-wiring');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1791,6 +1812,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let leafDAttempts = 0;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wide-sibling-wiring',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -1931,7 +1953,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(leafDSawStrippedExportAbsent).toBe(true);
   });
 
-  it('sanitizeStepBLeafWiringDelta strips exports, scopes modules to owned existing files, skips TS/JS modules, and preserves manifestDeps', () => {
+  it.concurrent('sanitizeStepBLeafWiringDelta strips exports, scopes modules to owned existing files, skips TS/JS modules, and preserves manifestDeps', () => {
     const rustPack = resolveTargetLanguagePack('rust');
     const tsPack = resolveTargetLanguagePack('typescript');
     const pyPack = resolveTargetLanguagePack('python');
@@ -1988,7 +2010,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(pySanitized).toEqual({ modules: ['utils'] });
   });
 
-  it('enforces Step B leaf wiring sanitization, ownership-scoped modules, and manifest policy re-read during Step B', async () => {
+  it.concurrent('enforces Step B leaf wiring sanitization, ownership-scoped modules, and manifest policy re-read during Step B', async () => {
     const root = await makeTempDir('wide-unit-stepb-sanitize');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2025,6 +2047,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let stepCLibRs = '';
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-stepb-sanitize',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -2119,7 +2142,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(stepCLibRs).toContain('pub mod c;');
   });
 
-  it('resumes legacy #396 WIP checkpoints with overlapping fts5 varint exports cleanly via deduplicated barrel merge', async () => {
+  it.concurrent('resumes legacy #396 WIP checkpoints with overlapping fts5 varint exports cleanly via deduplicated barrel merge', async () => {
     const root = await makeTempDir('wide-unit-legacy-fts5-resume');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2251,6 +2274,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // Run 1: crashes right before `driver` leaf; varint, expr, index, vocab are persisted in WIP
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-legacy-fts5',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -2259,7 +2283,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     await expect(rt1.run({ until: 'unit:fts5' })).rejects.toThrow(/simulated crash/);
 
     // Inject legacy #396 overlapping `wiringDeltas` into the persisted WIP checkpoint
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-legacy-fts5' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-legacy-fts5' });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
     const planHash = ledgerCheck.getRunMeta()!.planHash;
     ledgerCheck.close();
@@ -2283,6 +2307,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // Run 2: resume cleanly replays legacy exports through mergeRustBarrelWiring without duplicates!
     crashOnDriver = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-legacy-fts5',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -2298,7 +2323,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(stepCLibRs.match(/fts5_get_varint(?!_len)/g)?.length).toBe(1);
   });
 
-  it('runs Step C syncModuleTree even when collectedLeafWiringEntries is empty', async () => {
+  it.concurrent('runs Step C syncModuleTree even when collectedLeafWiringEntries is empty', async () => {
     const root = await makeTempDir('wide-unit-stepc-sync-empty-deltas');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2329,6 +2354,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let libRsAtStepCEntry = '';
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-stepc-sync-empty',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -2387,7 +2413,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(libRsAtStepCEntry).toContain('pub mod c;');
   });
 
-  it('lazy base-tree build probe fails fast in 1 attempt on poisoned prior wiring and does not false-positive on leaf-authored errors', async () => {
+  it.concurrent('lazy base-tree build probe fails fast in 1 attempt on poisoned prior wiring and does not false-positive on leaf-authored errors', async () => {
     // Sub-case A: Poisoned prior wiring -> fails fast in 1 attempt (not 1 + maxTaskRetries)
     const rootA = await makeTempDir('wide-unit-probe-poisoned');
     const sourceDirA = join(rootA, 'source');
@@ -2425,6 +2451,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let poisonArmed = false;
 
     const rtA = new AamfRuntime(specA, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-probe-poisoned',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDirA, [
@@ -2530,6 +2557,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let baselineProbeSawNoLeafD = false;
 
     const rtB = new AamfRuntime(specB, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-probe-leaf-error',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDirB, [
@@ -2619,7 +2647,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(cleanProbeLeafDAttempts).toBe(2);
   });
 
-  it('ApiEvolutionCoordinator verifies active Wide-Unit WIP dependents in scratch worktree (refines to backwards-compatible, fails closed on exhaustion, ignores pre-existing baseline failures)', async () => {
+  it.concurrent('ApiEvolutionCoordinator verifies active Wide-Unit WIP dependents in scratch worktree (refines to backwards-compatible, fails closed on exhaustion, ignores pre-existing baseline failures)', async () => {
     const root = await makeTempDir('api-evo-wip-compat');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2671,12 +2699,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
       const pack = resolveTargetLanguagePack('rust');
       const excludeMatcher = createLanguageExcludeMatcher(pack);
-      const gitRepo = new GitWorkspaceRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
+      const gitRepo = fakeWs.createGitRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
       const init = await gitRepo.initIntegration({ planHash: 'plan-wip-evo' });
       const ledger = new RunLedger(join(sState, 'run.db'));
       ledger.initRun({ runId: `run-${opts.label}`, planHash: 'plan-wip-evo', activeCommit: init.commitOid });
       const gitDir = await gitRepo.getGitDir();
-      const pool = new WorktreePool({ gitDir, stateDir: sState, runId: `run-${opts.label}` });
+      const pool = fakeWs.createWorktreePool({ gitDir, stateDir: sState, runId: `run-${opts.label}` });
       const mergeQueue = new MergeQueue({ gitRepo, ledger, worktreePool: pool, languagePack: pack });
       const logger = new Logger({ logDir: sState, level: 'debug', console: false });
 
@@ -2902,7 +2930,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(baselineBroken.coreLibInIntegration).toContain('CORE_ADDITIVE');
   });
 
-  it('Wide-Unit Step B handles concurrent StaleUnitEpochError via $0-LLM auto-pass AND bounded re-adaptation after unit-wide rebase', async () => {
+  it.concurrent('Wide-Unit Step B handles concurrent StaleUnitEpochError via $0-LLM auto-pass AND bounded re-adaptation after unit-wide rebase', async () => {
     const root = await makeTempDir('step-b-stale-epoch');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -2958,6 +2986,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let leafCReadaptSawRebaseDiag = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-stale-epoch',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -3084,13 +3113,13 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const wideCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide');
     expect(coreCert?.unitVersion).toBe(2);
     expect(wideCert?.dependencyVersions['core']).toBe(coreCert?.commitOid);
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stale-epoch' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-stale-epoch' });
     const entries = await gitRepo.readTreeEntries(wideCert!.treeOid);
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/c.rs')!.oid)).toContain('ADAPTED_FOR_CORE_V2');
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/b.rs')!.oid)).toContain('COMPAT_LEAF_B');
   });
 
-  it('Wide-Unit Step A receives planned leaf ownership/visibility contract and Step B supports intra-unit spine evolution (implementer + auditor + concurrent StaleUnitEpochError)', async () => {
+  it.concurrent('Wide-Unit Step A receives planned leaf ownership/visibility contract and Step B supports intra-unit spine evolution (implementer + auditor + concurrent StaleUnitEpochError)', async () => {
     const root = await makeTempDir('wide-unit-spine-evo');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -3148,6 +3177,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wide-spine-evo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -3228,7 +3258,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               if (existingA.includes('LEAF_A_PRIOR_EDIT')) leafASawPreservedPriorEdit = true;
               if (req.prompt.includes('SPINE_V2') && spineRs.includes('SPINE_V2')) leafASawSpineChangelog = true;
               // Verify persisted WIP tree did not leak temporary wiring into Git while pre-wiring exposed `a` to leaf A
-              const wipRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
+              const wipRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
               const wipCommit =
                 (await wipRepo.getRef(wipRepo.unitWipRef('wide', 1)))
                 ?? (await wipRepo.getRef(wipRepo.unitWipRef('wide', 0)));
@@ -3359,7 +3389,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     const wideCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'wide');
     expect(wideCert).toBeDefined();
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
     const entries = await gitRepo.readTreeEntries(wideCert!.treeOid);
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/spine.rs')!.oid)).toContain('SPINE_V3');
     expect(await gitRepo.readBlob(entries.get('crates/wide/src/a.rs')!.oid)).toContain('LEAF_A_FINAL');
@@ -3405,12 +3435,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let spineEvoLeasePath = '';
     let spineEvoLeaseCacheDir: string | undefined;
     const leafLeasePaths: string[] = [];
-    const origAcquire = Object.getOwnPropertyDescriptor(WorktreePool.prototype, 'acquire')!
-      .value as WorktreePool['acquire'];
-    const acquireSpy = vi.spyOn(WorktreePool.prototype, 'acquire').mockImplementation(async function (
-      this: WorktreePool,
+    const origAcquire = Object.getOwnPropertyDescriptor(FakeWorktreePool.prototype, 'acquire')!
+      .value as FakeWorktreePool['acquire'];
+    const acquireSpy = vi.spyOn(FakeWorktreePool.prototype, 'acquire').mockImplementation(async function (
+      this: FakeWorktreePool,
       commitOid: string,
-      opts?: Parameters<WorktreePool['acquire']>[1],
+      opts?: Parameters<FakeWorktreePool['acquire']>[1],
     ) {
       const lease = await origAcquire.call(this, commitOid, opts);
       if (opts?.leaseId?.startsWith('unit-wide-spine-evo-')) {
@@ -3491,6 +3521,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-wide-stepb-drain',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -3689,7 +3720,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // (b) Leaf 2's passing work and evolved spine both persisted durably to unit-wip
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-stepb-drain' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-stepb-drain' });
     try {
       const planHash = ledger.getRunMeta()!.planHash;
       const wip = await gitRepo.loadUnitWip('wide', { generation: 0, planHash });
@@ -3833,6 +3864,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     // Run 1: saves WIP checkpoint with spine + leaf a, then crashes before leaf b
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-health-obs',
       logger,
       backend: new MockAdapter(),
@@ -3844,6 +3876,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // Run 2 (resume): verifyAndRepairWipUnit hits initial wip-health-build:wide failure, then resolver fails round 1 and fixes round 2
     failOnB = false;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-health-obs',
       logger,
       backend: new MockAdapter(),
@@ -3869,7 +3902,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(warnMessages.some((m) => m.includes('resolver_round1_repair'))).toBe(true);
   });
 
-  it('chunks Unit-Gate audit resolution into <= 8-finding batches, records failed recheckDet to RunLedger, and repairs deterministic errors without discarding semantic fixes', async () => {
+  it.concurrent('chunks Unit-Gate audit resolution into <= 8-finding batches, records failed recheckDet to RunLedger, and repairs deterministic errors without discarding semantic fixes', async () => {
     const root = await makeTempDir('unit-gate-chunk-and-repair');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -3895,6 +3928,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let resolverCalls = 0;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-unit-chunk-repair',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -4024,7 +4058,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('rejects Step B unmerged-leaf self-reference apiChangeRequest at $0, injects sourceSpans into task-audit, and freezes frozenTaskAuditQueue once', async () => {
+  it.concurrent('rejects Step B unmerged-leaf self-reference apiChangeRequest at $0, injects sourceSpans into task-audit, and freezes frozenTaskAuditQueue once', async () => {
     const root = await makeTempDir('stepb-selfref-and-freeze-f0');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -4054,6 +4088,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let secondAuditPromptSawOriginalF0Only = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-selfref-freeze-f0',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -4163,7 +4198,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(secondAuditPromptSawOriginalF0Only).toBe(true);
   });
 
-  it('executes mid-sized disjoint parallel units concurrently in Zero-Spine Parallel Leaf Mode without Step A or Step C LLM calls when deterministic integration passes', async () => {
+  it.concurrent('executes mid-sized disjoint parallel units concurrently in Zero-Spine Parallel Leaf Mode without Step A or Step C LLM calls when deterministic integration passes', async () => {
     const root = await makeTempDir('zero-spine-parallel');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -4193,6 +4228,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const barrier = new Promise<void>((r) => { releaseBarrier = r; });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-zero-spine-demo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -4240,7 +4276,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(seenTaskIds).toHaveLength(3);
   });
 
-  it('injects live upstream Layer 2 API signatures, runs Single-Pass Seam Audit on unchanged task-audited non-L0 files, and coalesces concurrent Step B spine evolutions', async () => {
+  it.concurrent('injects live upstream Layer 2 API signatures, runs Single-Pass Seam Audit on unchanged task-audited non-L0 files, and coalesces concurrent Step B spine evolutions', async () => {
     const root = await makeTempDir('single-pass-seam-and-coalesce');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -4279,6 +4315,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const bothReady = new Promise<void>((r) => { releaseBoth = r; });
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-seam-coalesce',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -4395,7 +4432,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(spineEvoResolverCalls).toBeLessThanOrEqual(2);
   });
 
-  it('runs scoped task-lint with relaxed dead_code on Step A/B, defers Step B task-lint on pre-existing sibling lint debt, and allows legitimate leaf spine requests mentioning the leaf in reason', async () => {
+  it.concurrent('runs scoped task-lint with relaxed dead_code on Step A/B, defers Step B task-lint on pre-existing sibling lint debt, and allows legitimate leaf spine requests mentioning the leaf in reason', async () => {
     const root = await makeTempDir('task-lint-and-selfref-prose');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -4432,6 +4469,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let leafACalls = 0;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-task-lint-probe',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -4525,7 +4563,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(seenClippyCommands.some((c) => c.includes('-p wide') && !c.includes('-A dead_code'))).toBe(true);
   });
 
-  it('preserves partial semantic resolver edits across Phase 3A deterministic gate rounds and persists improved tree to unit-wip across resume', async () => {
+  it.concurrent('preserves partial semantic resolver edits across Phase 3A deterministic gate rounds and persists improved tree to unit-wip across resume', async () => {
     const root = await makeTempDir('phase3a-partial-resolver');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -4560,6 +4598,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let run1LintSawPartialFix = false;
     let run1ResolverCalls = 0;
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-phase3a-partial',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -4629,6 +4668,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let run2UnitStatusDuringGateInProgressJson: string | undefined;
     let run2UnitStatusDuringGateInLedger: string | undefined;
     const rt2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-phase3a-partial',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -4681,7 +4721,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(resumed.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
   });
 
-  it('scopes Round-2+ multi-shard Unit-Gate re-audits to still-unresolved activeFindings and resolverChangedFiles rather than all Sweep-1 frozenQueue shards', async () => {
+  it.concurrent('scopes Round-2+ multi-shard Unit-Gate re-audits to still-unresolved activeFindings and resolverChangedFiles rather than all Sweep-1 frozenQueue shards', async () => {
     const root = await makeTempDir('reaudit-shard-scoping');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -4706,6 +4746,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let round2PromptSeen = '';
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-reaudit-shard-scoping',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -4841,7 +4882,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(round2PromptSeen).not.toContain('parity:s1:bug');
   });
 
-  it('pulls in resolver-touched clean shard on Round-2 re-audit and preserves only activeFindings on shard crash', async () => {
+  it.concurrent('pulls in resolver-touched clean shard on Round-2 re-audit and preserves only activeFindings on shard crash', async () => {
     const root = await makeTempDir('reaudit-shard-crash-and-touched-clean');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -5008,6 +5049,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     };
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-reaudit-shard-crash-and-touched-clean',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -5029,7 +5071,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(cert?.openAuditDebt?.map((f) => f.id)).toEqual(['parity:s3:bug']);
   });
 
-  it('retries only failed non-code Sweep-1 shards, excludes audit-error from code resolver, and checkpoints landed Phase 3B audit chunks to unit-wip', async () => {
+  it.concurrent('retries only failed non-code Sweep-1 shards, excludes audit-error from code resolver, and checkpoints landed Phase 3B audit chunks to unit-wip', async () => {
     const root = await makeTempDir('stage3-partial-shard-retry-and-wip');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -5347,6 +5389,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       opts.onExec,
     );
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId,
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -5355,7 +5398,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     return rt.run({ until: `unit:${unitId}` });
   }
 
-  it('pre-wires Wide-Unit Step B leaf worktrees before implementer launch, strips untouched transient wiring, and still rejects unauthorized unowned edits', async () => {
+  it.concurrent('pre-wires Wide-Unit Step B leaf worktrees before implementer launch, strips untouched transient wiring, and still rejects unauthorized unowned edits', async () => {
     let planAttempt = 0;
     let planSawPrewiredLibAndSubMod = false;
     let planSawPrewiringPolicyPrompt = false;
@@ -5388,7 +5431,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           return implDone(req.taskId, ['crates/gc/src/lib.rs'], 'spine');
         }
         if (req.taskId === 'integrate:gc') {
-          const wipRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId });
+          const wipRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId });
           const wipCommit =
             (await wipRepo.getRef(wipRepo.unitWipRef('gc', 1)))
             ?? (await wipRepo.getRef(wipRepo.unitWipRef('gc', 0)));
@@ -5439,7 +5482,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(wipLibStayedCleanAfterLeafMerge).toBe(true);
   });
 
-  it('grants bounded non-semantic retries for zero-progress schema failures without consuming semantic task attempts', async () => {
+  it.concurrent('grants bounded non-semantic retries for zero-progress schema failures without consuming semantic task attempts', async () => {
     let leafACalls = 0;
     const leafASeenAttempts: number[] = [];
     let leafA4SawBuildDiag = false;
@@ -5500,7 +5543,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(leafA4SawBuildDiag).toBe(true);
   });
 
-  it('probes serial and leaf-scoped parallel task-test execution to defer Step B cross-module races to Step C while rejecting intra-leaf, Step C, and deterministic failures', async () => {
+  it.concurrent('probes serial and leaf-scoped parallel task-test execution to defer Step B cross-module races to Step C while rejecting intra-leaf, Step C, and deterministic failures', async () => {
     let leafACalls = 0;
     let leafBCalls = 0;
     let leafCCalls = 0;
@@ -5603,7 +5646,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- b::'))).toBe(true);
   });
 
-  it('composes Step B cross-module task-test deferral with base task-lint deferral while rejecting leaf-introduced lint errors', async () => {
+  it.concurrent('composes Step B cross-module task-test deferral with base task-lint deferral while rejecting leaf-introduced lint errors', async () => {
     let leafACalls = 0;
     let leafBCalls = 0;
     let leafBSawOwnLintError = false;
@@ -5675,13 +5718,13 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(leafBSawOwnLintError).toBe(true);
   });
 
-  it('loads pre-PR-421 unit-wip commits without parallelTestRaceNotes cleanly on resume', async () => {
+  it.concurrent('loads pre-PR-421 unit-wip commits without parallelTestRaceNotes cleanly on resume', async () => {
     const root = await makeTempDir('wip-resume-backcompat');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     await writeTargetFile(targetDir, 'README.md', 'init\n');
 
-    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-backcompat' });
+    const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-backcompat' });
     const init = await repo.initIntegration({ planHash: 'plan-abc' });
     const saved = await repo.saveUnitWip({
       state: {
@@ -5708,7 +5751,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(loaded?.state.parallelTestRaceNotes).toBeUndefined();
   });
 
-  it('ApiEvolutionBudget scales ceiling by fan-in, preserves exact targetUnit case & internal whitespace, isolates per-caller stalls, and enforces shared unit ceiling', async () => {
+  it.concurrent('ApiEvolutionBudget scales ceiling by fan-in, preserves exact targetUnit case & internal whitespace, isolates per-caller stalls, and enforces shared unit ceiling', async () => {
     const {
       ApiEvolutionBudget,
       computeUnitApiEvolutionCeiling,
@@ -5760,7 +5803,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(limited.reason).toContain('API evolution limit reached');
   });
 
-  it('allows >3 distinct Unit Gate API evolutions across upstream units, surfaces constraints on duplicate/stall, injects integrator/boundary guidance, runs unitBoundaryCheck, and blocks structural audit debt', async () => {
+  it.concurrent('allows >3 distinct Unit Gate API evolutions across upstream units, surfaces constraints on duplicate/stall, injects integrator/boundary guidance, runs unitBoundaryCheck, and blocks structural audit debt', async () => {
     const root = await makeTempDir('part1-unit-gate-evo-and-structural');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -5811,6 +5854,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const boundaryCheckCommands: Array<{ cmd: string; unitId?: string; unitPkg?: string; unitPath?: string }> = [];
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-part1-evo',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -6030,6 +6074,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const rtB = new AamfRuntime(specB, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-structural-block',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDirB, [{ path: 'src/capi.c', symbol: 'capi_open' }]),
@@ -6087,7 +6132,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('preserves compiling resolver edits across accepted/rejected apiChangeRequest, enforces shared per-unit ceiling, and delivers constraints via immediate bounded retry on final audit round', async () => {
+  it.concurrent('preserves compiling resolver edits across accepted/rejected apiChangeRequest, enforces shared per-unit ceiling, and delivers constraints via immediate bounded retry on final audit round', async () => {
     // Case A: maxApiEvolutionsPerUnit=2 shared across implementer (1) + Unit Gate audit resolver (1);
     // - Audit resolver call 1 writes compiling partial edit + accepted apiChangeRequest -> rebased & preserved!
     // - Audit resolver call 2 writes compiling final edit + rejected (limit=2) apiChangeRequest -> preserved & landed!
@@ -6130,6 +6175,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       const upstreamEvos: string[] = [];
 
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-preserve-edits',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -6233,7 +6279,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       expect(upstreamEvos).toEqual(['core_v1', 'core_v2']);
       expect(sawPreservedPartialAfterRebase).toBe(true);
       expect(appResolverCalls).toBe(2);
-      const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-preserve-edits' });
+      const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-preserve-edits' });
       const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
       const tipEntries = await gitRepo.readTreeEntries(tipTree);
       const finalApp = await gitRepo.readBlob(tipEntries.get('crates/app/src/app.rs')!.oid);
@@ -6280,6 +6326,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       let sawConstraintOnFinalRoundRetry = false;
 
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-final-round-retry',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, [
@@ -6364,7 +6411,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('bounds Stage 3 task admission and activeWorkers globally to agents.concurrency across concurrent wide units', async () => {
+  it.concurrent('bounds Stage 3 task admission and activeWorkers globally to agents.concurrency across concurrent wide units', async () => {
     const root = await makeTempDir('stage3-global-worker-limit');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -6408,6 +6455,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let inFlightImpls = 0;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-global-limit',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -6580,6 +6628,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-cross-unit-prio',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -6676,7 +6725,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('launches intra-unit Step B chain head ahead of alphabetically-earlier isolated leaves', async () => {
+  it.concurrent('launches intra-unit Step B chain head ahead of alphabetically-earlier isolated leaves', async () => {
     const root = await makeTempDir('stage3-stepb-intra-priority');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -6716,6 +6765,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     const stepBOrder: string[] = [];
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-stepb-intra-prio',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -6848,12 +6898,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       notifyQueuedEnteredPool = r;
     });
 
-    const origAcquire = Object.getOwnPropertyDescriptor(WorktreePool.prototype, 'acquire')!
-      .value as WorktreePool['acquire'];
-    const acquireSpy = vi.spyOn(WorktreePool.prototype, 'acquire').mockImplementation(async function (
-      this: WorktreePool,
+    const origAcquire = Object.getOwnPropertyDescriptor(FakeWorktreePool.prototype, 'acquire')!
+      .value as FakeWorktreePool['acquire'];
+    const acquireSpy = vi.spyOn(FakeWorktreePool.prototype, 'acquire').mockImplementation(async function (
+      this: FakeWorktreePool,
       commitOid: string,
-      opts?: Parameters<WorktreePool['acquire']>[1],
+      opts?: Parameters<FakeWorktreePool['acquire']>[1],
     ) {
       const lease = await origAcquire.call(this, commitOid, opts);
       const id = opts?.leaseId ?? '';
@@ -6930,6 +6980,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-worktree-lifecycle',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -7001,7 +7052,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it('does not deadlock at concurrency=1 when a Step B leaf triggers evolveLocalSpine and rebaseUnitStepB repair', async () => {
+  it.concurrent('does not deadlock at concurrency=1 when a Step B leaf triggers evolveLocalSpine and rebaseUnitStepB repair', async () => {
     const root = await makeTempDir('stage3-concurrency1-no-deadlock');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -7044,6 +7095,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let failNextWipHealthOnce = false;
 
     const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-c1-no-deadlock',
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -7224,6 +7276,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // Run 1: certify `core`, then stop before `high` and `resumed` finish so we can seed a durable
     // `loadedWip` for `resumed` at `forkCommit = core@v1` with `integrateDone: true` (`needsResumeHealth = false`).
     const rt1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-wip-queued-evo-pin',
       backend: new MockAdapter(),
       sourceIndexService,
@@ -7264,7 +7317,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     await expect(rt1.run({ until: 'verified' })).rejects.toThrow(/pause after core/);
 
     // Seed durable WIP for `resumed` with all tasks completed and `integrateDone: true` at `core@v1` tip
-    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-queued-evo-pin' });
+    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-queued-evo-pin' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
       const planHash = ledger.getRunMeta()!.planHash;
@@ -7354,12 +7407,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const origUpdateUnitRef = Object.getOwnPropertyDescriptor(
-      GitWorkspaceRepo.prototype,
+      FakeGitWorkspaceRepo.prototype,
       'updateUnitRef',
-    )!.value as GitWorkspaceRepo['updateUnitRef'];
+    )!.value as FakeGitWorkspaceRepo['updateUnitRef'];
     const updateRefSpy = vi
-      .spyOn(GitWorkspaceRepo.prototype, 'updateUnitRef')
-      .mockImplementation(async function (this: GitWorkspaceRepo, unitId, commitOid, version) {
+      .spyOn(FakeGitWorkspaceRepo.prototype, 'updateUnitRef')
+      .mockImplementation(async function (this: FakeGitWorkspaceRepo, unitId, commitOid, version) {
         await origUpdateUnitRef.call(this, unitId, commitOid, version);
         if (unitId === 'core' && version >= 2) {
           coreV2Published = true;
@@ -7383,6 +7436,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt2 = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-wip-queued-evo-pin',
         backend: new MockAdapter(),
         sourceIndexService,
@@ -7608,6 +7662,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-stepb-fatal-evict',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -7799,12 +7854,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
     let firstWideLeafSeen = false;
 
-    const origWorktreeAcquire = Object.getOwnPropertyDescriptor(WorktreePool.prototype, 'acquire')!
-      .value as WorktreePool['acquire'];
-    const worktreeSpy = vi.spyOn(WorktreePool.prototype, 'acquire').mockImplementation(async function (
-      this: WorktreePool,
+    const origWorktreeAcquire = Object.getOwnPropertyDescriptor(FakeWorktreePool.prototype, 'acquire')!
+      .value as FakeWorktreePool['acquire'];
+    const worktreeSpy = vi.spyOn(FakeWorktreePool.prototype, 'acquire').mockImplementation(async function (
+      this: FakeWorktreePool,
       commitOid: string,
-      opts?: Parameters<WorktreePool['acquire']>[1],
+      opts?: Parameters<FakeWorktreePool['acquire']>[1],
     ) {
       const lease = await origWorktreeAcquire.call(this, commitOid, opts);
       const id = opts?.leaseId ?? '';
@@ -7842,6 +7897,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-unbounded-admission',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, files),
@@ -8003,24 +8059,24 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const origUpdateUnitRef = Object.getOwnPropertyDescriptor(
-      GitWorkspaceRepo.prototype,
+      FakeGitWorkspaceRepo.prototype,
       'updateUnitRef',
-    )!.value as GitWorkspaceRepo['updateUnitRef'];
+    )!.value as FakeGitWorkspaceRepo['updateUnitRef'];
     const updateRefSpy = vi
-      .spyOn(GitWorkspaceRepo.prototype, 'updateUnitRef')
-      .mockImplementation(async function (this: GitWorkspaceRepo, unitId, commitOid, version) {
+      .spyOn(FakeGitWorkspaceRepo.prototype, 'updateUnitRef')
+      .mockImplementation(async function (this: FakeGitWorkspaceRepo, unitId, commitOid, version) {
         await origUpdateUnitRef.call(this, unitId, commitOid, version);
         if (unitId === 'dep_a' && version >= 2) depAV2Commit = commitOid;
         if (unitId === 'dep_b' && version >= 2) depBV2Commit = commitOid;
       });
 
     const origGetCommitTree = Object.getOwnPropertyDescriptor(
-      GitWorkspaceRepo.prototype,
+      FakeGitWorkspaceRepo.prototype,
       'getCommitTree',
-    )!.value as GitWorkspaceRepo['getCommitTree'];
+    )!.value as FakeGitWorkspaceRepo['getCommitTree'];
     const getCommitTreeSpy = vi
-      .spyOn(GitWorkspaceRepo.prototype, 'getCommitTree')
-      .mockImplementation(async function (this: GitWorkspaceRepo, commitOid: string) {
+      .spyOn(FakeGitWorkspaceRepo.prototype, 'getCommitTree')
+      .mockImplementation(async function (this: FakeGitWorkspaceRepo, commitOid: string) {
         // Pause `w1`'s `rebaseUnitStepB` RIGHT AFTER reading `liveTip = depAV2Commit` and BEFORE
         // calling `localQueue.rebaseOntoFreshTip`. Without `stepBRebaseChain`, `w2` would race
         // ahead, rebase onto `depBV2Commit`, and then `w1` would regress `forkCommit` back to `depAV2Commit`.
@@ -8071,6 +8127,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     try {
       const rt = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         runId: 'run-stepb-rebase-monotonic',
         backend: new MockAdapter(),
         sourceIndexService: createFakeSourceIndex(sourceDir, files),

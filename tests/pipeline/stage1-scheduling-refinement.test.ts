@@ -6,8 +6,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { findStronglyConnectedComponents } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -33,9 +34,11 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 import { AamfRuntime, type SchedulingRefinementRecord } from '../../src/pipeline/index.js';
+import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'stage1-refinement');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage1-refinement');
 const createdDirs: string[] = [];
+const fakeWs = createKeyedFakeWorkspace();
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -382,13 +385,14 @@ function buildSplittableBottleneckFixture() {
   return { files, edges, baseFiles, coreFiles, famAFiles, famBFiles, appFiles, unsplitArchOutput, splitArchOutput };
 }
 
-afterEach(async () => {
+afterAll(async () => {
+  fakeWs.clear();
   while (createdDirs.length > 0) {
     await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
-describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks propagation', () => {
+describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks propagation', () => {
   it('skips scheduling refinement with zero extra architect calls for small repos, concurrency=1, giant single-file dominance, unsplittable monoliths, and missing line metrics', async () => {
     // (a) Small repo (4 files)
     {
@@ -403,6 +407,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       await mkdir(spec.source.path, { recursive: true });
       let archCalls = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         sourceIndexService: createInMemorySourceIndex(
@@ -451,6 +456,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       await mkdir(spec.source.path, { recursive: true });
       let archCalls = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
@@ -486,6 +492,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       await mkdir(spec.source.path, { recursive: true });
       let archCalls = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         sourceIndexService: createInMemorySourceIndex(spec.source.path, dominatedFiles, fx.edges),
@@ -521,6 +528,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       await mkdir(spec.source.path, { recursive: true });
       let archCalls = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, denseEdges),
@@ -551,6 +559,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       await mkdir(spec.source.path, { recursive: true });
       let archCalls = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         sourceIndexService: createInMemorySourceIndex(spec.source.path, missingLineFiles, fx.edges),
@@ -580,6 +589,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
 
     const architectPrompts: string[] = [];
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
       enableTargetIndex: false,
       sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
@@ -685,6 +695,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       await mkdir(spec.source.path, { recursive: true });
       let callCount = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         maxTransportRetries: 0,
@@ -716,6 +727,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
       const ac = new AbortController();
       let callCount = 0;
       const runtime = new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
         backend: new MockAdapter(),
         enableTargetIndex: false,
         maxTransportRetries: 0,
@@ -783,6 +795,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
 
     const capturedPrompts: string[] = [];
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
       enableTargetIndex: false,
       sourceIndexService: createInMemorySourceIndex(spec.source.path, allFiles, fx.edges),
@@ -928,6 +941,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
 
     // Run through Stage 2 + unit:alpha first, then RESUME to run unit:beta via hydratePersistedState!
     const runtime1 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
       enableTargetIndex: false,
       sourceIndexService: srcIdx,
@@ -961,6 +975,7 @@ describe('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks
 
     // 4. Fresh runtime instance resumes -> hydrates state from disk -> executes & certifies `beta`
     const runtime2 = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
       enableTargetIndex: false,
       sourceIndexService: srcIdx,

@@ -21,6 +21,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -41,7 +42,7 @@ import {
 } from '../../src/spec/index.js';
 import { SandboxService } from '../../src/workspace/index.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'workspace-tests', 'confinement-matrix');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'confinement-matrix');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {
