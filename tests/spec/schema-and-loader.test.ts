@@ -82,6 +82,10 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       maxFinalRetries: 3,
       maxStage4Rounds: 15,
       stage4ParallelWidth: 3,
+      stage4MaxAuditConvergenceRounds: 8,
+      stage4MaxAttemptsPerFinding: 4,
+      stage4MaxConsecutiveZeroEditRounds: 2,
+      stage4MaxSameFailureRounds: 4,
       offlineVerify: false,
       commandTimeoutMs: 300_000,
     });
@@ -379,6 +383,14 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       { ...minimalConfig, verification: { maxStage4Rounds: 51 } },
       { ...minimalConfig, verification: { stage4ParallelWidth: 0 } },
       { ...minimalConfig, verification: { stage4ParallelWidth: 9 } },
+      { ...minimalConfig, verification: { stage4MaxAuditConvergenceRounds: 0 } },
+      { ...minimalConfig, verification: { stage4MaxAuditConvergenceRounds: 31 } },
+      { ...minimalConfig, verification: { stage4MaxAttemptsPerFinding: 0 } },
+      { ...minimalConfig, verification: { stage4MaxAttemptsPerFinding: 21 } },
+      { ...minimalConfig, verification: { stage4MaxConsecutiveZeroEditRounds: 0 } },
+      { ...minimalConfig, verification: { stage4MaxConsecutiveZeroEditRounds: 11 } },
+      { ...minimalConfig, verification: { stage4MaxSameFailureRounds: 0 } },
+      { ...minimalConfig, verification: { stage4MaxSameFailureRounds: 21 } },
       { ...minimalConfig, verification: { maxApiEvolutionsPerUnit: 0 } },
       { ...minimalConfig, agents: { concurrency: 0 } },
       { ...minimalConfig, agents: { tokenBudget: 0 } },
@@ -397,10 +409,22 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         ...minimalConfig.target,
         commands: { unitBoundaryCheck: 'python3 check_exports.py --unit {unit}' },
       },
-      verification: { maxStage4Rounds: 20, stage4ParallelWidth: 5, maxApiEvolutionsPerUnit: 12 },
+      verification: {
+        maxStage4Rounds: 20,
+        stage4ParallelWidth: 5,
+        stage4MaxAuditConvergenceRounds: 10,
+        stage4MaxAttemptsPerFinding: 5,
+        stage4MaxConsecutiveZeroEditRounds: 3,
+        stage4MaxSameFailureRounds: 6,
+        maxApiEvolutionsPerUnit: 12,
+      },
     }, workDir);
     expect(customVerification.verification.maxStage4Rounds).toBe(20);
     expect(customVerification.verification.stage4ParallelWidth).toBe(5);
+    expect(customVerification.verification.stage4MaxAuditConvergenceRounds).toBe(10);
+    expect(customVerification.verification.stage4MaxAttemptsPerFinding).toBe(5);
+    expect(customVerification.verification.stage4MaxConsecutiveZeroEditRounds).toBe(3);
+    expect(customVerification.verification.stage4MaxSameFailureRounds).toBe(6);
     expect(customVerification.verification.maxApiEvolutionsPerUnit).toBe(12);
     expect(customVerification.target.commands.unitBoundaryCheck).toBe(
       'python3 check_exports.py --unit {unit}',

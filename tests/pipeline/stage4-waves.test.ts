@@ -41,9 +41,9 @@ import {
   isPureTimeoutOracleFailure,
   normalizeRepoRelativePath,
   partitionStage4FailureClusters,
-  reconcileStage4PendingHandoff,
+  reconcileStage4FindingQueue,
   resolveClusterPathBoundaries,
-  validateOwnershipBlockedFindings,
+  validateStage4ResolverDispositions,
 } from '../../src/pipeline/index.js';
 import { buildDiagnosticPack } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
@@ -2660,18 +2660,20 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         if (resolverAttemptCount === 1) {
           const seedLedger = new RunLedger(join(stateDir, 'run.db'));
           try {
-            seedLedger.saveStage4PendingHandoff(0, {
+            seedLedger.upsertStage4Finding(0, {
               scopeLabel: 'final-e2e-tester',
+              findingId: 'e2e-blocked',
+              gateName: 'final-e2e-tester-test',
+              finding: { id: 'e2e-blocked', severity: 'critical', category: 'test', message: 'e2e blocked' },
+              status: 'rerouted',
+              repairPaths: ['crates/u1/src/impl_u1.rs'],
+              attemptCount: 0,
+              rerouteCount: 1,
+              disputeCount: 0,
+              lastBlockedReason: 'ownership',
+              lastClusterLabel: 'e2e',
+              forceSerial: true,
               sourceRound: 1,
-              baseTreeOid: 'a'.repeat(40),
-              blockedFindings: [
-                {
-                  findingId: 'e2e-blocked',
-                  clusterId: 'cluster-1',
-                  clusterLabel: 'e2e',
-                  requiredPaths: ['crates/u1/src/impl_u1.rs'],
-                },
-              ],
             });
           } finally {
             seedLedger.close();
@@ -2731,7 +2733,8 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       expect(tipTree).toBe(verifiedSp!.treeOid);
       const entries = await gitRepo.readTreeEntries(tipTree);
       expect(entries.has('tests/e2e.rs')).toBe(false);
-      expect(ledgerCheck.loadStage4PendingHandoff(0, 'final-e2e-tester')).toBeUndefined();
+      expect(ledgerCheck.listStage4Findings(0, 'final-e2e-tester')).toEqual([]);
+      expect(ledgerCheck.listStage4AuditShards(0, 'final-e2e-tester')).toEqual([]);
     } finally {
       ledgerCheck.close();
     }
@@ -3958,9 +3961,9 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(overlapPartition.clusters).toEqual([]);
     expect(overlapPartition.fallbackReason).toBe('overlapping-repair-footprints');
 
-    // 4. validateOwnershipBlockedFindings enforces assignment membership, repo-relative paths, and external ownership
+    // 4. validateStage4ResolverDispositions enforces assignment membership, repo-relative paths, external ownership, and tracks non-ownership blockers
     const exprFindingId = compilerFiltered[0]!.id;
-    const validation = validateOwnershipBlockedFindings({
+    const validation = validateStage4ResolverDispositions({
       output: {
         blockedFindings: [
           {
@@ -3988,55 +3991,78 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             findingId: compilerFiltered[1]!.id,
             reason: 'external-dependency',
             requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+            note: 'missing external symbol',
           },
         ],
+        disputedFindings: [],
       },
       cluster: pureCompiler,
-      clusterFindings: compilerFiltered,
+      assignedFindings: compilerFiltered,
       boundaries: pureBoundaries.get(pureCompiler.clusterIndex)!,
     });
-    expect(validation.accepted).toHaveLength(1);
-    expect(validation.accepted[0]).toMatchObject({
+    expect(validation.blockedFindings).toHaveLength(2);
+    expect(validation.blockedFindings.find((b) => b.reason === 'ownership')).toMatchObject({
       findingId: exprFindingId,
       gateName: 'verified-cross-unit-audit',
       clusterLabel: 'compiler',
       requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
       note: 'needs live host override',
     });
+    expect(validation.blockedFindings.find((b) => b.reason === 'external-dependency')).toMatchObject({
+      findingId: compilerFiltered[1]!.id,
+      reason: 'external-dependency',
+      note: 'missing external symbol',
+    });
     expect(validation.rejectedReasons).toHaveLength(3);
 
-    // 5. reconcileStage4PendingHandoff clears only empirically verified fixes and defers unevaluated gates
-    const handoff = {
+    // 5. reconcileStage4FindingQueue clears only empirically verified fixes and defers unevaluated gates
+    const seededRecords = [
+      {
+        scopeLabel: 'verified',
+        generation: 0,
+        findingId: 'unwired:pragma:busy',
+        rawFindingId: 'unwired:pragma:busy',
+        gateName: 'verified-cross-unit-audit',
+        subject: 'crates/compiler/src/pragma.rs:506',
+        finding: pureRouteGate.findings[0]!,
+        status: 'rerouted' as const,
+        repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+        attemptCount: 0,
+        rerouteCount: 1,
+        disputeCount: 0,
+        lastBlockedReason: 'ownership' as const,
+        lastClusterLabel: 'compiler',
+        forceSerial: false,
+        sourceRound: 51,
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        scopeLabel: 'verified',
+        generation: 0,
+        findingId: 'unwired:pragma:threads',
+        rawFindingId: 'unwired:pragma:threads',
+        gateName: 'verified-cross-unit-audit',
+        subject: 'crates/compiler/src/pragma.rs:526',
+        finding: pureRouteGate.findings[1]!,
+        status: 'rerouted' as const,
+        repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+        attemptCount: 0,
+        rerouteCount: 1,
+        disputeCount: 0,
+        lastBlockedReason: 'ownership' as const,
+        lastClusterLabel: 'compiler',
+        forceSerial: false,
+        sourceRound: 51,
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    // When audit gate did not run (e.g., oracle failed earlier), both audit findings remain deferred (NOT cleared)
+    const deferredRecon = reconcileStage4FindingQueue({
       scopeLabel: 'verified',
       generation: 0,
-      sourceRound: 51,
-      baseTreeOid: 'b'.repeat(40),
-      blockedFindings: [
-        {
-          findingId: purePack.findings[0]!.id,
-          rawFindingId: 'unwired:pragma:busy',
-          gateName: 'verified-cross-unit-audit',
-          subject: 'crates/compiler/src/pragma.rs:506',
-          clusterId: 'cluster-2',
-          clusterLabel: 'compiler',
-          requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
-        },
-        {
-          findingId: purePack.findings[1]!.id,
-          rawFindingId: 'unwired:pragma:threads',
-          gateName: 'verified-cross-unit-audit',
-          subject: 'crates/compiler/src/pragma.rs:526',
-          clusterId: 'cluster-2',
-          clusterLabel: 'compiler',
-          requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
-        },
-      ],
-      updatedAt: new Date().toISOString(),
-    };
-    // When audit gate did not run (e.g., oracle failed earlier), both findings remain deferred (NOT cleared)
-    const deferredRecon = reconcileStage4PendingHandoff(
-      handoff,
-      [
+      round: 52,
+      existingRecords: seededRecords,
+      roundResults: [
         {
           gateName: 'oracle-verify',
           tier: 3,
@@ -4047,24 +4073,32 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         },
       ],
       units,
-    );
-    expect(deferredRecon.activeInCurrentRound).toHaveLength(0);
-    expect(deferredRecon.deferredUntilGateRuns).toHaveLength(2);
-    expect(deferredRecon.cleared).toHaveLength(0);
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(deferredRecon.clearedRecords).toHaveLength(0);
+    expect(
+      deferredRecon.records.filter((r) => r.gateName === 'verified-cross-unit-audit' && r.status === 'rerouted'),
+    ).toHaveLength(2);
 
     // When audit gate ran and only 1 finding remains, the fixed finding is empirically cleared
-    const partialRecon = reconcileStage4PendingHandoff(
-      handoff,
-      [
+    const partialRecon = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 52,
+      existingRecords: seededRecords,
+      roundResults: [
         {
           ...pureRouteGate,
           findings: [pureRouteGate.findings[0]!],
         },
       ],
       units,
-    );
-    expect(partialRecon.activeInCurrentRound.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:busy']);
-    expect(partialRecon.cleared.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:threads']);
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(partialRecon.activeRecords.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:busy']);
+    expect(partialRecon.clearedRecords.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:threads']);
   });
 
   it('schedules a guaranteed serial follow-up on the merged tree when one wave worker succeeds and another reports ownership-blocked findings (including partial edits)', async () => {
@@ -4292,10 +4326,10 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(serialSawEngineSiblingEdit).toBe(true);
     expect(serialPromptHadHandoffSection).toBe(true);
 
-    // Handoff must be cleared from run.db once verification passes
+    // Finding queue must be cleared from run.db once verification passes
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
-      expect(ledger.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
+      expect(ledger.listStage4Findings(0, 'verified')).toEqual([]);
       const waveMerge = ledger.listSpans({ stage: 4 }).find((s) => s.kind === 'stage4-wave-merge');
       expect(waveMerge?.meta?.['promotedCount']).toBe(2);
       expect(waveMerge?.meta?.['ownershipBlockedCount']).toBe(1);
@@ -4485,13 +4519,13 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       /Stage 4 cross-unit audit failed/,
     );
 
-    // Confirm pending handoff survived Session 1 durably in run.db
+    // Confirm rerouted ownership-blocked findings and audit shard state survived Session 1 durably in run.db
     const ledgerMid = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
-      const saved = ledgerMid.loadStage4PendingHandoff(0, 'verified');
-      expect(saved).toBeDefined();
-      expect(saved!.blockedFindings).toHaveLength(2);
-      expect(saved!.blockedFindings[0]?.requiredPaths).toEqual(['crates/engine/src/impl_engine.rs']);
+      const saved = ledgerMid.listStage4Findings(0, 'verified', { status: 'rerouted' });
+      expect(saved).toHaveLength(2);
+      expect(saved[0]?.repairPaths).toEqual(['crates/engine/src/impl_engine.rs']);
+      expect(ledgerMid.listStage4AuditShards(0, 'verified').some((s) => s.sweepsRun >= 2)).toBe(true);
     } finally {
       ledgerMid.close();
     }
@@ -4553,7 +4587,8 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     const ledgerEnd = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
-      expect(ledgerEnd.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
+      expect(ledgerEnd.listStage4Findings(0, 'verified')).toEqual([]);
+      expect(ledgerEnd.listStage4AuditShards(0, 'verified')).toEqual([]);
     } finally {
       ledgerEnd.close();
     }
@@ -4661,7 +4696,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(serialResolverCalls).toBe(0);
   });
 
-  it('handles edge cases in reconcileStage4PendingHandoff, effective footprint merging, and filterFindingsForCluster isolation', () => {
+  it('handles edge cases in reconcileStage4FindingQueue, effective footprint merging, and filterFindingsForCluster isolation', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'compiler', name: 'Compiler', targetPath: 'crates/compiler', sourceFiles: ['src/pragma.c'], dependsOn: [] },
       { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
@@ -4701,7 +4736,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       alphaCluster,
       oracleBounds.get(alphaCluster.clusterIndex)!.ownedPaths,
     );
-    const oracleBlocked = validateOwnershipBlockedFindings({
+    const oracleBlocked = validateStage4ResolverDispositions({
       output: {
         blockedFindings: [
           {
@@ -4710,15 +4745,16 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             requiredPaths: ['crates/engine/src/runtime.rs'],
           },
         ],
+        disputedFindings: [],
       },
       cluster: alphaCluster,
-      clusterFindings: alphaFiltered,
+      assignedFindings: alphaFiltered,
       boundaries: oracleBounds.get(alphaCluster.clusterIndex)!,
     });
-    expect(oracleBlocked.accepted).toHaveLength(1);
-    expect(oracleBlocked.accepted[0]?.rawFindingId).toBe('oracle-verify:verify-failed');
+    expect(oracleBlocked.blockedFindings).toHaveLength(1);
+    expect(oracleBlocked.blockedFindings[0]?.rawFindingId).toBe('oracle-verify:verify-failed');
 
-    // Sibling fixed beta1/beta2 so oracle message (and 12-char hash) changed on Round 2, yet rawFindingId keeps handoff active
+    // Sibling fixed beta1/beta2 so oracle message (and 12-char hash) changed on Round 2, yet rawFindingId keeps record active
     const oracleRound2: GateResult = {
       ...oracleRound1,
       findings: [
@@ -4733,72 +4769,140 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         stderr: ['  [TCL FAIL] alpha1.test: mismatch 1', '  [TCL FAIL] alpha2.test: mismatch 2'].join('\n'),
       },
     };
-    const oracleRecon = reconcileStage4PendingHandoff(
+    const oracleRecon = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 2,
+      existingRecords: [
+        {
+          scopeLabel: 'verified',
+          generation: 0,
+          findingId: 'oracle-verify:verify-failed',
+          rawFindingId: 'oracle-verify:verify-failed',
+          gateName: 'oracle-verify',
+          finding: oracleRound1.findings[0]!,
+          status: 'rerouted',
+          repairPaths: ['crates/engine/src/runtime.rs'],
+          attemptCount: 1,
+          rerouteCount: 1,
+          disputeCount: 0,
+          lastBlockedReason: 'ownership',
+          forceSerial: false,
+          sourceRound: 1,
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      roundResults: [oracleRound2],
+      units,
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(oracleRecon.activeRecords).toHaveLength(1);
+    expect(oracleRecon.activeRecords[0]?.repairPaths).toEqual(['crates/engine/src/runtime.rs']);
+    expect(oracleRecon.clearedRecords).toHaveLength(0);
+
+    // 2. open-audit-debt record: deferred when audit debt not evaluated, active when open, cleared when closed
+    const debtRecords = [
       {
         scopeLabel: 'verified',
         generation: 0,
+        findingId: 'routed-audit:compiler:1',
+        rawFindingId: 'routed-audit:compiler:1',
+        gateName: 'open-audit-debt',
+        subject: 'compiler:routed-audit:compiler:1',
+        finding: {
+          id: 'routed-audit:compiler:1',
+          severity: 'major' as const,
+          category: 'audit-debt',
+          message: 'unwired host',
+        },
+        status: 'rerouted' as const,
+        repairPaths: ['crates/engine/src/host.rs'],
+        attemptCount: 0,
+        rerouteCount: 1,
+        disputeCount: 0,
+        lastBlockedReason: 'ownership' as const,
+        forceSerial: false,
         sourceRound: 1,
-        baseTreeOid: 'a'.repeat(40),
-        blockedFindings: [...oracleBlocked.accepted],
         updatedAt: new Date().toISOString(),
       },
-      [oracleRound2],
-      units,
-    );
-    expect(oracleRecon.activeInCurrentRound).toHaveLength(1);
-    expect(oracleRecon.cleared).toHaveLength(0);
-
-    // 2. open-audit-debt handoff: deferred when audit debt not evaluated, active when open, cleared when closed
-    const debtHandoff = {
+    ];
+    const deferredDebt = reconcileStage4FindingQueue({
       scopeLabel: 'verified',
       generation: 0,
-      sourceRound: 1,
-      baseTreeOid: 'a'.repeat(40),
-      blockedFindings: [
-        {
-          findingId: 'routed-audit:compiler:1',
-          rawFindingId: 'routed-audit:compiler:1',
-          gateName: 'open-audit-debt',
-          subject: 'compiler:routed-audit:compiler:1',
-          clusterId: 'cluster-1',
-          clusterLabel: 'compiler',
-          requiredPaths: ['crates/engine/src/host.rs'],
-        },
-      ],
-      updatedAt: new Date().toISOString(),
-    };
-    expect(reconcileStage4PendingHandoff(debtHandoff, [oracleRound2], units, undefined).deferredUntilGateRuns).toHaveLength(1);
-    const activeDebt = reconcileStage4PendingHandoff(
-      debtHandoff,
-      [oracleRound2],
+      round: 2,
+      existingRecords: debtRecords,
+      roundResults: [oracleRound2],
       units,
-      [{ id: 'routed-audit:compiler:1', kind: 'audit-debt', subject: 'unwired host', unitId: 'compiler', status: 'open' }],
-    );
-    expect(activeDebt.activeInCurrentRound).toHaveLength(1);
-    expect(reconcileStage4PendingHandoff(debtHandoff, [oracleRound2], units, []).cleared).toHaveLength(1);
+      openAuditDebt: undefined,
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(deferredDebt.clearedRecords).toHaveLength(0);
+    expect(deferredDebt.records.find((r) => r.findingId === 'routed-audit:compiler:1')?.status).toBe('rerouted');
+
+    const activeDebt = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 2,
+      existingRecords: debtRecords,
+      roundResults: [oracleRound2],
+      units,
+      openAuditDebt: [
+        { id: 'routed-audit:compiler:1', kind: 'audit-debt', subject: 'unwired host', unitId: 'compiler', status: 'open' },
+      ],
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(activeDebt.activeRecords.some((r) => r.findingId === 'routed-audit:compiler:1')).toBe(true);
+
+    const clearedDebt = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 2,
+      existingRecords: debtRecords,
+      roundResults: [oracleRound2],
+      units,
+      openAuditDebt: [],
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(clearedDebt.clearedRecords.map((r) => r.findingId)).toEqual(['routed-audit:compiler:1']);
 
     // 3. Same-file/same-line collision & cross-gate collision do not falsely retain a fixed structured finding
-    const sameLineHandoff = {
+    const sameLineRecords = [
+      {
+        scopeLabel: 'verified',
+        generation: 0,
+        findingId: 'unwired:pragma:busy',
+        rawFindingId: 'unwired:pragma:busy',
+        gateName: 'verified-cross-unit-audit',
+        subject: 'crates/compiler/src/pragma.rs:506',
+        finding: {
+          id: 'unwired:pragma:busy',
+          severity: 'critical' as const,
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 506,
+          message: 'busy_timeout missing',
+        },
+        status: 'rerouted' as const,
+        repairPaths: ['crates/engine/src/catalog.rs'],
+        attemptCount: 0,
+        rerouteCount: 1,
+        disputeCount: 0,
+        lastBlockedReason: 'ownership' as const,
+        forceSerial: false,
+        sourceRound: 1,
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    const sameLineRecon = reconcileStage4FindingQueue({
       scopeLabel: 'verified',
       generation: 0,
-      sourceRound: 1,
-      baseTreeOid: 'a'.repeat(40),
-      blockedFindings: [
-        {
-          findingId: 'aaaaaaaaaaaa',
-          rawFindingId: 'unwired:pragma:busy',
-          gateName: 'verified-cross-unit-audit',
-          subject: 'crates/compiler/src/pragma.rs:506',
-          clusterId: 'cluster-1',
-          clusterLabel: 'compiler',
-          requiredPaths: ['crates/engine/src/catalog.rs'],
-        },
-      ],
-      updatedAt: new Date().toISOString(),
-    };
-    const sameLineRecon = reconcileStage4PendingHandoff(
-      sameLineHandoff,
-      [
+      round: 2,
+      existingRecords: sameLineRecords,
+      roundResults: [
         {
           gateName: 'verified-cross-unit-audit',
           tier: 3,
@@ -4835,30 +4939,36 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         },
       ],
       units,
-    );
-    expect(sameLineRecon.activeInCurrentRound).toHaveLength(0);
-    expect(sameLineRecon.cleared).toHaveLength(1);
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(sameLineRecon.clearedRecords.map((r) => r.findingId)).toEqual(['unwired:pragma:busy']);
 
     // 4. Raw-stream gate with empty findings[] clears fixed subject instead of falsely matching coarseGateMatch
-    const rawStreamRecon = reconcileStage4PendingHandoff(
-      {
-        scopeLabel: 'verified',
-        generation: 0,
-        sourceRound: 1,
-        baseTreeOid: 'a'.repeat(40),
-        blockedFindings: [
-          {
-            findingId: 'alpha1.test',
-            gateName: 'oracle-verify',
-            subject: 'alpha1.test',
-            clusterId: 'cluster-1',
-            clusterLabel: 'alpha',
-            requiredPaths: ['crates/engine/src/catalog.rs'],
-          },
-        ],
-        updatedAt: new Date().toISOString(),
-      },
-      [
+    const rawStreamRecon = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 2,
+      existingRecords: [
+        {
+          scopeLabel: 'verified',
+          generation: 0,
+          findingId: 'alpha1.test',
+          gateName: 'oracle-verify',
+          subject: 'alpha1.test',
+          finding: { id: 'alpha1.test', severity: 'critical', category: 'verification-failure', message: 'alpha1 failed' },
+          status: 'rerouted',
+          repairPaths: ['crates/engine/src/catalog.rs'],
+          attemptCount: 0,
+          rerouteCount: 1,
+          disputeCount: 0,
+          lastBlockedReason: 'ownership',
+          forceSerial: false,
+          sourceRound: 1,
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      roundResults: [
         {
           gateName: 'oracle-verify',
           tier: 3,
@@ -4870,14 +4980,19 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         },
       ],
       units,
-    );
-    expect(rawStreamRecon.cleared).toHaveLength(1);
-    expect(rawStreamRecon.activeInCurrentRound).toHaveLength(0);
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(rawStreamRecon.clearedRecords.map((r) => r.findingId)).toEqual(['alpha1.test']);
+    expect(rawStreamRecon.activeRecords).toHaveLength(0);
 
     // 5. Partial audit shard failure (auditorInvocationFailed=true) defers unseen findings instead of clearing them
-    const partialShardRecon = reconcileStage4PendingHandoff(
-      sameLineHandoff,
-      [
+    const partialShardRecon = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 2,
+      existingRecords: sameLineRecords,
+      roundResults: [
         {
           gateName: 'verified-cross-unit-audit',
           tier: 3,
@@ -4897,9 +5012,11 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         },
       ],
       units,
-    );
-    expect(partialShardRecon.deferredUntilGateRuns).toHaveLength(1);
-    expect(partialShardRecon.cleared).toHaveLength(0);
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 4,
+    });
+    expect(partialShardRecon.clearedRecords).toHaveLength(0);
+    expect(partialShardRecon.records.find((r) => r.findingId === 'unwired:pragma:busy')?.status).toBe('rerouted');
 
     // 6. Effective-footprint union-find merges mixed explicit repairPaths + plain filePath AND parent-dir repairPaths
     const mixedManifestPartition = partitionStage4FailureClusters({

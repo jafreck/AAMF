@@ -19,11 +19,9 @@ import { stripVTControlCharacters } from 'node:util';
 import { ReportGenerator } from '../observability/report.js';
 import { countStage4VerifiedRounds } from '../observability/stage4-progress.js';
 import type {
-  CompilationUnitSpec,
   GateResult,
   ObligationRecord,
-  Stage4OwnershipBlockedFinding,
-  Stage4PendingSerialHandoff,
+  Stage4FindingRecord,
   UnitCertificate,
 } from '../spec/contracts.js';
 import { resolveSourceAssetRole } from '../spec/schema.js';
@@ -41,20 +39,27 @@ import {
 import {
   createStage4CrossUnitAuditState,
   runShardedCrossUnitAudit,
+  snapshotStage4CrossUnitAuditState,
   type Stage4CrossUnitAuditState,
 } from './stage4-audit.js';
+import {
+  applyStage4DispositionsToQueue,
+  formatExhaustedStage4FindingsError,
+  formatOwnershipHandoffPromptSection,
+  formatStage4EscalationPromptSection,
+  reconcileStage4FindingQueue,
+} from './stage4-queue.js';
 import {
   areDeterministicGatesPassing,
   buildStage4DeterministicGateSteps,
   buildStage4FailureManifestJson,
   extractGateRawStreams,
-  extractStage4FailureItems,
   formatStage4FailureSummaryMarkdown,
   isPureTimeoutOracleFailure,
-  mergeOwnershipBlockedFindings,
   normalizeStage4DiagnosticText,
   partitionStage4FailureClusters,
   runStage4ParallelWave,
+  validateStage4ResolverDispositions,
 } from './stage4-waves.js';
 import {
   buildStage4WorkspaceUnitPrefix,
@@ -72,8 +77,6 @@ function resolveStage4CacheKey(ctx: PipelineContext): string {
   return ctx.cacheKey ?? 'stage4-verify';
 }
 
-const MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS = 2;
-const MAX_STAGE4_SAME_FAILURE_WITH_EDITS = 4;
 const MAX_INLINE_AUDIT_DEBT_ITEMS = 25;
 const MAX_INLINE_AUDIT_DEBT_CHARS = 4_000;
 
@@ -81,168 +84,6 @@ export interface Stage4FailureSignature {
   readonly failedGateCount: number;
   readonly totalUniqueFindings: number;
   readonly signature: string;
-}
-
-export interface ReconcileStage4PendingHandoffResult {
-  /** Blocked findings whose gate was evaluated and still reports them as failing. */
-  readonly activeInCurrentRound: readonly Stage4OwnershipBlockedFinding[];
-  /** Blocked findings whose gate was not evaluated in this round (retained durably). */
-  readonly deferredUntilGateRuns: readonly Stage4OwnershipBlockedFinding[];
-  /** Blocked findings empirically cleared by verification in this round. */
-  readonly cleared: readonly Stage4OwnershipBlockedFinding[];
-}
-
-/**
- * Reconcile a persisted Stage 4 ownership-blocked handoff against live
- * verification results so ONLY verification — never a worker's self-reported
- * resolution — clears pending cross-boundary repairs.
- */
-export function reconcileStage4PendingHandoff(
-  handoff: Stage4PendingSerialHandoff,
-  roundResults: readonly GateResult[],
-  units?: readonly CompilationUnitSpec[],
-  openAuditDebt?: readonly ObligationRecord[],
-): ReconcileStage4PendingHandoffResult {
-  const evaluatedGateNames = new Set(roundResults.map((r) => r.gateName));
-  const failedGatesByName = new Map(
-    roundResults.filter((r) => !r.passed).map((r) => [r.gateName, r]),
-  );
-
-  const activeFindingIdsByGate = new Map<string, Set<string>>();
-  const activeSubjectsByGate = new Map<string, Set<string>>();
-  const allActiveFindingIds = new Set<string>();
-  const allActiveSubjects = new Set<string>();
-
-  const addGateId = (gateName: string, id: string): void => {
-    let set = activeFindingIdsByGate.get(gateName);
-    if (!set) {
-      set = new Set<string>();
-      activeFindingIdsByGate.set(gateName, set);
-    }
-    set.add(id);
-    allActiveFindingIds.add(id);
-  };
-  const addGateSubject = (gateName: string, subject: string): void => {
-    let set = activeSubjectsByGate.get(gateName);
-    if (!set) {
-      set = new Set<string>();
-      activeSubjectsByGate.set(gateName, set);
-    }
-    set.add(subject);
-    allActiveSubjects.add(subject);
-  };
-
-  for (const gate of failedGatesByName.values()) {
-    if (gate.findings.length === 0) {
-      addGateId(gate.gateName, `${gate.gateName}:fallback`);
-    }
-    for (const f of gate.findings) {
-      addGateId(gate.gateName, f.id);
-      addGateId(
-        gate.gateName,
-        computeFindingId(
-          gate.gateName,
-          f.category,
-          f.filePath,
-          normalizeDiagnosticMessage(f.message),
-        ),
-      );
-    }
-  }
-
-  for (const item of extractStage4FailureItems(roundResults, units, openAuditDebt)) {
-    addGateSubject(item.gateName, item.subject);
-    if (item.findingId) addGateId(item.gateName, item.findingId);
-    if (item.diagnosticFindingId) addGateId(item.gateName, item.diagnosticFindingId);
-  }
-
-  const openDebtIds = new Set<string>();
-  if (openAuditDebt !== undefined) {
-    for (const ob of openAuditDebt) {
-      openDebtIds.add(ob.id);
-      if (ob.unitId) openDebtIds.add(`${ob.unitId}:${ob.id}`);
-    }
-  }
-
-  const activeInCurrentRound: Stage4OwnershipBlockedFinding[] = [];
-  const deferredUntilGateRuns: Stage4OwnershipBlockedFinding[] = [];
-  const cleared: Stage4OwnershipBlockedFinding[] = [];
-
-  for (const b of handoff.blockedFindings) {
-    if (b.gateName === 'open-audit-debt') {
-      if (openAuditDebt === undefined) {
-        deferredUntilGateRuns.push(b);
-        continue;
-      }
-      const debtActive =
-        openDebtIds.has(b.findingId)
-        || (b.rawFindingId !== undefined && openDebtIds.has(b.rawFindingId))
-        || (b.subject !== undefined && openDebtIds.has(b.subject));
-      if (debtActive) activeInCurrentRound.push(b);
-      else cleared.push(b);
-      continue;
-    }
-
-    if (b.gateName && !evaluatedGateNames.has(b.gateName)) {
-      deferredUntilGateRuns.push(b);
-      continue;
-    }
-    if (b.gateName && !failedGatesByName.has(b.gateName)) {
-      cleared.push(b);
-      continue;
-    }
-
-    const failedGate = b.gateName ? failedGatesByName.get(b.gateName) : undefined;
-    const gateIds = b.gateName ? activeFindingIdsByGate.get(b.gateName) : allActiveFindingIds;
-    const gateSubjects = b.gateName ? activeSubjectsByGate.get(b.gateName) : allActiveSubjects;
-
-    const idMatch = Boolean(
-      gateIds?.has(b.findingId)
-      || (b.rawFindingId !== undefined && gateIds?.has(b.rawFindingId)),
-    );
-    // Only fall back to subject matching when no structured rawFindingId is present
-    // (e.g. raw-stream test failures like `alpha1.test`), preventing false retention
-    // when a different structured finding remains in the same file or line.
-    const subjectMatch =
-      b.rawFindingId === undefined
-      && b.subject !== undefined
-      && Boolean(gateSubjects?.has(b.subject));
-    const coarseGateMatch = Boolean(
-      failedGate
-      && failedGate.findings.length === 0
-      && (gateSubjects?.size ?? 0) === 0,
-    );
-
-    if (idMatch || subjectMatch || coarseGateMatch) {
-      activeInCurrentRound.push(b);
-    } else if (failedGate?.evidence?.['auditorInvocationFailed'] === true) {
-      // Do not clear a pending audit handoff when one or more audit shards errored
-      // and could not empirically re-verify the finding.
-      deferredUntilGateRuns.push(b);
-    } else {
-      cleared.push(b);
-    }
-  }
-
-  return { activeInCurrentRound, deferredUntilGateRuns, cleared };
-}
-
-function formatPendingOwnershipHandoffSection(
-  sourceRound: number,
-  blockedFindings: readonly Stage4OwnershipBlockedFinding[],
-): string {
-  const lines: string[] = [
-    `A prior parallel convergence wave (round ${sourceRound}) deferred ${blockedFindings.length} ownership-blocked finding(s) that required edits outside their assigned cluster boundaries.`,
-    'You now have **full-workspace write access** on the latest merged tree (preserving sibling workers\' promoted edits). Apply the cross-boundary fixes directly in the required paths below:',
-  ];
-  for (const b of blockedFindings) {
-    const loc = b.subject ? ` (${b.subject})` : '';
-    const note = b.note ? ` — ${b.note}` : '';
-    lines.push(
-      `- \`${b.findingId}\`${loc} [from cluster \`${b.clusterLabel}\`]: edit ${b.requiredPaths.map((p) => `\`${p}\``).join(', ')}${note}`,
-    );
-  }
-  return lines.join('\n');
 }
 
 /**
@@ -646,6 +487,8 @@ async function runCrossUnitAudit(
     readonly operatorOraclePassed: boolean;
     readonly parentSpanId?: string;
     readonly attempt?: number;
+    readonly disputedFindings?: readonly Stage4FindingRecord[];
+    readonly disputeOnlyReaudit?: boolean;
   },
 ): Promise<GateResult> {
   const attempt = options.attempt ?? 1;
@@ -661,6 +504,9 @@ async function runCrossUnitAudit(
         attempt,
         shardCount: options.auditState.shards.length,
         freezeAfterSweeps: options.auditState.freezeAfterSweeps,
+        ...(options.disputedFindings && options.disputedFindings.length > 0
+          ? { disputedCount: options.disputedFindings.length }
+          : {}),
       },
     },
     async (auditSpanId) => {
@@ -673,8 +519,17 @@ async function runCrossUnitAudit(
         operatorOraclePassed: options.operatorOraclePassed,
         attempt,
         ...(auditSpanId ? { auditSpanId } : {}),
+        ...(options.disputedFindings && options.disputedFindings.length > 0
+          ? { disputedFindings: options.disputedFindings }
+          : {}),
+        ...(options.disputeOnlyReaudit ? { disputeOnlyReaudit: true } : {}),
       });
-      recordStage4Gates(ctx, ctx.getGeneration(), scopeLabel, [result]);
+      const generation = ctx.getGeneration();
+      recordStage4Gates(ctx, generation, scopeLabel, [result]);
+      ctx.ledger.saveStage4AuditShards(
+        generation,
+        snapshotStage4CrossUnitAuditState(scopeLabel, options.auditState),
+      );
       return result;
     },
   );
@@ -791,6 +646,10 @@ async function runStage4ConvergenceLoop(
   const runPlanHash = ctx.getRunPlanHash();
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
   const stage4CacheKey = resolveStage4CacheKey(ctx);
+  const maxAuditConvergenceRounds = ctx.spec.verification.stage4MaxAuditConvergenceRounds;
+  const maxAttemptsPerFinding = ctx.spec.verification.stage4MaxAttemptsPerFinding;
+  const maxConsecutiveZeroEditRounds = ctx.spec.verification.stage4MaxConsecutiveZeroEditRounds;
+  const maxSameFailureRounds = ctx.spec.verification.stage4MaxSameFailureRounds;
 
   let activeCommit = options.initialCommit;
   let activeTree = options.initialTree;
@@ -801,6 +660,17 @@ async function runStage4ConvergenceLoop(
     : undefined;
   let auditResult: GateResult | undefined;
   let lastAuditedTree: string | undefined;
+
+  let findingQueue: Stage4FindingRecord[] = ctx.ledger.listStage4Findings(generation, scopeLabel);
+  const dismissedFindingIds = new Set(
+    findingQueue
+      .filter((r) => r.status === 'dismissed')
+      .flatMap((r) => [r.findingId, ...(r.rawFindingId ? [r.rawFindingId] : [])]),
+  );
+  const persistedAuditShards = includeCrossUnitAudit
+    ? ctx.ledger.listStage4AuditShards(generation, scopeLabel)
+    : [];
+
   const auditState: Stage4CrossUnitAuditState | undefined = includeCrossUnitAudit
     ? createStage4CrossUnitAuditState({
         plan: ctx.frozenPlan,
@@ -808,20 +678,34 @@ async function runStage4ConvergenceLoop(
         routedAuditObs: ctx.obligationLedger
           .list({ kind: 'audit-debt', status: 'open' })
           .filter((o) => o.id.startsWith('routed-audit:')),
+        persistedShards: persistedAuditShards,
+        dismissedFindingIds,
       })
     : undefined;
+
+  if (persistedAuditShards.length > 0) {
+    const resumedSweeps = persistedAuditShards.filter((s) => s.sweepsRun > 0).length;
+    const resumedFrozen = persistedAuditShards.reduce((sum, s) => sum + s.frozenFindings.length, 0);
+    ctx.logger.info(
+      `Stage 4 (${scopeLabel}): restored ${resumedSweeps}/${persistedAuditShards.length} durable audit shard state(s) (${resumedFrozen} frozen finding(s)) across resume`,
+    );
+  }
+  const restoredActiveCount = findingQueue.filter(
+    (r) => r.status === 'open' || r.status === 'rerouted' || r.status === 'disputed',
+  ).length;
+  if (restoredActiveCount > 0) {
+    ctx.logger.info(
+      `Stage 4 (${scopeLabel}): restored ${restoredActiveCount} active durable finding(s) from RunLedger`,
+    );
+  }
+
   let previousFailureSig: Stage4FailureSignature | undefined;
   let consecutiveZeroEditRounds = 0;
   let consecutiveSameFailureWithEdits = 0;
+  let auditConvergenceRounds = 0;
   let previousStallReminder: string | undefined;
   let forceSerialNextRound = false;
-  let pendingSerialHandoff: Stage4PendingSerialHandoff | undefined =
-    ctx.ledger.loadStage4PendingHandoff(generation, scopeLabel);
-  if (pendingSerialHandoff) {
-    ctx.logger.info(
-      `Stage 4 (${scopeLabel}): restored ${pendingSerialHandoff.blockedFindings.length} pending ownership-blocked finding(s) from round ${pendingSerialHandoff.sourceRound} for serial follow-up`,
-    );
-  }
+  let lastAttemptedFindingIds: ReadonlySet<string> = new Set();
 
   const hasOperatorOracle = Boolean(
     ctx.spec.oracle.verifyCommand
@@ -842,6 +726,7 @@ async function runStage4ConvergenceLoop(
         activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
 
         let evaluatedThisRound = false;
+        let wasDisputeOnlyReaudit = false;
 
         if (!verifyOutcome || lastVerifiedTree !== activeTree) {
           evaluatedThisRound = true;
@@ -865,13 +750,25 @@ async function runStage4ConvergenceLoop(
 
         if (verifyOutcome.passed) {
           if (includeCrossUnitAudit) {
-            if (!auditResult || lastAuditedTree !== activeTree) {
+            const pendingDisputes = findingQueue.filter((r) => r.status === 'disputed');
+            const needsDisputeReaudit = pendingDisputes.length > 0;
+            if (!auditResult || lastAuditedTree !== activeTree || needsDisputeReaudit) {
+              wasDisputeOnlyReaudit = Boolean(
+                auditResult && lastAuditedTree === activeTree && needsDisputeReaudit,
+              );
               evaluatedThisRound = true;
+              if (wasDisputeOnlyReaudit) {
+                ctx.logger.info(
+                  `Stage 4 ${roundLabel} (${scopeLabel}): forcing targeted re-audit for ${pendingDisputes.length} disputed finding(s) on unchanged tree ${activeTree.slice(0, 12)}`,
+                );
+              }
               auditResult = await runCrossUnitAudit(ctx, activeCommit, activeTree, scopeLabel, {
                 auditState: auditState!,
                 operatorOraclePassed: verifyOutcome.operatorOraclePassed,
                 ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
                 attempt: globalRound,
+                ...(needsDisputeReaudit ? { disputedFindings: pendingDisputes } : {}),
+                ...(wasDisputeOnlyReaudit ? { disputeOnlyReaudit: true } : {}),
               });
               lastAuditedTree = activeTree;
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
@@ -915,10 +812,8 @@ async function runStage4ConvergenceLoop(
 
               if (verifyOutcome.passed) {
                 lastColdCertifiedTree = activeTree;
-                if (pendingSerialHandoff) {
-                  ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
-                  pendingSerialHandoff = undefined;
-                }
+                ctx.ledger.clearStage4ScopeState(generation, scopeLabel);
+                findingQueue = [];
                 return 'passed';
               }
 
@@ -928,10 +823,8 @@ async function runStage4ConvergenceLoop(
                 `Stage 4 cold-cache final certification (${scopeLabel}) failed after warm pass (${roundLabel}); continuing convergence loop`,
               );
             } else {
-              if (pendingSerialHandoff) {
-                ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
-                pendingSerialHandoff = undefined;
-              }
+              ctx.ledger.clearStage4ScopeState(generation, scopeLabel);
+              findingQueue = [];
               return 'passed';
             }
           }
@@ -946,23 +839,66 @@ async function runStage4ConvergenceLoop(
                 findings: auditResult!.findings.filter((f) => f.category !== 'audit-error'),
               }
             : auditResult;
-        const roundResults: readonly GateResult[] = isAuditOnlyFailure
+        const rawRoundResults: readonly GateResult[] = isAuditOnlyFailure
           ? [...verifyOutcome.results, actionableAuditResult!]
           : verifyOutcome.results;
+
+        const allOpenAuditDebt = includeOpenAuditDebt
+          ? ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })
+          : [];
+        const relevantOpenAuditDebt = verifyOutcome.operatorOraclePassed
+          ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:'))
+          : allOpenAuditDebt;
+        // Never let non-blocking historical Stage 3 audit-debt inflate parallel wave
+        // clustering while deterministic or operator-oracle gates are failing (when an
+        // operator oracle is configured, non-routed audit-debt is discharged empirically
+        // once the oracle passes).
+        const clusterOpenAuditDebt = hasOperatorOracle
+          ? (isAuditOnlyFailure ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:')) : [])
+          : (isAuditOnlyFailure ? allOpenAuditDebt : []);
+
+        const reconciled = reconcileStage4FindingQueue({
+          scopeLabel,
+          generation,
+          round: globalRound,
+          existingRecords: findingQueue,
+          roundResults: rawRoundResults,
+          units: ctx.frozenPlan?.units,
+          openAuditDebt: isAuditOnlyFailure ? clusterOpenAuditDebt : undefined,
+          attemptedFindingIds: lastAttemptedFindingIds,
+          evaluatedThisRound,
+          maxAttemptsPerFinding,
+        });
+        findingQueue = [...reconciled.records];
+        if (findingQueue.length > 0) {
+          ctx.ledger.upsertStage4Findings(generation, findingQueue);
+        }
+        lastAttemptedFindingIds = new Set();
+        const roundResults = reconciled.enrichedResults;
+
+        if (reconciled.clearedRecords.length > 0) {
+          const dismissedCount = reconciled.clearedRecords.filter((r) => r.status === 'dismissed').length;
+          const resolvedCount = reconciled.clearedRecords.length - dismissedCount;
+          ctx.logger.info(
+            `Stage 4 ${roundLabel} (${scopeLabel}): finding queue cleared ${resolvedCount} resolved and ${dismissedCount} auditor-dismissed finding(s)`,
+          );
+        }
 
         if (evaluatedThisRound) {
           const currentSig = computeStage4FailureSignature(roundResults);
           if (previousFailureSig) {
             if (currentSig.signature === previousFailureSig.signature) {
-              consecutiveSameFailureWithEdits += 1;
-              ctx.logger.warn(
-                `Stage 4 ${roundLabel} (${scopeLabel}) produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE4_SAME_FAILURE_WITH_EDITS}`,
-              );
-              if (consecutiveSameFailureWithEdits >= MAX_STAGE4_SAME_FAILURE_WITH_EDITS) {
-                const stallPack = buildDiagnosticPack(roundResults);
-                throw new Error(
-                  `${stallPrefix} after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (${roundLabel}): ${stallPack.summary}`,
+              if (!wasDisputeOnlyReaudit) {
+                consecutiveSameFailureWithEdits += 1;
+                ctx.logger.warn(
+                  `Stage 4 ${roundLabel} (${scopeLabel}) produced identical failure signature after edits (${currentSig.signature}; ${currentSig.failedGateCount} failed gate(s), ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${maxSameFailureRounds}`,
                 );
+                if (consecutiveSameFailureWithEdits >= maxSameFailureRounds) {
+                  const stallPack = buildDiagnosticPack(roundResults);
+                  throw new Error(
+                    `${stallPrefix} after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (${roundLabel}): ${stallPack.summary}`,
+                  );
+                }
               }
             } else {
               ctx.logger.info(
@@ -975,6 +911,28 @@ async function runStage4ConvergenceLoop(
         }
 
         const pack = buildDiagnosticPack(roundResults);
+
+        if (reconciled.exhaustedRecords.length > 0) {
+          const failurePrefix = isAuditOnlyFailure ? auditFailurePrefix : verifyFailurePrefix;
+          throw new Error(
+            formatExhaustedStage4FindingsError(
+              failurePrefix,
+              roundLabel,
+              maxAttemptsPerFinding,
+              reconciled.exhaustedRecords,
+            ),
+          );
+        }
+
+        if (isAuditOnlyFailure && evaluatedThisRound && !wasDisputeOnlyReaudit) {
+          auditConvergenceRounds += 1;
+          if (auditConvergenceRounds >= maxAuditConvergenceRounds) {
+            throw new Error(
+              `${auditFailurePrefix}: exhausted stage4MaxAuditConvergenceRounds (${maxAuditConvergenceRounds}) (${roundLabel}): ${pack.summary}`,
+            );
+          }
+        }
+
         if (sessionAttempt >= maxAttempts) {
           const failurePrefix = isAuditOnlyFailure ? auditFailurePrefix : verifyFailurePrefix;
           throw new Error(
@@ -993,19 +951,6 @@ async function runStage4ConvergenceLoop(
         const failureSummaryPath = join(roundDiagDir, 'failure-summary.md');
         const failureManifestPath = join(roundDiagDir, 'failure-clusters.json');
 
-        const allOpenAuditDebt = includeOpenAuditDebt
-          ? ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })
-          : [];
-        const relevantOpenAuditDebt = verifyOutcome.operatorOraclePassed
-          ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:'))
-          : allOpenAuditDebt;
-        // Never let non-blocking historical Stage 3 audit-debt inflate parallel wave
-        // clustering while deterministic or operator-oracle gates are failing (when an
-        // operator oracle is configured, non-routed audit-debt is discharged empirically
-        // once the oracle passes).
-        const clusterOpenAuditDebt = hasOperatorOracle
-          ? (isAuditOnlyFailure ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:')) : [])
-          : (isAuditOnlyFailure ? allOpenAuditDebt : []);
         const effectiveWaveWidth = Math.min(
           ctx.spec.verification.stage4ParallelWidth,
           ctx.spec.agents.concurrency,
@@ -1016,6 +961,7 @@ async function runStage4ConvergenceLoop(
           maxClusters: effectiveWaveWidth,
           units: ctx.frozenPlan?.units,
           openAuditDebt: clusterOpenAuditDebt,
+          repairPathOverrides: reconciled.repairPathOverrides,
         });
 
         await Promise.all([
@@ -1046,44 +992,13 @@ async function runStage4ConvergenceLoop(
           ? buildDiagnosticPack(roundResults, { maxFindings: Number.MAX_SAFE_INTEGER })
           : pack;
 
-        let activeBlockedFindings: readonly Stage4OwnershipBlockedFinding[] = [];
-        let pendingHandoffSourceRound: number | undefined;
-        if (pendingSerialHandoff) {
-          const reconciled = reconcileStage4PendingHandoff(
-            pendingSerialHandoff,
-            roundResults,
-            ctx.frozenPlan?.units,
-            isAuditOnlyFailure ? clusterOpenAuditDebt : undefined,
-          );
-          activeBlockedFindings = reconciled.activeInCurrentRound;
-          pendingHandoffSourceRound = pendingSerialHandoff.sourceRound;
-          const remaining = [
-            ...reconciled.activeInCurrentRound,
-            ...reconciled.deferredUntilGateRuns,
-          ];
-          if (remaining.length === 0) {
-            ctx.logger.info(
-              `Stage 4 ${roundLabel} (${scopeLabel}): verification cleared all ${reconciled.cleared.length} pending ownership-blocked finding(s); clearing serial handoff`,
-            );
-            ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
-            pendingSerialHandoff = undefined;
-          } else if (reconciled.cleared.length > 0) {
-            ctx.logger.info(
-              `Stage 4 ${roundLabel} (${scopeLabel}): verification cleared ${reconciled.cleared.length} pending ownership-blocked finding(s); ${remaining.length} remain pending`,
-            );
-            pendingSerialHandoff = ctx.ledger.saveStage4PendingHandoff(generation, {
-              scopeLabel,
-              sourceRound: pendingSerialHandoff.sourceRound,
-              baseTreeOid: activeTree,
-              blockedFindings: remaining,
-            });
-          }
-        }
-
-        const hasActiveOwnershipHandoff = activeBlockedFindings.length > 0;
+        const hasForcedSerialFindings = reconciled.escalatedSerialRecords.length > 0;
+        const activeOwnershipRecords = reconciled.activeRecords.filter(
+          (r) => r.lastBlockedReason === 'ownership',
+        );
         const canRunParallelWave =
           !forceSerialNextRound
-          && !hasActiveOwnershipHandoff
+          && !hasForcedSerialFindings
           && effectiveWaveWidth >= 2
           && deterministicGatesPassed
           && failurePartition.clusters.length >= 2;
@@ -1139,6 +1054,7 @@ async function runStage4ConvergenceLoop(
                 failureManifestPath,
                 stage4CacheKey,
                 openAuditDebt: clusterOpenAuditDebt,
+                activeQueueRecords: reconciled.activeRecords,
                 ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
               });
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
@@ -1150,33 +1066,55 @@ async function runStage4ConvergenceLoop(
                 forceSerialNextRound = false;
               }
 
-              if (waveRes.ownershipBlockedFindings.length > 0) {
-                const mergedBlocked = mergeOwnershipBlockedFindings([
-                  pendingSerialHandoff?.blockedFindings,
-                  waveRes.ownershipBlockedFindings,
-                ]);
-                pendingSerialHandoff = ctx.ledger.saveStage4PendingHandoff(generation, {
-                  scopeLabel,
-                  sourceRound: globalRound,
-                  baseTreeOid: activeTree,
-                  blockedFindings: mergedBlocked,
-                });
+              const dispApplied = applyStage4DispositionsToQueue({
+                records: findingQueue,
+                blockedFindings: waveRes.blockedFindings,
+                disputedFindings: waveRes.disputedFindings,
+                scopeLabel,
+                generation,
+                round: globalRound,
+                units: ctx.frozenPlan?.units,
+                maxAttemptsPerFinding,
+              });
+              if (dispApplied.changedRecords.length > 0) {
+                findingQueue = [...dispApplied.records];
+                ctx.ledger.upsertStage4Findings(generation, dispApplied.changedRecords);
+              }
+              if (dispApplied.reroutedFindingIds.size > 0) {
                 ctx.logger.info(
-                  `Stage 4 ${roundLabel} (${scopeLabel}): ${waveRes.ownershipBlockedFindings.length} finding(s) reported ownership-blocked across cluster boundaries; queued durable full-workspace serial follow-up on tree ${activeTree.slice(0, 12)}`,
+                  `Stage 4 ${roundLabel} (${scopeLabel}): updated durable repairPaths for ownership-blocked finding(s) (${dispApplied.anyForcedSerial ? 'escalated to serial full-workspace follow-up' : 're-routed for owning cluster'})`,
+                );
+              }
+              if (dispApplied.disputedFindingIds.size > 0) {
+                ctx.logger.info(
+                  `Stage 4 ${roundLabel} (${scopeLabel}): queued ${waveRes.disputedFindings.length} disputed finding(s) for targeted auditor adjudication`,
                 );
               }
 
+              const nextAttempted = new Set<string>();
+              for (const id of waveRes.attemptedFindingIds) {
+                if (!dispApplied.reroutedFindingIds.has(id) && !dispApplied.disputedFindingIds.has(id)) {
+                  nextAttempted.add(id);
+                }
+              }
+              lastAttemptedFindingIds = nextAttempted;
+
               if (waveRes.promotedCount === 0) {
-                consecutiveZeroEditRounds += 1;
-                forceSerialNextRound = true;
-                previousStallReminder =
-                  waveRes.ownershipBlockedFindings.length > 0
-                    ? 'The previous parallel convergence wave produced zero promotions because cluster workers reported ownership-blocked findings requiring edits outside their assigned paths. Apply the cross-boundary fixes serially with full-workspace access.'
-                    : 'The previous parallel convergence wave promoted zero candidates (workers made no edits, conflicted on 3-way merge, or regressed build/lint/test). Apply concrete compiling fixes serially in this worktree.';
-                if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
-                  throw new Error(
-                    `${stallPrefix} after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
-                  );
+                if (dispApplied.disputedFindingIds.size > 0) {
+                  // Do not count a zero-edit wave as a hard stall while auditor dispute adjudication is pending.
+                  forceSerialNextRound = dispApplied.anyForcedSerial;
+                } else {
+                  consecutiveZeroEditRounds += 1;
+                  forceSerialNextRound = true;
+                  previousStallReminder =
+                    waveRes.blockedFindings.length > 0
+                      ? 'The previous parallel convergence wave produced zero promotions because cluster workers reported blocked findings requiring edits outside their assigned paths. Apply the cross-boundary fixes serially with full-workspace access.'
+                      : 'The previous parallel convergence wave promoted zero candidates (workers made no edits, conflicted on 3-way merge, or regressed build/lint/test). Apply concrete compiling fixes serially in this worktree.';
+                  if (consecutiveZeroEditRounds >= maxConsecutiveZeroEditRounds) {
+                    throw new Error(
+                      `${stallPrefix} after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
+                    );
+                  }
                 }
               }
             },
@@ -1188,10 +1126,13 @@ async function runStage4ConvergenceLoop(
         const failureKindLabel = isAuditOnlyFailure
           ? `cross-unit audit (${scopeLabel})`
           : `verification (${scopeLabel})`;
+        const hasActiveOwnershipHandoff = activeOwnershipRecords.length > 0;
         ctx.logger.warn(
           hasActiveOwnershipHandoff
-            ? `Stage 4 ${failureKindLabel} has ${activeBlockedFindings.length} pending ownership-blocked finding(s) (${roundLabel}); invoking full-workspace serial resolver on merged tree ${activeTree.slice(0, 12)}`
-            : `Stage 4 ${failureKindLabel} failed (${roundLabel}); invoking full-workspace resolver`,
+            ? `Stage 4 ${failureKindLabel} has ${activeOwnershipRecords.length} pending ownership-blocked finding(s) (${roundLabel}); invoking full-workspace serial resolver on merged tree ${activeTree.slice(0, 12)}`
+            : hasForcedSerialFindings
+              ? `Stage 4 ${failureKindLabel} escalated ${reconciled.escalatedSerialRecords.length} finding(s) to full-workspace serial resolver (${roundLabel})`
+              : `Stage 4 ${failureKindLabel} failed (${roundLabel}); invoking full-workspace resolver`,
         );
 
         await runWithSpan(
@@ -1208,7 +1149,10 @@ async function runStage4ConvergenceLoop(
               maxAttempts,
               scopeLabel,
               ...(hasActiveOwnershipHandoff
-                ? { ownershipHandoffCount: activeBlockedFindings.length }
+                ? { ownershipHandoffCount: activeOwnershipRecords.length }
+                : {}),
+              ...(hasForcedSerialFindings
+                ? { escalatedSerialCount: reconciled.escalatedSerialRecords.length }
                 : {}),
             },
           },
@@ -1228,10 +1172,15 @@ async function runStage4ConvergenceLoop(
 
             if (hasActiveOwnershipHandoff) {
               extraSections['Ownership-Blocked Findings From Prior Parallel Wave'] =
-                formatPendingOwnershipHandoffSection(
-                  pendingHandoffSourceRound ?? globalRound,
-                  activeBlockedFindings,
-                );
+                formatOwnershipHandoffPromptSection(activeOwnershipRecords);
+            }
+
+            const escalationSection = formatStage4EscalationPromptSection(
+              reconciled.activeRecords,
+              maxAttemptsPerFinding,
+            );
+            if (escalationSection) {
+              extraSections['Escalated & Blocked Findings'] = escalationSection;
             }
 
             if (openAuditDebtInline) {
@@ -1244,16 +1193,19 @@ async function runStage4ConvergenceLoop(
             }
 
             let serialFindings = pack.findings;
-            if (hasActiveOwnershipHandoff) {
-              const activeBlockedIdSet = new Set<string>();
-              for (const b of activeBlockedFindings) {
-                activeBlockedIdSet.add(b.findingId);
-                if (b.rawFindingId) activeBlockedIdSet.add(b.rawFindingId);
+            const priorityRecords = reconciled.activeRecords.filter(
+              (r) => r.forceSerial || r.lastBlockedReason !== undefined,
+            );
+            if (priorityRecords.length > 0) {
+              const priorityIdSet = new Set<string>();
+              for (const r of priorityRecords) {
+                priorityIdSet.add(r.findingId);
+                if (r.rawFindingId) priorityIdSet.add(r.rawFindingId);
               }
               const prioritized = fullPack.findings.filter(
                 (f) =>
-                  activeBlockedIdSet.has(f.id)
-                  || (f.rawId !== undefined && activeBlockedIdSet.has(f.rawId)),
+                  priorityIdSet.has(f.id)
+                  || (f.rawId !== undefined && priorityIdSet.has(f.rawId)),
               );
               const prioritizedIds = new Set(prioritized.map((f) => f.id));
               const remainder = pack.findings.filter((f) => !prioritizedIds.has(f.id));
@@ -1320,6 +1272,53 @@ async function runStage4ConvergenceLoop(
               }
 
               const resolverOut = resolved.ok ? resolved.output : resolved.output!;
+              const existingDisputeCounts = new Map<string, number>();
+              for (const rec of findingQueue) {
+                if (rec.disputeCount <= 0) continue;
+                existingDisputeCounts.set(rec.findingId, rec.disputeCount);
+                if (rec.rawFindingId) existingDisputeCounts.set(rec.rawFindingId, rec.disputeCount);
+                const diagId = computeFindingId(
+                  rec.gateName,
+                  rec.finding.category,
+                  rec.finding.filePath,
+                  normalizeDiagnosticMessage(rec.finding.message),
+                );
+                existingDisputeCounts.set(diagId, rec.disputeCount);
+              }
+              const serialDispositions = validateStage4ResolverDispositions({
+                output: resolverOut,
+                assignedFindings: fullPack.findings,
+                existingDisputeCounts,
+              });
+              if (serialDispositions.rejectedReasons.length > 0) {
+                ctx.logger.warn(
+                  `Stage 4 serial resolver ${roundLabel} ignored ${serialDispositions.rejectedReasons.length} invalid disposition(s): ${serialDispositions.rejectedReasons.join('; ')}`,
+                );
+              }
+              const dispApplied = applyStage4DispositionsToQueue({
+                records: findingQueue,
+                blockedFindings: serialDispositions.blockedFindings,
+                disputedFindings: serialDispositions.disputedFindings,
+                scopeLabel,
+                generation,
+                round: globalRound,
+                units: ctx.frozenPlan?.units,
+                maxAttemptsPerFinding,
+              });
+              if (dispApplied.changedRecords.length > 0) {
+                findingQueue = [...dispApplied.records];
+                ctx.ledger.upsertStage4Findings(generation, dispApplied.changedRecords);
+              }
+
+              const nextAttempted = new Set<string>();
+              for (const f of serialFindings) {
+                if (!dispApplied.disputedFindingIds.has(f.id) && !(f.rawId && dispApplied.disputedFindingIds.has(f.rawId))) {
+                  nextAttempted.add(f.id);
+                  if (f.rawId) nextAttempted.add(f.rawId);
+                }
+              }
+              lastAttemptedFindingIds = nextAttempted;
+
               const emittedApiReq = Boolean(resolverOut.apiChangeRequest);
               await restoreAutoGeneratedLockfiles(ctx, activeTree, repairLease.path);
               const repairedTree = await ctx.gitRepo.writeTreeFromDir(
@@ -1355,17 +1354,26 @@ async function runStage4ConvergenceLoop(
                     `Stage 4 resolver ${roundLabel} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
                   );
                 }
+              } else if (dispApplied.disputedFindingIds.size > 0) {
+                ctx.logger.info(
+                  `Stage 4 resolver ${roundLabel} submitted ${serialDispositions.disputedFindings.length} disputed finding(s) with zero file edits; scheduling targeted auditor adjudication`,
+                );
               } else {
                 consecutiveZeroEditRounds += 1;
+                const rejectedRepeatDispute = serialDispositions.rejectedReasons.some((r) =>
+                  r.includes('dispute cap'),
+                );
                 ctx.logger.warn(
                   emittedApiReq
-                    ? `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
-                    : `Stage 4 resolver ${roundLabel} produced zero file edits — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+                    ? `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${consecutiveZeroEditRounds}/${maxConsecutiveZeroEditRounds}`
+                    : `Stage 4 resolver ${roundLabel} produced zero file edits — stall ${consecutiveZeroEditRounds}/${maxConsecutiveZeroEditRounds}`,
                 );
                 previousStallReminder = emittedApiReq
                   ? 'Your previous round emitted `apiChangeRequest` with zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — edit all required units directly in this worktree.'
-                  : 'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace.';
-                if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+                  : rejectedRepeatDispute
+                    ? 'Your previous round attempted to re-dispute a finding already reaffirmed by the auditor. Do NOT re-dispute reaffirmed findings; apply concrete compiling fixes directly.'
+                    : 'Your previous round produced zero file edits. Apply concrete compiling fixes directly across the workspace.';
+                if (consecutiveZeroEditRounds >= maxConsecutiveZeroEditRounds) {
                   throw new Error(
                     `${stallPrefix} after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
                   );
@@ -1422,7 +1430,7 @@ async function rollbackIntegrationToTree(
   scopeLabel: string,
 ): Promise<void> {
   try {
-    ctx.ledger.clearStage4PendingHandoff(ctx.getGeneration(), scopeLabel);
+    ctx.ledger.clearStage4ScopeState(ctx.getGeneration(), scopeLabel);
     const currentCommit = await ctx.gitRepo.getTipCommit();
     const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
     if (currentTree === baseTree) return;

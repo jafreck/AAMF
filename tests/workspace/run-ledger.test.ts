@@ -1075,7 +1075,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(ro.listInvocations()).toMatchObject([{ id: 'i1', durationMs: 500 }]);
       expect(ro.listInvocations()[0]?.sessionId).toBeUndefined();
       expect(ro.listInvocations()[0]?.startedAt).toBeUndefined();
-      expect(ro.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
+      expect(ro.listStage4AuditShards(0, 'verified')).toEqual([]);
+      expect(ro.listStage4Findings(0, 'verified')).toEqual([]);
     } finally {
       ro.close();
     }
@@ -1231,38 +1232,85 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(gen1).toBe(1);
       expect(ledger.getRunMeta()?.status).toBe('stopped');
 
-      // bumpGeneration preserves 'running' status and clears pending Stage 4 handoffs
-      ledger.saveStage4PendingHandoff(1, {
-        scopeLabel: 'verified',
-        sourceRound: 51,
-        baseTreeOid: t1,
-        blockedFindings: [
-          {
-            findingId: '8ea5811070ca',
-            rawFindingId: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
-            gateName: 'verified-cross-unit-audit',
-            subject: 'crates/compiler/src/pragma.rs:506',
-            clusterId: 'cluster-2',
-            clusterLabel: 'compiler',
-            requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
-          },
-        ],
-      });
-      expect(ledger.loadStage4PendingHandoff(1, 'verified')?.blockedFindings).toHaveLength(1);
-      expect(ledger.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
-      expect(() =>
-        ledger.saveStage4PendingHandoff(0, {
+      // bumpGeneration preserves 'running' status and clears durable Stage 4 audit shards & finding queue
+      ledger.saveStage4AuditShards(1, [
+        {
           scopeLabel: 'verified',
-          sourceRound: 51,
-          baseTreeOid: t1,
-          blockedFindings: [
+          shardId: 'public-boundary:compiler',
+          sweepsRun: 2,
+          lastAuditedTree: t1,
+          lastPassed: false,
+          lastCheckedFiles: ['crates/compiler/src/pragma.rs'],
+          lastCheckedSymbols: ['lower_pragma'],
+          frozenFindings: [
             {
-              findingId: 'f1',
-              clusterId: 'cluster-1',
-              clusterLabel: 'u1',
-              requiredPaths: ['crates/u2/src/lib.rs'],
+              id: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
+              severity: 'critical',
+              category: 'unwired-integration',
+              message: 'unwired pragma host',
+              filePath: 'crates/compiler/src/pragma.rs',
+              line: 506,
             },
           ],
+        },
+      ]);
+      ledger.upsertStage4Finding(1, {
+        scopeLabel: 'verified',
+        findingId: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
+        rawFindingId: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
+        gateName: 'verified-cross-unit-audit',
+        shardId: 'public-boundary:compiler',
+        subject: 'crates/compiler/src/pragma.rs:506',
+        finding: {
+          id: 'unwired-integration:crates/compiler/src/pragma.rs:busy_timeout',
+          severity: 'critical',
+          category: 'unwired-integration',
+          message: 'unwired pragma host',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 506,
+        },
+        status: 'rerouted',
+        repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+        attemptCount: 1,
+        rerouteCount: 1,
+        disputeCount: 0,
+        lastBlockedReason: 'ownership',
+        lastClusterLabel: 'compiler',
+        forceSerial: false,
+        sourceRound: 51,
+      });
+      expect(ledger.listStage4AuditShards(1, 'verified')).toHaveLength(1);
+      expect(ledger.listStage4AuditShards(0, 'verified')).toEqual([]);
+      expect(ledger.listStage4Findings(1, 'verified')).toHaveLength(1);
+      expect(ledger.listStage4Findings(1, 'verified', { status: 'rerouted' })).toHaveLength(1);
+      expect(ledger.listStage4Findings(1, 'verified', { status: ['disputed', 'dismissed'] })).toEqual([]);
+      expect(ledger.listStage4Findings(0, 'verified')).toEqual([]);
+      expect(() =>
+        ledger.saveStage4AuditShards(0, [
+          {
+            scopeLabel: 'verified',
+            shardId: 'workspace',
+            sweepsRun: 1,
+            lastPassed: true,
+            lastCheckedFiles: ['a.rs'],
+            lastCheckedSymbols: [],
+            frozenFindings: [],
+          },
+        ]),
+      ).toThrow(StaleGenerationError);
+      expect(() =>
+        ledger.upsertStage4Finding(0, {
+          scopeLabel: 'verified',
+          findingId: 'f1',
+          gateName: 'verified-cross-unit-audit',
+          finding: { id: 'f1', severity: 'major', category: 'parity', message: 'stale gen' },
+          status: 'open',
+          repairPaths: [],
+          attemptCount: 0,
+          rerouteCount: 0,
+          disputeCount: 0,
+          forceSerial: false,
+          sourceRound: 1,
         }),
       ).toThrow(StaleGenerationError);
 
@@ -1270,46 +1318,62 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       const gen2 = ledger.bumpGeneration(c0, 'rewind while running');
       expect(gen2).toBe(2);
       expect(ledger.getRunMeta()?.status).toBe('running');
-      expect(ledger.loadStage4PendingHandoff(1, 'verified')).toBeUndefined();
-      expect(ledger.loadStage4PendingHandoff(2, 'verified')).toBeUndefined();
+      expect(ledger.listStage4AuditShards(1, 'verified')).toEqual([]);
+      expect(ledger.listStage4AuditShards(2, 'verified')).toEqual([]);
+      expect(ledger.listStage4Findings(1, 'verified')).toEqual([]);
+      expect(ledger.listStage4Findings(2, 'verified')).toEqual([]);
 
-      ledger.saveStage4PendingHandoff(2, {
+      ledger.upsertStage4Finding(2, {
         scopeLabel: 'verified',
+        findingId: 'f2',
+        gateName: 'verified-cross-unit-audit',
+        finding: { id: 'f2', severity: 'critical', category: 'parity', message: 'm2' },
+        status: 'disputed',
+        repairPaths: ['crates/u2/src/lib.rs'],
+        attemptCount: 0,
+        rerouteCount: 0,
+        disputeCount: 1,
+        disputeReason: 'invalid',
+        disputeEvidence: 'already handled at line 10',
+        forceSerial: false,
         sourceRound: 3,
-        baseTreeOid: t1,
-        blockedFindings: [
-          {
-            findingId: 'f2',
-            clusterId: 'cluster-1',
-            clusterLabel: 'u1',
-            requiredPaths: ['crates/u2/src/lib.rs'],
-          },
-        ],
       });
-      expect(ledger.loadStage4PendingHandoff(2, 'verified')?.sourceRound).toBe(3);
-      ledger.clearStage4PendingHandoff(2, 'verified');
-      expect(ledger.loadStage4PendingHandoff(2, 'verified')).toBeUndefined();
+      expect(ledger.listStage4Findings(2, 'verified')[0]?.sourceRound).toBe(3);
+      ledger.clearStage4ScopeState(2, 'verified');
+      expect(ledger.listStage4Findings(2, 'verified')).toEqual([]);
 
-      // Malformed JSON or schema-invalid handoff rows return undefined instead of throwing
+      // Malformed JSON or schema-invalid Stage 4 queue/shard rows are skipped safely instead of throwing
       const rawDb = new DatabaseSync(ledger.dbPath);
       try {
         rawDb
           .prepare(
-            `INSERT INTO stage4_pending_handoffs (scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO stage4_audit_shards (scope_label, shard_id, generation, state_json, updated_at)
+             VALUES (?, ?, ?, ?, ?)`,
           )
-          .run('corrupt-json', 2, 1, t1, '{truncated-json', new Date().toISOString());
+          .run('corrupt', 's1', 2, '{truncated-json', new Date().toISOString());
         rawDb
           .prepare(
-            `INSERT INTO stage4_pending_handoffs (scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO stage4_audit_shards (scope_label, shard_id, generation, state_json, updated_at)
+             VALUES (?, ?, ?, ?, ?)`,
           )
-          .run('bad-schema', 2, 1, t1, JSON.stringify({ scopeLabel: 'bad-schema' }), new Date().toISOString());
+          .run('corrupt', 's2', 2, JSON.stringify({ scopeLabel: 'corrupt' }), new Date().toISOString());
+        rawDb
+          .prepare(
+            `INSERT INTO stage4_finding_queue (scope_label, finding_id, generation, status, force_serial, record_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run('corrupt', 'f-bad-json', 2, 'open', 0, '{truncated-json', new Date().toISOString());
+        rawDb
+          .prepare(
+            `INSERT INTO stage4_finding_queue (scope_label, finding_id, generation, status, force_serial, record_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run('corrupt', 'f-bad-schema', 2, 'open', 0, JSON.stringify({ scopeLabel: 'corrupt' }), new Date().toISOString());
       } finally {
         rawDb.close();
       }
-      expect(ledger.loadStage4PendingHandoff(2, 'corrupt-json')).toBeUndefined();
-      expect(ledger.loadStage4PendingHandoff(2, 'bad-schema')).toBeUndefined();
+      expect(ledger.listStage4AuditShards(2, 'corrupt')).toEqual([]);
+      expect(ledger.listStage4Findings(2, 'corrupt')).toEqual([]);
     } finally {
       ledger.close();
     }

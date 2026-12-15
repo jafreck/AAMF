@@ -198,29 +198,75 @@ export const GateFindingSchema = z.object({
 
 export type GateFinding = z.infer<typeof GateFindingSchema>;
 
-export const Stage4OwnershipBlockedFindingSchema = z.object({
-  findingId: z.string().min(1),
-  rawFindingId: z.string().min(1).optional(),
-  gateName: z.string().min(1).optional(),
-  subject: z.string().min(1).optional(),
-  clusterId: z.string().min(1),
-  clusterLabel: z.string().min(1),
-  requiredPaths: z.array(z.string().min(1)).min(1),
-  note: z.string().min(1).optional(),
-}).strict();
+export const Stage4FindingStatusSchema = z.enum([
+  'open',
+  'rerouted',
+  'disputed',
+  'resolved',
+  'dismissed',
+]);
 
-export type Stage4OwnershipBlockedFinding = z.infer<typeof Stage4OwnershipBlockedFindingSchema>;
+export type Stage4FindingStatus = z.infer<typeof Stage4FindingStatusSchema>;
 
-export const Stage4PendingSerialHandoffSchema = z.object({
+export const Stage4FindingBlockedReasonSchema = z.enum([
+  'ownership',
+  'external-dependency',
+  'contract-mismatch',
+]);
+
+export type Stage4FindingBlockedReason = z.infer<typeof Stage4FindingBlockedReasonSchema>;
+
+export const Stage4FindingDisputeReasonSchema = z.enum([
+  'invalid',
+  'waived',
+  'out-of-scope',
+]);
+
+export type Stage4FindingDisputeReason = z.infer<typeof Stage4FindingDisputeReasonSchema>;
+
+export const Stage4FindingRecordSchema = z.object({
   scopeLabel: z.string().min(1),
   generation: z.number().int().nonnegative(),
+  findingId: z.string().min(1),
+  rawFindingId: z.string().min(1).optional(),
+  gateName: z.string().min(1),
+  shardId: z.string().min(1).optional(),
+  subject: z.string().min(1).optional(),
+  finding: GateFindingSchema,
+  status: Stage4FindingStatusSchema,
+  repairPaths: z.array(z.string().min(1)).default([]),
+  attemptCount: z.number().int().nonnegative().default(0),
+  rerouteCount: z.number().int().nonnegative().default(0),
+  disputeCount: z.number().int().nonnegative().default(0),
+  disputeReason: Stage4FindingDisputeReasonSchema.optional(),
+  disputeEvidence: z.string().min(1).optional(),
+  lastBlockedReason: Stage4FindingBlockedReasonSchema.optional(),
+  lastBlockedNote: z.string().min(1).optional(),
+  lastClusterLabel: z.string().min(1).optional(),
+  forceSerial: z.boolean().default(false),
   sourceRound: z.number().int().positive(),
-  baseTreeOid: z.string().min(1),
-  blockedFindings: z.array(Stage4OwnershipBlockedFindingSchema).min(1),
   updatedAt: z.string().min(1),
 }).strict();
 
-export type Stage4PendingSerialHandoff = z.infer<typeof Stage4PendingSerialHandoffSchema>;
+export type Stage4FindingRecord = z.infer<typeof Stage4FindingRecordSchema>;
+
+export const Stage4AuditShardSnapshotSchema = z.object({
+  scopeLabel: z.string().min(1),
+  shardId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  sweepsRun: z.number().int().nonnegative(),
+  lastAuditedTree: z.string().min(1).optional(),
+  lastPassed: z.boolean(),
+  lastCheckedFiles: z.array(z.string().min(1)).default([]),
+  lastCheckedSymbols: z.array(z.string().min(1)).default([]),
+  frozenFindings: z.array(GateFindingSchema).default([]),
+  activeRegressions: z.array(GateFindingSchema).default([]),
+  strictFrozenRegressionsAdded: z.number().int().nonnegative().default(0),
+  strictFrozenBaselineSize: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().min(1),
+}).strict();
+
+export type Stage4AuditShardSnapshot = z.infer<typeof Stage4AuditShardSnapshotSchema>;
 
 export const GateTierSchema = z.union([
   z.literal(0),

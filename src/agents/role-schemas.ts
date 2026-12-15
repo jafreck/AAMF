@@ -11,6 +11,8 @@ import {
   CompilationUnitSpecSchema,
   DeclarativeWiringDeltaSchema,
   GateFindingSchema,
+  Stage4FindingBlockedReasonSchema,
+  Stage4FindingDisputeReasonSchema,
   type AgentRole,
 } from '../spec/contracts.js';
 
@@ -102,6 +104,7 @@ const AuditorBaseObjectSchema = z.object({
   passed: z.boolean(),
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
+  dismissedFindingIds: z.array(z.string().min(1)).default([]),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
@@ -131,11 +134,7 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
 
 export type AuditorOutput = z.infer<typeof AuditorOutputSchema>;
 
-export const BlockedFindingReasonSchema = z.enum([
-  'ownership',
-  'external-dependency',
-  'contract-mismatch',
-]);
+export const BlockedFindingReasonSchema = Stage4FindingBlockedReasonSchema;
 
 export type BlockedFindingReason = z.infer<typeof BlockedFindingReasonSchema>;
 
@@ -148,11 +147,24 @@ export const ResolverBlockedFindingSchema = z.object({
 
 export type ResolverBlockedFinding = z.infer<typeof ResolverBlockedFindingSchema>;
 
+export const DisputedFindingReasonSchema = Stage4FindingDisputeReasonSchema;
+
+export type DisputedFindingReason = z.infer<typeof DisputedFindingReasonSchema>;
+
+export const ResolverDisputedFindingSchema = z.object({
+  findingId: z.string().min(1),
+  reason: DisputedFindingReasonSchema,
+  evidence: z.string().min(1),
+}).strict();
+
+export type ResolverDisputedFinding = z.infer<typeof ResolverDisputedFindingSchema>;
+
 export const ResolverOutputSchema = z.object({
   ...BaseRoleOutputFields,
   resolvedFindingIds: z.array(z.string().min(1)).default([]),
   unresolvedFindingIds: z.array(z.string().min(1)).default([]),
   blockedFindings: z.array(ResolverBlockedFindingSchema).default([]),
+  disputedFindings: z.array(ResolverDisputedFindingSchema).default([]),
   modifiedFiles: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),

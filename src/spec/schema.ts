@@ -223,6 +223,14 @@ export const VerificationSpecSchema = z.object({
    * strict frozen causal filtering (defaults to 1 for < 10 units, 2 for >= 10 units).
    */
   stage4AuditFreezeAfterSweeps: z.number().int().min(1).max(5).optional(),
+  /** Maximum Stage 4 cross-unit audit convergence rounds once audit-only failures begin. */
+  stage4MaxAuditConvergenceRounds: z.number().int().min(1).max(30).default(8),
+  /** Maximum resolver attempts on any single blocking Stage 4 finding before failing fast. */
+  stage4MaxAttemptsPerFinding: z.number().int().min(1).max(20).default(4),
+  /** Maximum consecutive zero-edit Stage 4 resolver rounds before failing as stalled. */
+  stage4MaxConsecutiveZeroEditRounds: z.number().int().min(1).max(10).default(2),
+  /** Maximum consecutive tree-changing Stage 4 rounds with identical failure signature before failing as stalled. */
+  stage4MaxSameFailureRounds: z.number().int().min(1).max(20).default(4),
   /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
   maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */

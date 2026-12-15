@@ -16,7 +16,8 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
   PromotionReceiptSchema,
-  Stage4PendingSerialHandoffSchema,
+  Stage4AuditShardSnapshotSchema,
+  Stage4FindingRecordSchema,
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
@@ -28,7 +29,9 @@ import {
   type PromotionReceipt,
   type SafePointKind,
   type SafePointRecord,
-  type Stage4PendingSerialHandoff,
+  type Stage4AuditShardSnapshot,
+  type Stage4FindingRecord,
+  type Stage4FindingStatus,
   type UnitCertificate,
 } from '../spec/contracts.js';
 import { isPidAlive } from './run-lock.js';
@@ -572,13 +575,24 @@ CREATE TABLE IF NOT EXISTS flow_snapshots (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS stage4_pending_handoffs (
-  scope_label TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS stage4_audit_shards (
+  scope_label TEXT NOT NULL,
+  shard_id TEXT NOT NULL,
   generation INTEGER NOT NULL,
-  source_round INTEGER NOT NULL,
-  base_tree_oid TEXT NOT NULL,
-  handoff_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  state_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_label, shard_id)
+);
+
+CREATE TABLE IF NOT EXISTS stage4_finding_queue (
+  scope_label TEXT NOT NULL,
+  finding_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  force_serial INTEGER NOT NULL DEFAULT 0,
+  record_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_label, finding_id)
 );
 
 CREATE TABLE IF NOT EXISTS run_sessions (
@@ -1475,48 +1489,107 @@ export class RunLedger {
     });
   }
 
-  saveStage4PendingHandoff(
+  saveStage4AuditShards(
     expectedGeneration: number,
-    handoff: Omit<Stage4PendingSerialHandoff, 'generation' | 'updatedAt' | 'blockedFindings'> & {
-      readonly blockedFindings: readonly Stage4PendingSerialHandoff['blockedFindings'][number][];
+    snapshots: readonly (Omit<
+      Stage4AuditShardSnapshot,
+      'generation' | 'updatedAt' | 'activeRegressions' | 'strictFrozenRegressionsAdded'
+    > & {
+      readonly activeRegressions?: Stage4AuditShardSnapshot['activeRegressions'];
+      readonly strictFrozenRegressionsAdded?: number;
       readonly updatedAt?: string;
-    },
-  ): Stage4PendingSerialHandoff {
-    const record: Stage4PendingSerialHandoff = Stage4PendingSerialHandoffSchema.parse({
-      ...handoff,
-      generation: expectedGeneration,
-      updatedAt: handoff.updatedAt ?? new Date().toISOString(),
-    });
+    })[],
+  ): Stage4AuditShardSnapshot[] {
+    const now = new Date().toISOString();
+    const records: Stage4AuditShardSnapshot[] = snapshots.map((snapshot) =>
+      Stage4AuditShardSnapshotSchema.parse({
+        ...snapshot,
+        generation: expectedGeneration,
+        updatedAt: snapshot.updatedAt ?? now,
+      }),
+    );
     this.withImmediateTx(expectedGeneration, () => {
-      this.db
-        .prepare(
-          `INSERT INTO stage4_pending_handoffs (
-             scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(scope_label) DO UPDATE SET
-             generation = excluded.generation,
-             source_round = excluded.source_round,
-             base_tree_oid = excluded.base_tree_oid,
-             handoff_json = excluded.handoff_json,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
+      const stmt = this.db.prepare(
+        `INSERT INTO stage4_audit_shards (
+           scope_label, shard_id, generation, state_json, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(scope_label, shard_id) DO UPDATE SET
+           generation = excluded.generation,
+           state_json = excluded.state_json,
+           updated_at = excluded.updated_at`,
+      );
+      for (const record of records) {
+        stmt.run(
           record.scopeLabel,
+          record.shardId,
           record.generation,
-          record.sourceRound,
-          record.baseTreeOid,
           JSON.stringify(record),
           record.updatedAt,
         );
+      }
     });
-    return record;
+    return records;
   }
 
-  clearStage4PendingHandoff(expectedGeneration: number, scopeLabel: string): void {
+  upsertStage4Findings(
+    expectedGeneration: number,
+    findings: readonly (Omit<Stage4FindingRecord, 'generation' | 'updatedAt'> & {
+      readonly updatedAt?: string;
+    })[],
+  ): Stage4FindingRecord[] {
+    const now = new Date().toISOString();
+    const records: Stage4FindingRecord[] = findings.map((item) =>
+      Stage4FindingRecordSchema.parse({
+        ...item,
+        generation: expectedGeneration,
+        updatedAt: item.updatedAt ?? now,
+      }),
+    );
+    this.withImmediateTx(expectedGeneration, () => {
+      const stmt = this.db.prepare(
+        `INSERT INTO stage4_finding_queue (
+           scope_label, finding_id, generation, status, force_serial, record_json, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_label, finding_id) DO UPDATE SET
+           generation = excluded.generation,
+           status = excluded.status,
+           force_serial = excluded.force_serial,
+           record_json = excluded.record_json,
+           updated_at = excluded.updated_at`,
+      );
+      for (const record of records) {
+        stmt.run(
+          record.scopeLabel,
+          record.findingId,
+          record.generation,
+          record.status,
+          record.forceSerial ? 1 : 0,
+          JSON.stringify(record),
+          record.updatedAt,
+        );
+      }
+    });
+    return records;
+  }
+
+  upsertStage4Finding(
+    expectedGeneration: number,
+    finding: Omit<Stage4FindingRecord, 'generation' | 'updatedAt'> & {
+      readonly updatedAt?: string;
+    },
+  ): Stage4FindingRecord {
+    return this.upsertStage4Findings(expectedGeneration, [finding])[0]!;
+  }
+
+  clearStage4ScopeState(expectedGeneration: number, scopeLabel: string): void {
     this.withImmediateTx(expectedGeneration, () => {
       this.db
-        .prepare('DELETE FROM stage4_pending_handoffs WHERE scope_label = ?')
+        .prepare('DELETE FROM stage4_audit_shards WHERE scope_label = ?')
+        .run(scopeLabel);
+      this.db
+        .prepare('DELETE FROM stage4_finding_queue WHERE scope_label = ?')
         .run(scopeLabel);
     });
   }
@@ -1955,9 +2028,13 @@ export class RunLedger {
       // Abort any uncommitted pending intents from prior generations.
       this.db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
 
-      // Invalidate flow snapshots and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
+      // Invalidate flow snapshots and Stage 4 durable audit/finding queue state so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
-      this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
+      this.db.prepare('DELETE FROM stage4_audit_shards').run();
+      this.db.prepare('DELETE FROM stage4_finding_queue').run();
+      if (this.hasTable('stage4_pending_handoffs')) {
+        this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
+      }
 
       const preservedUnits = new Map<string, UnitCertificate>();
       for (const cert of options?.preservedUnitCerts ?? []) {
@@ -2302,27 +2379,66 @@ export class RunLedger {
     };
   }
 
-  loadStage4PendingHandoff(
+  listStage4AuditShards(
     generation: number,
     scopeLabel: string,
-  ): Stage4PendingSerialHandoff | undefined {
-    if (!this.hasTable('stage4_pending_handoffs')) return undefined;
-    const row = this.db
+  ): Stage4AuditShardSnapshot[] {
+    if (!this.hasTable('stage4_audit_shards')) return [];
+    const rows = this.db
       .prepare(
-        `SELECT handoff_json
-         FROM stage4_pending_handoffs
-         WHERE scope_label = ? AND generation = ?`,
+        `SELECT state_json
+         FROM stage4_audit_shards
+         WHERE scope_label = ? AND generation = ?
+         ORDER BY shard_id ASC`,
       )
-      .get(scopeLabel, generation) as RawRow | undefined;
-    if (!row) return undefined;
-    let raw: unknown;
-    try {
-      raw = parseJson<unknown>(str(row['handoff_json']));
-    } catch {
-      return undefined;
+      .all(scopeLabel, generation) as RawRow[];
+    const results: Stage4AuditShardSnapshot[] = [];
+    for (const row of rows) {
+      let raw: unknown;
+      try {
+        raw = parseJson<unknown>(str(row['state_json']));
+      } catch {
+        continue;
+      }
+      const parsed = Stage4AuditShardSnapshotSchema.safeParse(raw);
+      if (parsed.success) results.push(parsed.data);
     }
-    const parsed = Stage4PendingSerialHandoffSchema.safeParse(raw);
-    return parsed.success ? parsed.data : undefined;
+    return results;
+  }
+
+  listStage4Findings(
+    generation: number,
+    scopeLabel: string,
+    options?: {
+      readonly status?: Stage4FindingStatus | readonly Stage4FindingStatus[];
+    },
+  ): Stage4FindingRecord[] {
+    if (!this.hasTable('stage4_finding_queue')) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT record_json
+         FROM stage4_finding_queue
+         WHERE scope_label = ? AND generation = ?
+         ORDER BY finding_id ASC`,
+      )
+      .all(scopeLabel, generation) as RawRow[];
+    const statusFilter = options?.status
+      ? new Set(Array.isArray(options.status) ? options.status : [options.status])
+      : undefined;
+    const results: Stage4FindingRecord[] = [];
+    for (const row of rows) {
+      let raw: unknown;
+      try {
+        raw = parseJson<unknown>(str(row['record_json']));
+      } catch {
+        continue;
+      }
+      const parsed = Stage4FindingRecordSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      if (statusFilter && !statusFilter.has(parsed.data.status)) continue;
+      results.push(parsed.data);
+    }
+    return results;
   }
 
   /**

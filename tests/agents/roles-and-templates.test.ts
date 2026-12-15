@@ -346,6 +346,35 @@ describe('roles, templates, and schemas', () => {
     });
     expect(invalidReason.success).toBe(false);
 
+    const withDisputed = ResolverOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Disputed false-positive finding with evidence',
+      disputedFindings: [
+        {
+          findingId: 'parity:src/codec:decode_frame',
+          reason: 'invalid',
+          evidence: 'src/codec.rs:42 already returns CodecError::EmptyInput on empty input',
+        },
+      ],
+    });
+    expect(withDisputed.success).toBe(true);
+    if (withDisputed.success) {
+      expect(withDisputed.data.disputedFindings).toHaveLength(1);
+    }
+
+    const auditWithDismissed = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Dismissed disputed finding after verifying evidence',
+      passed: true,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [],
+      dismissedFindingIds: ['parity:src/codec:decode_frame'],
+    });
+    expect(auditWithDismissed.success).toBe(true);
+    if (auditWithDismissed.success) {
+      expect(auditWithDismissed.data.dismissedFindingIds).toEqual(['parity:src/codec:decode_frame']);
+    }
+
     const auditWithRepairPaths = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Found unwired CompileHost hook',
