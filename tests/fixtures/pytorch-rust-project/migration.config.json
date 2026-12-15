@@ -1,0 +1,307 @@
+{
+  "projectName": "pytorch-to-rust",
+  "source": {
+    "path": "./pytorch-src/pytorch",
+    "language": "cpp",
+    "languages": ["cpp", "c", "python"],
+    "branch": "v2.15.0",
+    "include": [
+      "c10/core/**/*.{c,cc,cpp,h,hpp}",
+      "c10/util/**/*.{c,cc,cpp,h,hpp}",
+      "c10/macros/**/*.{h,hpp}",
+      "aten/src/ATen/*.{cpp,h}",
+      "aten/src/ATen/core/**/*.{cpp,h}",
+      "aten/src/ATen/native/*.{cpp,h}",
+      "aten/src/ATen/native/utils/**/*.{cpp,h}",
+      "torch/csrc/autograd/**/*.{cpp,h}",
+      "torch/autograd/**/*.py",
+      "torch/nn/**/*.py",
+      "torch/optim/**/*.py",
+      "torch/utils/data/**/*.py"
+    ],
+    "exclude": [
+      "c10/cuda",
+      "c10/hip",
+      "c10/xpu",
+      "c10/metal",
+      "c10/mobile",
+      "c10/test",
+      "c10/benchmark",
+      "aten/src/ATen/cuda",
+      "aten/src/ATen/cudnn",
+      "aten/src/ATen/hip",
+      "aten/src/ATen/miopen",
+      "aten/src/ATen/mps",
+      "aten/src/ATen/metal",
+      "aten/src/ATen/xpu",
+      "aten/src/ATen/vulkan",
+      "aten/src/ATen/nnapi",
+      "aten/src/ATen/mkl",
+      "aten/src/ATen/quantized",
+      "aten/src/ATen/test",
+      "aten/src/ATen/benchmarks",
+      "aten/src/ATen/native/cpu",
+      "aten/src/ATen/native/cuda",
+      "aten/src/ATen/native/cudnn",
+      "aten/src/ATen/native/hip",
+      "aten/src/ATen/native/miopen",
+      "aten/src/ATen/native/mps",
+      "aten/src/ATen/native/metal",
+      "aten/src/ATen/native/mkl",
+      "aten/src/ATen/native/mkldnn",
+      "aten/src/ATen/native/xnnpack",
+      "aten/src/ATen/native/kleidiai",
+      "aten/src/ATen/native/vulkan",
+      "aten/src/ATen/native/quantized",
+      "aten/src/ATen/native/ao_sparse",
+      "aten/src/ATen/native/sparse",
+      "aten/src/ATen/native/nested",
+      "aten/src/ATen/native/transformers",
+      "aten/src/ATen/native/ufunc",
+      "torch/csrc/autograd/profiler*",
+      "torch/csrc/autograd/python_*",
+      "torch/_dynamo",
+      "torch/_inductor",
+      "torch/distributed",
+      "torch/jit",
+      "torch/onnx",
+      "torch/export",
+      "torch/fx",
+      "torch/ao",
+      "torch/quantization",
+      "torch/profiler",
+      "torch/testing",
+      "torch/utils/data/datapipes",
+      "torch/utils/data/distributed.py",
+      "caffe2",
+      "third_party",
+      "test",
+      "benchmarks",
+      "docs",
+      "android",
+      "binaries",
+      "scripts",
+      "build",
+      ".lore-compdb",
+      ".git",
+      "__pycache__",
+      "*.cu",
+      "*.cuh",
+      "*.mm",
+      "*.o",
+      "*.a",
+      "*.so",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.dSYM",
+      "*.pyc",
+      "**/*_test.cpp",
+      "**/test_*.py"
+    ],
+    "entryPoints": [
+      "c10/core/TensorImpl.cpp",
+      "c10/core/StorageImpl.cpp",
+      "c10/core/DispatchKeySet.cpp",
+      "aten/src/ATen/TensorIterator.cpp",
+      "aten/src/ATen/core/dispatch/Dispatcher.cpp",
+      "aten/src/ATen/native/TensorShape.cpp",
+      "aten/src/ATen/native/LinearAlgebra.cpp",
+      "torch/csrc/autograd/engine.cpp",
+      "torch/csrc/autograd/variable.cpp",
+      "torch/nn/modules/module.py",
+      "torch/optim/adamw.py",
+      "torch/utils/data/dataloader.py"
+    ],
+    "buildProfiles": [
+      {
+        "name": "rust-brain-ffi-muscle",
+        "defines": [
+          "C10_USE_GLOG=0",
+          "USE_CUDA=0",
+          "USE_ROCM=0",
+          "USE_MPS=0",
+          "USE_DISTRIBUTED=0",
+          "USE_MKLDNN=0"
+        ],
+        "platform": "portable-cpu-plus-optional-gpu-ffi",
+        "notes": "Polyglot C++17 (`c10`, `ATen` core/views/native ops, `torch/csrc/autograd`) + Python (`torch/autograd`, `torch/nn`, `torch/optim`, `torch/utils/data`) reference profile. Stage 0 indexes the CPU C++ core via `scip-clang` and the Python high-level API via `scip-python`. The target Rust workspace implements all tensor metadata, strided views, broadcasting, dispatcher, reverse-mode autograd, `nn`, `optim`, `data`, and serialization in 100% safe Rust (the 'brain'), while delegating dense BLAS/LAPACK (`Accelerate` / `OpenBLAS`) and optional GPU compute (`metal` for Apple Silicon Metal/MPS, `cuda` for NVIDIA CUDA/cuBLAS/cuDNN) exclusively through `crates/torch-ffi` (the 'muscle'), with Python bindings isolated in `crates/torch-py` via `pyo3`."
+      }
+    ],
+    "assets": [
+      {
+        "path": "LICENSE",
+        "kind": "asset",
+        "role": "deliverable",
+        "targetPath": "LICENSE",
+        "notes": "Retain the upstream PyTorch BSD-3-Clause license verbatim."
+      },
+      {
+        "path": "NOTICE",
+        "kind": "asset",
+        "role": "deliverable",
+        "targetPath": "NOTICE",
+        "notes": "Retain upstream PyTorch third-party notices verbatim."
+      },
+      {
+        "path": "aten/src/ATen/native/native_functions.yaml",
+        "kind": "schema",
+        "role": "schema",
+        "notes": "Authoritative ATen operator signature, dispatch, and alias/view specification."
+      },
+      {
+        "path": "tools/autograd/derivatives.yaml",
+        "kind": "schema",
+        "role": "schema",
+        "notes": "Authoritative reverse-mode autograd derivative formulas for ATen operators."
+      },
+      {
+        "path": "test",
+        "kind": "fixture",
+        "role": "fixture",
+        "notes": "Upstream PyTorch Python/OpInfo test suite used as behavioral reference and differential oracle inspiration."
+      }
+    ]
+  },
+  "target": {
+    "outputPath": "./tmp/pytorch-rust-output",
+    "language": "rust",
+    "framework": "stable",
+    "commands": {
+      "build": "cargo build --workspace",
+      "test": "cargo test --workspace",
+      "unitBuild": "cargo build -p {unit}",
+      "unitTest": "cargo test -p {unit}",
+      "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+      "format": "cargo fmt --all"
+    },
+    "git": {
+      "autoInit": true
+    }
+  },
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "allow-internal",
+    "apiCompatibility": "idiomatic",
+    "prohibitedDependencies": [
+      "tch",
+      "torch-sys",
+      "libtorch",
+      "libtorch-sys",
+      "pytorch-sys",
+      "candle-core",
+      "candle-nn",
+      "candle-transformers",
+      "burn",
+      "burn-core",
+      "burn-tensor",
+      "burn-ndarray",
+      "dfdx",
+      "ort",
+      "onnxruntime",
+      "tract-core",
+      "tract-onnx"
+    ],
+    "nonFunctionalRequirements": [
+      "Safe Rust 'brain': every core runtime, tensor, view, dispatcher, operator, autograd, nn, optim, data, serialization, facade, and oracle crate (everything outside `crates/torch-ffi` and `crates/torch-py`) MUST be 100% safe Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks/functions/impls/traits, zero `extern \"C\"`, zero `#[link(...)]`, zero FFI sys crates).",
+      "Isolated FFI 'muscle' (`crates/torch-ffi`): ONLY `crates/torch-ffi` may wrap native BLAS/LAPACK (`Accelerate` on macOS, `OpenBLAS` on Linux/Unix, with clean safe-Rust fallback when native libraries are unavailable) and optional feature-gated GPU backends (`metal` for Apple Metal/MPS and `cuda` for NVIDIA CUDA/cuBLAS/cuDNN). `crates/torch-ffi` MUST expose a 100% safe public Rust API (zero `pub unsafe fn` or `pub unsafe trait`), declare `#![deny(unsafe_op_in_unsafe_fn)]`, document every `unsafe` block/impl with a `// SAFETY:` invariant comment, include focused unit tests, and NEVER link against `libtorch`, `torch_cpu`, `torch_cuda`, `c10`, or `ATen`.",
+      "Isolated Python bindings (`crates/torch-py`): ONLY `crates/torch-py` may depend on `pyo3` and expose a `cdylib` Python extension module over the safe Rust workspace crates. It MUST NOT delegate execution to upstream Python `torch` (`import torch`) or link against `libtorch`; any `unsafe` inside `crates/torch-py` must satisfy `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and zero `pub unsafe fn`/`pub unsafe trait`.",
+      "Preserve PyTorch Tensor semantics: shared `Storage` backing strided views (`reshape`, `view`, `transpose`, `permute`, `expand`, `slice`, `narrow`, `as_strided`), broadcasting rules, dtype promotion, in-place mutation version counters (`AtomicU64`) detected by `SavedVariable` during backward, topological reverse-mode autograd with gradient accumulation, `no_grad`/`inference_mode`, and deterministic `nn`/`optim`/`DataLoader` execution.",
+      "Provide a workspace CLI binary named `torch-oracle` implementing the canonical JSON scenario runner contract required by `verify-pytorch-rust.mjs --differential` across all 12 tensor, BLAS/LAPACK, autograd, nn, optim, and serialization scenarios.",
+      "Retain the upstream BSD-3-Clause `LICENSE` and `NOTICE` files in the target workspace root."
+    ],
+    "waivers": [
+      {
+        "id": "W-PYTORCH-FFI-MUSCLE",
+        "scope": "crates/torch-ffi",
+        "reason": "Permit isolated native FFI in `crates/torch-ffi` for CPU BLAS/LAPACK (Apple Accelerate / OpenBLAS) and optional feature-gated GPU backends (`metal` for Metal/MPS, `cuda` for CUDA/cuBLAS/cuDNN) strictly behind a 100% safe public Rust API with `#![deny(unsafe_op_in_unsafe_fn)]` and `// SAFETY:` invariants. Linking or wrapping `libtorch`/`c10`/`ATen` remains strictly forbidden.",
+        "approvedBy": "operator"
+      },
+      {
+        "id": "W-PYTORCH-PYO3-BINDINGS",
+        "scope": "crates/torch-py",
+        "reason": "Permit `pyo3` CPython bindings in `crates/torch-py` (`cdylib`) to expose a `torch`-compatible Python surface over the migrated safe-Rust engine without delegating to upstream Python `torch` or `libtorch`.",
+        "approvedBy": "operator"
+      },
+      {
+        "id": "W-PYTORCH-EXCLUDED-SUBSYSTEMS",
+        "scope": "torch/_dynamo, torch/_inductor, torch/distributed, torch/jit, torch/onnx, torch/export, torch/fx, aten/src/ATen/native/{cpu,cuda,cudnn,hip,miopen,mps,metal,mkl,mkldnn,xnnpack,kleidiai,vulkan,quantized}",
+        "reason": "Exclude PyTorch's JIT/Dynamo/Inductor compiler stack, distributed collectives, and vendor/arch-specific low-level kernel trees; dense linear algebra and GPU compute are delegated via `crates/torch-ffi` rather than transliterated from SIMD/CUDA templates.",
+        "approvedBy": "operator"
+      }
+    ],
+    "strictDeadCodeLint": true
+  },
+  "verification": {
+    "auditMode": "risk-gated",
+    "sampleRate": 0.2,
+    "maxTaskRetries": 4,
+    "maxUnitRetries": 3,
+    "maxAuditRounds": 3,
+    "maxStage4Rounds": 15,
+    "stage4ParallelWidth": 3,
+    "commandTimeoutMs": 900000
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-pytorch-rust.mjs --capture",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-pytorch-rust.mjs --policy",
+    "differentialCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-pytorch-rust.mjs --differential",
+    "timeoutMs": 600000
+  },
+  "agents": {
+    "runtime": "copilot",
+    "concurrency": 8,
+    "timeoutMs": 3600000,
+    "tiers": {
+      "fast": {
+        "model": "gemini-4-neon",
+        "effort": "high",
+        "context": "long_context"
+      },
+      "balanced": {
+        "model": "gemini-4-neon",
+        "effort": "high",
+        "context": "long_context"
+      },
+      "frontier": {
+        "model": "gemini-4-neon",
+        "effort": "high",
+        "context": "long_context"
+      }
+    },
+    "byRole": {
+      "architect": {
+        "model": "gpt-6.2-astra",
+        "effort": "xhigh",
+        "context": "long_context"
+      }
+    },
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 2500,
+    "coalesceSmallTasks": true,
+    "wideUnit": {
+      "minParallelWidth": 3,
+      "minEstimatedLines": 10000
+    },
+    "polish": {
+      "enabled": false
+    },
+    "confinement": {
+      "enabled": true
+    }
+  },
+  "guidance": [
+    "Migrate PyTorch v2.15.0's core 'brain' (polyglot C++ `c10`, `ATen` core/views/native ops, `torch/csrc/autograd` + Python `torch/autograd`, `torch/nn`, `torch/optim`, `torch/utils/data`) into a layered Rust workspace, paired with an isolated FFI 'muscle' crate (`crates/torch-ffi`) for vendor-tuned CPU BLAS/LAPACK and optional GPU backends, plus an isolated `PyO3` Python bindings crate (`crates/torch-py`). Do NOT wrap, link against, or delegate to `libtorch`, `tch`, `torch-sys`, `candle`, `burn`, `dfdx`, `ort`, or upstream Python `torch`.",
+    "Strictly enforce crate-level safety separation: every core engine crate (`torch-c10`, `torch-aten-core`, `torch-aten-ops`, `torch-autograd`, `torch-nn`, `torch-optim`, `torch-data`, `torch-serialize`, `torch`, `torch-oracle`) MUST declare `#![forbid(unsafe_code)]` with zero `unsafe`, zero `extern \"C\"`, and zero native FFI dependencies. Only `crates/torch-ffi` (native BLAS/LAPACK + optional `metal`/`cuda` Cargo features) and `crates/torch-py` (`pyo3` Python `cdylib`) may touch FFI/unsafe, and BOTH must declare `#![deny(unsafe_op_in_unsafe_fn)]`, expose zero `pub unsafe fn` / `pub unsafe trait`, document every `unsafe` block with `// SAFETY:`, and include focused unit tests.",
+    "Design `crates/torch-ffi` around clean, safe, backend-agnostic Rust traits (`BlasBackend`, `LapackBackend`, `GpuDeviceBackend`): default CPU builds MUST work out of the box with a pure-Rust reference fallback AND accelerate dense GEMM/BMM/LAPACK via Apple `Accelerate` on macOS or `OpenBLAS` on Linux when linked (`cfg(feature = \"accelerate\")` / `cfg(feature = \"openblas\")` or runtime symbol resolution), while optional Cargo features `metal` (Apple Silicon Metal/MPS) and `cuda` (NVIDIA CUDA/cuBLAS/cuDNN) implement `GpuDeviceBackend` without breaking default `cargo test --workspace` on CPU-only hosts.",
+    "Design a layered, acyclic Cargo workspace optimized for Stage 3 parallelism: (1) `crates/torch-c10` (`ScalarType`, `Device`, `Layout`, `MemoryFormat`, `Storage`, `TensorImpl` with `Arc` + `AtomicU64` version counter, `DispatchKeySet`, `Allocator`, `TensorOptions`, `TorchError`) and `crates/torch-ffi` (safe BLAS/LAPACK + feature-gated `metal`/`cuda` FFI muscle) -> (2) `crates/torch-aten-core` (`Tensor` handle, strided view/slice/reshape/transpose/permute/expand/as_strided engine, broadcasting `TensorIterator`, `Dispatcher` registry, dtype promotion, RNG `Generator`) -> (3) `crates/torch-aten-ops` (elementwise, math, comparisons, reductions, softmax, indexing/gather/scatter, cat/stack/split, linear algebra delegating GEMM/BMM/Cholesky/QR/SVD/Solve to `torch-ffi`, conv2d/im2col/pooling) -> (4) `crates/torch-autograd` (reverse-mode `Node`/`Edge`/`SavedVariable` with version-counter mutation checks, topological `Engine`, `no_grad`/`inference_mode`, custom `Function`, higher-order `create_graph` backward, backward formulas aligned with `tools/autograd/derivatives.yaml`) -> (5) parallel independent downstream crates `crates/torch-nn` (`Module`, `Parameter`, `Linear`, `Conv2d`, `BatchNorm2d`, `LayerNorm`, `RMSNorm`, `Embedding`, `Dropout`, `MultiheadAttention`, scaled dot-product attention, `TransformerEncoderLayer`, activations, losses), `crates/torch-optim` (`Optimizer`, `SGD`, `Adam`, `AdamW`, LR schedulers), `crates/torch-data` (`Dataset`, `TensorDataset`, `Sampler`, `DataLoader`), and `crates/torch-serialize` (`state_dict` + SafeTensors binary codec) -> (6) facade crate `crates/torch`, isolated Python extension `crates/torch-py` (`pyo3`, `cdylib` + `rlib`), and CLI differential oracle binary `crates/torch-oracle` (`[[bin]] name = \"torch-oracle\"`).",
+    "Model PyTorch tensor aliasing and mutation idiomatically in safe Rust without fighting the borrow checker: represent `Tensor` as a cheap `Clone` handle around `Arc<TensorImpl>` where multiple strided views share `Arc<Storage>` (protected by `RwLock<StorageBuffer>` or `RwLock<Vec<u8>>` + `AtomicU64` version counter). In-place ops (`add_`, `mul_`, `zero_`, `copy_`) bump the shared version counter; `SavedVariable` captures the version at forward time and returns an explicit autograd in-place-modification error during `backward()` if the version changed.",
+    "Avoid Rust monomorphization compile-time explosions: do NOT mirror ATen's nested `AT_DISPATCH_ALL_TYPES_AND_COMPLEX` C++ macros across public crate boundaries. Keep cross-crate APIs type-erased (`Tensor`, `Scalar`, `ScalarType`) and confine typed slice dispatch (`f32`, `f64`, `i64`, `bool`, `f16`/`bf16` via `half`) inside leaf operator modules and `torch-ffi`.",
+    "Connect the C++ and Python source subgraphs explicitly in Stage 1: SCIP does not emit automatic call edges across PyTorch's generated `torch._C` CPython C-API boundary, so `charter.md` and the unit DAG must map `torch/nn`, `torch/optim`, `torch/autograd`, and `torch/utils/data` cleanly onto `crates/torch-autograd` and `crates/torch-aten-ops`, and map `crates/torch-py` onto the safe Rust facade `crates/torch`.",
+    "Proactively split monolithic C++ files via `submoduleSplits` in Stage 1 to maximize Stage 3 parallelism: `aten/src/ATen/native/TensorShape.cpp`, `aten/src/ATen/native/LinearAlgebra.cpp`, `aten/src/ATen/native/ReduceOps.cpp`, `aten/src/ATen/native/BinaryOps.cpp`, `aten/src/ATen/native/Convolution.cpp`, `aten/src/ATen/TensorIterator.cpp`, `c10/core/TensorImpl.cpp`, and `torch/csrc/autograd/engine.cpp`.",
+    "Implement the `torch-oracle` workspace CLI binary (`torch-oracle --scenario <id|all>`) matching the exact deterministic scenario inputs and canonical JSON output schema verified by `verify-pytorch-rust.mjs --differential`: `tensor-views-and-strides`, `elementwise-and-broadcast`, `reductions-and-softmax`, `indexing-gather-scatter`, `blas-matmul-and-bmm`, `lapack-linalg-decompositions`, `conv2d-and-pooling`, `autograd-dag-and-versioning`, `nn-norms-and-activations`, `attention-and-transformer-block`, `optim-mlp-training-loop`, and `dataloader-and-serialization`. Never hardcode or fabricate scenario outputs; every scenario must execute the real migrated Rust engine.",
+    "Retain upstream `LICENSE` (BSD-3-Clause) and `NOTICE` in the workspace root and port representative unit tests covering views/strides, broadcasting, BLAS/LAPACK parity, autograd version-counter & double-backward semantics, `nn` modules, `AdamW`/`SGD` optimizer steps, and `DataLoader`/SafeTensors round-trips."
+  ]
+}

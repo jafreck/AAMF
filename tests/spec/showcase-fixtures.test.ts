@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { loadMigrationSpec, resolvePolicySpec } from '../../src/spec/index.js';
+import { resolveAgentModel } from '../../src/agents/model-router.js';
+import type { AgentRole } from '../../src/spec/contracts.js';
 
 const FIXTURES_ROOT = resolve(import.meta.dirname, '..', 'fixtures');
 
@@ -214,5 +216,211 @@ describe.each(SHOWCASE_CASES)('$name showcase migration fixture', (sc) => {
     expect(res.status).toBe(1);
     expect(res.stderr).toContain(`Prohibited dependency '${sc.prohibitedDep}'`);
     expect(res.stderr).toContain('Prohibited FFI/extern construct');
+  });
+});
+
+describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + PyO3)', () => {
+  const pytorchDir = join(FIXTURES_ROOT, 'pytorch-rust-project');
+  const verifyScript = join(pytorchDir, 'verify-pytorch-rust.mjs');
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = join(import.meta.dirname, `.tmp-pytorch-showcase-${randomUUID()}`);
+    await mkdir(tmpDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  async function createPytorchWorkspace(opts: {
+    brainLibRs?: string;
+    brainExtraDep?: string;
+    ffiLibRs?: string;
+    ffiExtraDep?: string;
+    pyLibRs?: string;
+    pyCrateType?: string;
+    omitNotice?: boolean;
+  } = {}): Promise<void> {
+    const members = [
+      'crates/torch-autograd',
+      'crates/torch-ffi',
+      'crates/torch-py',
+      'crates/torch-oracle',
+    ];
+    for (const m of members) {
+      await mkdir(join(tmpDir, m, 'src'), { recursive: true });
+    }
+    await writeFile(join(tmpDir, 'LICENSE'), 'BSD-3-Clause\n', 'utf8');
+    if (!opts.omitNotice) {
+      await writeFile(join(tmpDir, 'NOTICE'), 'Upstream PyTorch notices\n', 'utf8');
+    }
+    await writeFile(
+      join(tmpDir, 'Cargo.toml'),
+      `[workspace]\nmembers = [${members.map((m) => `"${m}"`).join(', ')}]\n`,
+      'utf8',
+    );
+
+    const brainDep = opts.brainExtraDep ? `${opts.brainExtraDep} = "0.1"\n` : '';
+    await writeFile(
+      join(tmpDir, 'crates/torch-autograd/Cargo.toml'),
+      `[package]\nname = "torch-autograd"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\n${brainDep}`,
+      'utf8',
+    );
+    await writeFile(
+      join(tmpDir, 'crates/torch-autograd/src/lib.rs'),
+      opts.brainLibRs ?? '#![forbid(unsafe_code)]\npub fn backward(x: f32) -> f32 { x }\n',
+      'utf8',
+    );
+
+    const ffiDep = opts.ffiExtraDep ? `${opts.ffiExtraDep} = "0.2"\n` : 'libc = "0.2"\n';
+    await writeFile(
+      join(tmpDir, 'crates/torch-ffi/Cargo.toml'),
+      `[package]\nname = "torch-ffi"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\n${ffiDep}`,
+      'utf8',
+    );
+    await writeFile(
+      join(tmpDir, 'crates/torch-ffi/src/lib.rs'),
+      opts.ffiLibRs ?? [
+        '#![deny(unsafe_op_in_unsafe_fn)]',
+        'extern "C" {',
+        '    fn cblas_sgemm();',
+        '}',
+        'pub fn gemm_available() -> bool {',
+        '    // SAFETY: taking function address does not invoke foreign code.',
+        '    let _ptr = unsafe { cblas_sgemm as *const () };',
+        '    !_ptr.is_null()',
+        '}',
+        '#[cfg(test)]',
+        'mod tests {',
+        '    #[test]',
+        '    fn test_gemm_hook() { assert!(super::gemm_available()); }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const crateType = opts.pyCrateType ?? '["cdylib", "rlib"]';
+    await writeFile(
+      join(tmpDir, 'crates/torch-py/Cargo.toml'),
+      `[package]\nname = "torch-py"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\ncrate-type = ${crateType}\n\n[dependencies]\npyo3 = "0.24"\n`,
+      'utf8',
+    );
+    await writeFile(
+      join(tmpDir, 'crates/torch-py/src/lib.rs'),
+      opts.pyLibRs ?? '#![deny(unsafe_op_in_unsafe_fn)]\npub fn init_module() -> bool { true }\n',
+      'utf8',
+    );
+
+    await writeFile(
+      join(tmpDir, 'crates/torch-oracle/Cargo.toml'),
+      '[package]\nname = "torch-oracle"\nversion = "0.1.0"\nedition = "2024"\n\n[[bin]]\nname = "torch-oracle"\npath = "src/main.rs"\n',
+      'utf8',
+    );
+    await writeFile(join(tmpDir, 'crates/torch-oracle/src/main.rs'), 'fn main() {}\n', 'utf8');
+  }
+
+  it('loads strictly against MigrationSpecSchema and routes architect to gpt-6.2-astra xhigh and all other roles to gemini-4-neon high (long_context)', async () => {
+    const spec = await loadMigrationSpec(join(pytorchDir, 'migration.config.json'));
+    expect(spec.projectName).toBe('pytorch-to-rust');
+    expect(spec.source.language).toBe('cpp');
+    expect(spec.source.languages).toEqual(['cpp', 'c', 'python']);
+    expect(spec.target.language).toBe('rust');
+    expect(spec.source.buildProfiles.length).toBeGreaterThan(0);
+    expect(spec.source.assets.length).toBeGreaterThanOrEqual(4);
+    expect(spec.guidance.length).toBeGreaterThanOrEqual(8);
+
+    const policy = resolvePolicySpec(spec.policy);
+    expect(policy.style).toBe('native-rewrite');
+    expect(policy.ffi).toBe('allow-internal');
+    expect(policy.prohibitedDependencies).toContain('tch');
+    expect(policy.prohibitedDependencies).toContain('candle-core');
+    expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-FFI-MUSCLE')).toBe(true);
+    expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-PYO3-BINDINGS')).toBe(true);
+
+    expect(spec.oracle.captureCommand).toContain('--capture');
+    expect(spec.oracle.policyCommand).toContain('--policy');
+    expect(spec.oracle.differentialCommand).toContain('--differential');
+
+    const architectModel = resolveAgentModel(spec, 'architect');
+    expect(architectModel.model).toBe('gpt-6.2-astra');
+    expect(architectModel.effort).toBe('xhigh');
+    expect(architectModel.context).toBe('long_context');
+
+    const nonArchitectRoles: readonly AgentRole[] = [
+      'implementer',
+      'auditor',
+      'resolver',
+      'e2e-tester',
+      'doc-writer',
+      'refactorer',
+    ];
+    for (const role of nonArchitectRoles) {
+      for (const difficulty of ['low', 'medium', 'high'] as const) {
+        const resolved = resolveAgentModel(spec, role, { difficulty });
+        expect(resolved.model).toBe('gemini-4-neon');
+        expect(resolved.effort).toBe('high');
+        expect(resolved.context).toBe('long_context');
+      }
+    }
+  });
+
+  it('passes --policy with safe Rust brain, isolated BLAS/GPU torch-ffi muscle, and cdylib torch-py', async () => {
+    await createPytorchWorkspace();
+    const res = runPolicyScript(verifyScript, tmpDir);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toContain('PASSED');
+    expect(res.stdout).toContain('crates/torch-ffi');
+    expect(res.stdout).toContain('crates/torch-py');
+  });
+
+  it('rejects unsafe, extern "C", and FFI/pyo3 dependencies in core brain crates', async () => {
+    await createPytorchWorkspace({
+      brainExtraDep: 'libc',
+      brainLibRs: [
+        'extern "C" { fn native_gemm(); }',
+        'pub fn bad(x: &[f32]) -> f32 {',
+        '    // SAFETY: disallowed in core brain crate',
+        '    unsafe { *x.get_unchecked(0) }',
+        '}',
+      ].join('\n'),
+    });
+    const res = runPolicyScript(verifyScript, tmpDir);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("Native FFI dependency 'libc'");
+    expect(res.stderr).toContain('Prohibited FFI/extern construct in core crate');
+    expect(res.stderr).toContain('Disallowed `unsafe` in core brain crate');
+  });
+
+  it('rejects libtorch linking, pub unsafe API leaks, and missing SAFETY/deny/tests in crates/torch-ffi', async () => {
+    await createPytorchWorkspace({
+      ffiExtraDep: 'tch',
+      ffiLibRs: [
+        '#[link(name = "torch_cpu")]',
+        'extern "C" { fn at_matmul(); }',
+        'pub unsafe fn leaked() { unsafe { at_matmul(); } }',
+      ].join('\n'),
+    });
+    const res = runPolicyScript(verifyScript, tmpDir);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("Prohibited dependency 'tch'");
+    expect(res.stderr).toContain("Forbidden libtorch/ATen native link 'torch_cpu'");
+    expect(res.stderr).toContain('leaks unsafe public API');
+    expect(res.stderr).toContain('Missing `// SAFETY:`');
+    expect(res.stderr).toContain('unsafe_op_in_unsafe_fn');
+    expect(res.stderr).toContain('unit tests');
+  });
+
+  it('rejects upstream Python torch delegation, missing cdylib, and missing NOTICE', async () => {
+    await createPytorchWorkspace({
+      omitNotice: true,
+      pyCrateType: '["rlib"]',
+      pyLibRs: 'pub fn cheat(py: &Py) { let _ = py.import("torch"); }\n',
+    });
+    const res = runPolicyScript(verifyScript, tmpDir);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain('Missing upstream PyTorch `NOTICE`');
+    expect(res.stderr).toContain('cdylib');
+    expect(res.stderr).toContain('Forbidden upstream Python `torch` delegation');
   });
 });

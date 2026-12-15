@@ -280,4 +280,27 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     const prompt2 = await assembler.assemble({ role: 'implementer', unitId: 'alpha' });
     expect(prompt2.unitPrefix).toContain('Updated trait seam v2');
   });
+
+  it('lists all configured polyglot source languages in Layer 1 language hints', async () => {
+    const polyglotSpec = parseMigrationSpec({
+      projectName: 'polyglot-mig',
+      source: {
+        path: '/abs/source/pytorch',
+        language: 'cpp',
+        languages: ['cpp', 'c', 'python'],
+      },
+      target: {
+        outputPath: '/abs/target/pytorch-rs',
+        language: 'rust',
+      },
+    });
+    const assembler = new PromptAssembler(polyglotSpec);
+    const prompt = await assembler.assemble({ role: 'architect' });
+    expect(prompt.systemPrefix).toContain('- **Source Language**: cpp (polyglot: cpp, c, python)');
+
+    const singleLangAssembler = new PromptAssembler(makeSpec());
+    const singlePrompt = await singleLangAssembler.assemble({ role: 'architect' });
+    expect(singlePrompt.systemPrefix).toContain('- **Source Language**: c\n');
+    expect(singlePrompt.systemPrefix).not.toContain('(polyglot:');
+  });
 });
