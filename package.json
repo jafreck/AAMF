@@ -20,6 +20,7 @@
     "lint": "npm run typecheck && npm run lint:static",
     "ci:prepush": "npm run lint",
     "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
+    "demo:generate": "node scripts/generate-demo.mjs",
     "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
