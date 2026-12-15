@@ -823,8 +823,18 @@ function aggregateShardOutcomes(
       const existingIdx = dedupIndex.get(dupKey);
       if (existingIdx !== undefined) {
         const existing = aggregatedFindings[existingIdx]!;
+        const mergedRepairPaths =
+          existing.repairPaths || f.repairPaths
+            ? [...new Set([...(existing.repairPaths ?? []), ...(f.repairPaths ?? [])])].sort()
+            : undefined;
         if (SEVERITY_RANK[f.severity] > SEVERITY_RANK[existing.severity]) {
-          aggregatedFindings[existingIdx] = { ...f, id: existing.id };
+          aggregatedFindings[existingIdx] = {
+            ...f,
+            id: existing.id,
+            ...(mergedRepairPaths && mergedRepairPaths.length > 0 ? { repairPaths: mergedRepairPaths } : {}),
+          };
+        } else if (mergedRepairPaths && mergedRepairPaths.length > 0) {
+          aggregatedFindings[existingIdx] = { ...existing, repairPaths: mergedRepairPaths };
         }
         continue;
       }
