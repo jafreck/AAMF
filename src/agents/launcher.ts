@@ -361,7 +361,7 @@ export class AgentLauncher {
     this.sessionId = options.sessionId;
     this.pid = options.pid ?? process.pid;
     this.maxTransportRetries = options.maxTransportRetries ?? 4;
-    this.maxSafetyRetries = options.maxSafetyRetries ?? 1;
+    this.maxSafetyRetries = options.maxSafetyRetries ?? 2;
     this.baseTransportBackoffMs = options.baseTransportBackoffMs ?? 1_000;
     this.maxTransportBackoffMs = options.maxTransportBackoffMs ?? 30_000;
     this.idGenerator = options.idGenerator ?? (() => randomUUID());

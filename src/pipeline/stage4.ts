@@ -700,8 +700,17 @@ async function runStage4ConvergenceLoop(
               }
             }
             if (auditResult.evidence?.['auditorInvocationFailed'] === true) {
-              const auditErrPack = buildDiagnosticPack([auditResult]);
-              throw new Error(`${auditFailurePrefix}: ${auditErrPack.summary}`);
+              const actionableAuditFindings = auditResult.findings.filter(
+                (f) => f.category !== 'audit-error',
+              );
+              if (actionableAuditFindings.length === 0) {
+                const auditErrPack = buildDiagnosticPack([auditResult]);
+                throw new Error(`${auditFailurePrefix}: ${auditErrPack.summary}`);
+              }
+              const erroredShardCount = auditResult.findings.length - actionableAuditFindings.length;
+              ctx.logger.warn(
+                `Stage 4 cross-unit audit (${scopeLabel}) had ${erroredShardCount} failed shard(s) alongside ${actionableAuditFindings.length} actionable finding(s) from healthy shards; repairing healthy findings now and re-running failed shard(s) on the next round`,
+              );
             }
           }
 
@@ -741,8 +750,15 @@ async function runStage4ConvergenceLoop(
 
         const isAuditOnlyFailure =
           verifyOutcome.passed && auditResult !== undefined && !auditResult.passed;
+        const actionableAuditResult: GateResult | undefined =
+          isAuditOnlyFailure && auditResult!.evidence?.['auditorInvocationFailed'] === true
+            ? {
+                ...auditResult!,
+                findings: auditResult!.findings.filter((f) => f.category !== 'audit-error'),
+              }
+            : auditResult;
         const roundResults: readonly GateResult[] = isAuditOnlyFailure
-          ? [...verifyOutcome.results, auditResult!]
+          ? [...verifyOutcome.results, actionableAuditResult!]
           : verifyOutcome.results;
 
         if (evaluatedThisRound) {

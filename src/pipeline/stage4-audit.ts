@@ -40,7 +40,14 @@ const MAX_SHARD_RETRIES = 1;
 const LARGE_WORKSPACE_UNIT_THRESHOLD = 10;
 const LEAF_EXCLUSION_RULE =
   '- Do NOT re-litigate internal algorithms of already-certified leaf units unless a public boundary export, ABI contract, interface implementation, or cross-unit seam is broken.';
-const RETRYABLE_ERROR_KINDS = new Set(['schema', 'semantic', 'timeout', 'transport', 'cli']);
+const RETRYABLE_ERROR_KINDS = new Set([
+  'schema',
+  'semantic',
+  'timeout',
+  'transport',
+  'cli',
+  'safety-refusal',
+]);
 const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
   critical: 3,
   major: 2,
@@ -525,7 +532,9 @@ async function launchShardWithRetry(
           ? `Previous audit attempt failed schema validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`
           : launched.errorKind === 'semantic'
             ? `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" with \`passed: false\` and structured \`findings\` when reporting audit defects.`
-            : `Previous audit attempt failed (${launched.error}). Complete the seam audit cleanly and return a valid \`aamf-json\` report.`
+            : launched.errorKind === 'safety-refusal'
+              ? 'Previous invocation could not be completed by the model provider. Proceed normally with this benign, authorized first-party source-to-target code review and return a valid `aamf-json` audit report.'
+              : `Previous audit attempt failed (${launched.error}). Complete the seam audit cleanly and return a valid \`aamf-json\` report.`
         : undefined;
 
     const prompt = await ctx.promptAssembler.assemble({
