@@ -352,6 +352,32 @@ describe('stubAndFfiPolicyGate', () => {
     expect(res.findings[0]?.category).toBe('prohibited-ffi');
   });
 
+  it('enforces ffi=allow-internal containment from scoped ffi:<dir> waivers when internalFfiAllowedPaths is omitted', async () => {
+    const res = await stubAndFfiPolicyGate.run({
+      treeOid: TREE_OID,
+      languagePack: RUST_PACK,
+      policy: {
+        ffi: 'allow-internal',
+        waivers: [{ id: 'W-FFI', scope: 'ffi:crates/torch-ffi', reason: 'Isolated BLAS/GPU muscle' }],
+      },
+      files: [
+        {
+          path: 'crates/torch-ffi/src/blas.rs',
+          content: 'extern "C" { fn cblas_sgemm(); }\n',
+        },
+        {
+          path: 'crates/torch-autograd/src/engine.rs',
+          content: 'extern "C" { fn disallowed_in_brain(); }\n',
+        },
+      ],
+    });
+
+    expect(res.passed).toBe(false);
+    expect(res.findings).toHaveLength(1);
+    expect(res.findings[0]?.filePath).toBe('crates/torch-autograd/src/engine.rs');
+    expect(res.findings[0]?.category).toBe('prohibited-ffi');
+  });
+
   it('allows FFI under ffi=allow and works with TypeScript policy patterns', async () => {
     const res = await stubAndFfiPolicyGate.run({
       treeOid: TREE_OID,

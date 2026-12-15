@@ -51,6 +51,9 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         ?? new SourceIndexService({
           stateDir: ctx.stateDir,
           logger: ctx.logger,
+          ...(ctx.spec.pipeline.indexTimeoutMs !== undefined
+            ? { indexTimeoutMs: ctx.spec.pipeline.indexTimeoutMs }
+            : {}),
         });
 
       const sourceIndex = await runWithSpan(

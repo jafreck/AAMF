@@ -115,6 +115,10 @@ const ALL_SCENARIOS = [
   'attention-and-transformer-block',
   'optim-mlp-training-loop',
   'dataloader-and-serialization',
+  'fft-special-and-signal-windows',
+  'distributions-and-kl',
+  'sparse-and-nested-tensors',
+  'amp-and-functional-autograd',
 ];
 
 const SMOKE_SCENARIOS = [
@@ -125,18 +129,22 @@ const SMOKE_SCENARIOS = [
 ];
 
 const SCENARIO_TOLERANCES = {
-  'tensor-views-and-strides':        { atol: 1e-6, rtol: 1e-6 },
+  'tensor-views-and-strides':        { atol: 1e-6, rtol: 1e-6, checkStrides: true },
   'elementwise-and-broadcast':       { atol: 1e-5, rtol: 1e-5 },
   'reductions-and-softmax':          { atol: 1e-5, rtol: 1e-5 },
   'indexing-gather-scatter':         { atol: 1e-6, rtol: 1e-6 },
   'blas-matmul-and-bmm':             { atol: 1e-4, rtol: 1e-4 },
   'lapack-linalg-decompositions':    { atol: 5e-4, rtol: 5e-4 },
-  'conv2d-and-pooling':              { atol: 1e-4, rtol: 1e-4 },
+  'conv2d-and-pooling':              { atol: 2e-4, rtol: 2e-4 },
   'autograd-dag-and-versioning':     { atol: 1e-4, rtol: 1e-4 },
-  'nn-norms-and-activations':        { atol: 2e-4, rtol: 2e-4 },
+  'nn-norms-and-activations':        { atol: 3e-4, rtol: 3e-4 },
   'attention-and-transformer-block': { atol: 5e-4, rtol: 5e-4 },
   'optim-mlp-training-loop':         { atol: 5e-4, rtol: 5e-4 },
   'dataloader-and-serialization':    { atol: 1e-6, rtol: 1e-6 },
+  'fft-special-and-signal-windows':  { atol: 2e-4, rtol: 2e-4 },
+  'distributions-and-kl':            { atol: 3e-4, rtol: 3e-4 },
+  'sparse-and-nested-tensors':       { atol: 2e-4, rtol: 2e-4 },
+  'amp-and-functional-autograd':     { atol: 5e-4, rtol: 5e-4 },
 };
 
 function parseArgs(argv) {
@@ -147,7 +155,7 @@ function parseArgs(argv) {
     targetDir: process.env.AAMF_TARGET_PATH || process.cwd(),
     sourceDir: process.env.AAMF_SOURCE_PATH || resolve(SCRIPT_DIR, 'pytorch-src', 'pytorch'),
     oracleDir: process.env.AAMF_ORACLE_DIR || resolve(SCRIPT_DIR, '.aamf', 'oracle'),
-    pythonBin: process.env.PYTORCH_ORACLE_PYTHON || 'python3',
+    pythonBin: process.env.PYTORCH_ORACLE_PYTHON || null,
     suite: process.env.PYTORCH_ORACLE_SUITE || 'full',
     scenario: null,
     checkPyo3: process.env.PYTORCH_ORACLE_CHECK_PYO3 === '1',
@@ -212,20 +220,99 @@ async function walkFiles(dir, predicate, out = []) {
   return out;
 }
 
-function stripCommentsForScan(line) {
-  return line
-    .replace(/\/\*.*?\*\//g, '')
-    .replace(/\/\/.*$/, '');
-}
-
 function stripStringsForScan(line) {
   return line.replace(/"(?:\\.|[^"\\])*"/g, '""');
 }
 
-function splitProductionLines(source) {
-  const lines = source.split(/\r?\n/);
-  const cfgTestIdx = lines.findIndex((l) => /^\s*#\[cfg\(test\)\]/.test(l));
-  return cfgTestIdx === -1 ? lines : lines.slice(0, cfgTestIdx);
+/**
+ * Strip Rust line and nested multiline block comments across all lines,
+ * preserving line numbers, and skip `#[cfg(test)]` items/modules by brace depth
+ * (never dropping production code that appears after a `#[cfg(test)]` item).
+ */
+function extractProductionLines(source) {
+  const rawLines = source.split(/\r?\n/);
+  const noCommentLines = [];
+  let blockDepth = 0;
+
+  for (const raw of rawLines) {
+    let out = '';
+    let inString = false;
+    let escape = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (blockDepth > 0) {
+        if (ch === '/' && next === '*') {
+          blockDepth++;
+          i++;
+        } else if (ch === '*' && next === '/') {
+          blockDepth--;
+          i++;
+        }
+        continue;
+      }
+      if (inString) {
+        out += ch;
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') {
+        blockDepth++;
+        i++;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+    noCommentLines.push(out);
+  }
+
+  const prod = [];
+  let pendingCfgTest = false;
+  let skipBraceDepth = 0;
+
+  for (let idx = 0; idx < rawLines.length; idx++) {
+    const noComments = noCommentLines[idx];
+    const code = stripStringsForScan(noComments);
+
+    if (skipBraceDepth > 0) {
+      for (const ch of code) {
+        if (ch === '{') skipBraceDepth++;
+        else if (ch === '}') skipBraceDepth = Math.max(0, skipBraceDepth - 1);
+      }
+      continue;
+    }
+
+    if (/^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]/.test(code)) {
+      pendingCfgTest = true;
+      continue;
+    }
+
+    if (pendingCfgTest) {
+      const trimmed = code.trim();
+      if (trimmed === '' || trimmed.startsWith('#[')) continue;
+      let opened = false;
+      for (const ch of code) {
+        if (ch === '{') {
+          skipBraceDepth++;
+          opened = true;
+        } else if (ch === '}') {
+          skipBraceDepth = Math.max(0, skipBraceDepth - 1);
+        }
+      }
+      if (opened || trimmed.endsWith(';')) {
+        pendingCfgTest = false;
+      }
+      continue;
+    }
+
+    prod.push({ lineNo: idx + 1, raw: rawLines[idx], noComments, code });
+  }
+
+  return { rawLines, prod };
 }
 
 function resolveCrateDirRel(targetDir, absPath) {
@@ -237,35 +324,77 @@ function resolveCrateDirRel(targetDir, absPath) {
   return '.';
 }
 
-function parseCargoDependencyNames(tomlText) {
+/**
+ * Parse Cargo.toml dependencies, resolving `package = "..."` renames across
+ * inline tables, dotted keys, and `[dependencies.<alias>]` subtables, while
+ * distinguishing `[workspace.dependencies]` from package dependency sections.
+ */
+function parseCargoDependencies(tomlText) {
   const deps = [];
   let inDepSection = false;
+  let isWorkspaceDep = false;
+  let subtableAlias = null;
+  let subtablePkg = null;
+
+  const flushSubtable = () => {
+    if (subtableAlias) {
+      deps.push({ name: subtablePkg ?? subtableAlias, isWorkspaceDep });
+    }
+    subtableAlias = null;
+    subtablePkg = null;
+  };
+
   for (const rawLine of tomlText.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '').trim();
     if (!line) continue;
     const header = /^\[([^\]]+)\]$/.exec(line);
     if (header) {
+      flushSubtable();
       const sec = header[1].trim();
+      isWorkspaceDep = sec === 'workspace.dependencies' || sec.startsWith('workspace.dependencies.');
+      const named = /^(?:workspace\.|target\.[^.]+\.)?(?:dependencies|build-dependencies|dev-dependencies)\.([A-Za-z0-9_-]+)$/.exec(sec);
+      if (named) {
+        inDepSection = false;
+        subtableAlias = named[1];
+        continue;
+      }
       inDepSection =
         sec === 'dependencies' ||
         sec === 'build-dependencies' ||
         sec === 'dev-dependencies' ||
         sec === 'workspace.dependencies' ||
         /^target\.[^.]+\.(?:dependencies|build-dependencies|dev-dependencies)$/.test(sec);
-      const named = /(?:^|\.)(?:dependencies|build-dependencies|dev-dependencies)\.([A-Za-z0-9_-]+)$/.exec(sec);
-      if (named) deps.push(named[1]);
       continue;
     }
+
+    if (subtableAlias) {
+      const pkgMatch = /^package\s*=\s*"([^"]+)"/.exec(line);
+      if (pkgMatch) subtablePkg = pkgMatch[1];
+      continue;
+    }
+
     if (!inDepSection) continue;
-    const kv = /^([A-Za-z0-9_-]+)\s*(?:\.[A-Za-z0-9_-]+\s*)?=/.exec(line);
-    if (kv) deps.push(kv[1]);
+
+    const dottedPkg = /^([A-Za-z0-9_-]+)\.package\s*=\s*"([^"]+)"/.exec(line);
+    if (dottedPkg) {
+      deps.push({ name: dottedPkg[2], isWorkspaceDep });
+      continue;
+    }
+
+    const kv = /^([A-Za-z0-9_-]+)(?:\.[A-Za-z0-9_-]+)?\s*=\s*(.+)$/.exec(line);
+    if (kv) {
+      const inlinePkg = /\bpackage\s*=\s*"([^"]+)"/.exec(kv[2]);
+      deps.push({ name: inlinePkg ? inlinePkg[1] : kv[1], isWorkspaceDep });
+    }
   }
+  flushSubtable();
   return deps;
 }
 
-function hasSafetyCommentNearby(lines, index) {
-  for (let j = Math.max(0, index - 3); j <= index; j++) {
-    if (/\/\/\s*SAFETY\s*:/.test(lines[j])) return true;
+function hasSafetyCommentNearby(rawLines, oneBasedLineNo) {
+  const idx = oneBasedLineNo - 1;
+  for (let j = Math.max(0, idx - 3); j <= idx; j++) {
+    if (/\/\/\s*SAFETY\s*:/.test(rawLines[j])) return true;
   }
   return false;
 }
@@ -313,20 +442,21 @@ async function runPolicyCheck(targetDir) {
       foundOracleBin = true;
     }
 
-    for (const dep of parseCargoDependencyNames(content)) {
-      const norm = dep.toLowerCase();
+    for (const dep of parseCargoDependencies(content)) {
+      const norm = dep.name.toLowerCase();
       if (PROHIBITED_CRATES.has(norm)) {
-        violations.push(`Prohibited dependency '${dep}' in '${relPath}' (delegating to libtorch or rival ML framework is forbidden).`);
+        violations.push(`Prohibited dependency '${dep.name}' in '${relPath}' (delegating to libtorch or rival ML framework is forbidden).`);
         continue;
       }
-      if (FFI_MUSCLE_ONLY_CRATES.has(norm) && crateDir !== FFI_CRATE_DIR && crateDir !== '.') {
+      const allowInWorkspaceSection = crateDir === '.' && dep.isWorkspaceDep;
+      if (FFI_MUSCLE_ONLY_CRATES.has(norm) && crateDir !== FFI_CRATE_DIR && !allowInWorkspaceSection) {
         violations.push(
-          `Native FFI dependency '${dep}' in '${relPath}' is only permitted inside '${FFI_CRATE_DIR}'.`,
+          `Native FFI dependency '${dep.name}' in '${relPath}' is only permitted inside '${FFI_CRATE_DIR}' (or root [workspace.dependencies]).`,
         );
       }
-      if (PYO3_ONLY_CRATES.has(norm) && crateDir !== PY_CRATE_DIR && crateDir !== '.') {
+      if (PYO3_ONLY_CRATES.has(norm) && crateDir !== PY_CRATE_DIR && !allowInWorkspaceSection) {
         violations.push(
-          `Python binding dependency '${dep}' in '${relPath}' is only permitted inside '${PY_CRATE_DIR}'.`,
+          `Python binding dependency '${dep.name}' in '${relPath}' is only permitted inside '${PY_CRATE_DIR}' (or root [workspace.dependencies]).`,
         );
       }
     }
@@ -344,7 +474,13 @@ async function runPolicyCheck(targetDir) {
   const ensureStats = (crateDir) => {
     let s = crateStats.get(crateDir);
     if (!s) {
-      s = { unsafeCount: 0, hasDenyUnsafeOp: false, hasUnitTest: false };
+      s = {
+        unsafeCount: 0,
+        hasDenyUnsafeOp: false,
+        hasForbidUnsafe: false,
+        hasCrateRoot: false,
+        hasUnitTest: false,
+      };
       crateStats.set(crateDir, s);
     }
     return s;
@@ -364,26 +500,28 @@ async function runPolicyCheck(targetDir) {
     if (/#!\[deny\([^\]]*unsafe_op_in_unsafe_fn/.test(content)) {
       stats.hasDenyUnsafeOp = true;
     }
+    if (relPath === `${crateDir}/src/lib.rs` || relPath === `${crateDir}/src/main.rs`) {
+      stats.hasCrateRoot = true;
+      if (/#!\[forbid\([^\]]*unsafe_code/.test(content)) {
+        stats.hasForbidUnsafe = true;
+      }
+    }
 
-    const prodLines = splitProductionLines(content);
-    for (let i = 0; i < prodLines.length; i++) {
-      const raw = prodLines[i];
-      const noComments = stripCommentsForScan(raw);
-      const code = stripStringsForScan(noComments);
-
+    const { rawLines, prod } = extractProductionLines(content);
+    for (const { lineNo, noComments, code } of prod) {
       // Never allow linking libtorch / c10 / ATen anywhere, including build.rs or torch-ffi.
       const linkMatch = /#\[link\([^)]*name\s*=\s*"([^"]+)"/.exec(noComments);
       if (linkMatch && FORBIDDEN_LINK_LIBS.test(linkMatch[1])) {
-        violations.push(`Forbidden libtorch/ATen native link '${linkMatch[1]}' at '${relPath}:${i + 1}'.`);
+        violations.push(`Forbidden libtorch/ATen native link '${linkMatch[1]}' at '${relPath}:${lineNo}'.`);
       }
-      const cargoLinkMatch = /cargo:rustc-link-lib=(?:[a-zA-Z0-9_-]+=)?([^\s"']+)/.exec(noComments);
+      const cargoLinkMatch = /cargo::?rustc-link-lib=(?:[a-zA-Z0-9_-]+=)?([^\s"']+)/.exec(noComments);
       if (cargoLinkMatch && FORBIDDEN_LINK_LIBS.test(cargoLinkMatch[1])) {
-        violations.push(`Forbidden libtorch/ATen build.rs link '${cargoLinkMatch[1]}' at '${relPath}:${i + 1}'.`);
+        violations.push(`Forbidden libtorch/ATen build.rs link '${cargoLinkMatch[1]}' at '${relPath}:${lineNo}'.`);
       }
 
       // Never allow torch-py to import upstream Python `torch`.
       if (isPyCrate && /\bimport(?:_bound)?\s*\(\s*"torch(?:\.[^"]*)?"\s*\)/.test(noComments)) {
-        violations.push(`Forbidden upstream Python \`torch\` delegation in '${relPath}:${i + 1}'.`);
+        violations.push(`Forbidden upstream Python \`torch\` delegation in '${relPath}:${lineNo}'.`);
       }
 
       const hasFfiConstruct =
@@ -393,7 +531,7 @@ async function runPolicyCheck(targetDir) {
 
       if (hasFfiConstruct && !isFfiCrate) {
         violations.push(
-          `Prohibited FFI/extern construct in core crate at '${relPath}:${i + 1}' (FFI is permitted only in '${FFI_CRATE_DIR}').`,
+          `Prohibited FFI/extern construct in core crate at '${relPath}:${lineNo}' (FFI is permitted only in '${FFI_CRATE_DIR}').`,
         );
       }
 
@@ -404,7 +542,7 @@ async function runPolicyCheck(targetDir) {
 
       if (!isFfiCrate && !isPyCrate) {
         violations.push(
-          `Disallowed \`unsafe\` in core brain crate '${crateDir}' at '${relPath}:${i + 1}'. Core crates must be 100% safe Rust.`,
+          `Disallowed \`unsafe\` in core brain crate '${crateDir}' at '${relPath}:${lineNo}'. Core crates must be 100% safe Rust.`,
         );
         continue;
       }
@@ -414,20 +552,26 @@ async function runPolicyCheck(targetDir) {
       // Public API of both `torch-ffi` and `torch-py` MUST stay 100% safe.
       if (/\bpub(?:\s*\([^)]*\))?\s+unsafe\s+(?:fn|trait)\b/.test(codeNoAttrs)) {
         violations.push(
-          `Crate '${crateDir}' leaks unsafe public API at '${relPath}:${i + 1}' (public API must be 100% safe).`,
+          `Crate '${crateDir}' leaks unsafe public API at '${relPath}:${lineNo}' (public API must be 100% safe).`,
         );
       }
 
-      // Every unsafe block / impl must have a nearby `// SAFETY:` justification.
-      if (/\bunsafe\s*(?:\{|impl\b|extern\b)/.test(codeNoAttrs) && !hasSafetyCommentNearby(prodLines, i)) {
+      // Every unsafe block / impl / extern / private unsafe fn must have a nearby `// SAFETY:` justification.
+      if (/\bunsafe\s*(?:\{|impl\b|extern\b|fn\b)/.test(codeNoAttrs) && !hasSafetyCommentNearby(rawLines, lineNo)) {
         violations.push(
-          `Missing \`// SAFETY:\` invariant comment immediately above \`unsafe\` at '${relPath}:${i + 1}'.`,
+          `Missing \`// SAFETY:\` invariant comment immediately above \`unsafe\` at '${relPath}:${lineNo}'.`,
         );
       }
     }
   }
 
   for (const [crateDir, stats] of crateStats.entries()) {
+    const isBrainCrate = crateDir !== '.' && crateDir !== FFI_CRATE_DIR && crateDir !== PY_CRATE_DIR;
+    if (isBrainCrate && stats.hasCrateRoot && !stats.hasForbidUnsafe) {
+      violations.push(
+        `Core brain crate '${crateDir}' must declare \`#![forbid(unsafe_code)]\` in its crate root (\`src/lib.rs\` or \`src/main.rs\`).`,
+      );
+    }
     if ((crateDir === FFI_CRATE_DIR || crateDir === PY_CRATE_DIR) && stats.unsafeCount > 0) {
       if (!stats.hasDenyUnsafeOp) {
         violations.push(
@@ -465,12 +609,15 @@ async function runPolicyCheck(targetDir) {
  * bit-identical inputs without RNG stream divergence.
  */
 const PYTORCH_ORACLE_CAPTURE_PY = `
+import hashlib
 import json
 import math
+import struct
 import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.distributions as dist
 from torch.utils.data import TensorDataset, DataLoader
 
 def det_tensor(shape, scale=1.0, offset=0.0, dtype=torch.float32):
@@ -511,7 +658,8 @@ def run_elementwise_and_broadcast():
     c = (a + b) * (b - 0.3 * a)
     d = torch.exp(a.clamp(-1.0, 1.0)) + torch.log(b.abs() + 0.5) + torch.sin(a) - torch.tanh(b)
     w = torch.where(a > 0.0, c, d)
-    return {"arith": pack(c), "transcendental": pack(d), "where_out": pack(w)}
+    ein = torch.einsum("bij,bjk->bik", det_tensor([2, 3, 4], scale=0.5), det_tensor([2, 4, 2], scale=0.5))
+    return {"arith": pack(c), "transcendental": pack(d), "where_out": pack(w), "einsum": pack(ein)}
 
 def run_reductions_and_softmax():
     x = det_tensor([3, 4, 5], scale=1.8)
@@ -568,35 +716,45 @@ def run_lapack_linalg_decompositions():
     rhs = det_tensor([4, 2], scale=1.0)
     chol = torch.linalg.cholesky(spd)
     sol = torch.linalg.solve(spd, rhs)
-    q, r = torch.linalg.qr(raw + 1.5 * torch.eye(4))
-    s = torch.linalg.svdvals(raw + 1.5 * torch.eye(4))
+    mat = raw + 1.5 * torch.eye(4)
+    q, r = torch.linalg.qr(mat)
+    s = torch.linalg.svdvals(mat)
     det = torch.linalg.det(spd).reshape(1)
     inv = torch.linalg.inv(spd)
     return {
         "cholesky": pack(chol),
         "solve": pack(sol),
         "qr_recon": pack(q @ r),
+        "qr_ortho": pack(q.T @ q),
+        "qr_lower_zero": pack(torch.tril(r, diagonal=-1)),
         "svdvals": pack(s),
         "det": pack(det),
         "inv_check": pack(spd @ inv),
     }
 
 def run_conv2d_and_pooling():
-    x = det_tensor([2, 3, 6, 6], scale=0.8).requires_grad_(True)
-    w = det_tensor([4, 3, 3, 3], scale=0.4).requires_grad_(True)
-    b = det_tensor([4], scale=0.2).requires_grad_(True)
-    y = F.conv2d(x, w, b, stride=1, padding=1)
-    p1 = F.max_pool2d(y, kernel_size=2, stride=2)
-    p2 = F.avg_pool2d(y, kernel_size=2, stride=2)
-    loss = (p1.pow(2).mean() + p2.mean())
+    x = det_tensor([2, 4, 8, 8], scale=0.8).requires_grad_(True)
+    w1 = det_tensor([4, 4, 3, 3], scale=0.35).requires_grad_(True)
+    b1 = det_tensor([4], scale=0.2).requires_grad_(True)
+    y1 = F.conv2d(x, w1, b1, stride=1, padding=1)
+    # Grouped + strided + dilated conv2d
+    w2 = det_tensor([4, 2, 3, 3], scale=0.3).requires_grad_(True)
+    b2 = det_tensor([4], scale=0.1).requires_grad_(True)
+    y2 = F.conv2d(y1, w2, b2, stride=2, padding=2, dilation=2, groups=2)
+    p_max = F.max_pool2d(y1, kernel_size=2, stride=2)
+    p_avg = F.avg_pool2d(y1, kernel_size=2, stride=2)
+    p_adapt = F.adaptive_avg_pool2d(y2, output_size=(2, 2))
+    loss = p_max.pow(2).mean() + p_avg.mean() + p_adapt.pow(2).mean()
     loss.backward()
     return {
-        "conv_out": pack(y),
-        "max_pool": pack(p1),
-        "avg_pool": pack(p2),
+        "conv_basic": pack(y1),
+        "conv_grouped_dilated": pack(y2),
+        "max_pool": pack(p_max),
+        "avg_pool": pack(p_avg),
+        "adaptive_avg_pool": pack(p_adapt),
         "x_grad": pack(x.grad),
-        "w_grad": pack(w.grad),
-        "b_grad": pack(b.grad),
+        "w1_grad": pack(w1.grad),
+        "w2_grad": pack(w2.grad),
     }
 
 def run_autograd_dag_and_versioning():
@@ -604,7 +762,11 @@ def run_autograd_dag_and_versioning():
     y = det_tensor([3, 4], scale=0.5, offset=0.3).requires_grad_(True)
     h1 = (x * y).sin()
     h2 = (x + 2.0 * y).tanh()
-    out = (h1 * h2 + x.pow(2)).sum()
+    # Verify detach stops gradient flow along the detached branch.
+    detached_term = (x.detach() * y).sum()
+    with torch.no_grad():
+        nograd_val = (x + y) * 0.5
+    out = (h1 * h2 + x.pow(2)).sum() + detached_term
     gx, gy = torch.autograd.grad(out, (x, y), create_graph=True)
     second_loss = (gx.pow(2).sum() + gy.sum())
     second_loss.backward()
@@ -624,63 +786,122 @@ def run_autograd_dag_and_versioning():
         "first_gy": pack(gy),
         "second_x_grad": pack(x.grad),
         "second_y_grad": pack(y.grad),
+        "nograd_requires_grad": bool(nograd_val.requires_grad),
         "inplace_version_error": version_error_caught,
     }
 
 def run_nn_norms_and_activations():
-    x = det_tensor([2, 4, 6], scale=0.9).requires_grad_(True)
+    emb_w = det_tensor([10, 6], scale=0.5).requires_grad_(True)
+    ids = torch.tensor([[0, 3, 7, 2], [9, 1, 4, 5]], dtype=torch.long)
+    x = F.embedding(ids, emb_w)
     ln_w = det_tensor([6], scale=0.2, offset=1.0).requires_grad_(True)
     ln_b = det_tensor([6], scale=0.1).requires_grad_(True)
     ln_out = F.layer_norm(x, [6], ln_w, ln_b, eps=1e-5)
-    act = F.gelu(ln_out) + F.silu(ln_out)
+    rms_w = det_tensor([6], scale=0.15, offset=1.0).requires_grad_(True)
+    rms_out = F.rms_norm(x, [6], rms_w, eps=1e-5)
+    # BatchNorm2d in training mode
+    bn_in = det_tensor([2, 3, 4, 4], scale=0.8).requires_grad_(True)
+    bn_w = det_tensor([3], scale=0.2, offset=1.0).requires_grad_(True)
+    bn_b = det_tensor([3], scale=0.1).requires_grad_(True)
+    bn_rm = torch.zeros(3)
+    bn_rv = torch.ones(3)
+    bn_out = F.batch_norm(bn_in, bn_rm, bn_rv, bn_w, bn_b, training=True, momentum=0.1, eps=1e-5)
+    act = F.gelu(ln_out) + F.silu(rms_out)
     logits = act.mean(dim=1)
     targets = torch.tensor([1, 4], dtype=torch.long)
-    loss = F.cross_entropy(logits, targets)
+    loss = F.cross_entropy(logits, targets) + bn_out.pow(2).mean()
     loss.backward()
     return {
         "layer_norm": pack(ln_out),
-        "act": pack(act),
+        "rms_norm": pack(rms_out),
+        "batch_norm": pack(bn_out),
+        "bn_running_mean": pack(bn_rm),
         "loss": pack(loss.reshape(1)),
-        "x_grad": pack(x.grad),
+        "emb_w_grad": pack(emb_w.grad),
         "ln_w_grad": pack(ln_w.grad),
+        "bn_in_grad": pack(bn_in.grad),
     }
 
 def run_attention_and_transformer_block():
     q = det_tensor([2, 2, 4, 8], scale=0.5).requires_grad_(True)
     k = det_tensor([2, 2, 4, 8], scale=0.5, offset=0.1).requires_grad_(True)
     v = det_tensor([2, 2, 4, 8], scale=0.5, offset=-0.1).requires_grad_(True)
-    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-    loss = out.pow(2).mean()
+    sdpa_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    # Deterministic TransformerEncoderLayer (d_model=8, nhead=2, dim_feedforward=16, dropout=0)
+    layer = nn.TransformerEncoderLayer(d_model=8, nhead=2, dim_feedforward=16, dropout=0.0, batch_first=True)
+    with torch.no_grad():
+        for idx, p in enumerate(layer.parameters()):
+            p.copy_(det_tensor(list(p.shape), scale=0.25, offset=0.02 * (idx % 3)))
+    seq = det_tensor([2, 4, 8], scale=0.6).requires_grad_(True)
+    enc_out = layer(seq)
+    loss = sdpa_out.pow(2).mean() + enc_out.pow(2).mean()
     loss.backward()
     return {
-        "sdpa_out": pack(out),
+        "sdpa_out": pack(sdpa_out),
+        "enc_out": pack(enc_out),
         "q_grad": pack(q.grad),
-        "k_grad": pack(k.grad),
-        "v_grad": pack(v.grad),
+        "seq_grad": pack(seq.grad),
     }
 
 def run_optim_mlp_training_loop():
     x = det_tensor([8, 4], scale=0.8)
     y = det_tensor([8, 2], scale=0.5, offset=0.1)
-    w1 = nn.Parameter(det_tensor([6, 4], scale=0.4))
-    b1 = nn.Parameter(det_tensor([6], scale=0.1))
-    w2 = nn.Parameter(det_tensor([2, 6], scale=0.4, offset=0.05))
-    b2 = nn.Parameter(det_tensor([2], scale=0.1))
-    opt = torch.optim.AdamW([w1, b1, w2, b2], lr=0.05, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
-    losses = []
-    for _ in range(10):
-        opt.zero_grad()
-        h = F.relu(F.linear(x, w1, b1))
-        pred = F.linear(h, w2, b2)
-        loss = F.mse_loss(pred, y)
-        loss.backward()
-        opt.step()
-        losses.append(round(float(loss.item()), 10))
+
+    def train_with(opt_kind):
+        w1 = nn.Parameter(det_tensor([6, 4], scale=0.4))
+        b1 = nn.Parameter(det_tensor([6], scale=0.1))
+        w2 = nn.Parameter(det_tensor([2, 6], scale=0.4, offset=0.05))
+        b2 = nn.Parameter(det_tensor([2], scale=0.1))
+        if opt_kind == "adamw":
+            opt = torch.optim.AdamW([w1, b1, w2, b2], lr=0.05, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+        else:
+            opt = torch.optim.SGD([w1, b1, w2, b2], lr=0.05, momentum=0.9, weight_decay=0.005)
+        losses = []
+        for _ in range(10):
+            opt.zero_grad()
+            h = F.relu(F.linear(x, w1, b1))
+            pred = F.linear(h, w2, b2)
+            loss = F.mse_loss(pred, y)
+            loss.backward()
+            opt.step()
+            losses.append(round(float(loss.item()), 10))
+        return losses, w1, w2
+
+    adamw_losses, adamw_w1, adamw_w2 = train_with("adamw")
+    sgd_losses, sgd_w1, sgd_w2 = train_with("sgd")
     return {
-        "losses": {"shape": [len(losses)], "strides": [1], "data": losses},
-        "final_w1": pack(w1),
-        "final_w2": pack(w2),
+        "adamw_losses": {"shape": [len(adamw_losses)], "strides": [1], "data": adamw_losses},
+        "adamw_final_w1": pack(adamw_w1),
+        "adamw_final_w2": pack(adamw_w2),
+        "sgd_losses": {"shape": [len(sgd_losses)], "strides": [1], "data": sgd_losses},
+        "sgd_final_w1": pack(sgd_w1),
+        "sgd_final_w2": pack(sgd_w2),
     }
+
+def encode_safetensors_f32(state_dict):
+    # Pure-Python canonical SafeTensors v1 binary encoder (little-endian u64 header len + JSON + raw f32 bytes).
+    header = {}
+    payload = bytearray()
+    for key in sorted(state_dict.keys()):
+        t = state_dict[key].detach().to(dtype=torch.float32).contiguous()
+        raw = struct.pack("<" + "f" * t.numel(), *t.reshape(-1).tolist())
+        start = len(payload)
+        payload.extend(raw)
+        header[key] = {"dtype": "F32", "shape": list(t.shape), "data_offsets": [start, len(payload)]}
+    header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return struct.pack("<Q", len(header_bytes)) + header_bytes + bytes(payload)
+
+def decode_safetensors_f32(blob):
+    (header_len,) = struct.unpack("<Q", blob[:8])
+    header = json.loads(blob[8:8 + header_len].decode("utf-8"))
+    data_start = 8 + header_len
+    out = {}
+    for key, meta in header.items():
+        s, e = meta["data_offsets"]
+        raw = blob[data_start + s:data_start + e]
+        vals = struct.unpack("<" + "f" * ((e - s) // 4), raw)
+        out[key] = torch.tensor(vals, dtype=torch.float32).reshape(meta["shape"])
+    return out
 
 def run_dataloader_and_serialization():
     xs = det_tensor([10, 3], scale=1.0)
@@ -689,9 +910,97 @@ def run_dataloader_and_serialization():
     batch_sums = []
     for bx, by in loader:
         batch_sums.append(round(float((bx.sum() + by.sum()).item()), 10))
+    state = {"fc.weight": det_tensor([2, 3], scale=0.5), "fc.bias": det_tensor([2], scale=0.1)}
+    blob = encode_safetensors_f32(state)
+    restored = decode_safetensors_f32(blob)
     return {
         "batch_count": len(batch_sums),
         "batch_sums": {"shape": [len(batch_sums)], "strides": [1], "data": batch_sums},
+        "safetensors_byte_len": len(blob),
+        "safetensors_sha256": hashlib.sha256(blob).hexdigest(),
+        "restored_weight": pack(restored["fc.weight"]),
+        "restored_bias": pack(restored["fc.bias"]),
+    }
+
+def run_fft_special_and_signal_windows():
+    sig = det_tensor([2, 8], scale=1.2)
+    spec = torch.fft.rfft(sig, dim=-1)
+    recon = torch.fft.irfft(spec, n=8, dim=-1)
+    x_pos = det_tensor([6], scale=0.8, offset=1.5)
+    return {
+        "rfft_real": pack(spec.real),
+        "rfft_imag": pack(spec.imag),
+        "irfft_recon": pack(recon),
+        "erf": pack(torch.special.erf(sig[0])),
+        "erfc": pack(torch.special.erfc(sig[0])),
+        "lgamma": pack(torch.special.gammaln(x_pos)),
+        "digamma": pack(torch.special.digamma(x_pos)),
+        "i0": pack(torch.special.i0(sig[0])),
+        "hann": pack(torch.signal.windows.hann(8, sym=False)),
+        "hamming": pack(torch.signal.windows.hamming(8, sym=False)),
+    }
+
+def run_distributions_and_kl():
+    loc1 = det_tensor([4], scale=0.5).requires_grad_(True)
+    scale1 = (det_tensor([4], scale=0.2, offset=1.2).abs() + 0.1).requires_grad_(True)
+    n1 = dist.Normal(loc1, scale1)
+    n2 = dist.Normal(torch.zeros(4), torch.ones(4))
+    sample_pt = det_tensor([4], scale=0.7, offset=0.1)
+    lp = n1.log_prob(sample_pt)
+    kl = dist.kl_divergence(n1, n2)
+    (lp.sum() + kl.sum()).backward()
+    cat = dist.Categorical(logits=det_tensor([3, 5], scale=0.9))
+    beta = dist.Beta(det_tensor([3], scale=0.3, offset=1.5), det_tensor([3], scale=0.3, offset=2.0))
+    return {
+        "normal_log_prob": pack(lp),
+        "normal_kl": pack(kl),
+        "normal_entropy": pack(n1.entropy()),
+        "loc1_grad": pack(loc1.grad),
+        "scale1_grad": pack(scale1.grad),
+        "cat_entropy": pack(cat.entropy()),
+        "beta_log_prob": pack(beta.log_prob(torch.tensor([0.2, 0.5, 0.8]))),
+    }
+
+def run_sparse_and_nested_tensors():
+    indices = torch.tensor([[0, 1, 1, 2, 0], [1, 0, 2, 1, 1]], dtype=torch.long)
+    values = torch.tensor([1.5, -2.0, 0.5, 3.0, 0.25], dtype=torch.float32)
+    coo = torch.sparse_coo_tensor(indices, values, size=(3, 3)).coalesce()
+    csr = coo.to_sparse_csr()
+    dense = det_tensor([3, 4], scale=0.8)
+    spmm = torch.sparse.mm(coo, dense)
+    csr_mm = torch.matmul(csr, dense)
+    nt = torch.nested.nested_tensor([det_tensor([2, 3], scale=0.5), det_tensor([4, 3], scale=0.5)])
+    nt_scaled = (nt * 2.0 + 0.5)
+    return {
+        "coo_dense": pack(coo.to_dense()),
+        "spmm": pack(spmm),
+        "csr_mm": pack(csr_mm),
+        "nested_item0": pack(nt_scaled[0]),
+        "nested_item1": pack(nt_scaled[1]),
+    }
+
+def run_amp_and_functional_autograd():
+    # AMP autocast on CPU (bfloat16) + GradScaler step
+    a = det_tensor([4, 4], scale=0.6)
+    b = det_tensor([4, 4], scale=0.6, offset=0.1)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        amp_mm = a @ b
+    scaler = torch.amp.GradScaler("cpu", init_scale=1024.0, growth_factor=2.0, backoff_factor=0.5, growth_interval=2)
+    scaled_loss = scaler.scale(amp_mm.float().sum())
+    # Functional autograd: vmap + jacrev + jvp
+    def f(v):
+        return (v.pow(2) + v.sin()).sum()
+    batch_v = det_tensor([3, 4], scale=0.6)
+    vmap_grads = torch.func.vmap(torch.func.grad(f))(batch_v)
+    jac = torch.func.jacrev(lambda v: v.pow(2) + 0.5 * v.cos())(batch_v[0])
+    primal, tangent = torch.func.jvp(f, (batch_v[0],), (torch.ones(4),))
+    return {
+        "amp_mm": pack(amp_mm.float()),
+        "scaled_loss": pack(scaled_loss.reshape(1)),
+        "vmap_grads": pack(vmap_grads),
+        "jacrev": pack(jac),
+        "jvp_primal": pack(primal.reshape(1)),
+        "jvp_tangent": pack(tangent.reshape(1)),
     }
 
 HANDLERS = {
@@ -707,6 +1016,10 @@ HANDLERS = {
     "attention-and-transformer-block": run_attention_and_transformer_block,
     "optim-mlp-training-loop": run_optim_mlp_training_loop,
     "dataloader-and-serialization": run_dataloader_and_serialization,
+    "fft-special-and-signal-windows": run_fft_special_and_signal_windows,
+    "distributions-and-kl": run_distributions_and_kl,
+    "sparse-and-nested-tensors": run_sparse_and_nested_tensors,
+    "amp-and-functional-autograd": run_amp_and_functional_autograd,
 }
 
 selected = sys.argv[1:]
@@ -729,16 +1042,27 @@ function selectScenarios(opts) {
   return opts.suite === 'smoke' ? [...SMOKE_SCENARIOS] : [...ALL_SCENARIOS];
 }
 
+function resolveOraclePython(opts) {
+  if (opts.pythonBin) return opts.pythonBin;
+  const localVenvPy = join(resolve(opts.sourceDir), '.lore-compdb', 'oracle-venv', 'bin', 'python');
+  if (existsSync(localVenvPy)) return localVenvPy;
+  return 'python3';
+}
+
 async function runCapture(opts) {
   const scenarios = selectScenarios(opts);
-  const res = runCmd(opts.pythonBin, ['-', ...scenarios], opts.sourceDir, PYTORCH_ORACLE_CAPTURE_PY);
+  await mkdir(opts.oracleDir, { recursive: true });
+  const pythonBin = resolveOraclePython(opts);
+  // Run from `opts.oracleDir` with `-I` (isolated mode) so Python never prepends
+  // the unbuilt `pytorch/pytorch` source checkout to `sys.path` and shadows the
+  // installed PyTorch wheel.
+  const res = runCmd(pythonBin, ['-I', '-', ...scenarios], opts.oracleDir, PYTORCH_ORACLE_CAPTURE_PY);
   if (res.status !== 0) {
     throw new Error(
-      `Upstream PyTorch capture failed using '${opts.pythonBin}' (exit ${res.status}):\n${res.stderr || res.stdout}`,
+      `Upstream PyTorch capture failed using '${pythonBin}' (exit ${res.status}):\n${res.stderr || res.stdout}`,
     );
   }
   const parsed = JSON.parse(res.stdout);
-  await mkdir(opts.oracleDir, { recursive: true });
   const baselinePath = join(opts.oracleDir, 'reference-baseline.json');
   const payload = {
     schemaVersion: 1,
@@ -773,6 +1097,14 @@ function compareScenarioValue(path, expected, actual, tol, mismatches) {
     if (JSON.stringify(expected.shape) !== JSON.stringify(actual.shape)) {
       mismatches.push(`${path}.shape: expected ${JSON.stringify(expected.shape)}, got ${JSON.stringify(actual.shape)}`);
       return;
+    }
+    if (tol.checkStrides && Array.isArray(expected.strides)) {
+      if (!Array.isArray(actual.strides) || JSON.stringify(expected.strides) !== JSON.stringify(actual.strides)) {
+        mismatches.push(
+          `${path}.strides: expected ${JSON.stringify(expected.strides)}, got ${JSON.stringify(actual.strides)} (view must preserve zero-copy PyTorch strides)`,
+        );
+        return;
+      }
     }
     if (expected.data.length !== actual.data.length) {
       mismatches.push(`${path}.data.length: expected ${expected.data.length}, got ${actual.data.length}`);
@@ -829,7 +1161,10 @@ async function runDifferential(opts) {
   }
 
   const binName = process.platform === 'win32' ? 'torch-oracle.exe' : 'torch-oracle';
-  const oracleBin = join(resolvedTarget, 'target', 'debug', binName);
+  const cargoTargetDir = process.env.CARGO_TARGET_DIR
+    ? resolve(resolvedTarget, process.env.CARGO_TARGET_DIR)
+    : join(resolvedTarget, 'target');
+  const oracleBin = join(cargoTargetDir, 'debug', binName);
   if (!existsSync(oracleBin)) {
     throw new Error(`Expected built oracle binary at '${oracleBin}'`);
   }

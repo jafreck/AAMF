@@ -1829,7 +1829,13 @@ export class AamfRuntime {
     if (!ctx.sourceIndex && (ctx.ledger.getSafePoint('init') || ctx.proposal || ctx.frozenPlan)) {
       const idxService =
         ctx.sourceIndexService
-        ?? new SourceIndexService({ stateDir: this.stateDir, logger: this.logger });
+        ?? new SourceIndexService({
+          stateDir: this.stateDir,
+          logger: this.logger,
+          ...(ctx.spec.pipeline.indexTimeoutMs !== undefined
+            ? { indexTimeoutMs: ctx.spec.pipeline.indexTimeoutMs }
+            : {}),
+        });
       const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
       ctx.sourceIndex = sourceIndex;
       if (sourceIndex.mcpUrl && ctx.sandbox instanceof SandboxService) {

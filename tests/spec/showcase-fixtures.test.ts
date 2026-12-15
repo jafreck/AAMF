@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { loadMigrationSpec, resolvePolicySpec } from '../../src/spec/index.js';
 import { resolveAgentModel } from '../../src/agents/model-router.js';
+import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
+import { stubAndFfiPolicyGate } from '../../src/verification/static-gates.js';
 import type { AgentRole } from '../../src/spec/contracts.js';
 
 const FIXTURES_ROOT = resolve(import.meta.dirname, '..', 'fixtures');
@@ -317,15 +319,21 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
       '[package]\nname = "torch-oracle"\nversion = "0.1.0"\nedition = "2024"\n\n[[bin]]\nname = "torch-oracle"\npath = "src/main.rs"\n',
       'utf8',
     );
-    await writeFile(join(tmpDir, 'crates/torch-oracle/src/main.rs'), 'fn main() {}\n', 'utf8');
+    await writeFile(
+      join(tmpDir, 'crates/torch-oracle/src/main.rs'),
+      '#![forbid(unsafe_code)]\nfn main() {}\n',
+      'utf8',
+    );
   }
 
-  it('loads strictly against MigrationSpecSchema and routes architect to gpt-6.2-astra xhigh and all other roles to gemini-4-neon high (long_context)', async () => {
+  it('loads strictly against MigrationSpecSchema, configures Stage 0 timeout/offlineVerify/oracle quoting, and routes roles as requested', async () => {
     const spec = await loadMigrationSpec(join(pytorchDir, 'migration.config.json'));
     expect(spec.projectName).toBe('pytorch-to-rust');
     expect(spec.source.language).toBe('cpp');
     expect(spec.source.languages).toEqual(['cpp', 'c', 'python']);
     expect(spec.target.language).toBe('rust');
+    expect(spec.pipeline.indexTimeoutMs).toBe(3_600_000);
+    expect(spec.verification.offlineVerify).toBe(true);
     expect(spec.source.buildProfiles.length).toBeGreaterThan(0);
     expect(spec.source.assets.length).toBeGreaterThanOrEqual(4);
     expect(spec.guidance.length).toBeGreaterThanOrEqual(8);
@@ -335,12 +343,28 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     expect(policy.ffi).toBe('allow-internal');
     expect(policy.prohibitedDependencies).toContain('tch');
     expect(policy.prohibitedDependencies).toContain('candle-core');
-    expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-FFI-MUSCLE')).toBe(true);
-    expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-PYO3-BINDINGS')).toBe(true);
+    expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-FFI-MUSCLE' && w.scope === 'ffi:crates/torch-ffi')).toBe(true);
+    expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-PYO3-BINDINGS' && w.scope === 'ffi:crates/torch-py')).toBe(true);
 
+    // Ensure the full script path token is quoted as one unit so OracleRunner's
+    // extractOracleReadablePaths() grants OS confinement read access.
     expect(spec.oracle.captureCommand).toContain('--capture');
-    expect(spec.oracle.policyCommand).toContain('--policy');
-    expect(spec.oracle.differentialCommand).toContain('--differential');
+    expect(spec.oracle.policyCommand).toContain('"$AAMF_SOURCE_PATH/../../verify-pytorch-rust.mjs" --policy');
+    expect(spec.oracle.differentialCommand).toContain('"$AAMF_SOURCE_PATH/../../verify-pytorch-rust.mjs" --differential');
+
+    // Verify Stage 3 Tier 0 FFI gate enforces crate-level containment directly from spec.policy.
+    const tier0 = await stubAndFfiPolicyGate.run({
+      treeOid: 'b'.repeat(40),
+      languagePack: resolveLanguageMetadata('rust'),
+      policy,
+      files: [
+        { path: 'crates/torch-ffi/src/blas.rs', content: 'extern "C" { fn cblas_sgemm(); }\n' },
+        { path: 'crates/torch-autograd/src/engine.rs', content: 'extern "C" { fn forbidden_in_brain(); }\n' },
+      ],
+    });
+    expect(tier0.passed).toBe(false);
+    expect(tier0.findings).toHaveLength(1);
+    expect(tier0.findings[0]?.filePath).toBe('crates/torch-autograd/src/engine.rs');
 
     const architectModel = resolveAgentModel(spec, 'architect');
     expect(architectModel.model).toBe('gpt-6.2-astra');
@@ -365,8 +389,16 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     }
   });
 
-  it('passes --policy with safe Rust brain, isolated BLAS/GPU torch-ffi muscle, and cdylib torch-py', async () => {
-    await createPytorchWorkspace();
+  it('passes --policy with safe Rust brain (including multiline comments mentioning unsafe), isolated torch-ffi muscle, and cdylib torch-py', async () => {
+    await createPytorchWorkspace({
+      brainLibRs: [
+        '#![forbid(unsafe_code)]',
+        '/*',
+        ' * Documentation note: zero unsafe code is permitted in this crate.',
+        ' */',
+        'pub fn backward(x: f32) -> f32 { x }',
+      ].join('\n'),
+    });
     const res = runPolicyScript(verifyScript, tmpDir);
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout).toContain('PASSED');
@@ -374,10 +406,12 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     expect(res.stdout).toContain('crates/torch-py');
   });
 
-  it('rejects unsafe, extern "C", and FFI/pyo3 dependencies in core brain crates', async () => {
+  it('rejects unsafe, extern "C", missing forbid(unsafe_code), and FFI deps in core brain crates (even after #[cfg(test)])', async () => {
     await createPytorchWorkspace({
       brainExtraDep: 'libc',
       brainLibRs: [
+        '#[cfg(test)]',
+        'fn test_helper() {}',
         'extern "C" { fn native_gemm(); }',
         'pub fn bad(x: &[f32]) -> f32 {',
         '    // SAFETY: disallowed in core brain crate',
@@ -390,21 +424,42 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     expect(res.stderr).toContain("Native FFI dependency 'libc'");
     expect(res.stderr).toContain('Prohibited FFI/extern construct in core crate');
     expect(res.stderr).toContain('Disallowed `unsafe` in core brain crate');
+    expect(res.stderr).toContain('#![forbid(unsafe_code)]');
   });
 
-  it('rejects libtorch linking, pub unsafe API leaks, and missing SAFETY/deny/tests in crates/torch-ffi', async () => {
+  it('rejects aliased Cargo package renames, modern cargo:: libtorch links, pub/private unsafe API/SAFETY gaps in crates/torch-ffi', async () => {
     await createPytorchWorkspace({
-      ffiExtraDep: 'tch',
       ffiLibRs: [
         '#[link(name = "torch_cpu")]',
         'extern "C" { fn at_matmul(); }',
-        'pub unsafe fn leaked() { unsafe { at_matmul(); } }',
+        'unsafe fn hidden_helper() {}',
+        'pub unsafe fn leaked() { unsafe { at_matmul(); hidden_helper(); } }',
       ].join('\n'),
     });
+    await writeFile(
+      join(tmpDir, 'crates/torch-ffi/Cargo.toml'),
+      [
+        '[package]',
+        'name = "torch-ffi"',
+        'version = "0.1.0"',
+        'edition = "2024"',
+        '',
+        '[dependencies]',
+        'disguised = { package = "tch", version = "0.18" }',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(tmpDir, 'crates/torch-ffi/build.rs'),
+      'fn main() { println!("cargo::rustc-link-lib=torch_cpu"); }\n',
+      'utf8',
+    );
+
     const res = runPolicyScript(verifyScript, tmpDir);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("Prohibited dependency 'tch'");
     expect(res.stderr).toContain("Forbidden libtorch/ATen native link 'torch_cpu'");
+    expect(res.stderr).toContain("Forbidden libtorch/ATen build.rs link 'torch_cpu'");
     expect(res.stderr).toContain('leaks unsafe public API');
     expect(res.stderr).toContain('Missing `// SAFETY:`');
     expect(res.stderr).toContain('unsafe_op_in_unsafe_fn');
@@ -422,5 +477,47 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     expect(res.stderr).toContain('Missing upstream PyTorch `NOTICE`');
     expect(res.stderr).toContain('cdylib');
     expect(res.stderr).toContain('Forbidden upstream Python `torch` delegation');
+  });
+
+  it('validates compile_commands.json with @jafreck/lore and remaps .DEFAULT.cpp CPU kernel TUs in prepare-pytorch-source.mjs', async () => {
+    const prepMod = (await import(
+      join(pytorchDir, 'prepare-pytorch-source.mjs')
+    )) as {
+      filterAndRemapCompdbEntries: (entries: unknown[], sourceRoot: string) => Array<{ file: string; command?: string }>;
+      validateCompdbWithLore: (sourceRoot: string, compdbPath: string) => number;
+    };
+
+    const fakeRoot = join(tmpDir, 'pytorch');
+    const cpuKernelPath = join(fakeRoot, 'aten', 'src', 'ATen', 'native', 'cpu', 'SoftMaxKernel.cpp');
+    const autogradInitPath = join(fakeRoot, 'torch', 'csrc', 'autograd', 'init.cpp');
+    const buildDir = join(fakeRoot, '.lore-compdb');
+    await mkdir(join(fakeRoot, 'aten', 'src', 'ATen', 'native', 'cpu'), { recursive: true });
+    await mkdir(join(fakeRoot, 'torch', 'csrc', 'autograd'), { recursive: true });
+    await mkdir(buildDir, { recursive: true });
+    await writeFile(cpuKernelPath, 'void softmax_kernel() {}\n', 'utf8');
+    await writeFile(autogradInitPath, 'void py_init() {}\n', 'utf8');
+
+    const defaultCopy = join(buildDir, 'SoftMaxKernel.cpp.DEFAULT.cpp');
+    const rawEntries = [
+      {
+        directory: buildDir,
+        file: defaultCopy,
+        command: `clang++ -std=c++20 -c ${defaultCopy} -o SoftMaxKernel.o`,
+      },
+      {
+        directory: buildDir,
+        file: autogradInitPath,
+        command: `clang++ -std=c++20 -c ${autogradInitPath} -o init.o`,
+      },
+    ];
+
+    const filtered = prepMod.filterAndRemapCompdbEntries(rawEntries, fakeRoot);
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]?.file).toBe(cpuKernelPath);
+    expect(filtered[0]?.command).toContain(cpuKernelPath);
+
+    const rootCompdb = join(fakeRoot, 'compile_commands.json');
+    await writeFile(rootCompdb, `${JSON.stringify(filtered, null, 2)}\n`, 'utf8');
+    expect(prepMod.validateCompdbWithLore(fakeRoot, rootCompdb)).toBe(1);
   });
 });

@@ -386,6 +386,33 @@ function compilePatterns(patterns: readonly string[] | undefined, category: stri
   return compiled;
 }
 
+function hasMatchingPathWaiver(
+  waivers: readonly OperatorWaiver[] | undefined,
+  kind: 'stub' | 'ffi',
+  normPath: string,
+): OperatorWaiver | undefined {
+  if (!waivers || waivers.length === 0) return undefined;
+  const exactMatch = hasMatchingWaiver(waivers, [normPath, `${kind}:${normPath}`, `${kind}:*`]);
+  if (exactMatch) return exactMatch;
+  const prefix = `${kind}:`;
+  return waivers.find((w) => {
+    if (!w.scope.startsWith(prefix)) return false;
+    const target = w.scope.slice(prefix.length).trim();
+    return target.length > 0 && target !== '*' && matchesOwnedPath(normPath, target);
+  });
+}
+
+function extractScopedFfiWaiverPaths(waivers: readonly OperatorWaiver[] | undefined): string[] {
+  if (!waivers || waivers.length === 0) return [];
+  const paths: string[] = [];
+  for (const w of waivers) {
+    if (!w.scope.startsWith('ffi:')) continue;
+    const target = w.scope.slice(4).trim();
+    if (target.length > 0 && target !== '*') paths.push(target);
+  }
+  return paths;
+}
+
 export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
   name: 'stub-and-ffi-policy',
   tier: 0,
@@ -394,6 +421,10 @@ export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
     const findings: GateFinding[] = [];
     const stubRegexes = compilePatterns(input.languagePack.policyPatterns?.stubPatterns, 'stub', findings);
     const ffiRegexes = compilePatterns(input.languagePack.policyPatterns?.ffiPatterns, 'ffi', findings);
+    const scopedFfiWaivers = extractScopedFfiWaiverPaths(input.policy.waivers);
+    const effectiveInternalFfiAllowedPaths =
+      input.internalFfiAllowedPaths
+      ?? (input.policy.ffi === 'allow-internal' && scopedFfiWaivers.length > 0 ? scopedFfiWaivers : undefined);
     let stubHits = 0;
     let ffiHits = 0;
 
@@ -409,7 +440,7 @@ export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
           if (!stubRe.test(line)) continue;
           stubHits++;
           const tracked = input.allowTrackedStubs === true && (input.ownedStubPaths?.some((p) => matchesOwnedPath(normPath, p)) ?? false);
-          if (!tracked && !hasMatchingWaiver(input.policy.waivers, [normPath, `stub:${normPath}`, 'stub:*'])) {
+          if (!tracked && !hasMatchingPathWaiver(input.policy.waivers, 'stub', normPath)) {
             findings.push({ id: `stub:${normPath}:${i + 1}`, severity: 'critical', category: 'unowned-stub', message: `Unowned placeholder/stub matched '${stubRe.source}' in '${normPath}'`, filePath: normPath, line: i + 1 });
           }
           break;
@@ -421,8 +452,8 @@ export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
           if (input.policy.ffi === 'allow') break;
           const forbidden = input.policy.ffi === 'forbid'
             || (input.publicBoundaryPaths?.some((p) => matchesOwnedPath(normPath, p)) ?? false)
-            || (input.internalFfiAllowedPaths !== undefined && !input.internalFfiAllowedPaths.some((p) => matchesOwnedPath(normPath, p)));
-          if (forbidden && !hasMatchingWaiver(input.policy.waivers, [normPath, `ffi:${normPath}`, 'ffi:*'])) {
+            || (effectiveInternalFfiAllowedPaths !== undefined && !effectiveInternalFfiAllowedPaths.some((p) => matchesOwnedPath(normPath, p)));
+          if (forbidden && !hasMatchingPathWaiver(input.policy.waivers, 'ffi', normPath)) {
             findings.push({ id: `ffi:${normPath}:${i + 1}`, severity: 'critical', category: 'prohibited-ffi', message: `FFI construct matching '${ffiRe.source}' in '${normPath}' violates ffi='${input.policy.ffi}' policy`, filePath: normPath, line: i + 1 });
           }
           break;

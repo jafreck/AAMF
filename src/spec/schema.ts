@@ -348,6 +348,8 @@ export type WideUnitThresholds = z.infer<typeof WideUnitThresholdsSchema>;
 
 export const PipelineSpecSchema = z.object({
   stateDir: z.string().min(1).default('.aamf'),
+  /** Optional Stage 0 SCIP indexing timeout in milliseconds (defaults to 300,000 ms). */
+  indexTimeoutMs: z.number().int().min(1).optional(),
   maxLinesPerTask: z.number().int().min(50).default(1500),
   coalesceSmallTasks: z.boolean().default(true),
   /** Thresholds for automatically selecting wide-unit JIT-spine + parallel leaf mode. */
