@@ -3605,6 +3605,14 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
                   message: 'Beta silent fallback introduced',
                 },
                 {
+                  id: 'diff-repair-routed',
+                  severity: 'critical',
+                  category: 'wiring',
+                  filePath: 'crates/alpha/src/impl_alpha.rs:2',
+                  repairPaths: ['crates/beta/src/impl_beta.rs'],
+                  message: 'Alpha evidence repaired in beta',
+                },
+                {
                   id: 'diff-unowned',
                   severity: 'major',
                   category: 'wiring',
@@ -3727,8 +3735,11 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(alphaWorkerPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
     expect(alphaWorkerPrompts[1]).toContain('Alpha silent fallback introduced');
     expect(alphaWorkerPrompts[1]).not.toContain('Beta silent fallback introduced');
+    expect(alphaWorkerPrompts[1]).not.toContain('Alpha evidence repaired in beta');
     expect(betaWorkerPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
     expect(betaWorkerPrompts[1]).toContain('Beta silent fallback introduced');
+    expect(betaWorkerPrompts[1]).toContain('Alpha evidence repaired in beta');
+    expect(betaWorkerPrompts[1]).toContain('[repair: crates/beta/src/impl_beta.rs]');
     expect(betaWorkerPrompts[1]).not.toContain('Alpha silent fallback introduced');
 
     const round2Worker0 = alphaWorkerPrompts[1]!.includes('You are worker 1/2')

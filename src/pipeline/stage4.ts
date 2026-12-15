@@ -1420,6 +1420,7 @@ async function runStage4ConvergenceLoop(
           if (includeCrossUnitAudit && !isAuditOnlyFailure) {
             const roundDiffs = await ctx.gitRepo.diffTrees(roundStartTree, activeTree);
             const productionCandidatePaths = roundDiffs
+              .filter((d) => d.status !== 'D')
               .map((d) => d.path)
               .filter((p) => !isTestFilePath(p));
             if (productionCandidatePaths.length > 0) {

@@ -1930,6 +1930,22 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       changedProductionFiles: [],
     });
 
+    // 2c. Deleted-only production files (including public-boundary or across 2 units) -> NO trigger
+    expect(
+      evaluateStage4DiffAuditTrigger({
+        diffs: [
+          { path: 'crates/capi/src/dead_shim.rs', status: 'D' },
+          { path: 'crates/core/src/unused.rs', status: 'D' },
+        ],
+        patch: '',
+        plan,
+      }),
+    ).toEqual({
+      shouldAudit: false,
+      reasons: [],
+      changedProductionFiles: [],
+    });
+
     // 2b. Safe production edit + unsafe test addition in same round -> still NO trigger
     expect(
       evaluateStage4DiffAuditTrigger({

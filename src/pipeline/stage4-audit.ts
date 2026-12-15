@@ -1195,7 +1195,7 @@ export function evaluateStage4DiffAuditTrigger(
 ): Stage4DiffAuditTriggerResult {
   const prodDiffs = input.diffs
     .map((d) => ({ path: normalizeRelPath(d.path), status: d.status }))
-    .filter((d) => d.path.length > 0 && !isTestFilePath(d.path));
+    .filter((d) => d.status !== 'D' && d.path.length > 0 && !isTestFilePath(d.path));
 
   const changedProductionFiles = [...new Set(prodDiffs.map((d) => d.path))].sort((a, b) =>
     a.localeCompare(b),
@@ -1256,8 +1256,12 @@ export function formatDiffAuditFindingsSection(
       const loc = f.filePath
         ? ` (${f.filePath}${f.line !== undefined ? `:${f.line}` : ''})`
         : '';
+      const repairHint =
+        f.repairPaths && f.repairPaths.length > 0
+          ? ` [repair: ${f.repairPaths.join(', ')}]`
+          : '';
       const fix = f.suggestedFix ? ` — Suggested fix: ${f.suggestedFix}` : '';
-      return `- [${f.severity.toUpperCase()}/${f.category}] \`${f.id}\`${loc}: ${f.message}${fix}`;
+      return `- [${f.severity.toUpperCase()}/${f.category}] \`${f.id}\`${loc}${repairHint}: ${f.message}${fix}`;
     }),
   ];
   return lines.join('\n');

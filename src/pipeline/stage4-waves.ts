@@ -2294,12 +2294,30 @@ export async function runStage4ParallelWave(
               }
 
               const workerDiffAuditFindings = (input.pendingDiffAuditFindings ?? []).filter((f) => {
-                const candidatePaths = [f.filePath, ...(f.repairPaths ?? [])]
+                const explicitRepairPaths = (f.repairPaths ?? [])
                   .map((p) => normalizeDiffAuditFilePath(p))
                   .filter((p): p is string => p !== undefined);
+                const candidatePaths =
+                  explicitRepairPaths.length > 0
+                    ? explicitRepairPaths
+                    : [normalizeDiffAuditFilePath(f.filePath)].filter(
+                        (p): p is string => p !== undefined,
+                      );
                 if (candidatePaths.length === 0) return idx === 0;
-                if (candidatePaths.some((p) => boundaries.ownedPaths.some((own) => isPathUnderPrefix(p, own)))) return true;
-                if (candidatePaths.some((p) => allClusterOwnedPaths.some((own) => isPathUnderPrefix(p, own)))) return false;
+                if (
+                  candidatePaths.some((p) =>
+                    boundaries.ownedPaths.some((own) => pathsOverlapHierarchy(p, own)),
+                  )
+                ) {
+                  return true;
+                }
+                if (
+                  candidatePaths.some((p) =>
+                    allClusterOwnedPaths.some((own) => pathsOverlapHierarchy(p, own)),
+                  )
+                ) {
+                  return false;
+                }
                 return idx === 0;
               });
               const diffAuditSection = formatDiffAuditFindingsSection(workerDiffAuditFindings);
