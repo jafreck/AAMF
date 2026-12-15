@@ -1289,6 +1289,27 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(ledger.loadStage4PendingHandoff(2, 'verified')?.sourceRound).toBe(3);
       ledger.clearStage4PendingHandoff(2, 'verified');
       expect(ledger.loadStage4PendingHandoff(2, 'verified')).toBeUndefined();
+
+      // Malformed JSON or schema-invalid handoff rows return undefined instead of throwing
+      const rawDb = new DatabaseSync(ledger.dbPath);
+      try {
+        rawDb
+          .prepare(
+            `INSERT INTO stage4_pending_handoffs (scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run('corrupt-json', 2, 1, t1, '{truncated-json', new Date().toISOString());
+        rawDb
+          .prepare(
+            `INSERT INTO stage4_pending_handoffs (scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run('bad-schema', 2, 1, t1, JSON.stringify({ scopeLabel: 'bad-schema' }), new Date().toISOString());
+      } finally {
+        rawDb.close();
+      }
+      expect(ledger.loadStage4PendingHandoff(2, 'corrupt-json')).toBeUndefined();
+      expect(ledger.loadStage4PendingHandoff(2, 'bad-schema')).toBeUndefined();
     } finally {
       ledger.close();
     }

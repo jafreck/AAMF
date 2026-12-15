@@ -108,13 +108,38 @@ export function reconcileStage4PendingHandoff(
     roundResults.filter((r) => !r.passed).map((r) => [r.gateName, r]),
   );
 
-  const activeFindingIds = new Set<string>();
-  const activeSubjects = new Set<string>();
+  const activeFindingIdsByGate = new Map<string, Set<string>>();
+  const activeSubjectsByGate = new Map<string, Set<string>>();
+  const allActiveFindingIds = new Set<string>();
+  const allActiveSubjects = new Set<string>();
+
+  const addGateId = (gateName: string, id: string): void => {
+    let set = activeFindingIdsByGate.get(gateName);
+    if (!set) {
+      set = new Set<string>();
+      activeFindingIdsByGate.set(gateName, set);
+    }
+    set.add(id);
+    allActiveFindingIds.add(id);
+  };
+  const addGateSubject = (gateName: string, subject: string): void => {
+    let set = activeSubjectsByGate.get(gateName);
+    if (!set) {
+      set = new Set<string>();
+      activeSubjectsByGate.set(gateName, set);
+    }
+    set.add(subject);
+    allActiveSubjects.add(subject);
+  };
 
   for (const gate of failedGatesByName.values()) {
+    if (gate.findings.length === 0) {
+      addGateId(gate.gateName, `${gate.gateName}:fallback`);
+    }
     for (const f of gate.findings) {
-      activeFindingIds.add(f.id);
-      activeFindingIds.add(
+      addGateId(gate.gateName, f.id);
+      addGateId(
+        gate.gateName,
         computeFindingId(
           gate.gateName,
           f.category,
@@ -122,19 +147,21 @@ export function reconcileStage4PendingHandoff(
           normalizeDiagnosticMessage(f.message),
         ),
       );
-      if (f.filePath) {
-        activeSubjects.add(f.filePath);
-        if (f.line !== undefined) {
-          activeSubjects.add(`${f.filePath}:${f.line}`);
-        }
-      }
     }
   }
 
   for (const item of extractStage4FailureItems(roundResults, units, openAuditDebt)) {
-    activeSubjects.add(item.subject);
-    if (item.findingId) activeFindingIds.add(item.findingId);
-    if (item.diagnosticFindingId) activeFindingIds.add(item.diagnosticFindingId);
+    addGateSubject(item.gateName, item.subject);
+    if (item.findingId) addGateId(item.gateName, item.findingId);
+    if (item.diagnosticFindingId) addGateId(item.gateName, item.diagnosticFindingId);
+  }
+
+  const openDebtIds = new Set<string>();
+  if (openAuditDebt !== undefined) {
+    for (const ob of openAuditDebt) {
+      openDebtIds.add(ob.id);
+      if (ob.unitId) openDebtIds.add(`${ob.unitId}:${ob.id}`);
+    }
   }
 
   const activeInCurrentRound: Stage4OwnershipBlockedFinding[] = [];
@@ -142,6 +169,20 @@ export function reconcileStage4PendingHandoff(
   const cleared: Stage4OwnershipBlockedFinding[] = [];
 
   for (const b of handoff.blockedFindings) {
+    if (b.gateName === 'open-audit-debt') {
+      if (openAuditDebt === undefined) {
+        deferredUntilGateRuns.push(b);
+        continue;
+      }
+      const debtActive =
+        openDebtIds.has(b.findingId)
+        || (b.rawFindingId !== undefined && openDebtIds.has(b.rawFindingId))
+        || (b.subject !== undefined && openDebtIds.has(b.subject));
+      if (debtActive) activeInCurrentRound.push(b);
+      else cleared.push(b);
+      continue;
+    }
+
     if (b.gateName && !evaluatedGateNames.has(b.gateName)) {
       deferredUntilGateRuns.push(b);
       continue;
@@ -150,15 +191,34 @@ export function reconcileStage4PendingHandoff(
       cleared.push(b);
       continue;
     }
-    const idMatch =
-      activeFindingIds.has(b.findingId)
-      || (b.rawFindingId !== undefined && activeFindingIds.has(b.rawFindingId));
-    const subjectMatch = b.subject !== undefined && activeSubjects.has(b.subject);
-    const coarseGateMatch = Boolean(
-      b.gateName && failedGatesByName.get(b.gateName)?.findings.length === 0,
+
+    const failedGate = b.gateName ? failedGatesByName.get(b.gateName) : undefined;
+    const gateIds = b.gateName ? activeFindingIdsByGate.get(b.gateName) : allActiveFindingIds;
+    const gateSubjects = b.gateName ? activeSubjectsByGate.get(b.gateName) : allActiveSubjects;
+
+    const idMatch = Boolean(
+      gateIds?.has(b.findingId)
+      || (b.rawFindingId !== undefined && gateIds?.has(b.rawFindingId)),
     );
+    // Only fall back to subject matching when no structured rawFindingId is present
+    // (e.g. raw-stream test failures like `alpha1.test`), preventing false retention
+    // when a different structured finding remains in the same file or line.
+    const subjectMatch =
+      b.rawFindingId === undefined
+      && b.subject !== undefined
+      && Boolean(gateSubjects?.has(b.subject));
+    const coarseGateMatch = Boolean(
+      failedGate
+      && failedGate.findings.length === 0
+      && (gateSubjects?.size ?? 0) === 0,
+    );
+
     if (idMatch || subjectMatch || coarseGateMatch) {
       activeInCurrentRound.push(b);
+    } else if (failedGate?.evidence?.['auditorInvocationFailed'] === true) {
+      // Do not clear a pending audit handoff when one or more audit shards errored
+      // and could not empirically re-verify the finding.
+      deferredUntilGateRuns.push(b);
     } else {
       cleared.push(b);
     }
@@ -982,6 +1042,10 @@ async function runStage4ConvergenceLoop(
           openAuditDebtInline = formattedDebt.inline;
         }
 
+        const fullPack = pack.truncatedFindings > 0
+          ? buildDiagnosticPack(roundResults, { maxFindings: Number.MAX_SAFE_INTEGER })
+          : pack;
+
         let activeBlockedFindings: readonly Stage4OwnershipBlockedFinding[] = [];
         let pendingHandoffSourceRound: number | undefined;
         if (pendingSerialHandoff) {
@@ -989,7 +1053,7 @@ async function runStage4ConvergenceLoop(
             pendingSerialHandoff,
             roundResults,
             ctx.frozenPlan?.units,
-            clusterOpenAuditDebt,
+            isAuditOnlyFailure ? clusterOpenAuditDebt : undefined,
           );
           activeBlockedFindings = reconciled.activeInCurrentRound;
           pendingHandoffSourceRound = pendingSerialHandoff.sourceRound;
@@ -1068,6 +1132,7 @@ async function runStage4ConvergenceLoop(
                 verifiedTree: activeTree,
                 clusters: failurePartition.clusters,
                 pack: wavePack,
+                allFindings: wavePack.findings,
                 roundDiagDir,
                 diagLogPath,
                 failureSummaryPath,
@@ -1185,13 +1250,17 @@ async function runStage4ConvergenceLoop(
                 activeBlockedIdSet.add(b.findingId);
                 if (b.rawFindingId) activeBlockedIdSet.add(b.rawFindingId);
               }
-              const fullPack = pack.truncatedFindings > 0
-                ? buildDiagnosticPack(roundResults, { maxFindings: Number.MAX_SAFE_INTEGER })
-                : pack;
-              const prioritized = fullPack.findings.filter((f) => activeBlockedIdSet.has(f.id));
+              const prioritized = fullPack.findings.filter(
+                (f) =>
+                  activeBlockedIdSet.has(f.id)
+                  || (f.rawId !== undefined && activeBlockedIdSet.has(f.rawId)),
+              );
               const prioritizedIds = new Set(prioritized.map((f) => f.id));
               const remainder = pack.findings.filter((f) => !prioritizedIds.has(f.id));
-              serialFindings = [...prioritized, ...remainder];
+              serialFindings = [...prioritized, ...remainder].slice(
+                0,
+                Math.max(pack.findings.length, prioritized.length),
+              );
             }
 
             const repairLease = await ctx.worktreePool.acquire(activeCommit, {
@@ -1353,6 +1422,7 @@ async function rollbackIntegrationToTree(
   scopeLabel: string,
 ): Promise<void> {
   try {
+    ctx.ledger.clearStage4PendingHandoff(ctx.getGeneration(), scopeLabel);
     const currentCommit = await ctx.gitRepo.getTipCommit();
     const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
     if (currentTree === baseTree) return;

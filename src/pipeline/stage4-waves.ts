@@ -89,6 +89,7 @@ export interface Stage4FailureItem {
   readonly targetUnits?: readonly string[];
   readonly findingId?: string;
   readonly diagnosticFindingId?: string;
+  readonly filePath?: string;
   readonly repairPaths?: readonly string[];
   readonly reason: string;
   /** Present only when extracted from a concrete failure message (never synthetic overflow labels). */
@@ -176,6 +177,8 @@ export interface Stage4ParallelWaveInput {
   readonly verifiedTree: string;
   readonly clusters: readonly Stage4FailureCluster[];
   readonly pack: DiagnosticPack;
+  /** Optional untruncated findings list used for cluster filtering when `pack.truncatedFindings > 0`. */
+  readonly allFindings?: readonly NormalizedDiagnosticFinding[];
   readonly roundDiagDir: string;
   readonly diagLogPath: string;
   readonly failureSummaryPath: string;
@@ -547,6 +550,7 @@ export function extractStage4FailureItems(
       family = targetUnit ? `unit:${targetUnit}` : stem;
     }
 
+    const normFilePath = item.filePath ? normalizeRepoRelativePath(item.filePath) : undefined;
     items.push({
       gateName: item.gateName,
       subject: item.subject,
@@ -555,6 +559,7 @@ export function extractStage4FailureItems(
       ...(targetUnits && targetUnits.length > 0 ? { targetUnits } : {}),
       ...(item.findingId ? { findingId: item.findingId } : {}),
       ...(item.diagnosticFindingId ? { diagnosticFindingId: item.diagnosticFindingId } : {}),
+      ...(normFilePath ? { filePath: normFilePath } : {}),
       ...(repairPaths.length > 0 ? { repairPaths } : {}),
       reason: item.reason,
       ...(item.specificReason ? { specificReason: item.specificReason } : {}),
@@ -623,6 +628,7 @@ export function extractStage4FailureItems(
           dedupId: finding.id,
           findingId: finding.id,
           diagnosticFindingId,
+          ...(finding.filePath ? { filePath: finding.filePath } : {}),
           ...(finding.repairPaths && finding.repairPaths.length > 0
             ? { repairPaths: finding.repairPaths }
             : {}),
@@ -811,19 +817,42 @@ export function partitionStage4FailureClusters(
     if (ra !== rb) parent[rb] = ra;
   };
 
+  const unitTargetPathById = new Map<string, string>();
+  for (const unit of input.units ?? []) {
+    const norm = normalizeUnitTargetPath(unit.targetPath);
+    if (norm) unitTargetPathById.set(unit.id, norm);
+  }
+
+  const effectiveFootprints: string[][] = families.map((fam) => {
+    const paths = new Set<string>();
+    for (const u of fam.targetUnits) {
+      const unitPath = unitTargetPathById.get(u);
+      if (unitPath) paths.add(unitPath);
+    }
+    for (const rp of fam.repairPaths ?? []) {
+      paths.add(rp);
+    }
+    for (const item of byFamily.get(fam.family) ?? []) {
+      if ((!item.repairPaths || item.repairPaths.length === 0) && item.filePath) {
+        paths.add(item.filePath);
+      }
+    }
+    return [...paths].sort();
+  });
+
   for (let i = 0; i < families.length; i++) {
     const famA = families[i]!;
+    const footA = effectiveFootprints[i]!;
     for (let j = i + 1; j < families.length; j++) {
       const famB = families[j]!;
+      const footB = effectiveFootprints[j]!;
       const sharesUnit = famA.targetUnits.some((u) => famB.targetUnits.includes(u));
-      const sharesRepairPath =
+      const sharesFootprint =
         !sharesUnit
-        && (famA.repairPaths?.length ?? 0) > 0
-        && (famB.repairPaths?.length ?? 0) > 0
-        && famA.repairPaths!.some((pa) =>
-          famB.repairPaths!.some((pb) => pathsOverlapHierarchy(pa, pb)),
-        );
-      if (sharesUnit || sharesRepairPath) {
+        && footA.length > 0
+        && footB.length > 0
+        && footA.some((pa) => footB.some((pb) => pathsOverlapHierarchy(pa, pb)));
+      if (sharesUnit || sharesFootprint) {
         unionIdx(i, j);
       }
     }
@@ -1305,6 +1334,7 @@ export function filterFindingsForCluster<T extends GateFinding>(
   ownedPaths: readonly string[],
   siblingOwnedPaths: readonly string[] = [],
 ): readonly T[] {
+  if (findings.length === 0) return findings;
   const isSiblingOwned = (f: GateFinding): boolean => {
     if (siblingOwnedPaths.length === 0) return false;
     const explicitRepairPaths = normalizeUniqueRepoRelativePaths(f.repairPaths);
@@ -1317,18 +1347,20 @@ export function filterFindingsForCluster<T extends GateFinding>(
     const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
     return siblingOwnedPaths.some((sib) => isPathUnderPrefix(normFile, sib));
   };
-  if (findings.length <= 1) {
-    return findings.filter((f) => !isSiblingOwned(f));
-  }
   const assignedIds = new Set<string>();
   const subjectSet = new Set<string>();
+  const clusterGateNames = new Set<string>();
   for (const item of cluster.items) {
     subjectSet.add(item.subject);
+    clusterGateNames.add(item.gateName);
     if (item.findingId) assignedIds.add(item.findingId);
     if (item.diagnosticFindingId) assignedIds.add(item.diagnosticFindingId);
   }
   const matched = findings.filter((f) => {
-    if (assignedIds.has(f.id) || subjectSet.has(f.id)) return true;
+    const rawId = 'rawId' in f && typeof f.rawId === 'string' ? f.rawId : undefined;
+    if (assignedIds.has(f.id) || (rawId !== undefined && assignedIds.has(rawId)) || subjectSet.has(f.id)) {
+      return true;
+    }
     const explicitRepairPaths = normalizeUniqueRepoRelativePaths(f.repairPaths);
     if (explicitRepairPaths.length > 0) {
       if (
@@ -1349,11 +1381,25 @@ export function filterFindingsForCluster<T extends GateFinding>(
     return cluster.items.some(
       (item) =>
         item.rawLine.includes(f.id)
+        || (rawId !== undefined && item.rawLine.includes(rawId))
         || (f.message.length > 0 && (item.reason === f.message || item.rawLine.includes(f.message))),
     );
   });
   if (matched.length > 0) return matched;
-  return findings.filter((f) => !isSiblingOwned(f));
+
+  // Fall back only to coarse aggregate findings (no filePath and no repairPaths,
+  // and never sibling-cluster owned), never leaking another cluster's scoped findings.
+  const isCoarse = (f: T): boolean =>
+    !f.filePath
+    && normalizeUniqueRepoRelativePaths(f.repairPaths).length === 0
+    && !isSiblingOwned(f);
+  const coarseSameGate = findings.filter(
+    (f) =>
+      isCoarse(f)
+      && (!('gateName' in f) || typeof f.gateName !== 'string' || clusterGateNames.has(f.gateName)),
+  );
+  if (coarseSameGate.length > 0) return coarseSameGate;
+  return findings.filter(isCoarse);
 }
 
 export interface ValidateOwnershipBlockedFindingsInput {
@@ -1422,17 +1468,19 @@ export function validateOwnershipBlockedFindings(
   }
 
   for (const finding of input.clusterFindings) {
-    const existing = assignedById.get(finding.id);
+    const existing = assignedById.get(finding.id) ?? (finding.rawId ? assignedById.get(finding.rawId) : undefined);
     const subject = finding.filePath
       ? (finding.line !== undefined ? `${finding.filePath}:${finding.line}` : finding.filePath)
       : finding.id;
+    const rawFindingId = existing?.rawFindingId ?? finding.rawId;
     const meta: AssignedMeta = {
       canonicalId: finding.id,
-      ...(existing?.rawFindingId ? { rawFindingId: existing.rawFindingId } : {}),
+      ...(rawFindingId ? { rawFindingId } : {}),
       gateName: finding.gateName,
       subject: existing?.subject ?? subject,
     };
     register(finding.id, meta);
+    register(finding.rawId, meta);
   }
 
   const byCanonicalId = new Map<
@@ -2176,11 +2224,12 @@ export async function runStage4ParallelWave(
                 siblingOwnedPaths: [],
               };
               const clusterFindings = filterFindingsForCluster(
-                input.pack.findings,
+                input.allFindings ?? input.pack.findings,
                 cluster,
                 boundaries.ownedPaths,
                 boundaries.siblingOwnedPaths,
-              ).slice(0, MAX_FINDINGS_PER_CLUSTER_PROMPT);
+              );
+              const promptFindings = clusterFindings.slice(0, MAX_FINDINGS_PER_CLUSTER_PROMPT);
               const clusterDebtSection =
                 input.openAuditDebt !== undefined
                   ? formatClusterAuditDebtSection(cluster, input.openAuditDebt)
@@ -2231,7 +2280,7 @@ export async function runStage4ParallelWave(
                   attempt,
                   reason: `Stage 4 parallel wave worker ${idx + 1}/${totalWorkers} (cluster ${cluster.label}, ${roundLabel})`,
                   commandOutput: input.pack.commandOutput ?? input.pack.summary,
-                  findings: clusterFindings.map((f) => ({
+                  findings: promptFindings.map((f) => ({
                     id: f.id,
                     severity: f.severity,
                     category: f.category,

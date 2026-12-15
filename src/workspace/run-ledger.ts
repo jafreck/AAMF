@@ -2315,9 +2315,13 @@ export class RunLedger {
       )
       .get(scopeLabel, generation) as RawRow | undefined;
     if (!row) return undefined;
-    const parsed = Stage4PendingSerialHandoffSchema.safeParse(
-      parseJson<unknown>(str(row['handoff_json'])),
-    );
+    let raw: unknown;
+    try {
+      raw = parseJson<unknown>(str(row['handoff_json']));
+    } catch {
+      return undefined;
+    }
+    const parsed = Stage4PendingSerialHandoffSchema.safeParse(raw);
     return parsed.success ? parsed.data : undefined;
   }
 
