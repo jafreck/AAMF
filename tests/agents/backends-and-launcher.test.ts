@@ -1084,9 +1084,14 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       }),
     };
 
+    const observedActiveCounts: number[] = [];
     const launcher = new AgentLauncher({
       spec,
       sandbox,
+      onActiveCountChange: (count) => {
+        observedActiveCounts.push(count);
+        if (count === 1) throw new Error('telemetry callback error should be ignored');
+      },
       onInvocation: (rec) => {
         invocations.push(rec);
       },
@@ -1110,6 +1115,8 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     expect(results.every((r) => r.ok)).toBe(true);
     expect(execCalls).toBe(6);
     expect(maxConcurrentInFlight).toBe(2);
+    expect(Math.max(...observedActiveCounts)).toBe(2);
+    expect(observedActiveCounts.at(-1)).toBe(0);
     expect(invocations).toHaveLength(6);
 
     // 2. Pre-aborted signal returns cancelled without invoking sandbox.exec

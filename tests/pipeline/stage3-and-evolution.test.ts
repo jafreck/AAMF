@@ -6306,4 +6306,129 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       expect(appAuditSweeps).toBe(2);
     }
   });
+
+  it('bounds Stage 3 task admission and activeWorkers globally to agents.concurrency across concurrent wide units', async () => {
+    const root = await makeTempDir('stage3-global-worker-limit');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    // Two independent wide units (u1, u2), each with 3 disjoint parallel leaves (6 leaves total) under concurrency=2
+    const unitDefs = ['u1', 'u2'] as const;
+    const leafNames = ['a', 'b', 'c'] as const;
+    const files: Array<{ path: string; symbol: string; lines: number }> = [];
+    const padding = '// pad\n'.repeat(1200);
+    for (const u of unitDefs) {
+      for (const l of leafNames) {
+        const rel = `src/${u}_${l}.c`;
+        await writeFile(join(sourceDir, rel), `${padding}int ${u}_${l}_fn(int x) { return x; }\n`);
+        files.push({ path: rel, symbol: `${u}_${l}_fn`, lines: 1205 });
+      }
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'global-worker-limit',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 3000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    let maxObservedTasksRunning = 0;
+    let maxObservedActiveWorkers = 0;
+    let maxObservedInFlightImpls = 0;
+    let inFlightImpls = 0;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-global-limit',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, files),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: '2 independent wide units',
+            outputFiles: [],
+            units: unitDefs.map((u) => ({
+              id: u,
+              name: `Unit ${u}`,
+              targetPath: `crates/${u}`,
+              sourceFiles: leafNames.map((l) => `src/${u}_${l}.c`),
+              dependsOn: [],
+            })),
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          inFlightImpls += 1;
+          maxObservedInFlightImpls = Math.max(maxObservedInFlightImpls, inFlightImpls);
+          try {
+            await new Promise((r) => setTimeout(r, 30));
+            const progress = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
+              tasksRunning: number;
+              activeWorkers: number;
+            };
+            maxObservedTasksRunning = Math.max(maxObservedTasksRunning, progress.tasksRunning);
+            maxObservedActiveWorkers = Math.max(maxObservedActiveWorkers, progress.activeWorkers);
+
+            const uid = req.unitId!;
+            if (req.taskId === `spine:${uid}` || req.taskId === `integrate:${uid}`) {
+              const libRel = `crates/${uid}/src/lib.rs`;
+              await writeTargetFile(req.cwd, libRel, `pub fn ${uid}_root() -> i32 { 0 }\n#[test] fn t() {}\n`);
+              return implDone(req.taskId, [libRel], req.taskId);
+            }
+            const leafMatch = /src\/(u[12]_[abc])\.c/.exec(req.prompt);
+            const leafName = leafMatch?.[1] ?? `${uid}_a`;
+            const outRel = `crates/${uid}/src/${leafName}.rs`;
+            await writeTargetFile(req.cwd, outRel, `pub fn ${leafName}_fn(x: i32) -> i32 { x }\n#[test] fn t_${leafName}() {}\n`);
+            return implDone(req.taskId ?? leafName, [outRel], leafName);
+          } finally {
+            inFlightImpls -= 1;
+          }
+        }
+        if (req.role === 'auditor') {
+          const uid = req.unitId ?? 'u1';
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(res.stage3?.certifiedUnits).toHaveLength(2);
+    // Global admission cap: at most concurrency=2 tasks running & activeWorkers <= 2 across both wide units
+    expect(maxObservedInFlightImpls).toBe(2);
+    expect(maxObservedTasksRunning).toBeGreaterThanOrEqual(1);
+    expect(maxObservedTasksRunning).toBeLessThanOrEqual(2);
+    expect(maxObservedActiveWorkers).toBeGreaterThanOrEqual(1);
+    expect(maxObservedActiveWorkers).toBeLessThanOrEqual(2);
+    const finalProgress = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
+      tasksRunning: number;
+      activeWorkers: number;
+    };
+    expect(finalProgress.tasksRunning).toBe(0);
+    expect(finalProgress.activeWorkers).toBe(0);
+  });
 });

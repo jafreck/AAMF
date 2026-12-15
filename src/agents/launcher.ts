@@ -184,6 +184,8 @@ export interface AgentLauncherOptions {
   /** Synchronously persist the provisional receipt before each physical dispatch. */
   readonly onInvocationStart?: (record: InvocationEvent) => void;
   readonly onInvocation?: (record: InvocationEvent) => void | Promise<void>;
+  /** Optional callback invoked whenever the number of active in-flight agent launches changes. */
+  readonly onActiveCountChange?: (activeCount: number) => void | Promise<void>;
   /** Optional directory where live & historical per-invocation agent output logs are written. */
   readonly agentLogDir?: string;
   /** Optional active run session identifier persisted into agent metadata files. */
@@ -322,6 +324,7 @@ export class AgentLauncher {
   private readonly backend: AgentBackendAdapter;
   private readonly onInvocation: AgentLauncherOptions['onInvocation'];
   private readonly onInvocationStart: AgentLauncherOptions['onInvocationStart'];
+  private readonly onActiveCountChange: AgentLauncherOptions['onActiveCountChange'];
   private tokensSpent: number;
   private incompleteInvocations: number;
   private readonly agentLogDir?: string;
@@ -335,6 +338,7 @@ export class AgentLauncher {
   private readonly nowFn: () => number;
   private readonly idGenerator: () => string;
   private readonly concurrencyLimit: ReturnType<typeof pLimit>;
+  private activeCount = 0;
 
   constructor(options: AgentLauncherOptions) {
     this.spec = options.spec;
@@ -350,6 +354,7 @@ export class AgentLauncher {
       });
     this.onInvocation = options.onInvocation;
     this.onInvocationStart = options.onInvocationStart;
+    this.onActiveCountChange = options.onActiveCountChange;
     this.tokensSpent = options.initialTokenUsage?.totalTokens ?? 0;
     this.incompleteInvocations = options.initialTokenUsage?.incompleteInvocations ?? 0;
     this.agentLogDir = options.agentLogDir;
@@ -484,7 +489,22 @@ export class AgentLauncher {
       if (req.signal?.aborted) {
         return this.emitCancelledResult(req, model);
       }
-      return this.executeLaunch(req, roleDef, model, semanticAttempt);
+      this.activeCount += 1;
+      try {
+        try {
+          await this.onActiveCountChange?.(this.activeCount);
+        } catch {
+          // Best-effort telemetry callback; never disrupt agent execution
+        }
+        return await this.executeLaunch(req, roleDef, model, semanticAttempt);
+      } finally {
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        try {
+          await this.onActiveCountChange?.(this.activeCount);
+        } catch {
+          // Best-effort telemetry callback; never disrupt agent execution
+        }
+      }
     });
   }
 

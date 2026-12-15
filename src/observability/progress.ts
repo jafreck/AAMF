@@ -10,6 +10,7 @@
  */
 
 import { join } from 'node:path';
+import pLimit from 'p-limit';
 import type {
   CompilationUnitSpec,
   FrozenPlan,
@@ -382,6 +383,8 @@ export class ProgressReporter {
   private readonly lifecycleStatuses = new Map<string, TaskProgressStatus>();
   private readonly safePoints: SafePointSummary[] = [];
   private readonly listeners = new Set<ProgressSnapshotListener>();
+  private readonly jsonWriteLock = pLimit(1);
+  private cachedStage4?: Stage4ProgressView;
 
   constructor(options: ProgressReporterOptions) {
     this.projectName = options.projectName;
@@ -572,6 +575,9 @@ export class ProgressReporter {
   setStage(stage: number, label: string): void {
     this.currentStage = stage;
     this.stageLabel = label;
+    if (stage < 4) {
+      this.cachedStage4 = undefined;
+    }
     this.emit();
   }
 
@@ -682,14 +688,10 @@ export class ProgressReporter {
     },
   ): void {
     if (isSyntheticLifecycleTaskId(taskId)) {
-      const prevLifecycle = this.lifecycleStatuses.get(taskId);
       this.lifecycleStatuses.set(taskId, 'running');
       const unitStatus = this.unitStatuses.get(unitId);
       if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
         this.unitStatuses.set(unitId, 'in-progress');
-      }
-      if (prevLifecycle !== 'running') {
-        this.activeWorkers += 1;
       }
       this.emit();
       return;
@@ -709,18 +711,11 @@ export class ProgressReporter {
     if (unitStatus === undefined || unitStatus === 'pending' || unitStatus === 'failed') {
       this.unitStatuses.set(unitId, 'in-progress');
     }
-    if (prev?.status !== 'running') {
-      this.activeWorkers += 1;
-    }
     this.emit();
   }
 
   onTaskCompleted(taskId: string, unitId: string): void {
     if (isSyntheticLifecycleTaskId(taskId)) {
-      const prevLifecycle = this.lifecycleStatuses.get(taskId);
-      if (prevLifecycle === 'running' && this.activeWorkers > 0) {
-        this.activeWorkers -= 1;
-      }
       this.lifecycleStatuses.set(taskId, 'integrated');
       if (this.unitStatuses.get(unitId) === 'pending') {
         this.unitStatuses.set(unitId, 'in-progress');
@@ -729,9 +724,6 @@ export class ProgressReporter {
       return;
     }
     const prev = this.taskStatuses.get(taskId);
-    if (prev?.status === 'running' && this.activeWorkers > 0) {
-      this.activeWorkers -= 1;
-    }
     this.taskStatuses.set(taskId, {
       unitId,
       name: prev?.name ?? taskId,
@@ -748,18 +740,11 @@ export class ProgressReporter {
 
   onTaskFailed(taskId: string, unitId: string, reason: string): void {
     if (isSyntheticLifecycleTaskId(taskId)) {
-      const prevLifecycle = this.lifecycleStatuses.get(taskId);
-      if (prevLifecycle === 'running' && this.activeWorkers > 0) {
-        this.activeWorkers -= 1;
-      }
       this.lifecycleStatuses.set(taskId, 'failed');
       this.emit();
       return;
     }
     const prev = this.taskStatuses.get(taskId);
-    if (prev?.status === 'running' && this.activeWorkers > 0) {
-      this.activeWorkers -= 1;
-    }
     this.taskStatuses.set(taskId, {
       unitId,
       name: prev?.name ?? taskId,
@@ -992,6 +977,22 @@ export class ProgressReporter {
     return lines.join('\n');
   }
 
+  private buildPersistableSnapshot(): ProgressSnapshot {
+    const snapshot = this.getSnapshot();
+    return this.currentStage >= 4 && this.cachedStage4 !== undefined
+      ? { ...snapshot, stage4: this.cachedStage4 }
+      : snapshot;
+  }
+
+  async writeJsonSnapshot(stateDir: string): Promise<string> {
+    return this.jsonWriteLock(async () => {
+      await ensureDir(stateDir);
+      const jsonPath = join(stateDir, 'progress.json');
+      await writeJson(jsonPath, this.buildPersistableSnapshot());
+      return jsonPath;
+    });
+  }
+
   async writeSnapshot(stateDir: string): Promise<{
     readonly markdownPath: string;
     readonly jsonPath: string;
@@ -1007,6 +1008,9 @@ export class ProgressReporter {
           dbPath,
           maxStage4Rounds: this.maxStage4Rounds,
         });
+        if (this.currentStage >= 4) {
+          this.cachedStage4 = snapshot.stage4;
+        }
       }
     }
     const jsonPath = join(stateDir, 'progress.json');
@@ -1014,12 +1018,12 @@ export class ProgressReporter {
     const htmlPath = join(stateDir, 'progress.html');
     const html = await renderMigrationVisualizerHtml(snapshot);
     await Promise.all([
-      writeJson(jsonPath, snapshot),
+      this.jsonWriteLock(() => writeJson(jsonPath, this.buildPersistableSnapshot())),
       atomicWrite(markdownPath, this.renderMarkdown()),
       atomicWrite(htmlPath, html),
     ]);
     if (snapshot.currentStage >= 4) {
-      this.emit(snapshot);
+      this.emit(this.buildPersistableSnapshot());
     }
     return { markdownPath, jsonPath, htmlPath };
   }
