@@ -923,12 +923,24 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               ctx,
               {
                 stage: 4,
-                kind: 'stage4-resolver',
+                kind: 'stage4-wave',
                 ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
                 label: `Stage 4 parallel wave round ${attempt} (${failurePartition.clusters.length} clusters)`,
-                meta: { attempt, clusterCount: failurePartition.clusters.length },
+                meta: {
+                  attempt,
+                  clusterCount: failurePartition.clusters.length,
+                  verifiedTree,
+                  clusters: failurePartition.clusters.map((c) => ({
+                    clusterId: c.clusterId,
+                    clusterIndex: c.clusterIndex,
+                    label: c.label,
+                    families: c.families,
+                    itemCount: c.items.length,
+                    targetUnits: c.targetUnits,
+                  })),
+                },
               },
-              async () => {
+              async (waveSpanId) => {
                 const waveRes = await runStage4ParallelWave({
                   ctx,
                   attempt,
@@ -943,6 +955,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                   failureManifestPath,
                   stage4CacheKey,
                   ...(openAuditDebtInline ? { openAuditDebtSection: openAuditDebtInline } : {}),
+                  ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
                 });
                 await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
 

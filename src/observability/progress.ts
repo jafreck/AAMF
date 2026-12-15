@@ -181,6 +181,42 @@ export interface Stage4InvocationSummary {
   readonly hasLogFile?: boolean;
 }
 
+export type Stage4WaveWorkerStatus =
+  | 'running'
+  | 'merged'
+  | 'conflicted'
+  | 'regressed'
+  | 'no-edits'
+  | 'failed'
+  | 'completed';
+
+export interface Stage4WaveWorkerSummary {
+  readonly clusterId: string;
+  readonly clusterIndex: number;
+  readonly label: string;
+  readonly families: readonly string[];
+  readonly itemCount: number;
+  readonly targetUnits: readonly string[];
+  readonly status: Stage4WaveWorkerStatus;
+  readonly invocationId?: string;
+  readonly durationMs?: number;
+  readonly costUsd?: number;
+  readonly model?: string;
+  readonly startedAt?: string;
+  readonly completedAt?: string;
+  readonly summary?: string;
+  readonly error?: string;
+}
+
+export interface Stage4WaveSummary {
+  readonly clusterCount: number;
+  readonly runningCount: number;
+  readonly promotedCount: number;
+  readonly skippedCount: number;
+  readonly mergeStatus: 'pending' | 'merging' | 'completed' | 'failed';
+  readonly workers: readonly Stage4WaveWorkerSummary[];
+}
+
 export interface Stage4RoundView {
   readonly round: number;
   readonly scopeId: string;
@@ -191,6 +227,7 @@ export interface Stage4RoundView {
   readonly gates: readonly Stage4GateStatus[];
   readonly resolver?: Stage4InvocationSummary;
   readonly resolverAttempts?: number;
+  readonly wave?: Stage4WaveSummary;
   readonly sessionId?: string;
   readonly sessionIndex?: number;
   readonly verifyDurationMs?: number;
@@ -239,6 +276,7 @@ export interface Stage4ProgressView {
   readonly latestGates: readonly Stage4GateStatus[];
   readonly rounds: readonly Stage4RoundView[];
   readonly activeInvocation?: Stage4InvocationSummary;
+  readonly activeInvocations: readonly Stage4InvocationSummary[];
   readonly openObligations: Stage4OpenObligationsSummary;
   readonly substeps?: readonly Stage4SubstepSummary[];
   readonly finalizationInvocations?: readonly Stage4InvocationSummary[];

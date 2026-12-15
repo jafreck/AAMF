@@ -99,6 +99,9 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'stage4-verify': 'Workspace Verification',
   'stage4-audit': 'Cross-Unit Audit',
   'stage4-resolver': 'Stage 4 Resolver',
+  'stage4-wave': 'Parallel Waves',
+  'stage4-wave-worker': 'Wave Cluster Workers',
+  'stage4-wave-merge': 'Wave 3-Way Merge',
   'stage4-e2e': 'E2E Verification',
   'stage4-docs': 'Documentation',
   'stage4-polish': 'Idiomatic Polish',
@@ -113,6 +116,7 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
   'unit-resolver': 'resolver',
   'stage4-audit': 'auditor',
   'stage4-resolver': 'resolver',
+  'stage4-wave-worker': 'resolver',
   'stage4-e2e': 'e2e-tester',
   'stage4-docs': 'doc-writer',
   'stage4-polish': 'refactorer',
@@ -137,6 +141,7 @@ export interface TimelinePauseGap {
 
 export interface TimelineSpanEntry {
   readonly spanId: string;
+  readonly parentSpanId?: string;
   readonly kind: string;
   readonly label: string;
   readonly stage: number;
@@ -806,15 +811,22 @@ async function projectActiveAgents(params: {
 
   const byKey = new Map<string, ActiveAgentSummary>();
   const spanByInvocationId = new Map<string, ActivitySpanRow>();
+  const liveWaveWorkerSpans: ActivitySpanRow[] = [];
   for (const span of liveSpans) {
     if (span.invocationId) spanByInvocationId.set(span.invocationId, span);
+    if (span.kind === 'stage4-wave-worker') liveWaveWorkerSpans.push(span);
   }
+  const claimedWaveSpanIds = new Set<string>();
 
   // 1. Add verified-live `.meta.json` agents first (richest model/attempt/log info)
   for (const { entry, hasLog } of liveMetaEntries) {
     const { meta } = entry;
     const stage = parseStageNumber(meta.stage);
-    const matchingSpan = spanByInvocationId.get(meta.id);
+    let matchingSpan = spanByInvocationId.get(meta.id);
+    if (!matchingSpan && stage === 4 && meta.role === 'resolver') {
+      matchingSpan = liveWaveWorkerSpans.find((s) => !claimedWaveSpanIds.has(s.spanId));
+    }
+    if (matchingSpan) claimedWaveSpanIds.add(matchingSpan.spanId);
     const startedMs = Date.parse(meta.startedAt);
     const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : 0;
     const dedupKey = meta.id || `${stage}:${meta.role}:${meta.unitId ?? ''}:${meta.taskId ?? ''}`;
@@ -845,11 +857,16 @@ async function projectActiveAgents(params: {
   for (const inv of params.livePending ?? []) {
     if (byKey.has(inv.id)) continue;
     const startedAt = inv.startedAt ?? inv.createdAt;
+    let matchingSpan = spanByInvocationId.get(inv.id);
+    if (!matchingSpan && inv.stage === 4 && inv.role === 'resolver') {
+      matchingSpan = liveWaveWorkerSpans.find((s) => !claimedWaveSpanIds.has(s.spanId));
+    }
+    if (matchingSpan) claimedWaveSpanIds.add(matchingSpan.spanId);
     byKey.set(inv.id, {
       id: inv.id, stage: inv.stage, role: inv.role, model: inv.model, attempt: inv.attempt,
       unitId: inv.unitId, taskId: inv.taskId, sessionId: inv.sessionId, startedAt,
       elapsedMs: Math.max(0, nowMs - Date.parse(startedAt)),
-      label: formatActiveAgentLabel(inv), hasLogFile: false,
+      label: formatActiveAgentLabel({ ...inv, spanLabel: matchingSpan?.label }), hasLogFile: false,
     });
   }
 
@@ -858,11 +875,14 @@ async function projectActiveAgents(params: {
     const role = AGENT_SPAN_ROLES[span.kind];
     if (!role) continue;
     if (span.invocationId && byKey.has(span.invocationId)) continue;
-    const alreadyCovered = [...byKey.values()].some(
-      (a) =>
-        a.stage === span.stage
-        && (span.taskId ? a.taskId === span.taskId : span.unitId ? a.unitId === span.unitId && a.role === role : a.role === role),
-    );
+    if (claimedWaveSpanIds.has(span.spanId)) continue;
+    const alreadyCovered =
+      span.kind !== 'stage4-wave-worker'
+      && [...byKey.values()].some(
+        (a) =>
+          a.stage === span.stage
+          && (span.taskId ? a.taskId === span.taskId : span.unitId ? a.unitId === span.unitId && a.role === role : a.role === role),
+      );
     if (alreadyCovered) continue;
 
     const startedMs = Date.parse(span.startedAt);
@@ -2720,6 +2740,7 @@ export async function loadTimelinePayload(
         const dur = computeSpanDurationMs(sp, live, sessionProj.sessions, nowMs);
         return {
           spanId: sp.spanId,
+          ...(sp.parentSpanId !== undefined ? { parentSpanId: sp.parentSpanId } : {}),
           kind: sp.kind,
           label: sp.label ?? SUBSTEP_LABELS[sp.kind] ?? sp.kind,
           stage: sp.stage,

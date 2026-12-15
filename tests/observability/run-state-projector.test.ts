@@ -7,6 +7,7 @@ import {
   ProgressReporter,
   clearAgentMetaCache,
   createWaitingSnapshot,
+  loadEntityInspection,
   loadHistoryPayload,
   loadTimelinePayload,
   projectRunState,
@@ -1676,6 +1677,172 @@ describe('observability/run-state-projector', () => {
     const compound = await computeTaskGraphLayout(snap!);
     expect(compound.nodes.find((n) => n.taskId === 'integrate:wide-u2')?.state).toBe('integrated');
     expect(compound.plannedStateCounts.integrated).toBe(6);
+  });
+
+  it('projects stage4-wave container, K parallel stage4-wave-worker children, and stage4-wave-merge span cleanly in activeAgents, substeps, and inspector trace', async () => {
+    const dir = await makeTempDir('stage4-wave-telemetry');
+    const agentsDir = join(dir, 'logs', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    let waveId = '';
+    try {
+      ledger.initRun({
+        runId: 'run-s4-wave-tel',
+        planHash: 'p'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-wave',
+        generation: 0,
+        pid: 61616,
+        hostname: 'wave-host',
+        command: 'run',
+        startedAt: '2026-12-14T18:00:00.000Z',
+      });
+      waveId = ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave',
+        label: 'Stage 4 parallel wave round 1 (3 clusters)',
+        startedAt: '2026-12-14T18:01:00.000Z',
+        meta: { attempt: 1, clusterCount: 3 },
+      });
+      ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-worker',
+        parentSpanId: waveId,
+        label: 'Cluster 1/3: alpha',
+        startedAt: '2026-12-14T18:01:01.000Z',
+        meta: { clusterId: 'cluster-1', clusterIndex: 0, label: 'alpha', families: ['alpha'], itemCount: 5 },
+      });
+      ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-worker',
+        parentSpanId: waveId,
+        label: 'Cluster 2/3: beta',
+        startedAt: '2026-12-14T18:01:02.000Z',
+        meta: { clusterId: 'cluster-2', clusterIndex: 1, label: 'beta', families: ['beta'], itemCount: 4 },
+      });
+      const doneWorker = ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-worker',
+        parentSpanId: waveId,
+        label: 'Cluster 3/3: gamma',
+        startedAt: '2026-12-14T18:01:03.000Z',
+        meta: { clusterId: 'cluster-3', clusterIndex: 2, label: 'gamma', families: ['gamma'], itemCount: 2 },
+      });
+      ledger.endSpan(doneWorker, {
+        status: 'ok',
+        endedAt: '2026-12-14T18:01:43.000Z',
+        meta: { invocationId: 'inv-gamma', costUsd: 0.25, workerStatus: 'candidate' },
+      });
+      ledger.recordInvocation({
+        id: 'inv-gamma',
+        generation: 0,
+        stage: 4,
+        role: 'resolver',
+        model: 'sonnet',
+        attempt: 1,
+        inputTokens: 1000,
+        cachedTokens: 500,
+        outputTokens: 200,
+        costUsd: 0.25,
+        durationMs: 40_000,
+        transportRetries: 0,
+        status: 'ok',
+        sessionId: 'ses-wave',
+        startedAt: '2026-12-14T18:01:03.000Z',
+        createdAt: '2026-12-14T18:01:43.000Z',
+      });
+      const mergeSpan = ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-merge',
+        parentSpanId: waveId,
+        label: 'Serialized 3-way merge & verification',
+        startedAt: '2026-12-14T18:01:45.000Z',
+      });
+      ledger.endSpan(mergeSpan, {
+        status: 'ok',
+        endedAt: '2026-12-14T18:01:55.000Z',
+        meta: { promotedCount: 2, skippedCount: 1 },
+      });
+      // Deterministic running merge span must NOT be emitted as an LLM activeAgent
+      ledger.startSpan({
+        sessionId: 'ses-wave',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-wave-merge',
+        parentSpanId: waveId,
+        label: 'Live deterministic merge check',
+        startedAt: '2026-12-14T18:01:58.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    await writeJson(join(dir, 'run.lock'), {
+      version: 1,
+      projectName: 'wave-tel-proj',
+      runId: 'run-s4-wave-tel',
+      pid: 61616,
+      hostname: 'wave-host',
+      acquiredAt: '2026-12-14T18:00:00.000Z',
+    });
+    await writeJson(join(agentsDir, 'inv-alpha.meta.json'), {
+      id: 'inv-alpha', stage: 4, role: 'resolver', model: 'sonnet', attempt: 1, status: 'running',
+      pid: 61616, hostname: 'wave-host', sessionId: 'ses-wave', generation: 0,
+      startedAt: '2026-12-14T18:01:01.200Z',
+    });
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'wave-tel-proj',
+      hostname: 'wave-host',
+      isPidAlive: (pid) => pid === 61616,
+      now: () => Date.parse('2026-12-14T18:02:00.000Z'),
+    });
+    expect(snap).toBeDefined();
+    // 1 live .meta.json matched to Cluster 1 + 1 live leaf span for Cluster 2
+    // (stage4-wave container and deterministic stage4-wave-merge are NOT emitted as LLM activeAgents!)
+    expect(snap!.activeWorkers).toBe(2);
+    expect(snap!.activeAgents!.map((a) => a.label)).toEqual([
+      'Cluster 1/3: alpha',
+      'Cluster 2/3: beta',
+    ]);
+
+    const s4Substeps = snap!.stages!.find((s) => s.stage === 4)!.substeps;
+    expect(s4Substeps.find((s) => s.kind === 'stage4-wave')?.label).toBe('Parallel Waves');
+    expect(s4Substeps.find((s) => s.kind === 'stage4-wave-worker')?.label).toBe('Wave Cluster Workers');
+    expect(s4Substeps.find((s) => s.kind === 'stage4-wave-merge')?.label).toBe('Wave 3-Way Merge');
+
+    const stage4Detail = await loadEntityInspection(dir, 'stage', '4', {
+      hostname: 'wave-host',
+      isPidAlive: (pid) => pid === 61616,
+    });
+    const waveTrace = stage4Detail.trace.find((t) => t.id === waveId);
+    expect(waveTrace?.subtitle).toBe('stage4-wave · 3 clusters');
+    // No duplicate INV row alongside stage4-wave-worker SPAN for inv-gamma
+    const gammaRows = stage4Detail.trace.filter((t) => t.invocationId === 'inv-gamma' || t.id === 'inv-gamma');
+    expect(gammaRows).toHaveLength(1);
+    expect(gammaRows[0]?.kind).toBe('span');
+    const childTraces = stage4Detail.trace.filter((t) => t.parentSpanId === waveId);
+    expect(childTraces).toHaveLength(5); // 3 worker children + 2 merge children
+    expect(childTraces.find((t) => t.title.includes('gamma'))).toMatchObject({
+      invocationId: 'inv-gamma',
+      costUsd: 0.25,
+      subtitle: 'gamma · 2 items · candidate',
+    });
+    expect(childTraces.find((t) => t.title.includes('3-way merge'))?.subtitle).toBe('2 promoted · 1 deferred');
   });
 
   it('preserves activePhase for live spine/integrate/task spans during local verification without inflating activeAgents', async () => {
