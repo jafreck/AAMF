@@ -25,11 +25,13 @@ import {
   applyStage4ShardCausalFilter,
   buildStage4AuditShardPromptSections,
   buildStage4CrossUnitAuditShards,
+  buildStage4WorkspaceUnitPrefix,
   createStage4CrossUnitAuditState,
   didChangesInvalidateShard,
   partitionStage4FailureClusters,
   resolveStage4AuditFreezeAfterSweeps,
   runShardedCrossUnitAudit,
+  selectStage4AuditShardObligations,
   type PipelineContext,
 } from '../../src/pipeline/index.js';
 import {
@@ -1786,5 +1788,130 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     // Engine shard failed twice in Round 1 and re-ran cleanly in Round 2 (fail-closed)
     expect(engineAuditLaunches).toBe(3);
     expect(apiAuditLaunches).toBe(2);
+  });
+
+  it('filters discharged and oracle-superseded obligations per audit shard and caps count so Layer 3 never truncates audit scope', () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['src/leaf_a.c'], dependsOn: [] },
+      { id: 'leaf-b', name: 'Leaf B', targetPath: 'crates/leaf-b', sourceFiles: ['src/leaf_b.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: ['leaf-a', 'leaf-b'] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['src/api.c'], dependsOn: ['engine'], isPublicBoundary: true },
+    ];
+    const routedLeafOb: ObligationRecord = {
+      id: 'routed-audit:leaf-a:edge',
+      kind: 'audit-debt',
+      unitId: 'leaf-a',
+      subject: 'routed leaf-a obligation',
+      status: 'open',
+    };
+    const routedApiOb: ObligationRecord = {
+      id: 'routed-audit:api:abi',
+      kind: 'audit-debt',
+      unitId: 'api',
+      subject: 'routed api obligation',
+      status: 'open',
+    };
+    const shards = buildStage4CrossUnitAuditShards(makePlan(units), spec, [routedLeafOb, routedApiOb]);
+    const apiShard = shards.find((s) => s.id === 'public-boundary:api')!;
+    const workspaceSeamShard = shards.find((s) => s.id === 'workspace-seam')!;
+
+    const allObs: ObligationRecord[] = [
+      // Already discharged obligations MUST NEVER be included
+      { id: 'source-file:src/api.c', kind: 'source-file', unitId: 'api', subject: 'src/api.c', status: 'discharged' },
+      { id: 'skeleton:api:1', kind: 'skeleton-placeholder', unitId: 'api', subject: 'stub', status: 'discharged' },
+      // Historical Stage 3 audit-debt (excluded when operator oracle passed, kept when false)
+      { id: 'audit-debt:api:historical', kind: 'audit-debt', unitId: 'api', subject: 'stage3 debt', status: 'open' },
+      { id: 'audit-debt:engine:historical', kind: 'audit-debt', unitId: 'engine', subject: 'engine debt', status: 'open' },
+      // Routed audit debt (always kept for owning shard)
+      routedApiOb,
+      routedLeafOb,
+      // Open workspace-level obligations
+      { id: 'build-profile:default', kind: 'build-profile', subject: 'default', status: 'open' },
+      { id: 'non-code-asset:LICENSE.md', kind: 'non-code-asset', subject: 'LICENSE.md', status: 'open' },
+      { id: 'entry-point:src/main.c', kind: 'entry-point', subject: 'src/main.c', status: 'open' },
+    ];
+
+    // With operatorOraclePassed=true: apiShard sees routed obligation first, then build-profile
+    expect(selectStage4AuditShardObligations(allObs, apiShard, true).map((o) => o.id)).toEqual([
+      'routed-audit:api:abi',
+      'build-profile:default',
+    ]);
+    // With operatorOraclePassed=false: apiShard keeps routed + build-profile ahead of historical audit-debt (still never discharged or engine's debt)
+    expect(selectStage4AuditShardObligations(allObs, apiShard, false).map((o) => o.id)).toEqual([
+      'routed-audit:api:abi',
+      'build-profile:default',
+      'audit-debt:api:historical',
+    ]);
+    // workspace-seam sees routed leaf-a + workspace-level open obligations in priority order (never api's or discharged)
+    expect(selectStage4AuditShardObligations(allObs, workspaceSeamShard, true).map((o) => o.id)).toEqual([
+      'routed-audit:leaf-a:edge',
+      'build-profile:default',
+      'entry-point:src/main.c',
+      'non-code-asset:LICENSE.md',
+    ]);
+
+    // Multi-unit fallback workspace-seam (watchedPaths: ['*'], no dedicated unit shards) MUST keep unit-scoped open obligations
+    const linearUnits: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },
+      { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/u2.c'], dependsOn: ['u1'] },
+    ];
+    const [fallbackWsShard] = buildStage4CrossUnitAuditShards(makePlan(linearUnits), spec, []);
+    expect(fallbackWsShard?.kind).toBe('workspace-seam');
+    expect(fallbackWsShard?.watchedPaths).toEqual(['*']);
+    expect(
+      selectStage4AuditShardObligations(allObs, fallbackWsShard!, false).map((o) => o.id),
+    ).toContain('audit-debt:engine:historical');
+
+    // Priority cap check: >60 bulk audit-debt + non-code-asset items MUST NOT crowd out routed-audit or build-profile
+    const mixedManyObs: ObligationRecord[] = [
+      ...Array.from({ length: 80 }, (_, i) => ({
+        id: `audit-debt:api:item-${String(i).padStart(3, '0')}`,
+        kind: 'audit-debt' as const,
+        unitId: 'api',
+        subject: `debt ${i}`,
+        status: 'open' as const,
+      })),
+      ...Array.from({ length: 80 }, (_, i) => ({
+        id: `non-code-asset:asset-${String(i).padStart(3, '0')}`,
+        kind: 'non-code-asset' as const,
+        subject: `asset ${i}`,
+        status: 'open' as const,
+      })),
+      routedApiOb,
+      routedLeafOb,
+      { id: 'build-profile:default', kind: 'build-profile', subject: 'default', status: 'open' },
+      { id: 'boundary-contract:api', kind: 'boundary-contract', unitId: 'api', subject: 'C ABI', status: 'open' },
+    ];
+    const cappedApi = selectStage4AuditShardObligations(mixedManyObs, apiShard, false);
+    expect(cappedApi).toHaveLength(60);
+    expect(cappedApi.slice(0, 3).map((o) => o.id)).toEqual([
+      'routed-audit:api:abi',
+      'boundary-contract:api',
+      'build-profile:default',
+    ]);
+    const cappedWs = selectStage4AuditShardObligations(mixedManyObs, workspaceSeamShard, true);
+    expect(cappedWs).toHaveLength(60);
+    expect(cappedWs.slice(0, 2).map((o) => o.id)).toEqual([
+      'routed-audit:leaf-a:edge',
+      'build-profile:default',
+    ]);
+
+    // buildStage4WorkspaceUnitPrefix builds compact run-invariant Layer 2 without sourceFiles bloat
+    const wsPrefix = buildStage4WorkspaceUnitPrefix({
+      frozenPlan: {
+        ...makePlan(units),
+        cycleBreaks: [{ fromUnit: 'engine', toUnit: 'api', contract: 'callback trait seam' }],
+        boundaryContracts: [{ unitId: 'api', contract: 'export C ABI', sharedTypes: ['DbHandle'] }],
+      },
+      charterMd: '## Charter\nKeep engine 100% safe.',
+      patternsMd: '## Patterns\nUse DbResult<T>.',
+    });
+    expect(wsPrefix?.architecture).toContain('`api` (API) at `crates/api` — depends on: engine [public-boundary]');
+    expect(wsPrefix?.architecture).not.toContain('src/api.c');
+    expect(wsPrefix?.crossUnitContracts).toContain('callback trait seam');
+    expect(wsPrefix?.crossUnitContracts).toContain('export C ABI (shared types: DbHandle)');
+    expect(wsPrefix?.charterMd).toContain('Keep engine 100% safe.');
+    expect(wsPrefix?.patternsMd).toContain('Use DbResult<T>.');
   });
 });

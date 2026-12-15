@@ -31,12 +31,14 @@ import {
 } from '../verification/index.js';
 import {
   auditorOutputToGateResult,
+  buildStage4WorkspaceUnitPrefix,
   isPathInsidePrefix,
   runWithSpan,
   type PipelineContext,
 } from './types.js';
 
 const MAX_SHARD_RETRIES = 1;
+const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
 const LARGE_WORKSPACE_UNIT_THRESHOLD = 10;
 const LEAF_EXCLUSION_RULE =
   '- Do NOT re-litigate internal algorithms of already-certified leaf units unless a public boundary export, ABI contract, interface implementation, or cross-unit seam is broken.';
@@ -510,6 +512,73 @@ export function buildStage4AuditShardPromptSections(input: {
   return sections;
 }
 
+function auditShardObligationPriority(ob: ObligationRecord): number {
+  if (ob.id.startsWith('routed-audit:')) return 0;
+  switch (ob.kind) {
+    case 'boundary-contract':
+      return 1;
+    case 'build-profile':
+      return 2;
+    case 'entry-point':
+      return 3;
+    case 'skeleton-placeholder':
+      return 4;
+    case 'non-code-asset':
+      return 5;
+    case 'source-file':
+      return 6;
+    case 'audit-debt':
+      return 7;
+    default:
+      return 8;
+  }
+}
+
+/**
+ * Select only genuinely open, shard-relevant obligations for a Stage 4
+ * cross-unit audit shard. Excludes already-discharged/waived obligations and
+ * (when the external operator oracle passed) non-routed Stage 3 audit-debt,
+ * prioritizing routed/boundary/profile obligations before capping so large
+ * repositories never overflow the Layer 3 dynamic budget or crowd out
+ * shard-critical obligations.
+ */
+export function selectStage4AuditShardObligations(
+  allObligations: readonly ObligationRecord[],
+  shard: Stage4CrossUnitAuditShard,
+  operatorOraclePassed: boolean,
+): readonly ObligationRecord[] {
+  const openRelevant = allObligations.filter((ob) => {
+    if (ob.status !== 'open') return false;
+    if (operatorOraclePassed && ob.kind === 'audit-debt' && !ob.id.startsWith('routed-audit:')) {
+      return false;
+    }
+    return true;
+  });
+
+  let scoped: ObligationRecord[];
+  if (shard.unitId) {
+    scoped = openRelevant.filter(
+      (ob) =>
+        ob.unitId === shard.unitId
+        || ob.kind === 'build-profile'
+        || (ob.kind === 'boundary-contract' && ob.unitId === undefined),
+    );
+  } else if (shard.kind === 'workspace-seam' && !shard.watchedPaths.includes('*')) {
+    const routedIds = new Set(shard.routedObligations.map((ob) => ob.id));
+    scoped = openRelevant.filter((ob) => ob.unitId === undefined || routedIds.has(ob.id));
+  } else {
+    scoped = openRelevant;
+  }
+
+  return scoped
+    .sort(
+      (a, b) =>
+        auditShardObligationPriority(a) - auditShardObligationPriority(b)
+        || a.id.localeCompare(b.id),
+    )
+    .slice(0, MAX_SHARD_OBLIGATIONS_IN_PROMPT);
+}
+
 async function launchShardWithRetry(
   env: ShardRunContext,
   planItem: PlannedShard,
@@ -519,6 +588,12 @@ async function launchShardWithRetry(
   const { ctx, scopeLabel, treeOid, generation, attempt, auditState, operatorOraclePassed } = env;
   const { shard, state: st, changedFiles } = planItem;
   const unresolvedFrozenFindings = [...st.frozenQueue.values()];
+  const workspaceUnit = shard.unitId ? undefined : buildStage4WorkspaceUnitPrefix(ctx);
+  const shardObligations = selectStage4AuditShardObligations(
+    ctx.obligationLedger.list(),
+    shard,
+    operatorOraclePassed,
+  );
   let launched: Awaited<ReturnType<typeof ctx.launcher.launch<'auditor'>>> | undefined;
 
   for (let retry = 0; retry <= MAX_SHARD_RETRIES; retry++) {
@@ -539,9 +614,9 @@ async function launchShardWithRetry(
 
     const prompt = await ctx.promptAssembler.assemble({
       role: 'auditor',
-      ...(shard.unitId ? { unitId: shard.unitId } : {}),
+      ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
       taskContext: {
-        obligations: ctx.obligationLedger.list(),
+        ...(shardObligations.length > 0 ? { obligations: shardObligations } : {}),
         extraSections: buildStage4AuditShardPromptSections({
           shard,
           treeOid,
