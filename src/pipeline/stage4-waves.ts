@@ -11,20 +11,25 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import type { ResolverOutput } from '../agents/index.js';
 import { applyOfflineVerifyFlag } from '../languages/registry.js';
 import type {
   CompilationUnitSpec,
   GateFinding,
   GateResult,
   ObligationRecord,
+  Stage4OwnershipBlockedFinding,
 } from '../spec/contracts.js';
 import {
   GateRunner,
   bindGate,
   buildDiagnosticPack,
+  computeFindingId,
   createCommandGate,
+  normalizeDiagnosticMessage,
   type BoundGateStep,
   type DiagnosticPack,
+  type NormalizedDiagnosticFinding,
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import type { SpanStatus } from '../workspace/run-ledger.js';
@@ -81,6 +86,11 @@ export interface Stage4FailureItem {
   readonly subject: string;
   readonly family: string;
   readonly targetUnit?: string;
+  readonly targetUnits?: readonly string[];
+  readonly findingId?: string;
+  readonly diagnosticFindingId?: string;
+  readonly filePath?: string;
+  readonly repairPaths?: readonly string[];
   readonly reason: string;
   /** Present only when extracted from a concrete failure message (never synthetic overflow labels). */
   readonly specificReason?: string;
@@ -90,6 +100,7 @@ export interface Stage4FailureItem {
 export interface Stage4FailureFamilyGroup {
   readonly family: string;
   readonly targetUnits: readonly string[];
+  readonly repairPaths?: readonly string[];
   readonly count: number;
   readonly subjects: readonly string[];
   readonly sampleReasons: readonly string[];
@@ -120,6 +131,7 @@ export interface Stage4FailurePartition {
     | 'width-below-two'
     | 'too-few-items'
     | 'too-few-families'
+    | 'overlapping-repair-footprints'
     | 'dominant-global-blocker';
   readonly dominantBlocker?: DominantBlockerInfo;
 }
@@ -150,6 +162,7 @@ export interface Stage4WaveClusterOutcome {
   readonly conflictedPaths?: readonly string[];
   readonly failedGates?: readonly string[];
   readonly lintRescued?: boolean;
+  readonly ownershipBlockedFindings?: readonly Stage4OwnershipBlockedFinding[];
   readonly summary?: string;
   readonly error?: string;
 }
@@ -164,6 +177,8 @@ export interface Stage4ParallelWaveInput {
   readonly verifiedTree: string;
   readonly clusters: readonly Stage4FailureCluster[];
   readonly pack: DiagnosticPack;
+  /** Optional untruncated findings list used for cluster filtering when `pack.truncatedFindings > 0`. */
+  readonly allFindings?: readonly NormalizedDiagnosticFinding[];
   readonly roundDiagDir: string;
   readonly diagLogPath: string;
   readonly failureSummaryPath: string;
@@ -182,6 +197,7 @@ export interface Stage4ParallelWaveResult {
   readonly noEditCount: number;
   readonly failedCount: number;
   readonly candidateCount: number;
+  readonly ownershipBlockedFindings: readonly Stage4OwnershipBlockedFinding[];
   readonly outcomes: readonly Stage4WaveClusterOutcome[];
 }
 
@@ -273,6 +289,52 @@ function normalizeFailureReason(reason: string): string {
     .toLowerCase()
     .replace(/\btimed?\s*out(?:\s+after\s+(?:<dur>|\d+(?:\.\d+)?\s*(?:ms|s|m)\b)|\b)/g, 'timed out')
     .slice(0, 120);
+}
+
+/**
+ * Validate and normalize a repository-relative POSIX path, rejecting empty,
+ * absolute, Windows-drive, NUL-containing, or parent-traversal (`..`) paths.
+ */
+export function normalizeRepoRelativePath(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) return undefined;
+  const slashes = trimmed.replaceAll('\\', '/');
+  if (slashes.startsWith('/') || /^[A-Za-z]:/.test(slashes)) return undefined;
+  const segments = slashes.split('/');
+  if (segments.some((seg) => seg === '..')) return undefined;
+  const norm = posix.normalize(slashes.replace(/^\.\//, '')).replace(/\/+$/, '');
+  if (!norm || norm === '.' || norm === '..' || norm.startsWith('../') || norm.startsWith('/')) {
+    return undefined;
+  }
+  return norm;
+}
+
+function normalizeUniqueRepoRelativePaths(paths: readonly string[] | undefined): string[] {
+  if (!paths || paths.length === 0) return [];
+  const unique = new Set<string>();
+  for (const raw of paths) {
+    const norm = normalizeRepoRelativePath(raw);
+    if (norm) unique.add(norm);
+  }
+  return [...unique].sort();
+}
+
+function matchPathToCompilationUnit(
+  relPath: string,
+  units: readonly CompilationUnitSpec[] | undefined,
+): CompilationUnitSpec | undefined {
+  if (!units || units.length === 0) return undefined;
+  const normFile = normalizeRepoRelativePath(relPath);
+  if (!normFile) return undefined;
+  const sortedByPath = [...units].sort((a, b) => b.targetPath.length - a.targetPath.length);
+  for (const unit of sortedByPath) {
+    const normPath = normalizeUnitTargetPath(unit.targetPath);
+    if (!normPath) continue;
+    if (normFile === normPath || normFile.startsWith(`${normPath}/`)) {
+      return unit;
+    }
+  }
+  return undefined;
 }
 
 function matchCompilationUnit(
@@ -445,7 +507,7 @@ export function extractStage4FailureItems(
   const items: Stage4FailureItem[] = [];
   const seenKeys = new Set<string>();
 
-  const pushItem = (item: Omit<Stage4FailureItem, 'family' | 'targetUnit'> & {
+  const pushItem = (item: Omit<Stage4FailureItem, 'family' | 'targetUnit' | 'targetUnits'> & {
     readonly forcedUnitId?: string;
     readonly dedupId?: string;
   }): void => {
@@ -455,17 +517,50 @@ export function extractStage4FailureItems(
     if (seenKeys.has(dedupKey)) return;
     seenKeys.add(dedupKey);
 
-    const stem = deriveGenericFamilyStem(item.subject);
-    const matchedUnit = item.forcedUnitId
-      ? units?.find((u) => u.id === item.forcedUnitId)
-      : matchCompilationUnit(item.subject, item.rawLine, units, stem);
-    const targetUnit = matchedUnit?.id ?? item.forcedUnitId;
-    const family = targetUnit ? `unit:${targetUnit}` : stem;
+    const repairPaths = normalizeUniqueRepoRelativePaths(item.repairPaths);
+    let targetUnit: string | undefined;
+    let targetUnits: string[] | undefined;
+    let family: string;
+
+    if (repairPaths.length > 0 && !item.forcedUnitId) {
+      const repairUnitSet = new Set<string>();
+      for (const rp of repairPaths) {
+        const matched = matchPathToCompilationUnit(rp, units);
+        if (matched) repairUnitSet.add(matched.id);
+      }
+      const resolvedUnits = [...repairUnitSet].sort();
+      if (resolvedUnits.length === 1) {
+        targetUnit = resolvedUnits[0];
+        targetUnits = resolvedUnits;
+        family = `unit:${targetUnit}`;
+      } else if (resolvedUnits.length > 1) {
+        targetUnit = resolvedUnits[0];
+        targetUnits = resolvedUnits;
+        family = `units:${resolvedUnits.join('+')}`;
+      } else {
+        family = deriveGenericFamilyStem(repairPaths[0]!);
+      }
+    } else {
+      const stem = deriveGenericFamilyStem(item.subject);
+      const matchedUnit = item.forcedUnitId
+        ? units?.find((u) => u.id === item.forcedUnitId)
+        : matchCompilationUnit(item.subject, item.rawLine, units, stem);
+      targetUnit = matchedUnit?.id ?? item.forcedUnitId;
+      if (targetUnit) targetUnits = [targetUnit];
+      family = targetUnit ? `unit:${targetUnit}` : stem;
+    }
+
+    const normFilePath = item.filePath ? normalizeRepoRelativePath(item.filePath) : undefined;
     items.push({
       gateName: item.gateName,
       subject: item.subject,
       family,
       ...(targetUnit ? { targetUnit } : {}),
+      ...(targetUnits && targetUnits.length > 0 ? { targetUnits } : {}),
+      ...(item.findingId ? { findingId: item.findingId } : {}),
+      ...(item.diagnosticFindingId ? { diagnosticFindingId: item.diagnosticFindingId } : {}),
+      ...(normFilePath ? { filePath: normFilePath } : {}),
+      ...(repairPaths.length > 0 ? { repairPaths } : {}),
       reason: item.reason,
       ...(item.specificReason ? { specificReason: item.specificReason } : {}),
       rawLine: boundLine(item.rawLine),
@@ -521,10 +616,22 @@ export function extractStage4FailureItems(
         const subject = finding.filePath
           ? (finding.line !== undefined ? `${finding.filePath}:${finding.line}` : finding.filePath)
           : finding.id;
+        const diagnosticFindingId = computeFindingId(
+          gate.gateName,
+          finding.category,
+          finding.filePath,
+          normalizeDiagnosticMessage(finding.message),
+        );
         pushItem({
           gateName: gate.gateName,
           subject,
           dedupId: finding.id,
+          findingId: finding.id,
+          diagnosticFindingId,
+          ...(finding.filePath ? { filePath: finding.filePath } : {}),
+          ...(finding.repairPaths && finding.repairPaths.length > 0
+            ? { repairPaths: finding.repairPaths }
+            : {}),
           reason: finding.message,
           specificReason: finding.message,
           rawLine: `[${finding.category}] ${subject} (${finding.id}): ${finding.message}`,
@@ -539,6 +646,7 @@ export function extractStage4FailureItems(
       pushItem({
         gateName: 'open-audit-debt',
         subject,
+        findingId: ob.id,
         reason: ob.subject,
         rawLine: `[audit-debt] ${subject}: ${ob.subject}`,
         ...(ob.unitId ? { forcedUnitId: ob.unitId } : {}),
@@ -564,7 +672,11 @@ function buildClusterSummary(
   }
   lines.push('- Assigned failure items:');
   for (const item of items.slice(0, MAX_ITEMS_PER_CLUSTER_PROMPT)) {
-    lines.push(`  - \`${item.subject}\` (${item.gateName}): ${boundLine(item.reason)}`);
+    const repairSuffix =
+      item.repairPaths && item.repairPaths.length > 0
+        ? ` [repair: ${item.repairPaths.join(', ')}]`
+        : '';
+    lines.push(`  - \`${item.subject}\` (${item.gateName})${repairSuffix}: ${boundLine(item.reason)}`);
   }
   if (items.length > MAX_ITEMS_PER_CLUSTER_PROMPT) {
     lines.push(`  - ... (+${items.length - MAX_ITEMS_PER_CLUSTER_PROMPT} additional item(s); see \`failure-summary.md\`)`);
@@ -596,9 +708,15 @@ export function partitionStage4FailureClusters(
   const families: Stage4FailureFamilyGroup[] = [...byFamily.entries()]
     .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
     .map(([family, groupItems]) => {
-      const targetUnits = [
-        ...new Set(groupItems.map((i) => i.targetUnit).filter((u): u is string => Boolean(u))),
-      ].sort();
+      const targetUnitSet = new Set<string>();
+      const repairPathSet = new Set<string>();
+      for (const item of groupItems) {
+        if (item.targetUnit) targetUnitSet.add(item.targetUnit);
+        for (const u of item.targetUnits ?? []) targetUnitSet.add(u);
+        for (const rp of item.repairPaths ?? []) repairPathSet.add(rp);
+      }
+      const targetUnits = [...targetUnitSet].sort();
+      const repairPaths = [...repairPathSet].sort();
       const sampleReasons = [
         ...new Set(
           groupItems
@@ -610,6 +728,7 @@ export function partitionStage4FailureClusters(
       return {
         family,
         targetUnits,
+        ...(repairPaths.length > 0 ? { repairPaths } : {}),
         count: groupItems.length,
         subjects: groupItems.map((i) => i.subject),
         sampleReasons,
@@ -680,8 +799,103 @@ export function partitionStage4FailureClusters(
     };
   }
 
-  // Greedy LPT bin-packing: keep every family intact inside a single cluster
-  const clusterCount = Math.min(input.maxClusters, families.length);
+  // Combine families with overlapping repair footprints (shared targetUnit or
+  // overlapping explicit repairPaths) into indivisible ownership groups via
+  // union-find, without merging along static compilation-unit dependencies.
+  const parent = families.map((_, i) => i);
+  const findRoot = (x: number): number => {
+    let curr = x;
+    while (parent[curr] !== curr) {
+      parent[curr] = parent[parent[curr]!]!;
+      curr = parent[curr]!;
+    }
+    return curr;
+  };
+  const unionIdx = (a: number, b: number): void => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const unitTargetPathById = new Map<string, string>();
+  for (const unit of input.units ?? []) {
+    const norm = normalizeUnitTargetPath(unit.targetPath);
+    if (norm) unitTargetPathById.set(unit.id, norm);
+  }
+
+  const effectiveFootprints: string[][] = families.map((fam) => {
+    const paths = new Set<string>();
+    for (const u of fam.targetUnits) {
+      const unitPath = unitTargetPathById.get(u);
+      if (unitPath) paths.add(unitPath);
+    }
+    for (const rp of fam.repairPaths ?? []) {
+      paths.add(rp);
+    }
+    for (const item of byFamily.get(fam.family) ?? []) {
+      if ((!item.repairPaths || item.repairPaths.length === 0) && item.filePath) {
+        paths.add(item.filePath);
+      }
+    }
+    return [...paths].sort();
+  });
+
+  for (let i = 0; i < families.length; i++) {
+    const famA = families[i]!;
+    const footA = effectiveFootprints[i]!;
+    for (let j = i + 1; j < families.length; j++) {
+      const famB = families[j]!;
+      const footB = effectiveFootprints[j]!;
+      const sharesUnit = famA.targetUnits.some((u) => famB.targetUnits.includes(u));
+      const sharesFootprint =
+        !sharesUnit
+        && footA.length > 0
+        && footB.length > 0
+        && footA.some((pa) => footB.some((pb) => pathsOverlapHierarchy(pa, pb)));
+      if (sharesUnit || sharesFootprint) {
+        unionIdx(i, j);
+      }
+    }
+  }
+
+  const groupMap = new Map<
+    number,
+    {
+      families: string[];
+      targetUnits: Set<string>;
+      items: Stage4FailureItem[];
+    }
+  >();
+  for (let i = 0; i < families.length; i++) {
+    const root = findRoot(i);
+    let group = groupMap.get(root);
+    if (!group) {
+      group = { families: [], targetUnits: new Set<string>(), items: [] };
+      groupMap.set(root, group);
+    }
+    const fam = families[i]!;
+    group.families.push(fam.family);
+    for (const u of fam.targetUnits) group.targetUnits.add(u);
+    group.items.push(...byFamily.get(fam.family)!);
+  }
+
+  const ownershipGroups = [...groupMap.values()].sort(
+    (a, b) =>
+      b.items.length - a.items.length
+      || (a.families[0] ?? '').localeCompare(b.families[0] ?? ''),
+  );
+
+  if (ownershipGroups.length < 2) {
+    return {
+      totalItems: items.length,
+      families,
+      clusters: [],
+      fallbackReason: 'overlapping-repair-footprints',
+    };
+  }
+
+  // Greedy LPT bin-packing: keep every ownership group intact inside a single cluster
+  const clusterCount = Math.min(input.maxClusters, ownershipGroups.length);
   const buckets: Array<{
     families: string[];
     targetUnits: Set<string>;
@@ -692,7 +906,7 @@ export function partitionStage4FailureClusters(
     items: [],
   }));
 
-  for (const fam of families) {
+  for (const group of ownershipGroups) {
     let targetBucketIdx = 0;
     for (let i = 1; i < buckets.length; i++) {
       if (buckets[i]!.items.length < buckets[targetBucketIdx]!.items.length) {
@@ -700,19 +914,24 @@ export function partitionStage4FailureClusters(
       }
     }
     const bucket = buckets[targetBucketIdx]!;
-    bucket.families.push(fam.family);
-    for (const u of fam.targetUnits) bucket.targetUnits.add(u);
-    bucket.items.push(...byFamily.get(fam.family)!);
+    bucket.families.push(...group.families);
+    for (const u of group.targetUnits) bucket.targetUnits.add(u);
+    bucket.items.push(...group.items);
   }
 
   const clusters: Stage4FailureCluster[] = buckets
     .filter((b) => b.items.length > 0)
     .map((bucket, idx) => {
-      const label = bucket.families
-        .slice(0, 3)
-        .map((f) => f.replace(/^unit:/, ''))
-        .join('+')
-        .slice(0, 48);
+      const labelTokens = [
+        ...new Set(
+          bucket.families.flatMap((f) =>
+            f.startsWith('units:')
+              ? f.slice('units:'.length).split('+')
+              : [f.replace(/^unit:/, '')],
+          ),
+        ),
+      ];
+      const label = labelTokens.slice(0, 3).join('+').slice(0, 48);
       const targetUnits = [...bucket.targetUnits].sort();
       return {
         clusterIndex: idx,
@@ -942,6 +1161,7 @@ type WaveWorkerOutcome =
       readonly model: string;
       readonly durationMs: number;
       readonly costUsd: number;
+      readonly ownershipBlockedFindings?: readonly Stage4OwnershipBlockedFinding[];
       readonly summary?: string;
     }
   | {
@@ -951,6 +1171,7 @@ type WaveWorkerOutcome =
       readonly model: string;
       readonly durationMs: number;
       readonly costUsd: number;
+      readonly ownershipBlockedFindings?: readonly Stage4OwnershipBlockedFinding[];
       readonly summary?: string;
     }
   | {
@@ -1060,6 +1281,14 @@ export function resolveClusterPathBoundaries(
       const p = unitPathById.get(unitId);
       if (p) owned.add(p);
     }
+    for (const item of cluster.items) {
+      for (const rp of item.repairPaths ?? []) {
+        const normRp = normalizeRepoRelativePath(rp);
+        if (!normRp) continue;
+        const alreadyCovered = [...owned].some((own) => isPathUnderPrefix(normRp, own));
+        if (!alreadyCovered) owned.add(normRp);
+      }
+    }
     ownedByCluster.set(cluster.clusterIndex, [...owned].sort());
   }
 
@@ -1095,26 +1324,54 @@ function findSiblingOwnedViolations(
 
 /**
  * Narrow `DiagnosticPack.findings` to findings matching a specific wave
- * cluster's owned paths or item subjects, falling back only to coarse/unscoped
- * findings (never sibling-cluster owned paths) when no direct match exists.
+ * cluster's owned paths, repair footprint, or item IDs/subjects, falling back
+ * only to coarse/unscoped findings (never sibling-cluster owned paths) when no
+ * direct match exists.
  */
-export function filterFindingsForCluster(
-  findings: readonly GateFinding[],
+export function filterFindingsForCluster<T extends GateFinding>(
+  findings: readonly T[],
   cluster: Stage4FailureCluster,
   ownedPaths: readonly string[],
   siblingOwnedPaths: readonly string[] = [],
-): readonly GateFinding[] {
+): readonly T[] {
+  if (findings.length === 0) return findings;
   const isSiblingOwned = (f: GateFinding): boolean => {
-    if (!f.filePath || siblingOwnedPaths.length === 0) return false;
+    if (siblingOwnedPaths.length === 0) return false;
+    const explicitRepairPaths = normalizeUniqueRepoRelativePaths(f.repairPaths);
+    if (explicitRepairPaths.length > 0) {
+      return explicitRepairPaths.some((rp) =>
+        siblingOwnedPaths.some((sib) => isPathUnderPrefix(rp, sib)),
+      );
+    }
+    if (!f.filePath) return false;
     const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
     return siblingOwnedPaths.some((sib) => isPathUnderPrefix(normFile, sib));
   };
-  if (findings.length <= 1) {
-    return findings.filter((f) => !isSiblingOwned(f));
+  const assignedIds = new Set<string>();
+  const subjectSet = new Set<string>();
+  const clusterGateNames = new Set<string>();
+  for (const item of cluster.items) {
+    subjectSet.add(item.subject);
+    clusterGateNames.add(item.gateName);
+    if (item.findingId) assignedIds.add(item.findingId);
+    if (item.diagnosticFindingId) assignedIds.add(item.diagnosticFindingId);
   }
-  const subjectSet = new Set(cluster.items.map((item) => item.subject));
   const matched = findings.filter((f) => {
-    if (subjectSet.has(f.id)) return true;
+    const rawId = 'rawId' in f && typeof f.rawId === 'string' ? f.rawId : undefined;
+    if (assignedIds.has(f.id) || (rawId !== undefined && assignedIds.has(rawId)) || subjectSet.has(f.id)) {
+      return true;
+    }
+    const explicitRepairPaths = normalizeUniqueRepoRelativePaths(f.repairPaths);
+    if (explicitRepairPaths.length > 0) {
+      if (
+        explicitRepairPaths.some((rp) =>
+          ownedPaths.some((own) => pathsOverlapHierarchy(rp, own)),
+        )
+      ) {
+        return true;
+      }
+      return false;
+    }
     if (f.filePath) {
       const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
       if (subjectSet.has(normFile) || subjectSet.has(f.filePath)) return true;
@@ -1124,11 +1381,233 @@ export function filterFindingsForCluster(
     return cluster.items.some(
       (item) =>
         item.rawLine.includes(f.id)
+        || (rawId !== undefined && item.rawLine.includes(rawId))
         || (f.message.length > 0 && (item.reason === f.message || item.rawLine.includes(f.message))),
     );
   });
   if (matched.length > 0) return matched;
-  return findings.filter((f) => !isSiblingOwned(f));
+
+  // Fall back only to coarse aggregate findings (no filePath and no repairPaths,
+  // and never sibling-cluster owned), never leaking another cluster's scoped findings.
+  const isCoarse = (f: T): boolean =>
+    !f.filePath
+    && normalizeUniqueRepoRelativePaths(f.repairPaths).length === 0
+    && !isSiblingOwned(f);
+  const coarseSameGate = findings.filter(
+    (f) =>
+      isCoarse(f)
+      && (!('gateName' in f) || typeof f.gateName !== 'string' || clusterGateNames.has(f.gateName)),
+  );
+  if (coarseSameGate.length > 0) return coarseSameGate;
+  return findings.filter(isCoarse);
+}
+
+export interface ValidateOwnershipBlockedFindingsInput {
+  readonly output: Pick<ResolverOutput, 'blockedFindings'> | undefined;
+  readonly cluster: Stage4FailureCluster;
+  readonly clusterFindings: readonly NormalizedDiagnosticFinding[];
+  readonly boundaries: ClusterPathBoundaries;
+}
+
+export interface ValidateOwnershipBlockedFindingsResult {
+  readonly accepted: readonly Stage4OwnershipBlockedFinding[];
+  readonly rejectedReasons: readonly string[];
+}
+
+/**
+ * Validate worker-reported `blockedFindings` (`reason: 'ownership'`):
+ *   - `findingId` must belong to the worker's assigned cluster findings/items;
+ *   - `requiredPaths` must contain at least one valid repository-relative path;
+ *   - when the cluster has explicit `ownedPaths`, at least one `requiredPath`
+ *     must lie outside `ownedPaths` (otherwise it is not an ownership block).
+ */
+export function validateOwnershipBlockedFindings(
+  input: ValidateOwnershipBlockedFindingsInput,
+): ValidateOwnershipBlockedFindingsResult {
+  const rawBlocked = input.output?.blockedFindings;
+  if (!rawBlocked || rawBlocked.length === 0) {
+    return { accepted: [], rejectedReasons: [] };
+  }
+
+  interface AssignedMeta {
+    readonly canonicalId: string;
+    readonly rawFindingId?: string;
+    readonly gateName?: string;
+    readonly subject?: string;
+  }
+
+  const assignedById = new Map<string, AssignedMeta>();
+  const register = (key: string | undefined, meta: AssignedMeta): void => {
+    if (!key) return;
+    const prev = assignedById.get(key);
+    if (!prev) {
+      assignedById.set(key, meta);
+    } else {
+      assignedById.set(key, {
+        canonicalId: prev.canonicalId,
+        ...(prev.rawFindingId ?? meta.rawFindingId
+          ? { rawFindingId: prev.rawFindingId ?? meta.rawFindingId }
+          : {}),
+        ...(prev.gateName ?? meta.gateName ? { gateName: prev.gateName ?? meta.gateName } : {}),
+        ...(prev.subject ?? meta.subject ? { subject: prev.subject ?? meta.subject } : {}),
+      });
+    }
+  };
+
+  for (const item of input.cluster.items) {
+    const canonicalId = item.diagnosticFindingId ?? item.findingId ?? item.subject;
+    const meta: AssignedMeta = {
+      canonicalId,
+      ...(item.findingId ? { rawFindingId: item.findingId } : {}),
+      gateName: item.gateName,
+      subject: item.subject,
+    };
+    register(item.diagnosticFindingId, meta);
+    register(item.findingId, meta);
+    register(item.subject, meta);
+  }
+
+  for (const finding of input.clusterFindings) {
+    const existing = assignedById.get(finding.id) ?? (finding.rawId ? assignedById.get(finding.rawId) : undefined);
+    const subject = finding.filePath
+      ? (finding.line !== undefined ? `${finding.filePath}:${finding.line}` : finding.filePath)
+      : finding.id;
+    const rawFindingId = existing?.rawFindingId ?? finding.rawId;
+    const meta: AssignedMeta = {
+      canonicalId: finding.id,
+      ...(rawFindingId ? { rawFindingId } : {}),
+      gateName: finding.gateName,
+      subject: existing?.subject ?? subject,
+    };
+    register(finding.id, meta);
+    register(finding.rawId, meta);
+  }
+
+  const byCanonicalId = new Map<
+    string,
+    {
+      findingId: string;
+      rawFindingId?: string;
+      gateName?: string;
+      subject?: string;
+      requiredPaths: Set<string>;
+      note?: string;
+    }
+  >();
+  const rejectedReasons: string[] = [];
+
+  for (const entry of rawBlocked) {
+    if (entry.reason !== 'ownership') continue;
+    const assigned = assignedById.get(entry.findingId);
+    if (!assigned) {
+      rejectedReasons.push(`findingId "${entry.findingId}" is not in cluster "${input.cluster.label}" assignment`);
+      continue;
+    }
+
+    const validPaths = normalizeUniqueRepoRelativePaths(entry.requiredPaths);
+    if (validPaths.length === 0) {
+      rejectedReasons.push(`findingId "${entry.findingId}" has no valid repository-relative requiredPaths`);
+      continue;
+    }
+
+    if (
+      input.boundaries.ownedPaths.length > 0
+      && validPaths.every((p) => input.boundaries.ownedPaths.some((own) => isPathUnderPrefix(p, own)))
+    ) {
+      rejectedReasons.push(
+        `findingId "${entry.findingId}" requiredPaths (${validPaths.join(', ')}) are already inside cluster "${input.cluster.label}" ownedPaths`,
+      );
+      continue;
+    }
+
+    const existing = byCanonicalId.get(assigned.canonicalId);
+    if (existing) {
+      for (const p of validPaths) existing.requiredPaths.add(p);
+      if (!existing.note && entry.note) existing.note = entry.note;
+    } else {
+      byCanonicalId.set(assigned.canonicalId, {
+        findingId: assigned.canonicalId,
+        ...(assigned.rawFindingId && assigned.rawFindingId !== assigned.canonicalId
+          ? { rawFindingId: assigned.rawFindingId }
+          : {}),
+        ...(assigned.gateName ? { gateName: assigned.gateName } : {}),
+        ...(assigned.subject ? { subject: assigned.subject } : {}),
+        requiredPaths: new Set(validPaths),
+        ...(entry.note ? { note: entry.note } : {}),
+      });
+    }
+  }
+
+  const accepted: Stage4OwnershipBlockedFinding[] = [...byCanonicalId.values()]
+    .sort((a, b) => a.findingId.localeCompare(b.findingId))
+    .map((entry) => ({
+      findingId: entry.findingId,
+      ...(entry.rawFindingId ? { rawFindingId: entry.rawFindingId } : {}),
+      ...(entry.gateName ? { gateName: entry.gateName } : {}),
+      ...(entry.subject ? { subject: entry.subject } : {}),
+      clusterId: input.cluster.clusterId,
+      clusterLabel: input.cluster.label,
+      requiredPaths: [...entry.requiredPaths].sort(),
+      ...(entry.note ? { note: entry.note } : {}),
+    }));
+
+  return { accepted, rejectedReasons };
+}
+
+export function mergeOwnershipBlockedFindings(
+  lists: readonly (readonly Stage4OwnershipBlockedFinding[] | undefined)[],
+): readonly Stage4OwnershipBlockedFinding[] {
+  const byId = new Map<
+    string,
+    {
+      findingId: string;
+      rawFindingId?: string;
+      gateName?: string;
+      subject?: string;
+      clusterId: string;
+      clusterLabel: string;
+      requiredPaths: Set<string>;
+      note?: string;
+    }
+  >();
+
+  for (const list of lists) {
+    if (!list) continue;
+    for (const item of list) {
+      const existing = byId.get(item.findingId);
+      if (existing) {
+        for (const p of item.requiredPaths) existing.requiredPaths.add(p);
+        if (!existing.rawFindingId && item.rawFindingId) existing.rawFindingId = item.rawFindingId;
+        if (!existing.gateName && item.gateName) existing.gateName = item.gateName;
+        if (!existing.subject && item.subject) existing.subject = item.subject;
+        if (!existing.note && item.note) existing.note = item.note;
+      } else {
+        byId.set(item.findingId, {
+          findingId: item.findingId,
+          ...(item.rawFindingId ? { rawFindingId: item.rawFindingId } : {}),
+          ...(item.gateName ? { gateName: item.gateName } : {}),
+          ...(item.subject ? { subject: item.subject } : {}),
+          clusterId: item.clusterId,
+          clusterLabel: item.clusterLabel,
+          requiredPaths: new Set(item.requiredPaths),
+          ...(item.note ? { note: item.note } : {}),
+        });
+      }
+    }
+  }
+
+  return [...byId.values()]
+    .sort((a, b) => a.findingId.localeCompare(b.findingId))
+    .map((entry) => ({
+      findingId: entry.findingId,
+      ...(entry.rawFindingId ? { rawFindingId: entry.rawFindingId } : {}),
+      ...(entry.gateName ? { gateName: entry.gateName } : {}),
+      ...(entry.subject ? { subject: entry.subject } : {}),
+      clusterId: entry.clusterId,
+      clusterLabel: entry.clusterLabel,
+      requiredPaths: [...entry.requiredPaths].sort(),
+      ...(entry.note ? { note: entry.note } : {}),
+    }));
 }
 
 function formatClusterAuditDebtSection(
@@ -1437,6 +1916,11 @@ export async function runStage4ParallelWave(
     const authoredDiffs = await ctx.gitRepo.diffTrees(verifiedTree, candidate.candidateTreeOid);
     const authoredPaths = authoredDiffs.map((d) => d.path);
 
+    const ownershipBlocked =
+      candidate.ownershipBlockedFindings && candidate.ownershipBlockedFindings.length > 0
+        ? { ownershipBlockedFindings: candidate.ownershipBlockedFindings }
+        : {};
+
     // Guard A: reject edits into directories owned exclusively by sibling clusters
     const siblingViolations = findSiblingOwnedViolations(
       authoredPaths,
@@ -1457,6 +1941,7 @@ export async function runStage4ParallelWave(
         durationMs: candidate.durationMs,
         costUsd: candidate.costUsd,
         conflictedPaths: siblingViolations,
+        ...ownershipBlocked,
         ...(candidate.summary ? { summary: candidate.summary } : {}),
         error: `Out-of-scope sibling path(s): ${siblingViolations.slice(0, 4).join(', ')}`,
       });
@@ -1480,6 +1965,7 @@ export async function runStage4ParallelWave(
         durationMs: candidate.durationMs,
         costUsd: candidate.costUsd,
         conflictedPaths: overlappingPaths,
+        ...ownershipBlocked,
         ...(candidate.summary ? { summary: candidate.summary } : {}),
         error: `Cross-cluster file overlap: ${overlappingPaths.slice(0, 4).join(', ')}`,
       });
@@ -1511,6 +1997,7 @@ export async function runStage4ParallelWave(
           durationMs: candidate.durationMs,
           costUsd: candidate.costUsd,
           ...(conflictPaths.length > 0 ? { conflictedPaths: conflictPaths } : {}),
+          ...ownershipBlocked,
           ...(candidate.summary ? { summary: candidate.summary } : {}),
           error: `3-way merge conflict${conflictPaths.length > 0 ? `: ${conflictPaths.slice(0, 4).join(', ')}` : ''}`,
         });
@@ -1527,6 +2014,7 @@ export async function runStage4ParallelWave(
           model: candidate.model,
           durationMs: candidate.durationMs,
           costUsd: candidate.costUsd,
+          ...ownershipBlocked,
           ...(candidate.summary ? { summary: candidate.summary } : {}),
         });
         return;
@@ -1610,6 +2098,7 @@ export async function runStage4ParallelWave(
         durationMs: totalDurationMs,
         costUsd: totalCostUsd,
         ...(failedGates.length > 0 ? { failedGates } : {}),
+        ...ownershipBlocked,
         ...(candidate.summary ? { summary: candidate.summary } : {}),
         error: `Regressed gate(s): ${failedNames || 'verification failed'}`,
       });
@@ -1644,6 +2133,7 @@ export async function runStage4ParallelWave(
       durationMs: totalDurationMs,
       costUsd: totalCostUsd,
       ...(lintRescued ? { lintRescued: true } : {}),
+      ...ownershipBlocked,
       ...(candidate.summary ? { summary: candidate.summary } : {}),
     });
     const buildGate = detCheck.results.find((r) => r.evidence?.['gateKind'] === 'build');
@@ -1673,6 +2163,9 @@ export async function runStage4ParallelWave(
           model: wo.model,
           durationMs: wo.durationMs,
           costUsd: wo.costUsd,
+          ...(wo.ownershipBlockedFindings && wo.ownershipBlockedFindings.length > 0
+            ? { ownershipBlockedFindings: wo.ownershipBlockedFindings }
+            : {}),
           ...(wo.summary ? { summary: wo.summary } : {}),
         });
       } else if (wo.status === 'failed') {
@@ -1731,11 +2224,12 @@ export async function runStage4ParallelWave(
                 siblingOwnedPaths: [],
               };
               const clusterFindings = filterFindingsForCluster(
-                input.pack.findings,
+                input.allFindings ?? input.pack.findings,
                 cluster,
                 boundaries.ownedPaths,
                 boundaries.siblingOwnedPaths,
-              ).slice(0, MAX_FINDINGS_PER_CLUSTER_PROMPT);
+              );
+              const promptFindings = clusterFindings.slice(0, MAX_FINDINGS_PER_CLUSTER_PROMPT);
               const clusterDebtSection =
                 input.openAuditDebt !== undefined
                   ? formatClusterAuditDebtSection(cluster, input.openAuditDebt)
@@ -1748,7 +2242,7 @@ export async function runStage4ParallelWave(
                   : ['Stay strictly within your assigned subsystem files.']),
                 ...(boundaries.siblingOwnedPaths.length > 0
                   ? [
-                      `**Sibling-cluster owned path(s) — DO NOT EDIT:** ${boundaries.siblingOwnedPaths.map((p) => `\`${p}\``).join(', ')}. Edits to sibling-owned paths or files also modified by sibling workers will be rejected during merge; if a fix genuinely requires cross-cluster edits, leave that finding in \`unresolvedFindingIds\` for a serial follow-up round.`,
+                      `**Sibling-cluster owned path(s) — DO NOT EDIT:** ${boundaries.siblingOwnedPaths.map((p) => `\`${p}\``).join(', ')}. Edits to sibling-owned paths or files also modified by sibling workers will be rejected during merge; if a fix genuinely requires editing sibling-owned or out-of-scope paths, leave that finding in \`unresolvedFindingIds\` AND report it in \`blockedFindings\` with \`reason: "ownership"\` and the repository-relative \`requiredPaths\` so the host schedules a guaranteed full-workspace serial follow-up round.`,
                     ]
                   : []),
                 'Run fast targeted repro commands (single test / filtered case) while iterating.',
@@ -1786,13 +2280,14 @@ export async function runStage4ParallelWave(
                   attempt,
                   reason: `Stage 4 parallel wave worker ${idx + 1}/${totalWorkers} (cluster ${cluster.label}, ${roundLabel})`,
                   commandOutput: input.pack.commandOutput ?? input.pack.summary,
-                  findings: clusterFindings.map((f) => ({
+                  findings: promptFindings.map((f) => ({
                     id: f.id,
                     severity: f.severity,
                     category: f.category,
                     message: f.message,
                     ...(f.filePath ? { filePath: f.filePath } : {}),
                     ...(f.line !== undefined ? { line: f.line } : {}),
+                    ...(f.repairPaths && f.repairPaths.length > 0 ? { repairPaths: [...f.repairPaths] } : {}),
                     ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
                   })),
                 },
@@ -1862,6 +2357,26 @@ export async function runStage4ParallelWave(
                 };
               }
 
+              const blockedValidation = validateOwnershipBlockedFindings({
+                output: resolved.output,
+                cluster,
+                clusterFindings,
+                boundaries,
+              });
+              if (blockedValidation.rejectedReasons.length > 0) {
+                ctx.logger.warn(
+                  `Stage 4 wave round ${attempt} cluster ${cluster.label} ignored ${blockedValidation.rejectedReasons.length} invalid ownership blockedFindings entry/entries: ${blockedValidation.rejectedReasons.join('; ')}`,
+                );
+              }
+              const ownershipBlockedFindings = blockedValidation.accepted;
+              const blockedMeta =
+                ownershipBlockedFindings.length > 0
+                  ? {
+                      ownershipBlockedCount: ownershipBlockedFindings.length,
+                      ownershipBlockedFindingIds: ownershipBlockedFindings.map((b) => b.findingId),
+                    }
+                  : {};
+
               await restoreAutoGeneratedLockfiles(ctx, verifiedTree, lease.path);
               const candidateTreeOid = await ctx.gitRepo.writeTreeFromDir(
                 lease.path,
@@ -1870,7 +2385,7 @@ export async function runStage4ParallelWave(
               if (candidateTreeOid === verifiedTree) {
                 setSpanResult({
                   status: 'ok',
-                  meta: { ...baseMeta, workerStatus: 'no-edits' },
+                  meta: { ...baseMeta, ...blockedMeta, workerStatus: 'no-edits' },
                 });
                 return {
                   cluster,
@@ -1879,12 +2394,13 @@ export async function runStage4ParallelWave(
                   model,
                   durationMs,
                   costUsd,
+                  ...(ownershipBlockedFindings.length > 0 ? { ownershipBlockedFindings } : {}),
                   ...(summary ? { summary } : {}),
                 };
               }
               setSpanResult({
                 status: 'ok',
-                meta: { ...baseMeta, workerStatus: 'candidate' },
+                meta: { ...baseMeta, ...blockedMeta, workerStatus: 'candidate' },
               });
               return {
                 cluster,
@@ -1894,6 +2410,7 @@ export async function runStage4ParallelWave(
                 model,
                 durationMs,
                 costUsd,
+                ...(ownershipBlockedFindings.length > 0 ? { ownershipBlockedFindings } : {}),
                 ...(summary ? { summary } : {}),
               };
             } finally {
@@ -1932,6 +2449,9 @@ export async function runStage4ParallelWave(
   const orderedOutcomes = [...outcomeByCluster.values()].sort(
     (a, b) => a.clusterIndex - b.clusterIndex,
   );
+  const ownershipBlockedFindings = mergeOwnershipBlockedFindings(
+    orderedOutcomes.map((o) => o.ownershipBlockedFindings),
+  );
 
   try {
     if (!finalError && lastCheckLeasePromoted && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
@@ -1947,6 +2467,10 @@ export async function runStage4ParallelWave(
       ensureMergeSpanStarted();
     }
     if (mergeSpanId && ctx.endSpan) {
+      const blockedCountMeta =
+        ownershipBlockedFindings.length > 0
+          ? { ownershipBlockedCount: ownershipBlockedFindings.length }
+          : {};
       if (finalError) {
         const isCancelled =
           Boolean(ctx.signal?.aborted)
@@ -1957,6 +2481,7 @@ export async function runStage4ParallelWave(
           noEditCount,
           failedCount,
           candidateCount,
+          ...blockedCountMeta,
           outcomes: orderedOutcomes,
           error: finalError instanceof Error ? finalError.message : String(finalError),
         });
@@ -1967,6 +2492,7 @@ export async function runStage4ParallelWave(
           noEditCount,
           failedCount,
           candidateCount,
+          ...blockedCountMeta,
           outcomes: orderedOutcomes,
         });
       }
@@ -1978,8 +2504,12 @@ export async function runStage4ParallelWave(
     throw finalError;
   }
 
+  const blockedSuffix =
+    ownershipBlockedFindings.length > 0
+      ? `, ${ownershipBlockedFindings.length} ownership-blocked`
+      : '';
   ctx.logger.info(
-    `Stage 4 ${roundLabel} parallel wave: ${promotedCount}/${candidateCount} cluster(s) merged cleanly (${skippedCount} conflicted/regressed, ${noEditCount} zero-edit, ${failedCount} failed)`,
+    `Stage 4 ${roundLabel} parallel wave: ${promotedCount}/${candidateCount} cluster(s) merged cleanly (${skippedCount} conflicted/regressed, ${noEditCount} zero-edit, ${failedCount} failed${blockedSuffix})`,
   );
 
   return {
@@ -1990,6 +2520,7 @@ export async function runStage4ParallelWave(
     noEditCount,
     failedCount,
     candidateCount,
+    ownershipBlockedFindings,
     outcomes: orderedOutcomes,
   };
 }

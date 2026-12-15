@@ -19,6 +19,7 @@ export interface DiagnosticPackOptions {
 
 export interface NormalizedDiagnosticFinding {
   readonly id: string;
+  readonly rawId?: string;
   readonly gateName: string;
   readonly tier: GateTier;
   readonly severity: GateFindingSeverity;
@@ -26,6 +27,7 @@ export interface NormalizedDiagnosticFinding {
   readonly message: string;
   readonly filePath?: string;
   readonly line?: number;
+  readonly repairPaths?: string[];
   readonly suggestedFix?: string;
   readonly occurrences: number;
 }
@@ -99,7 +101,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
 
   const onlyFailed = failedGateResults.filter((g) => !g.passed);
   const failedGates = Array.from(new Set(onlyFailed.map((g) => g.gateName)));
-  const deduped = new Map<string, { id: string; gateName: string; tier: GateTier; severity: GateFindingSeverity; category: string; message: string; filePath?: string; line?: number; suggestedFix?: string; occurrences: number }>();
+  const deduped = new Map<string, { id: string; rawId?: string; gateName: string; tier: GateTier; severity: GateFindingSeverity; category: string; message: string; filePath?: string; line?: number; repairPaths?: string[]; suggestedFix?: string; occurrences: number }>();
   let totalRawFindings = 0;
 
   for (const gate of onlyFailed) {
@@ -110,15 +112,24 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
       totalRawFindings++;
       const normMsg = normalizeDiagnosticMessage(finding.message);
       const id = computeFindingId(gate.gateName, finding.category, finding.filePath, normMsg);
+      const findingRepairPaths =
+        'repairPaths' in finding && Array.isArray(finding.repairPaths) && finding.repairPaths.length > 0
+          ? [...new Set(finding.repairPaths)].sort()
+          : undefined;
       const existing = deduped.get(id);
       if (existing) {
         existing.occurrences++;
         if (SEVERITY_RANK[finding.severity] < SEVERITY_RANK[existing.severity]) existing.severity = finding.severity;
+        if (!existing.rawId && finding.id) existing.rawId = finding.id;
         if (existing.line === undefined && finding.line !== undefined) existing.line = finding.line;
+        if (findingRepairPaths) {
+          existing.repairPaths = [...new Set([...(existing.repairPaths ?? []), ...findingRepairPaths])].sort();
+        }
         if (!existing.suggestedFix && finding.suggestedFix) existing.suggestedFix = finding.suggestedFix;
       } else {
         deduped.set(id, {
           id,
+          ...(finding.id ? { rawId: finding.id } : {}),
           gateName: gate.gateName,
           tier: gate.tier,
           severity: finding.severity,
@@ -126,6 +137,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
           message: truncateText(normMsg, maxMessageChars).text,
           ...(finding.filePath ? { filePath: finding.filePath } : {}),
           ...(finding.line !== undefined ? { line: finding.line } : {}),
+          ...(findingRepairPaths ? { repairPaths: findingRepairPaths } : {}),
           ...(finding.suggestedFix ? { suggestedFix: finding.suggestedFix } : {}),
           occurrences: 1,
         });

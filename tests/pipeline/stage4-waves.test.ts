@@ -39,9 +39,13 @@ import {
   filterFindingsForCluster,
   formatStage4FailureSummaryMarkdown,
   isPureTimeoutOracleFailure,
+  normalizeRepoRelativePath,
   partitionStage4FailureClusters,
+  reconcileStage4PendingHandoff,
   resolveClusterPathBoundaries,
+  validateOwnershipBlockedFindings,
 } from '../../src/pipeline/index.js';
+import { buildDiagnosticPack } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 import {
@@ -2653,6 +2657,26 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       },
       resolver: async (req) => {
         resolverAttemptCount += 1;
+        if (resolverAttemptCount === 1) {
+          const seedLedger = new RunLedger(join(stateDir, 'run.db'));
+          try {
+            seedLedger.saveStage4PendingHandoff(0, {
+              scopeLabel: 'final-e2e-tester',
+              sourceRound: 1,
+              baseTreeOid: 'a'.repeat(40),
+              blockedFindings: [
+                {
+                  findingId: 'e2e-blocked',
+                  clusterId: 'cluster-1',
+                  clusterLabel: 'e2e',
+                  requiredPaths: ['crates/u1/src/impl_u1.rs'],
+                },
+              ],
+            });
+          } finally {
+            seedLedger.close();
+          }
+        }
         // Make a partial edit that does not fix UNFIXABLE_E2E on attempts 1..3 so resolver runs 3 times before exhausting maxFinalRetries
         await writeTargetFile(
           req.cwd,
@@ -2707,6 +2731,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       expect(tipTree).toBe(verifiedSp!.treeOid);
       const entries = await gitRepo.readTreeEntries(tipTree);
       expect(entries.has('tests/e2e.rs')).toBe(false);
+      expect(ledgerCheck.loadStage4PendingHandoff(0, 'final-e2e-tester')).toBeUndefined();
     } finally {
       ledgerCheck.close();
     }
@@ -3729,5 +3754,1379 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(
       filterFindingsForCluster(mixedFallback, u2Cluster, ['crates/u2'], ['crates/u1']).map((f) => f.id),
     ).toEqual(['coarse-oracle']);
+  });
+
+  it('validates worker ownership-blocked findings and routes clusters by repair footprint without over-merging static dependencies', () => {
+    // 1. Path normalization rejects traversal, absolute, drive-letter, and empty paths
+    expect(normalizeRepoRelativePath('./crates/engine/src/catalog.rs')).toBe('crates/engine/src/catalog.rs');
+    expect(normalizeRepoRelativePath('crates\\engine\\src\\catalog.rs')).toBe('crates/engine/src/catalog.rs');
+    expect(normalizeRepoRelativePath('/etc/passwd')).toBeUndefined();
+    expect(normalizeRepoRelativePath('../outside/file.rs')).toBeUndefined();
+    expect(normalizeRepoRelativePath('crates/engine/../../escape.rs')).toBeUndefined();
+    expect(normalizeRepoRelativePath('C:\\windows\\system32')).toBeUndefined();
+    expect(normalizeRepoRelativePath('.')).toBeUndefined();
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'compiler', name: 'Compiler', targetPath: 'crates/compiler', sourceFiles: ['src/pragma.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: ['compiler'] },
+      { id: 'capi', name: 'C-API', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: ['engine'] },
+    ];
+
+    // 2. Findings with evidence in `compiler` but repairPaths in `engine` route to `engine`,
+    //    and `capi` stays independent despite depending on `engine` in `dependsOn`.
+    const auditGate: GateResult = {
+      gateName: 'verified-cross-unit-audit',
+      tier: 3,
+      passed: false,
+      treeOid: 'a'.repeat(40),
+      durationMs: 10,
+      findings: [
+        {
+          id: 'unwired:pragma:busy',
+          severity: 'critical',
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 506,
+          repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+          message: 'busy_timeout reaches CompileHost default in ConnectionRuntime',
+        },
+        {
+          id: 'unwired:pragma:threads',
+          severity: 'critical',
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 526,
+          repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+          message: 'threads setter reaches CompileHost default in ConnectionRuntime',
+        },
+        {
+          id: 'compiler:expr:bug',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/compiler/src/expr.rs',
+          line: 40,
+          message: 'compiler-only expression folding bug',
+        },
+        {
+          id: 'cross:host:signature',
+          severity: 'critical',
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/host.rs',
+          line: 12,
+          repairPaths: ['crates/compiler/src/host.rs', 'crates/engine/src/runtime/catalog.rs'],
+          message: 'host hook signature mismatch across compiler and engine',
+        },
+        {
+          id: 'capi:export:1',
+          severity: 'critical',
+          category: 'missing-export',
+          filePath: 'crates/capi/src/lib.rs',
+          line: 10,
+          message: 'missing sqlite3_expanded_sql export',
+        },
+        {
+          id: 'capi:export:2',
+          severity: 'critical',
+          category: 'missing-export',
+          filePath: 'crates/capi/src/lib.rs',
+          line: 20,
+          message: 'missing sqlite3_column_value export',
+        },
+      ],
+    };
+
+    const partition = partitionStage4FailureClusters({
+      results: [auditGate],
+      maxClusters: 3,
+      units,
+    });
+    expect(partition.clusters).toHaveLength(2);
+    const capiCluster = partition.clusters.find((c) => c.targetUnits.includes('capi'));
+    const compilerEngineCluster = partition.clusters.find((c) => c.targetUnits.includes('engine'));
+    expect(capiCluster?.targetUnits).toEqual(['capi']);
+    expect(compilerEngineCluster?.targetUnits).toEqual(['compiler', 'engine']);
+
+    // Evidence in `compiler` with repairPaths exclusively in `engine` is excluded from a pure `compiler` cluster
+    const pureRouteGate: GateResult = {
+      ...auditGate,
+      findings: [
+        {
+          id: 'unwired:pragma:busy',
+          severity: 'critical',
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 506,
+          repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+          message: 'busy_timeout missing on ConnectionRuntime',
+        },
+        {
+          id: 'unwired:pragma:threads',
+          severity: 'critical',
+          category: 'unwired-integration',
+          filePath: 'crates/compiler/src/pragma.rs',
+          line: 526,
+          repairPaths: ['crates/engine/src/runtime/catalog.rs'],
+          message: 'threads setter missing on ConnectionRuntime',
+        },
+        {
+          id: 'compiler:expr:1',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/compiler/src/expr.rs',
+          line: 10,
+          message: 'expr bug 1',
+        },
+        {
+          id: 'compiler:expr:2',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/compiler/src/expr.rs',
+          line: 20,
+          message: 'expr bug 2',
+        },
+      ],
+    };
+    const purePartition = partitionStage4FailureClusters({
+      results: [pureRouteGate],
+      maxClusters: 2,
+      units,
+    });
+    expect(purePartition.clusters).toHaveLength(2);
+    const pureCompiler = purePartition.clusters.find((c) => c.targetUnits.includes('compiler'))!;
+    const pureEngine = purePartition.clusters.find((c) => c.targetUnits.includes('engine'))!;
+    const pureBoundaries = resolveClusterPathBoundaries(purePartition.clusters, units);
+    const purePack = buildDiagnosticPack([pureRouteGate]);
+    const compilerFiltered = filterFindingsForCluster(
+      purePack.findings,
+      pureCompiler,
+      pureBoundaries.get(pureCompiler.clusterIndex)!.ownedPaths,
+    );
+    const engineFiltered = filterFindingsForCluster(
+      purePack.findings,
+      pureEngine,
+      pureBoundaries.get(pureEngine.clusterIndex)!.ownedPaths,
+    );
+    expect(compilerFiltered.map((f) => f.message).sort()).toEqual(['expr bug 1', 'expr bug 2']);
+    expect(engineFiltered.map((f) => f.message).sort()).toEqual([
+      'busy_timeout missing on ConnectionRuntime',
+      'threads setter missing on ConnectionRuntime',
+    ]);
+
+    // 3. When all multi-unit findings share one overlapping workspace-root repair file, fall back cleanly to serial
+    const sharedRootGate: GateResult = {
+      ...auditGate,
+      findings: [
+        {
+          id: 'f1',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/compiler/src/a.rs',
+          repairPaths: ['crates/compiler/src/a.rs', 'Cargo.toml'],
+          message: 'compiler workspace manifest issue 1',
+        },
+        {
+          id: 'f2',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/compiler/src/b.rs',
+          repairPaths: ['crates/compiler/src/b.rs', 'Cargo.toml'],
+          message: 'compiler workspace manifest issue 2',
+        },
+        {
+          id: 'f3',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/capi/src/a.rs',
+          repairPaths: ['crates/capi/src/a.rs', 'Cargo.toml'],
+          message: 'capi workspace manifest issue 1',
+        },
+        {
+          id: 'f4',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/capi/src/b.rs',
+          repairPaths: ['crates/capi/src/b.rs', 'Cargo.toml'],
+          message: 'capi workspace manifest issue 2',
+        },
+      ],
+    };
+    const overlapPartition = partitionStage4FailureClusters({
+      results: [sharedRootGate],
+      maxClusters: 2,
+      units,
+    });
+    expect(overlapPartition.clusters).toEqual([]);
+    expect(overlapPartition.fallbackReason).toBe('overlapping-repair-footprints');
+
+    // 4. validateOwnershipBlockedFindings enforces assignment membership, repo-relative paths, and external ownership
+    const exprFindingId = compilerFiltered[0]!.id;
+    const validation = validateOwnershipBlockedFindings({
+      output: {
+        blockedFindings: [
+          {
+            findingId: exprFindingId,
+            reason: 'ownership',
+            requiredPaths: ['./crates/engine/src/runtime/catalog.rs', '../escape.rs'],
+            note: 'needs live host override',
+          },
+          {
+            findingId: 'unassigned-fabricated-id',
+            reason: 'ownership',
+            requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+          },
+          {
+            findingId: compilerFiltered[1]!.id,
+            reason: 'ownership',
+            requiredPaths: ['crates/compiler/src/expr.rs'],
+          },
+          {
+            findingId: compilerFiltered[1]!.id,
+            reason: 'ownership',
+            requiredPaths: ['/abs/path.rs'],
+          },
+          {
+            findingId: compilerFiltered[1]!.id,
+            reason: 'external-dependency',
+            requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+          },
+        ],
+      },
+      cluster: pureCompiler,
+      clusterFindings: compilerFiltered,
+      boundaries: pureBoundaries.get(pureCompiler.clusterIndex)!,
+    });
+    expect(validation.accepted).toHaveLength(1);
+    expect(validation.accepted[0]).toMatchObject({
+      findingId: exprFindingId,
+      gateName: 'verified-cross-unit-audit',
+      clusterLabel: 'compiler',
+      requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+      note: 'needs live host override',
+    });
+    expect(validation.rejectedReasons).toHaveLength(3);
+
+    // 5. reconcileStage4PendingHandoff clears only empirically verified fixes and defers unevaluated gates
+    const handoff = {
+      scopeLabel: 'verified',
+      generation: 0,
+      sourceRound: 51,
+      baseTreeOid: 'b'.repeat(40),
+      blockedFindings: [
+        {
+          findingId: purePack.findings[0]!.id,
+          rawFindingId: 'unwired:pragma:busy',
+          gateName: 'verified-cross-unit-audit',
+          subject: 'crates/compiler/src/pragma.rs:506',
+          clusterId: 'cluster-2',
+          clusterLabel: 'compiler',
+          requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+        },
+        {
+          findingId: purePack.findings[1]!.id,
+          rawFindingId: 'unwired:pragma:threads',
+          gateName: 'verified-cross-unit-audit',
+          subject: 'crates/compiler/src/pragma.rs:526',
+          clusterId: 'cluster-2',
+          clusterLabel: 'compiler',
+          requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+    // When audit gate did not run (e.g., oracle failed earlier), both findings remain deferred (NOT cleared)
+    const deferredRecon = reconcileStage4PendingHandoff(
+      handoff,
+      [
+        {
+          gateName: 'oracle-verify',
+          tier: 3,
+          passed: false,
+          treeOid: 'b'.repeat(40),
+          durationMs: 5,
+          findings: [{ id: 'oracle:1', severity: 'critical', category: 'oracle', message: 'mismatch' }],
+        },
+      ],
+      units,
+    );
+    expect(deferredRecon.activeInCurrentRound).toHaveLength(0);
+    expect(deferredRecon.deferredUntilGateRuns).toHaveLength(2);
+    expect(deferredRecon.cleared).toHaveLength(0);
+
+    // When audit gate ran and only 1 finding remains, the fixed finding is empirically cleared
+    const partialRecon = reconcileStage4PendingHandoff(
+      handoff,
+      [
+        {
+          ...pureRouteGate,
+          findings: [pureRouteGate.findings[0]!],
+        },
+      ],
+      units,
+    );
+    expect(partialRecon.activeInCurrentRound.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:busy']);
+    expect(partialRecon.cleared.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:threads']);
+  });
+
+  it('schedules a guaranteed serial follow-up on the merged tree when one wave worker succeeds and another reports ownership-blocked findings (including partial edits)', async () => {
+    const root = await makeTempDir('wave-ownership-handoff');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/compiler.c'), 'int compile_pragma(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/engine.c'), 'int engine_host(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-ownership-handoff',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 6, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'compiler', name: 'Compiler', targetPath: 'crates/compiler', sourceFiles: ['src/compiler.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
+    ];
+
+    let serialCalls = 0;
+    let serialSawEngineSiblingEdit = false;
+    let serialSawCompilerPartialEdit = false;
+    let serialPromptHadHandoffSection = false;
+    let waveCalls = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage3 ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/compiler/src/impl_compiler.rs'], checkedSymbols: [] },
+              findings: [],
+            },
+          };
+        }
+        const comp = await readFile(join(req.cwd, 'crates/compiler/src/impl_compiler.rs'), 'utf-8').catch(() => '');
+        const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
+        const findings = [];
+        // Two compiler-located findings: one local compiler fix (partial edit), one requiring engine host override
+        if (!comp.includes('COMPILER_LOCAL_FIXED')) {
+          findings.push({
+            id: 'parity:crates/compiler/src/impl_compiler.rs:local',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/compiler/src/impl_compiler.rs',
+            line: 1,
+            message: 'compiler local bug',
+          });
+        }
+        if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
+          findings.push({
+            id: 'unwired:crates/compiler/src/impl_compiler.rs:pragma_host',
+            severity: 'critical',
+            category: 'unwired-integration',
+            filePath: 'crates/compiler/src/impl_compiler.rs',
+            line: 2,
+            message: 'PRAGMA hook falls through to default in engine live host',
+          });
+        }
+        // Two engine findings so parallel clustering has 2 families and >= 4 items on round 1
+        if (!eng.includes('ENGINE_SIBLING_FIXED')) {
+          findings.push(
+            {
+              id: 'parity:crates/engine/src/impl_engine.rs:e1',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/engine/src/impl_engine.rs',
+              line: 1,
+              message: 'engine sibling bug 1',
+            },
+            {
+              id: 'parity:crates/engine/src/impl_engine.rs:e2',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/engine/src/impl_engine.rs',
+              line: 2,
+              message: 'engine sibling bug 2',
+            },
+          );
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: findings.length > 0 ? `${findings.length} open findings` : 'audit clean',
+            outputFiles: [],
+            passed: findings.length === 0,
+            coverage: {
+              checkedFiles: ['crates/compiler/src/impl_compiler.rs', 'crates/engine/src/impl_engine.rs'],
+              checkedSymbols: ['run_compiler', 'run_engine'],
+            },
+            findings,
+          },
+        };
+      },
+      resolver: async (req) => {
+        if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          waveCalls += 1;
+          if (req.prompt.includes('Primary owned path(s) for this cluster: `crates/compiler`')) {
+            // Compiler worker applies its local partial edit AND reports the cross-crate PRAGMA finding as ownership-blocked
+            await writeTargetFile(
+              req.cwd,
+              'crates/compiler/src/impl_compiler.rs',
+              '// COMPILER_LOCAL_FIXED\npub fn run_compiler() -> i32 { 1 }\n',
+            );
+            const match = /\[`([a-f0-9]{12})`\]\s+\*\*CRITICAL\*\*\s+\(unwired-integration\)/.exec(req.prompt);
+            expect(match?.[1]).toBeDefined();
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Fixed local compiler bug; PRAGMA hook requires sibling-owned crates/engine/src/impl_engine.rs',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: [match![1]!],
+                blockedFindings: [
+                  {
+                    findingId: match![1]!,
+                    reason: 'ownership',
+                    requiredPaths: ['crates/engine/src/impl_engine.rs'],
+                    note: 'Live CompileHost implementation lives in sibling-owned engine crate',
+                  },
+                ],
+                modifiedFiles: ['crates/compiler/src/impl_compiler.rs'],
+              },
+            };
+          }
+          // Engine worker fixes its own sibling findings cleanly
+          await writeTargetFile(
+            req.cwd,
+            'crates/engine/src/impl_engine.rs',
+            '// ENGINE_SIBLING_FIXED\npub fn run_engine() -> i32 { 2 }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Fixed engine sibling bugs',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/engine/src/impl_engine.rs'],
+            },
+          };
+        }
+
+        // Serial full-workspace follow-up on the merged tree!
+        serialCalls += 1;
+        const comp = await readFile(join(req.cwd, 'crates/compiler/src/impl_compiler.rs'), 'utf-8').catch(() => '');
+        const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
+        serialSawCompilerPartialEdit = comp.includes('COMPILER_LOCAL_FIXED');
+        serialSawEngineSiblingEdit = eng.includes('ENGINE_SIBLING_FIXED');
+        serialPromptHadHandoffSection =
+          req.prompt.includes('Ownership-Blocked Findings From Prior Parallel Wave')
+          && req.prompt.includes('crates/engine/src/impl_engine.rs');
+
+        if (serialCalls === 1) {
+          // First serial attempt claims resolved without actually fixing the engine hook -> verification must KEEP handoff!
+          await writeTargetFile(
+            req.cwd,
+            'crates/engine/src/impl_engine.rs',
+            '// ENGINE_SIBLING_FIXED INCOMPLETE_ATTEMPT\npub fn run_engine() -> i32 { 2 }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Claimed resolved prematurely',
+              resolvedFindingIds: ['unwired:crates/compiler/src/impl_compiler.rs:pragma_host'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/engine/src/impl_engine.rs'],
+            },
+          };
+        }
+
+        await writeTargetFile(
+          req.cwd,
+          'crates/engine/src/impl_engine.rs',
+          '// ENGINE_SIBLING_FIXED ENGINE_PRAGMA_HOST_FIXED\npub fn run_engine() -> i32 { 2 }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Implemented live CompileHost PRAGMA hook in engine',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'run-ownership-handoff',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/compiler.c', symbolName: 'compile_pragma' },
+        { path: 'src/engine.c', symbolName: 'engine_host' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(waveCalls).toBe(2); // Round 1 ran 2 parallel wave workers
+    expect(serialCalls).toBe(2); // Round 2 + Round 3 ran serially until verification cleared the finding
+    expect(serialSawCompilerPartialEdit).toBe(true);
+    expect(serialSawEngineSiblingEdit).toBe(true);
+    expect(serialPromptHadHandoffSection).toBe(true);
+
+    // Handoff must be cleared from run.db once verification passes
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledger.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
+      const waveMerge = ledger.listSpans({ stage: 4 }).find((s) => s.kind === 'stage4-wave-merge');
+      expect(waveMerge?.meta?.['promotedCount']).toBe(2);
+      expect(waveMerge?.meta?.['ownershipBlockedCount']).toBe(1);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('preserves pending ownership-blocked handoff across resume and runs serial follow-up instead of another parallel wave', async () => {
+    const root = await makeTempDir('wave-handoff-resume');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/compiler.c'), 'int compile_pragma(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/engine.c'), 'int engine_host(int x) { return x; }\n');
+
+    const makeSpec = (maxStage4Rounds: number) =>
+      parseMigrationSpec({
+        projectName: 'stage4-handoff-resume',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds, stage4ParallelWidth: 2 },
+        agents: { runtime: 'replay', concurrency: 2 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'compiler', name: 'Compiler', targetPath: 'crates/compiler', sourceFiles: ['src/compiler.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
+    ];
+
+    const auditorHandler = async (req: { cwd: string; prompt: string }) => {
+      if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+        return {
+          json: {
+            status: 'completed',
+            summary: 'stage3 ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/compiler/src/impl_compiler.rs'], checkedSymbols: [] },
+            findings: [],
+          },
+        };
+      }
+      const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
+      const findings = [];
+      if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
+        findings.push(
+          {
+            id: 'unwired:pragma:1',
+            severity: 'critical',
+            category: 'unwired-integration',
+            filePath: 'crates/compiler/src/impl_compiler.rs',
+            line: 10,
+            message: 'PRAGMA 1 missing on engine live host',
+          },
+          {
+            id: 'unwired:pragma:2',
+            severity: 'critical',
+            category: 'unwired-integration',
+            filePath: 'crates/compiler/src/impl_compiler.rs',
+            line: 20,
+            message: 'PRAGMA 2 missing on engine live host',
+          },
+        );
+      }
+      if (!eng.includes('ENGINE_SIBLING_FIXED')) {
+        findings.push(
+          {
+            id: 'parity:engine:1',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/engine/src/impl_engine.rs',
+            line: 10,
+            message: 'engine bug 1',
+          },
+          {
+            id: 'parity:engine:2',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/engine/src/impl_engine.rs',
+            line: 20,
+            message: 'engine bug 2',
+          },
+        );
+      }
+      if (!eng.includes('ENGINE_FOLLOWUP_2')) {
+        // Present from Sweep 1 (in F_0) so Session 2 still has >= 2 families & >= 4 items
+        findings.push(
+          {
+            id: 'parity:engine:3',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/engine/src/impl_engine.rs',
+            line: 30,
+            message: 'engine remaining bug 3',
+          },
+          {
+            id: 'parity:engine:4',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/engine/src/impl_engine.rs',
+            line: 40,
+            message: 'engine remaining bug 4',
+          },
+        );
+      }
+      return {
+        json: {
+          status: 'completed',
+          summary: findings.length > 0 ? `${findings.length} findings` : 'audit clean',
+          outputFiles: [],
+          passed: findings.length === 0,
+          coverage: {
+            checkedFiles: ['crates/compiler/src/impl_compiler.rs', 'crates/engine/src/impl_engine.rs'],
+            checkedSymbols: ['run_compiler', 'run_engine'],
+          },
+          findings,
+        },
+      };
+    };
+
+    // Session 1: maxStage4Rounds = 2 => Round 1 runs parallel wave (engine merges, compiler reports ownership-blocked),
+    // Round 2 re-verifies and stops at attempt budget BEFORE invoking serial resolver — handoff must remain in run.db!
+    const session1Handler = makeStandardAgentHandler(units, {
+      auditor: auditorHandler,
+      resolver: async (req) => {
+        if (req.prompt.includes('Primary owned path(s) for this cluster: `crates/compiler`')) {
+          const ids = [...req.prompt.matchAll(/\[`([a-f0-9]{12})`\]\s+\*\*CRITICAL\*\*\s+\(unwired-integration\)/g)].map(
+            (m) => m[1]!,
+          );
+          expect(ids.length).toBeGreaterThanOrEqual(2);
+          return {
+            json: {
+              status: 'failed',
+              summary: 'Requires changes to sibling-owned crates/engine/src/impl_engine.rs',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: ids,
+              blockedFindings: ids.map((id) => ({
+                findingId: id,
+                reason: 'ownership',
+                requiredPaths: ['crates/engine/src/impl_engine.rs'],
+              })),
+              modifiedFiles: [],
+            },
+          };
+        }
+        await writeTargetFile(
+          req.cwd,
+          'crates/engine/src/impl_engine.rs',
+          '// ENGINE_SIBLING_FIXED\npub fn run_engine() -> i32 { 2 }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed first two engine bugs',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
+          },
+        };
+      },
+    });
+
+    const runtime1 = new AamfRuntime(makeSpec(2), {
+      ...fakeWs.runtimeOptions,
+      runId: 'run-handoff-resume',
+      sandbox: createMockSandbox(session1Handler, async (req) =>
+        req.command === 'verify-oracle'
+          ? { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false }
+          : undefined,
+      ),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/compiler.c', symbolName: 'compile_pragma' },
+        { path: 'src/engine.c', symbolName: 'engine_host' },
+      ]),
+    });
+
+    await expect(runtime1.run({ until: 'verified' })).rejects.toThrow(
+      /Stage 4 cross-unit audit failed/,
+    );
+
+    // Confirm pending handoff survived Session 1 durably in run.db
+    const ledgerMid = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const saved = ledgerMid.loadStage4PendingHandoff(0, 'verified');
+      expect(saved).toBeDefined();
+      expect(saved!.blockedFindings).toHaveLength(2);
+      expect(saved!.blockedFindings[0]?.requiredPaths).toEqual(['crates/engine/src/impl_engine.rs']);
+    } finally {
+      ledgerMid.close();
+    }
+
+    // Session 2: resume() must restore pending handoff and run full-workspace serial resolver on the merged tree
+    // (NOT another parallel wave, even though 2 families / 4 items are still failing!)
+    let session2WaveCalls = 0;
+    let session2SerialCalls = 0;
+    let session2SerialSawMergedEdit = false;
+
+    const session2Handler = makeStandardAgentHandler(units, {
+      auditor: auditorHandler,
+      resolver: async (req) => {
+        if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          session2WaveCalls += 1;
+          return { json: { status: 'failed', summary: 'unexpected wave', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+        }
+        session2SerialCalls += 1;
+        const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
+        session2SerialSawMergedEdit = eng.includes('ENGINE_SIBLING_FIXED');
+        expect(req.prompt).toContain('Ownership-Blocked Findings From Prior Parallel Wave');
+        await writeTargetFile(
+          req.cwd,
+          'crates/engine/src/impl_engine.rs',
+          '// ENGINE_SIBLING_FIXED ENGINE_PRAGMA_HOST_FIXED ENGINE_FOLLOWUP_2\npub fn run_engine() -> i32 { 2 }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Resolved cross-boundary PRAGMA hooks and remaining engine findings serially',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
+          },
+        };
+      },
+    });
+
+    const runtime2 = new AamfRuntime(makeSpec(4), {
+      ...fakeWs.runtimeOptions,
+      runId: 'run-handoff-resume',
+      sandbox: createMockSandbox(session2Handler, async (req) =>
+        req.command === 'verify-oracle'
+          ? { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false }
+          : undefined,
+      ),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/compiler.c', symbolName: 'compile_pragma' },
+        { path: 'src/engine.c', symbolName: 'engine_host' },
+      ]),
+    });
+
+    const res2 = await runtime2.resume({ until: 'verified' });
+    expect(res2.status).toBe('completed');
+    expect(session2WaveCalls).toBe(0);
+    expect(session2SerialCalls).toBe(1);
+    expect(session2SerialSawMergedEdit).toBe(true);
+
+    const ledgerEnd = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledgerEnd.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
+    } finally {
+      ledgerEnd.close();
+    }
+  });
+
+  it('does not serialize the next wave when workers leave ordinary unresolvedFindingIds without ownership blockedFindings', async () => {
+    const root = await makeTempDir('wave-ordinary-unresolved');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-ordinary-unresolved',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 5, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    let waveWorkerCalls = 0;
+    let serialResolverCalls = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        if (!req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          serialResolverCalls += 1;
+          return { json: { status: 'failed', summary: 'unexpected serial', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+        }
+        waveWorkerCalls += 1;
+        if (req.prompt.includes('`alpha`')) {
+          const cur = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          const next = cur.includes('ALPHA_PART1') ? '// ALPHA_PART1 ALPHA_PART2\npub fn run_u1() -> i32 { 1 }\n' : '// ALPHA_PART1\npub fn run_u1() -> i32 { 1 }\n';
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', next);
+          return {
+            json: {
+              status: 'completed',
+              summary: cur.includes('ALPHA_PART1') ? 'Finished alpha' : 'Fixed first half of alpha; remaining work is local',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: cur.includes('ALPHA_PART1') ? [] : ['alpha2.test', 'alpha3.test'],
+              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+            },
+          };
+        }
+        const cur = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        const next = cur.includes('BETA_PART1') ? '// BETA_PART1 BETA_PART2\npub fn run_u2() -> i32 { 2 }\n' : '// BETA_PART1\npub fn run_u2() -> i32 { 2 }\n';
+        await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', next);
+        return {
+          json: {
+            status: 'completed',
+            summary: cur.includes('BETA_PART1') ? 'Finished beta' : 'Fixed first half of beta; remaining work is local',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: cur.includes('BETA_PART1') ? [] : ['beta2.test', 'beta3.test'],
+            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        const lines: string[] = [];
+        if (!u1.includes('ALPHA_PART1')) lines.push('  [TCL FAIL] alpha1.test: a1');
+        if (!u1.includes('ALPHA_PART2')) lines.push('  [TCL FAIL] alpha2.test: a2', '  [TCL FAIL] alpha3.test: a3');
+        if (!u2.includes('BETA_PART1')) lines.push('  [TCL FAIL] beta1.test: b1');
+        if (!u2.includes('BETA_PART2')) lines.push('  [TCL FAIL] beta2.test: b2', '  [TCL FAIL] beta3.test: b3');
+        if (lines.length > 0) {
+          return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'run-ordinary-unresolved',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    // Both Round 1 and Round 2 ran as parallel waves (2 workers each = 4), with 0 serial fallbacks!
+    expect(waveWorkerCalls).toBe(4);
+    expect(serialResolverCalls).toBe(0);
+  });
+
+  it('handles edge cases in reconcileStage4PendingHandoff, effective footprint merging, and filterFindingsForCluster isolation', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'compiler', name: 'Compiler', targetPath: 'crates/compiler', sourceFiles: ['src/pragma.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
+    ];
+
+    // 1. Oracle/command-gate rawId survives stderr changes between wave round 1 and round 2
+    const oracleRound1: GateResult = {
+      gateName: 'oracle-verify',
+      tier: 3,
+      passed: false,
+      treeOid: 'a'.repeat(40),
+      durationMs: 10,
+      findings: [
+        {
+          id: 'oracle-verify:verify-failed',
+          severity: 'critical',
+          category: 'oracle-verify-failure',
+          message: "Oracle 'verify' failed (exit 1): alpha1.test, alpha2.test, beta1.test, beta2.test",
+        },
+      ],
+      evidence: {
+        stderr: [
+          '  [TCL FAIL] alpha1.test: mismatch 1',
+          '  [TCL FAIL] alpha2.test: mismatch 2',
+          '  [TCL FAIL] beta1.test: mismatch 3',
+          '  [TCL FAIL] beta2.test: mismatch 4',
+        ].join('\n'),
+      },
+    };
+    const oraclePart = partitionStage4FailureClusters({ results: [oracleRound1], maxClusters: 2, units });
+    const oraclePack = buildDiagnosticPack([oracleRound1]);
+    expect(oraclePack.findings[0]?.rawId).toBe('oracle-verify:verify-failed');
+    const alphaCluster = oraclePart.clusters.find((c) => c.families.includes('alpha'))!;
+    const oracleBounds = resolveClusterPathBoundaries(oraclePart.clusters, units);
+    const alphaFiltered = filterFindingsForCluster(
+      oraclePack.findings,
+      alphaCluster,
+      oracleBounds.get(alphaCluster.clusterIndex)!.ownedPaths,
+    );
+    const oracleBlocked = validateOwnershipBlockedFindings({
+      output: {
+        blockedFindings: [
+          {
+            findingId: oraclePack.findings[0]!.id,
+            reason: 'ownership',
+            requiredPaths: ['crates/engine/src/runtime.rs'],
+          },
+        ],
+      },
+      cluster: alphaCluster,
+      clusterFindings: alphaFiltered,
+      boundaries: oracleBounds.get(alphaCluster.clusterIndex)!,
+    });
+    expect(oracleBlocked.accepted).toHaveLength(1);
+    expect(oracleBlocked.accepted[0]?.rawFindingId).toBe('oracle-verify:verify-failed');
+
+    // Sibling fixed beta1/beta2 so oracle message (and 12-char hash) changed on Round 2, yet rawFindingId keeps handoff active
+    const oracleRound2: GateResult = {
+      ...oracleRound1,
+      findings: [
+        {
+          id: 'oracle-verify:verify-failed',
+          severity: 'critical',
+          category: 'oracle-verify-failure',
+          message: "Oracle 'verify' failed (exit 1): alpha1.test, alpha2.test",
+        },
+      ],
+      evidence: {
+        stderr: ['  [TCL FAIL] alpha1.test: mismatch 1', '  [TCL FAIL] alpha2.test: mismatch 2'].join('\n'),
+      },
+    };
+    const oracleRecon = reconcileStage4PendingHandoff(
+      {
+        scopeLabel: 'verified',
+        generation: 0,
+        sourceRound: 1,
+        baseTreeOid: 'a'.repeat(40),
+        blockedFindings: [...oracleBlocked.accepted],
+        updatedAt: new Date().toISOString(),
+      },
+      [oracleRound2],
+      units,
+    );
+    expect(oracleRecon.activeInCurrentRound).toHaveLength(1);
+    expect(oracleRecon.cleared).toHaveLength(0);
+
+    // 2. open-audit-debt handoff: deferred when audit debt not evaluated, active when open, cleared when closed
+    const debtHandoff = {
+      scopeLabel: 'verified',
+      generation: 0,
+      sourceRound: 1,
+      baseTreeOid: 'a'.repeat(40),
+      blockedFindings: [
+        {
+          findingId: 'routed-audit:compiler:1',
+          rawFindingId: 'routed-audit:compiler:1',
+          gateName: 'open-audit-debt',
+          subject: 'compiler:routed-audit:compiler:1',
+          clusterId: 'cluster-1',
+          clusterLabel: 'compiler',
+          requiredPaths: ['crates/engine/src/host.rs'],
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+    expect(reconcileStage4PendingHandoff(debtHandoff, [oracleRound2], units, undefined).deferredUntilGateRuns).toHaveLength(1);
+    const activeDebt = reconcileStage4PendingHandoff(
+      debtHandoff,
+      [oracleRound2],
+      units,
+      [{ id: 'routed-audit:compiler:1', kind: 'audit-debt', subject: 'unwired host', unitId: 'compiler', status: 'open' }],
+    );
+    expect(activeDebt.activeInCurrentRound).toHaveLength(1);
+    expect(reconcileStage4PendingHandoff(debtHandoff, [oracleRound2], units, []).cleared).toHaveLength(1);
+
+    // 3. Same-file/same-line collision & cross-gate collision do not falsely retain a fixed structured finding
+    const sameLineHandoff = {
+      scopeLabel: 'verified',
+      generation: 0,
+      sourceRound: 1,
+      baseTreeOid: 'a'.repeat(40),
+      blockedFindings: [
+        {
+          findingId: 'aaaaaaaaaaaa',
+          rawFindingId: 'unwired:pragma:busy',
+          gateName: 'verified-cross-unit-audit',
+          subject: 'crates/compiler/src/pragma.rs:506',
+          clusterId: 'cluster-1',
+          clusterLabel: 'compiler',
+          requiredPaths: ['crates/engine/src/catalog.rs'],
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+    const sameLineRecon = reconcileStage4PendingHandoff(
+      sameLineHandoff,
+      [
+        {
+          gateName: 'verified-cross-unit-audit',
+          tier: 3,
+          passed: false,
+          treeOid: 'b'.repeat(40),
+          durationMs: 10,
+          findings: [
+            {
+              id: 'parity:pragma:different-finding',
+              severity: 'major',
+              category: 'parity',
+              filePath: 'crates/compiler/src/pragma.rs',
+              line: 506,
+              message: 'different finding on same line',
+            },
+          ],
+        },
+        {
+          gateName: 'verified-lint',
+          tier: 3,
+          passed: false,
+          treeOid: 'b'.repeat(40),
+          durationMs: 5,
+          findings: [
+            {
+              id: 'lint:pragma',
+              severity: 'major',
+              category: 'lint',
+              filePath: 'crates/compiler/src/pragma.rs',
+              line: 506,
+              message: 'lint warning on same line in another gate',
+            },
+          ],
+        },
+      ],
+      units,
+    );
+    expect(sameLineRecon.activeInCurrentRound).toHaveLength(0);
+    expect(sameLineRecon.cleared).toHaveLength(1);
+
+    // 4. Raw-stream gate with empty findings[] clears fixed subject instead of falsely matching coarseGateMatch
+    const rawStreamRecon = reconcileStage4PendingHandoff(
+      {
+        scopeLabel: 'verified',
+        generation: 0,
+        sourceRound: 1,
+        baseTreeOid: 'a'.repeat(40),
+        blockedFindings: [
+          {
+            findingId: 'alpha1.test',
+            gateName: 'oracle-verify',
+            subject: 'alpha1.test',
+            clusterId: 'cluster-1',
+            clusterLabel: 'alpha',
+            requiredPaths: ['crates/engine/src/catalog.rs'],
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      },
+      [
+        {
+          gateName: 'oracle-verify',
+          tier: 3,
+          passed: false,
+          treeOid: 'b'.repeat(40),
+          durationMs: 5,
+          findings: [],
+          evidence: { stderr: '  [TCL FAIL] beta1.test: unrelated failure\n' },
+        },
+      ],
+      units,
+    );
+    expect(rawStreamRecon.cleared).toHaveLength(1);
+    expect(rawStreamRecon.activeInCurrentRound).toHaveLength(0);
+
+    // 5. Partial audit shard failure (auditorInvocationFailed=true) defers unseen findings instead of clearing them
+    const partialShardRecon = reconcileStage4PendingHandoff(
+      sameLineHandoff,
+      [
+        {
+          gateName: 'verified-cross-unit-audit',
+          tier: 3,
+          passed: false,
+          treeOid: 'b'.repeat(40),
+          durationMs: 10,
+          findings: [
+            {
+              id: 'other-shard:1',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/engine/src/other.rs',
+              message: 'finding from healthy shard',
+            },
+          ],
+          evidence: { gateKind: 'semantic-audit', auditorInvocationFailed: true },
+        },
+      ],
+      units,
+    );
+    expect(partialShardRecon.deferredUntilGateRuns).toHaveLength(1);
+    expect(partialShardRecon.cleared).toHaveLength(0);
+
+    // 6. Effective-footprint union-find merges mixed explicit repairPaths + plain filePath AND parent-dir repairPaths
+    const mixedManifestPartition = partitionStage4FailureClusters({
+      results: [
+        {
+          gateName: 'verified-cross-unit-audit',
+          tier: 3,
+          passed: false,
+          treeOid: 'a'.repeat(40),
+          durationMs: 10,
+          findings: [
+            {
+              id: 'f1',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/compiler/src/a.rs',
+              repairPaths: ['crates/compiler/src/a.rs', 'Cargo.toml'],
+              message: 'm1',
+            },
+            {
+              id: 'f2',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/compiler/src/b.rs',
+              repairPaths: ['crates/compiler/src/b.rs', 'Cargo.toml'],
+              message: 'm2',
+            },
+            { id: 'f3', severity: 'critical', category: 'parity', filePath: 'Cargo.toml', message: 'm3' },
+            { id: 'f4', severity: 'critical', category: 'parity', filePath: 'Cargo.toml', message: 'm4' },
+          ],
+        },
+      ],
+      maxClusters: 2,
+      units,
+    });
+    expect(mixedManifestPartition.clusters).toEqual([]);
+    expect(mixedManifestPartition.fallbackReason).toBe('overlapping-repair-footprints');
+
+    const parentDirPartition = partitionStage4FailureClusters({
+      results: [
+        {
+          gateName: 'verified-cross-unit-audit',
+          tier: 3,
+          passed: false,
+          treeOid: 'a'.repeat(40),
+          durationMs: 10,
+          findings: [
+            { id: 'p1', severity: 'critical', category: 'parity', filePath: 'crates/compiler/src/a.rs', message: 'p1' },
+            { id: 'p2', severity: 'critical', category: 'parity', filePath: 'crates/compiler/src/b.rs', message: 'p2' },
+            { id: 'p3', severity: 'critical', category: 'parity', filePath: 'scripts/gen.sh', repairPaths: ['crates'], message: 'p3' },
+            { id: 'p4', severity: 'critical', category: 'parity', filePath: 'scripts/gen2.sh', repairPaths: ['crates'], message: 'p4' },
+          ],
+        },
+      ],
+      maxClusters: 2,
+      units,
+    });
+    expect(parentDirPartition.clusters).toEqual([]);
+    expect(parentDirPartition.fallbackReason).toBe('overlapping-repair-footprints');
+
+    // 7. filterFindingsForCluster does not leak file-scoped sibling findings to a debt-only cluster
+    const debtOnlyCluster = {
+      clusterIndex: 1,
+      clusterId: 'cluster-2',
+      label: 'engine',
+      families: ['unit:engine'],
+      targetUnits: ['engine'],
+      items: [
+        {
+          gateName: 'open-audit-debt',
+          subject: 'engine:debt-1',
+          family: 'unit:engine',
+          targetUnit: 'engine',
+          targetUnits: ['engine'],
+          findingId: 'debt-1',
+          reason: 'open debt in engine',
+          rawLine: '[audit-debt] engine:debt-1: open debt in engine',
+        },
+      ],
+      summary: 'engine debt',
+    };
+    const siblingOnlyFindings = [
+      {
+        id: 'comp-1',
+        severity: 'critical' as const,
+        category: 'parity',
+        filePath: 'crates/compiler/src/a.rs',
+        message: 'compiler bug 1',
+      },
+      {
+        id: 'comp-2',
+        severity: 'critical' as const,
+        category: 'parity',
+        filePath: 'crates/compiler/src/b.rs',
+        message: 'compiler bug 2',
+      },
+    ];
+    expect(filterFindingsForCluster(siblingOnlyFindings, debtOnlyCluster, ['crates/engine'])).toEqual([]);
+  });
+
+  it('routes untruncated per-cluster findings to wave workers when DiagnosticPack truncates beyond 25 findings', async () => {
+    const root = await makeTempDir('wave-truncated-pack');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-truncated-pack',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    let u2SawOwnMajorFinding = false;
+    let u2SawSiblingU1Finding = false;
+
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage3 ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] },
+              findings: [],
+            },
+          };
+        }
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        const findings = [];
+        // 26 critical findings in u1 so default buildDiagnosticPack (maxFindings=25) truncates ALL u2 major findings!
+        if (!u1.includes('U1_ALL_FIXED')) {
+          for (let i = 1; i <= 26; i++) {
+            findings.push({
+              id: `parity:u1:crit-${i}`,
+              severity: 'critical' as const,
+              category: 'parity',
+              filePath: 'crates/u1/src/impl_u1.rs',
+              line: i,
+              message: `u1 critical defect #${i}`,
+            });
+          }
+        }
+        if (!u2.includes('U2_ALL_FIXED')) {
+          for (let i = 1; i <= 3; i++) {
+            findings.push({
+              id: `parity:u2:maj-${i}`,
+              severity: 'major' as const,
+              category: 'parity',
+              filePath: 'crates/u2/src/impl_u2.rs',
+              line: i,
+              message: `u2 major defect #${i}`,
+            });
+          }
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: findings.length === 0 ? 'clean' : `${findings.length} open findings`,
+            outputFiles: [],
+            passed: findings.length === 0,
+            coverage: {
+              checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'],
+              checkedSymbols: ['run_u1', 'run_u2'],
+            },
+            findings,
+          },
+        };
+      },
+      resolver: async (req) => {
+        if (req.prompt.includes('Primary owned path(s) for this cluster: `crates/u2`')) {
+          u2SawOwnMajorFinding = req.prompt.includes('u2 major defect #1');
+          u2SawSiblingU1Finding = req.prompt.includes('u1 critical defect #1');
+          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_ALL_FIXED\npub fn run_u2() -> i32 { 2 }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Fixed u2 major defects',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u2/src/impl_u2.rs'],
+            },
+          };
+        }
+        await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// U1_ALL_FIXED\npub fn run_u1() -> i32 { 1 }\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed u1 critical defects',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-truncated-pack',
+      sandbox: createMockSandbox(handler),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(u2SawOwnMajorFinding).toBe(true);
+    expect(u2SawSiblingU1Finding).toBe(false);
   });
 });

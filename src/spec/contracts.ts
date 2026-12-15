@@ -189,12 +189,38 @@ export const GateFindingSchema = z.object({
   message: z.string().min(1),
   filePath: z.string().min(1).optional(),
   line: z.number().int().positive().optional(),
+  /** Optional repo-relative file/directory paths expected to require edits when distinct from the `filePath` evidence location. */
+  repairPaths: z.array(z.string().min(1)).optional(),
   suggestedFix: z.string().optional(),
   /** Concrete causal link (changed file/symbol in resolver diff) required for new findings on re-audit. */
   causedByChange: z.string().min(1).optional(),
 }).strict();
 
 export type GateFinding = z.infer<typeof GateFindingSchema>;
+
+export const Stage4OwnershipBlockedFindingSchema = z.object({
+  findingId: z.string().min(1),
+  rawFindingId: z.string().min(1).optional(),
+  gateName: z.string().min(1).optional(),
+  subject: z.string().min(1).optional(),
+  clusterId: z.string().min(1),
+  clusterLabel: z.string().min(1),
+  requiredPaths: z.array(z.string().min(1)).min(1),
+  note: z.string().min(1).optional(),
+}).strict();
+
+export type Stage4OwnershipBlockedFinding = z.infer<typeof Stage4OwnershipBlockedFindingSchema>;
+
+export const Stage4PendingSerialHandoffSchema = z.object({
+  scopeLabel: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  sourceRound: z.number().int().positive(),
+  baseTreeOid: z.string().min(1),
+  blockedFindings: z.array(Stage4OwnershipBlockedFindingSchema).min(1),
+  updatedAt: z.string().min(1),
+}).strict();
+
+export type Stage4PendingSerialHandoff = z.infer<typeof Stage4PendingSerialHandoffSchema>;
 
 export const GateTierSchema = z.union([
   z.literal(0),

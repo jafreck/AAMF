@@ -16,6 +16,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
   PromotionReceiptSchema,
+  Stage4PendingSerialHandoffSchema,
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
@@ -27,6 +28,7 @@ import {
   type PromotionReceipt,
   type SafePointKind,
   type SafePointRecord,
+  type Stage4PendingSerialHandoff,
   type UnitCertificate,
 } from '../spec/contracts.js';
 import { isPidAlive } from './run-lock.js';
@@ -567,6 +569,15 @@ CREATE TABLE IF NOT EXISTS flow_snapshots (
   flow_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
   snapshot_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage4_pending_handoffs (
+  scope_label TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  source_round INTEGER NOT NULL,
+  base_tree_oid TEXT NOT NULL,
+  handoff_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
@@ -1464,6 +1475,52 @@ export class RunLedger {
     });
   }
 
+  saveStage4PendingHandoff(
+    expectedGeneration: number,
+    handoff: Omit<Stage4PendingSerialHandoff, 'generation' | 'updatedAt' | 'blockedFindings'> & {
+      readonly blockedFindings: readonly Stage4PendingSerialHandoff['blockedFindings'][number][];
+      readonly updatedAt?: string;
+    },
+  ): Stage4PendingSerialHandoff {
+    const record: Stage4PendingSerialHandoff = Stage4PendingSerialHandoffSchema.parse({
+      ...handoff,
+      generation: expectedGeneration,
+      updatedAt: handoff.updatedAt ?? new Date().toISOString(),
+    });
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db
+        .prepare(
+          `INSERT INTO stage4_pending_handoffs (
+             scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_label) DO UPDATE SET
+             generation = excluded.generation,
+             source_round = excluded.source_round,
+             base_tree_oid = excluded.base_tree_oid,
+             handoff_json = excluded.handoff_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          record.scopeLabel,
+          record.generation,
+          record.sourceRound,
+          record.baseTreeOid,
+          JSON.stringify(record),
+          record.updatedAt,
+        );
+    });
+    return record;
+  }
+
+  clearStage4PendingHandoff(expectedGeneration: number, scopeLabel: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db
+        .prepare('DELETE FROM stage4_pending_handoffs WHERE scope_label = ?')
+        .run(scopeLabel);
+    });
+  }
+
   /** Reserve a receipt before dispatch so a process crash cannot disappear from usage coverage. */
   beginInvocation(input: RecordInvocationInput): void {
     this.writeInvocation({ ...input, status: 'failed', usageStatus: 'unavailable' }, true);
@@ -1898,8 +1955,9 @@ export class RunLedger {
       // Abort any uncommitted pending intents from prior generations.
       this.db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
 
-      // Invalidate flow snapshots so the pipeline resumes cleanly at the rewind target.
+      // Invalidate flow snapshots and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
+      this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
 
       const preservedUnits = new Map<string, UnitCertificate>();
       for (const cert of options?.preservedUnitCerts ?? []) {
@@ -2242,6 +2300,29 @@ export class RunLedger {
       snapshot: parseJson<unknown>(str(row['snapshot_json'])),
       updatedAt: str(row['updated_at']),
     };
+  }
+
+  loadStage4PendingHandoff(
+    generation: number,
+    scopeLabel: string,
+  ): Stage4PendingSerialHandoff | undefined {
+    if (!this.hasTable('stage4_pending_handoffs')) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT handoff_json
+         FROM stage4_pending_handoffs
+         WHERE scope_label = ? AND generation = ?`,
+      )
+      .get(scopeLabel, generation) as RawRow | undefined;
+    if (!row) return undefined;
+    let raw: unknown;
+    try {
+      raw = parseJson<unknown>(str(row['handoff_json']));
+    } catch {
+      return undefined;
+    }
+    const parsed = Stage4PendingSerialHandoffSchema.safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
   }
 
   /**
