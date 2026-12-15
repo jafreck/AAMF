@@ -512,12 +512,35 @@ export function buildStage4AuditShardPromptSections(input: {
   return sections;
 }
 
+function auditShardObligationPriority(ob: ObligationRecord): number {
+  if (ob.id.startsWith('routed-audit:')) return 0;
+  switch (ob.kind) {
+    case 'boundary-contract':
+      return 1;
+    case 'build-profile':
+      return 2;
+    case 'entry-point':
+      return 3;
+    case 'skeleton-placeholder':
+      return 4;
+    case 'non-code-asset':
+      return 5;
+    case 'source-file':
+      return 6;
+    case 'audit-debt':
+      return 7;
+    default:
+      return 8;
+  }
+}
+
 /**
  * Select only genuinely open, shard-relevant obligations for a Stage 4
  * cross-unit audit shard. Excludes already-discharged/waived obligations and
- * (when the external operator oracle passed) non-routed Stage 3 audit-debt so
- * large repositories never overflow the Layer 3 dynamic budget and truncate
- * audit scope or frozen findings.
+ * (when the external operator oracle passed) non-routed Stage 3 audit-debt,
+ * prioritizing routed/boundary/profile obligations before capping so large
+ * repositories never overflow the Layer 3 dynamic budget or crowd out
+ * shard-critical obligations.
  */
 export function selectStage4AuditShardObligations(
   allObligations: readonly ObligationRecord[],
@@ -540,7 +563,7 @@ export function selectStage4AuditShardObligations(
         || ob.kind === 'build-profile'
         || (ob.kind === 'boundary-contract' && ob.unitId === undefined),
     );
-  } else if (shard.kind === 'workspace-seam') {
+  } else if (shard.kind === 'workspace-seam' && !shard.watchedPaths.includes('*')) {
     const routedIds = new Set(shard.routedObligations.map((ob) => ob.id));
     scoped = openRelevant.filter((ob) => ob.unitId === undefined || routedIds.has(ob.id));
   } else {
@@ -548,7 +571,11 @@ export function selectStage4AuditShardObligations(
   }
 
   return scoped
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort(
+      (a, b) =>
+        auditShardObligationPriority(a) - auditShardObligationPriority(b)
+        || a.id.localeCompare(b.id),
+    )
     .slice(0, MAX_SHARD_OBLIGATIONS_IN_PROMPT);
 }
 

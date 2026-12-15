@@ -65,7 +65,6 @@ const MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS = 2;
 const MAX_STAGE4_SAME_FAILURE_WITH_EDITS = 4;
 const MAX_INLINE_AUDIT_DEBT_ITEMS = 25;
 const MAX_INLINE_AUDIT_DEBT_CHARS = 4_000;
-const MAX_STAGE4_WAVE_DIAGNOSTIC_FINDINGS = 250;
 
 export interface Stage4FailureSignature {
   readonly failedGateCount: number;
@@ -862,16 +861,10 @@ async function runStage4ConvergenceLoop(
           && failurePartition.clusters.length >= 2;
 
         if (canRunParallelWave) {
-          const rawFailedFindingCount = roundResults
-            .filter((r) => !r.passed)
-            .reduce((sum, r) => sum + r.findings.length, 0);
           const wavePack =
-            rawFailedFindingCount > pack.findings.length
+            pack.truncatedFindings > 0
               ? buildDiagnosticPack(roundResults, {
-                  maxFindings: Math.min(
-                    MAX_STAGE4_WAVE_DIAGNOSTIC_FINDINGS,
-                    Math.max(25, rawFailedFindingCount),
-                  ),
+                  maxFindings: Math.max(pack.findings.length, pack.deduplicatedCount),
                 })
               : pack;
 

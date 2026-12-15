@@ -1095,15 +1095,23 @@ function findSiblingOwnedViolations(
 
 /**
  * Narrow `DiagnosticPack.findings` to findings matching a specific wave
- * cluster's owned paths or item subjects, falling back to the full list when
- * findings are only coarse aggregate summaries (e.g. a single oracle failure).
+ * cluster's owned paths or item subjects, falling back only to coarse/unscoped
+ * findings (never sibling-cluster owned paths) when no direct match exists.
  */
 export function filterFindingsForCluster(
   findings: readonly GateFinding[],
   cluster: Stage4FailureCluster,
   ownedPaths: readonly string[],
+  siblingOwnedPaths: readonly string[] = [],
 ): readonly GateFinding[] {
-  if (findings.length <= 1) return findings;
+  const isSiblingOwned = (f: GateFinding): boolean => {
+    if (!f.filePath || siblingOwnedPaths.length === 0) return false;
+    const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+    return siblingOwnedPaths.some((sib) => isPathUnderPrefix(normFile, sib));
+  };
+  if (findings.length <= 1) {
+    return findings.filter((f) => !isSiblingOwned(f));
+  }
   const subjectSet = new Set(cluster.items.map((item) => item.subject));
   const matched = findings.filter((f) => {
     if (subjectSet.has(f.id)) return true;
@@ -1119,7 +1127,8 @@ export function filterFindingsForCluster(
         || (f.message.length > 0 && (item.reason === f.message || item.rawLine.includes(f.message))),
     );
   });
-  return matched.length > 0 ? matched : findings;
+  if (matched.length > 0) return matched;
+  return findings.filter((f) => !isSiblingOwned(f));
 }
 
 function formatClusterAuditDebtSection(
@@ -1725,6 +1734,7 @@ export async function runStage4ParallelWave(
                 input.pack.findings,
                 cluster,
                 boundaries.ownedPaths,
+                boundaries.siblingOwnedPaths,
               ).slice(0, MAX_FINDINGS_PER_CLUSTER_PROMPT);
               const clusterDebtSection =
                 input.openAuditDebt !== undefined

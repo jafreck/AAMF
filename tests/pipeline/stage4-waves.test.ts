@@ -3565,15 +3565,17 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
           }
           const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
           if (!u1.includes('U1_ALL_16_FIXED')) {
+            // Emit 260 critical findings on u1 (>250) + 16 major findings on u2 to verify
+            // skewed high-volume waves never starve lower-severity sibling clusters and cap each worker at 30.
             return {
               json: {
                 status: 'completed',
-                summary: '16 u1 findings',
+                summary: '260 u1 findings',
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
-                findings: Array.from({ length: 16 }, (_, i) => ({
-                  id: `parity:u1:bug-${String(i + 1).padStart(2, '0')}`,
+                findings: Array.from({ length: 260 }, (_, i) => ({
+                  id: `parity:u1:bug-${String(i + 1).padStart(3, '0')}`,
                   severity: 'critical' as const,
                   category: 'parity',
                   filePath: 'crates/u1/src/impl_u1.rs',
@@ -3588,7 +3590,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
             json: { status: 'completed', summary: 'ws clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] }, findings: [] },
           };
         }
-        // public-boundary:u2 shard emits 16 findings -> 32 total findings (>25 default pack cap!)
+        // public-boundary:u2 shard emits 16 major findings -> 276 total findings (>250!)
         const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
         if (!u2.includes('U2_ALL_16_FIXED')) {
           return {
@@ -3600,7 +3602,7 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
               coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs'], checkedSymbols: ['run_u2'] },
               findings: Array.from({ length: 16 }, (_, i) => ({
                 id: `parity:u2:bug-${String(i + 1).padStart(2, '0')}`,
-                severity: 'critical' as const,
+                severity: 'major' as const,
                 category: 'parity',
                 filePath: 'crates/u2/src/impl_u2.rs',
                 line: i + 1,
@@ -3632,11 +3634,12 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
 
         if (req.prompt.includes('`unit:u1`')) {
           waveFindingCounts.set('u1', structuredCount);
-          if (req.prompt.includes('U1_FIX_HINT_16')) u1SawLastSuggestedFix = true;
+          if (req.prompt.includes('U1_FIX_HINT_')) u1SawLastSuggestedFix = true;
           await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// U1_ALL_16_FIXED\npub fn run_u1() -> i32 { 1 }\n');
         } else {
           waveFindingCounts.set('u2', structuredCount);
           if (req.prompt.includes('U2_FIX_HINT_16')) u2SawLastSuggestedFix = true;
+          expect(req.prompt).not.toContain('u1 defect #');
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_ALL_16_FIXED\npub fn run_u2() -> i32 { 2 }\n');
         }
         return {
@@ -3668,10 +3671,37 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     // Both concurrent wave workers received byte-identical Layer 2 for KV-cache sharing
     expect(waveWorkerLayer2s).toHaveLength(2);
     expect(waveWorkerLayer2s[0]).toBe(waveWorkerLayer2s[1]);
-    // Both workers received ALL 16 of their findings with suggestedFix (32 total > global 25 cap!)
-    expect(waveFindingCounts.get('u1')).toBe(16);
+    // u1 (260 critical findings) is bounded cleanly at 30 per cluster while u2 (16 major findings)
+    // is NEVER starved by u1's 260 critical findings and receives all 16 with suggestedFix!
+    expect(waveFindingCounts.get('u1')).toBe(30);
     expect(waveFindingCounts.get('u2')).toBe(16);
     expect(u1SawLastSuggestedFix).toBe(true);
     expect(u2SawLastSuggestedFix).toBe(true);
+
+    // Edge case: filterFindingsForCluster never leaks sibling-owned findings on empty match
+    const siblingOnlyFindings = [
+      { id: 'sib-1', severity: 'critical' as const, category: 'parity', filePath: 'crates/u1/src/a.rs', message: 'u1 only 1' },
+      { id: 'sib-2', severity: 'critical' as const, category: 'parity', filePath: 'crates/u1/src/b.rs', message: 'u1 only 2' },
+    ];
+    const u2Cluster = {
+      clusterIndex: 1,
+      clusterId: 'cluster-2',
+      label: 'u2',
+      families: ['unit:u2'],
+      targetUnits: ['u2'],
+      items: [{ gateName: 'audit', subject: 'crates/u2/src/missing.rs', family: 'unit:u2', targetUnit: 'u2', reason: 'unmatched', rawLine: 'unmatched' }],
+      summary: 'u2',
+    };
+    expect(
+      filterFindingsForCluster(siblingOnlyFindings, u2Cluster, ['crates/u2'], ['crates/u1']),
+    ).toEqual([]);
+    // Unscoped coarse finding (no filePath) is still preserved in fallback while sibling-owned findings are excluded
+    const mixedFallback = [
+      ...siblingOnlyFindings,
+      { id: 'coarse-oracle', severity: 'critical' as const, category: 'oracle', message: 'oracle failed' },
+    ];
+    expect(
+      filterFindingsForCluster(mixedFallback, u2Cluster, ['crates/u2'], ['crates/u1']).map((f) => f.id),
+    ).toEqual(['coarse-oracle']);
   });
 });
