@@ -1,0 +1,235 @@
+{
+  "projectName": "joltphysics-to-rust",
+  "source": {
+    "path": "./jolt-src/JoltPhysics-5.7.0",
+    "language": "cpp",
+    "languages": ["cpp"],
+    "branch": "v5.7.0",
+    "include": [
+      "Jolt/**/*.{cpp,h,inl}"
+    ],
+    "exclude": [
+      "Jolt/Compute",
+      "Jolt/Shaders",
+      "Jolt/Physics/Hair",
+      "Assets",
+      "Build",
+      "Docs",
+      "HelloWorld",
+      "JoltViewer",
+      "PerformanceTest",
+      "Samples",
+      "TestFramework",
+      "UnitTests",
+      ".lore-compdb",
+      ".git",
+      "*.o",
+      "*.a",
+      "*.so",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.dSYM",
+      "*.hlsl"
+    ],
+    "entryPoints": [
+      "Jolt/RegisterTypes.cpp",
+      "Jolt/Physics/PhysicsSystem.cpp",
+      "Jolt/Physics/Body/BodyManager.cpp",
+      "Jolt/Physics/Collision/BroadPhase/BroadPhaseQuadTree.cpp",
+      "Jolt/Physics/Constraints/ContactConstraintManager.cpp",
+      "Jolt/Physics/Character/CharacterVirtual.cpp",
+      "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "Jolt/Physics/SoftBody/SoftBodyMotionProperties.cpp"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-deterministic-cpu",
+        "defines": [
+          "JPH_CROSS_PLATFORM_DETERMINISTIC",
+          "JPH_OBJECT_LAYER_BITS=16",
+          "JPH_OBJECT_STREAM",
+          "JPH_DEBUG_RENDERER",
+          "JPH_DISABLE_CUSTOM_ALLOCATOR"
+        ],
+        "platform": "portable-cpu",
+        "notes": "Portable 32-bit float (`f32`) cross-platform deterministic CPU build matching JoltPhysics v5.7.0 with `CROSS_PLATFORM_DETERMINISTIC=ON`, `DOUBLE_PRECISION=OFF`, and `JPH_USE_FMADD` disabled so IEEE-754 arithmetic stays reproducible across x86-64, ARM64, and wasm32. Exclude GPU compute backends (`JPH_USE_DX12`, `JPH_USE_VK`, `JPH_USE_MTL`, `JPH_USE_CPU_COMPUTE`), HLSL shaders (`Jolt/Shaders/`), and the GPU-shader-backed Hair subsystem (`Jolt/Physics/Hair/`)."
+      }
+    ],
+    "assets": [
+      {
+        "path": "LICENSE",
+        "kind": "asset",
+        "role": "deliverable",
+        "targetPath": "LICENSE",
+        "notes": "Retain the upstream JoltPhysics MIT license verbatim."
+      },
+      {
+        "path": "UnitTests",
+        "kind": "fixture",
+        "role": "fixture",
+        "notes": "Upstream doctest unit and determinism test suite (Math, Geometry, Collision, Constraints, Character, Vehicle, Ragdoll, SoftBody, PhysicsDeterminismTests) used as behavioral reference."
+      },
+      {
+        "path": "HelloWorld/HelloWorld.cpp",
+        "kind": "fixture",
+        "role": "reference",
+        "notes": "Minimal upstream usage example illustrating initialization, broadphase/object layer filters, body creation, and stepping."
+      }
+    ]
+  },
+  "target": {
+    "outputPath": "./tmp/joltphysics-rust-output",
+    "language": "rust",
+    "framework": "stable",
+    "commands": {
+      "build": "cargo build --workspace",
+      "test": "cargo test --workspace",
+      "unitBuild": "cargo build -p {unit}",
+      "unitTest": "cargo test -p {unit}",
+      "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+      "format": "cargo fmt --all"
+    },
+    "git": {
+      "autoInit": true
+    }
+  },
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "idiomatic",
+    "prohibitedDependencies": [
+      "oxijolt",
+      "oxijolt-sys",
+      "jolt-sys",
+      "joltc-sys",
+      "jolt-rust",
+      "jolt-physics-rs",
+      "jolt-rs",
+      "rapier3d",
+      "rapier2d",
+      "parry3d",
+      "parry2d",
+      "physx",
+      "physx-sys",
+      "bindgen",
+      "cc",
+      "cmake",
+      "pkg-config",
+      "libloading"
+    ],
+    "nonFunctionalRequirements": [
+      "Focus on safe Rust: every core physics, math, geometry, collision, body, constraint, character, vehicle, ragdoll, soft-body, serialization, and oracle crate MUST be 100% safe Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks/functions/impls/traits).",
+      "Contained unsafe allowance: at most two small foundational crates (`crates/jolt-simd` for optional `std::arch` SIMD vector/matrix kernels and/or `crates/jolt-lowlevel` for aligned/atomic scratch or slot primitives if safe Rust cannot express them) may contain `unsafe`. Each allowlisted crate MUST expose a 100% safe public API (zero `pub unsafe fn` or `pub unsafe trait`), declare `#![deny(unsafe_op_in_unsafe_fn)]`, document every `unsafe` block/impl with a `// SAFETY:` invariant comment, stay <= 2,500 non-blank production lines and <= 50 `unsafe` occurrences, and include focused unit tests.",
+      "Zero C/C++ FFI, zero `extern \"C\"`, zero `#[link(...)]`, and zero delegation to C++ JoltPhysics or third-party physics engines.",
+      "Preserve deterministic IEEE-754 single-precision simulation matching JoltPhysics `JPH_CROSS_PLATFORM_DETERMINISTIC` (disable FMA in deterministic paths, preserve deterministic trig approximations, and sort broadphase pairs, contact constraints, and islands deterministically).",
+      "Provide a workspace CLI binary named `jolt-oracle` implementing the canonical JSON scenario runner contract required by `verify-joltphysics-rust.mjs --differential`.",
+      "Retain the upstream MIT `LICENSE` file in the target workspace root."
+    ],
+    "waivers": [
+      {
+        "id": "W-JOLT-GPU-COMPUTE",
+        "scope": "Jolt/Compute, Jolt/Shaders, Jolt/Physics/Hair",
+        "reason": "Exclude DirectX 12, Metal Objective-C++, Vulkan, WebGPU compute backends, HLSL shaders, and the shader-macro-coupled Hair subsystem from the portable CPU Rust rewrite.",
+        "approvedBy": "operator"
+      },
+      {
+        "id": "W-JOLT-CONTAINED-UNSAFE",
+        "scope": "crates/jolt-simd, crates/jolt-lowlevel",
+        "reason": "Permit optional small, strictly bounded foundational unsafe crates with 100% safe public interfaces, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` justifications, and deterministic policy-gate size/block caps for SIMD intrinsics or low-level aligned/atomic primitives.",
+        "approvedBy": "operator"
+      }
+    ],
+    "strictDeadCodeLint": true
+  },
+  "verification": {
+    "auditMode": "risk-gated",
+    "sampleRate": 0.2,
+    "maxTaskRetries": 4,
+    "maxUnitRetries": 3,
+    "maxAuditRounds": 3,
+    "maxStage4Rounds": 15,
+    "stage4ParallelWidth": 3,
+    "commandTimeoutMs": 900000
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-joltphysics-rust.mjs --capture",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-joltphysics-rust.mjs --policy",
+    "differentialCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-joltphysics-rust.mjs --differential",
+    "timeoutMs": 600000
+  },
+  "agents": {
+    "runtime": "copilot",
+    "concurrency": 8,
+    "timeoutMs": 3600000,
+    "tiers": {
+      "fast": {
+        "model": "gpt-6.2-sol",
+        "effort": "medium",
+        "context": "long_context"
+      },
+      "balanced": {
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "context": "long_context"
+      },
+      "frontier": {
+        "model": "gpt-6.2-astra",
+        "effort": "max",
+        "context": "long_context"
+      }
+    },
+    "byRole": {
+      "architect": {
+        "tier": "frontier",
+        "effort": "max"
+      },
+      "auditor": {
+        "tier": "balanced",
+        "effort": "xhigh"
+      },
+      "resolver": {
+        "tier": "frontier",
+        "effort": "xhigh"
+      },
+      "e2e-tester": {
+        "tier": "balanced",
+        "effort": "xhigh"
+      },
+      "doc-writer": {
+        "tier": "fast",
+        "effort": "medium"
+      }
+    },
+    "retryEscalation": {
+      "tier": "frontier",
+      "effort": "xhigh",
+      "onAttempt": 2
+    },
+    "tokenBudget": 1500000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 2500,
+    "coalesceSmallTasks": true,
+    "wideUnit": {
+      "minParallelWidth": 3,
+      "minEstimatedLines": 8000
+    },
+    "polish": {
+      "enabled": false
+    },
+    "confinement": {
+      "enabled": true
+    }
+  },
+  "guidance": [
+    "Rewrite JoltPhysics v5.7.0 (portable CPU physics engine under `Jolt/`, excluding `Jolt/Compute`, `Jolt/Shaders`, and `Jolt/Physics/Hair`) in idiomatic, safe Rust. Do NOT wrap, embed, link against, or delegate to C++ JoltPhysics, `joltc`, `oxijolt`, `rapier`, `parry`, or any FFI physics engine.",
+    "Default to `#![forbid(unsafe_code)]` across every crate in the workspace. Only if genuinely required for SIMD vector/matrix acceleration (`crates/jolt-simd`) or low-level aligned/atomic primitives (`crates/jolt-lowlevel`) may you introduce a small, self-contained unsafe crate. Every allowlisted unsafe crate MUST expose a 100% safe public API (zero `pub unsafe fn` or `pub unsafe trait`), declare `#![deny(unsafe_op_in_unsafe_fn)]`, document every `unsafe` block/impl with a `// SAFETY:` comment explaining the upheld invariant, stay small (<= 2,500 production LOC and <= 50 `unsafe` occurrences), and ship focused unit tests proving edge-case soundness. Zero unsafe crates is equally valid if safe Rust meets all requirements cleanly.",
+    "Design a layered, acyclic Cargo workspace that maximizes Stage 3 parallelism without breaking real physics invariants. Recommended layering: (1) optional small foundational crates `crates/jolt-simd` / `crates/jolt-lowlevel` -> (2) `crates/jolt-core` (types, `Result`, `StreamIn`/`StreamOut`, `JobSystem`, `TempBuffer`, `DeterminismLog`, serialization registry) and `crates/jolt-math` (`Vec3`, `Vec4`, `UVec4`, `BVec16`, `Mat44`, `Quat`, `DVec3`, `DMat44`, `HalfFloat`, deterministic `Sin`/`Cos`/`ACos`/`ATan2`, `EigenValueSymmetric`) -> (3) `crates/jolt-geometry` (`AABox`, `OrientedBox`, `Plane`, `Sphere`, `GJKClosestPoint`, `EPAPenetrationDepth`, `ConvexHullBuilder`, `ClosestPoint`, `ClipPoly`, `RayAABox`, `RayTriangle`, `AABBTree`, `TriangleSplitter`) -> (4) `crates/jolt-collision` (all `Shape` implementations, `BroadPhaseQuadTree`, `CollisionDispatch`, `NarrowPhaseQuery`, `ActiveEdges`, `ManifoldBetweenTwoFaces`) and `crates/jolt-body` (`BodyID`, `Body`, `MotionProperties`, `MassProperties`, `BodyManager`, `BodyInterface`, `BodyLockInterface`) -> (5) `crates/jolt-constraints` (`ContactConstraintManager`, `ConstraintPart/*`, all two-body and motor/spring constraints) -> (6) `crates/jolt-physics` (`PhysicsSystem`, `IslandBuilder`, `LargeIslandSplitter`, `StateRecorderImpl`, `Skeleton`, `DebugRenderer` trait/recorder) -> (7) parallel independent downstream crates `crates/jolt-character` (`Character`, `CharacterVirtual`), `crates/jolt-vehicle` (wheeled/tracked/motorcycle controllers), `crates/jolt-ragdoll` (`Ragdoll`), and `crates/jolt-softbody` (`SoftBody`) -> (8) facade crate `crates/jolt` + CLI oracle binary `crates/jolt-oracle` (`[[bin]] name = \"jolt-oracle\"`).",
+    "Translate Jolt's C++ memory and polymorphism patterns into idiomatic safe Rust rather than mechanically transliterating raw pointers: (a) replace `RefTarget<T>`/`Ref<T>`/`RefConst<T>` intrusive refcounting with `Arc<T>` for immutable shared shapes, materials, skeletons, and settings; (b) replace custom C++ `RTTI` / `Factory` macros with strongly typed Rust enums (`Shape`, `Constraint`, `ShapeSubType`) and explicit binary `StateRecorder` / `ObjectStream` codecs; (c) replace `BodyManager`'s raw `Body**` table and custom `SharedMutexArray` with generational `BodyID` (23-bit index + 8-bit sequence) indexing into safe `Vec<BodySlot>` storage with striped `RwLock` locking; (d) replace `QuadTree`'s lock-free raw-pointer `FixedSizeFreeList` with an index-based 4-wide BVH over `Vec<QuadTreeNode>` and safe free-list indices while preserving exact 4-wide AABB bounds and `BroadPhaseLayer` filtering; (e) replace `TempAllocatorImpl` with safe reusable scratch `Vec` pools and `JobSystemThreadPool` with safe `std::thread` / scoped parallel jobs preserving deterministic barrier ordering.",
+    "Preserve cross-platform deterministic simulation (`JPH_CROSS_PLATFORM_DETERMINISTIC`): avoid FMA contraction in deterministic math paths, port Jolt's exact polynomial trig approximations (`Jolt/Math/Trigonometry.h`), preserve exact sub-shape ID bit-packing (`SubShapeID` / `SubShapeIDCreator`), maintain deterministic sorting of broadphase collision pairs, contact constraints, and island solver bodies, and preserve exact warm-starting impulse caching (`ContactConstraintManager`) and sleeping thresholds.",
+    "Proactively decompose monolithic C++ files via `submoduleSplits` in Stage 1 so Stage 3 tasks execute in parallel without single-file contention: `Jolt/Physics/PhysicsSystem.cpp` (~3.4k LOC), `Jolt/Physics/Collision/Shape/HeightFieldShape.cpp` (~2.8k LOC), `Jolt/Physics/Constraints/ContactConstraintManager.cpp` (~2.2k LOC), `Jolt/Physics/Character/CharacterVirtual.cpp` (~2.2k LOC), `Jolt/Physics/Collision/BroadPhase/QuadTree.cpp` (~1.6k LOC), `Jolt/Physics/SoftBody/SoftBodyMotionProperties.cpp` (~1.5k LOC), `Jolt/Physics/SoftBody/SoftBodySharedSettings.cpp` (~1.4k LOC), `Jolt/Math/Vec4.inl` (~1.4k LOC), `Jolt/Math/Mat44.inl` (~1.4k LOC), `Jolt/Physics/Collision/Shape/MeshShape.cpp` (~1.3k LOC), and `Jolt/Physics/Collision/Shape/ConvexHullShape.cpp` (~1.2k LOC).",
+    "Implement the `jolt-oracle` workspace CLI binary (`jolt-oracle --scenario <id|all>`) matching the exact deterministic scenario definitions and JSON output schema enforced by `verify-joltphysics-rust.mjs`: scenarios `freefall-bounce-sphere`, `box-stack-stability`, `grid-boxes-determinism`, `convex-hull-capsule-cylinder`, `compound-and-mesh-terrain`, `heightfield-collision`, `hinge-and-distance-pendulum`, `sixdof-and-slider-mechanism`, `raycast-and-shapecast-queries`, `character-virtual-walk`, `wheeled-vehicle-drive`, and `softbody-drop`. Never emit hardcoded or fabricated trajectory outputs; every scenario must execute the real migrated Rust physics engine.",
+    "Retain the upstream MIT `LICENSE` file in the workspace root. Port representative unit tests from `UnitTests/` (Math, Geometry GJK/EPA/ConvexHull, Shapes, BroadPhase, Constraints, CharacterVirtual, WheeledVehicle, SoftBody, PhysicsDeterminismTests) alongside each crate."
+  ]
+}

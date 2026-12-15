@@ -1,0 +1,270 @@
+{
+  "projectName": "mujoco-to-rust",
+  "source": {
+    "path": "./mujoco-src/mujoco-4.1.0",
+    "language": "c",
+    "languages": ["c", "cpp"],
+    "branch": "4.1.0",
+    "include": [
+      "include/mujoco/*.h",
+      "src/engine/**/*.{c,cc,h}",
+      "src/user/**/*.{c,cc,h}",
+      "src/xml/**/*.{cc,h,inc}",
+      "src/batch/**/*.{cc,h}"
+    ],
+    "exclude": [
+      "include/mujoco/experimental",
+      "include/mujoco/mjrender.h",
+      "include/mujoco/mjrfilament.h",
+      "include/mujoco/mjui.h",
+      "src/render",
+      "src/ui",
+      "src/experimental",
+      "src/cc",
+      "mjx",
+      "model",
+      "plugin",
+      "python",
+      "sample",
+      "simulate",
+      "studio",
+      "test",
+      "unity",
+      "wasm",
+      "doc",
+      "dist",
+      "cmake",
+      ".lore-compdb",
+      ".git",
+      "*.o",
+      "*.a",
+      "*.so",
+      "*.dylib",
+      "*.dll",
+      "*.exe",
+      "*.dSYM"
+    ],
+    "entryPoints": [
+      "src/engine/engine_forward.c",
+      "src/engine/engine_inverse.c",
+      "src/engine/engine_core_smooth.c",
+      "src/engine/engine_core_constraint.c",
+      "src/engine/engine_solver.c",
+      "src/engine/engine_collision_driver.c",
+      "src/engine/engine_io.c",
+      "src/user/user_api.cc",
+      "src/user/user_model.cc",
+      "src/xml/xml_api.cc",
+      "src/xml/xml_native_reader.cc",
+      "src/batch/batch.cc"
+    ],
+    "buildProfiles": [
+      {
+        "name": "safe-rust-headless-double",
+        "defines": [
+          "mjUSEDOUBLE",
+          "mjNOFMA"
+        ],
+        "platform": "portable-cpu",
+        "notes": "Portable IEEE-754 double-precision (`f64` / `mjtNum`) headless MuJoCo 4.1.0 build with FMA and AVX intrinsics disabled (`MUJOCO_ENABLE_AVX=OFF`, `MUJOCO_ENABLE_AVX_INTRINSICS=OFF`) for cross-architecture numeric parity across x86-64, ARM64, and wasm32. Uses MuJoCo's native GJK/EPA convex collision (`engine_collision_gjk.c`) by default instead of external C `libccd`. Excludes GPU rendering (`src/render/`), OpenGL 2D UI (`src/ui/`), Filament, and OpenUSD (`src/experimental/`)."
+      }
+    ],
+    "assets": [
+      {
+        "path": "LICENSE",
+        "kind": "asset",
+        "role": "deliverable",
+        "targetPath": "LICENSE",
+        "notes": "Retain the upstream MuJoCo Apache-2.0 license verbatim."
+      },
+      {
+        "path": "src/xml/mjcf.schema",
+        "kind": "schema",
+        "role": "schema",
+        "notes": "Authoritative MJCF schema definition driving `src/xml/generated/mjcf_table.inc`."
+      },
+      {
+        "path": "src/xml/generated/mjcf.xsd",
+        "kind": "schema",
+        "role": "schema",
+        "notes": "Generated XML Schema Definition for MJCF validation."
+      },
+      {
+        "path": "model",
+        "kind": "corpus",
+        "role": "fixture",
+        "notes": "Official upstream MJCF benchmark and robotics models (humanoid, arm26, car, slider_crank, cube, mug, hammock, winch, carousel, dominos, flex) used by the differential oracle."
+      },
+      {
+        "path": "test",
+        "kind": "fixture",
+        "role": "fixture",
+        "notes": "Upstream MuJoCo C++ GoogleTest engine, user-compiler, and XML regression test suite used as behavioral reference."
+      },
+      {
+        "path": "plugin",
+        "kind": "asset",
+        "role": "reference",
+        "notes": "Reference built-in mesh decoders (`obj_decoder`, `stl_decoder`, `gmsh_decoder`) and actuator/sensor/SDF plugin definitions."
+      }
+    ]
+  },
+  "target": {
+    "outputPath": "./tmp/mujoco-rust-output",
+    "language": "rust",
+    "framework": "stable",
+    "commands": {
+      "build": "cargo build --workspace",
+      "test": "cargo test --workspace",
+      "unitBuild": "cargo build -p {unit}",
+      "unitTest": "cargo test -p {unit}",
+      "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+      "format": "cargo fmt --all"
+    },
+    "git": {
+      "autoInit": true
+    }
+  },
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "idiomatic",
+    "prohibitedDependencies": [
+      "mujoco-rs",
+      "mujoco-sys",
+      "rusty_mujoco",
+      "bevy_mujoco",
+      "libmujoco",
+      "qhull-sys",
+      "libccd-sys",
+      "tinyxml2-sys",
+      "lodepng",
+      "miniz-sys",
+      "rapier3d",
+      "bindgen",
+      "cc",
+      "cmake",
+      "pkg-config",
+      "libloading"
+    ],
+    "nonFunctionalRequirements": [
+      "Focus on safe Rust: every core physics, math, model/data, collision, smooth dynamics, constraint, solver, integrator, derivative, user-compiler, XML/URDF, batch, and oracle crate MUST be 100% safe Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks/functions/impls/traits).",
+      "Contained unsafe allowance: at most two small foundational crates (`crates/mujoco-simd` for optional `std::arch` AVX/SSE2/NEON/WASM-SIMD128 BLAS kernels from `engine_simd.h` and/or `crates/mujoco-arena` for optional aligned scratch-arena primitives if safe Rust cannot express them) may contain `unsafe`. Each allowlisted crate MUST expose a 100% safe public API (zero `pub unsafe fn` or `pub unsafe trait`), declare `#![deny(unsafe_op_in_unsafe_fn)]`, document every `unsafe` block/impl with a `// SAFETY:` invariant comment, stay <= 2,500 non-blank production lines and <= 50 `unsafe` occurrences, and include focused unit tests.",
+      "Zero C/C++ FFI, zero `extern \"C\"`, zero `#[link(...)]`, zero dynamic `dlopen`/`libloading` loading, and zero C/C++ third-party library wrapping (`libmujoco`, `qhull`, `libccd`, `tinyxml2`, `lodepng`, `miniz`, `MarchingCubeCpp`).",
+      "Preserve double-precision (`f64`) numerical parity across forward dynamics (`mj_step`, `mj_forward`), inverse dynamics (`mj_inverse`), all 4 integrators (`Euler`, `RK4`, `implicit`, `implicitfast`), all 3 constraint solvers (`PGS`, `CG`, `Newton`) plus noslip, sensors, raycasting (`mj_ray`), and MJCF/URDF compilation.",
+      "Provide a workspace CLI binary named `mujoco-oracle` implementing the canonical JSON rollout contract required by `verify-mujoco-rust.mjs --differential`.",
+      "Retain the upstream Apache-2.0 `LICENSE` file in the target workspace root."
+    ],
+    "waivers": [
+      {
+        "id": "W-MUJOCO-HEADLESS",
+        "scope": "src/render, src/ui, src/experimental, include/mujoco/experimental, include/mujoco/mjrender.h, include/mujoco/mjrfilament.h, include/mujoco/mjui.h",
+        "reason": "Exclude OpenGL/GLAD, Filament, OpenUSD, and desktop 2D UI subsystems so the migrated Cargo workspace is a portable, headless, WASM-capable physics simulator and MJCF/URDF compiler.",
+        "approvedBy": "operator"
+      },
+      {
+        "id": "W-MUJOCO-NO-DYNAMIC-DLOPEN",
+        "scope": "src/engine/engine_plugin.cc",
+        "reason": "Replace OS-level `dlopen`/`LoadLibrary` dynamic C plugin loading with a safe in-process Rust `Plugin` trait registry (`PluginRegistry`), avoiding `libloading` and raw C ABI plugin FFI.",
+        "approvedBy": "operator"
+      },
+      {
+        "id": "W-MUJOCO-CONTAINED-UNSAFE",
+        "scope": "crates/mujoco-simd, crates/mujoco-arena",
+        "reason": "Permit optional small, strictly bounded foundational unsafe crates with 100% safe public interfaces, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` justifications, and deterministic policy-gate size/block caps for SIMD BLAS kernels or aligned scratch buffers.",
+        "approvedBy": "operator"
+      }
+    ],
+    "strictDeadCodeLint": true
+  },
+  "verification": {
+    "auditMode": "risk-gated",
+    "sampleRate": 0.2,
+    "maxTaskRetries": 4,
+    "maxUnitRetries": 3,
+    "maxAuditRounds": 3,
+    "maxStage4Rounds": 15,
+    "stage4ParallelWidth": 3,
+    "commandTimeoutMs": 900000
+  },
+  "oracle": {
+    "captureCommand": "node ../../verify-mujoco-rust.mjs --capture",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-mujoco-rust.mjs --policy",
+    "differentialCommand": "node \"$AAMF_SOURCE_PATH\"/../../verify-mujoco-rust.mjs --differential",
+    "timeoutMs": 600000
+  },
+  "agents": {
+    "runtime": "copilot",
+    "concurrency": 8,
+    "timeoutMs": 3600000,
+    "tiers": {
+      "fast": {
+        "model": "gpt-6.2-sol",
+        "effort": "medium",
+        "context": "long_context"
+      },
+      "balanced": {
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "context": "long_context"
+      },
+      "frontier": {
+        "model": "gpt-6.2-astra",
+        "effort": "max",
+        "context": "long_context"
+      }
+    },
+    "byRole": {
+      "architect": {
+        "tier": "frontier",
+        "effort": "max"
+      },
+      "auditor": {
+        "tier": "balanced",
+        "effort": "xhigh"
+      },
+      "resolver": {
+        "tier": "frontier",
+        "effort": "xhigh"
+      },
+      "e2e-tester": {
+        "tier": "balanced",
+        "effort": "xhigh"
+      },
+      "doc-writer": {
+        "tier": "fast",
+        "effort": "medium"
+      }
+    },
+    "retryEscalation": {
+      "tier": "frontier",
+      "effort": "xhigh",
+      "onAttempt": 2
+    },
+    "tokenBudget": 2000000000
+  },
+  "pipeline": {
+    "maxLinesPerTask": 2500,
+    "coalesceSmallTasks": true,
+    "wideUnit": {
+      "minParallelWidth": 3,
+      "minEstimatedLines": 8000
+    },
+    "polish": {
+      "enabled": false
+    },
+    "confinement": {
+      "enabled": true
+    }
+  },
+  "guidance": [
+    "Rewrite headless MuJoCo 4.1.0 (`src/engine/`, `src/user/`, `src/xml/`, `src/batch/`, and core `include/mujoco/*.h`) in idiomatic, safe Rust. Do NOT wrap, embed, link against, or delegate to C/C++ `libmujoco`, `mujoco-rs`, `rusty_mujoco`, `qhull`, `libccd`, `tinyxml2`, `lodepng`, `miniz`, or any C/C++ FFI binding crate.",
+    "Default to `#![forbid(unsafe_code)]` across every crate in the workspace. Only if genuinely required for SIMD BLAS vector/matrix kernels (`crates/mujoco-simd`) or an aligned scratch-arena primitive (`crates/mujoco-arena`) may you introduce a small, self-contained unsafe crate. Every allowlisted unsafe crate MUST expose a 100% safe public API (zero `pub unsafe fn` or `pub unsafe trait`), declare `#![deny(unsafe_op_in_unsafe_fn)]`, document every `unsafe` block/impl with a `// SAFETY:` comment explaining the upheld invariant, stay small (<= 2,500 production LOC and <= 50 `unsafe` occurrences), and ship focused unit tests. Zero unsafe crates is equally valid if safe Rust meets all requirements cleanly.",
+    "Design a layered, acyclic Cargo workspace that unlocks wide Stage 3 parallelism: (1) optional small foundational crates `crates/mujoco-simd` / `crates/mujoco-arena` -> (2) `crates/mujoco-math` (dense BLAS `engine_util_blas`, spatial algebra `engine_util_spatial`, sparse CSR/CSC ops `engine_util_sparse`, Cholesky/`L^T D L`/QCQP/band solvers `engine_util_solve`, misc math `engine_util_misc`) -> (3) `crates/mujoco-types` (public enums/flags, `MjModel`, `MjData`, `MjOption`, `MjStatistic`, `MjContact`, `MjSpec`, `MjVfs`, error/callback traits, name lookup `engine_name`, support helpers `engine_support`, and endian-safe binary `.mjb` serialization `engine_io`) -> (4) parallel peer physics crates: `crates/mujoco-collision` (BVH broadphase, primitive/box/native GJK+EPA `engine_collision_gjk` & `engine_collision_convex`, nonconvex mesh/hfield, SDF, flex collision, continuous collision, raycasting `engine_ray`) and `crates/mujoco-smooth` (`engine_core_smooth`, `engine_passive`, `engine_sensor`, `engine_sleep`, `engine_setconst`) -> (5) `crates/mujoco-constraint` (`engine_core_constraint`, `engine_island`, `engine_metric`, `engine_ipc`) -> (6) `crates/mujoco-solver` (`engine_solver`: PGS, CG, Newton, noslip, line search) -> (7) `crates/mujoco-engine` (`engine_forward`, `engine_inverse`, `engine_derivative`, `engine_derivative_fd`, `engine_core_util`, `engine_print`, headless `engine_vis_*` scene builders, `engine_thread`, `src/batch/batch.cc`, safe in-process `PluginRegistry`) -> (8) `crates/mujoco-user` (MJCF/URDF compiler: `user_model`, `user_objects`, `user_mesh` with pure-Rust 3D Quickhull & Marching Cubes, `user_flexcomp`, `user_vfs`, `user_cache`, `user_resource`, `user_api`) -> (9) `crates/mujoco-xml` (`xml_native_reader`, `xml_native_writer`, `xml_urdf`, `mjcf_table.inc` schema tables, `mjz`, `mjdb`, `xml_api`) -> (10) facade crate `crates/mujoco` + CLI oracle binary `crates/mujoco-oracle` (`[[bin]] name = \"mujoco-oracle\"`).",
+    "Replace MuJoCo's C raw-pointer buffer carving and global state with idiomatic safe Rust: (a) replace `mjxmacro.h` single-buffer raw-pointer offsets on `mjModel`/`mjData` with strongly typed owned `Vec<f64>`, `Vec<i32>`, `Vec<u8>`, and `Vec<MjContact>` fields; (b) replace `mj_markStack`/`mj_stackAllocNum` untyped byte arenas with a safe typed `ScratchArena` (`Vec<f64>`/`Vec<i32>` with RAII `StackMark` guards that truncate on drop); (c) replace global `mju_error` / `setjmp` / `mju_user_*` C callback pointers with `Result<T, MjError>` and injected trait/closure hooks; (d) replace `dlopen` dynamic plugin loading in `engine_plugin.cc` with an in-process safe `PluginRegistry` trait map.",
+    "Replace every external C/C++ FetchContent dependency in pure Rust with zero C linking: (1) `tinyxml2` (`src/xml/`) -> pure-Rust `roxmltree` / `quick-xml`; (2) `lodepng` (`src/user/user_objects.cc`) -> pure-Rust `png` crate; (3) `tinyobjloader` (`src/user/user_mesh.cc`) -> pure-Rust OBJ parser (or `tobj`) alongside built-in binary/ASCII STL and GMSH `.msh` parsers; (4) `miniz` (`src/xml/mjz/`) -> pure-Rust `flate2` (miniz_oxide backend) / `zip`; (5) `qhull` (`src/user/user_mesh.cc`) -> pure-Rust 3D Quickhull + half-space intersection; (6) `libccd` (`src/engine/engine_collision_convex.c`) -> MuJoCo's own native GJK/EPA (`src/engine/engine_collision_gjk.c`), which is already MuJoCo 4.1.0's default path; (7) `MarchingCubeCpp` (`src/user/user_mesh.cc`) -> pure-Rust Marching Cubes.",
+    "Proactively decompose MuJoCo's giant monolithic C/C++ files via `submoduleSplits` in Stage 1 so Stage 3 tasks execute cleanly in parallel: `src/user/user_objects.cc` (~9.1k LOC), `src/user/user_model.cc` (~8.2k LOC), `src/user/user_flexcomp.cc` (~6.7k LOC), `src/engine/engine_solver.c` (~6.1k LOC), `src/engine/engine_metric.c` (~5.5k LOC), `src/engine/engine_core_constraint.c` (~5.1k LOC), `src/engine/engine_derivative.c` (~5.1k LOC), `src/engine/engine_core_util.c` (~5.1k LOC), `src/engine/engine_ipc.c` (~4.3k LOC), `src/engine/engine_collision_driver.c` (~4.1k LOC), `src/engine/engine_util_solve.c` (~3.9k LOC), `src/engine/engine_io.c` (~3.5k LOC), `src/engine/engine_vis_visualize.c` (~3.5k LOC), `src/user/user_mesh.cc` (~3.4k LOC), `src/xml/xml_native_writer.cc` (~3.3k LOC), `src/engine/engine_core_smooth.c` (~3.2k LOC), `src/engine/engine_collision_continuous.c` (~2.8k LOC), and `src/engine/engine_collision_gjk.c` (~2.8k LOC).",
+    "Implement the `mujoco-oracle` workspace CLI binary supporting `mujoco-oracle --model <path-to-xml-or-urdf> --steps <N> --ctrl-mode <zero|sine> [--check-inverse] [--check-ray]` and emitting the canonical JSON rollout snapshot schema (`nq`, `nv`, `nu`, `nbody`, `njnt`, `ngeom`, `nsensor`, `time`, `qpos`, `qvel`, `qacc`, `qfrc_bias`, `qfrc_inverse`, `sensordata`, `energy`, `ncon`, `nefc`, `ray`) enforced by `verify-mujoco-rust.mjs --differential`. Never fabricate or hardcode outputs; every rollout must compile the input XML/URDF and execute the real migrated Rust simulator.",
+    "Retain the upstream Apache-2.0 `LICENSE` file in the workspace root. Port representative unit tests from `test/engine/`, `test/user/`, and `test/xml/` alongside each crate."
+  ]
+}

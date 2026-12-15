@@ -12,6 +12,8 @@ vendored and offline tests do not download it or launch migrations.
 | [tmux](https://github.com/tmux/tmux/releases/tag/3.8a) | 3.8a | [tmux-3.8a.tar.gz](https://github.com/tmux/tmux/releases/download/3.8a/tmux-3.8a.tar.gz) | `.cache` |
 | [Zstandard](https://github.com/meta/zstd/releases/tag/v1.6.0) | 1.6.0 | [zstd-1.6.0.tar.gz](https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz) | `tests/fixtures/zstd-c-project/zstd-src` |
 | [.NET CoreCLR](https://github.com/dotnet/runtime/releases/tag/v10.0.16) | 10.0.16 | Git tag `v10.0.16`; see [setup instructions](coreclr-cpp-project/README.md#prepare-the-source) | `tests/fixtures/coreclr-cpp-project/runtime-src` |
+| [JoltPhysics](https://github.com/jrouwe/JoltPhysics/releases/tag/v5.7.0) | 5.7.0 | [v5.7.0.tar.gz](https://github.com/jrouwe/JoltPhysics/archive/refs/tags/v5.7.0.tar.gz) | `tests/fixtures/joltphysics-rust-project/jolt-src` |
+| [MuJoCo](https://github.com/google-deepmind/mujoco/releases/tag/4.1.0) | 4.1.0 | [4.1.0.tar.gz](https://github.com/google-deepmind/mujoco/archive/refs/tags/4.1.0.tar.gz) | `tests/fixtures/mujoco-rust-project/mujoco-src` |
 
 Both SQLite fixtures are deliberately unchanged while the SQLite migration is
 ongoing. Their source checkouts, generated files, oracle baselines, and
