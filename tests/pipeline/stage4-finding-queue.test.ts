@@ -2178,4 +2178,184 @@ describe('Stage 4 Finding Queue, re-routing, dispute adjudication, and convergen
       ledger.close();
     }
   });
+
+  it('does not increment attemptCount on untouched sibling findings when a batch makes empirical progress, while still penalizing false resolvedFindingIds claims and zero-progress batches', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'capi', name: 'C-API', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: [] },
+    ];
+    const baseGate = (findings: GateResult['findings']): GateResult => ({
+      gateName: 'verified-cross-unit-audit',
+      tier: 3,
+      passed: findings.length === 0,
+      treeOid: 'a'.repeat(40),
+      durationMs: 10,
+      findings,
+    });
+    const f1 = { id: 'capi:f1', severity: 'critical' as const, category: 'missing-export', filePath: 'crates/capi/src/lib.rs', line: 10, message: 'export 1 missing' };
+    const f2 = { id: 'capi:f2', severity: 'critical' as const, category: 'missing-export', filePath: 'crates/capi/src/lib.rs', line: 20, message: 'export 2 missing' };
+    const f3 = { id: 'capi:f3', severity: 'critical' as const, category: 'missing-export', filePath: 'crates/capi/src/lib.rs', line: 30, message: 'export 3 missing' };
+
+    // Round 1: seed 3 findings in queue
+    const r1 = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 1,
+      existingRecords: [],
+      roundResults: [baseGate([f1, f2, f3])],
+      units,
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 3,
+    });
+    expect(r1.activeRecords.map((r) => r.attemptCount)).toEqual([0, 0, 0]);
+
+    // Round 2: worker fixed f1, falsely claimed f2 resolved, and left f3 untouched ->
+    // f1 cleared, f2 increments to 1 (false claim), f3 stays at 0 (productive batch progress!)
+    const r2 = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 2,
+      existingRecords: r1.records,
+      roundResults: [baseGate([f2, f3])],
+      units,
+      attemptedBatches: [
+        {
+          assignedFindingIds: new Set(['capi:f1', 'capi:f2', 'capi:f3']),
+          claimedResolvedIds: new Set(['capi:f1', 'capi:f2']),
+        },
+      ],
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 3,
+    });
+    const byId2 = new Map(r2.activeRecords.map((r) => [r.findingId, r]));
+    expect(byId2.get('capi:f2')?.attemptCount).toBe(1);
+    expect(byId2.get('capi:f3')?.attemptCount).toBe(0);
+    expect(byId2.get('capi:f3')?.forceSerial).toBe(false);
+
+    // Round 3: worker made ZERO progress on [f2, f3] -> BOTH increment (f2 -> 2 escalates to serial, f3 -> 1)
+    const r3 = reconcileStage4FindingQueue({
+      scopeLabel: 'verified',
+      generation: 0,
+      round: 3,
+      existingRecords: r2.records,
+      roundResults: [baseGate([f2, f3])],
+      units,
+      attemptedBatches: [{ assignedFindingIds: new Set(['capi:f2', 'capi:f3']) }],
+      evaluatedThisRound: true,
+      maxAttemptsPerFinding: 3,
+    });
+    const byId3 = new Map(r3.activeRecords.map((r) => [r.findingId, r]));
+    expect(byId3.get('capi:f2')?.attemptCount).toBe(2);
+    expect(byId3.get('capi:f2')?.forceSerial).toBe(true);
+    expect(byId3.get('capi:f3')?.attemptCount).toBe(1);
+  });
+
+  it('allows the Stage 4 full-workspace serial resolver to commit updated Cargo.lock without reverting it', async () => {
+    const root = await makeTempDir('serial-cargo-lock-update');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-serial-lockfile',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: {
+        auditMode: 'risk-gated',
+        sampleRate: 0,
+        maxStage4Rounds: 4,
+        stage4ParallelWidth: 1,
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    let serialCalls = 0;
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage3 ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        expect(req.prompt).toContain('auto-generated root lockfiles');
+        const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf-8').catch(() => '');
+        if (!lock.includes('LOCKFILE_SYNCED')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Cargo.lock missing path dependency entry',
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: ['Cargo.lock'], checkedSymbols: [] },
+              findings: [
+                {
+                  id: 'build-profile:Cargo.lock:deps',
+                  severity: 'critical',
+                  category: 'build-profile',
+                  filePath: 'Cargo.lock',
+                  line: 1,
+                  message: 'Cargo.lock omits workspace path dependency',
+                },
+              ],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'audit clean',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['Cargo.lock'], checkedSymbols: [] },
+            findings: [],
+          },
+        };
+      },
+      resolver: async (req) => {
+        serialCalls += 1;
+        await writeTargetFile(req.cwd, 'Cargo.lock', '# LOCKFILE_SYNCED\nversion = 4\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Regenerated Cargo.lock for workspace path deps',
+            resolvedFindingIds: ['build-profile:Cargo.lock:deps'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['Cargo.lock'],
+          },
+        };
+      },
+    });
+
+    const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'run-serial-lockfile',
+      sandbox: createMockSandbox(handler),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/core.c', symbolName: 'core_fn' },
+      ]),
+    });
+
+    const res = await rt.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(serialCalls).toBe(1);
+  });
 });

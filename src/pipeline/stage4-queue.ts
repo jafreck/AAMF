@@ -51,6 +51,13 @@ export interface ValidatedStage4DisputedFinding {
   readonly evidence: string;
 }
 
+export interface Stage4AttemptedBatch {
+  /** Finding IDs (canonical, raw, diagnostic, or raw-stream subject) assigned to this worker/resolver. */
+  readonly assignedFindingIds: ReadonlySet<string>;
+  /** Finding IDs explicitly claimed fixed (`resolvedFindingIds`) — still incremented if verification proves them unfixed. */
+  readonly claimedResolvedIds?: ReadonlySet<string>;
+}
+
 export interface ReconcileStage4FindingQueueInput {
   readonly scopeLabel: string;
   readonly generation: number;
@@ -60,6 +67,8 @@ export interface ReconcileStage4FindingQueueInput {
   readonly units?: readonly CompilationUnitSpec[];
   readonly openAuditDebt?: readonly ObligationRecord[];
   readonly attemptedFindingIds?: ReadonlySet<string>;
+  /** Per-worker/resolver assignment batches used to avoid penalizing untouched sibling findings when a batch made empirical progress. */
+  readonly attemptedBatches?: readonly Stage4AttemptedBatch[];
   readonly evaluatedThisRound: boolean;
   readonly maxAttemptsPerFinding: number;
 }
@@ -226,6 +235,7 @@ export function reconcileStage4FindingQueue(
     units,
     openAuditDebt,
     attemptedFindingIds,
+    attemptedBatches,
     evaluatedThisRound,
     maxAttemptsPerFinding,
   } = input;
@@ -275,20 +285,25 @@ export function reconcileStage4FindingQueue(
   const activeRecords: Stage4FindingRecord[] = [];
   const clearedRecords: Stage4FindingRecord[] = [];
 
-  const wasAttempted = (
-    findingId: string,
-    rawFindingId: string | undefined,
-    diagId: string,
-    subject: string | undefined,
+  const recordMatchesIdSet = (
+    rec: Pick<Stage4FindingRecord, 'findingId' | 'rawFindingId' | 'gateName' | 'subject' | 'finding'>,
+    idSet: ReadonlySet<string> | undefined,
   ): boolean => {
-    if (!evaluatedThisRound || !attemptedFindingIds || attemptedFindingIds.size === 0) {
-      return false;
-    }
-    if (attemptedFindingIds.has(findingId) || attemptedFindingIds.has(diagId)) return true;
-    if (rawFindingId && attemptedFindingIds.has(rawFindingId)) return true;
-    if (rawFindingId === undefined && subject && attemptedFindingIds.has(subject)) return true;
+    if (!idSet || idSet.size === 0) return false;
+    if (idSet.has(rec.findingId)) return true;
+    if (rec.rawFindingId && idSet.has(rec.rawFindingId)) return true;
+    const diagId = computeFindingId(
+      rec.gateName,
+      rec.finding.category,
+      rec.finding.filePath,
+      normalizeDiagnosticMessage(rec.finding.message),
+    );
+    if (idSet.has(diagId)) return true;
+    if (rec.rawFindingId === undefined && rec.subject && idSet.has(rec.subject)) return true;
     return false;
   };
+
+  const coarseMessageChangedIds = new Set<string>();
 
   const reserveCanonicalId = (
     gateName: string,
@@ -361,18 +376,14 @@ export function reconcileStage4FindingQueue(
             : normalizeUniquePaths([...prev.repairPaths, ...findingPaths])
           : findingPaths;
 
-      let attemptCount = prev?.attemptCount ?? 0;
-      if (wasAttempted(findingId, finding.id, diagId, subject)) {
-        if (
-          prev
-          && isCoarseAggregateFinding(finding)
-          && normalizeDiagnosticMessage(prev.finding.message)
-            !== normalizeDiagnosticMessage(finding.message)
-        ) {
-          attemptCount = 0;
-        } else {
-          attemptCount += 1;
-        }
+      const attemptCount = prev?.attemptCount ?? 0;
+      if (
+        prev
+        && isCoarseAggregateFinding(finding)
+        && normalizeDiagnosticMessage(prev.finding.message)
+          !== normalizeDiagnosticMessage(finding.message)
+      ) {
+        coarseMessageChangedIds.add(findingId);
       }
 
       let status: Stage4FindingRecord['status'];
@@ -384,9 +395,7 @@ export function reconcileStage4FindingQueue(
         status = 'open';
       }
 
-      const escalatedByAttempts =
-        attemptCount > 0 && maxAttemptsPerFinding > 1 && attemptCount >= maxAttemptsPerFinding - 1;
-      const forceSerial = Boolean(prev?.forceSerial || escalatedByAttempts);
+      const forceSerial = Boolean(prev?.forceSerial);
 
       const enrichedFinding: GateFinding =
         repairPaths.length > 0 && !sameStringArray(finding.repairPaths, repairPaths)
@@ -458,15 +467,9 @@ export function reconcileStage4FindingQueue(
         || (prev.rawFindingId !== undefined && openDebtIds.has(prev.rawFindingId))
         || (prev.subject !== undefined && openDebtIds.has(prev.subject));
       if (debtActive) {
-        const isAttempted = wasAttempted(prev.findingId, prev.rawFindingId, prev.findingId, prev.subject);
-        const attemptCount = prev.attemptCount + (isAttempted ? 1 : 0);
-        const escalated =
-          attemptCount > 0 && maxAttemptsPerFinding > 1 && attemptCount >= maxAttemptsPerFinding - 1;
         const updated: Stage4FindingRecord = {
           ...prev,
           status: prev.status === 'disputed' ? 'open' : prev.status,
-          attemptCount,
-          forceSerial: prev.forceSerial || escalated,
           updatedAt: now,
         };
         nextRecordsById.set(prev.findingId, updated);
@@ -516,15 +519,9 @@ export function reconcileStage4FindingQueue(
       && prev.subject !== undefined
       && gateRawSubjects?.has(prev.subject)
     ) {
-      const isAttempted = wasAttempted(prev.findingId, undefined, prev.findingId, prev.subject);
-      const attemptCount = prev.attemptCount + (isAttempted ? 1 : 0);
-      const escalated =
-        attemptCount > 0 && maxAttemptsPerFinding > 1 && attemptCount >= maxAttemptsPerFinding - 1;
       const updated: Stage4FindingRecord = {
         ...prev,
         status: prev.status === 'disputed' ? 'open' : prev.status,
-        attemptCount,
-        forceSerial: prev.forceSerial || escalated,
         updatedAt: now,
       };
       nextRecordsById.set(prev.findingId, updated);
@@ -550,6 +547,62 @@ export function reconcileStage4FindingQueue(
     };
     nextRecordsById.set(prev.findingId, closed);
     clearedRecords.push(closed);
+  }
+
+  // 3. Apply per-finding attempt counting & pre-cap serial escalation.
+  //    When per-worker `attemptedBatches` are provided, a batch that empirically
+  //    cleared >= 1 of its assigned findings does NOT penalize untouched sibling
+  //    findings still waiting their turn in the cluster — only findings the
+  //    worker explicitly claimed resolved (`claimedResolvedIds`) yet failed
+  //    verification increment `attemptCount`. Batches with zero empirical
+  //    progress increment `attemptCount` on all of their remaining findings.
+  if (evaluatedThisRound) {
+    const useBatches = Boolean(attemptedBatches && attemptedBatches.length > 0);
+    const batchProgress = useBatches
+      ? attemptedBatches!.map((batch) => ({
+          batch,
+          madeProgress: clearedRecords.some((cleared) =>
+            recordMatchesIdSet(cleared, batch.assignedFindingIds),
+          ),
+        }))
+      : [];
+
+    for (let i = 0; i < activeRecords.length; i++) {
+      const rec = activeRecords[i]!;
+      let shouldIncrement = false;
+      if (useBatches) {
+        for (const entry of batchProgress) {
+          if (!recordMatchesIdSet(rec, entry.batch.assignedFindingIds)) continue;
+          if (!entry.madeProgress || recordMatchesIdSet(rec, entry.batch.claimedResolvedIds)) {
+            shouldIncrement = true;
+            break;
+          }
+        }
+      } else if (recordMatchesIdSet(rec, attemptedFindingIds)) {
+        shouldIncrement = true;
+      }
+
+      const nextAttemptCount = shouldIncrement
+        ? coarseMessageChangedIds.has(rec.findingId)
+          ? 0
+          : rec.attemptCount + 1
+        : rec.attemptCount;
+      const escalatedByAttempts =
+        nextAttemptCount > 0
+        && maxAttemptsPerFinding > 1
+        && nextAttemptCount >= maxAttemptsPerFinding - 1;
+      const nextForceSerial = rec.forceSerial || escalatedByAttempts;
+
+      if (nextAttemptCount !== rec.attemptCount || nextForceSerial !== rec.forceSerial) {
+        const updated: Stage4FindingRecord = {
+          ...rec,
+          attemptCount: nextAttemptCount,
+          forceSerial: nextForceSerial,
+        };
+        activeRecords[i] = updated;
+        nextRecordsById.set(rec.findingId, updated);
+      }
+    }
   }
 
   // Build repairPathOverrides map for active findings (including raw-stream subjects).

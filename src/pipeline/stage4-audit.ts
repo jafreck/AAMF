@@ -376,6 +376,7 @@ export function buildStage4CrossUnitAuditShards(
       ...(profileNames.length > 0
         ? [`- Build profiles to verify alignment across workspace manifests: ${profileNames.map((n) => `\`${n}\``).join(', ')}`]
         : []),
+      '- Do NOT emit `critical`/`major` findings solely for toolchain-managed auto-generated root lockfiles (such as `Cargo.lock`, `package-lock.json`, or `go.sum`) when offline workspace build, tests, and oracle verification already pass.',
       ...(hasUnitShards
         ? [`- Do NOT duplicate public-boundary or integrator unit seam audits owned by dedicated unit shards. ${LEAF_EXCLUSION_RULE.slice(2)}`]
         : []),
@@ -731,7 +732,7 @@ export function buildStage4AuditShardPromptSections(input: {
   if (operatorOraclePassed) {
     sections['External Oracle Status'] = [
       `The external verification and differential oracle suite has already PASSED on this exact tree (\`${treeOid.slice(0, 12)}\`).`,
-      'Do NOT duplicate external oracle checks or demand in-crate copies of external oracle harnesses; focus strictly on cross-unit seams, public boundary completeness, build-profile feature flags, deliverable assets, and routed obligations.',
+      'Do NOT duplicate external oracle checks or demand in-crate copies of external oracle harnesses; do NOT flag toolchain-managed auto-generated root lockfiles (e.g. `Cargo.lock`, `package-lock.json`, `go.sum`) as blocking defects when offline workspace build/test/oracle already pass; focus strictly on cross-unit seams, public boundary completeness, build-profile feature flags, deliverable assets, and routed obligations.',
     ].join('\n');
   }
 
