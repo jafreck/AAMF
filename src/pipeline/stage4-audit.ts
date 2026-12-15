@@ -43,6 +43,7 @@ const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
 const LARGE_WORKSPACE_UNIT_THRESHOLD = 10;
 export const MIN_STRICT_FROZEN_REGRESSIONS_PER_SHARD = 4;
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_STRING_MAP: ReadonlyMap<string, string> = new Map();
 const LEAF_EXCLUSION_RULE =
   '- Do NOT re-litigate internal algorithms of already-certified leaf units unless a public boundary export, ABI contract, interface implementation, or cross-unit seam is broken.';
 const RETRYABLE_ERROR_KINDS = new Set([
@@ -119,6 +120,7 @@ export interface ApplyStage4ShardCausalFilterResult {
   readonly droppedBudgetExceededFindings: readonly GateFinding[];
   readonly addedToFrozenQueue: readonly GateFinding[];
   readonly addedToActiveRegressions: readonly GateFinding[];
+  readonly relocatedQueuePaths: ReadonlyMap<string, string>;
 }
 
 export interface Stage4AuditShardEvidence {
@@ -467,6 +469,7 @@ export function applyStage4ShardCausalFilter(
       droppedBudgetExceededFindings: [],
       addedToFrozenQueue: findings.filter(isBlockingFinding),
       addedToActiveRegressions: [],
+      relocatedQueuePaths: EMPTY_STRING_MAP,
     };
   }
 
@@ -501,6 +504,7 @@ export function applyStage4ShardCausalFilter(
       droppedBudgetExceededFindings: [],
       addedToFrozenQueue: retainedFindings.filter((f) => isBlockingFinding(f) && !effectiveFrozenIds.has(f.id)),
       addedToActiveRegressions: [],
+      relocatedQueuePaths: EMPTY_STRING_MAP,
     };
   }
 
@@ -510,93 +514,70 @@ export function applyStage4ShardCausalFilter(
     ...effectiveFrozenIds,
     ...(activeRegressions?.keys() ?? []),
   ]);
-  const hasHunkOrSymbolEvidence =
-    changedDiffInfo !== undefined
-    && (changedDiffInfo.changedLinesByFile.size > 0 || changedDiffInfo.changedSymbols.size > 0);
-  const isStrictDiffProven = (finding: GateFinding): boolean => {
-    const causal = filterCausalReauditFindings(
-      [finding],
+  const causallyLinked = new Set(
+    filterCausalReauditFindings(
+      findings,
       EMPTY_STRING_SET,
       changedFiles,
       changedDiffInfo?.changedSymbols ?? EMPTY_STRING_SET,
       changedDiffInfo?.changedLinesByFile,
-    );
-    if (causal.retainedFindings.length === 0) return false;
-    return hasHunkOrSymbolEvidence ? hasStrictDiffHunkProof(finding, changedDiffInfo) : true;
-  };
-
-  type Decision = 'retain' | 'retain-new-regression' | 'umbrella-drift' | 'drop-unlinked' | 'drop-budget' | 'candidate';
-  const decisions: Decision[] = new Array(findings.length);
-  const candidateIndices: number[] = [];
-
-  for (let i = 0; i < findings.length; i++) {
-    const finding = findings[i]!;
-    if (knownIds.has(finding.id)) {
-      const original = frozenQueue?.get(finding.id) ?? activeRegressions?.get(finding.id);
-      const origPath = original?.filePath ? normalizeRelPath(original.filePath) : '';
-      const currPath = finding.filePath ? normalizeRelPath(finding.filePath) : '';
-      const jumpedFile = origPath.length > 0 && currPath.length > 0 && origPath !== currPath;
-      decisions[i] = jumpedFile && !isStrictDiffProven(finding) ? 'umbrella-drift' : 'retain';
-      continue;
-    }
-
-    if (!isStrictDiffProven(finding)) {
-      decisions[i] = 'drop-unlinked';
-    } else if (!isBlockingFinding(finding)) {
-      decisions[i] = 'retain';
-    } else {
-      decisions[i] = 'candidate';
-      candidateIndices.push(i);
-    }
-  }
-
-  // Prioritize critical over major regressions when allocating remaining strict-frozen budget.
-  const budget = Math.max(0, strictFrozenRegressionBudgetRemaining ?? Number.POSITIVE_INFINITY);
-  candidateIndices.sort(
-    (a, b) => SEVERITY_RANK[findings[b]!.severity] - SEVERITY_RANK[findings[a]!.severity] || a - b,
+    ).retainedFindings,
   );
+  const hasHunkOrSymbolEvidence =
+    changedDiffInfo !== undefined
+    && (changedDiffInfo.changedLinesByFile.size > 0 || changedDiffInfo.changedSymbols.size > 0);
+  const isStrictDiffProven = (finding: GateFinding): boolean =>
+    causallyLinked.has(finding) && (!hasHunkOrSymbolEvidence || hasStrictDiffHunkProof(finding, changedDiffInfo));
+
+  // Step 1: prioritize critical over major regressions when allocating remaining strict-frozen budget.
+  const budget = Math.max(0, strictFrozenRegressionBudgetRemaining ?? Number.POSITIVE_INFINITY);
   const admittedNewIds = new Set<string>();
-  let budgetUsed = 0;
-  for (const idx of candidateIndices) {
-    const id = findings[idx]!.id;
-    if (admittedNewIds.has(id)) {
-      decisions[idx] = 'retain';
-    } else if (budgetUsed < budget) {
-      admittedNewIds.add(id);
-      budgetUsed += 1;
-      decisions[idx] = 'retain-new-regression';
-    } else {
-      decisions[idx] = 'drop-budget';
-    }
+  const newBlockingCandidates = findings
+    .filter((f) => !knownIds.has(f.id) && isBlockingFinding(f) && isStrictDiffProven(f))
+    .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+  for (const candidate of newBlockingCandidates) {
+    if (admittedNewIds.size >= budget) break;
+    admittedNewIds.add(candidate.id);
   }
 
+  // Step 2: partition findings in original order.
   const retainedFindings: GateFinding[] = [];
   const droppedFindings: GateFinding[] = [];
   const droppedUmbrellaDriftFindings: GateFinding[] = [];
   const droppedBudgetExceededFindings: GateFinding[] = [];
   const addedToActiveRegressions: GateFinding[] = [];
+  const relocatedQueuePaths = new Map<string, string>();
+  const recordedNewIds = new Set<string>();
 
-  for (let i = 0; i < findings.length; i++) {
-    const finding = findings[i]!;
-    switch (decisions[i]) {
-      case 'retain':
-        retainedFindings.push(finding);
-        break;
-      case 'retain-new-regression':
-        retainedFindings.push(finding);
-        addedToActiveRegressions.push(finding);
-        break;
-      case 'umbrella-drift':
+  for (const finding of findings) {
+    if (knownIds.has(finding.id)) {
+      const original = frozenQueue?.get(finding.id) ?? activeRegressions?.get(finding.id);
+      const origPath = original?.filePath ? normalizeRelPath(original.filePath) : '';
+      const currPath = finding.filePath ? normalizeRelPath(finding.filePath) : '';
+      const jumpedFile = origPath.length > 0 && currPath.length > 0 && origPath !== currPath;
+      if (jumpedFile && !isStrictDiffProven(finding)) {
         droppedUmbrellaDriftFindings.push(finding);
         droppedFindings.push(finding);
-        break;
-      case 'drop-budget':
-        droppedBudgetExceededFindings.push(finding);
-        droppedFindings.push(finding);
-        break;
-      default:
-        droppedFindings.push(finding);
-        break;
+      } else {
+        retainedFindings.push(finding);
+        if (jumpedFile) relocatedQueuePaths.set(finding.id, currPath);
+      }
+      continue;
+    }
+
+    if (!isStrictDiffProven(finding)) {
+      droppedFindings.push(finding);
+    } else if (!isBlockingFinding(finding)) {
+      retainedFindings.push(finding);
+    } else if (admittedNewIds.has(finding.id)) {
+      retainedFindings.push(finding);
+      if (!recordedNewIds.has(finding.id)) {
+        recordedNewIds.add(finding.id);
+        addedToActiveRegressions.push(finding);
+      }
+    } else {
+      droppedBudgetExceededFindings.push(finding);
+      droppedFindings.push(finding);
     }
   }
 
@@ -608,6 +589,7 @@ export function applyStage4ShardCausalFilter(
     droppedBudgetExceededFindings,
     addedToFrozenQueue: [],
     addedToActiveRegressions,
+    relocatedQueuePaths,
   };
 }
 
@@ -675,8 +657,12 @@ export function buildStage4AuditShardPromptSections(input: {
       isStrict
         ? `Sweep ${sweepNumber} (strict frozen causal mode): the \`F_0\` finding queue is FROZEN. Verify unresolved queued findings below and ONLY report a new finding if the resolver's recent diff directly BROKE existing behavior — NEVER report pre-existing unimplemented features or edge cases that already existed before this diff. Any new regression MUST carry a concrete \`causedByChange\` link (e.g. \`path/to/file::symbol\`) matching a modified symbol or line hunk; unlinked new findings will be mechanically dropped.`
         : `Sweep ${sweepNumber} (relaxed causal mode): verify unresolved queued findings below, report any regressions with a concrete \`causedByChange\` link, and report new unlinked findings ONLY for structural blocking defects (${[...STRUCTURAL_BLOCKING_AUDIT_CATEGORIES].map((c) => `\`${c}\``).join(', ')}). Non-structural nits will be mechanically dropped.`,
-      'For every frozen `F_0` finding below, verify ONLY the specific defect originally stated in `F_0`. Once the originally stated defect is fixed, mark that `F_0` ID resolved — NEVER reuse an existing `F_0` ID to report different symbols, files, or newly noticed edge cases.',
     ];
+    if (unresolvedFrozenFindings.length > 0 || (unresolvedActiveRegressions?.length ?? 0) > 0) {
+      reauditLines.push(
+        'For every unresolved queued finding below, verify ONLY the specific defect originally stated. Once the originally stated defect is fixed, mark that ID resolved — NEVER reuse an existing queued/`F_0` ID to report different symbols, files, or newly noticed edge cases.',
+      );
+    }
     if (isStrict && strictFrozenRegressionBudgetRemaining === 0) {
       reauditLines.push(
         'Strict-frozen new-regression budget for this shard is exhausted: ONLY verify the unresolved queued findings below (any newly introduced finding IDs will be mechanically dropped).',
@@ -965,7 +951,7 @@ function evaluateShardOutput(
       })
       .join(', ');
     ctx.logger.info(
-      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) dropped ${filtered.droppedUmbrellaDriftFindings.length} umbrella-drifted F_0 finding(s): ${driftDetails}`,
+      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) dropped ${filtered.droppedUmbrellaDriftFindings.length} umbrella-drifted queued finding(s): ${driftDetails}`,
     );
   }
   if (filtered.droppedBudgetExceededFindings.length > 0) {
@@ -1020,7 +1006,7 @@ function evaluateShardOutput(
     if (filtered.phase === 'strict-frozen' && st.strictFrozenBaselineSize === undefined) {
       st.strictFrozenBaselineSize = st.frozenQueue.size;
     }
-    // Preserve original immutable F_0 entries; never overwrite an existing ID's text/location.
+    // Preserve original immutable F_0 entries; never overwrite an existing ID's message.
     for (const added of filtered.addedToFrozenQueue) {
       if (!st.frozenQueue.has(added.id)) st.frozenQueue.set(added.id, added);
     }
@@ -1030,6 +1016,13 @@ function evaluateShardOutput(
         st.activeRegressions.set(reg.id, reg);
         st.strictFrozenRegressionsAdded += 1;
       }
+    }
+    // Update tracked filePath when a queued finding relocates with diff-hunk proof (keeping message immutable).
+    for (const [id, newPath] of filtered.relocatedQueuePaths) {
+      const f0 = st.frozenQueue.get(id);
+      if (f0) st.frozenQueue.set(id, { ...f0, filePath: newPath });
+      const reg = st.activeRegressions.get(id);
+      if (reg) st.activeRegressions.set(id, { ...reg, filePath: newPath });
     }
     const stillBlockingIds = new Set(enforcedShard.findings.filter(isBlockingFinding).map((f) => f.id));
     for (const fid of [...st.frozenQueue.keys()]) {
