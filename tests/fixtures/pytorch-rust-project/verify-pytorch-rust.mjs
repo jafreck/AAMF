@@ -32,7 +32,7 @@
  *   AAMF_TARGET_PATH           Path to Rust Cargo workspace (defaults to cwd)
  *   AAMF_ORACLE_DIR            Directory for oracle baseline & scratch artifacts
  *   PYTORCH_ORACLE_PYTHON      Python binary with upstream `torch` (default: python3)
- *   PYTORCH_ORACLE_SUITE       "full" (default, 12 scenarios) or "smoke" (4 scenarios)
+ *   PYTORCH_ORACLE_SUITE       "full" (default, 16 scenarios) or "smoke" (4 scenarios)
  *   PYTORCH_ORACLE_CHECK_PYO3  "1" to also build-check `crates/torch-py` in --differential
  */
 
@@ -220,27 +220,30 @@ async function walkFiles(dir, predicate, out = []) {
   return out;
 }
 
-function stripStringsForScan(line) {
-  return line.replace(/"(?:\\.|[^"\\])*"/g, '""');
-}
-
 /**
  * Strip Rust line and nested multiline block comments across all lines,
- * preserving line numbers, and skip `#[cfg(test)]` items/modules by brace depth
- * (never dropping production code that appears after a `#[cfg(test)]` item).
+ * handle char literals and multiline raw strings (`r#"..."#`), preserve line
+ * numbers, and skip `#[cfg(test)]` items/modules (including single-line and
+ * stacked-attribute forms) by brace depth without dropping subsequent
+ * production code.
  */
 function extractProductionLines(source) {
   const rawLines = source.split(/\r?\n/);
   const noCommentLines = [];
+  const codeLines = [];
   let blockDepth = 0;
+  let inString = false;
+  let rawHashes = -1; // >= 0 while inside a Rust raw string `r#*"..."#*`
 
   for (const raw of rawLines) {
-    let out = '';
-    let inString = false;
+    let noComment = '';
+    let code = '';
     let escape = false;
+
     for (let i = 0; i < raw.length; i++) {
       const ch = raw[i];
       const next = raw[i + 1];
+
       if (blockDepth > 0) {
         if (ch === '/' && next === '*') {
           blockDepth++;
@@ -251,32 +254,117 @@ function extractProductionLines(source) {
         }
         continue;
       }
-      if (inString) {
-        out += ch;
-        if (escape) escape = false;
-        else if (ch === '\\') escape = true;
-        else if (ch === '"') inString = false;
+
+      if (rawHashes >= 0) {
+        if (ch === '"') {
+          let matched = true;
+          for (let h = 1; h <= rawHashes; h++) {
+            if (raw[i + h] !== '#') {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) {
+            noComment += '"';
+            code += '"';
+            i += rawHashes;
+            rawHashes = -1;
+            continue;
+          }
+        }
         continue;
       }
+
+      if (inString) {
+        noComment += ch;
+        if (escape) {
+          escape = false;
+        } else if (ch === '\\') {
+          escape = true;
+        } else if (ch === '"') {
+          code += '"';
+          inString = false;
+        }
+        continue;
+      }
+
+      // Line and nested block comments
       if (ch === '/' && next === '/') break;
       if (ch === '/' && next === '*') {
         blockDepth++;
         i++;
         continue;
       }
-      if (ch === '"') inString = true;
-      out += ch;
+
+      // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+      const isRawPrefix =
+        (ch === 'r' && (next === '"' || next === '#')) ||
+        ((ch === 'b' || ch === 'c') && next === 'r' && (raw[i + 2] === '"' || raw[i + 2] === '#'));
+      if (isRawPrefix) {
+        const start = ch === 'r' ? i + 1 : i + 2;
+        let hashes = 0;
+        while (raw[start + hashes] === '#') hashes++;
+        if (raw[start + hashes] === '"') {
+          noComment += '"';
+          code += '"';
+          rawHashes = hashes;
+          i = start + hashes;
+          continue;
+        }
+      }
+
+      // Char / byte-char literals: 'x', '\n', '\'', '"', b'"' (never lifetimes like `'a`)
+      const charStart = ch === '\'' ? i : (ch === 'b' && next === '\'' ? i + 1 : -1);
+      if (charStart !== -1) {
+        const c1 = raw[charStart + 1];
+        if (c1 === '\\') {
+          const endQuote = raw.indexOf('\'', charStart + 3);
+          if (endQuote !== -1 && endQuote - charStart <= 12) {
+            noComment += "''";
+            code += "''";
+            i = endQuote;
+            continue;
+          }
+        } else if (c1 !== undefined && c1 !== '\'' && raw[charStart + 2] === '\'') {
+          noComment += "''";
+          code += "''";
+          i = charStart + 2;
+          continue;
+        }
+      }
+
+      if (ch === '"') {
+        inString = true;
+        noComment += '"';
+        code += '"';
+        continue;
+      }
+
+      noComment += ch;
+      code += ch;
     }
-    noCommentLines.push(out);
+
+    noCommentLines.push(noComment);
+    codeLines.push(code);
   }
 
   const prod = [];
   let pendingCfgTest = false;
   let skipBraceDepth = 0;
 
+  const stripLeadingAttrs = (s) => {
+    let rest = s.trim();
+    while (rest.startsWith('#[')) {
+      const close = rest.indexOf(']');
+      if (close === -1) return '';
+      rest = rest.slice(close + 1).trim();
+    }
+    return rest;
+  };
+
   for (let idx = 0; idx < rawLines.length; idx++) {
     const noComments = noCommentLines[idx];
-    const code = stripStringsForScan(noComments);
+    const code = codeLines[idx];
 
     if (skipBraceDepth > 0) {
       for (const ch of code) {
@@ -286,16 +374,32 @@ function extractProductionLines(source) {
       continue;
     }
 
-    if (/^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]/.test(code)) {
+    const cfgMatch = /^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]/.exec(code);
+    if (cfgMatch) {
       pendingCfgTest = true;
+      const remainder = stripLeadingAttrs(code.slice(cfgMatch[0].length));
+      if (remainder.length > 0) {
+        let opened = false;
+        for (const ch of remainder) {
+          if (ch === '{') {
+            skipBraceDepth++;
+            opened = true;
+          } else if (ch === '}') {
+            skipBraceDepth = Math.max(0, skipBraceDepth - 1);
+          }
+        }
+        if (opened || remainder.endsWith(';')) {
+          pendingCfgTest = false;
+        }
+      }
       continue;
     }
 
     if (pendingCfgTest) {
-      const trimmed = code.trim();
-      if (trimmed === '' || trimmed.startsWith('#[')) continue;
+      const remainder = stripLeadingAttrs(code);
+      if (remainder.length === 0) continue;
       let opened = false;
-      for (const ch of code) {
+      for (const ch of remainder) {
         if (ch === '{') {
           skipBraceDepth++;
           opened = true;
@@ -303,7 +407,7 @@ function extractProductionLines(source) {
           skipBraceDepth = Math.max(0, skipBraceDepth - 1);
         }
       }
-      if (opened || trimmed.endsWith(';')) {
+      if (opened || remainder.endsWith(';')) {
         pendingCfgTest = false;
       }
       continue;
@@ -609,7 +713,7 @@ async function runPolicyCheck(targetDir) {
  * bit-identical inputs without RNG stream divergence.
  */
 const PYTORCH_ORACLE_CAPTURE_PY = `
-import hashlib
+import base64
 import json
 import math
 import struct
@@ -916,8 +1020,7 @@ def run_dataloader_and_serialization():
     return {
         "batch_count": len(batch_sums),
         "batch_sums": {"shape": [len(batch_sums)], "strides": [1], "data": batch_sums},
-        "safetensors_byte_len": len(blob),
-        "safetensors_sha256": hashlib.sha256(blob).hexdigest(),
+        "safetensors_blob_b64": base64.b64encode(blob).decode("ascii"),
         "restored_weight": pack(restored["fc.weight"]),
         "restored_bias": pack(restored["fc.bias"]),
     }
@@ -1077,7 +1180,85 @@ async function runCapture(opts) {
   );
 }
 
-function compareScenarioValue(path, expected, actual, tol, mismatches) {
+/**
+ * Structurally validate a base64-encoded SafeTensors v1 binary buffer against
+ * expected tensors (`restored_weight` / `restored_bias`), permitting any valid
+ * JSON key order and optional 8-byte `0x20` header alignment padding.
+ */
+function validateSafeTensorsBase64(path, actualB64, expectedParent, tol, mismatches) {
+  if (typeof actualB64 !== 'string' || actualB64.length === 0) {
+    mismatches.push(`${path}: expected non-empty base64 SafeTensors v1 blob`);
+    return;
+  }
+  const buf = Buffer.from(actualB64, 'base64');
+  if (buf.length < 8) {
+    mismatches.push(`${path}: SafeTensors buffer too short (${buf.length} bytes)`);
+    return;
+  }
+  const headerLenBig = buf.readBigUInt64LE(0);
+  const headerLen = Number(headerLenBig);
+  if (!Number.isSafeInteger(headerLen) || headerLen === 0 || 8 + headerLen > buf.length) {
+    mismatches.push(`${path}: invalid SafeTensors header length ${headerLenBig}`);
+    return;
+  }
+  let header;
+  try {
+    header = JSON.parse(buf.subarray(8, 8 + headerLen).toString('utf8'));
+  } catch (err) {
+    mismatches.push(`${path}: invalid SafeTensors JSON header: ${err.message}`);
+    return;
+  }
+  const dataStart = 8 + headerLen;
+  const payloadLen = buf.length - dataStart;
+  const expectedTensors = [
+    { key: 'fc.weight', expected: expectedParent?.restored_weight },
+    { key: 'fc.bias', expected: expectedParent?.restored_bias },
+  ];
+  for (const { key, expected } of expectedTensors) {
+    if (!expected) continue;
+    const meta = header[key];
+    if (!meta || typeof meta !== 'object') {
+      mismatches.push(`${path}: SafeTensors header missing tensor '${key}'`);
+      continue;
+    }
+    if (meta.dtype !== 'F32') {
+      mismatches.push(`${path}['${key}'].dtype: expected 'F32', got '${meta.dtype}'`);
+      continue;
+    }
+    if (JSON.stringify(meta.shape) !== JSON.stringify(expected.shape)) {
+      mismatches.push(`${path}['${key}'].shape: expected ${JSON.stringify(expected.shape)}, got ${JSON.stringify(meta.shape)}`);
+      continue;
+    }
+    const offsets = meta.data_offsets;
+    if (!Array.isArray(offsets) || offsets.length !== 2 || offsets[0] < 0 || offsets[1] > payloadLen || offsets[1] < offsets[0]) {
+      mismatches.push(`${path}['${key}'].data_offsets: out of bounds ${JSON.stringify(offsets)} (payload=${payloadLen})`);
+      continue;
+    }
+    const byteCount = offsets[1] - offsets[0];
+    if (byteCount !== expected.data.length * 4) {
+      mismatches.push(`${path}['${key}'].byteCount: expected ${expected.data.length * 4}, got ${byteCount}`);
+      continue;
+    }
+    const decoded = [];
+    for (let i = 0; i < expected.data.length; i++) {
+      decoded.push(buf.readFloatLE(dataStart + offsets[0] + i * 4));
+    }
+    compareScenarioValue(
+      `${path}['${key}']`,
+      { shape: expected.shape, strides: expected.strides, data: expected.data },
+      { shape: meta.shape, strides: expected.strides, data: decoded },
+      tol,
+      mismatches,
+    );
+  }
+}
+
+function compareScenarioValue(path, expected, actual, tol, mismatches, expectedParent = null) {
+  if (path.endsWith('.safetensors_blob_b64')) {
+    validateSafeTensorsBase64(path, actual, expectedParent, tol, mismatches);
+    return;
+  }
+
   if (typeof expected === 'boolean' || typeof expected === 'number' || typeof expected === 'string') {
     if (typeof expected === 'number' && typeof actual === 'number') {
       if (Math.abs(actual - expected) > tol.atol + tol.rtol * Math.abs(expected)) {
@@ -1141,7 +1322,7 @@ function compareScenarioValue(path, expected, actual, tol, mismatches) {
       return;
     }
     for (const key of Object.keys(expected)) {
-      compareScenarioValue(`${path}.${key}`, expected[key], actual[key], tol, mismatches);
+      compareScenarioValue(`${path}.${key}`, expected[key], actual[key], tol, mismatches, expected);
     }
   }
 }
@@ -1153,9 +1334,10 @@ async function runDifferential(opts) {
   }
   const baseline = JSON.parse(await readFile(baselinePath, 'utf8'));
   const resolvedTarget = resolve(opts.targetDir);
+  const offlineArgs = process.env.PYTORCH_ORACLE_ONLINE === '1' ? [] : ['--offline'];
 
   console.log('[pytorch-oracle] Building Rust `torch-oracle` binary...');
-  const buildRes = runCmd('cargo', ['build', '--bin', 'torch-oracle'], resolvedTarget);
+  const buildRes = runCmd('cargo', ['build', ...offlineArgs, '--bin', 'torch-oracle'], resolvedTarget);
   if (buildRes.status !== 0) {
     throw new Error(`cargo build --bin torch-oracle failed:\n${buildRes.stderr || buildRes.stdout}`);
   }
@@ -1202,7 +1384,7 @@ async function runDifferential(opts) {
 
   if (opts.checkPyo3 && existsSync(join(resolvedTarget, PY_CRATE_DIR, 'Cargo.toml'))) {
     console.log('[pytorch-oracle] Checking `crates/torch-py` build...');
-    const pyBuild = runCmd('cargo', ['build', '-p', 'torch-py'], resolvedTarget);
+    const pyBuild = runCmd('cargo', ['build', ...offlineArgs, '-p', 'torch-py'], resolvedTarget);
     if (pyBuild.status !== 0) {
       failures.push(`torch-py build failed: ${(pyBuild.stderr || pyBuild.stdout).trim()}`);
     } else {

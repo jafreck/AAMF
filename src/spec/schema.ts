@@ -150,6 +150,8 @@ export const PolicySpecSchema = z.object({
    * `incremental-strangler`, and `'forbid'` otherwise.
    */
   ffi: FfiPolicySchema.optional(),
+  /** Optional target path/crate prefixes where FFI is permitted under `ffi: 'allow-internal'`. */
+  ffiAllowedPaths: z.array(z.string().min(1)).optional(),
   apiCompatibility: ApiCompatibilitySchema.default('idiomatic'),
   prohibitedDependencies: z.array(z.string().min(1)).default([]),
   allowedDependencies: z.array(z.string().min(1)).optional(),
@@ -165,6 +167,7 @@ export type PolicySpec = z.infer<typeof PolicySpecSchema>;
 export interface ResolvedPolicySpec {
   readonly style: MigrationStyle;
   readonly ffi: FfiPolicy;
+  readonly ffiAllowedPaths?: readonly string[];
   readonly apiCompatibility: ApiCompatibility;
   readonly prohibitedDependencies: readonly string[];
   readonly allowedDependencies?: readonly string[];
@@ -187,6 +190,7 @@ export function resolvePolicySpec(policy: PolicySpec): ResolvedPolicySpec {
   return {
     style: policy.style,
     ffi: policy.ffi ?? defaultFfi,
+    ...(policy.ffiAllowedPaths !== undefined ? { ffiAllowedPaths: policy.ffiAllowedPaths } : {}),
     apiCompatibility: policy.apiCompatibility,
     prohibitedDependencies: policy.prohibitedDependencies,
     ...(policy.allowedDependencies !== undefined ? { allowedDependencies: policy.allowedDependencies } : {}),

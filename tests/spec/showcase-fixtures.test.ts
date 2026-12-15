@@ -341,6 +341,9 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     const policy = resolvePolicySpec(spec.policy);
     expect(policy.style).toBe('native-rewrite');
     expect(policy.ffi).toBe('allow-internal');
+    expect(policy.ffiAllowedPaths).toEqual(['crates/torch-ffi', 'crates/torch-py']);
+    expect(policy.allowedDependencies).toContain('half');
+    expect(policy.allowedDependencies).toContain('pyo3');
     expect(policy.prohibitedDependencies).toContain('tch');
     expect(policy.prohibitedDependencies).toContain('candle-core');
     expect(policy.waivers.some((w) => w.id === 'W-PYTORCH-FFI-MUSCLE' && w.scope === 'ffi:crates/torch-ffi')).toBe(true);
@@ -389,13 +392,17 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     }
   });
 
-  it('passes --policy with safe Rust brain (including multiline comments mentioning unsafe), isolated torch-ffi muscle, and cdylib torch-py', async () => {
+  it('passes --policy with safe Rust brain (multiline comments, char literals, and raw strings), isolated torch-ffi muscle, and cdylib torch-py', async () => {
     await createPytorchWorkspace({
       brainLibRs: [
         '#![forbid(unsafe_code)]',
         '/*',
         ' * Documentation note: zero unsafe code is permitted in this crate.',
         ' */',
+        'pub const QUOTE: u8 = b\'"\';',
+        'pub const SHADER_DOC: &str = r#"',
+        'extern "C" fn not_rust_code() { unsafe {} }',
+        '"#;',
         'pub fn backward(x: f32) -> f32 { x }',
       ].join('\n'),
     });
@@ -406,12 +413,11 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     expect(res.stdout).toContain('crates/torch-py');
   });
 
-  it('rejects unsafe, extern "C", missing forbid(unsafe_code), and FFI deps in core brain crates (even after #[cfg(test)])', async () => {
+  it('rejects unsafe, extern "C", missing forbid(unsafe_code), and FFI deps in core brain crates (even after single-line #[cfg(test)])', async () => {
     await createPytorchWorkspace({
       brainExtraDep: 'libc',
       brainLibRs: [
-        '#[cfg(test)]',
-        'fn test_helper() {}',
+        '#[cfg(test)] mod t { fn helper() {} }',
         'extern "C" { fn native_gemm(); }',
         'pub fn bad(x: &[f32]) -> f32 {',
         '    // SAFETY: disallowed in core brain crate',
@@ -479,11 +485,11 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     expect(res.stderr).toContain('Forbidden upstream Python `torch` delegation');
   });
 
-  it('validates compile_commands.json with @jafreck/lore and remaps .DEFAULT.cpp CPU kernel TUs in prepare-pytorch-source.mjs', async () => {
+  it('validates compile_commands.json with @jafreck/lore and remaps Ninja relative-path .DEFAULT.cpp CPU kernel TUs in prepare-pytorch-source.mjs', async () => {
     const prepMod = (await import(
       join(pytorchDir, 'prepare-pytorch-source.mjs')
     )) as {
-      filterAndRemapCompdbEntries: (entries: unknown[], sourceRoot: string) => Array<{ file: string; command?: string }>;
+      filterAndRemapCompdbEntries: (entries: unknown[], sourceRoot: string) => Array<{ file: string; arguments?: string[]; command?: string }>;
       validateCompdbWithLore: (sourceRoot: string, compdbPath: string) => number;
     };
 
@@ -497,12 +503,14 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     await writeFile(cpuKernelPath, 'void softmax_kernel() {}\n', 'utf8');
     await writeFile(autogradInitPath, 'void py_init() {}\n', 'utf8');
 
-    const defaultCopy = join(buildDir, 'SoftMaxKernel.cpp.DEFAULT.cpp');
+    const relDefaultCopy = 'aten/src/ATen/native/cpu/SoftMaxKernel.cpp.DEFAULT.cpp';
+    const absDefaultCopy = join(buildDir, relDefaultCopy);
+    const outObj = `${relDefaultCopy}.o`;
     const rawEntries = [
       {
         directory: buildDir,
-        file: defaultCopy,
-        command: `clang++ -std=c++20 -c ${defaultCopy} -o SoftMaxKernel.o`,
+        file: absDefaultCopy,
+        command: `clang++ -std=c++20 -DCPU_CAPABILITY_DEFAULT -c ${relDefaultCopy} -o ${outObj}`,
       },
       {
         directory: buildDir,
@@ -514,7 +522,9 @@ describe('PyTorch v2.15.0 showcase migration fixture (Rust brain + FFI muscle + 
     const filtered = prepMod.filterAndRemapCompdbEntries(rawEntries, fakeRoot);
     expect(filtered).toHaveLength(1);
     expect(filtered[0]?.file).toBe(cpuKernelPath);
-    expect(filtered[0]?.command).toContain(cpuKernelPath);
+    expect(filtered[0]?.command).toBeUndefined();
+    expect(filtered[0]?.arguments).toContain(cpuKernelPath);
+    expect(filtered[0]?.arguments).toContain(outObj);
 
     const rootCompdb = join(fakeRoot, 'compile_commands.json');
     await writeFile(rootCompdb, `${JSON.stringify(filtered, null, 2)}\n`, 'utf8');

@@ -33,7 +33,9 @@ const LORE_FILES_HARD_CAP = 10_000;
 export const MIGRATION_GRADE_VALIDATION_POLICY: Readonly<IndexValidationPolicy & { profile: 'migration-grade' }> =
   Object.freeze({
     profile: 'migration-grade',
-    thresholds: { minCallRefs: 1, maxSymbolLessFiles: 0 },
+    // Permit 0-symbol files (platform #ifdefs, forwarding/macro headers, re-export modules)
+    // to be migrated while still enforcing structural indexing, call refs, spans, and clean diagnostics.
+    thresholds: { minCallRefs: 1, maxSymbolLessFiles: Number.MAX_SAFE_INTEGER },
     requireStructuralIndex: true,
     requireValidSpans: true,
     requireIndexerSuccess: true,
@@ -162,8 +164,11 @@ export function buildScipIndexConfig(
     excludeGlobs,
     ...(requiredGlobs.length > 0 ? { requiredGlobs } : {}),
   };
+  const scipOption: IndexBuilderOptions['scip'] = options.indexTimeoutMs !== undefined
+    ? { enabled: true, timeoutMs: options.indexTimeoutMs }
+    : true;
   const builderOptions: IndexBuilderOptions = {
-    scip: true,
+    scip: scipOption,
     scipScope,
     lsp: false,
     embeddings: false,

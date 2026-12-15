@@ -44,6 +44,7 @@ function parseArgs(argv) {
     buildLibtorch: false,
     skipCargoFetch: false,
     setupOracleVenv: false,
+    torchVersion: process.env.PYTORCH_ORACLE_TORCH_VERSION || '2.15.0',
     pythonBin: process.env.PYTORCH_PREP_PYTHON || process.env.PYTORCH_ORACLE_PYTHON || 'python3',
     jobs: Math.max(1, Number(process.env.PYTORCH_PREP_JOBS || cpus().length) || 4),
   };
@@ -55,6 +56,8 @@ function parseArgs(argv) {
       opts.skipCargoFetch = true;
     } else if (arg === '--setup-oracle-venv') {
       opts.setupOracleVenv = true;
+    } else if (arg === '--torch-version' && i + 1 < argv.length) {
+      opts.torchVersion = argv[++i];
     } else if (arg === '--python' && i + 1 < argv.length) {
       opts.pythonBin = argv[++i];
     } else if (arg === '--jobs' && i + 1 < argv.length) {
@@ -62,7 +65,7 @@ function parseArgs(argv) {
     } else if (arg === '--help' || arg === '-h') {
       console.log(
         'Usage: prepare-pytorch-source.mjs [--build-libtorch] [--skip-cargo-fetch] ' +
-        '[--setup-oracle-venv] [--python <path>] [--jobs N]',
+        '[--setup-oracle-venv] [--torch-version <ver>] [--python <path>] [--jobs N]',
       );
       process.exit(0);
     } else {
@@ -152,6 +155,7 @@ const EXCLUDED_EXACT_TUS = new Set([
   'aten/src/ATen/native/QuantizedLinear.cpp',
   'aten/src/ATen/native/AmpKernels.cpp',
   'aten/src/ATen/native/LegacyBatching.cpp',
+  'aten/src/ATen/record_function.cpp',
   'torch/csrc/autograd/init.cpp',
   'torch/csrc/autograd/TraceTypeManual.cpp',
   'torch/csrc/autograd/jit_decomp_interface.cpp',
@@ -166,7 +170,11 @@ export function isInScopeTranslationUnit(relPosix) {
   if (EXCLUDED_EXACT_TUS.has(relPosix)) return false;
   if (EXCLUDED_REL_PREFIXES.some((prefix) => relPosix.startsWith(prefix))) return false;
 
-  if (relPosix.startsWith('aten/src/ATen/LegacyBatched') || relPosix.startsWith('aten/src/ATen/LegacyVmap')) {
+  if (
+    relPosix.startsWith('aten/src/ATen/LegacyBatched') ||
+    relPosix.startsWith('aten/src/ATen/LegacyBatching') ||
+    relPosix.startsWith('aten/src/ATen/LegacyVmap')
+  ) {
     return false;
   }
   if (relPosix.startsWith('torch/csrc/autograd/')) {
@@ -194,9 +202,71 @@ export function isInScopeTranslationUnit(relPosix) {
   return false;
 }
 
+function tokenizeCompilerCommand(cmd) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== '\'') {
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function remapSourceTokenInArguments(args, directory, resolvedOldFile, candidate) {
+  const out = [];
+  let skipNextAsOutput = false;
+  for (const tok of args) {
+    if (skipNextAsOutput) {
+      out.push(tok);
+      skipNextAsOutput = false;
+      continue;
+    }
+    if (tok === '-o' || tok === '-MF' || tok === '-MT' || tok === '-MQ') {
+      out.push(tok);
+      skipNextAsOutput = true;
+      continue;
+    }
+    if (!tok.startsWith('-') && resolve(directory, tok) === resolvedOldFile) {
+      out.push(candidate);
+    } else {
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
 /**
  * Filter raw CMake `compile_commands.json` entries to in-scope TUs and remap
- * CMake-generated `*.cpp.DEFAULT.cpp` copies back to `aten/src/ATen/native/cpu/*.cpp`.
+ * CMake-generated `*.cpp.DEFAULT.cpp` copies (including Ninja build-dir-relative
+ * `-c` tokens) back to `aten/src/ATen/native/cpu/*.cpp`.
  */
 export function filterAndRemapCompdbEntries(rawEntries, sourceRoot) {
   const filtered = [];
@@ -204,7 +274,8 @@ export function filterAndRemapCompdbEntries(rawEntries, sourceRoot) {
 
   for (const entry of rawEntries) {
     if (!entry || typeof entry.file !== 'string' || typeof entry.directory !== 'string') continue;
-    let absFile = resolve(entry.directory, entry.file);
+    const resolvedOldFile = resolve(entry.directory, entry.file);
+    let absFile = resolvedOldFile;
     let updatedEntry = entry;
 
     // PyTorch CMake copies `aten/src/ATen/native/cpu/<Name>.cpp` to
@@ -214,18 +285,22 @@ export function filterAndRemapCompdbEntries(rawEntries, sourceRoot) {
       const origName = basename(absFile).replace(/\.DEFAULT\.cpp$/i, '');
       const candidate = resolve(sourceRoot, 'aten', 'src', 'ATen', 'native', 'cpu', origName);
       if (existsSync(candidate)) {
-        const oldFile = entry.file;
         absFile = candidate;
-        updatedEntry = {
-          ...entry,
-          file: candidate,
-          ...(typeof entry.command === 'string'
-            ? { command: entry.command.replaceAll(oldFile, candidate) }
-            : {}),
-          ...(Array.isArray(entry.arguments)
-            ? { arguments: entry.arguments.map((a) => (a === oldFile ? candidate : a)) }
-            : {}),
-        };
+        const rawArgs = Array.isArray(entry.arguments)
+          ? entry.arguments
+          : typeof entry.command === 'string'
+            ? tokenizeCompilerCommand(entry.command)
+            : null;
+        if (rawArgs) {
+          const { command: _discardCmd, ...rest } = entry;
+          updatedEntry = {
+            ...rest,
+            file: candidate,
+            arguments: remapSourceTokenInArguments(rawArgs, entry.directory, resolvedOldFile, candidate),
+          };
+        } else {
+          updatedEntry = { ...entry, file: candidate };
+        }
       } else {
         continue;
       }
@@ -245,6 +320,12 @@ export function filterAndRemapCompdbEntries(rawEntries, sourceRoot) {
   return filtered;
 }
 
+function formatCompdbValidation(validation) {
+  if (!validation) return 'invalid';
+  const details = [validation.reason, ...(validation.warnings ?? [])].filter(Boolean);
+  return details.length > 0 ? details.join('; ') : (validation.status ?? 'invalid');
+}
+
 /**
  * Validate the published root `compile_commands.json` using `@jafreck/lore`'s
  * exact discovery and loading API.
@@ -253,14 +334,13 @@ export function validateCompdbWithLore(sourceRoot, rootCompdbPath) {
   const discovered = discoverCompilationDatabase(sourceRoot);
   if (!discovered.database) {
     const diag = discovered.candidates
-      .map((c) => `${c.path}: ${c.validation.errors?.join('; ') || 'invalid'}`)
+      .map((c) => `${c.path}: ${formatCompdbValidation(c.validation)}`)
       .join('\n  ');
     throw new Error(`@jafreck/lore failed to discover a usable compile_commands.json under ${sourceRoot}:\n  ${diag}`);
   }
   const loaded = loadCompilationDatabase(rootCompdbPath, undefined, sourceRoot);
   if (!loaded.database || !loaded.validation.valid) {
-    const reason = loaded.validation.errors?.join('; ') || 'validation failed';
-    throw new Error(`@jafreck/lore rejected ${rootCompdbPath}: ${reason}`);
+    throw new Error(`@jafreck/lore rejected ${rootCompdbPath}: ${formatCompdbValidation(loaded.validation)}`);
   }
   return loaded.database.entries.length;
 }
@@ -329,6 +409,9 @@ const SCOPED_PYRIGHT_CONFIG = {
     'torch/nn/attention/_fa4.py',
     'torch/nn/attention/varlen.py',
     'torch/nn/attention/experimental',
+    'torch/nn/utils/_expanded_weights',
+    'torch/optim/_adafactor.py',
+    'torch/optim/_muon.py',
     'torch/utils/data/datapipes',
     'torch/utils/data/distributed.py',
     'torch/utils/data/graph.py',
@@ -355,14 +438,22 @@ async function prewarmCargoRegistryCache(buildDir) {
       'edition = "2024"',
       '',
       '[dependencies]',
+      'bytemuck = { version = "1", features = ["derive"] }',
+      'cc = "1"',
+      'flate2 = "1"',
       'half = "2"',
       'libc = "0.2"',
+      'libloading = "0.8"',
       'num-complex = "0.4"',
-      'pyo3 = "0.24"',
+      'num-traits = "0.2"',
+      'pkg-config = "0.3"',
+      'pyo3 = { version = "0.24", features = ["auto-initialize", "extension-module"] }',
+      'pyo3-build-config = "0.24"',
       'rayon = "1"',
       'serde = { version = "1", features = ["derive"] }',
       'serde_json = "1"',
       'thiserror = "2"',
+      'zip = { version = "2", default-features = false, features = ["deflate"] }',
       '',
     ].join('\n'),
     'utf8',
@@ -490,10 +581,28 @@ async function main() {
   const oracleVenvDir = join(buildDir, 'oracle-venv');
   const oracleVenvPython = join(oracleVenvDir, 'bin', 'python');
   if (opts.setupOracleVenv) {
-    console.log(`[prepare-pytorch] Creating confinement-safe oracle venv at ${oracleVenvDir}...`);
+    // Warn if the base Python interpreter lives outside Cadre's system-readable
+    // sandbox roots (`/usr`, `/opt/homebrew`, `/nix/store`), because venv symlinks
+    // and `pyvenv.cfg` point back to the base interpreter prefix.
+    const whichPy = spawnSync(
+      opts.pythonBin,
+      ['-c', 'import os, sys; print(os.path.realpath(sys.executable))'],
+      { cwd: buildDir, encoding: 'utf8' },
+    );
+    const resolvedBasePy = whichPy.status === 0 ? whichPy.stdout.trim() : '';
+    if (
+      resolvedBasePy &&
+      !['/usr/', '/opt/homebrew/', '/nix/store/'].some((prefix) => resolvedBasePy.startsWith(prefix))
+    ) {
+      console.warn(
+        `[prepare-pytorch] Warning: base Python '${resolvedBasePy}' is outside standard sandbox-readable roots ` +
+        '(/usr, /opt/homebrew, /nix/store). Under `offline-verify` confinement, prefer a Homebrew or system Python.',
+      );
+    }
+    console.log(`[prepare-pytorch] Creating confinement-safe oracle venv (torch==${opts.torchVersion}) at ${oracleVenvDir}...`);
     run(opts.pythonBin, ['-m', 'venv', oracleVenvDir], buildDir);
     run(oracleVenvPython, ['-m', 'pip', 'install', '--upgrade', 'pip'], buildDir);
-    run(oracleVenvPython, ['-m', 'pip', 'install', 'torch'], buildDir);
+    run(oracleVenvPython, ['-m', 'pip', 'install', `torch==${opts.torchVersion}`], buildDir);
   }
 
   // Non-fatal tooling readiness report (run Python from buildDir with -I to avoid checkout shadowing).

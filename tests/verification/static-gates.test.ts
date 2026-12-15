@@ -352,13 +352,14 @@ describe('stubAndFfiPolicyGate', () => {
     expect(res.findings[0]?.category).toBe('prohibited-ffi');
   });
 
-  it('enforces ffi=allow-internal containment from scoped ffi:<dir> waivers when internalFfiAllowedPaths is omitted', async () => {
+  it('enforces ffi=allow-internal containment via explicit policy.ffiAllowedPaths when internalFfiAllowedPaths is omitted', async () => {
     const res = await stubAndFfiPolicyGate.run({
       treeOid: TREE_OID,
       languagePack: RUST_PACK,
       policy: {
         ffi: 'allow-internal',
-        waivers: [{ id: 'W-FFI', scope: 'ffi:crates/torch-ffi', reason: 'Isolated BLAS/GPU muscle' }],
+        ffiAllowedPaths: ['crates/torch-ffi'],
+        waivers: [],
       },
       files: [
         {

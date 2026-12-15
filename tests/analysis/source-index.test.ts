@@ -98,7 +98,12 @@ describe('analysis/source-index', () => {
     expect(bundle.fingerprintConfiguration.treeSitterFallback).toBe(false);
     expect(bundle.fingerprintConfiguration.lsp).toBe(false);
     expect(MIGRATION_GRADE_VALIDATION_POLICY.profile).toBe('migration-grade');
+    expect(MIGRATION_GRADE_VALIDATION_POLICY.thresholds?.maxSymbolLessFiles).toBe(Number.MAX_SAFE_INTEGER);
     expect(AAMF_SOURCE_INDEX_FINGERPRINT_KEY).toBe('aamf_index_fingerprint_v3');
+
+    const withCustomTimeout = buildScipIndexConfig(spec, join(workDir, 'src'), { indexTimeoutMs: 3_600_000 });
+    expect(withCustomTimeout.builderOptions.scip).toEqual({ enabled: true, timeoutMs: 3_600_000 });
+    expect(withCustomTimeout.builderOptions.pipelineTimeoutMs).toBe(3_600_000);
   });
 
   it('extracts complete non-truncated graph snapshot and exact file-level call SCCs from a real Lore DB', () => {

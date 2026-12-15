@@ -367,7 +367,7 @@ export interface StubAndFfiPolicyInput {
   readonly treeOid: string;
   readonly files: readonly AuthoredFileContent[];
   readonly languagePack: Pick<LanguagePackMetadata, 'id' | 'policyPatterns'>;
-  readonly policy: Pick<ResolvedPolicySpec, 'ffi' | 'waivers'>;
+  readonly policy: Pick<ResolvedPolicySpec, 'ffi' | 'ffiAllowedPaths' | 'waivers'>;
   readonly internalFfiAllowedPaths?: readonly string[];
   readonly publicBoundaryPaths?: readonly string[];
   readonly allowTrackedStubs?: boolean;
@@ -402,17 +402,6 @@ function hasMatchingPathWaiver(
   });
 }
 
-function extractScopedFfiWaiverPaths(waivers: readonly OperatorWaiver[] | undefined): string[] {
-  if (!waivers || waivers.length === 0) return [];
-  const paths: string[] = [];
-  for (const w of waivers) {
-    if (!w.scope.startsWith('ffi:')) continue;
-    const target = w.scope.slice(4).trim();
-    if (target.length > 0 && target !== '*') paths.push(target);
-  }
-  return paths;
-}
-
 export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
   name: 'stub-and-ffi-policy',
   tier: 0,
@@ -421,10 +410,7 @@ export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
     const findings: GateFinding[] = [];
     const stubRegexes = compilePatterns(input.languagePack.policyPatterns?.stubPatterns, 'stub', findings);
     const ffiRegexes = compilePatterns(input.languagePack.policyPatterns?.ffiPatterns, 'ffi', findings);
-    const scopedFfiWaivers = extractScopedFfiWaiverPaths(input.policy.waivers);
-    const effectiveInternalFfiAllowedPaths =
-      input.internalFfiAllowedPaths
-      ?? (input.policy.ffi === 'allow-internal' && scopedFfiWaivers.length > 0 ? scopedFfiWaivers : undefined);
+    const effectiveInternalFfiAllowedPaths = input.internalFfiAllowedPaths ?? input.policy.ffiAllowedPaths;
     let stubHits = 0;
     let ffiHits = 0;
 
