@@ -14,12 +14,14 @@ import { stripVTControlCharacters } from 'node:util';
 import { applyOfflineVerifyFlag } from '../languages/registry.js';
 import type {
   CompilationUnitSpec,
+  GateFinding,
   GateResult,
   ObligationRecord,
 } from '../spec/contracts.js';
 import {
   GateRunner,
   bindGate,
+  buildDiagnosticPack,
   createCommandGate,
   type BoundGateStep,
   type DiagnosticPack,
@@ -141,6 +143,7 @@ export interface Stage4WaveClusterOutcome {
   readonly costUsd?: number;
   readonly conflictedPaths?: readonly string[];
   readonly failedGates?: readonly string[];
+  readonly lintRescued?: boolean;
   readonly summary?: string;
   readonly error?: string;
 }
@@ -160,6 +163,7 @@ export interface Stage4ParallelWaveInput {
   readonly failureSummaryPath: string;
   readonly failureManifestPath: string;
   readonly stage4CacheKey: string;
+  readonly openAuditDebt?: readonly ObligationRecord[];
   readonly openAuditDebtSection?: string;
   readonly parentSpanId?: string;
 }
@@ -1003,16 +1007,349 @@ function summarizeWorkerText(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+const MAX_CLUSTER_AUDIT_DEBT_ITEMS = 25;
+const MAX_CLUSTER_AUDIT_DEBT_CHARS = 4_000;
+
+export interface ClusterPathBoundaries {
+  readonly ownedPaths: readonly string[];
+  readonly siblingOwnedPaths: readonly string[];
+}
+
+function normalizeUnitTargetPath(targetPath: string): string | undefined {
+  const norm = posix
+    .normalize(targetPath.replaceAll('\\', '/').replace(/^\.\//, ''))
+    .replace(/\/+$/, '');
+  if (!norm || norm === '.' || norm === '..') return undefined;
+  return norm;
+}
+
+function isPathUnderPrefix(filePath: string, prefix: string): boolean {
+  const norm = filePath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  return norm === prefix || norm.startsWith(`${prefix}/`);
+}
+
+function pathsOverlapHierarchy(a: string, b: string): boolean {
+  return isPathUnderPrefix(a, b) || isPathUnderPrefix(b, a);
+}
+
+/**
+ * Compute per-cluster owned target paths and exclusively sibling-owned target
+ * paths from `CompilationUnitSpec.targetPath` so parallel wave workers know
+ * their boundaries and merge guards can reject cross-cluster edits.
+ */
+export function resolveClusterPathBoundaries(
+  clusters: readonly Stage4FailureCluster[],
+  units?: readonly CompilationUnitSpec[],
+): ReadonlyMap<number, ClusterPathBoundaries> {
+  const unitPathById = new Map<string, string>();
+  for (const unit of units ?? []) {
+    const norm = normalizeUnitTargetPath(unit.targetPath);
+    if (norm) unitPathById.set(unit.id, norm);
+  }
+
+  const ownedByCluster = new Map<number, string[]>();
+  for (const cluster of clusters) {
+    const owned = new Set<string>();
+    for (const unitId of cluster.targetUnits) {
+      const p = unitPathById.get(unitId);
+      if (p) owned.add(p);
+    }
+    ownedByCluster.set(cluster.clusterIndex, [...owned].sort());
+  }
+
+  const result = new Map<number, ClusterPathBoundaries>();
+  for (const cluster of clusters) {
+    const ownedPaths = ownedByCluster.get(cluster.clusterIndex) ?? [];
+    const siblingPaths = new Set<string>();
+    for (const other of clusters) {
+      if (other.clusterIndex === cluster.clusterIndex) continue;
+      for (const otherPath of ownedByCluster.get(other.clusterIndex) ?? []) {
+        if (!ownedPaths.some((own) => pathsOverlapHierarchy(own, otherPath))) {
+          siblingPaths.add(otherPath);
+        }
+      }
+    }
+    result.set(cluster.clusterIndex, {
+      ownedPaths,
+      siblingOwnedPaths: [...siblingPaths].sort(),
+    });
+  }
+  return result;
+}
+
+function findSiblingOwnedViolations(
+  changedPaths: readonly string[],
+  siblingOwnedPaths: readonly string[],
+): string[] {
+  if (siblingOwnedPaths.length === 0) return [];
+  return changedPaths
+    .filter((p) => siblingOwnedPaths.some((sib) => isPathUnderPrefix(p, sib)))
+    .sort();
+}
+
+/**
+ * Narrow `DiagnosticPack.findings` to findings matching a specific wave
+ * cluster's owned paths or item subjects, falling back to the full list when
+ * findings are only coarse aggregate summaries (e.g. a single oracle failure).
+ */
+export function filterFindingsForCluster(
+  findings: readonly GateFinding[],
+  cluster: Stage4FailureCluster,
+  ownedPaths: readonly string[],
+): readonly GateFinding[] {
+  if (findings.length <= 1) return findings;
+  const subjectSet = new Set(cluster.items.map((item) => item.subject));
+  const matched = findings.filter((f) => {
+    if (subjectSet.has(f.id)) return true;
+    if (f.filePath) {
+      const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+      if (subjectSet.has(normFile) || subjectSet.has(f.filePath)) return true;
+      if (f.line !== undefined && subjectSet.has(`${normFile}:${f.line}`)) return true;
+      if (ownedPaths.some((own) => isPathUnderPrefix(normFile, own))) return true;
+    }
+    return cluster.items.some(
+      (item) =>
+        item.rawLine.includes(f.id)
+        || (f.message.length > 0 && (item.reason === f.message || item.rawLine.includes(f.message))),
+    );
+  });
+  return matched.length > 0 ? matched : findings;
+}
+
+function formatClusterAuditDebtSection(
+  cluster: Stage4FailureCluster,
+  openAuditDebt?: readonly ObligationRecord[],
+): string | undefined {
+  if (!openAuditDebt || openAuditDebt.length === 0 || cluster.targetUnits.length === 0) {
+    return undefined;
+  }
+  const unitSet = new Set(cluster.targetUnits);
+  const relevant = openAuditDebt
+    .filter((ob) => ob.unitId !== undefined && unitSet.has(ob.unitId))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (relevant.length === 0) return undefined;
+
+  const lines: string[] = [];
+  let chars = 0;
+  let included = 0;
+  for (const ob of relevant) {
+    const line = `- \`${ob.id}\` (${ob.unitId}): ${ob.subject}`;
+    if (
+      included >= MAX_CLUSTER_AUDIT_DEBT_ITEMS
+      || chars + line.length + 1 > MAX_CLUSTER_AUDIT_DEBT_CHARS
+    ) {
+      lines.push(`... (${relevant.length - included} additional item(s) omitted)`);
+      break;
+    }
+    lines.push(line);
+    chars += line.length + 1;
+    included += 1;
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Returns true iff a failed oracle gate failed strictly due to wall-clock
+ * timeout(s) with zero deterministic assertion/parity mismatches, making a
+ * single bounded host-contention retry worthwhile.
+ */
+export function isPureTimeoutOracleFailure(gate: GateResult): boolean {
+  if (gate.passed) return false;
+  if (gate.evidence?.['timedOut'] === true) return true;
+  const items = extractStage4FailureItems([gate]);
+  if (items.length > 0) {
+    return items.every(
+      (item) =>
+        item.specificReason !== undefined
+        && normalizeFailureReason(item.specificReason) === 'timed out',
+    );
+  }
+  if (gate.findings.length > 0) {
+    return gate.findings.every((f) => /\btimed?\s*out\b/i.test(f.message));
+  }
+  return false;
+}
+
+function isLintOnlyGateFailure(results: readonly GateResult[]): boolean {
+  const failed = results.filter((r) => !r.passed);
+  return (
+    failed.length > 0
+    && failed.every((r) => r.evidence?.['gateKind'] === 'lint' || /-lint$/.test(r.gateName))
+  );
+}
+
+interface LintRescueOutcome {
+  readonly rescued: boolean;
+  readonly treeOid?: string;
+  readonly results?: readonly GateResult[];
+  readonly durationMs?: number;
+  readonly costUsd?: number;
+}
+
+async function tryRescueLintOnlyRegression(params: {
+  readonly ctx: PipelineContext;
+  readonly generation: number;
+  readonly attempt: number;
+  readonly cluster: Stage4FailureCluster;
+  readonly boundaries: ClusterPathBoundaries;
+  readonly promotedModifiedPaths: ReadonlySet<string>;
+  readonly candidateAuthoredPaths: readonly string[];
+  readonly checkLease: WorktreeLease;
+  readonly mergedTree: string;
+  readonly proposedTreeOid: string;
+  readonly failedLintResults: readonly GateResult[];
+}): Promise<LintRescueOutcome> {
+  const {
+    ctx,
+    generation,
+    attempt,
+    cluster,
+    boundaries,
+    promotedModifiedPaths,
+    candidateAuthoredPaths,
+    checkLease,
+    mergedTree,
+    proposedTreeOid,
+    failedLintResults,
+  } = params;
+
+  const lintPack = buildDiagnosticPack(failedLintResults);
+  const rawLintOutput = failedLintResults
+    .flatMap((g) => extractGateRawStreams(g))
+    .map((s) => [s.stderr, s.stdout].filter(Boolean).join('\n'))
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 12_000);
+
+  const contractLines = [
+    `Your parallel wave patch for cluster \`${cluster.label}\` passed build, but failed workspace lint.`,
+    'Apply ONLY minimal lint/warning fixes so the workspace passes lint cleanly without reverting behavioral fixes or weakening assertions.',
+    '**Do NOT emit `apiChangeRequest`.**',
+    ...(candidateAuthoredPaths.length > 0
+      ? [`Focus edits on this candidate's modified files: ${candidateAuthoredPaths.slice(0, 20).map((p) => `\`${p}\``).join(', ')}`]
+      : []),
+    ...(boundaries.siblingOwnedPaths.length > 0
+      ? [`**DO NOT EDIT sibling-owned paths:** ${boundaries.siblingOwnedPaths.map((p) => `\`${p}\``).join(', ')}`]
+      : []),
+    ...(ctx.spec.target.commands.lint
+      ? [`Verify with \`${ctx.spec.target.commands.lint}\` before finishing.`]
+      : []),
+  ];
+
+  const prompt = await ctx.promptAssembler.assemble({
+    role: 'resolver',
+    taskContext: {
+      extraSections: {
+        'Stage 4 Wave Lint-Fix Rescue': contractLines.join('\n'),
+      },
+    },
+    diagnosticPack: {
+      attempt: 1,
+      reason: `Stage 4 wave round ${attempt} cluster ${cluster.label} failed lint-only merge gate`,
+      commandOutput: rawLintOutput || lintPack.commandOutput || lintPack.summary,
+      findings: lintPack.findings.map((f) => ({
+        id: f.id,
+        severity: f.severity,
+        category: f.category,
+        message: f.message,
+        ...(f.filePath ? { filePath: f.filePath } : {}),
+        ...(f.line !== undefined ? { line: f.line } : {}),
+        ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
+      })),
+    },
+  });
+
+  const resolved = await ctx.launcher.launch({
+    role: 'resolver',
+    stage: 'stage4',
+    generation,
+    prompt,
+    cwd: checkLease.path,
+    writableDirs: [checkLease.path, ...(checkLease.cacheDir ? [checkLease.cacheDir] : [])],
+    readOnlyDirs: [ctx.spec.source.path],
+    attempt: 1,
+    retryKind: 'localized-fix',
+    mcpServers: ctx.getMcpServers(),
+    signal: ctx.signal,
+    extraEnv: checkLease.env,
+  });
+
+  if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+    throw new Error('Stage 4 parallel wave cancelled');
+  }
+  const canPreservePartial =
+    !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
+  if (!resolved.ok && !canPreservePartial) {
+    return {
+      rescued: false,
+      durationMs: resolved.invocation.durationMs,
+      costUsd: resolved.invocation.costUsd,
+    };
+  }
+
+  await restoreAutoGeneratedLockfiles(ctx, proposedTreeOid, checkLease.path);
+  const rescuedTreeOid = await ctx.gitRepo.writeTreeFromDir(checkLease.path, ctx.excludeMatcher);
+  if (rescuedTreeOid === mergedTree || rescuedTreeOid === proposedTreeOid) {
+    return {
+      rescued: false,
+      durationMs: resolved.invocation.durationMs,
+      costUsd: resolved.invocation.costUsd,
+    };
+  }
+
+  const deltaPaths = (await ctx.gitRepo.diffTrees(mergedTree, rescuedTreeOid)).map((d) => d.path);
+  const boundaryViolations = findSiblingOwnedViolations(deltaPaths, boundaries.siblingOwnedPaths);
+  const overlapViolations = deltaPaths.filter((p) => promotedModifiedPaths.has(p));
+  if (boundaryViolations.length > 0 || overlapViolations.length > 0) {
+    ctx.logger.warn(
+      `Stage 4 wave round ${attempt} cluster ${cluster.label} lint-fix rescue strayed outside cluster boundaries; discarding`,
+    );
+    return {
+      rescued: false,
+      durationMs: resolved.invocation.durationMs,
+      costUsd: resolved.invocation.costUsd,
+    };
+  }
+
+  const recheck = await runWarmDeterministicGates(
+    ctx,
+    checkLease,
+    rescuedTreeOid,
+    `wave-r${attempt}-${cluster.clusterId}-lint-rescue`,
+  );
+  if (ctx.signal?.aborted) {
+    throw new Error('Stage 4 parallel wave cancelled');
+  }
+  if (!recheck.passed) {
+    return {
+      rescued: false,
+      results: recheck.results,
+      durationMs: resolved.invocation.durationMs,
+      costUsd: resolved.invocation.costUsd,
+    };
+  }
+
+  return {
+    rescued: true,
+    treeOid: rescuedTreeOid,
+    results: recheck.results,
+    durationMs: resolved.invocation.durationMs,
+    costUsd: resolved.invocation.costUsd,
+  };
+}
+
 /**
  * Execute a Stage 4 parallel convergence wave:
  *   1. Acquire K isolated warm worktrees on `verifiedCommit` (each with its own
  *      private cache dir seeded via CoW so concurrent builds never contend).
- *   2. Launch K full-workspace resolvers concurrently (bounded by AgentLauncher),
- *      each tracked in its own `stage4-wave-worker` child span.
- *   3. Serially 3-way merge non-empty candidates via `gitRepo.mergeTrees`,
- *      verify each merged tree with fast warm deterministic gates (build/lint/test),
- *      promote clean non-regressing candidates onto `integration`, and record
- *      per-cluster outcomes in a `stage4-wave-merge` child span.
+ *   2. Launch K cluster-scoped resolvers concurrently (bounded by AgentLauncher),
+ *      each tracked in its own `stage4-wave-worker` child span with explicit
+ *      cluster path boundaries and cluster-filtered diagnostics.
+ *   3. Pipeline serialized 3-way merges in deterministic cluster-priority order
+ *      as prefix workers complete, enforcing sibling-unit and cross-candidate
+ *      file-overlap isolation, running fast warm deterministic gates (with
+ *      single-shot lint-only rescue), and promoting clean candidates onto
+ *      `integration`.
  */
 export async function runStage4ParallelWave(
   input: Stage4ParallelWaveInput,
@@ -1023,17 +1360,325 @@ export async function runStage4ParallelWave(
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const totalWorkers = clusters.length;
+  const boundariesByCluster = resolveClusterPathBoundaries(clusters, ctx.frozenPlan?.units);
 
   ctx.logger.info(
     `Stage 4 ${roundLabel}: launching parallel convergence wave with ${totalWorkers} cluster worker(s) [${clusters.map((c) => `${c.label}(${c.items.length})`).join(', ')}]`,
   );
   ctx.progress.notify();
 
-  // 1 & 2. Launch K isolated warm worktree resolvers concurrently
+  // Serialized in-order merge state (drains contiguous completed prefix while stragglers run)
+  let mergedCommit = verifiedCommit;
+  let mergedTree = verifiedTree;
+  let promotedCount = 0;
+  let skippedCount = 0;
+  let noEditCount = 0;
+  let failedCount = 0;
+  let candidateCount = 0;
+  let lastCheckLeasePromoted = false;
+  let checkLease: WorktreeLease | undefined;
+  let mergeSpanId: string | undefined;
+  let mergeError: unknown;
+  let nextMergeIndex = 0;
+  let mergeChain: Promise<void> = Promise.resolve();
+  const completedByIndex = new Map<number, WaveWorkerOutcome>();
+  const outcomeByCluster = new Map<number, Stage4WaveClusterOutcome>();
+  const promotedModifiedPaths = new Set<string>();
+
+  const ensureMergeSpanStarted = (): void => {
+    if (mergeSpanId || !ctx.startSpan) return;
+    mergeSpanId = ctx.startSpan({
+      stage: 4,
+      kind: 'stage4-wave-merge',
+      ...(parentSpanId ? { parentSpanId } : {}),
+      label: 'Serialized 3-way merge & verification',
+      meta: {
+        round: attempt,
+        attempt,
+        sessionAttempt,
+        maxAttempts,
+        clusterCount: totalWorkers,
+      },
+    });
+    ctx.progress.notify();
+  };
+
+  const processCandidate = async (
+    candidate: Extract<WaveWorkerOutcome, { status: 'candidate' }>,
+  ): Promise<void> => {
+    if (mergeError !== undefined) return;
+    if (ctx.signal?.aborted) {
+      throw new Error('Stage 4 parallel wave cancelled');
+    }
+
+    ensureMergeSpanStarted();
+    const boundaries = boundariesByCluster.get(candidate.cluster.clusterIndex) ?? {
+      ownedPaths: [],
+      siblingOwnedPaths: [],
+    };
+    const authoredDiffs = await ctx.gitRepo.diffTrees(verifiedTree, candidate.candidateTreeOid);
+    const authoredPaths = authoredDiffs.map((d) => d.path);
+
+    // Guard A: reject edits into directories owned exclusively by sibling clusters
+    const siblingViolations = findSiblingOwnedViolations(
+      authoredPaths,
+      boundaries.siblingOwnedPaths,
+    );
+    if (siblingViolations.length > 0) {
+      ctx.logger.warn(
+        `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} edited sibling-cluster owned path(s) (${siblingViolations.join(', ')}); deferring cleanly`,
+      );
+      skippedCount += 1;
+      outcomeByCluster.set(candidate.cluster.clusterIndex, {
+        clusterId: candidate.cluster.clusterId,
+        clusterIndex: candidate.cluster.clusterIndex,
+        label: candidate.cluster.label,
+        status: 'conflicted',
+        invocationId: candidate.invocationId,
+        model: candidate.model,
+        durationMs: candidate.durationMs,
+        costUsd: candidate.costUsd,
+        conflictedPaths: siblingViolations,
+        ...(candidate.summary ? { summary: candidate.summary } : {}),
+        error: `Out-of-scope sibling path(s): ${siblingViolations.slice(0, 4).join(', ')}`,
+      });
+      return;
+    }
+
+    // Guard B: reject same-file overlap with an earlier promoted wave candidate even when 3-way merge would succeed textually
+    const overlappingPaths = authoredPaths.filter((p) => promotedModifiedPaths.has(p)).sort();
+    if (overlappingPaths.length > 0) {
+      ctx.logger.warn(
+        `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} overlaps file(s) already modified by an earlier wave candidate (${overlappingPaths.join(', ')}); deferring cleanly`,
+      );
+      skippedCount += 1;
+      outcomeByCluster.set(candidate.cluster.clusterIndex, {
+        clusterId: candidate.cluster.clusterId,
+        clusterIndex: candidate.cluster.clusterIndex,
+        label: candidate.cluster.label,
+        status: 'conflicted',
+        invocationId: candidate.invocationId,
+        model: candidate.model,
+        durationMs: candidate.durationMs,
+        costUsd: candidate.costUsd,
+        conflictedPaths: overlappingPaths,
+        ...(candidate.summary ? { summary: candidate.summary } : {}),
+        error: `Cross-cluster file overlap: ${overlappingPaths.slice(0, 4).join(', ')}`,
+      });
+      return;
+    }
+
+    let proposedTreeOid: string;
+    if (mergedTree === verifiedTree) {
+      proposedTreeOid = candidate.candidateTreeOid;
+    } else {
+      const mergeRes = await ctx.gitRepo.mergeTrees(
+        verifiedTree,
+        mergedTree,
+        candidate.candidateTreeOid,
+      );
+      if (!mergeRes.clean || !mergeRes.treeOid) {
+        const conflictPaths = mergeRes.conflictedPaths;
+        ctx.logger.warn(
+          `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} conflicted during 3-way merge (${conflictPaths.join(', ') || 'unknown paths'}); deferring cleanly`,
+        );
+        skippedCount += 1;
+        outcomeByCluster.set(candidate.cluster.clusterIndex, {
+          clusterId: candidate.cluster.clusterId,
+          clusterIndex: candidate.cluster.clusterIndex,
+          label: candidate.cluster.label,
+          status: 'conflicted',
+          invocationId: candidate.invocationId,
+          model: candidate.model,
+          durationMs: candidate.durationMs,
+          costUsd: candidate.costUsd,
+          ...(conflictPaths.length > 0 ? { conflictedPaths: conflictPaths } : {}),
+          ...(candidate.summary ? { summary: candidate.summary } : {}),
+          error: `3-way merge conflict${conflictPaths.length > 0 ? `: ${conflictPaths.slice(0, 4).join(', ')}` : ''}`,
+        });
+        return;
+      }
+      if (mergeRes.treeOid === mergedTree) {
+        noEditCount += 1;
+        outcomeByCluster.set(candidate.cluster.clusterIndex, {
+          clusterId: candidate.cluster.clusterId,
+          clusterIndex: candidate.cluster.clusterIndex,
+          label: candidate.cluster.label,
+          status: 'no-edits',
+          invocationId: candidate.invocationId,
+          model: candidate.model,
+          durationMs: candidate.durationMs,
+          costUsd: candidate.costUsd,
+          ...(candidate.summary ? { summary: candidate.summary } : {}),
+        });
+        return;
+      }
+      proposedTreeOid = mergeRes.treeOid;
+    }
+
+    if (!checkLease) {
+      checkLease = await ctx.worktreePool.acquire(verifiedCommit, {
+        leaseId: `stage4-wave-check-r${attempt}-${randomUUID().slice(0, 6)}`,
+        ...(ctx.languagePack.cacheSeed
+          ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: input.stage4CacheKey }
+          : {}),
+      });
+    }
+
+    await ctx.gitRepo.materializeTreeToDir(proposedTreeOid, checkLease.path);
+    lastCheckLeasePromoted = false;
+    let detCheck = await runWarmDeterministicGates(
+      ctx,
+      checkLease,
+      proposedTreeOid,
+      `wave-r${attempt}-${candidate.cluster.clusterId}`,
+    );
+    if (ctx.signal?.aborted) {
+      throw new Error('Stage 4 parallel wave cancelled');
+    }
+
+    let finalTreeOid = proposedTreeOid;
+    let lintRescued = false;
+    let totalDurationMs = candidate.durationMs;
+    let totalCostUsd = candidate.costUsd;
+
+    if (!detCheck.passed && isLintOnlyGateFailure(detCheck.results)) {
+      ctx.logger.info(
+        `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} failed only lint; attempting bounded lint-fix rescue`,
+      );
+      const rescue = await tryRescueLintOnlyRegression({
+        ctx,
+        generation,
+        attempt,
+        cluster: candidate.cluster,
+        boundaries,
+        promotedModifiedPaths,
+        candidateAuthoredPaths: authoredPaths,
+        checkLease,
+        mergedTree,
+        proposedTreeOid,
+        failedLintResults: detCheck.results.filter((r) => !r.passed),
+      });
+      totalDurationMs += rescue.durationMs ?? 0;
+      totalCostUsd += rescue.costUsd ?? 0;
+      if (rescue.rescued && rescue.treeOid && rescue.results) {
+        finalTreeOid = rescue.treeOid;
+        detCheck = { passed: true, results: rescue.results };
+        lintRescued = true;
+        ctx.logger.info(
+          `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} lint-fix rescue succeeded`,
+        );
+      } else if (rescue.results) {
+        detCheck = { passed: false, results: rescue.results };
+      }
+    }
+
+    if (!detCheck.passed) {
+      const failedGates = detCheck.results
+        .filter((r) => !r.passed)
+        .map((r) => r.gateName);
+      const failedNames = failedGates.join(', ');
+      ctx.logger.warn(
+        `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} regressed deterministic gate(s) [${failedNames}]; discarding candidate cleanly`,
+      );
+      skippedCount += 1;
+      outcomeByCluster.set(candidate.cluster.clusterIndex, {
+        clusterId: candidate.cluster.clusterId,
+        clusterIndex: candidate.cluster.clusterIndex,
+        label: candidate.cluster.label,
+        status: 'regressed',
+        invocationId: candidate.invocationId,
+        model: candidate.model,
+        durationMs: totalDurationMs,
+        costUsd: totalCostUsd,
+        ...(failedGates.length > 0 ? { failedGates } : {}),
+        ...(candidate.summary ? { summary: candidate.summary } : {}),
+        error: `Regressed gate(s): ${failedNames || 'verification failed'}`,
+      });
+      return;
+    }
+
+    const diffs = await ctx.gitRepo.diffTrees(mergedTree, finalTreeOid);
+    const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+      generation,
+      planHash: runPlanHash,
+      kind: 'repair',
+      expectedParentCommit: mergedCommit,
+      resultTreeOid: finalTreeOid,
+      authoredDelta: {
+        added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
+        modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+        deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
+      },
+      subject: `aamf: stage4 wave round ${attempt} cluster ${candidate.cluster.label}`,
+    });
+    mergedCommit = promoted.commitOid;
+    mergedTree = promoted.treeOid;
+    promotedCount += 1;
+    for (const d of diffs) promotedModifiedPaths.add(d.path);
+    outcomeByCluster.set(candidate.cluster.clusterIndex, {
+      clusterId: candidate.cluster.clusterId,
+      clusterIndex: candidate.cluster.clusterIndex,
+      label: candidate.cluster.label,
+      status: 'merged',
+      invocationId: candidate.invocationId,
+      model: candidate.model,
+      durationMs: totalDurationMs,
+      costUsd: totalCostUsd,
+      ...(lintRescued ? { lintRescued: true } : {}),
+      ...(candidate.summary ? { summary: candidate.summary } : {}),
+    });
+    const buildGate = detCheck.results.find((r) => r.evidence?.['gateKind'] === 'build');
+    lastCheckLeasePromoted = !buildGate || buildGate.passed;
+  };
+
+  const drainReadyOutcomes = (): void => {
+    while (completedByIndex.has(nextMergeIndex)) {
+      const idx = nextMergeIndex;
+      nextMergeIndex += 1;
+      const wo = completedByIndex.get(idx)!;
+      if (wo.status === 'candidate') {
+        candidateCount += 1;
+        mergeChain = mergeChain
+          .then(() => processCandidate(wo))
+          .catch((err) => {
+            if (mergeError === undefined) mergeError = err;
+          });
+      } else if (wo.status === 'no-edits') {
+        noEditCount += 1;
+        outcomeByCluster.set(wo.cluster.clusterIndex, {
+          clusterId: wo.cluster.clusterId,
+          clusterIndex: wo.cluster.clusterIndex,
+          label: wo.cluster.label,
+          status: 'no-edits',
+          invocationId: wo.invocationId,
+          model: wo.model,
+          durationMs: wo.durationMs,
+          costUsd: wo.costUsd,
+          ...(wo.summary ? { summary: wo.summary } : {}),
+        });
+      } else if (wo.status === 'failed') {
+        failedCount += 1;
+        outcomeByCluster.set(wo.cluster.clusterIndex, {
+          clusterId: wo.cluster.clusterId,
+          clusterIndex: wo.cluster.clusterIndex,
+          label: wo.cluster.label,
+          status: 'failed',
+          invocationId: wo.invocationId,
+          model: wo.model,
+          durationMs: wo.durationMs,
+          costUsd: wo.costUsd,
+          error: boundLine(wo.error),
+        });
+      }
+    }
+  };
+
+  // 1 & 2. Launch K isolated warm worktree resolvers concurrently and pipeline merges
   const settledOutcomes = await Promise.allSettled(
     clusters.map(async (cluster, idx): Promise<WaveWorkerOutcome> => {
       try {
-        return await runSpanWithMeta(
+        const outcome = await runSpanWithMeta(
           ctx,
           {
             stage: 4,
@@ -1063,15 +1708,43 @@ export async function runStage4ParallelWave(
             });
 
             try {
+              const boundaries = boundariesByCluster.get(cluster.clusterIndex) ?? {
+                ownedPaths: [],
+                siblingOwnedPaths: [],
+              };
+              const clusterFindings = filterFindingsForCluster(
+                input.pack.findings,
+                cluster,
+                boundaries.ownedPaths,
+              );
+              const clusterDebtSection =
+                input.openAuditDebt !== undefined
+                  ? formatClusterAuditDebtSection(cluster, input.openAuditDebt)
+                  : input.openAuditDebtSection;
+
+              const contractLines = [
+                '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!**',
+                ...(boundaries.ownedPaths.length > 0
+                  ? [`Primary owned path(s) for this cluster: ${boundaries.ownedPaths.map((p) => `\`${p}\``).join(', ')}.`]
+                  : ['Stay strictly within your assigned subsystem files.']),
+                ...(boundaries.siblingOwnedPaths.length > 0
+                  ? [
+                      `**Sibling-cluster owned path(s) — DO NOT EDIT:** ${boundaries.siblingOwnedPaths.map((p) => `\`${p}\``).join(', ')}. Edits to sibling-owned paths or files also modified by sibling workers will be rejected during merge; if a fix genuinely requires cross-cluster edits, leave that finding in \`unresolvedFindingIds\` for a serial follow-up round.`,
+                    ]
+                  : []),
+                'Run fast targeted repro commands (single test / filtered case) while iterating.',
+                ...(ctx.spec.target.commands.lint
+                  ? [
+                      `Before finishing, you MUST run workspace lint (\`${ctx.spec.target.commands.lint}\`) and ensure build/lint/tests pass cleanly so your patch is not rejected during merge.`,
+                    ]
+                  : []),
+              ];
+
               const extraSections: Record<string, string> = {
-                'Stage 4 Full-Workspace Repair Contract': [
-                  'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
-                  '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
-                  'Run fast targeted repro commands (single test / filtered case) while iterating before running full workspace tests.',
-                ].join('\n'),
+                'Stage 4 Parallel Wave Repair Contract': contractLines.join('\n'),
                 'Stage 4 Parallel Wave Assignment': [
                   `You are worker ${idx + 1}/${totalWorkers} in a parallel Stage 4 convergence wave.`,
-                  'Focus strictly on fixing your assigned failure cluster; minimize edits outside your cluster\'s primary subsystem so your patch merges cleanly with sibling workers via 3-way Git merge.',
+                  'Focus strictly on fixing your assigned failure cluster; do not modify sibling-owned crates or unrelated files so your patch merges cleanly via 3-way Git merge.',
                   'Do NOT emit `apiChangeRequest`.',
                   '',
                   cluster.summary,
@@ -1082,8 +1755,8 @@ export async function runStage4ParallelWave(
                 ].join('\n'),
               };
 
-              if (input.openAuditDebtSection) {
-                extraSections['Open Audit-Debt Obligations'] = input.openAuditDebtSection;
+              if (clusterDebtSection) {
+                extraSections['Open Audit-Debt Obligations'] = clusterDebtSection;
               }
 
               const prompt = await ctx.promptAssembler.assemble({
@@ -1093,7 +1766,7 @@ export async function runStage4ParallelWave(
                   attempt,
                   reason: `Stage 4 parallel wave worker ${idx + 1}/${totalWorkers} (cluster ${cluster.label}, ${roundLabel})`,
                   commandOutput: input.pack.commandOutput ?? input.pack.summary,
-                  findings: input.pack.findings.map((f) => ({
+                  findings: clusterFindings.map((f) => ({
                     id: f.id,
                     severity: f.severity,
                     category: f.category,
@@ -1208,254 +1881,85 @@ export async function runStage4ParallelWave(
             }
           },
         );
+        completedByIndex.set(cluster.clusterIndex, outcome);
+        drainReadyOutcomes();
+        return outcome;
       } finally {
         ctx.progress.notify();
       }
     }),
   );
 
+  // Wait for any in-flight pipelined merges before finalizing leases and spans
+  await mergeChain;
+
   const firstRejected = settledOutcomes.find(
     (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected',
   );
-  if (firstRejected) {
-    throw firstRejected.reason;
-  }
+  const workerOutcomes: WaveWorkerOutcome[] = firstRejected
+    ? []
+    : settledOutcomes.map((outcome) => (outcome as PromiseFulfilledResult<WaveWorkerOutcome>).value);
+  const cancelled = workerOutcomes.find((o) => o.status === 'cancelled');
 
-  const workerOutcomes: WaveWorkerOutcome[] = settledOutcomes.map(
-    (outcome) => (outcome as PromiseFulfilledResult<WaveWorkerOutcome>).value,
+  const finalError =
+    firstRejected?.reason
+    ?? (cancelled
+      ? new Error(`Stage 4 parallel wave cancelled on attempt ${attempt}: ${cancelled.error}`)
+      : undefined)
+    ?? mergeError
+    ?? (ctx.signal?.aborted ? new Error('Stage 4 parallel wave cancelled') : undefined);
+
+  const orderedOutcomes = [...outcomeByCluster.values()].sort(
+    (a, b) => a.clusterIndex - b.clusterIndex,
   );
 
-  const cancelled = workerOutcomes.find((o) => o.status === 'cancelled');
-  if (cancelled) {
-    throw new Error(`Stage 4 parallel wave cancelled on attempt ${attempt}: ${cancelled.error}`);
-  }
-
-  const candidates = workerOutcomes
-    .filter((o): o is Extract<WaveWorkerOutcome, { status: 'candidate' }> => o.status === 'candidate')
-    .sort((a, b) => a.cluster.clusterIndex - b.cluster.clusterIndex);
-  let noEditCount = workerOutcomes.filter((o) => o.status === 'no-edits').length;
-  const failedCount = workerOutcomes.filter((o) => o.status === 'failed').length;
-
-  // 3. Serialized 3-way merge & fast warm deterministic regression gate
-  let mergedCommit = verifiedCommit;
-  let mergedTree = verifiedTree;
-  let promotedCount = 0;
-  let skippedCount = 0;
-
-  if (ctx.signal?.aborted) {
-    throw new Error('Stage 4 parallel wave cancelled');
-  }
-
-  const outcomeByCluster = new Map<number, Stage4WaveClusterOutcome>();
-  for (const wo of workerOutcomes) {
-    if (wo.status === 'no-edits') {
-      outcomeByCluster.set(wo.cluster.clusterIndex, {
-        clusterId: wo.cluster.clusterId,
-        clusterIndex: wo.cluster.clusterIndex,
-        label: wo.cluster.label,
-        status: 'no-edits',
-        invocationId: wo.invocationId,
-        model: wo.model,
-        durationMs: wo.durationMs,
-        costUsd: wo.costUsd,
-        ...(wo.summary ? { summary: wo.summary } : {}),
-      });
-    } else if (wo.status === 'failed') {
-      outcomeByCluster.set(wo.cluster.clusterIndex, {
-        clusterId: wo.cluster.clusterId,
-        clusterIndex: wo.cluster.clusterIndex,
-        label: wo.cluster.label,
-        status: 'failed',
-        invocationId: wo.invocationId,
-        model: wo.model,
-        durationMs: wo.durationMs,
-        costUsd: wo.costUsd,
-        error: boundLine(wo.error),
-      });
+  try {
+    if (!finalError && lastCheckLeasePromoted && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
+      await ctx.worktreePool
+        .promoteSeed(checkLease.cacheDir, input.stage4CacheKey, ctx.languagePack.cacheSeed)
+        .catch(() => undefined);
     }
-  }
-
-  const outcomes = await runSpanWithMeta(
-    ctx,
-    {
-      stage: 4,
-      kind: 'stage4-wave-merge',
-      ...(parentSpanId ? { parentSpanId } : {}),
-      label: 'Serialized 3-way merge & verification',
-      meta: {
-        round: attempt,
-        attempt,
-        sessionAttempt,
-        maxAttempts,
-        candidateCount: candidates.length,
-        clusterCount: totalWorkers,
-      },
-    },
-    async (_mergeSpanId, setMergeSpanResult): Promise<readonly Stage4WaveClusterOutcome[]> => {
-      ctx.progress.notify();
-
-      if (candidates.length > 0) {
-        const checkLease = await ctx.worktreePool.acquire(verifiedCommit, {
-          leaseId: `stage4-wave-check-r${attempt}-${randomUUID().slice(0, 6)}`,
-          ...(ctx.languagePack.cacheSeed
-            ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: input.stage4CacheKey }
-            : {}),
-        });
-
-        try {
-          let lastCheckLeasePromoted = false;
-          for (const candidate of candidates) {
-            if (ctx.signal?.aborted) {
-              throw new Error('Stage 4 parallel wave cancelled');
-            }
-
-            let proposedTreeOid: string;
-            if (mergedTree === verifiedTree) {
-              proposedTreeOid = candidate.candidateTreeOid;
-            } else {
-              const mergeRes = await ctx.gitRepo.mergeTrees(
-                verifiedTree,
-                mergedTree,
-                candidate.candidateTreeOid,
-              );
-              if (!mergeRes.clean || !mergeRes.treeOid) {
-                const conflictPaths = mergeRes.conflictedPaths;
-                ctx.logger.warn(
-                  `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} conflicted during 3-way merge (${conflictPaths.join(', ') || 'unknown paths'}); deferring cleanly`,
-                );
-                skippedCount += 1;
-                outcomeByCluster.set(candidate.cluster.clusterIndex, {
-                  clusterId: candidate.cluster.clusterId,
-                  clusterIndex: candidate.cluster.clusterIndex,
-                  label: candidate.cluster.label,
-                  status: 'conflicted',
-                  invocationId: candidate.invocationId,
-                  model: candidate.model,
-                  durationMs: candidate.durationMs,
-                  costUsd: candidate.costUsd,
-                  ...(conflictPaths.length > 0 ? { conflictedPaths: conflictPaths } : {}),
-                  ...(candidate.summary ? { summary: candidate.summary } : {}),
-                  error: `3-way merge conflict${conflictPaths.length > 0 ? `: ${conflictPaths.slice(0, 4).join(', ')}` : ''}`,
-                });
-                continue;
-              }
-              if (mergeRes.treeOid === mergedTree) {
-                noEditCount += 1;
-                outcomeByCluster.set(candidate.cluster.clusterIndex, {
-                  clusterId: candidate.cluster.clusterId,
-                  clusterIndex: candidate.cluster.clusterIndex,
-                  label: candidate.cluster.label,
-                  status: 'no-edits',
-                  invocationId: candidate.invocationId,
-                  model: candidate.model,
-                  durationMs: candidate.durationMs,
-                  costUsd: candidate.costUsd,
-                  ...(candidate.summary ? { summary: candidate.summary } : {}),
-                });
-                continue;
-              }
-              proposedTreeOid = mergeRes.treeOid;
-            }
-
-            await ctx.gitRepo.materializeTreeToDir(proposedTreeOid, checkLease.path);
-            lastCheckLeasePromoted = false;
-            const detCheck = await runWarmDeterministicGates(
-              ctx,
-              checkLease,
-              proposedTreeOid,
-              `wave-r${attempt}-${candidate.cluster.clusterId}`,
-            );
-            if (ctx.signal?.aborted) {
-              throw new Error('Stage 4 parallel wave cancelled');
-            }
-            if (!detCheck.passed) {
-              const failedGates = detCheck.results
-                .filter((r) => !r.passed)
-                .map((r) => r.gateName);
-              const failedNames = failedGates.join(', ');
-              ctx.logger.warn(
-                `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} regressed deterministic gate(s) [${failedNames}]; discarding candidate cleanly`,
-              );
-              skippedCount += 1;
-              outcomeByCluster.set(candidate.cluster.clusterIndex, {
-                clusterId: candidate.cluster.clusterId,
-                clusterIndex: candidate.cluster.clusterIndex,
-                label: candidate.cluster.label,
-                status: 'regressed',
-                invocationId: candidate.invocationId,
-                model: candidate.model,
-                durationMs: candidate.durationMs,
-                costUsd: candidate.costUsd,
-                ...(failedGates.length > 0 ? { failedGates } : {}),
-                ...(candidate.summary ? { summary: candidate.summary } : {}),
-                error: `Regressed gate(s): ${failedNames || 'verification failed'}`,
-              });
-              continue;
-            }
-
-            const diffs = await ctx.gitRepo.diffTrees(mergedTree, proposedTreeOid);
-            const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-              generation,
-              planHash: runPlanHash,
-              kind: 'repair',
-              expectedParentCommit: mergedCommit,
-              resultTreeOid: proposedTreeOid,
-              authoredDelta: {
-                added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-                modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-                deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-              },
-              subject: `aamf: stage4 wave round ${attempt} cluster ${candidate.cluster.label}`,
-            });
-            mergedCommit = promoted.commitOid;
-            mergedTree = promoted.treeOid;
-            promotedCount += 1;
-            outcomeByCluster.set(candidate.cluster.clusterIndex, {
-              clusterId: candidate.cluster.clusterId,
-              clusterIndex: candidate.cluster.clusterIndex,
-              label: candidate.cluster.label,
-              status: 'merged',
-              invocationId: candidate.invocationId,
-              model: candidate.model,
-              durationMs: candidate.durationMs,
-              costUsd: candidate.costUsd,
-              ...(candidate.summary ? { summary: candidate.summary } : {}),
-            });
-            const buildGate = detCheck.results.find((r) => r.evidence?.['gateKind'] === 'build');
-            lastCheckLeasePromoted = !buildGate || buildGate.passed;
-          }
-
-          if (lastCheckLeasePromoted && checkLease.cacheDir && ctx.languagePack.cacheSeed) {
-            await ctx.worktreePool
-              .promoteSeed(checkLease.cacheDir, input.stage4CacheKey, ctx.languagePack.cacheSeed)
-              .catch(() => undefined);
-          }
-        } finally {
-          await checkLease.release();
-        }
-      }
-
-      const orderedOutcomes = [...outcomeByCluster.values()].sort(
-        (a, b) => a.clusterIndex - b.clusterIndex,
-      );
-      setMergeSpanResult({
-        status: 'ok',
-        meta: {
+  } finally {
+    if (checkLease) {
+      await checkLease.release();
+    }
+    if (!finalError) {
+      ensureMergeSpanStarted();
+    }
+    if (mergeSpanId && ctx.endSpan) {
+      if (finalError) {
+        const isCancelled =
+          Boolean(ctx.signal?.aborted)
+          || (finalError instanceof Error && /\b(?:cancelled|canceled|aborted)\b/i.test(finalError.message));
+        ctx.endSpan(mergeSpanId, isCancelled ? 'cancelled' : 'failed', {
           promotedCount,
           skippedCount,
           noEditCount,
           failedCount,
-          candidateCount: candidates.length,
+          candidateCount,
           outcomes: orderedOutcomes,
-        },
-      });
-      return orderedOutcomes;
-    },
-  );
-  ctx.progress.notify();
+          error: finalError instanceof Error ? finalError.message : String(finalError),
+        });
+      } else {
+        ctx.endSpan(mergeSpanId, 'ok', {
+          promotedCount,
+          skippedCount,
+          noEditCount,
+          failedCount,
+          candidateCount,
+          outcomes: orderedOutcomes,
+        });
+      }
+    }
+    ctx.progress.notify();
+  }
+
+  if (finalError) {
+    throw finalError;
+  }
 
   ctx.logger.info(
-    `Stage 4 ${roundLabel} parallel wave: ${promotedCount}/${candidates.length} cluster(s) merged cleanly (${skippedCount} conflicted/regressed, ${noEditCount} zero-edit, ${failedCount} failed)`,
+    `Stage 4 ${roundLabel} parallel wave: ${promotedCount}/${candidateCount} cluster(s) merged cleanly (${skippedCount} conflicted/regressed, ${noEditCount} zero-edit, ${failedCount} failed)`,
   );
 
   return {
@@ -1465,7 +1969,7 @@ export async function runStage4ParallelWave(
     skippedCount,
     noEditCount,
     failedCount,
-    candidateCount: candidates.length,
-    outcomes,
+    candidateCount,
+    outcomes: orderedOutcomes,
   };
 }

@@ -470,9 +470,10 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
       && !current.gateNames.has(gate.gateName)
       && (withinWindow || isAuditGateName(gate.gateName));
 
-    // Warm-pass followed immediately by mandatory cold certification on the same tree
-    // inside the same round/session replaces the warm gates in place instead of opening
-    // a duplicate round. Any prior failing gate or sessionId change still opens a new round.
+    // Warm-pass (optionally followed by a passing cross-unit audit) followed by
+    // mandatory cold certification on the same tree inside the same round/session
+    // replaces the warm gates in place instead of opening a duplicate round. Any
+    // prior failing gate or sessionId change still opens a new round.
     const canReplaceColdCertGate =
       sameTreeAndScope
       && (current.scopeId === 'verified'
@@ -483,7 +484,7 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
       && current.sessionId === entry.sessionId
       && (current.replacedGateNames !== undefined
         ? !current.replacedGateNames.has(gate.gateName)
-        : current.gates.length > 0 && current.gates.every((g) => g.passed && !isAuditGateName(g.gateName)));
+        : current.gates.length > 0 && current.gates.every((g) => g.passed));
 
     if (canMergeIntoCurrent) {
       current.gates.push(gate);
