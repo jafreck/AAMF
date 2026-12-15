@@ -40,6 +40,7 @@ import {
   buildStage4FailureManifestJson,
   extractGateRawStreams,
   formatStage4FailureSummaryMarkdown,
+  isPureTimeoutOracleFailure,
   normalizeStage4DiagnosticText,
   partitionStage4FailureClusters,
   runStage4ParallelWave,
@@ -302,20 +303,43 @@ async function runFullVerificationImpl(
 
     if (hasOperatorOracle) {
       const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
+      const oracleTimeoutMs = ctx.spec.oracle.timeoutMs ?? ctx.spec.verification.commandTimeoutMs;
       steps.push({
         name: `${scopeLabel}-oracle`,
         tier: 3,
         gateKind: 'oracle',
-        run: () =>
-          ctx.oracleRunner.verifyTarget(lease.path, baselineDir, {
-            treeOid,
-            mode: 'full',
-            sourceRoot: ctx.spec.source.path,
-            requireBaselineManifest: ctx.hasCapturedBaseline ?? false,
-            ...(gateEnv ? { env: gateEnv } : {}),
-            ...(lease.cacheDir ? { writableRoots } : {}),
-            signal: ctx.signal,
-          }),
+        run: async () => {
+          const runOracle = () =>
+            ctx.oracleRunner.verifyTarget(lease.path, baselineDir, {
+              treeOid,
+              mode: 'full',
+              sourceRoot: ctx.spec.source.path,
+              requireBaselineManifest: ctx.hasCapturedBaseline ?? false,
+              ...(gateEnv ? { env: gateEnv } : {}),
+              ...(lease.cacheDir ? { writableRoots } : {}),
+              signal: ctx.signal,
+            });
+          const first = await runOracle();
+          if (
+            !first.passed
+            && !ctx.signal?.aborted
+            && isPureTimeoutOracleFailure(first)
+            && first.durationMs < oracleTimeoutMs * 0.5
+          ) {
+            ctx.logger.warn(
+              `Stage 4 oracle (${scopeLabel}) failed solely due to wall-clock timeout(s); retrying once to rule out transient host contention`,
+            );
+            const retried = await runOracle();
+            return {
+              ...retried,
+              evidence: {
+                ...(retried.evidence ?? {}),
+                timeoutRetried: true,
+              },
+            };
+          }
+          return first;
+        },
       });
     } else if (ctx.spec.oracle.synthesize && ctx.synthesizedOracleConfig && ctx.oracleBaselineDir) {
       const synCfg = ctx.synthesizedOracleConfig;
@@ -598,6 +622,9 @@ async function runStage4ConvergenceLoop(
   let activeTree = options.initialTree;
   let verifyOutcome: FullVerifyOutcome | undefined = options.initialVerifyOutcome;
   let lastVerifiedTree: string | undefined = options.initialVerifiedTree;
+  let lastColdCertifiedTree: string | undefined = options.initialVerifyOutcome
+    ? options.initialVerifiedTree
+    : undefined;
   let auditResult: GateResult | undefined;
   let lastAuditedTree: string | undefined;
   const auditState: Stage4CrossUnitAuditState | undefined = includeCrossUnitAudit
@@ -614,6 +641,12 @@ async function runStage4ConvergenceLoop(
   let consecutiveSameFailureWithEdits = 0;
   let previousStallReminder: string | undefined;
   let forceSerialNextRound = false;
+
+  const hasOperatorOracle = Boolean(
+    ctx.spec.oracle.verifyCommand
+    || ctx.spec.oracle.differentialCommand
+    || ctx.spec.oracle.policyCommand,
+  );
 
   try {
     for (let sessionAttempt = 1; sessionAttempt <= maxAttempts; sessionAttempt++) {
@@ -637,6 +670,9 @@ async function runStage4ConvergenceLoop(
             ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
           });
           lastVerifiedTree = activeTree;
+          if (!useWarmVerify && verifyOutcome.passed) {
+            lastColdCertifiedTree = activeTree;
+          }
           auditResult = undefined;
           lastAuditedTree = undefined;
           await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
@@ -644,54 +680,62 @@ async function runStage4ConvergenceLoop(
           if (ctx.signal?.aborted) {
             throw new Error(`Stage 4 verification (${scopeLabel}) cancelled (${roundLabel})`);
           }
-
-          if (verifyOutcome.passed && useWarmVerify) {
-            ctx.logger.info(
-              `Stage 4 ${roundLabel} warm verification (${scopeLabel}) passed; running mandatory cold-cache final certification`,
-            );
-            verifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
-              warmCache: false,
-              ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-            });
-            await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-
-            if (ctx.signal?.aborted) {
-              throw new Error(`Stage 4 cold-cache verification (${scopeLabel}) cancelled (${roundLabel})`);
-            }
-
-            if (!verifyOutcome.passed) {
-              ctx.logger.warn(
-                `Stage 4 cold-cache final certification (${scopeLabel}) failed after warm pass (${roundLabel}); continuing convergence loop`,
-              );
-            }
-          }
         }
 
         if (verifyOutcome.passed) {
-          if (!includeCrossUnitAudit) {
-            return 'passed';
-          }
-          if (!auditResult || lastAuditedTree !== activeTree) {
-            evaluatedThisRound = true;
-            auditResult = await runCrossUnitAudit(ctx, activeCommit, activeTree, scopeLabel, {
-              auditState: auditState!,
-              operatorOraclePassed: verifyOutcome.operatorOraclePassed,
-              ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-              attempt: globalRound,
-            });
-            lastAuditedTree = activeTree;
-            await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+          if (includeCrossUnitAudit) {
+            if (!auditResult || lastAuditedTree !== activeTree) {
+              evaluatedThisRound = true;
+              auditResult = await runCrossUnitAudit(ctx, activeCommit, activeTree, scopeLabel, {
+                auditState: auditState!,
+                operatorOraclePassed: verifyOutcome.operatorOraclePassed,
+                ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+                attempt: globalRound,
+              });
+              lastAuditedTree = activeTree;
+              await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
 
-            if (ctx.signal?.aborted) {
-              throw new Error(`Stage 4 cross-unit audit (${scopeLabel}) cancelled (${roundLabel})`);
+              if (ctx.signal?.aborted) {
+                throw new Error(`Stage 4 cross-unit audit (${scopeLabel}) cancelled (${roundLabel})`);
+              }
+            }
+            if (auditResult.evidence?.['auditorInvocationFailed'] === true) {
+              const auditErrPack = buildDiagnosticPack([auditResult]);
+              throw new Error(`${auditFailurePrefix}: ${auditErrPack.summary}`);
             }
           }
-          if (auditResult.passed) {
-            return 'passed';
-          }
-          if (auditResult.evidence?.['auditorInvocationFailed'] === true) {
-            const auditErrPack = buildDiagnosticPack([auditResult]);
-            throw new Error(`${auditFailurePrefix}: ${auditErrPack.summary}`);
+
+          if (!includeCrossUnitAudit || auditResult?.passed) {
+            // Defer mandatory cold-cache certification until BOTH warm verification
+            // and cross-unit audit pass so intermediate audit rounds avoid wasted cold rebuilds.
+            if (ctx.languagePack.cacheSeed !== undefined && lastColdCertifiedTree !== activeTree) {
+              evaluatedThisRound = true;
+              ctx.logger.info(
+                `Stage 4 ${roundLabel} warm verification (${scopeLabel}) passed; running mandatory cold-cache final certification`,
+              );
+              verifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
+                warmCache: false,
+                ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+              });
+              await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+
+              if (ctx.signal?.aborted) {
+                throw new Error(`Stage 4 cold-cache verification (${scopeLabel}) cancelled (${roundLabel})`);
+              }
+
+              if (verifyOutcome.passed) {
+                lastColdCertifiedTree = activeTree;
+                return 'passed';
+              }
+
+              auditResult = undefined;
+              lastAuditedTree = undefined;
+              ctx.logger.warn(
+                `Stage 4 cold-cache final certification (${scopeLabel}) failed after warm pass (${roundLabel}); continuing convergence loop`,
+              );
+            } else {
+              return 'passed';
+            }
           }
         }
 
@@ -750,6 +794,13 @@ async function runStage4ConvergenceLoop(
         const relevantOpenAuditDebt = verifyOutcome.operatorOraclePassed
           ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:'))
           : allOpenAuditDebt;
+        // Never let non-blocking historical Stage 3 audit-debt inflate parallel wave
+        // clustering while deterministic or operator-oracle gates are failing (when an
+        // operator oracle is configured, non-routed audit-debt is discharged empirically
+        // once the oracle passes).
+        const clusterOpenAuditDebt = hasOperatorOracle
+          ? (isAuditOnlyFailure ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:')) : [])
+          : (isAuditOnlyFailure ? allOpenAuditDebt : []);
         const effectiveWaveWidth = Math.min(
           ctx.spec.verification.stage4ParallelWidth,
           ctx.spec.agents.concurrency,
@@ -759,7 +810,7 @@ async function runStage4ConvergenceLoop(
           results: roundResults,
           maxClusters: effectiveWaveWidth,
           units: ctx.frozenPlan?.units,
-          openAuditDebt: relevantOpenAuditDebt,
+          openAuditDebt: clusterOpenAuditDebt,
         });
 
         await Promise.all([
@@ -834,7 +885,7 @@ async function runStage4ConvergenceLoop(
                 failureSummaryPath,
                 failureManifestPath,
                 stage4CacheKey,
-                ...(openAuditDebtInline ? { openAuditDebtSection: openAuditDebtInline } : {}),
+                openAuditDebt: clusterOpenAuditDebt,
                 ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
               });
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);

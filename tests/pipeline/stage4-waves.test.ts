@@ -35,8 +35,11 @@ import {
   buildStage4FailureManifestJson,
   deriveGenericFamilyStem,
   extractStage4FailureItems,
+  filterFindingsForCluster,
   formatStage4FailureSummaryMarkdown,
+  isPureTimeoutOracleFailure,
   partitionStage4FailureClusters,
+  resolveClusterPathBoundaries,
 } from '../../src/pipeline/index.js';
 import { GitWorkspaceRepo, RunLedger } from '../../src/workspace/index.js';
 import {
@@ -2701,6 +2704,790 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       expect(roundSpans.map((sp) => sp.meta?.['round'])).toEqual([1, 2]);
     } finally {
       ledgerAfter.close();
+    }
+  });
+
+  it('does not inflate Stage 4 parallel wave fanout with historical Stage 3 audit-debt when an operator oracle fails on a single test', async () => {
+    const root = await makeTempDir('audit-debt-no-wave-inflation');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-no-debt-wave',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: {
+        auditMode: 'risk-gated',
+        sampleRate: 0,
+        maxAuditRounds: 1,
+        maxStage4Rounds: 4,
+        stage4ParallelWidth: 3,
+      },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    let stage4WavePrompts = 0;
+    let stage4SerialResolvers = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        // Leave multiple open Stage 3 audit-debt findings across BOTH units
+        if (req.unitId === 'u1' || req.unitId === 'u2') {
+          const u = req.unitId;
+          return {
+            json: {
+              status: 'completed',
+              summary: `contested stage3 debt in ${u}`,
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: [`crates/${u}/src/impl_${u}.rs`], checkedSymbols: [`run_${u}`] },
+              findings: [
+                { id: `parity:${u}:debt-1`, severity: 'major', category: 'parity', message: `${u} edge 1`, filePath: `crates/${u}/src/impl_${u}.rs` },
+                { id: `parity:${u}:debt-2`, severity: 'major', category: 'parity', message: `${u} edge 2`, filePath: `crates/${u}/src/impl_${u}.rs` },
+                { id: `parity:${u}:debt-3`, severity: 'major', category: 'parity', message: `${u} edge 3`, filePath: `crates/${u}/src/impl_${u}.rs` },
+              ],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'stage4 cross-unit audit clean',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: [] },
+            findings: [],
+          },
+        };
+      },
+      resolver: async (req) => {
+        if (req.unitId) {
+          // Stage 3 unit-gate resolver leaves contested debt open
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage3 partial',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [`parity:${req.unitId}:debt-1`, `parity:${req.unitId}:debt-2`, `parity:${req.unitId}:debt-3`],
+              modifiedFiles: [],
+            },
+          };
+        }
+        if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          stage4WavePrompts += 1;
+        } else {
+          stage4SerialResolvers += 1;
+        }
+        await writeTargetFile(
+          req.cwd,
+          'crates/u1/src/impl_u1.rs',
+          '// SINGLE_ORACLE_FIXED\npub fn run_u1() -> i32 { 1 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 1); } }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed single oracle failure',
+            resolvedFindingIds: ['sort3'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        if (!u1.includes('SINGLE_ORACLE_FIXED')) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: '  [TCL FAIL] sort3.test (errors=1/1): ! sort3-1.1 wrong order',
+            durationMs: 1,
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-no-debt-wave',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    // 6 open Stage 3 audit-debt items across u1 & u2 must NOT fan out a parallel wave for 1 oracle failure!
+    expect(stage4WavePrompts).toBe(0);
+    expect(stage4SerialResolvers).toBe(1);
+  });
+
+  it('enforces sibling-unit path isolation, rejects non-conflicting same-file overlaps, and scopes worker prompts to cluster findings', async () => {
+    // Unit-level checks for path boundaries & finding filtering
+    const sampleUnits: CompilationUnitSpec[] = [
+      { id: 'capi', name: 'CAPI', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: ['engine'] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
+    ];
+    const sampleAuditGate: GateResult = {
+      gateName: 'verified-cross-unit-audit',
+      tier: 3,
+      passed: false,
+      treeOid: 'a'.repeat(40),
+      durationMs: 10,
+      findings: [
+        { id: 'f-capi-1', severity: 'critical', category: 'abi', filePath: 'crates/capi/src/a.rs', line: 10, message: 'capi 1' },
+        { id: 'f-capi-2', severity: 'critical', category: 'abi', filePath: 'crates/capi/src/b.rs', line: 20, message: 'capi 2' },
+        { id: 'f-eng-1', severity: 'critical', category: 'wiring', filePath: 'crates/engine/src/x.rs', line: 30, message: 'engine 1' },
+        { id: 'f-eng-2', severity: 'critical', category: 'wiring', filePath: 'crates/engine/src/y.rs', line: 40, message: 'engine 2' },
+      ],
+      evidence: { gateKind: 'semantic-audit' },
+    };
+    const part = partitionStage4FailureClusters({
+      results: [sampleAuditGate],
+      maxClusters: 2,
+      units: sampleUnits,
+    });
+    expect(part.clusters).toHaveLength(2);
+    const bounds = resolveClusterPathBoundaries(part.clusters, sampleUnits);
+    const capiCluster = part.clusters.find((c) => c.targetUnits.includes('capi'))!;
+    const engineCluster = part.clusters.find((c) => c.targetUnits.includes('engine'))!;
+    expect(bounds.get(capiCluster.clusterIndex)).toEqual({
+      ownedPaths: ['crates/capi'],
+      siblingOwnedPaths: ['crates/engine'],
+    });
+    expect(
+      filterFindingsForCluster(sampleAuditGate.findings, capiCluster, ['crates/capi']).map((f) => f.id),
+    ).toEqual(['f-capi-1', 'f-capi-2']);
+    expect(
+      filterFindingsForCluster(sampleAuditGate.findings, engineCluster, ['crates/engine']).map((f) => f.id),
+    ).toEqual(['f-eng-1', 'f-eng-2']);
+
+    // End-to-end wave check:
+    // - Cluster 0 (`u1`): stays inside crates/u1 + edits line 1 of shared file `shared.rs`
+    // - Cluster 1 (`u2`): violates sibling boundary by editing `crates/u1/src/trespass.rs` -> rejected!
+    // - Cluster 2 (`gamma`): edits line 9 (non-conflicting hunk!) of `shared.rs` -> rejected by same-file overlap guard!
+    const root = await makeTempDir('wave-isolation-guards');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+    await writeFile(
+      join(sourceDir, 'shared.txt'),
+      'line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n',
+    );
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-isolation-guards',
+      source: {
+        path: sourceDir,
+        language: 'c',
+        assets: [
+          { path: 'shared.txt', kind: 'asset', role: 'deliverable', targetPath: 'shared.txt' },
+        ],
+      },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 3 },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    let sawSiblingWarningInU2Prompt = false;
+    let sawU1OnlyFindingsInU1Prompt = false;
+    let sawLintCommandInWavePrompt = false;
+
+    const handler = makeStandardAgentHandler(units, {
+      implementer: async (req) => {
+        const unitId = req.unitId ?? 'u1';
+        const targetFile = `crates/${unitId}/src/impl_${unitId}.rs`;
+        await writeTargetFile(
+          req.cwd,
+          targetFile,
+          `// INITIAL_${unitId.toUpperCase()}\npub fn run_${unitId}() -> i32 { 1 }\n`,
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: `Impl ${unitId}`,
+            taskId: req.taskId!,
+            implementedFiles: [targetFile],
+            testFiles: [targetFile],
+            dischargedPlaceholders: [],
+          },
+        };
+      },
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'stage3 ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: [], checkedSymbols: [] },
+              findings: [],
+            },
+          };
+        }
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        const shared = await readFile(join(req.cwd, 'shared.txt'), 'utf-8').catch(() => '');
+        const findings = [];
+        if (!u1.includes('U1_CLEAN')) {
+          findings.push(
+            { id: 'audit:u1:1', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', line: 1, message: 'u1 finding 1' },
+            { id: 'audit:u1:2', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', line: 2, message: 'u1 finding 2' },
+          );
+        }
+        if (!u2.includes('U2_CLEAN')) {
+          findings.push(
+            { id: 'audit:u2:1', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', line: 1, message: 'u2 finding 1' },
+          );
+        }
+        if (!shared.includes('GAMMA_CLEAN')) {
+          findings.push(
+            { id: 'audit:gamma:1', severity: 'critical', category: 'parity', filePath: 'gamma.spec', line: 1, message: 'gamma finding 1' },
+          );
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: findings.length === 0 ? 'clean' : 'findings open',
+            outputFiles: [],
+            passed: findings.length === 0,
+            coverage: { checkedFiles: ['shared.txt'], checkedSymbols: [] },
+            findings,
+          },
+        };
+      },
+      resolver: async (req) => {
+        if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          if (req.prompt.includes('`mock-lint`')) {
+            sawLintCommandInWavePrompt = true;
+          }
+          if (req.prompt.includes('`unit:u1`')) {
+            // Cluster 0 (u1) prompt must contain u1 findings and NOT u2's finding
+            if (req.prompt.includes('u1 finding 1') && !req.prompt.includes('u2 finding 1')) {
+              sawU1OnlyFindingsInU1Prompt = true;
+            }
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// U1_CLEAN\npub fn run_u1() -> i32 { 1 }\n');
+            await writeTargetFile(req.cwd, 'shared.txt', 'LINE1_BY_U1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n');
+          } else if (req.prompt.includes('`unit:u2`')) {
+            if (req.prompt.includes('DO NOT EDIT:** `crates/u1`')) {
+              sawSiblingWarningInU2Prompt = true;
+            }
+            // Deliberately trespass into sibling-owned crates/u1
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_CLEAN\npub fn run_u2() -> i32 { 1 }\n');
+            await writeTargetFile(req.cwd, 'crates/u1/src/trespass.rs', '// BAD_TRESPASS\n');
+          } else {
+            // Gamma edits line 9 of shared.txt (textually non-conflicting with u1's line 1 edit!)
+            await writeTargetFile(req.cwd, 'shared.txt', 'line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nGAMMA_CLEAN\n');
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: 'wave edit',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: [],
+            },
+          };
+        }
+
+        // Round 2 serial follow-up: verify neither trespass nor overlapping edit was promoted!
+        const trespass = await readFile(join(req.cwd, 'crates/u1/src/trespass.rs'), 'utf-8').catch(() => '');
+        const shared = await readFile(join(req.cwd, 'shared.txt'), 'utf-8');
+        expect(trespass).toBe('');
+        expect(shared).toContain('LINE1_BY_U1');
+        expect(shared).not.toContain('GAMMA_CLEAN');
+
+        await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_CLEAN\npub fn run_u2() -> i32 { 1 }\n');
+        await writeTargetFile(req.cwd, 'shared.txt', 'LINE1_BY_U1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nGAMMA_CLEAN\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'fixed remaining serially',
+            resolvedFindingIds: ['audit:u2:1', 'audit:gamma:1'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u2/src/impl_u2.rs', 'shared.txt'],
+          },
+        };
+      },
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-wave-isolation-guards',
+      sandbox: createMockSandbox(handler),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(sawSiblingWarningInU2Prompt).toBe(true);
+    expect(sawU1OnlyFindingsInU1Prompt).toBe(true);
+    expect(sawLintCommandInWavePrompt).toBe(true);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const mergeSpan = ledger.listSpans({ stage: 4 }).find((s) => s.kind === 'stage4-wave-merge');
+      expect(mergeSpan).toBeDefined();
+      const outcomes = mergeSpan!.meta?.['outcomes'] as Array<{ label: string; status: string; error?: string }>;
+      const byLabel = new Map(outcomes.map((o) => [o.label, o]));
+      expect(byLabel.get('u1')?.status).toBe('merged');
+      expect(byLabel.get('u2')?.status).toBe('conflicted');
+      expect(byLabel.get('u2')?.error).toContain('Out-of-scope sibling path');
+      expect(byLabel.get('gamma')?.status).toBe('conflicted');
+      expect(byLabel.get('gamma')?.error).toContain('Cross-cluster file overlap');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('rescues a lint-only wave merge regression via bounded lint-fix instead of discarding the candidate', async () => {
+    const root = await makeTempDir('wave-lint-rescue');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-lint-rescue',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    let lintRescueCalls = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        if (req.prompt.includes('Stage 4 Wave Lint-Fix Rescue')) {
+          lintRescueCalls += 1;
+          expect(req.prompt).toContain('clippy::unused_mut');
+          await writeTargetFile(
+            req.cwd,
+            'crates/u2/src/impl_u2.rs',
+            '// BETA_FIXED LINT_CLEAN\npub fn run_u2() -> i32 { 20 }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Fixed clippy unused_mut warning',
+              resolvedFindingIds: ['lint'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u2/src/impl_u2.rs'],
+            },
+          };
+        }
+        if (req.prompt.includes('`alpha`')) {
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n');
+        } else {
+          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// BETA_FIXED HAS_LINT_WARNING\npub fn run_u2() -> i32 { 20 }\n');
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'wave fix',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: [],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'mock-lint') {
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        if (u2.includes('HAS_LINT_WARNING')) {
+          return { exitCode: 1, stdout: '', stderr: 'error: clippy::unused_mut in crates/u2/src/impl_u2.rs', durationMs: 1, timedOut: false };
+        }
+      }
+      if (req.command === 'verify-oracle') {
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        const missing: string[] = [];
+        if (!u1.includes('ALPHA_FIXED')) {
+          missing.push('  [TCL FAIL] alpha1.test: mismatch 1', '  [TCL FAIL] alpha2.test: mismatch 2');
+        }
+        if (!u2.includes('BETA_FIXED')) {
+          missing.push('  [TCL FAIL] beta1.test: mismatch 1', '  [TCL FAIL] beta2.test: mismatch 2');
+        }
+        if (missing.length > 0) {
+          return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+        }
+        return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-wave-lint-rescue',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(lintRescueCalls).toBe(1);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const mergeSpan = ledger.listSpans({ stage: 4 }).find((s) => s.kind === 'stage4-wave-merge');
+      expect(mergeSpan?.meta?.['promotedCount']).toBe(2);
+      const outcomes = mergeSpan!.meta?.['outcomes'] as Array<{ label: string; status: string; lintRescued?: boolean }>;
+      const betaOutcome = outcomes.find((o) => o.label === 'beta');
+      expect(betaOutcome?.status).toBe('merged');
+      expect(betaOutcome?.lintRescued).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('defers mandatory cold-cache certification until cross-unit audit also passes, avoiding wasted cold rebuilds on intermediate audit rounds', async () => {
+    const root = await makeTempDir('defer-cold-until-audit');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-defer-cold',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 5, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    const oracleWarmFlags: boolean[] = [];
+    let resolverRound = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: { status: 'completed', summary: 'stage3 ok', outputFiles: [], passed: true, coverage: { checkedFiles: [], checkedSymbols: [] }, findings: [] },
+          };
+        }
+        const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const openFindings = [];
+        if (!content.includes('AUDIT_STEP_1')) {
+          openFindings.push({
+            id: 'audit:step1',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/u1/src/impl_u1.rs',
+            message: 'missing step1',
+          });
+        }
+        if (!content.includes('AUDIT_STEP_2')) {
+          openFindings.push({
+            id: 'audit:step2',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/u1/src/impl_u1.rs',
+            message: 'missing step2',
+          });
+        }
+        if (openFindings.length > 0) {
+          return {
+            json: {
+              status: 'completed',
+              summary: `audit missing ${openFindings.map((f) => f.id).join(', ')}`,
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] },
+              findings: openFindings,
+            },
+          };
+        }
+        return {
+          json: { status: 'completed', summary: 'audit clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] }, findings: [] },
+        };
+      },
+      resolver: async (req) => {
+        resolverRound += 1;
+        const tag = resolverRound === 1 ? 'AUDIT_STEP_1' : 'AUDIT_STEP_1 AUDIT_STEP_2';
+        await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ${tag}\npub fn run_u1() -> i32 { 1 }\n`);
+        return {
+          json: { status: 'completed', summary: `applied ${tag}`, resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        oracleWarmFlags.push(Boolean(req.env?.['CARGO_TARGET_DIR']));
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-defer-cold',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    // Round 1: cold (fail audit) -> Round 2: warm (fail audit — NO wasted cold rebuild!) -> Round 3: warm (pass audit) -> mandatory cold certification!
+    expect(oracleWarmFlags).toEqual([false, true, true, false]);
+
+    const s4View = await loadStage4Progress({
+      stateDir,
+      dbPath: join(stateDir, 'run.db'),
+      currentStage: 4,
+      runStatus: 'completed',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: new Date().toISOString() }],
+      maxStage4Rounds: 5,
+    });
+    expect(s4View?.currentRound).toBe(3);
+  });
+
+  it('pipelines in-order wave merges while later straggler workers are still running, and retries transient pure-timeout oracle failures once', async () => {
+    // Unit check for isPureTimeoutOracleFailure
+    const pureTimeoutGate: GateResult = {
+      gateName: 'oracle-verify',
+      tier: 3,
+      passed: false,
+      treeOid: 'a'.repeat(40),
+      durationMs: 42_000,
+      findings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'timeout' }],
+      evidence: { gateKind: 'oracle', stderr: '  [TCL FAIL] sort3.test (errors=1/0): timed out after 40000ms' },
+    };
+    const mixedGate: GateResult = {
+      ...pureTimeoutGate,
+      evidence: {
+        gateKind: 'oracle',
+        stderr: [
+          '  [TCL FAIL] sort3.test (errors=1/0): timed out after 40000ms',
+          '  [TCL FAIL] alter.test (errors=1/2): ! alter-1.1 expected [ok] got [err]',
+        ].join('\n'),
+      },
+    };
+    expect(isPureTimeoutOracleFailure(pureTimeoutGate)).toBe(true);
+    expect(isPureTimeoutOracleFailure(mixedGate)).toBe(false);
+
+    // Part A: Transient pure-timeout oracle failure recovers via single retry with zero resolver calls
+    {
+      const root = await makeTempDir('oracle-timeout-retry');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-timeout-retry',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle', timeoutMs: 300_000 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 3, stage4ParallelWidth: 1 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ];
+
+      let oracleAttempts = 0;
+      let resolverCalls = 0;
+      const handler = makeStandardAgentHandler(units, {
+        resolver: async () => {
+          resolverCalls += 1;
+          return { json: { status: 'completed', summary: 'unexpected', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+        },
+      });
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          oracleAttempts += 1;
+          if (oracleAttempts === 1) {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: '  [TCL FAIL] sort3.test (errors=1/0): timed out after 40000ms',
+              durationMs: 100,
+              timedOut: false,
+            };
+          }
+          return { exitCode: 0, stdout: 'oracle passed on retry\n', stderr: '', durationMs: 100, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-timeout-retry',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+      const res = await runtime.run({ until: 'verified' });
+      expect(res.status).toBe('completed');
+      expect(oracleAttempts).toBe(2);
+      expect(resolverCalls).toBe(0);
+    }
+
+    // Part B: Pipelined merge starts cluster 0 merge verification while cluster 1 worker is still blocked
+    {
+      const root = await makeTempDir('pipelined-wave-merge');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+      await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+      const spec = parseMigrationSpec({
+        projectName: 'stage4-pipelined-merge',
+        source: { path: sourceDir, language: 'c' },
+        target: {
+          outputPath: targetDir,
+          language: 'rust',
+          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
+        agents: { runtime: 'replay', concurrency: 2 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+
+      const units: CompilationUnitSpec[] = [
+        { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+        { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+      ];
+
+      let releaseStraggler!: () => void;
+      const stragglerGate = new Promise<void>((resolve) => {
+        releaseStraggler = resolve;
+      });
+      let cluster0MergeStartedBeforeStragglerFinished = false;
+      let stragglerFinished = false;
+
+      const handler = makeStandardAgentHandler(units, {
+        resolver: async (req) => {
+          if (req.prompt.includes('`alpha`')) {
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n');
+            return { json: { status: 'completed', summary: 'fast cluster 0', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
+          }
+          // Cluster 1 waits until Cluster 0's merge verification has already started!
+          await Promise.race([
+            stragglerGate,
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Pipelined merge deadlocked waiting for straggler')), 5_000),
+            ),
+          ]);
+          stragglerFinished = true;
+          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n');
+          return { json: { status: 'completed', summary: 'slow cluster 1', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u2/src/impl_u2.rs'] } };
+        },
+      });
+
+      const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'mock-build' && req.cwd.includes('stage4-wave-check-')) {
+          if (!stragglerFinished) {
+            cluster0MergeStartedBeforeStragglerFinished = true;
+            releaseStraggler();
+          }
+        }
+        if (req.command === 'verify-oracle') {
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+          const missing: string[] = [];
+          if (!u1.includes('ALPHA_FIXED')) missing.push('  [TCL FAIL] alpha1.test: a1', '  [TCL FAIL] alpha2.test: a2');
+          if (!u2.includes('BETA_FIXED')) missing.push('  [TCL FAIL] beta1.test: b1', '  [TCL FAIL] beta2.test: b2');
+          if (missing.length > 0) return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+          return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      });
+
+      const runtime = new AamfRuntime(spec, {
+        runId: 'run-pipelined-merge',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [
+          { path: 'src/alpha.c', symbolName: 'alpha' },
+          { path: 'src/beta.c', symbolName: 'beta' },
+        ]),
+      });
+
+      const res = await runtime.run({ until: 'verified' });
+      expect(res.status).toBe('completed');
+      expect(cluster0MergeStartedBeforeStragglerFinished).toBe(true);
     }
   });
 });
