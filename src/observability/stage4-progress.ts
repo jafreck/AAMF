@@ -239,6 +239,10 @@ function isAuditGateName(gateName: string): boolean {
   return gateName === 'cross-unit-audit' || gateName.endsWith('-cross-unit-audit');
 }
 
+function isDiffAuditGateName(gateName: string): boolean {
+  return gateName === 'diff-audit' || gateName.endsWith('-diff-audit');
+}
+
 function canonicalGateRank(gateName: string): number {
   if (gateName === 'verified-build' || gateName.endsWith('-build')) return 0;
   if (gateName === 'verified-lint' || gateName.endsWith('-lint')) return 1;
@@ -451,6 +455,7 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
   const rounds: MutableRound[] = [];
 
   for (const entry of entries) {
+    if (isDiffAuditGateName(entry.status.gateName)) continue;
     const gate = entry.status;
     const current = rounds[rounds.length - 1];
     const gateMs = Date.parse(gate.createdAt);

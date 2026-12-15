@@ -25,11 +25,14 @@ import {
   applyStage4ShardCausalFilter,
   buildStage4AuditShardPromptSections,
   buildStage4CrossUnitAuditShards,
+  buildStage4SourceContextSection,
+  countChangedProductionLines,
   createStage4CrossUnitAuditState,
   didChangesInvalidateShard,
   partitionStage4FailureClusters,
   resolveStage4AuditFreezeAfterSweeps,
   runShardedCrossUnitAudit,
+  runStage4DiffAudit,
   type PipelineContext,
 } from '../../src/pipeline/index.js';
 import {
@@ -1786,5 +1789,630 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     // Engine shard failed twice in Round 1 and re-ran cleanly in Round 2 (fail-closed)
     expect(engineAuditLaunches).toBe(3);
     expect(apiAuditLaunches).toBe(2);
+  });
+
+  // ─── 4. Source Grounding & Incremental Diff-Scoped Stage 4 Audit ─────────
+
+  it('buildStage4SourceContextSection resolves sourceFiles + boundaryContracts from targetUnitIds, findings, and changedPaths, caps large lists, and returns undefined when unmatched', () => {
+    expect(buildStage4SourceContextSection({})).toBeUndefined();
+    expect(
+      buildStage4SourceContextSection({ plan: makePlan([]), targetUnitIds: ['core'] }),
+    ).toBeUndefined();
+
+    const manyFiles = Array.from({ length: 25 }, (_, i) => `src/core_${i + 1}.c`);
+    const secondUnitFiles = Array.from({ length: 25 }, (_, i) => `src/sql_${i + 1}.c`);
+    const thirdUnitFiles = Array.from({ length: 5 }, (_, i) => `src/api_${i + 1}.c`);
+    const plan: FrozenPlan = {
+      ...makePlan([
+        { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: manyFiles, dependsOn: [] },
+        { id: 'sql', name: 'SQL', targetPath: 'crates/sql', sourceFiles: secondUnitFiles, dependsOn: ['core'] },
+        { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: thirdUnitFiles, dependsOn: ['sql'] },
+        { id: 'unused', name: 'Unused', targetPath: 'crates/unused', sourceFiles: ['src/unused.c'], dependsOn: [] },
+      ]),
+      boundaryContracts: [
+        ...Array.from({ length: 11 }, (_, i) => ({
+          unitId: 'core',
+          contract: `Core contract #${i + 1}`,
+          ...(i === 0 ? { sharedTypes: ['PageId', 'Txn'] } : {}),
+        })),
+        { unitId: 'unused', contract: 'Must not appear' },
+      ],
+    };
+
+    // Unmatched paths / unit IDs return undefined
+    expect(
+      buildStage4SourceContextSection({
+        plan,
+        targetUnitIds: ['nonexistent'],
+        changedPaths: ['README.md'],
+      }),
+    ).toBeUndefined();
+
+    // Match api via targetUnitIds, core via findings[].filePath, sql via changedPaths
+    const section = buildStage4SourceContextSection({
+      plan,
+      targetUnitIds: ['api'],
+      findings: [
+        {
+          id: 'f1',
+          severity: 'major',
+          category: 'parity',
+          filePath: 'crates/core/src/page.rs',
+          message: 'Page mismatch',
+        },
+      ],
+      changedPaths: ['crates/sql/src/parser.rs:42'],
+    });
+
+    expect(section).toBeDefined();
+    // Units sorted alphabetically: api (5 files), core (20 files shown, +5 more), sql (15 files left in 40 total budget, +10 more)
+    expect(section).toContain('`api` (`crates/api`)');
+    expect(section).toContain('`src/api_1.c`');
+    expect(section).toContain('`core` (`crates/core`)');
+    expect(section).toContain('`src/core_20.c`');
+    expect(section).not.toContain('`src/core_21.c`');
+    expect(section).toContain('... (+5 more; use Lore MCP to inspect)');
+    expect(section).toContain('`sql` (`crates/sql`)');
+    expect(section).toContain('`src/sql_15.c`');
+    expect(section).not.toContain('`src/sql_16.c`');
+    expect(section).toContain('... (+10 more; use Lore MCP to inspect)');
+    expect(section).not.toContain('crates/unused');
+    // Boundary contracts capped at 10 and exclude unmatched units
+    expect(section).toContain('Core contract #1 (shared types: PageId, Txn)');
+    expect(section).toContain('Core contract #10');
+    expect(section).not.toContain('Core contract #11');
+    expect(section).toContain('... (+1 more boundary contract(s))');
+    expect(section).not.toContain('Must not appear');
+    // Grounding rule present
+    expect(section).toContain('mounted read-only');
+  });
+
+  it('countChangedProductionLines counts added/removed production diff lines while excluding test files', () => {
+    const patch = [
+      'diff --git a/crates/core/src/engine.rs b/crates/core/src/engine.rs',
+      '--- a/crates/core/src/engine.rs',
+      '+++ b/crates/core/src/engine.rs',
+      '@@ -1,3 +1,5 @@',
+      ' fn keep() {}',
+      '-fn old_impl() -> i32 { 1 }',
+      '+fn new_impl() -> i32 { 2 }',
+      '+// ++ comment line',
+      '--- sql comment removed',
+      'diff --git a/crates/core/tests/integration.rs b/crates/core/tests/integration.rs',
+      '--- a/crates/core/tests/integration.rs',
+      '+++ b/crates/core/tests/integration.rs',
+      '@@ -0,0 +1,4 @@',
+      '+// 4 test lines ignored',
+      '+fn t1() {}',
+      '+fn t2() {}',
+      '+fn t3() {}',
+      'diff --git a/tests/root_suite.rs b/tests/root_suite.rs',
+      '--- a/tests/root_suite.rs',
+      '+++ b/tests/root_suite.rs',
+      '@@ -0,0 +1,2 @@',
+      '+fn root_t1() {}',
+      '+fn root_t2() {}',
+      'diff --git a/src/__tests__/helper.ts b/src/__tests__/helper.ts',
+      '--- a/src/__tests__/helper.ts',
+      '+++ b/src/__tests__/helper.ts',
+      '@@ -0,0 +1,2 @@',
+      '+export const x = 1;',
+      '+export const y = 2;',
+      'diff --git a/src/foo_test.go b/src/foo_test.go',
+      '--- a/src/foo_test.go',
+      '+++ b/src/foo_test.go',
+      '@@ -0,0 +1,2 @@',
+      '+func TestFoo() {}',
+      '+func TestBar() {}',
+      'diff --git a/src/foo.test.ts b/src/foo.test.ts',
+      '--- a/src/foo.test.ts',
+      '+++ b/src/foo.test.ts',
+      '@@ -0,0 +1,1 @@',
+      '+it("works", () => {});',
+      'diff --git a/src/foo.spec.js b/src/foo.spec.js',
+      '--- a/src/foo.spec.js',
+      '+++ b/src/foo.spec.js',
+      '@@ -0,0 +1,1 @@',
+      '+describe("x", () => {});',
+      'diff --git a/crates/sql/src/deleted.rs b/crates/sql/src/deleted.rs',
+      '--- a/crates/sql/src/deleted.rs',
+      '+++ /dev/null',
+      '@@ -1,2 +0,0 @@',
+      '-pub fn gone_1() {}',
+      '-pub fn gone_2() {}',
+    ].join('\n');
+
+    const res = countChangedProductionLines(patch, [
+      { path: 'crates/core/src/engine.rs' },
+      { path: 'crates/core/tests/integration.rs' },
+      { path: 'crates/sql/src/deleted.rs' },
+    ]);
+    // 4 lines in engine.rs (1 -, 2 +, 1 --- in-hunk) + 2 lines in deleted.rs = 6
+    expect(res.changedProductionLines).toBe(6);
+    expect(res.changedProductionFiles).toEqual([
+      'crates/core/src/engine.rs',
+      'crates/sql/src/deleted.rs',
+    ]);
+  });
+
+  it('runStage4DiffAudit filters waivers & minor findings, includes Upstream Source Context, tolerates transient failures, and respects cancellation', async () => {
+    const spec = makeMinimalSpec({
+      waivers: [
+        { id: 'w-diff', scope: 'audit-debt:core:waived-1', reason: 'Known variance' },
+      ],
+    });
+    const plan = makePlan([
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ]);
+
+    let capturedTargetFiles: readonly string[] | undefined;
+    let capturedSections: Record<string, string> | undefined;
+    let leaseReleased = 0;
+    const spanKinds: string[] = [];
+
+    const makeCtx = (
+      onLaunch: Parameters<typeof makeDirectAuditContext>[0]['onLaunch'],
+      signal?: AbortSignal,
+    ): PipelineContext => {
+      const base = makeDirectAuditContext({
+        spec,
+        ...(signal ? { signal } : {}),
+        onLaunch,
+        onLeaseRelease: () => {
+          leaseReleased += 1;
+        },
+        onSpanStart: (kind) => {
+          spanKinds.push(kind);
+          return `sp-${spanKinds.length}`;
+        },
+      });
+      return {
+        ...base,
+        frozenPlan: plan,
+        promptAssembler: {
+          assemble: async (req: {
+            taskContext?: { targetFiles?: readonly string[]; extraSections?: Record<string, string> };
+          }) => {
+            capturedTargetFiles = req.taskContext?.targetFiles;
+            capturedSections = req.taskContext?.extraSections;
+            return { combinedPrompt: JSON.stringify(req.taskContext?.extraSections ?? {}) };
+          },
+        },
+      } as unknown as PipelineContext;
+    };
+
+    // 1. Happy path with waived + minor + blocking findings
+    const res1 = await runStage4DiffAudit({
+      ctx: makeCtx(async () => ({
+        ok: true,
+        output: {
+          status: 'completed',
+          summary: 'Found diff issues',
+          passed: false,
+          coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['run'] },
+          findings: [
+            { id: 'waived-1', severity: 'critical', category: 'parity', filePath: 'crates/core/src/lib.rs', message: 'Waived' },
+            { id: 'minor-1', severity: 'minor', category: 'style', filePath: 'crates/core/src/lib.rs', message: 'Style nit' },
+            { id: 'real-bug', severity: 'major', category: 'unwired-integration', filePath: 'crates/core/src/lib.rs', line: 12, message: 'Silent no-op fallback' },
+          ],
+        },
+      })),
+      commitOid: 'a'.repeat(40),
+      treeOid: 'b'.repeat(40),
+      scopeLabel: 'verified',
+      round: 1,
+      changedProductionFiles: ['crates/core/src/lib.rs'],
+      changedProductionLines: 300,
+      patch: 'diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs\n+fn x() {}\n',
+    });
+
+    expect(spanKinds).toEqual(['stage4-diff-audit']);
+    expect(leaseReleased).toBe(1);
+    expect(capturedTargetFiles).toEqual(['crates/core/src/lib.rs']);
+    expect(capturedSections?.['Diff-Scoped Stage 4 Audit Scope']).toContain('300 changed production line(s)');
+    expect(capturedSections?.['Upstream Source Context']).toContain('`src/core.c`');
+    expect(res1.blockingFindings.map((f) => f.id)).toEqual(['real-bug']);
+    expect(res1.gateResult?.gateName).toBe('verified-diff-audit');
+    expect(res1.gateResult?.passed).toBe(false);
+    expect(res1.gateResult?.findings.map((f) => f.id)).toEqual(['real-bug']);
+
+    // 2. Transient provider failure returns empty blockingFindings without throwing
+    const res2 = await runStage4DiffAudit({
+      ctx: makeCtx(async () => ({
+        ok: false,
+        errorKind: 'transport',
+        error: 'HTTP 422 transient error',
+      })),
+      commitOid: 'a'.repeat(40),
+      treeOid: 'b'.repeat(40),
+      scopeLabel: 'verified',
+      round: 2,
+      changedProductionFiles: ['crates/core/src/lib.rs'],
+      changedProductionLines: 300,
+      patch: '+fn x() {}\n',
+    });
+    expect(res2.blockingFindings).toEqual([]);
+    expect(res2.gateResult).toBeUndefined();
+    expect(leaseReleased).toBe(2);
+
+    // 3. Cancellation throws cleanly
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      runStage4DiffAudit({
+        ctx: makeCtx(async () => ({ ok: true, output: {} }), ac.signal),
+        commitOid: 'a'.repeat(40),
+        treeOid: 'b'.repeat(40),
+        scopeLabel: 'verified',
+        round: 3,
+        changedProductionFiles: ['crates/core/src/lib.rs'],
+        changedProductionLines: 300,
+        patch: '+fn x() {}\n',
+      }),
+    ).rejects.toThrow(/cancelled/i);
+  });
+
+  it('triggers Stage 4 diff-scoped audit only above stage4DiffAuditMinLines, grounds serial resolvers with Upstream Source Context, forwards blocking findings once, and tolerates transient diff-audit errors', async () => {
+    const root = await makeTempDir('stage4-diff-audit-e2e');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x + 1; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-diff-audit-e2e',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { verifyCommand: 'verify-oracle' },
+      verification: {
+        auditMode: 'risk-gated',
+        sampleRate: 0,
+        maxStage4Rounds: 6,
+        stage4ParallelWidth: 1,
+        stage4DiffAuditMinLines: 20,
+      },
+      policy: {
+        waivers: [
+          { id: 'w-core-diff', scope: 'audit-debt:u1:waived-diff-item', reason: 'Waived diff finding' },
+        ],
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    const resolverPrompts: string[] = [];
+    const diffAuditPrompts: string[] = [];
+    let crossUnitAuditCalls = 0;
+
+    const sandbox = createMockSandbox(
+      async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Arch',
+              outputFiles: [],
+              units,
+              patterns: '# Patterns',
+              boundaryContracts: [{ unitId: 'u1', contract: 'Core parity contract' }],
+              ownershipSketch: {},
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { 0 }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Impl u1',
+              taskId: req.taskId!,
+              implementedFiles: ['crates/u1/src/impl_u1.rs'],
+              testFiles: ['crates/u1/src/impl_u1.rs'],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          if (req.prompt.includes('Diff-Scoped Stage 4 Audit Scope')) {
+            diffAuditPrompts.push(req.prompt);
+            // Diff audit #1 (after Round 1 large production edit): returns 1 waived + 1 real blocking finding
+            if (diffAuditPrompts.length === 1) {
+              return {
+                json: {
+                  status: 'completed',
+                  summary: 'Diff audit flagged silent fallback',
+                  passed: false,
+                  coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+                  findings: [
+                    {
+                      id: 'waived-diff-item',
+                      severity: 'major',
+                      category: 'parity',
+                      filePath: 'crates/u1/src/impl_u1.rs',
+                      message: 'Waived item must be filtered out',
+                    },
+                    {
+                      id: 'diff-noop-hook',
+                      severity: 'critical',
+                      category: 'unwired-integration',
+                      filePath: 'crates/u1/src/impl_u1.rs',
+                      line: 5,
+                      message: 'Silent no-op hook left in production path',
+                    },
+                  ],
+                },
+              };
+            }
+            // Diff audit #2 (after Round 3 large production edit): transient failure -> MUST NOT abort convergence!
+            return { failExit: 1, stderr: 'transient 422 provider error' };
+          }
+
+          if (req.prompt.includes('Cross-Unit Final Audit Scope')) {
+            crossUnitAuditCalls += 1;
+            const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+            // Fail first cross-unit audit to verify isAuditOnlyFailure large edit does NOT trigger duplicate diff audit!
+            if (!content.includes('AUDIT_FINAL_OK')) {
+              return {
+                json: {
+                  status: 'completed',
+                  summary: 'Need final marker',
+                  passed: false,
+                  coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+                  findings: [
+                    {
+                      id: 'final-seam',
+                      severity: 'major',
+                      category: 'parity',
+                      filePath: 'crates/u1/src/impl_u1.rs',
+                      message: 'Add AUDIT_FINAL_OK',
+                    },
+                  ],
+                },
+              };
+            }
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Cross-unit clean',
+                passed: true,
+                coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+                findings: [],
+              },
+            };
+          }
+
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Stage 3 clean',
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+
+        if (req.role === 'resolver') {
+          resolverPrompts.push(req.prompt);
+          const idx = resolverPrompts.length;
+          if (idx === 1) {
+            // Round 1: substantial production edit (>= 20 lines) -> triggers diff audit #1!
+            const bigBody = Array.from({ length: 25 }, (_, i) => `pub fn helper_${i}() -> i32 { ${i} }`).join('\n');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ROUND_1\n${bigBody}\npub fn run_u1() -> i32 { 1 }\n`);
+          } else if (idx === 2) {
+            // Round 2: tiny production edit (< 20 lines) + huge test file (30 lines) -> MUST NOT trigger diff audit!
+            const existing = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', existing.replace('// ROUND_1', '// ROUND_2'));
+            const bigTests = Array.from({ length: 30 }, (_, i) => `#[test] fn t_${i}() { assert_eq!(1, 1); }`).join('\n');
+            await writeTargetFile(req.cwd, 'crates/u1/tests/big_test.rs', `${bigTests}\n`);
+          } else if (idx === 3) {
+            // Round 3: substantial production edit (>= 20 lines) fixing oracle -> triggers diff audit #2 (transient error, tolerated!)
+            const bigBody2 = Array.from({ length: 25 }, (_, i) => `pub fn helper_v2_${i}() -> i32 { ${i + 1} }`).join('\n');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ORACLE_PASS\n${bigBody2}\npub fn run_u1() -> i32 { 42 }\n`);
+          } else {
+            // Round 4 (isAuditOnlyFailure): substantial production edit (>= 20 lines) -> MUST NOT trigger duplicate diff audit!
+            const bigBody3 = Array.from({ length: 25 }, (_, i) => `pub fn helper_v3_${i}() -> i32 { ${i + 2} }`).join('\n');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ORACLE_PASS AUDIT_FINAL_OK\n${bigBody3}\npub fn run_u1() -> i32 { 42 }\n`);
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: `Resolver round ${idx}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+            },
+          };
+        }
+
+        return { json: { status: 'completed', summary: 'ok' } };
+      },
+      async (req) => {
+        if (req.command === 'verify-oracle') {
+          const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          if (content.includes('ORACLE_PASS')) {
+            return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+          }
+          const roundTag = content.includes('ROUND_2') ? 'r2' : content.includes('ROUND_1') ? 'r1' : 'r0';
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `  [FAIL] crates/u1/src/impl_u1.rs: oracle mismatch (${roundTag})\n`,
+            durationMs: 1,
+            timedOut: false,
+          };
+        }
+        return undefined;
+      },
+    );
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-diff-audit-e2e',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/core.c', symbolName: 'core_fn' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(crossUnitAuditCalls).toBe(2);
+    // Only Round 1 and Round 3 triggered diff-audit (NOT Round 2 small+test-only edit, NOT Round 4 isAuditOnlyFailure!)
+    expect(diffAuditPrompts).toHaveLength(2);
+    expect(diffAuditPrompts[0]).toContain('Upstream Source Context');
+    expect(diffAuditPrompts[0]).toContain('`src/core.c`');
+
+    expect(resolverPrompts).toHaveLength(4);
+    // Every serial resolver received Upstream Source Context with mapped source file & boundary contract
+    expect(resolverPrompts[0]).toContain('Upstream Source Context');
+    expect(resolverPrompts[0]).toContain('`src/core.c`');
+    expect(resolverPrompts[0]).toContain('Core parity contract');
+    // Round 2 resolver received Round 1's blocking diff-audit finding (and NOT the waived one!)
+    expect(resolverPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
+    expect(resolverPrompts[1]).toContain('Silent no-op hook left in production path');
+    expect(resolverPrompts[1]).not.toContain('Waived item must be filtered out');
+    // Round 3 resolver did NOT receive stale Round 1 diff-audit findings again
+    expect(resolverPrompts[2]).not.toContain('Diff-Scoped Audit Findings from Previous Round');
+
+    // Verify verified-diff-audit gate row and stage4-diff-audit spans were persisted in run.db
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const diffAuditSpans = ledger.listSpans({ stage: 4 }).filter((s) => s.kind === 'stage4-diff-audit');
+      expect(diffAuditSpans).toHaveLength(2);
+      const diffAuditGates = ledger
+        .listGateResults({ scopeKind: 'stage', scopeId: 'verified' })
+        .filter((g) => g.gateName === 'verified-diff-audit');
+      expect(diffAuditGates).toHaveLength(1);
+      expect(diffAuditGates[0]?.passed).toBe(false);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('disables incremental Stage 4 diff-scoped audit when stage4DiffAuditMinLines is 0', async () => {
+    const root = await makeTempDir('stage4-diff-audit-disabled');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-diff-audit-disabled',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { verifyCommand: 'verify-oracle' },
+      verification: {
+        auditMode: 'risk-gated',
+        sampleRate: 0,
+        maxStage4Rounds: 3,
+        stage4ParallelWidth: 1,
+        stage4DiffAuditMinLines: 0,
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    expect(spec.verification.stage4DiffAuditMinLines).toBe(0);
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+    let diffAuditCalls = 0;
+
+    const sandbox = createMockSandbox(
+      async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Arch',
+              outputFiles: [],
+              units,
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { 0 }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Impl u1',
+              taskId: req.taskId!,
+              implementedFiles: ['crates/u1/src/impl_u1.rs'],
+              testFiles: ['crates/u1/src/impl_u1.rs'],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          if (req.prompt.includes('Diff-Scoped Stage 4 Audit Scope')) {
+            diffAuditCalls += 1;
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Audit ok',
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        if (req.role === 'resolver') {
+          const bigBody = Array.from({ length: 300 }, (_, i) => `pub fn fn_${i}() -> i32 { ${i} }`).join('\n');
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ORACLE_PASS\n${bigBody}\npub fn run_u1() -> i32 { 42 }\n`);
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Large fix',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+            },
+          };
+        }
+        return { json: { status: 'completed', summary: 'ok' } };
+      },
+      async (req) => {
+        if (req.command === 'verify-oracle') {
+          const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          if (content.includes('ORACLE_PASS')) {
+            return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+          }
+          return { exitCode: 1, stdout: '', stderr: '  [FAIL] crates/u1/src/impl_u1.rs: mismatch\n', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      },
+    );
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-diff-audit-disabled',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/core.c', symbolName: 'core_fn' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(diffAuditCalls).toBe(0);
   });
 });

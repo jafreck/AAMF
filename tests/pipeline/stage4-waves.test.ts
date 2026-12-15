@@ -3490,4 +3490,180 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       expect(cluster0MergeStartedBeforeStragglerFinished).toBe(true);
     }
   });
+
+  it('grounds parallel wave worker prompts with Upstream Source Context and scopes previous-round diff-audit findings per cluster', async () => {
+    const root = await makeTempDir('wave-source-grounding-and-diff-audit');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-wave-grounding',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { verifyCommand: 'verify-oracle' },
+      verification: {
+        auditMode: 'risk-gated',
+        sampleRate: 0,
+        maxStage4Rounds: 4,
+        stage4ParallelWidth: 2,
+        stage4DiffAuditMinLines: 15,
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'alpha', name: 'Alpha', targetPath: 'crates/alpha', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'beta', name: 'Beta', targetPath: 'crates/beta', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    const alphaWorkerPrompts: string[] = [];
+    const betaWorkerPrompts: string[] = [];
+    let diffAuditCalls = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (req.prompt.includes('Diff-Scoped Stage 4 Audit Scope')) {
+          diffAuditCalls += 1;
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Wave diff audit found per-unit defects',
+              passed: false,
+              coverage: { checkedFiles: ['crates/alpha/src/impl_alpha.rs'], checkedSymbols: ['run_alpha'] },
+              findings: [
+                {
+                  id: 'diff-alpha',
+                  severity: 'major',
+                  category: 'parity',
+                  filePath: 'crates/alpha/src/impl_alpha.rs',
+                  message: 'Alpha silent fallback introduced',
+                },
+                {
+                  id: 'diff-beta',
+                  severity: 'major',
+                  category: 'parity',
+                  filePath: 'crates/beta/src/impl_beta.rs',
+                  message: 'Beta silent fallback introduced',
+                },
+              ],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Audit clean',
+            passed: true,
+            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] },
+            findings: [],
+          },
+        };
+      },
+      resolver: async (req) => {
+        if (req.prompt.includes('Primary target unit(s): `alpha`')) {
+          alphaWorkerPrompts.push(req.prompt);
+          const roundNum = alphaWorkerPrompts.length;
+          const lines = Array.from({ length: 18 }, (_, i) => `pub fn a_${roundNum}_${i}() -> i32 { ${i} }`).join('\n');
+          const marker = roundNum >= 2 ? 'ALPHA_DONE' : 'ALPHA_PARTIAL';
+          await writeTargetFile(
+            req.cwd,
+            'crates/alpha/src/impl_alpha.rs',
+            `// ${marker}\n${lines}\npub fn run_alpha() -> i32 { ${roundNum} }\n`,
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: `Alpha wave ${roundNum}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/alpha/src/impl_alpha.rs'],
+            },
+          };
+        }
+        betaWorkerPrompts.push(req.prompt);
+        const roundNum = betaWorkerPrompts.length;
+        const lines = Array.from({ length: 18 }, (_, i) => `pub fn b_${roundNum}_${i}() -> i32 { ${i} }`).join('\n');
+        const marker = roundNum >= 2 ? 'BETA_DONE' : 'BETA_PARTIAL';
+        await writeTargetFile(
+          req.cwd,
+          'crates/beta/src/impl_beta.rs',
+          `// ${marker}\n${lines}\npub fn run_beta() -> i32 { ${roundNum} }\n`,
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: `Beta wave ${roundNum}`,
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/beta/src/impl_beta.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        const a = await readFile(join(req.cwd, 'crates/alpha/src/impl_alpha.rs'), 'utf-8').catch(() => '');
+        const b = await readFile(join(req.cwd, 'crates/beta/src/impl_beta.rs'), 'utf-8').catch(() => '');
+        if (a.includes('ALPHA_DONE') && b.includes('BETA_DONE')) {
+          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+        }
+        const tag = a.includes('ALPHA_PARTIAL') ? 'r2' : 'r1';
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: [
+            `  [FAIL] crates/alpha/src/impl_alpha.rs:1: alpha_1 (${tag})`,
+            `  [FAIL] crates/alpha/src/impl_alpha.rs:2: alpha_2 (${tag})`,
+            `  [FAIL] crates/beta/src/impl_beta.rs:1: beta_1 (${tag})`,
+            `  [FAIL] crates/beta/src/impl_beta.rs:2: beta_2 (${tag})`,
+          ].join('\n'),
+          durationMs: 1,
+          timedOut: false,
+        };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-wave-grounding',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(diffAuditCalls).toBeGreaterThanOrEqual(1);
+    expect(alphaWorkerPrompts).toHaveLength(2);
+    expect(betaWorkerPrompts).toHaveLength(2);
+
+    // Each wave worker prompt is source-grounded with its own mapped upstream source file
+    expect(alphaWorkerPrompts[0]).toContain('Upstream Source Context');
+    expect(alphaWorkerPrompts[0]).toContain('`src/alpha.c`');
+    expect(alphaWorkerPrompts[0]).not.toContain('`src/beta.c`');
+    expect(betaWorkerPrompts[0]).toContain('Upstream Source Context');
+    expect(betaWorkerPrompts[0]).toContain('`src/beta.c`');
+    expect(betaWorkerPrompts[0]).not.toContain('`src/alpha.c`');
+
+    // Round 2 wave workers receive ONLY their cluster's diff-audit finding (not sibling-owned findings!)
+    expect(alphaWorkerPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
+    expect(alphaWorkerPrompts[1]).toContain('Alpha silent fallback introduced');
+    expect(alphaWorkerPrompts[1]).not.toContain('Beta silent fallback introduced');
+    expect(betaWorkerPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
+    expect(betaWorkerPrompts[1]).toContain('Beta silent fallback introduced');
+    expect(betaWorkerPrompts[1]).not.toContain('Alpha silent fallback introduced');
+  });
 });

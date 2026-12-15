@@ -2987,4 +2987,118 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       expect(stepMatch![1]).not.toContain(forbidden);
     }
   });
+
+  it('ignores advisory verified-diff-audit gate rows when counting verified rounds and resolving Stage 4 status', async () => {
+    const dir = await makeTempDir('stage4-diff-audit-gates');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-diff-audit-status',
+        planHash: 'd'.repeat(64),
+        activeCommit: tree1,
+        status: 'running',
+        generation: 0,
+      });
+
+      // Round 1 fails oracle on tree1, followed by Round 1 resolver completing at 16:00:30
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T16:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'r1 fail' }],
+      });
+      ledger.recordInvocation({
+        id: 'inv-r1-res',
+        generation: 0,
+        stage: 4,
+        role: 'resolver',
+        model: 'sonnet',
+        attempt: 1,
+        inputTokens: 100,
+        cachedTokens: 0,
+        outputTokens: 50,
+        costUsd: 0.01,
+        durationMs: 10_000,
+        transportRetries: 0,
+        status: 'ok',
+        createdAt: '2026-12-14T16:00:30.000Z',
+      });
+
+      // Advisory verified-diff-audit runs on newly promoted tree2 (passing or failing must NOT create a phantom round!)
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:verified-diff-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-diff-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        createdAt: '2026-12-14T16:01:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // While Round 2 verification hasn't completed yet, currentRound is still 1 and status is 'verifying' (NOT 'auditing' or 'finalizing')
+    const midView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 5,
+    });
+    expect(midView?.currentRound).toBe(1);
+    expect(midView?.status).toBe('verifying');
+
+    // Now Round 2 verification passes on tree2 (60s later, outside 15s cluster window) after a failing diff-audit on tree2
+    const ledger2 = new RunLedger(dbPath);
+    try {
+      ledger2.recordGateResult(0, {
+        id: 'stage4:verified:verified-diff-audit:2',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-diff-audit',
+        treeOid: tree2,
+        passed: false,
+        findings: [{ id: 'da1', severity: 'major', category: 'parity', message: 'Advisory diff finding' }],
+        createdAt: '2026-12-14T16:01:30.000Z',
+      });
+      recordVerificationPass(ledger2, 0, {
+        treeOid: tree2,
+        createdAt: '2026-12-14T16:02:30.000Z',
+        oraclePassed: true,
+      });
+    } finally {
+      ledger2.close();
+    }
+
+    const postVerifyView = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 5,
+    });
+    // Passing verified-diff-audit must NOT fool resolveStage4Status into 'finalizing',
+    // and failing verified-diff-audit must NOT poison Round 2's passed status or inflate currentRound!
+    expect(postVerifyView?.currentRound).toBe(2);
+    expect(postVerifyView?.rounds[1]?.passed).toBe(true);
+    expect(postVerifyView?.status).toBe('auditing');
+    expect(postVerifyView?.substeps?.find((s) => s.key === 'verify')?.status).toBe('done');
+    expect(postVerifyView?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('active');
+
+    expect(
+      countStage4VerifiedRounds([
+        { scopeId: 'verified', gateName: 'verified-build', treeOid: tree1, passed: true, createdAt: '2026-12-14T16:00:00.000Z' },
+        { scopeId: 'verified', gateName: 'verified-diff-audit', treeOid: tree2, passed: false, createdAt: '2026-12-14T16:01:30.000Z' },
+        { scopeId: 'verified', gateName: 'verified-build', treeOid: tree2, passed: true, createdAt: '2026-12-14T16:02:30.000Z' },
+      ]),
+    ).toBe(2);
+  });
 });

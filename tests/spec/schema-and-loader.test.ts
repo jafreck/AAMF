@@ -82,6 +82,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       maxFinalRetries: 3,
       maxStage4Rounds: 15,
       stage4ParallelWidth: 3,
+      stage4DiffAuditMinLines: 250,
       offlineVerify: false,
       commandTimeoutMs: 300_000,
     });

@@ -2032,4 +2032,61 @@ describe('observability/run-state-projector', () => {
     const rewound = await readJson<{ stage4?: unknown }>(join(dir, 'progress.json'));
     expect(rewound.stage4).toBeUndefined();
   });
+
+  it('recognizes stage4-diff-audit spans with auditor role and Diff-Scoped Audit substep label', async () => {
+    const dir = await makeTempDir('stage4-diff-audit-projector');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-diff-audit-proj',
+        planHash: 'p'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-da',
+        generation: 0,
+        pid: 63636,
+        hostname: 'da-host',
+        command: 'run',
+        startedAt: '2026-12-14T20:00:00.000Z',
+      });
+      ledger.startSpan({
+        sessionId: 'ses-da',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-diff-audit',
+        label: 'Diff-scoped audit (verified, round 1)',
+        startedAt: '2026-12-14T20:01:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    await writeJson(join(dir, 'run.lock'), {
+      version: 1,
+      projectName: 'da-proj',
+      runId: 'run-diff-audit-proj',
+      pid: 63636,
+      hostname: 'da-host',
+      acquiredAt: '2026-12-14T20:00:00.000Z',
+    });
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'da-proj',
+      hostname: 'da-host',
+      isPidAlive: (pid) => pid === 63636,
+      now: () => Date.parse('2026-12-14T20:01:30.000Z'),
+    });
+    expect(snap).toBeDefined();
+    expect(snap!.activeWorkers).toBe(1);
+    expect(snap!.activeAgents).toHaveLength(1);
+    expect(snap!.activeAgents![0]).toMatchObject({
+      role: 'auditor',
+      label: 'Diff-scoped audit (verified, round 1)',
+    });
+    const s4Substeps = snap!.stages!.find((s) => s.stage === 4)!.substeps;
+    expect(s4Substeps.find((s) => s.kind === 'stage4-diff-audit')?.label).toBe('Diff-Scoped Audit');
+  });
 });
