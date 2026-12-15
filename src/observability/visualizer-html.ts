@@ -527,6 +527,43 @@ function renderStage4WaveDetailsRowHtml(r: Stage4RoundView, wave: Stage4WaveSumm
   );
 }
 
+export function formatStage4StepperRoundLabel(
+  s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
+): string {
+  const currentRound = s4.currentRound;
+  if (currentRound <= 0) return 'init';
+
+  const maxRounds = s4.maxRounds;
+  const sessionRound = s4.currentSessionRound;
+
+  const sessionKeys = new Set<string | number>();
+  for (const r of s4.rounds ?? []) {
+    if (r.scopeId && r.scopeId !== 'verified') continue;
+    if (r.sessionId) sessionKeys.add(r.sessionId);
+    else if (r.sessionIndex !== undefined) sessionKeys.add(r.sessionIndex);
+  }
+  const hasMultipleSessions = sessionKeys.size > 1;
+
+  if (maxRounds === undefined) {
+    if (sessionRound !== undefined && currentRound > sessionRound) {
+      return `R${currentRound} · S${sessionRound}`;
+    }
+    return `R${currentRound}`;
+  }
+
+  if (sessionRound !== undefined && currentRound > sessionRound) {
+    return `R${currentRound} · S${sessionRound}/${maxRounds}`;
+  }
+
+  if (hasMultipleSessions || currentRound > maxRounds) {
+    return sessionRound !== undefined && sessionRound <= maxRounds
+      ? `R${currentRound} · S${sessionRound}/${maxRounds}`
+      : `R${currentRound}`;
+  }
+
+  return `R${currentRound}/${maxRounds}`;
+}
+
 export function formatStage4RoundPillLabel(
   s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
 ): string {
@@ -803,7 +840,7 @@ function renderStagesStrip(snapshot: ProgressSnapshot, runStatus: RunProcessStat
     let sub = 'pending';
     if (def.stage === 4 && snapshot.stage4) {
       const s4 = snapshot.stage4;
-      const rLbl = s4.currentRound > 0 ? `R${s4.currentRound}${s4.maxRounds !== undefined ? `/${s4.maxRounds}` : ''}` : 'init';
+      const rLbl = formatStage4StepperRoundLabel(s4);
       sub = `${rLbl} · ${formatCompactDuration(s4.activeElapsedMs ?? s4.elapsedMs)} · ${formatCostUsd(s4.totalCostUsd)}`;
     } else if (projected && (projected.activeDurationMs > 0 || projected.costUsd > 0)) {
       const parts: string[] = [];

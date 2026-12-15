@@ -453,9 +453,7 @@ export function renderVisualizerClientScript(): string {
         const isFocused = primaryView === 'graph' && focusedStage === st.stage;
         let sub = '';
         if (st.stage === 4 && s.stage4) {
-          const rLbl = s.stage4.currentRound > 0
-            ? 'R' + s.stage4.currentRound + (s.stage4.maxRounds ? '/' + s.stage4.maxRounds : '')
-            : 'init';
+          const rLbl = formatStage4StepperRoundLabel(s.stage4);
           sub = rLbl + ' · ' + fmtCompact(computeLiveStage4Elapsed(s.stage4, runStatus)) + ' · ' + fmtCost(s.stage4.totalCostUsd);
         } else if (st.activeDurationMs > 0 || st.costUsd > 0) {
           const parts = [];
@@ -1416,6 +1414,41 @@ export function renderVisualizerClientScript(): string {
         + '<span>↳ ' + mergeText + '</span>'
         + '<span class="card-meta">' + wave.promotedCount + '/' + wave.clusterCount + ' promoted</span>'
         + '</div></details></td></tr>';
+    }
+
+    function formatStage4StepperRoundLabel(s4) {
+      const currentRound = s4.currentRound || 0;
+      if (currentRound <= 0) return 'init';
+
+      const maxRounds = s4.maxRounds;
+      const sessionRound = s4.currentSessionRound;
+
+      const sessionKeys = new Set();
+      for (const r of (s4.rounds || [])) {
+        if (r.scopeId && r.scopeId !== 'verified') continue;
+        if (r.sessionId) sessionKeys.add(r.sessionId);
+        else if (r.sessionIndex != null) sessionKeys.add(r.sessionIndex);
+      }
+      const hasMultipleSessions = sessionKeys.size > 1;
+
+      if (maxRounds == null) {
+        if (sessionRound != null && currentRound > sessionRound) {
+          return 'R' + currentRound + ' · S' + sessionRound;
+        }
+        return 'R' + currentRound;
+      }
+
+      if (sessionRound != null && currentRound > sessionRound) {
+        return 'R' + currentRound + ' · S' + sessionRound + '/' + maxRounds;
+      }
+
+      if (hasMultipleSessions || currentRound > maxRounds) {
+        return sessionRound != null && sessionRound <= maxRounds
+          ? 'R' + currentRound + ' · S' + sessionRound + '/' + maxRounds
+          : 'R' + currentRound;
+      }
+
+      return 'R' + currentRound + '/' + maxRounds;
     }
 
     function formatStage4RoundPillLabel(s4) {

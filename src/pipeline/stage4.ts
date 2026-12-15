@@ -788,12 +788,32 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
   }
 
   // 1. Round 1 cold full verification -> warm incremental convergence rounds -> mandatory cold-cache certification
-  const priorVerifiedRounds = countStage4VerifiedRounds(
+  const priorGateRounds = countStage4VerifiedRounds(
     ctx.ledger.listGateResults({ generation, scopeId: 'verified' }),
+  );
+  let maxPriorStage4RoundSpan = 0;
+  for (const span of ctx.ledger.listSpans({ generation, stage: 4 })) {
+    if (span.kind !== 'stage4-round') continue;
+    const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
+    if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorStage4RoundSpan) {
+      maxPriorStage4RoundSpan = Math.floor(rawRound);
+    }
+  }
+  let maxPriorStage4ResolverAttempt = 0;
+  for (const inv of ctx.ledger.listInvocations()) {
+    if (inv.generation !== generation || inv.stage !== 4 || inv.role !== 'resolver') continue;
+    if (Number.isFinite(inv.attempt) && inv.attempt > maxPriorStage4ResolverAttempt) {
+      maxPriorStage4ResolverAttempt = Math.floor(inv.attempt);
+    }
+  }
+  const priorVerifiedRounds = Math.max(
+    priorGateRounds,
+    maxPriorStage4RoundSpan,
+    maxPriorStage4ResolverAttempt,
   );
   if (priorVerifiedRounds > 0) {
     ctx.logger.info(
-      `Stage 4 resuming after ${priorVerifiedRounds} prior verification round(s); per-invocation budget is ${maxAttempts} round(s)`,
+      `Stage 4 resuming after ${priorVerifiedRounds} prior round(s); per-invocation budget is ${maxAttempts} round(s)`,
     );
   }
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));

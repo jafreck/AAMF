@@ -1751,8 +1751,148 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       maxStage4Rounds: 3,
     });
     expect(s4View).toBeDefined();
-    expect(s4View!.currentRound).toBeGreaterThanOrEqual(6);
+    expect(s4View!.currentRound).toBe(6);
     expect(s4View!.currentSessionRound).toBe(3);
-    expect(formatStage4RoundPillLabel(s4View!)).toBe(`Round ${s4View!.currentRound} · session 3/3`);
+    expect(formatStage4RoundPillLabel(s4View!)).toBe('Round 6 · session 3/3');
+  });
+
+  it('hydrates prior zero-edit Stage 4 rounds on resume from stage4-round spans and resolver attempts without colliding on globalRound', async () => {
+    const root = await makeTempDir('resume-zero-edit-watermark');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-resume-zero-edit',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { verifyCommand: 'verify-oracle' },
+      pipeline: { stateDir },
+      verification: {
+        maxStage4Rounds: 3,
+        stage4ParallelWidth: 1,
+        offlineVerify: true,
+      },
+      agents: { concurrency: 1 },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Unit 1', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+    ];
+
+    const resolverAttemptsSeen: number[] = [];
+    const resolverDiagDirsSeen: string[] = [];
+    let oracleCalls = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        resolverAttemptsSeen.push(req.attempt);
+        const diagDir = (req.readableRoots ?? []).find((p) => p.includes('stage4-diagnostics'));
+        if (diagDir) resolverDiagDirsSeen.push(diagDir);
+
+        // Session 1 (attempts 1 & 2): make ZERO edits so Round 2 skips verification (only 1 verified gate round in run.db)
+        if (req.attempt <= 2) {
+          return {
+            json: {
+              status: 'completed',
+              summary: `No edits on round ${req.attempt}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: [],
+            },
+          };
+        }
+
+        // Session 2 (attempt 3): apply real fix so Round 4 passes warm + mandatory cold certification
+        await writeTargetFile(
+          req.cwd,
+          'crates/u1/src/impl_u1.rs',
+          `// FIXED_ROUND_${req.attempt}\npub fn run_u1() -> i32 { ${req.attempt} }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), ${req.attempt}); } }\n`,
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: `Applied fix on round ${req.attempt}`,
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        oracleCalls += 1;
+        // Call 1: Session 1 round 1 fails; Call 2: Session 2 round 3 (session 1/3) fails;
+        // Call 3 (warm) & Call 4 (mandatory cold): Session 2 round 4 (session 2/3) pass!
+        if (oracleCalls <= 2) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `  [TCL FAIL] alpha${oracleCalls}.test (errors=1/4): ! failure-${oracleCalls}\n`,
+            durationMs: 1,
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const makeRuntime = () =>
+      new AamfRuntime(spec, {
+        runId: 'run-resume-zero-edit',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [
+          { path: 'src/alpha.c', symbolName: 'alpha' },
+        ]),
+      });
+
+    // Session 1 stalls after 2 consecutive zero-edit rounds (rounds 1 & 2, only 1 verified gate round recorded)
+    await expect(makeRuntime().run({ until: 'verified' })).rejects.toThrow(
+      /Stage 4 convergence stalled after 2 consecutive zero-edit round\(s\)/i,
+    );
+    expect(resolverAttemptsSeen).toEqual([1, 2]);
+
+    // Session 2 must hydrate watermark = 2 (NOT 1 from gate rounds alone) so resumed rounds are 3 & 4
+    const resumed = await makeRuntime().resume({ until: 'verified' });
+    expect(resumed.status).toBe('completed');
+
+    expect(resolverAttemptsSeen).toEqual([1, 2, 3]);
+    expect(resolverDiagDirsSeen.map((d) => d.split('/').pop())).toEqual([
+      'round-1',
+      'round-2',
+      'round-3',
+    ]);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const s4Resolvers = ledger
+        .listInvocations()
+        .filter((inv) => inv.stage === 4 && inv.role === 'resolver');
+      expect(s4Resolvers.map((inv) => inv.attempt)).toEqual([1, 2, 3]);
+
+      const roundSpans = ledger
+        .listSpans({ stage: 4 })
+        .filter((sp) => sp.kind === 'stage4-round');
+      expect(roundSpans.map((sp) => sp.label)).toEqual([
+        'Stage 4 round 1/3',
+        'Stage 4 round 2/3',
+        'Stage 4 round 3 (session 1/3)',
+        'Stage 4 round 4 (session 2/3)',
+      ]);
+      expect(roundSpans.map((sp) => sp.meta?.['round'])).toEqual([1, 2, 3, 4]);
+      expect(roundSpans.map((sp) => sp.meta?.['sessionAttempt'])).toEqual([1, 2, 1, 2]);
+    } finally {
+      ledger.close();
+    }
   });
 });
