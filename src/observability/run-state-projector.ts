@@ -98,6 +98,7 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'stage4-round': 'Convergence Rounds',
   'stage4-verify': 'Workspace Verification',
   'stage4-audit': 'Cross-Unit Audit',
+  'stage4-audit-shard': 'Cross-Unit Audit Shards',
   'stage4-resolver': 'Stage 4 Resolver',
   'stage4-wave': 'Parallel Waves',
   'stage4-wave-worker': 'Wave Cluster Workers',
@@ -114,7 +115,7 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
   'stage2-scaffold': 'scaffolder',
   'unit-audit-shard': 'auditor',
   'unit-resolver': 'resolver',
-  'stage4-audit': 'auditor',
+  'stage4-audit-shard': 'auditor',
   'stage4-resolver': 'resolver',
   'stage4-wave-worker': 'resolver',
   'stage4-e2e': 'e2e-tester',
@@ -838,7 +839,7 @@ async function projectActiveAgents(params: {
       && [...byKey.values()].some(
         (a) =>
           a.stage === span.stage
-          && (span.taskId ? a.taskId === span.taskId : span.unitId ? a.unitId === span.unitId && a.role === role : a.role === role),
+          && (span.taskId ? a.taskId === span.taskId : a.unitId === span.unitId && a.role === role),
       );
     if (alreadyCovered) continue;
 
