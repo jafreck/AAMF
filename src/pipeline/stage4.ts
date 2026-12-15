@@ -1419,10 +1419,12 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
   const priorGateRounds = countStage4VerifiedRounds(
     ctx.ledger.listGateResults({ generation, scopeId: 'verified' }),
   );
-  const stage4Spans = ctx.ledger.listSpans({ generation, stage: 4 });
+  const priorStage4Spans = ctx.ledger
+    .listSpans({ generation, stage: 4 })
+    .filter((span) => span.spanId !== stageSpanId);
   let maxPriorStage4RoundSpan = 0;
   let maxPriorVerifiedResolverSpan = 0;
-  for (const span of stage4Spans) {
+  for (const span of priorStage4Spans) {
     if (span.kind === 'stage4-round') {
       const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
       if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorStage4RoundSpan) {
@@ -1439,8 +1441,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
     }
   }
   let maxPriorStage4ResolverAttempt = maxPriorVerifiedResolverSpan;
-  // Legacy fallback when no Stage 4 activity spans exist in run.db
-  if (stage4Spans.length === 0) {
+  // Legacy fallback when no prior Stage 4 activity spans exist in run.db
+  if (priorStage4Spans.length === 0) {
     for (const inv of ctx.ledger.listInvocations()) {
       if (inv.generation !== generation || inv.stage !== 4 || inv.role !== 'resolver') continue;
       if (Number.isFinite(inv.attempt) && inv.attempt > maxPriorStage4ResolverAttempt) {
