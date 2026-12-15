@@ -1418,6 +1418,40 @@ export function renderVisualizerClientScript(): string {
         + '</div></details></td></tr>';
     }
 
+    function formatStage4RoundPillLabel(s4) {
+      const currentRound = s4.currentRound || 0;
+      const maxRounds = s4.maxRounds;
+      const sessionRound = s4.currentSessionRound;
+
+      const sessionKeys = new Set();
+      for (const r of (s4.rounds || [])) {
+        if (r.scopeId && r.scopeId !== 'verified') continue;
+        if (r.sessionId) sessionKeys.add(r.sessionId);
+        else if (r.sessionIndex != null) sessionKeys.add(r.sessionIndex);
+      }
+      const hasMultipleSessions = sessionKeys.size > 1;
+
+      if (maxRounds == null) {
+        if (currentRound <= 0) return 'Starting…';
+        if (sessionRound != null && currentRound > sessionRound) {
+          return 'Round ' + currentRound + ' · session ' + sessionRound;
+        }
+        return 'Round ' + currentRound;
+      }
+
+      if (sessionRound != null && currentRound > sessionRound) {
+        return 'Round ' + currentRound + ' · session ' + sessionRound + '/' + maxRounds;
+      }
+
+      if (hasMultipleSessions || currentRound > maxRounds) {
+        return sessionRound != null && sessionRound <= maxRounds
+          ? 'Round ' + currentRound + ' · session ' + sessionRound + '/' + maxRounds
+          : 'Round ' + currentRound + ' (budget ' + maxRounds + '/session)';
+      }
+
+      return 'Round ' + currentRound + ' / ' + maxRounds;
+    }
+
     function renderStage4Workspace() {
       const panel = $('stage4-panel');
       if (!panel) return;
@@ -1438,12 +1472,7 @@ export function renderVisualizerClientScript(): string {
         finalizationInvocations: [],
       };
       const stMeta = stage4StatusMeta(s4.status, s4.currentRound);
-      const roundLabel = s4.currentRound > 0
-        ? (s4.maxRounds != null ? 'Round ' + s4.currentRound + ' / ' + s4.maxRounds : 'Round ' + s4.currentRound)
-        : (s4.maxRounds != null ? 'Round 0 / ' + s4.maxRounds : 'Starting…');
-      const sessionRoundNote = s4.currentSessionRound != null && s4.currentSessionRound !== s4.currentRound
-        ? ' (session R' + s4.currentSessionRound + ')'
-        : '';
+      const roundLabel = formatStage4RoundPillLabel(s4);
       const activeElapsed = computeLiveStage4Elapsed(s4, runStatus);
       const calTip = s4.calendarElapsedMs != null ? 'Calendar span: ' + fmtDuration(s4.calendarElapsedMs) : '';
 
@@ -1610,7 +1639,7 @@ export function renderVisualizerClientScript(): string {
         + '<div class="stage4-head-left">'
         + '<span class="stage4-title">Stage 4: Finalize &amp; Certify</span>'
         + '<span class="pill ' + stMeta.cls + '" id="stage4-status-pill">' + (stMeta.live ? '<span class="live-dot"></span>' : '') + esc(stMeta.label) + '</span>'
-        + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel + sessionRoundNote) + '</span>'
+        + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel) + '</span>'
         + '</div>'
         + '<div class="stage4-head-right">'
         + '<span class="stage4-meta-text" title="' + esc(calTip) + '">Stage 4 estimate: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(activeElapsed)) + '</span></span>'

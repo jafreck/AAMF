@@ -497,6 +497,167 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
   return rounds;
 }
 
+export interface Stage4GateRoundInput {
+  readonly scopeId: string;
+  readonly gateName: string;
+  readonly treeOid: string;
+  readonly createdAt: string;
+}
+
+/**
+ * Count distinct Stage 4 `verified` verification rounds using the exact same
+ * round-grouping rules as the Stage 4 progress projector.
+ */
+export function countStage4VerifiedRounds(
+  gates: readonly Stage4GateRoundInput[],
+): number {
+  const entries: InternalGateEntry[] = gates
+    .filter((g) => g.scopeId === 'verified')
+    .map((g) => ({
+      status: {
+        gateName: g.gateName,
+        scopeId: g.scopeId,
+        passed: true,
+        findingCount: 0,
+        findings: [],
+        treeOid: g.treeOid,
+        createdAt: g.createdAt,
+      },
+      durationMs: 0,
+    }));
+  return groupGatesIntoRounds(entries).length;
+}
+
+function findCoveringRoundSpan(
+  round: Pick<MutableRound, 'scopeId' | 'startedAt'>,
+  roundSpans: readonly InternalStage4Span[],
+): InternalStage4Span | undefined {
+  if (round.scopeId !== 'verified' || roundSpans.length === 0) return undefined;
+  const roundStartMs = Date.parse(round.startedAt);
+  let matched: InternalStage4Span | undefined;
+  for (const sp of roundSpans) {
+    const spStartMs = Date.parse(sp.startedAt);
+    const spEndMs = sp.endedAt ? Date.parse(sp.endedAt) : Number.POSITIVE_INFINITY;
+    if (Number.isFinite(roundStartMs) && Number.isFinite(spStartMs)) {
+      if (roundStartMs >= spStartMs - 2_000 && roundStartMs <= spEndMs + 2_000) {
+        matched = sp;
+      }
+    } else if (sp.startedAt <= round.startedAt && (!sp.endedAt || round.startedAt <= sp.endedAt)) {
+      matched = sp;
+    }
+  }
+  return matched;
+}
+
+function findLastAttemptResetIndex(
+  verifiedRounds: readonly Stage4RoundView[],
+  verifiedRoundSpans: readonly (InternalStage4Span | undefined)[],
+): number {
+  let lastAttempt: number | undefined;
+  let lastResetIdx = 0;
+  for (let i = 0; i < verifiedRounds.length; i += 1) {
+    const round = verifiedRounds[i]!;
+    const span = verifiedRoundSpans[i];
+    const spanAttempt =
+      asOptionalNumber(span?.meta?.['sessionAttempt'])
+      ?? asOptionalNumber(span?.meta?.['attempt']);
+    const attempt = spanAttempt ?? round.resolver?.attempt;
+    if (attempt === undefined) continue;
+    if (lastAttempt !== undefined && (attempt < lastAttempt || (attempt === 1 && lastAttempt === 1))) {
+      lastResetIdx = i;
+    }
+    lastAttempt = attempt;
+  }
+  return lastResetIdx;
+}
+
+function computeCurrentSessionRound(params: {
+  readonly verifiedRounds: readonly Stage4RoundView[];
+  readonly verifiedRoundSpans: readonly (InternalStage4Span | undefined)[];
+  readonly roundSpans: readonly InternalStage4Span[];
+  readonly activeSessionId?: string;
+  readonly sessions?: readonly SessionSummary[];
+  readonly lockAcquiredAt?: string;
+  readonly runStatus: RunProcessStatus;
+}): number {
+  const {
+    verifiedRounds,
+    verifiedRoundSpans,
+    roundSpans,
+    activeSessionId,
+    sessions,
+    lockAcquiredAt,
+    runStatus,
+  } = params;
+  const total = verifiedRounds.length;
+  if (total === 0) return 0;
+
+  const latestRound = verifiedRounds[total - 1]!;
+  const latestSpan = verifiedRoundSpans[total - 1];
+  const latestSessionId =
+    activeSessionId
+    ?? latestRound.sessionId
+    ?? sessions?.[sessions.length - 1]?.sessionId;
+
+  // 1. Authoritative `stage4-round` span `meta.sessionAttempt`
+  const latestSpanSessionAttempt = asOptionalNumber(latestSpan?.meta?.['sessionAttempt']);
+  if (latestSpanSessionAttempt !== undefined && latestSpanSessionAttempt >= 1) {
+    const spanSessionId = latestSpan?.sessionId ?? latestRound.sessionId;
+    if (activeSessionId && spanSessionId && spanSessionId !== activeSessionId) {
+      return 0;
+    }
+    return Math.floor(latestSpanSessionAttempt);
+  }
+
+  // 2. Explicit session partitioning across verified rounds (`session_id` / `sessions`)
+  if (latestSessionId) {
+    const inLatestSession: Stage4RoundView[] = [];
+    const inLatestSessionSpans: (InternalStage4Span | undefined)[] = [];
+    for (let i = 0; i < total; i += 1) {
+      if (verifiedRounds[i]!.sessionId === latestSessionId) {
+        inLatestSession.push(verifiedRounds[i]!);
+        inLatestSessionSpans.push(verifiedRoundSpans[i]);
+      }
+    }
+    if (inLatestSession.length < total) {
+      if (inLatestSession.length === 0) return 0;
+      const resetIdx = findLastAttemptResetIndex(inLatestSession, inLatestSessionSpans);
+      return inLatestSession.length - resetIdx;
+    }
+  }
+
+  // 3. Legacy fallback: detect `attempt` reset boundaries across rounds (e.g. 1..30, 1..4)
+  const resetIdx = findLastAttemptResetIndex(verifiedRounds, verifiedRoundSpans);
+  if (resetIdx > 0) {
+    return total - resetIdx;
+  }
+
+  // 4. Legacy live-run fallback: `lockAcquiredAt` boundary when rounds span before & after current lock
+  if (runStatus === 'running' && lockAcquiredAt !== undefined) {
+    const lockMs = Date.parse(lockAcquiredAt);
+    if (Number.isFinite(lockMs)) {
+      const sinceLock = verifiedRounds.filter((r) => {
+        const ts = Date.parse(r.startedAt);
+        return Number.isFinite(ts) && ts >= lockMs - 2_000;
+      }).length;
+      if (sinceLock > 0 && sinceLock < total) {
+        return sinceLock;
+      }
+      if (sinceLock === 0) {
+        const hasLiveRoundSpanSinceLock = roundSpans.some((sp) => {
+          const ts = Date.parse(sp.startedAt);
+          return Number.isFinite(ts) && ts >= lockMs - 2_000;
+        });
+        if (hasLiveRoundSpanSinceLock) {
+          return 0;
+        }
+      }
+    }
+  }
+
+  return total;
+}
+
 function pairResolversWithRounds(
   rounds: MutableRound[],
   completedResolvers: readonly Stage4InvocationSummary[],
@@ -1547,17 +1708,22 @@ export async function loadStage4Progress(
     }
   }
 
+  const roundSpans = stage4Spans.filter((sp) => sp.kind === 'stage4-round');
   const rounds: Stage4RoundView[] = [];
+  const verifiedRounds: Stage4RoundView[] = [];
+  const verifiedRoundSpans: (InternalStage4Span | undefined)[] = [];
   for (let idx = 0; idx < mutableRounds.length; idx += 1) {
     const r = mutableRounds[idx]!;
     const findingCount = r.gates.reduce((sum, g) => sum + g.findingCount, 0);
     const prevFindings = idx > 0 ? rounds[idx - 1]!.findingCount : undefined;
     const findingsDelta = prevFindings !== undefined ? findingCount - prevFindings : undefined;
-    const sessionMatch = matchRoundSession(r.sessionId, r.startedAt, options.sessions);
+    const coveringSpan = findCoveringRoundSpan(r, roundSpans);
+    const effectiveSessionId = r.sessionId ?? coveringSpan?.sessionId ?? r.resolver?.sessionId;
+    const sessionMatch = matchRoundSession(effectiveSessionId, r.startedAt, options.sessions);
     const spanMs = Math.max(0, Date.parse(r.lastGateAt) - Date.parse(r.startedAt));
     const verifyDurationMs = r.verifyDurationMs > 0 ? r.verifyDurationMs : spanMs;
 
-    rounds.push({
+    const roundView: Stage4RoundView = {
       round: idx + 1,
       scopeId: r.scopeId,
       treeOid: r.treeOid,
@@ -1572,18 +1738,24 @@ export async function loadStage4Progress(
       ...(sessionMatch.sessionIndex !== undefined ? { sessionIndex: sessionMatch.sessionIndex } : {}),
       verifyDurationMs,
       ...(findingsDelta !== undefined ? { findingsDelta } : {}),
-    });
+    };
+    rounds.push(roundView);
+    if (roundView.scopeId === 'verified') {
+      verifiedRounds.push(roundView);
+      verifiedRoundSpans.push(coveringSpan);
+    }
   }
 
-  const verifiedRounds = rounds.filter((r) => r.scopeId === 'verified');
   const currentRound = verifiedRounds.length;
-  const latestSessionId =
-    options.activeSessionId
-    ?? rounds[rounds.length - 1]?.sessionId
-    ?? options.sessions?.[options.sessions.length - 1]?.sessionId;
-  const currentSessionRound = latestSessionId
-    ? verifiedRounds.filter((r) => r.sessionId === latestSessionId).length
-    : currentRound;
+  const currentSessionRound = computeCurrentSessionRound({
+    verifiedRounds,
+    verifiedRoundSpans,
+    roundSpans,
+    activeSessionId: options.activeSessionId,
+    sessions: options.sessions,
+    lockAcquiredAt,
+    runStatus: options.runStatus,
+  });
 
   const latestGates = buildLatestGates(mutableRounds);
 

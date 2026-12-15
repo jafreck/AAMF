@@ -2128,7 +2128,7 @@ export class RunLedger {
         `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
                 passed, findings_json, evidence_json, deferred, deferral_reason,
                 ${durationCol}, ${sessionCol}, created_at
-         FROM gate_results ${where} ORDER BY created_at ASC`,
+         FROM gate_results ${where} ORDER BY created_at ASC, rowid ASC`,
       )
       .all(...params) as RawRow[];
     return rows.map((row) => this.mapGateResult(row));

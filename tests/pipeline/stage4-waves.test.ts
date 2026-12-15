@@ -26,6 +26,10 @@ import type {
   BackendParsedOutput,
 } from '../../src/agents/index.js';
 import {
+  formatStage4RoundPillLabel,
+  loadStage4Progress,
+} from '../../src/observability/index.js';
+import {
   AamfRuntime,
   areDeterministicGatesPassing,
   buildStage4FailureManifestJson,
@@ -1578,5 +1582,177 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     } finally {
       ledger.close();
     }
+  });
+
+  it('hydrates prior Stage 4 rounds on resume for monotonic global round numbering while preserving full per-invocation maxStage4Rounds budget', async () => {
+    const root = await makeTempDir('resume-monotonic-rounds');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-resume-monotonic',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { verifyCommand: 'verify-oracle' },
+      pipeline: { stateDir },
+      verification: {
+        maxStage4Rounds: 3,
+        stage4ParallelWidth: 1,
+        offlineVerify: true,
+      },
+      agents: { concurrency: 1 },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Unit 1', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+    ];
+
+    const resolverAttemptsSeen: number[] = [];
+    const resolverPromptsSeen: string[] = [];
+    const resolverDiagDirsSeen: string[] = [];
+    const verifyLeaseKinds: Array<{ readonly warm: boolean; readonly stage4VerifyCall: number }> = [];
+    let oracleCalls = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        resolverAttemptsSeen.push(req.attempt);
+        resolverPromptsSeen.push(req.prompt);
+        const diagDir = (req.readableRoots ?? []).find((p) => p.includes('stage4-diagnostics'));
+        if (diagDir) resolverDiagDirsSeen.push(diagDir);
+        await writeTargetFile(
+          req.cwd,
+          'crates/u1/src/impl_u1.rs',
+          `// FIXED_ROUND_${req.attempt}\npub fn run_u1() -> i32 { ${req.attempt} }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), ${req.attempt}); } }\n`,
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: `Applied fix for round ${req.attempt}`,
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'mock-build' && req.cwd.includes('stage4-verified-')) {
+        verifyLeaseKinds.push({
+          warm: req.cwd.includes('stage4-verified-warm-'),
+          stage4VerifyCall: verifyLeaseKinds.length + 1,
+        });
+      }
+      if (req.command === 'verify-oracle') {
+        oracleCalls += 1;
+        // Session 1: fail rounds 1, 2, 3 (exhausts per-invocation budget of 3)
+        // Session 2 (resumed): fail global rounds 4 & 5, pass global round 6 (session 3/3)!
+        if (oracleCalls <= 5) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `  [TCL FAIL] alpha${oracleCalls}.test (errors=1/4): ! failure-${oracleCalls}\n`,
+            durationMs: 1,
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const makeRuntime = () =>
+      new AamfRuntime(spec, {
+        runId: 'run-resume-monotonic',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [
+          { path: 'src/alpha.c', symbolName: 'alpha' },
+        ]),
+      });
+
+    // Session 1 exhausts its 3-round budget (rounds 1, 2, 3)
+    await expect(makeRuntime().run({ until: 'verified' })).rejects.toThrow(
+      /Stage 4 cold-cache verification failed after 3 attempt\(s\)/i,
+    );
+    expect(resolverAttemptsSeen).toEqual([1, 2]);
+
+    // Session 2 resumes and gets a FULL fresh 3-round per-invocation budget (global rounds 4, 5, 6)
+    const resumed = await makeRuntime().resume({ until: 'verified' });
+    expect(resumed.status).toBe('completed');
+
+    // Resolver attempts are strictly monotonic across sessions (never reset to 1, 2)
+    expect(resolverAttemptsSeen).toEqual([1, 2, 4, 5]);
+    expect(resolverDiagDirsSeen.map((d) => d.split('/').pop())).toEqual([
+      'round-1',
+      'round-2',
+      'round-4',
+      'round-5',
+    ]);
+    expect(resolverPromptsSeen[0]).toContain('round 1/3');
+    expect(resolverPromptsSeen[2]).toContain('round 4 (session 1/3)');
+    expect(resolverPromptsSeen[3]).toContain('round 5 (session 2/3)');
+
+    // Session 2 round 1 (call #4, global round 4) starts COLD (`useWarmVerify = sessionAttempt > 1`),
+    // while Session 2 round 2 (call #5, global round 5) runs WARM!
+    expect(verifyLeaseKinds[0]?.warm).toBe(false); // S1 round 1: cold
+    expect(verifyLeaseKinds[1]?.warm).toBe(true);  // S1 round 2: warm
+    expect(verifyLeaseKinds[2]?.warm).toBe(true);  // S1 round 3: warm
+    expect(verifyLeaseKinds[3]?.warm).toBe(false); // S2 round 1 (global 4): cold!
+    expect(verifyLeaseKinds[4]?.warm).toBe(true);  // S2 round 2 (global 5): warm!
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const s4Resolvers = ledger
+        .listInvocations()
+        .filter((inv) => inv.stage === 4 && inv.role === 'resolver');
+      expect(s4Resolvers.map((inv) => inv.attempt)).toEqual([1, 2, 4, 5]);
+
+      const roundSpans = ledger
+        .listSpans({ stage: 4 })
+        .filter((sp) => sp.kind === 'stage4-round');
+      expect(roundSpans).toHaveLength(6);
+      expect(roundSpans.map((sp) => sp.label)).toEqual([
+        'Stage 4 round 1/3',
+        'Stage 4 round 2/3',
+        'Stage 4 round 3/3',
+        'Stage 4 round 4 (session 1/3)',
+        'Stage 4 round 5 (session 2/3)',
+        'Stage 4 round 6 (session 3/3)',
+      ]);
+      for (const [idx, expectedMeta] of [
+        { round: 1, attempt: 1, sessionAttempt: 1, maxAttempts: 3 },
+        { round: 2, attempt: 2, sessionAttempt: 2, maxAttempts: 3 },
+        { round: 3, attempt: 3, sessionAttempt: 3, maxAttempts: 3 },
+        { round: 4, attempt: 4, sessionAttempt: 1, maxAttempts: 3 },
+        { round: 5, attempt: 5, sessionAttempt: 2, maxAttempts: 3 },
+        { round: 6, attempt: 6, sessionAttempt: 3, maxAttempts: 3 },
+      ].entries()) {
+        expect(roundSpans[idx]?.meta).toMatchObject(expectedMeta);
+      }
+    } finally {
+      ledger.close();
+    }
+
+    // Visualizer Stage 4 progress reflects multi-session round counts honestly (never `7 / 3` or `6 / 3`)
+    const s4View = await loadStage4Progress({
+      stateDir,
+      dbPath: join(stateDir, 'run.db'),
+      currentStage: 4,
+      runStatus: 'completed',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: new Date().toISOString() }],
+      maxStage4Rounds: 3,
+    });
+    expect(s4View).toBeDefined();
+    expect(s4View!.currentRound).toBeGreaterThanOrEqual(6);
+    expect(s4View!.currentSessionRound).toBe(3);
+    expect(formatStage4RoundPillLabel(s4View!)).toBe(`Round ${s4View!.currentRound} · session 3/3`);
   });
 });
