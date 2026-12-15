@@ -25,8 +25,8 @@ import {
   type AttemptRow,
   type CostBreakdown,
   type CostSummary,
-  type FlowSnapshotRow,
-  type GateResultRow,
+  type FlowStatusSummary,
+  type GateResultSummaryRow,
   type InvocationLedgerRow,
   type InvocationMetering,
   type MergeMetricsSnapshot,
@@ -262,12 +262,6 @@ export interface PlanPreviewFile {
   readonly createdAt?: string;
 }
 
-interface LatestFlowStatus {
-  readonly status?: string;
-  readonly error?: string;
-  readonly updatedAt: string;
-}
-
 interface LedgerDataset {
   readonly meta: RunMetaRow;
   readonly units: readonly UnitRow[];
@@ -276,11 +270,11 @@ interface LedgerDataset {
   readonly safePoints: readonly SafePointRecord[];
   readonly invocations: readonly InvocationLedgerRow[];
   readonly cost: CostSummary;
-  readonly gates: readonly GateResultRow[];
+  readonly gates: readonly GateResultSummaryRow[];
   readonly obligations: readonly ObligationRecord[];
   readonly sessions: readonly RunSessionRow[];
   readonly spans: readonly ActivitySpanRow[];
-  readonly flow?: LatestFlowStatus;
+  readonly flow?: FlowStatusSummary;
   readonly cumulativeMerge: MergeMetricsSnapshot;
 }
 
@@ -301,43 +295,6 @@ function maxIsoTimestamp(a: string, b?: string): string {
     return b;
   }
   return a;
-}
-
-function parseFlowError(rawError: unknown): string | undefined {
-  if (typeof rawError === 'string' && rawError.trim().length > 0) {
-    return rawError.trim();
-  }
-  if (rawError && typeof rawError === 'object' && !Array.isArray(rawError)) {
-    const msg = (rawError as Record<string, unknown>)['message'];
-    if (typeof msg === 'string' && msg.trim().length > 0) {
-      return msg.trim();
-    }
-  }
-  return undefined;
-}
-
-function extractLatestFlowStatus(
-  rows: readonly FlowSnapshotRow[],
-  generation?: number,
-): LatestFlowStatus | undefined {
-  if (rows.length === 0) return undefined;
-  const matching =
-    generation !== undefined ? rows.filter((r) => r.generation === generation) : rows;
-  const candidates = matching.length > 0 ? matching : rows;
-  const sorted = [...candidates].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const chosen = sorted[0];
-  if (!chosen) return undefined;
-  const snapObj =
-    chosen.snapshot && typeof chosen.snapshot === 'object' && !Array.isArray(chosen.snapshot)
-      ? (chosen.snapshot as Record<string, unknown>)
-      : undefined;
-  const status = typeof snapObj?.['status'] === 'string' ? snapObj['status'] : undefined;
-  const error = parseFlowError(snapObj?.['error']);
-  return {
-    ...(status !== undefined ? { status } : {}),
-    ...(error !== undefined ? { error } : {}),
-    updatedAt: chosen.updatedAt,
-  };
 }
 
 function mapLedgerUnitStatus(status: string, certStatus?: string): UnitProgressStatus {
@@ -363,11 +320,11 @@ function readLedgerDataset(dbPath: string): LedgerDataset | undefined {
       safePoints: ledger.listSafePoints(),
       invocations,
       cost: summarizeInvocationCosts(invocations),
-      gates: ledger.listGateResults(),
+      gates: ledger.listGateResultSummaries(),
       obligations: ledger.listObligations(),
       sessions: ledger.listSessions(),
       spans: ledger.listSpans(),
-      flow: extractLatestFlowStatus(ledger.listFlowSnapshots(), meta.generation),
+      flow: ledger.getLatestFlowStatus(meta.generation),
       cumulativeMerge: ledger.getCumulativeMergeMetrics(),
     };
   } catch {
@@ -391,7 +348,7 @@ function projectSessions(params: {
   readonly lock: RunLockInspection;
   readonly meta: RunMetaRow;
   readonly invocations: readonly InvocationLedgerRow[];
-  readonly gates: readonly GateResultRow[];
+  readonly gates: readonly GateResultSummaryRow[];
   readonly safePoints: readonly SafePointRecord[];
   readonly nowMs: number;
   readonly localHostname: string;
@@ -914,7 +871,7 @@ async function projectActiveAgents(params: {
   return { activeAgents, liveSpans };
 }
 
-function inferGateStage(gate: GateResultRow): number {
+function inferGateStage(gate: GateResultSummaryRow): number {
   if (
     gate.id.startsWith('stage4:')
     || gate.scopeKind === 'workspace'
@@ -1034,7 +991,7 @@ function buildStageSummaries(params: {
   readonly currentStage: number;
   readonly runStatus: RunProcessStatus;
   readonly invocations: readonly InvocationLedgerRow[];
-  readonly gates: readonly GateResultRow[];
+  readonly gates: readonly GateResultSummaryRow[];
   readonly spans: readonly ActivitySpanRow[];
   readonly sessions: readonly SessionSummary[];
   readonly nowMs: number;
@@ -1269,7 +1226,7 @@ function buildNodeTelemetry(params: {
   readonly taskRows: readonly TaskRow[];
   readonly invocations: readonly InvocationLedgerRow[];
   readonly attempts: readonly AttemptRow[];
-  readonly gates: readonly GateResultRow[];
+  readonly gates: readonly GateResultSummaryRow[];
   readonly spans: readonly ActivitySpanRow[];
   readonly liveSpans: readonly ActivitySpanRow[];
   readonly activeAgents: readonly ActiveAgentSummary[];
@@ -1500,7 +1457,7 @@ function projectLifecycleTaskStatuses(params: {
   readonly activeAgents: readonly ActiveAgentSummary[];
   readonly liveSpans: readonly ActivitySpanRow[];
   readonly spans: readonly ActivitySpanRow[];
-  readonly gates: readonly GateResultRow[];
+  readonly gates: readonly GateResultSummaryRow[];
   readonly invocations: readonly InvocationLedgerRow[];
   readonly progressJson?: ProgressSnapshot;
   readonly canSupplementProgress: boolean;
@@ -1717,7 +1674,7 @@ function resolveRunLivenessStatus(params: {
   readonly lock: RunLockInspection;
   readonly runId: string;
   readonly meta?: RunMetaRow;
-  readonly flow?: LatestFlowStatus;
+  readonly flow?: FlowStatusSummary;
   readonly activeSafePoints: readonly SafePointSummary[];
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
@@ -2907,7 +2864,7 @@ export async function loadHistoryPayload(
   }
   for (const g of dataset.gates) {
     if (!g.passed) {
-      const firstMsg = g.findings[0]?.message;
+      const firstMsg = g.firstFindingMessage;
       failures.push({
         kind: 'gate',
         id: g.id,
@@ -2915,7 +2872,7 @@ export async function loadHistoryPayload(
         generation: g.generation,
         stage: inferGateStage(g),
         ...(g.scopeKind === 'unit' ? { unitId: g.scopeId } : g.scopeKind === 'task' ? { taskId: g.scopeId } : {}),
-        title: `Gate ${g.gateName} failed (${g.findings.length} finding${g.findings.length === 1 ? '' : 's'})`,
+        title: `Gate ${g.gateName} failed (${g.findingCount} finding${g.findingCount === 1 ? '' : 's'})`,
         ...(firstMsg !== undefined ? { detail: firstMsg } : {}),
       });
     }
