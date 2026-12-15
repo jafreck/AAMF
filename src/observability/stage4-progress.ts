@@ -475,7 +475,9 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
     // a duplicate round. Any prior failing gate or sessionId change still opens a new round.
     const canReplaceColdCertGate =
       sameTreeAndScope
-      && current.scopeId === 'verified'
+      && (current.scopeId === 'verified'
+        || current.scopeId === 'final'
+        || current.scopeId.startsWith('final-'))
       && !isAuditGateName(gate.gateName)
       && current.gateNames.has(gate.gateName)
       && current.sessionId === entry.sessionId

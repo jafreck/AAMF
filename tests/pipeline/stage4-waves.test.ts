@@ -34,6 +34,7 @@ import {
   areDeterministicGatesPassing,
   buildStage4FailureManifestJson,
   deriveGenericFamilyStem,
+  extractStage4FailureItems,
   formatStage4FailureSummaryMarkdown,
   partitionStage4FailureClusters,
 } from '../../src/pipeline/index.js';
@@ -1891,6 +1892,542 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       ]);
       expect(roundSpans.map((sp) => sp.meta?.['round'])).toEqual([1, 2, 3, 4]);
       expect(roundSpans.map((sp) => sp.meta?.['sessionAttempt'])).toEqual([1, 2, 1, 2]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('preserves multiple distinct cross-unit audit findings on the same file and clusters multi-unit audit findings for parallel waves', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'capi', name: 'C API', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
+    ];
+    const results: GateResult[] = [
+      {
+        gateName: 'verified-build',
+        tier: 3,
+        passed: true,
+        treeOid: 'a'.repeat(40),
+        durationMs: 1,
+        findings: [],
+        evidence: { gateKind: 'build' },
+      },
+      {
+        gateName: 'verified-cross-unit-audit',
+        tier: 3,
+        passed: false,
+        treeOid: 'a'.repeat(40),
+        durationMs: 1,
+        findings: [
+          {
+            id: 'missing-export:crates/capi/src/lib.rs:exports',
+            severity: 'critical',
+            category: 'missing-export',
+            filePath: 'crates/capi/src/lib.rs',
+            line: 100,
+            message: 'Missing C export foo',
+          },
+          {
+            id: 'abi:crates/capi/src/lib.rs:callbacks',
+            severity: 'critical',
+            category: 'abi',
+            filePath: 'crates/capi/src/lib.rs',
+            line: 200,
+            message: 'Missing callback table bar',
+          },
+          {
+            id: 'unwired:crates/engine/src/vtab.rs:vocab',
+            severity: 'critical',
+            category: 'unwired-integration',
+            filePath: 'crates/engine/src/vtab.rs',
+            line: 45,
+            message: 'Virtual table module not registered',
+          },
+          {
+            id: 'parity:crates/engine/src/vtab.rs:destroy',
+            severity: 'critical',
+            category: 'parity',
+            filePath: 'crates/engine/src/vtab.rs',
+            line: 90,
+            message: 'xDestroy rejected prematurely',
+          },
+        ],
+        evidence: { gateKind: 'semantic-audit' },
+      },
+    ];
+
+    const items = extractStage4FailureItems(results, units);
+    expect(items).toHaveLength(4);
+    expect(areDeterministicGatesPassing(results)).toBe(true);
+
+    const partition = partitionStage4FailureClusters({
+      results,
+      maxClusters: 2,
+      units,
+    });
+    expect(partition.totalItems).toBe(4);
+    expect(partition.clusters).toHaveLength(2);
+    expect(
+      partition.clusters
+        .map((c) => c.targetUnits)
+        .sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? '')),
+    ).toEqual([['capi'], ['engine']]);
+  });
+
+  it('converges pre-safe/verified cross-unit audit failures through bounded resolver repair, mandatory cold re-verification, and re-audit', async () => {
+    const root = await makeTempDir('stage4-verified-audit-retry');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-verified-audit-retry',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    let stage4AuditCalls = 0;
+    let resolverCalls = 0;
+    let sawSuggestedFix = false;
+    const oracleWarmFlags: boolean[] = [];
+
+    const handler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Stage 3 unit audit passed',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        stage4AuditCalls += 1;
+        const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        if (!content.includes('AUDIT_EXPORT_FIXED')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Cross-unit audit found missing export',
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [
+                {
+                  id: 'missing-export:crates/u1/src/impl_u1.rs:core_fn',
+                  severity: 'critical',
+                  category: 'missing-export',
+                  filePath: 'crates/u1/src/impl_u1.rs',
+                  line: 1,
+                  message: 'core_fn export missing from C surface',
+                  suggestedFix: 'Export core_fn with AUDIT_EXPORT_FIXED marker',
+                },
+              ],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Cross-unit audit clean',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+            findings: [],
+          },
+        };
+      },
+      resolver: async (req) => {
+        resolverCalls += 1;
+        if (req.prompt.includes('Export core_fn with AUDIT_EXPORT_FIXED marker')) {
+          sawSuggestedFix = true;
+        }
+        await writeTargetFile(
+          req.cwd,
+          'crates/u1/src/impl_u1.rs',
+          '// AUDIT_EXPORT_FIXED\npub fn run_u1() -> i32 { 42 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 42); } }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed cross-unit audit finding',
+            resolvedFindingIds: ['missing-export:crates/u1/src/impl_u1.rs:core_fn'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'verify-oracle') {
+        oracleWarmFlags.push(Boolean(req.env?.['CARGO_TARGET_DIR']));
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-verified-audit-retry',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(stage4AuditCalls).toBe(2);
+    expect(resolverCalls).toBe(1);
+    expect(sawSuggestedFix).toBe(true);
+    // Round 1 cold -> audit fail -> resolver edit -> Round 2 warm -> Round 2 mandatory cold -> audit pass
+    expect(oracleWarmFlags).toEqual([false, true, false]);
+  });
+
+  it('fails fast without invoking resolver when the cross-unit auditor invocation itself errors, and respects maxStage4Rounds on unresolved audit findings', async () => {
+    const root = await makeTempDir('stage4-audit-error-and-budget');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    // Part A: auditor invocation fails (non-zero exit) -> do NOT send auditor crash to resolver
+    let resolverCallsPartA = 0;
+    const specA = parseMigrationSpec({
+      projectName: 'stage4-audit-crash',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 3, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const baseHandlerA = makeStandardAgentHandler(units, {
+      resolver: async () => {
+        resolverCallsPartA += 1;
+        return {
+          json: {
+            status: 'completed',
+            summary: 'should not be called',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: [],
+          },
+        };
+      },
+    });
+    const sandboxA: SandboxExecutor = {
+      confined: true,
+      async exec(req) {
+        if (
+          req.profile === 'online-agent'
+          && req.command === 'mock-agent'
+          && req.args?.[0] === 'auditor'
+          && (req.stdin ?? '').includes('Cross-Unit Final Audit Scope')
+        ) {
+          return { exitCode: 1, stdout: '', stderr: 'auditor process crashed', durationMs: 1, timedOut: false };
+        }
+        return createMockSandbox(baseHandlerA).exec(req);
+      },
+    };
+
+    const runtimeA = new AamfRuntime(specA, {
+      runId: 'run-audit-crash',
+      sandbox: sandboxA,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+    });
+
+    await expect(runtimeA.run({ until: 'verified' })).rejects.toThrow(
+      /Stage 4 cross-unit audit failed before safe\/verified/i,
+    );
+    expect(resolverCallsPartA).toBe(0);
+
+    // Part B: maxStage4Rounds: 1 with persistent audit finding -> fails cleanly with zero resolver calls
+    const rootB = await makeTempDir('stage4-audit-budget-one');
+    const stateDirB = join(rootB, 'state');
+    const targetDirB = join(rootB, 'target');
+    let resolverCallsPartB = 0;
+    const specB = parseMigrationSpec({
+      projectName: 'stage4-audit-budget-one',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDirB,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 1, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir: stateDirB, confinement: { enabled: false } },
+    });
+    const handlerB = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'unit audit ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'unresolved cross-unit finding',
+            outputFiles: [],
+            passed: false,
+            coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+            findings: [
+              {
+                id: 'parity:u1:missing',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u1/src/impl_u1.rs',
+                message: 'still missing feature',
+              },
+            ],
+          },
+        };
+      },
+      resolver: async () => {
+        resolverCallsPartB += 1;
+        return {
+          json: {
+            status: 'completed',
+            summary: 'should not run with maxStage4Rounds=1',
+            resolvedFindingIds: [],
+            unresolvedFindingIds: [],
+            modifiedFiles: [],
+          },
+        };
+      },
+    });
+    const runtimeB = new AamfRuntime(specB, {
+      runId: 'run-audit-budget-one',
+      sandbox: createMockSandbox(handlerB),
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+    });
+
+    await expect(runtimeB.run({ until: 'verified' })).rejects.toThrow(
+      /Stage 4 cross-unit audit failed before safe\/verified after 1 attempt\(s\)/i,
+    );
+    expect(resolverCallsPartB).toBe(0);
+  });
+
+  it('recovers post-finalization role regressions and final cross-unit audit failures via bounded convergence before recording safe/final', async () => {
+    const root = await makeTempDir('stage4-finalization-and-final-audit-retry');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-finalization-retry',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 2, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    let e2eRepairCalls = 0;
+    let finalAuditRepairCalls = 0;
+    let finalAuditCalls = 0;
+    let sawVerifiedAudit = false;
+
+    const handler = makeStandardAgentHandler(units, {
+      'e2e-tester': async (req) => {
+        // Introduce a failing E2E test that triggers post-e2e-tester resolver recovery
+        await writeTargetFile(req.cwd, 'tests/e2e.rs', '// BROKEN_E2E\n#[test] fn e2e_ok() { panic!(); }\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Added initial e2e test',
+            suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: ['u1'], scenarios: ['smoke'] }],
+          },
+        };
+      },
+      'doc-writer': async (req) => {
+        await writeTargetFile(req.cwd, 'MIGRATION.md', '# Draft docs (NEEDS_FINAL_AUDIT_FIX)\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Added migration docs',
+            documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
+          },
+        };
+      },
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Stage 3 audit ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        const docs = await readFile(join(req.cwd, 'MIGRATION.md'), 'utf-8').catch(() => '');
+        if (!docs) {
+          // Pre-safe/verified cross-unit audit passes cleanly
+          sawVerifiedAudit = true;
+          return {
+            json: {
+              status: 'completed',
+              summary: 'verified audit ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        // Final cross-unit audit after e2e-tester + doc-writer
+        finalAuditCalls += 1;
+        if (docs.includes('NEEDS_FINAL_AUDIT_FIX')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'final audit found doc mismatch',
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: ['MIGRATION.md'], checkedSymbols: [] },
+              findings: [
+                {
+                  id: 'docs:MIGRATION.md:stale-note',
+                  severity: 'major',
+                  category: 'documentation',
+                  filePath: 'MIGRATION.md',
+                  message: 'MIGRATION.md contains unresolved draft marker',
+                  suggestedFix: 'Replace draft marker with verified documentation',
+                },
+              ],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'final audit ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['MIGRATION.md', 'tests/e2e.rs'], checkedSymbols: [] },
+            findings: [],
+          },
+        };
+      },
+      resolver: async (req) => {
+        if (req.prompt.includes('final-e2e-tester')) {
+          e2eRepairCalls += 1;
+          await writeTargetFile(req.cwd, 'tests/e2e.rs', '// FIXED_E2E\n#[test] fn e2e_ok() { assert!(true); }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Repaired broken E2E test',
+              resolvedFindingIds: ['e2e'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['tests/e2e.rs'],
+            },
+          };
+        }
+        finalAuditRepairCalls += 1;
+        await writeTargetFile(req.cwd, 'MIGRATION.md', '# Verified Migration Notes\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed final audit doc finding',
+            resolvedFindingIds: ['docs:MIGRATION.md:stale-note'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['MIGRATION.md'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'mock-test') {
+        const e2e = await readFile(join(req.cwd, 'tests/e2e.rs'), 'utf-8').catch(() => '');
+        if (e2e.includes('BROKEN_E2E')) {
+          return { exitCode: 1, stdout: 'test e2e_ok ... FAILED', stderr: 'e2e panic', durationMs: 1, timedOut: false };
+        }
+      }
+      if (req.command === 'verify-oracle') {
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-finalization-retry',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+    });
+
+    const res = await runtime.run({ until: 'final' });
+    expect(res.status).toBe('completed');
+    expect(res.stage4?.stoppedAtVerified).toBe(false);
+    expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(sawVerifiedAudit).toBe(true);
+    expect(e2eRepairCalls).toBe(1);
+    expect(finalAuditCalls).toBe(2);
+    expect(finalAuditRepairCalls).toBe(1);
+
+    // Final tree must have BOTH passing cold verification AND passing final-cross-unit-audit!
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const finalSp = ledger.getSafePoint('final');
+      expect(finalSp?.treeOid).toBe(res.stage4?.finalTree);
+      const finalGates = ledger
+        .listGateResults({ generation: res.generation })
+        .filter((g) => g.treeOid === res.stage4?.finalTree);
+      expect(finalGates.some((g) => g.gateName === 'final-test' && g.passed)).toBe(true);
+      expect(finalGates.some((g) => g.gateName === 'oracle-verify' && g.passed)).toBe(true);
+      expect(finalGates.some((g) => g.gateName === 'final-cross-unit-audit' && g.passed)).toBe(true);
     } finally {
       ledger.close();
     }

@@ -437,8 +437,11 @@ export function extractStage4FailureItems(
 
   const pushItem = (item: Omit<Stage4FailureItem, 'family' | 'targetUnit'> & {
     readonly forcedUnitId?: string;
+    readonly dedupId?: string;
   }): void => {
-    const dedupKey = `${item.gateName}\0${item.subject}`;
+    const dedupKey = item.dedupId
+      ? `${item.gateName}\0id:${item.dedupId}`
+      : `${item.gateName}\0${item.subject}`;
     if (seenKeys.has(dedupKey)) return;
     seenKeys.add(dedupKey);
 
@@ -505,13 +508,16 @@ export function extractStage4FailureItems(
     // Fallback to structured gate findings when raw streams yielded no individual failure lines
     if (items.length === beforeCount) {
       for (const finding of gate.findings) {
-        const subject = finding.filePath ?? finding.id;
+        const subject = finding.filePath
+          ? (finding.line !== undefined ? `${finding.filePath}:${finding.line}` : finding.filePath)
+          : finding.id;
         pushItem({
           gateName: gate.gateName,
           subject,
+          dedupId: finding.id,
           reason: finding.message,
           specificReason: finding.message,
-          rawLine: `[${finding.category}] ${subject}: ${finding.message}`,
+          rawLine: `[${finding.category}] ${subject} (${finding.id}): ${finding.message}`,
         });
       }
     }
@@ -1094,6 +1100,7 @@ export async function runStage4ParallelWave(
                     message: f.message,
                     ...(f.filePath ? { filePath: f.filePath } : {}),
                     ...(f.line !== undefined ? { line: f.line } : {}),
+                    ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
                   })),
                 },
               });
