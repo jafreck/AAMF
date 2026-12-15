@@ -1463,12 +1463,14 @@ function deriveUnitActivePhase(
   if (hasKind('unit-gate-det')) return 'Unit Gates';
   if (hasKind('unit-publish')) return 'Publishing';
   if (hasKind('api-evolution')) return 'API Evolution';
-  if (liveUnitAgents.some((a) => a.taskId === `spine:${unitId}`)) return 'Spine';
-  if (liveUnitAgents.some((a) => a.taskId === `integrate:${unitId}`)) return 'Integrate';
+  if (hasKind('spine') || liveUnitAgents.some((a) => a.taskId === `spine:${unitId}`)) return 'Spine';
+  if (hasKind('integrate') || liveUnitAgents.some((a) => a.taskId === `integrate:${unitId}`)) return 'Integrate';
   const liveAuditors = liveUnitAgents.filter((a) => a.role === 'auditor');
   if (liveAuditors.length > 0) return `Audit (${liveAuditors.length})`;
   const liveImpls = liveUnitAgents.filter((a) => a.role === 'implementer' || a.taskId !== undefined);
   if (liveImpls.length > 0) return `Implementing ${liveImpls.length}`;
+  const liveTaskSpans = liveUnitSpans.filter((s) => s.kind === 'task');
+  if (liveTaskSpans.length > 0) return `Verifying ${liveTaskSpans.length}`;
   return undefined;
 }
 

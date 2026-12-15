@@ -1677,4 +1677,86 @@ describe('observability/run-state-projector', () => {
     expect(compound.nodes.find((n) => n.taskId === 'integrate:wide-u2')?.state).toBe('integrated');
     expect(compound.plannedStateCounts.integrated).toBe(6);
   });
+
+  it('preserves activePhase for live spine/integrate/task spans during local verification without inflating activeAgents', async () => {
+    const dir = await makeTempDir('span-local-verify-phases');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'run-v', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running', generation: 0 });
+      ledger.startSession({ sessionId: 'ses-v', generation: 0, pid: 88888, hostname: 'v-host', command: 'run', startedAt: '2026-12-14T12:00:00.000Z' });
+      for (const uid of ['u-sp', 'u-in', 'u-tk']) {
+        ledger.upsertUnit(0, { unitId: uid, targetPath: `crates/${uid}`, status: 'in-progress' });
+      }
+      ledger.startSpan({ sessionId: 'ses-v', generation: 0, stage: 3, kind: 'spine', unitId: 'u-sp', taskId: 'spine:u-sp', startedAt: '2026-12-14T12:01:00.000Z' });
+      ledger.startSpan({ sessionId: 'ses-v', generation: 0, stage: 3, kind: 'integrate', unitId: 'u-in', taskId: 'integrate:u-in', startedAt: '2026-12-14T12:01:00.000Z' });
+      ledger.startSpan({ sessionId: 'ses-v', generation: 0, stage: 3, kind: 'task', unitId: 'u-tk', taskId: 'u-tk-t1', startedAt: '2026-12-14T12:01:00.000Z' });
+    } finally {
+      ledger.close();
+    }
+    await writeJson(join(dir, 'run.lock'), {
+      version: 1, projectName: 'v-proj', runId: 'run-v', pid: 88888, hostname: 'v-host', acquiredAt: '2026-12-14T12:00:00.000Z',
+    });
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'v-proj',
+      hostname: 'v-host',
+      isPidAlive: (pid) => pid === 88888,
+      now: () => Date.parse('2026-12-14T12:02:00.000Z'),
+    });
+    expect(snap!.activeWorkers).toBe(0);
+    expect(snap!.activeAgents).toEqual([]);
+    expect(snap!.unitTelemetry?.['u-sp']?.activePhase).toBe('Spine');
+    expect(snap!.unitTelemetry?.['u-in']?.activePhase).toBe('Integrate');
+    expect(snap!.unitTelemetry?.['u-tk']?.activePhase).toBe('Verifying 1');
+  });
+
+  it('serializes ProgressReporter progress.json writes and preserves cached stage4 across writeJsonSnapshot', async () => {
+    const dir = await makeTempDir('progress-json-ordering');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({ runId: 'run-ord', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running', generation: 0 });
+      ledger.recordGateResult(0, {
+        id: 'g-s4',
+        scopeKind: 'final',
+        scopeId: 'verified',
+        gateName: 'verified-build',
+        passed: true,
+        treeOid: 'b'.repeat(40),
+        durationMs: 120,
+        findings: [],
+        createdAt: '2026-12-14T12:01:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const reporter = new ProgressReporter({ projectName: 'ord-proj', runId: 'run-ord', maxWorkers: 4 });
+    reporter.setStage(4, 'Stage 4: Finalize & Certify');
+    reporter.setActiveWorkers(2);
+
+    // Overlap a full writeSnapshot (which reconciles Stage 4 + renders HTML) with rapid activeWorkers transitions
+    const fullWrite = reporter.writeSnapshot(dir);
+    reporter.setActiveWorkers(1);
+    const jsonWrite1 = reporter.writeJsonSnapshot(dir);
+    reporter.setActiveWorkers(0);
+    const jsonWrite2 = reporter.writeJsonSnapshot(dir);
+    await Promise.all([fullWrite, jsonWrite1, jsonWrite2]);
+
+    const { readJson } = await import('../../src/util/fs.js');
+    const persisted = await readJson<{ activeWorkers: number; stage4?: { rounds: readonly unknown[] } }>(join(dir, 'progress.json'));
+    expect(persisted.activeWorkers).toBe(0);
+    expect(persisted.stage4?.rounds).toHaveLength(1);
+
+    // Subsequent writeJsonSnapshot still preserves cached stage4, and rewinding stage < 4 clears it
+    reporter.setActiveWorkers(1);
+    await reporter.writeJsonSnapshot(dir);
+    const persistedAgain = await readJson<{ activeWorkers: number; stage4?: { rounds: readonly unknown[] } }>(join(dir, 'progress.json'));
+    expect(persistedAgain.activeWorkers).toBe(1);
+    expect(persistedAgain.stage4?.rounds).toHaveLength(1);
+
+    reporter.setStage(3, 'Stage 3');
+    await reporter.writeJsonSnapshot(dir);
+    const rewound = await readJson<{ stage4?: unknown }>(join(dir, 'progress.json'));
+    expect(rewound.stage4).toBeUndefined();
+  });
 });
