@@ -222,6 +222,109 @@ export const Stage4PendingSerialHandoffSchema = z.object({
 
 export type Stage4PendingSerialHandoff = z.infer<typeof Stage4PendingSerialHandoffSchema>;
 
+export const Stage4FindingAttemptOutcomeSchema = z.enum([
+  'promoted',
+  'gate-failed',
+  'no-edits',
+  'agent-failed',
+  'skipped-dep',
+]);
+
+export type Stage4FindingAttemptOutcome = z.infer<typeof Stage4FindingAttemptOutcomeSchema>;
+
+export const Stage4FindingAttemptSchema = z.object({
+  round: z.number().int().positive(),
+  workPackageId: z.string().min(1),
+  outcome: Stage4FindingAttemptOutcomeSchema,
+  summary: z.string(),
+  modifiedFiles: z.array(z.string().min(1)),
+  failureReason: z.string().min(1).optional(),
+}).strict();
+
+export type Stage4FindingAttempt = z.infer<typeof Stage4FindingAttemptSchema>;
+
+export const Stage4RemediationPackageStatusSchema = z.enum([
+  'pending',
+  'promoted',
+  'failed',
+  'skipped',
+]);
+
+export type Stage4RemediationPackageStatus = z.infer<typeof Stage4RemediationPackageStatusSchema>;
+
+export const Stage4RemediationPackageSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  findingIds: z.array(z.string().min(1)).min(1),
+  targetUnits: z.array(z.string().min(1)),
+  affectedPaths: z.array(z.string().min(1)),
+  dependsOn: z.array(z.string().min(1)),
+  designBrief: z.string().min(1),
+  antiPatterns: z.array(z.string().min(1)),
+  verificationHint: z.string(),
+  status: Stage4RemediationPackageStatusSchema,
+  commitOid: z.string().min(1).optional(),
+  modifiedFiles: z.array(z.string().min(1)).optional(),
+  failureReason: z.string().min(1).optional(),
+}).strict();
+
+export type Stage4RemediationPackage = z.infer<typeof Stage4RemediationPackageSchema>;
+
+export const Stage4RemediationBatchDuplicateSchema = z.object({
+  duplicateId: z.string().min(1),
+  canonicalId: z.string().min(1),
+  reason: z.string().min(1),
+}).strict();
+
+export type Stage4RemediationBatchDuplicate = z.infer<typeof Stage4RemediationBatchDuplicateSchema>;
+
+export const Stage4RemediationBatchModeSchema = z.enum(['audit', 'oracle']);
+
+export type Stage4RemediationBatchMode = z.infer<typeof Stage4RemediationBatchModeSchema>;
+
+export const Stage4RemediationBatchSchema = z.object({
+  batchId: z.string().min(1),
+  batchMode: Stage4RemediationBatchModeSchema.default('audit'),
+  sourceRound: z.number().int().positive(),
+  preBatchCommit: z.string().min(1),
+  preBatchTree: z.string().min(1),
+  lastPromotedCommit: z.string().min(1),
+  lastPromotedTree: z.string().min(1),
+  packages: z.array(Stage4RemediationPackageSchema),
+  duplicates: z.array(Stage4RemediationBatchDuplicateSchema).optional(),
+  findings: z.array(GateFindingSchema).optional(),
+}).strict();
+
+export type Stage4RemediationBatch = z.infer<typeof Stage4RemediationBatchSchema>;
+
+export const Stage4AuditShardSnapshotSchema = z.object({
+  shardId: z.string().min(1),
+  sweepsRun: z.number().int().nonnegative(),
+  lastAuditedTree: z.string().min(1).optional(),
+  frozenQueue: z.array(GateFindingSchema),
+  activeRegressions: z.array(GateFindingSchema),
+  strictFrozenRegressionsAdded: z.number().int().nonnegative(),
+  strictFrozenBaselineSize: z.number().int().nonnegative().optional(),
+  lastPassed: z.boolean(),
+  lastCheckedFiles: z.array(z.string()),
+  lastCheckedSymbols: z.array(z.string()),
+}).strict();
+
+export type Stage4AuditShardSnapshot = z.infer<typeof Stage4AuditShardSnapshotSchema>;
+
+export const Stage4RemediationStateSchema = z.object({
+  scopeLabel: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  auditShards: z.array(Stage4AuditShardSnapshotSchema),
+  findingHistory: z.record(z.string().min(1), z.array(Stage4FindingAttemptSchema)),
+  activeBatch: Stage4RemediationBatchSchema.optional(),
+  lastCompletedBatch: Stage4RemediationBatchSchema.optional(),
+  pendingDiffAuditFindings: z.array(GateFindingSchema).optional(),
+  updatedAt: z.string().min(1),
+}).strict();
+
+export type Stage4RemediationState = z.infer<typeof Stage4RemediationStateSchema>;
+
 export const GateTierSchema = z.union([
   z.literal(0),
   z.literal(1),

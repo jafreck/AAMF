@@ -2987,4 +2987,68 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       expect(stepMatch![1]).not.toContain(forbidden);
     }
   });
+
+  it('excludes advisory *-diff-audit gate rows from round counting, latestGates, and Stage 4 status transitions', async () => {
+    const dir = await makeTempDir('stage4-diff-audit-excluded');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-diff-audit-obs',
+        planHash: 'd'.repeat(64),
+        activeCommit: tree2,
+        status: 'running',
+        generation: 0,
+      });
+      recordVerificationPass(ledger, 0, {
+        treeOid: tree1,
+        createdAt: '2026-12-14T16:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'r1 mismatch' }],
+      });
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:verified-diff-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-diff-audit',
+        treeOid: tree2,
+        passed: false,
+        findings: [{ id: 'da-1', severity: 'critical', category: 'parity', message: 'advisory diff regression' }],
+        durationMs: 2500,
+        createdAt: '2026-12-14T16:01:00.000Z',
+      });
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:diff-audit:2',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'diff-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        durationMs: 1000,
+        createdAt: '2026-12-14T16:01:05.000Z',
+      });
+
+      expect(countStage4VerifiedRounds(ledger.listGateResults({ generation: 0, scopeId: 'verified' }))).toBe(1);
+    } finally {
+      ledger.close();
+    }
+
+    const view = await loadStage4Progress({
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxStage4Rounds: 5,
+    });
+    expect(view).toBeDefined();
+    expect(view!.currentRound).toBe(1);
+    expect(view!.rounds).toHaveLength(1);
+    expect(view!.latestGates.some((g) => g.gateName.includes('diff-audit'))).toBe(false);
+    expect(view!.status).toBe('resolving');
+  });
 });

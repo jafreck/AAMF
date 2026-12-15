@@ -2995,58 +2995,19 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           },
         };
       },
-      auditor: async (req) => {
-        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-          return {
-            json: {
-              status: 'completed',
-              summary: 'stage3 ok',
-              outputFiles: [],
-              passed: true,
-              coverage: { checkedFiles: [], checkedSymbols: [] },
-              findings: [],
-            },
-          };
-        }
-        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const shared = await readFile(join(req.cwd, 'shared.txt'), 'utf-8').catch(() => '');
-        const findings = [];
-        if (!u1.includes('U1_CLEAN')) {
-          findings.push(
-            { id: 'audit:u1:1', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', line: 1, message: 'u1 finding 1' },
-            { id: 'audit:u1:2', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', line: 2, message: 'u1 finding 2' },
-          );
-        }
-        if (!u2.includes('U2_CLEAN')) {
-          findings.push(
-            { id: 'audit:u2:1', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', line: 1, message: 'u2 finding 1' },
-          );
-        }
-        if (!shared.includes('GAMMA_CLEAN')) {
-          findings.push(
-            { id: 'audit:gamma:1', severity: 'critical', category: 'parity', filePath: 'gamma.spec', line: 1, message: 'gamma finding 1' },
-          );
-        }
-        return {
-          json: {
-            status: 'completed',
-            summary: findings.length === 0 ? 'clean' : 'findings open',
-            outputFiles: [],
-            passed: findings.length === 0,
-            coverage: { checkedFiles: ['shared.txt'], checkedSymbols: [] },
-            findings,
-          },
-        };
-      },
       resolver: async (req) => {
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           if (req.prompt.includes('`mock-lint`')) {
             sawLintCommandInWavePrompt = true;
           }
+          const assignmentSection =
+            req.prompt.split('### Assigned Cluster ')[1]?.split('\n\n### ')[0] ?? '';
           if (req.prompt.includes('`unit:u1`')) {
-            // Cluster 0 (u1) prompt must contain u1 findings and NOT u2's finding
-            if (req.prompt.includes('u1 finding 1') && !req.prompt.includes('u2 finding 1')) {
+            // Cluster 0 (u1) assignment must contain u1 findings and NOT u2's finding
+            if (
+              assignmentSection.includes('u1 finding 1')
+              && !assignmentSection.includes('u2 finding 1')
+            ) {
               sawU1OnlyFindingsInU1Prompt = true;
             }
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// U1_CLEAN\npub fn run_u1() -> i32 { 1 }\n');
@@ -3086,7 +3047,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           json: {
             status: 'completed',
             summary: 'fixed remaining serially',
-            resolvedFindingIds: ['audit:u2:1', 'audit:gamma:1'],
+            resolvedFindingIds: ['crates/u2/src/impl_u2.rs:1', 'gamma.spec'],
             unresolvedFindingIds: [],
             modifiedFiles: ['crates/u2/src/impl_u2.rs', 'shared.txt'],
           },
@@ -3097,7 +3058,31 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-wave-isolation-guards',
-      sandbox: createMockSandbox(handler),
+      sandbox: createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+          const shared = await readFile(join(req.cwd, 'shared.txt'), 'utf-8').catch(() => '');
+          const lines: string[] = [];
+          if (!u1.includes('U1_CLEAN')) {
+            lines.push(
+              '  [ORACLE FAIL] crates/u1/src/impl_u1.rs:1: u1 finding 1',
+              '  [ORACLE FAIL] crates/u1/src/impl_u1.rs:2: u1 finding 2',
+            );
+          }
+          if (!u2.includes('U2_CLEAN')) {
+            lines.push('  [ORACLE FAIL] crates/u2/src/impl_u2.rs:1: u2 finding 1');
+          }
+          if (!shared.includes('GAMMA_CLEAN')) {
+            lines.push('  [ORACLE FAIL] gamma.spec: gamma finding 1');
+          }
+          if (lines.length > 0) {
+            return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+          }
+          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      }),
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
         { path: 'src/alpha.c', symbolName: 'alpha' },
@@ -3614,53 +3599,8 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           if (req.prompt.includes('source-file, discharged')) {
             workspaceSeamSawDischargedSourceOb = true;
           }
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          if (!u1.includes('U1_ALL_16_FIXED')) {
-            // Emit 260 critical findings on u1 (>250) + 16 major findings on u2 to verify
-            // skewed high-volume waves never starve lower-severity sibling clusters and cap each worker at 30.
-            return {
-              json: {
-                status: 'completed',
-                summary: '260 u1 findings',
-                outputFiles: [],
-                passed: false,
-                coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
-                findings: Array.from({ length: 260 }, (_, i) => ({
-                  id: `parity:u1:bug-${String(i + 1).padStart(3, '0')}`,
-                  severity: 'critical' as const,
-                  category: 'parity',
-                  filePath: 'crates/u1/src/impl_u1.rs',
-                  line: i + 1,
-                  message: `u1 defect #${i + 1}`,
-                  suggestedFix: `U1_FIX_HINT_${i + 1}`,
-                })),
-              },
-            };
-          }
           return {
             json: { status: 'completed', summary: 'ws clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] }, findings: [] },
-          };
-        }
-        // public-boundary:u2 shard emits 16 major findings -> 276 total findings (>250!)
-        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        if (!u2.includes('U2_ALL_16_FIXED')) {
-          return {
-            json: {
-              status: 'completed',
-              summary: '16 u2 findings',
-              outputFiles: [],
-              passed: false,
-              coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs'], checkedSymbols: ['run_u2'] },
-              findings: Array.from({ length: 16 }, (_, i) => ({
-                id: `parity:u2:bug-${String(i + 1).padStart(2, '0')}`,
-                severity: 'major' as const,
-                category: 'parity',
-                filePath: 'crates/u2/src/impl_u2.rs',
-                line: i + 1,
-                message: `u2 defect #${i + 1}`,
-                suggestedFix: `U2_FIX_HINT_${i + 1}`,
-              })),
-            },
           };
         }
         return {
@@ -3680,23 +3620,26 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         expect(layer2).not.toContain('src/alpha.c');
         waveWorkerLayer2s.push(layer2);
 
-        const findingsSection = req.prompt.split('### Findings\n')[1]?.split('\n\n### ')[0] ?? '';
-        const structuredCount = findingsSection.split('\n').filter((l) => l.startsWith('- [')).length;
+        const assignmentSection =
+          req.prompt.split('### Assigned Cluster ')[1]?.split('\n\n### ')[0] ?? '';
+        const itemCount = assignmentSection
+          .split('\n')
+          .filter((l) => l.startsWith('  - `crates/')).length;
 
         if (req.prompt.includes('`unit:u1`')) {
-          waveFindingCounts.set('u1', structuredCount);
-          if (req.prompt.includes('U1_FIX_HINT_')) u1SawLastSuggestedFix = true;
+          waveFindingCounts.set('u1', itemCount);
+          if (assignmentSection.includes('U1_FIX_HINT_')) u1SawLastSuggestedFix = true;
           await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// U1_ALL_16_FIXED\npub fn run_u1() -> i32 { 1 }\n');
         } else {
-          waveFindingCounts.set('u2', structuredCount);
-          if (req.prompt.includes('U2_FIX_HINT_16')) u2SawLastSuggestedFix = true;
-          expect(req.prompt).not.toContain('u1 defect #');
+          waveFindingCounts.set('u2', itemCount);
+          if (assignmentSection.includes('U2_FIX_HINT_16')) u2SawLastSuggestedFix = true;
+          expect(assignmentSection).not.toContain('u1 defect #');
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_ALL_16_FIXED\npub fn run_u2() -> i32 { 2 }\n');
         }
         return {
           json: {
             status: 'completed',
-            summary: 'fixed all 16 cluster findings',
+            summary: 'fixed all cluster findings',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
             modifiedFiles: [],
@@ -3707,7 +3650,28 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     const runtime = new AamfRuntime(spec, {
       runId: 'run-layer2-full-findings',
-      sandbox: createMockSandbox(handler),
+      sandbox: createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+          const lines: string[] = [];
+          if (!u1.includes('U1_ALL_16_FIXED')) {
+            for (let i = 1; i <= 260; i++) {
+              lines.push(`  [ORACLE FAIL] crates/u1/src/impl_u1.rs:${i}: u1 defect #${i} U1_FIX_HINT_${i}`);
+            }
+          }
+          if (!u2.includes('U2_ALL_16_FIXED')) {
+            for (let i = 1; i <= 16; i++) {
+              lines.push(`  [ORACLE FAIL] crates/u2/src/impl_u2.rs:${i}: u2 defect #${i} U2_FIX_HINT_${i}`);
+            }
+          }
+          if (lines.length > 0) {
+            return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+          }
+          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      }),
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
         { path: 'src/alpha.c', symbolName: 'alpha' },
@@ -4102,78 +4066,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     let waveCalls = 0;
 
     const handler = makeStandardAgentHandler(units, {
-      auditor: async (req) => {
-        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-          return {
-            json: {
-              status: 'completed',
-              summary: 'stage3 ok',
-              outputFiles: [],
-              passed: true,
-              coverage: { checkedFiles: ['crates/compiler/src/impl_compiler.rs'], checkedSymbols: [] },
-              findings: [],
-            },
-          };
-        }
-        const comp = await readFile(join(req.cwd, 'crates/compiler/src/impl_compiler.rs'), 'utf-8').catch(() => '');
-        const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
-        const findings = [];
-        // Two compiler-located findings: one local compiler fix (partial edit), one requiring engine host override
-        if (!comp.includes('COMPILER_LOCAL_FIXED')) {
-          findings.push({
-            id: 'parity:crates/compiler/src/impl_compiler.rs:local',
-            severity: 'critical',
-            category: 'parity',
-            filePath: 'crates/compiler/src/impl_compiler.rs',
-            line: 1,
-            message: 'compiler local bug',
-          });
-        }
-        if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
-          findings.push({
-            id: 'unwired:crates/compiler/src/impl_compiler.rs:pragma_host',
-            severity: 'critical',
-            category: 'unwired-integration',
-            filePath: 'crates/compiler/src/impl_compiler.rs',
-            line: 2,
-            message: 'PRAGMA hook falls through to default in engine live host',
-          });
-        }
-        // Two engine findings so parallel clustering has 2 families and >= 4 items on round 1
-        if (!eng.includes('ENGINE_SIBLING_FIXED')) {
-          findings.push(
-            {
-              id: 'parity:crates/engine/src/impl_engine.rs:e1',
-              severity: 'critical',
-              category: 'parity',
-              filePath: 'crates/engine/src/impl_engine.rs',
-              line: 1,
-              message: 'engine sibling bug 1',
-            },
-            {
-              id: 'parity:crates/engine/src/impl_engine.rs:e2',
-              severity: 'critical',
-              category: 'parity',
-              filePath: 'crates/engine/src/impl_engine.rs',
-              line: 2,
-              message: 'engine sibling bug 2',
-            },
-          );
-        }
-        return {
-          json: {
-            status: 'completed',
-            summary: findings.length > 0 ? `${findings.length} open findings` : 'audit clean',
-            outputFiles: [],
-            passed: findings.length === 0,
-            coverage: {
-              checkedFiles: ['crates/compiler/src/impl_compiler.rs', 'crates/engine/src/impl_engine.rs'],
-              checkedSymbols: ['run_compiler', 'run_engine'],
-            },
-            findings,
-          },
-        };
-      },
       resolver: async (req) => {
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           waveCalls += 1;
@@ -4184,17 +4076,15 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
               'crates/compiler/src/impl_compiler.rs',
               '// COMPILER_LOCAL_FIXED\npub fn run_compiler() -> i32 { 1 }\n',
             );
-            const match = /\[`([a-f0-9]{12})`\]\s+\*\*CRITICAL\*\*\s+\(unwired-integration\)/.exec(req.prompt);
-            expect(match?.[1]).toBeDefined();
             return {
               json: {
                 status: 'completed',
                 summary: 'Fixed local compiler bug; PRAGMA hook requires sibling-owned crates/engine/src/impl_engine.rs',
-                resolvedFindingIds: [],
-                unresolvedFindingIds: [match![1]!],
+                resolvedFindingIds: ['crates/compiler/src/impl_compiler.rs:1'],
+                unresolvedFindingIds: ['crates/compiler/src/impl_compiler.rs:2'],
                 blockedFindings: [
                   {
-                    findingId: match![1]!,
+                    findingId: 'crates/compiler/src/impl_compiler.rs:2',
                     reason: 'ownership',
                     requiredPaths: ['crates/engine/src/impl_engine.rs'],
                     note: 'Live CompileHost implementation lives in sibling-owned engine crate',
@@ -4242,7 +4132,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             json: {
               status: 'completed',
               summary: 'Claimed resolved prematurely',
-              resolvedFindingIds: ['unwired:crates/compiler/src/impl_compiler.rs:pragma_host'],
+              resolvedFindingIds: ['crates/compiler/src/impl_compiler.rs:2'],
               unresolvedFindingIds: [],
               modifiedFiles: ['crates/engine/src/impl_engine.rs'],
             },
@@ -4268,6 +4158,24 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     const sandbox = createMockSandbox(handler, async (req) => {
       if (req.command === 'verify-oracle') {
+        const comp = await readFile(join(req.cwd, 'crates/compiler/src/impl_compiler.rs'), 'utf-8').catch(() => '');
+        const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
+        const lines: string[] = [];
+        if (!comp.includes('COMPILER_LOCAL_FIXED')) {
+          lines.push('  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:1 (err=1): compiler local bug');
+        }
+        if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
+          lines.push('  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:2 (err=1): PRAGMA hook falls through to default in engine live host');
+        }
+        if (!eng.includes('ENGINE_SIBLING_FIXED')) {
+          lines.push(
+            '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:1 (err=1): engine sibling bug 1',
+            '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:2 (err=1): engine sibling bug 2',
+          );
+        }
+        if (lines.length > 0) {
+          return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+        }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
       return undefined;
@@ -4333,107 +4241,43 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
     ];
 
-    const auditorHandler = async (req: { cwd: string; prompt: string }) => {
-      if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-        return {
-          json: {
-            status: 'completed',
-            summary: 'stage3 ok',
-            outputFiles: [],
-            passed: true,
-            coverage: { checkedFiles: ['crates/compiler/src/impl_compiler.rs'], checkedSymbols: [] },
-            findings: [],
-          },
-        };
-      }
+    const oracleExec = async (req: { command: string; cwd: string }) => {
+      if (req.command !== 'verify-oracle') return undefined;
       const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
-      const findings = [];
+      const lines: string[] = [];
       if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
-        findings.push(
-          {
-            id: 'unwired:pragma:1',
-            severity: 'critical',
-            category: 'unwired-integration',
-            filePath: 'crates/compiler/src/impl_compiler.rs',
-            line: 10,
-            message: 'PRAGMA 1 missing on engine live host',
-          },
-          {
-            id: 'unwired:pragma:2',
-            severity: 'critical',
-            category: 'unwired-integration',
-            filePath: 'crates/compiler/src/impl_compiler.rs',
-            line: 20,
-            message: 'PRAGMA 2 missing on engine live host',
-          },
+        lines.push(
+          '  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:10 (err=1): PRAGMA 1 missing on engine live host',
+          '  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:20 (err=1): PRAGMA 2 missing on engine live host',
         );
       }
       if (!eng.includes('ENGINE_SIBLING_FIXED')) {
-        findings.push(
-          {
-            id: 'parity:engine:1',
-            severity: 'critical',
-            category: 'parity',
-            filePath: 'crates/engine/src/impl_engine.rs',
-            line: 10,
-            message: 'engine bug 1',
-          },
-          {
-            id: 'parity:engine:2',
-            severity: 'critical',
-            category: 'parity',
-            filePath: 'crates/engine/src/impl_engine.rs',
-            line: 20,
-            message: 'engine bug 2',
-          },
+        lines.push(
+          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:10 (err=1): engine bug 1',
+          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:20 (err=1): engine bug 2',
         );
       }
       if (!eng.includes('ENGINE_FOLLOWUP_2')) {
-        // Present from Sweep 1 (in F_0) so Session 2 still has >= 2 families & >= 4 items
-        findings.push(
-          {
-            id: 'parity:engine:3',
-            severity: 'critical',
-            category: 'parity',
-            filePath: 'crates/engine/src/impl_engine.rs',
-            line: 30,
-            message: 'engine remaining bug 3',
-          },
-          {
-            id: 'parity:engine:4',
-            severity: 'critical',
-            category: 'parity',
-            filePath: 'crates/engine/src/impl_engine.rs',
-            line: 40,
-            message: 'engine remaining bug 4',
-          },
+        lines.push(
+          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:30 (err=1): engine remaining bug 3',
+          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:40 (err=1): engine remaining bug 4',
         );
       }
-      return {
-        json: {
-          status: 'completed',
-          summary: findings.length > 0 ? `${findings.length} findings` : 'audit clean',
-          outputFiles: [],
-          passed: findings.length === 0,
-          coverage: {
-            checkedFiles: ['crates/compiler/src/impl_compiler.rs', 'crates/engine/src/impl_engine.rs'],
-            checkedSymbols: ['run_compiler', 'run_engine'],
-          },
-          findings,
-        },
-      };
+      if (lines.length > 0) {
+        return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+      }
+      return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
     };
 
     // Session 1: maxStage4Rounds = 2 => Round 1 runs parallel wave (engine merges, compiler reports ownership-blocked),
     // Round 2 re-verifies and stops at attempt budget BEFORE invoking serial resolver — handoff must remain in run.db!
     const session1Handler = makeStandardAgentHandler(units, {
-      auditor: auditorHandler,
       resolver: async (req) => {
         if (req.prompt.includes('Primary owned path(s) for this cluster: `crates/compiler`')) {
-          const ids = [...req.prompt.matchAll(/\[`([a-f0-9]{12})`\]\s+\*\*CRITICAL\*\*\s+\(unwired-integration\)/g)].map(
-            (m) => m[1]!,
-          );
-          expect(ids.length).toBeGreaterThanOrEqual(2);
+          const ids = [
+            'crates/compiler/src/impl_compiler.rs:10',
+            'crates/compiler/src/impl_compiler.rs:20',
+          ];
           return {
             json: {
               status: 'failed',
@@ -4469,11 +4313,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     const runtime1 = new AamfRuntime(makeSpec(2), {
       ...fakeWs.runtimeOptions,
       runId: 'run-handoff-resume',
-      sandbox: createMockSandbox(session1Handler, async (req) =>
-        req.command === 'verify-oracle'
-          ? { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false }
-          : undefined,
-      ),
+      sandbox: createMockSandbox(session1Handler, oracleExec),
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
         { path: 'src/compiler.c', symbolName: 'compile_pragma' },
@@ -4482,7 +4322,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     await expect(runtime1.run({ until: 'verified' })).rejects.toThrow(
-      /Stage 4 cross-unit audit failed/,
+      /Stage 4 cold-cache verification failed/,
     );
 
     // Confirm pending handoff survived Session 1 durably in run.db
@@ -4503,7 +4343,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     let session2SerialSawMergedEdit = false;
 
     const session2Handler = makeStandardAgentHandler(units, {
-      auditor: auditorHandler,
       resolver: async (req) => {
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           session2WaveCalls += 1;
@@ -4533,11 +4372,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     const runtime2 = new AamfRuntime(makeSpec(4), {
       ...fakeWs.runtimeOptions,
       runId: 'run-handoff-resume',
-      sandbox: createMockSandbox(session2Handler, async (req) =>
-        req.command === 'verify-oracle'
-          ? { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false }
-          : undefined,
-      ),
+      sandbox: createMockSandbox(session2Handler, oracleExec),
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
         { path: 'src/compiler.c', symbolName: 'compile_pragma' },
@@ -5017,6 +4852,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         language: 'rust',
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: { stateDir, confinement: { enabled: false } },
@@ -5031,65 +4867,12 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     let u2SawSiblingU1Finding = false;
 
     const handler = makeStandardAgentHandler(units, {
-      auditor: async (req) => {
-        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-          return {
-            json: {
-              status: 'completed',
-              summary: 'stage3 ok',
-              outputFiles: [],
-              passed: true,
-              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] },
-              findings: [],
-            },
-          };
-        }
-        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const findings = [];
-        // 26 critical findings in u1 so default buildDiagnosticPack (maxFindings=25) truncates ALL u2 major findings!
-        if (!u1.includes('U1_ALL_FIXED')) {
-          for (let i = 1; i <= 26; i++) {
-            findings.push({
-              id: `parity:u1:crit-${i}`,
-              severity: 'critical' as const,
-              category: 'parity',
-              filePath: 'crates/u1/src/impl_u1.rs',
-              line: i,
-              message: `u1 critical defect #${i}`,
-            });
-          }
-        }
-        if (!u2.includes('U2_ALL_FIXED')) {
-          for (let i = 1; i <= 3; i++) {
-            findings.push({
-              id: `parity:u2:maj-${i}`,
-              severity: 'major' as const,
-              category: 'parity',
-              filePath: 'crates/u2/src/impl_u2.rs',
-              line: i,
-              message: `u2 major defect #${i}`,
-            });
-          }
-        }
-        return {
-          json: {
-            status: 'completed',
-            summary: findings.length === 0 ? 'clean' : `${findings.length} open findings`,
-            outputFiles: [],
-            passed: findings.length === 0,
-            coverage: {
-              checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'],
-              checkedSymbols: ['run_u1', 'run_u2'],
-            },
-            findings,
-          },
-        };
-      },
       resolver: async (req) => {
+        const assignmentSection =
+          req.prompt.split('### Assigned Cluster ')[1]?.split('\n\n### ')[0] ?? '';
         if (req.prompt.includes('Primary owned path(s) for this cluster: `crates/u2`')) {
-          u2SawOwnMajorFinding = req.prompt.includes('u2 major defect #1');
-          u2SawSiblingU1Finding = req.prompt.includes('u1 critical defect #1');
+          u2SawOwnMajorFinding = assignmentSection.includes('u2 major defect #1');
+          u2SawSiblingU1Finding = assignmentSection.includes('u1 critical defect #1');
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_ALL_FIXED\npub fn run_u2() -> i32 { 2 }\n');
           return {
             json: {
@@ -5116,7 +4899,28 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     const runtime = new AamfRuntime(spec, {
       runId: 'run-truncated-pack',
-      sandbox: createMockSandbox(handler),
+      sandbox: createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle') {
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+          const lines: string[] = [];
+          if (!u1.includes('U1_ALL_FIXED')) {
+            for (let i = 1; i <= 26; i++) {
+              lines.push(`  [ORACLE FAIL] crates/u1/src/impl_u1.rs:${i}: u1 critical defect #${i}`);
+            }
+          }
+          if (!u2.includes('U2_ALL_FIXED')) {
+            for (let i = 1; i <= 3; i++) {
+              lines.push(`  [ORACLE FAIL] crates/u2/src/impl_u2.rs:${i}: u2 major defect #${i}`);
+            }
+          }
+          if (lines.length > 0) {
+            return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+          }
+          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      }),
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
         { path: 'src/alpha.c', symbolName: 'alpha' },

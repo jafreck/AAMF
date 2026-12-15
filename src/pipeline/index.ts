@@ -14,6 +14,7 @@ export * from './stage2.js';
 export * from './stage3.js';
 export * from './stage4.js';
 export * from './stage4-audit.js';
+export * from './stage4-remediation.js';
 export * from './stage4-waves.js';
 export * from './flow.js';
 export * from './runtime.js';

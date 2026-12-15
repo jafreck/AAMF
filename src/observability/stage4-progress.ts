@@ -239,6 +239,10 @@ function isAuditGateName(gateName: string): boolean {
   return gateName === 'cross-unit-audit' || gateName.endsWith('-cross-unit-audit');
 }
 
+function isDiffAuditGateName(gateName: string): boolean {
+  return gateName === 'diff-audit' || gateName.endsWith('-diff-audit');
+}
+
 function canonicalGateRank(gateName: string): number {
   if (gateName === 'verified-build' || gateName.endsWith('-build')) return 0;
   if (gateName === 'verified-lint' || gateName.endsWith('-lint')) return 1;
@@ -452,6 +456,7 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
 
   for (const entry of entries) {
     const gate = entry.status;
+    if (isDiffAuditGateName(gate.gateName)) continue;
     const current = rounds[rounds.length - 1];
     const gateMs = Date.parse(gate.createdAt);
     const prevMs = current ? Date.parse(current.lastGateAt) : Number.NaN;
@@ -1305,7 +1310,7 @@ function buildStage4Substeps(params: {
   };
 
   const resolverDuration = invocations
-    .filter((i) => i.role === 'resolver')
+    .filter((i) => i.role === 'resolver' || i.role === 'architect')
     .reduce((s, i) => s + (i.durationMs ?? 0), 0);
   const verifyGateDuration = rounds.reduce((s, r) => s + (r.verifyDurationMs ?? 0), 0);
 
@@ -1411,7 +1416,9 @@ function resolveStage4Status(params: {
   }
 
   if (activeInvocations.length > 0) {
-    if (activeInvocations.some((inv) => inv.role === 'resolver')) return 'resolving';
+    if (activeInvocations.some((inv) => inv.role === 'resolver' || inv.role === 'architect')) {
+      return 'resolving';
+    }
     if (activeInvocations.some((inv) => inv.role === 'auditor')) return 'auditing';
     return 'finalizing';
   }
@@ -1559,7 +1566,7 @@ export async function loadStage4Progress(
              FROM activity_spans
              WHERE generation = ?
                AND stage = 4
-               AND kind IN ('stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver')
+               AND kind IN ('stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-triage', 'stage4-resolver')
              ORDER BY started_at ASC, rowid ASC`,
           )
           .all(generation) as RawRow[])
@@ -1659,6 +1666,7 @@ export async function loadStage4Progress(
   let latestGateAt: string | undefined;
   let latestGateMs = Number.NEGATIVE_INFINITY;
   for (const g of gateEntries) {
+    if (isDiffAuditGateName(g.status.gateName)) continue;
     const ms = Date.parse(g.status.createdAt);
     if (Number.isFinite(ms) && ms > latestGateMs) {
       latestGateMs = ms;

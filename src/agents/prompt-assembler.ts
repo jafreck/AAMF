@@ -18,6 +18,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import type { z } from 'zod';
 import type {
   AgentRole,
   GateFinding,
@@ -32,7 +33,11 @@ import {
 import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { resolveTemplatePath } from './roles.js';
-import { renderSchemaSummary } from './role-schemas.js';
+import {
+  renderSchemaSummary,
+  renderSchemaSummaryForZod,
+  type OutputSchemaOverride,
+} from './role-schemas.js';
 
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
 export const STAGE3_MAX_DYNAMIC_BYTES = 192 * 1024;
@@ -97,6 +102,8 @@ export interface AssemblePromptRequest {
   readonly diagnosticPack?: DiagnosticPack;
   /** Optional byte budget capping Layer 3 (`dynamicSuffix`). Defaults to 96 KiB. */
   readonly maxDynamicBytes?: number;
+  /** Optional output schema override for multi-stage roles (e.g. Stage 4 architect triage). */
+  readonly outputSchema?: OutputSchemaOverride;
 }
 
 export interface AssembledPrompt {
@@ -119,6 +126,10 @@ export interface PromptAssemblerOptions {
 interface CachedLayer {
   readonly text: string;
   readonly sha256: string;
+}
+
+interface CachedLayer1 extends CachedLayer {
+  readonly schema?: z.ZodType;
 }
 
 interface CachedUnitLayer {
@@ -469,7 +480,7 @@ export class PromptAssembler {
   private readonly languagePack: LanguagePackMetadata;
   private readonly templateRoot?: string;
   private readonly defaultMaxDynamicBytes: number;
-  private readonly layer1Cache = new Map<AgentRole, CachedLayer>();
+  private readonly layer1Cache = new Map<string, CachedLayer1>();
   private readonly layer2ByRoleUnit = new Map<string, CachedUnitLayer>();
   private readonly layer2ByUnit = new Map<string, CachedUnitLayer>();
 
@@ -481,9 +492,13 @@ export class PromptAssembler {
   }
 
   /** Compile (or retrieve from cache) the immutable Layer 1 system prefix for `role`. */
-  async getLayer1(role: AgentRole): Promise<CachedLayer> {
-    const cached = this.layer1Cache.get(role);
-    if (cached) return cached;
+  async getLayer1(
+    role: AgentRole,
+    outputSchema?: OutputSchemaOverride,
+  ): Promise<CachedLayer> {
+    const cacheKey = outputSchema ? `${role}\0override:${outputSchema.key}` : `${role}\0default`;
+    const cached = this.layer1Cache.get(cacheKey);
+    if (cached && cached.schema === outputSchema?.schema) return cached;
 
     const templatePath = resolveTemplatePath(role, this.templateRoot);
     const rawTemplate = await readFile(templatePath, 'utf-8');
@@ -494,10 +509,14 @@ export class PromptAssembler {
       throw new Error(`Role template "${role}" must not contain a manual "## Output Schema" section`);
     }
 
+    const renderedSchema = outputSchema
+      ? renderSchemaSummaryForZod(outputSchema.schema)
+      : renderSchemaSummary(role);
+
     const parts: string[] = [
       AAMF_EXECUTION_CONTRACT,
       rawTemplate.trim(),
-      renderSchemaSummary(role),
+      renderedSchema,
       compilePolicySection(this.spec),
       compileLanguageHintsSection(this.spec, this.languagePack),
     ];
@@ -506,8 +525,12 @@ export class PromptAssembler {
     if (guidance) parts.push(guidance);
 
     const text = parts.join('\n\n');
-    const entry: CachedLayer = Object.freeze({ text, sha256: sha256Hex(text) });
-    this.layer1Cache.set(role, entry);
+    const entry: CachedLayer1 = Object.freeze({
+      text,
+      sha256: sha256Hex(text),
+      ...(outputSchema ? { schema: outputSchema.schema } : {}),
+    });
+    this.layer1Cache.set(cacheKey, entry);
     return entry;
   }
 
@@ -569,7 +592,7 @@ export class PromptAssembler {
 
   /** Assemble all 3 layers into an immutable, prefix-cache-first prompt payload. */
   async assemble(request: AssemblePromptRequest): Promise<AssembledPrompt> {
-    const layer1 = await this.getLayer1(request.role);
+    const layer1 = await this.getLayer1(request.role, request.outputSchema);
     const layer2 = this.resolveLayer2(request.role, request.unitId, request.unit);
     const dynamicSuffix = compileLayer3(this.spec, request, this.defaultMaxDynamicBytes);
 

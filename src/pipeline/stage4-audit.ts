@@ -12,24 +12,30 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { AuditorOutput } from '../agents/index.js';
+import type { LanguagePackMetadata } from '../languages/types.js';
 import type {
   CompilationUnitSpec,
   FrozenPlan,
   GateFinding,
   GateResult,
   ObligationRecord,
+  Stage4AuditShardSnapshot,
 } from '../spec/contracts.js';
 import { resolveSourceAssetRole, type MigrationSpec } from '../spec/schema.js';
 import {
   STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   auditFindingToWaiverTarget,
+  detectProductionDiffHardRisk,
   enforcePositiveEvidence,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
   findMatchingObligationWaiver,
   hasStrictDiffHunkProof,
+  isTestFilePath,
   type ChangedDiffInfo,
 } from '../verification/index.js';
+import type { TreeDiffEntry } from '../workspace/index.js';
+import { matchPathToCompilationUnit } from './stage4-waves.js';
 import {
   auditorOutputToGateResult,
   buildStage4WorkspaceUnitPrefix,
@@ -41,6 +47,11 @@ import {
 const MAX_SHARD_RETRIES = 1;
 const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
 const LARGE_WORKSPACE_UNIT_THRESHOLD = 10;
+const MAX_SOURCE_FILES_PER_UNIT = 20;
+const MAX_TOTAL_SOURCE_FILES = 40;
+const MAX_BOUNDARY_CONTRACTS = 10;
+const MAX_DIFF_AUDIT_FILES_LISTED = 40;
+const MAX_DIFF_AUDIT_PATCH_CHARS = 16_000;
 export const MIN_STRICT_FROZEN_REGRESSIONS_PER_SHARD = 4;
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_STRING_MAP: ReadonlyMap<string, string> = new Map();
@@ -413,6 +424,66 @@ export function createStage4CrossUnitAuditState(input: {
     ),
     allUnitTargetPaths,
   };
+}
+
+/**
+ * Serialize mutable per-shard Stage 4 cross-unit audit state for durable
+ * persistence across crashes and `aamf resume`.
+ */
+export function serializeStage4AuditState(
+  state: Stage4CrossUnitAuditState,
+): Stage4AuditShardSnapshot[] {
+  const snapshots: Stage4AuditShardSnapshot[] = [];
+  for (const shard of state.shards) {
+    const st = state.shardStates.get(shard.id);
+    if (!st) continue;
+    snapshots.push({
+      shardId: shard.id,
+      sweepsRun: st.sweepsRun,
+      ...(st.lastAuditedTree !== undefined ? { lastAuditedTree: st.lastAuditedTree } : {}),
+      frozenQueue: [...st.frozenQueue.values()],
+      activeRegressions: [...st.activeRegressions.values()],
+      strictFrozenRegressionsAdded: st.strictFrozenRegressionsAdded,
+      ...(st.strictFrozenBaselineSize !== undefined
+        ? { strictFrozenBaselineSize: st.strictFrozenBaselineSize }
+        : {}),
+      lastPassed: st.lastPassed,
+      lastCheckedFiles: [...st.lastCheckedFiles],
+      lastCheckedSymbols: [...st.lastCheckedSymbols],
+    });
+  }
+  return snapshots;
+}
+
+/**
+ * Hydrate persisted per-shard Stage 4 cross-unit audit snapshots back into
+ * `state`, matching by `shard.id` and safely ignoring removed shard IDs.
+ */
+export function hydrateStage4AuditState(
+  state: Stage4CrossUnitAuditState,
+  snapshots: readonly Stage4AuditShardSnapshot[],
+): void {
+  const byId = new Map(snapshots.map((snap) => [snap.shardId, snap]));
+  for (const shard of state.shards) {
+    const snap = byId.get(shard.id);
+    const st = state.shardStates.get(shard.id);
+    if (!snap || !st) continue;
+    st.sweepsRun = snap.sweepsRun;
+    st.lastAuditedTree = snap.lastAuditedTree;
+    st.frozenQueue.clear();
+    for (const f of snap.frozenQueue) {
+      st.frozenQueue.set(f.id, f);
+    }
+    st.activeRegressions.clear();
+    for (const reg of snap.activeRegressions) {
+      st.activeRegressions.set(reg.id, reg);
+    }
+    st.strictFrozenRegressionsAdded = snap.strictFrozenRegressionsAdded;
+    st.strictFrozenBaselineSize = snap.strictFrozenBaselineSize;
+    st.lastPassed = snap.lastPassed;
+    st.lastCheckedFiles = [...snap.lastCheckedFiles];
+    st.lastCheckedSymbols = [...snap.lastCheckedSymbols];
+  }
 }
 
 /**
@@ -1260,4 +1331,421 @@ export async function runShardedCrossUnitAudit(
   } finally {
     if (lease) await lease.release();
   }
+}
+
+// ─── Stage 4 Source Grounding & Incremental Diff-Scoped Parity Audit ─────────
+
+export interface BuildStage4SourceContextOptions {
+  readonly targetUnitIds?: readonly string[];
+  readonly findings?: readonly GateFinding[];
+  readonly extraPaths?: readonly string[];
+}
+
+export interface Stage4DiffAuditTriggerResult {
+  readonly shouldAudit: boolean;
+  readonly reasons: readonly string[];
+  readonly changedProductionFiles: readonly string[];
+}
+
+export interface RunStage4DiffAuditInput {
+  readonly ctx: PipelineContext;
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly scopeLabel: string;
+  readonly round: number;
+  readonly changedProductionFiles: readonly string[];
+  readonly triggerReasons: readonly string[];
+  readonly patch: string;
+  readonly parentSpanId?: string;
+}
+
+export interface RunStage4DiffAuditResult {
+  readonly blockingFindings: readonly GateFinding[];
+  readonly gateResult?: GateResult;
+}
+
+function cleanPathForUnitMatch(rawPath: string): string {
+  return rawPath.replace(/:\d+(?::\d+)?$/, '').trim();
+}
+
+/**
+ * Build a concise Markdown `'Upstream Source Context'` section mapping affected
+ * Stage 4 compilation units to bounded upstream `sourceFiles` (up to 20/unit,
+ * 40 total) and relevant `boundaryContracts` (up to 10), paired with explicit
+ * behavioral parity preservation rules.
+ */
+export function buildStage4SourceContextSection(
+  ctx: { readonly frozenPlan?: Pick<FrozenPlan, 'units' | 'boundaryContracts'> },
+  options: BuildStage4SourceContextOptions,
+): string | undefined {
+  const plan = ctx.frozenPlan;
+  if (!plan || plan.units.length === 0) return undefined;
+
+  const unitById = new Map<string, CompilationUnitSpec>(plan.units.map((u) => [u.id, u]));
+  const matchedUnitIds = new Set<string>();
+
+  for (const unitId of options.targetUnitIds ?? []) {
+    if (unitById.has(unitId)) matchedUnitIds.add(unitId);
+  }
+  const addMatchedPath = (rawPath: string): void => {
+    const matched = matchPathToCompilationUnit(cleanPathForUnitMatch(rawPath), plan.units);
+    if (matched) matchedUnitIds.add(matched.id);
+  };
+  for (const finding of options.findings ?? []) {
+    if (finding.filePath) addMatchedPath(finding.filePath);
+    for (const repairPath of finding.repairPaths ?? []) addMatchedPath(repairPath);
+  }
+  for (const extraPath of options.extraPaths ?? []) {
+    addMatchedPath(extraPath);
+  }
+
+  if (matchedUnitIds.size === 0) return undefined;
+
+  const matchedUnits = [...matchedUnitIds]
+    .sort((a, b) => a.localeCompare(b))
+    .map((id) => unitById.get(id)!);
+
+  const lines: string[] = ['Mapped upstream source files for the affected target unit(s):'];
+  let remainingBudget = MAX_TOTAL_SOURCE_FILES;
+
+  for (const unit of matchedUnits) {
+    const uniqueFiles = [...new Set(unit.sourceFiles)];
+    if (uniqueFiles.length === 0) {
+      lines.push(`- \`${unit.id}\` (\`${unit.targetPath}\`): *(no mapped source files)*`);
+      continue;
+    }
+    const allowed = Math.min(MAX_SOURCE_FILES_PER_UNIT, remainingBudget);
+    const shown = uniqueFiles.slice(0, allowed);
+    remainingBudget -= shown.length;
+    const omitted = uniqueFiles.length - shown.length;
+    const fileList = shown.map((f) => `\`${f}\``).join(', ');
+    const overflow =
+      omitted > 0
+        ? `${shown.length > 0 ? ', ' : ''}... (+${omitted} more; use Lore MCP to inspect)`
+        : '';
+    lines.push(`- \`${unit.id}\` (\`${unit.targetPath}\`): ${fileList}${overflow}`);
+  }
+
+  const relevantContracts = (plan.boundaryContracts ?? []).filter((bc) =>
+    matchedUnitIds.has(bc.unitId),
+  );
+  if (relevantContracts.length > 0) {
+    lines.push('', 'Relevant boundary contracts:');
+    for (const bc of relevantContracts.slice(0, MAX_BOUNDARY_CONTRACTS)) {
+      const typesSuffix = bc.sharedTypes?.length
+        ? ` (shared types: ${bc.sharedTypes.join(', ')})`
+        : '';
+      lines.push(`- \`${bc.unitId}\`: ${bc.contract}${typesSuffix}`);
+    }
+    if (relevantContracts.length > MAX_BOUNDARY_CONTRACTS) {
+      lines.push(
+        `- ... (+${relevantContracts.length - MAX_BOUNDARY_CONTRACTS} more boundary contract(s))`,
+      );
+    }
+  }
+
+  lines.push(
+    '',
+    'Compare failing target behavior directly against the mapped upstream source files and boundary contracts before editing. Fix the true behavioral root cause cleanly across units — never introduce stubs, test-specific special cases, or weaken clean cross-unit invariants just to turn an oracle test green.',
+    'Use Lore MCP (`aamf-kb`) to inspect additional upstream symbols or call sites when needed.',
+  );
+
+  return lines.join('\n');
+}
+
+function stripTestFileDiffSections(patch: string): string {
+  if (!patch.includes('diff --git ')) return patch;
+  const kept: string[] = [];
+  let skipping = false;
+  for (const line of patch.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/.exec(line);
+      const rawPath = m?.[2] && m[2] !== 'dev/null' ? m[2] : m?.[1];
+      const filePath = rawPath ? normalizeRelPath(rawPath) : undefined;
+      skipping = filePath !== undefined && isTestFilePath(filePath);
+    }
+    if (!skipping) {
+      kept.push(line);
+    }
+  }
+  return kept.join('\n');
+}
+
+function truncateDiffPatch(patch: string, maxChars: number): string {
+  const productionPatch = stripTestFileDiffSections(patch);
+  if (productionPatch.length <= maxChars) return productionPatch;
+  let cut = maxChars;
+  if (cut > 0) {
+    const lastCode = productionPatch.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return `${productionPatch.slice(0, cut)}\n... [truncated ${productionPatch.length - cut} chars]`;
+}
+
+/**
+ * Pure deterministic structural + hard-risk trigger for Stage 4 incremental
+ * diff-scoped parity audits on non-deleted production file changes.
+ */
+export function evaluateStage4DiffAuditTrigger(
+  diffs: readonly Pick<TreeDiffEntry, 'path' | 'status'>[],
+  diffText: string,
+  units?: readonly CompilationUnitSpec[],
+  languagePack?: Pick<LanguagePackMetadata, 'policyPatterns'>,
+): Stage4DiffAuditTriggerResult {
+  const prodDiffs = diffs
+    .map((d) => ({ path: normalizeRelPath(d.path), status: d.status }))
+    .filter((d) => d.status !== 'D' && d.path.length > 0 && !isTestFilePath(d.path));
+
+  const changedProductionFiles = [...new Set(prodDiffs.map((d) => d.path))].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  if (changedProductionFiles.length === 0) {
+    return { shouldAudit: false, reasons: [], changedProductionFiles: [] };
+  }
+
+  const reasons: string[] = [];
+
+  if (prodDiffs.some((d) => d.status === 'A')) {
+    reasons.push('new-production-file');
+  }
+
+  const touchedUnits = new Map<string, CompilationUnitSpec>();
+  for (const filePath of changedProductionFiles) {
+    const matched = matchPathToCompilationUnit(filePath, units);
+    if (matched) touchedUnits.set(matched.id, matched);
+  }
+  if (touchedUnits.size >= 2) {
+    reasons.push('cross-unit-seam-edit');
+  }
+  if ([...touchedUnits.values()].some((u) => u.isPublicBoundary === true)) {
+    reasons.push('public-boundary-edit');
+  }
+
+  if (diffText.trim().length > 0) {
+    const diffRisk = detectProductionDiffHardRisk(diffText, languagePack);
+    if (diffRisk.hasWireOrAbi) {
+      reasons.push('wire-format-or-external-abi');
+    }
+    if (diffRisk.hasConcurrencyUnsafeOrPlatform) {
+      reasons.push('concurrency-unsafe-or-platform');
+    }
+  }
+
+  return {
+    shouldAudit: reasons.length > 0,
+    reasons,
+    changedProductionFiles,
+  };
+}
+
+/**
+ * Format blocking diff-scoped parity audit findings from the previous round
+ * into a concise prompt section for the next round's remediation.
+ */
+export function formatDiffAuditFindingsSection(
+  findings: readonly GateFinding[],
+): string | undefined {
+  if (findings.length === 0) return undefined;
+  const lines = [
+    "An incremental diff-scoped parity audit of the previous round's promoted production diff flagged the following blocking defect(s). Address them directly while resolving the remaining failures:",
+    ...findings.map((f) => {
+      const loc = f.filePath
+        ? ` (${f.filePath}${f.line !== undefined ? `:${f.line}` : ''})`
+        : '';
+      const repairHint =
+        f.repairPaths && f.repairPaths.length > 0
+          ? ` [repair: ${f.repairPaths.join(', ')}]`
+          : '';
+      const fix = f.suggestedFix ? ` — Suggested fix: ${f.suggestedFix}` : '';
+      return `- [${f.severity.toUpperCase()}/${f.category}] \`${f.id}\`${loc}${repairHint}: ${f.message}${fix}`;
+    }),
+  ];
+  return lines.join('\n');
+}
+
+/**
+ * Run a focused, resilient, advisory diff-scoped Stage 4 parity audit on a
+ * newly promoted high-risk or seam-spanning oracle-fix diff.
+ */
+export async function runStage4DiffAudit(
+  input: RunStage4DiffAuditInput,
+): Promise<RunStage4DiffAuditResult> {
+  const {
+    ctx,
+    commitOid,
+    treeOid,
+    scopeLabel,
+    round,
+    changedProductionFiles,
+    triggerReasons,
+    patch,
+    parentSpanId,
+  } = input;
+
+  if (ctx.signal?.aborted) {
+    throw new Error(`Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) cancelled`);
+  }
+
+  const reasonList = triggerReasons.join(', ') || 'production-diff';
+
+  return runWithSpan(
+    ctx,
+    {
+      stage: 4,
+      kind: 'stage4-diff-audit',
+      ...(parentSpanId ? { parentSpanId } : {}),
+      label: `Diff-scoped parity audit (${scopeLabel}, round ${round})`,
+      meta: {
+        scopeLabel,
+        round,
+        triggerReasons: [...triggerReasons],
+        changedProductionFileCount: changedProductionFiles.length,
+      },
+    },
+    async () => {
+      const start = Date.now();
+      const gateName = `${scopeLabel}-diff-audit`;
+      ctx.logger.info(
+        `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) triggered by [${reasonList}] across ${changedProductionFiles.length} production file(s)`,
+      );
+      const lease = await ctx.worktreePool.acquire(commitOid, {
+        leaseId: `stage4-diff-audit-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
+      });
+
+      try {
+        const listedFiles = changedProductionFiles.slice(0, MAX_DIFF_AUDIT_FILES_LISTED);
+        const omittedFiles = changedProductionFiles.length - listedFiles.length;
+        const boundedPatch = truncateDiffPatch(patch, MAX_DIFF_AUDIT_PATCH_CHARS);
+
+        const extraSections: Record<string, string> = {
+          'Diff-Scoped Stage 4 Parity Audit Scope': [
+            `Incremental diff-scoped Stage 4 parity audit of ${changedProductionFiles.length} changed production file(s) on tree \`${treeOid}\` (round ${round}; triggered by: ${reasonList}).`,
+            `Changed production files: ${listedFiles.map((f) => `\`${f}\``).join(', ')}${omittedFiles > 0 ? `, ... (+${omittedFiles} more)` : ''}`,
+            'Inspect **strictly** for critical or major parity/correctness regressions introduced by this diff:',
+            '- Behavioral divergence from the mapped upstream source files or boundary contracts.',
+            '- Test-specific special cases, stubs, or silent error / no-op fallback defaults masking real behavior.',
+            '- Missing production hooks, registrations, or cross-unit seam wiring.',
+            '- Lock/mutex deadlocks, re-entrancy hazards, resource leaks, or unchecked panics on reachable inputs.',
+            'Do NOT re-audit untouched code or report minor style nits.',
+            '',
+            '```diff',
+            boundedPatch,
+            '```',
+          ].join('\n'),
+        };
+
+        const sourceContext = buildStage4SourceContextSection(ctx, {
+          extraPaths: changedProductionFiles,
+        });
+        if (sourceContext) {
+          extraSections['Upstream Source Context'] = sourceContext;
+        }
+
+        const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+        const prompt = await ctx.promptAssembler.assemble({
+          role: 'auditor',
+          ...(workspaceUnit ? { unit: workspaceUnit } : {}),
+          taskContext: {
+            targetFiles: [...changedProductionFiles],
+            extraSections,
+          },
+        });
+
+        ctx.progress.notify();
+        let launched: Awaited<ReturnType<typeof ctx.launcher.launch<'auditor'>>>;
+        try {
+          launched = await ctx.launcher.launch({
+            role: 'auditor',
+            stage: 'stage4',
+            generation: ctx.getGeneration(),
+            taskId: `stage4-diff-audit-${scopeLabel}-r${round}`,
+            prompt,
+            cwd: lease.path,
+            readOnlyDirs: [lease.path, ctx.spec.source.path],
+            attempt: round,
+            mcpServers: ctx.getMcpServers(),
+            signal: ctx.signal,
+          });
+        } catch (err) {
+          if (ctx.signal?.aborted) throw err;
+          ctx.logger.warn(
+            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) threw transiently (${err instanceof Error ? err.message : String(err)}); continuing convergence`,
+          );
+          return { blockingFindings: [] };
+        }
+
+        if (!launched.ok && (launched.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+          throw new Error(
+            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) cancelled: ${launched.error}`,
+          );
+        }
+
+        const effectiveOutput = launched.ok
+          ? launched.output
+          : launched.errorKind === 'semantic'
+              && launched.output
+              && !launched.output.passed
+              && launched.output.findings.length > 0
+            ? launched.output
+            : undefined;
+
+        if (!effectiveOutput) {
+          ctx.logger.warn(
+            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) failed transiently (${launched.ok ? 'no output' : launched.error}); continuing convergence`,
+          );
+          return { blockingFindings: [] };
+        }
+
+        const durationMs = Date.now() - start;
+        const rawGate = auditorOutputToGateResult(gateName, 3, treeOid, durationMs, effectiveOutput);
+        const waivers = ctx.spec.policy.waivers;
+
+        const unwaivedFindings = rawGate.findings.filter((f) => {
+          const matchedUnitId = f.filePath
+            ? matchPathToCompilationUnit(cleanPathForUnitMatch(f.filePath), ctx.frozenPlan?.units)?.id
+            : undefined;
+          return (
+            findMatchingObligationWaiver(waivers, auditFindingToWaiverTarget(f, matchedUnitId))
+            === undefined
+          );
+        });
+        const waivedCount = rawGate.findings.length - unwaivedFindings.length;
+        if (waivedCount > 0) {
+          ctx.logger.info(
+            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) waived ${waivedCount} finding(s) via policy.waivers`,
+          );
+        }
+
+        const blockingFindings = unwaivedFindings.filter(isBlockingFinding);
+        const passed = blockingFindings.length === 0;
+
+        if (blockingFindings.length > 0) {
+          ctx.logger.warn(
+            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}, triggers: ${reasonList}) flagged ${blockingFindings.length} blocking finding(s) across ${changedProductionFiles.length} production file(s); forwarding to next round`,
+          );
+        }
+
+        const gateResult: GateResult = {
+          ...rawGate,
+          passed,
+          findings: blockingFindings,
+          evidence: {
+            ...(rawGate.evidence ?? {}),
+            gateKind: 'diff-audit',
+            status: passed ? 'passed' : 'failed',
+            round,
+            triggerReasons: [...triggerReasons],
+            changedProductionFiles: [...changedProductionFiles],
+            waivedCount,
+          },
+        };
+
+        return { blockingFindings, gateResult };
+      } finally {
+        await lease.release();
+      }
+    },
+  );
 }

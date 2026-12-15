@@ -5,16 +5,21 @@ import {
   ArchitectOutputSchema,
   AuditorOutputSchema,
   ImplementerOutputSchema,
+  PromptAssembler,
   ROLE_OUTPUT_SCHEMAS,
   ROLE_REGISTRY,
   ResolverOutputSchema,
+  Stage4RemediationPlanSchema,
   MISSING_BLOCK_ERROR,
   defaultTemplateRoot,
+  parseOutputWithSchema,
   parseRoleOutput,
   renderSchemaSummary,
+  renderSchemaSummaryForZod,
   resolveTemplatePath,
   roleHasCapability,
 } from '../../src/agents/index.js';
+import { parseMigrationSpec } from '../../src/spec/loader.js';
 import type { AgentRole } from '../../src/spec/contracts.js';
 
 describe('roles, templates, and schemas', () => {
@@ -31,10 +36,13 @@ describe('roles, templates, and schemas', () => {
 
     expect(ROLE_REGISTRY.architect).toMatchObject({
       stage: 1,
+      stages: [1, 4],
       defaultTier: 'frontier',
       readOnly: true,
       sandboxProfile: 'online-agent',
     });
+    expect(roleHasCapability('architect', 'source-kb')).toBe(true);
+    expect(roleHasCapability('architect', 'target-kb')).toBe(true);
     expect(ROLE_REGISTRY.implementer).toMatchObject({
       stage: 3,
       defaultTier: 'balanced',
@@ -306,6 +314,92 @@ describe('roles, templates, and schemas', () => {
     if (!schemaErr.ok) {
       expect(schemaErr.error).toContain('schema validation failed');
     }
+  });
+
+  it('validates Stage4RemediationPlanSchema, parseOutputWithSchema, and PromptAssembler outputSchema caching', async () => {
+    const validPlan = {
+      status: 'completed' as const,
+      summary: 'Grouped 3 findings into 1 work package and collapsed 1 duplicate',
+      outputFiles: [],
+      notes: 'Prioritized shared lock seam',
+      duplicates: [
+        { duplicateId: 'f-dup', canonicalId: 'f-1', reason: 'Same missing lock release across shards' },
+      ],
+      packages: [
+        {
+          id: 'wp-1',
+          title: 'Unify lock guard seam',
+          findingIds: ['f-1', 'f-2'],
+          targetUnits: ['core', 'engine'],
+          affectedPaths: ['crates/core/src/lock.rs', 'crates/engine/src/host.rs'],
+          dependsOn: [],
+          designBrief: 'Refactor shared lock trait to own guard drop semantics.',
+          antiPatterns: ['Do not snapshot lock state at each callsite'],
+          verificationHint: 'Run workspace build and tests.',
+        },
+      ],
+    };
+
+    expect(Stage4RemediationPlanSchema.safeParse(validPlan).success).toBe(true);
+    // Tolerates legacy 'ok' status as well
+    expect(Stage4RemediationPlanSchema.safeParse({ ...validPlan, status: 'ok' }).success).toBe(true);
+    // Rejects non-empty outputFiles (read-only role) and empty packages
+    expect(
+      Stage4RemediationPlanSchema.safeParse({ ...validPlan, outputFiles: ['a.rs'] }).success,
+    ).toBe(false);
+    expect(
+      Stage4RemediationPlanSchema.safeParse({ ...validPlan, packages: [] }).success,
+    ).toBe(false);
+
+    const parsed = parseOutputWithSchema(
+      'architect',
+      `\`\`\`aamf-json\n${JSON.stringify(validPlan)}\n\`\`\``,
+      Stage4RemediationPlanSchema,
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.data.packages[0]?.id).toBe('wp-1');
+    }
+
+    const renderedCustom = renderSchemaSummaryForZod(Stage4RemediationPlanSchema);
+    expect(renderedCustom).toBe(renderSchemaSummaryForZod(Stage4RemediationPlanSchema));
+    expect(renderedCustom).toContain('"packages"');
+    expect(renderedCustom).toContain('"designBrief"');
+
+    const spec = parseMigrationSpec({
+      projectName: 'schema-override-test',
+      source: { path: '/tmp/src', language: 'c' },
+      target: { outputPath: '/tmp/out', language: 'rust' },
+      pipeline: { stateDir: '/tmp/state' },
+    });
+    const assembler = new PromptAssembler(spec);
+    const defaultPrompt = await assembler.assemble({ role: 'architect' });
+    const overridePrompt = await assembler.assemble({
+      role: 'architect',
+      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+    });
+    const overridePromptAgain = await assembler.assemble({
+      role: 'architect',
+      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+    });
+    // Override key named 'default' must NOT collide with default schema, and distinct schema with same key must NOT return stale cache
+    const defaultKeyOverridePrompt = await assembler.assemble({
+      role: 'architect',
+      outputSchema: { key: 'default', schema: Stage4RemediationPlanSchema },
+    });
+    const swappedSchemaPrompt = await assembler.assemble({
+      role: 'architect',
+      outputSchema: { key: 'stage4-remediation-plan', schema: ResolverOutputSchema },
+    });
+
+    expect(defaultPrompt.layer1Sha256).not.toBe(overridePrompt.layer1Sha256);
+    expect(overridePrompt.layer1Sha256).toBe(overridePromptAgain.layer1Sha256);
+    expect(defaultKeyOverridePrompt.layer1Sha256).toBe(overridePrompt.layer1Sha256);
+    expect(swappedSchemaPrompt.layer1Sha256).not.toBe(overridePrompt.layer1Sha256);
+    expect(swappedSchemaPrompt.systemPrefix).toContain('"resolvedFindingIds"');
+    expect(defaultPrompt.systemPrefix).toContain('"ownershipSketch"');
+    expect(overridePrompt.systemPrefix).toContain('"designBrief"');
+    expect(overridePrompt.systemPrefix).not.toContain('"ownershipSketch"');
   });
 
   it('validates ResolverOutputSchema blockedFindings and GateFindingSchema repairPaths', () => {

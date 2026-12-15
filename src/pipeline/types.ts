@@ -58,11 +58,23 @@ import {
   type MergeQueue,
   type RunLedger,
   type SpanStatus,
+  type TreeDiffEntry,
   type WorkspaceGitRepo,
   type WorkspaceWorktreePool,
 } from '../workspace/index.js';
 export { isPathInsidePrefix, overlayScopedDelta } from '../workspace/index.js';
 import { ensureDir } from '../util/fs.js';
+
+/** Convert Git tree diff entries into an `AuthoredDelta` (`added`, `modified`, `deleted`). */
+export function authoredDeltaFromDiffs(
+  diffs: readonly Pick<TreeDiffEntry, 'path' | 'status'>[],
+): AuthoredDelta {
+  return {
+    added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
+    modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+    deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
+  };
+}
 
 export type StopBoundary =
   | 'plan'

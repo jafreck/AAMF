@@ -10,6 +10,7 @@ import {
   CopilotBackendAdapter,
   ROLE_REGISTRY,
   ReplayBackendAdapter,
+  Stage4RemediationPlanSchema,
   AgentLauncher,
   PromptAssembler,
   createBackendAdapter,
@@ -93,7 +94,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     const mcpArgs = roCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
     expect(mcpArgs).toHaveLength(2);
 
-    // Architect has source-kb only (no target-kb)
+    // Architect has both source-kb and target-kb (Stages 1 & 4) while remaining strictly read-only
     const archCmd = adapter.buildCommand({
       role: 'architect',
       capabilities: ROLE_REGISTRY.architect.capabilities,
@@ -103,9 +104,9 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       platform: 'darwin',
     });
     const archMcpArgs = archCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
-    expect(archMcpArgs).toHaveLength(1);
-    expect(archMcpArgs[0]).toContain('aamf-kb');
-    expect(archMcpArgs[0]).not.toContain('aamf-kb-target');
+    expect(archMcpArgs).toHaveLength(2);
+    expect(archMcpArgs.some((arg) => arg.includes('"aamf-kb"'))).toBe(true);
+    expect(archMcpArgs.some((arg) => arg.includes('"aamf-kb-target"'))).toBe(true);
     const archExcluded = archCmd.args.find((a) => a.startsWith('--excluded-tools='));
     expect(archExcluded).toContain('apply_patch');
 
@@ -1207,6 +1208,109 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       expect(r3.invocation.status).toBe('cancelled');
     }
     expect(queuedSandboxExec).toHaveBeenCalledTimes(2);
+  });
+
+  it('validates outputSchema overrides in AgentLauncher for multi-stage roles', async () => {
+    const spec = makeSpec({ runtime: 'copilot' });
+    const assembler = new PromptAssembler(spec);
+    const prompt = await assembler.assemble({
+      role: 'architect',
+      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+    });
+
+    const okPlan = {
+      status: 'completed',
+      summary: 'Triaged findings',
+      outputFiles: [],
+      duplicates: [],
+      packages: [
+        {
+          id: 'wp-1',
+          title: 'Fix shared lock seam',
+          findingIds: ['f-1'],
+          targetUnits: ['core'],
+          affectedPaths: ['crates/core/src/lock.rs'],
+          dependsOn: [],
+          designBrief: 'Unify lock guard drop semantics.',
+          antiPatterns: ['No per-callsite snapshots'],
+          verificationHint: 'Run build and tests.',
+        },
+      ],
+    };
+
+    const makeJsonl = (payload: Record<string, unknown>) =>
+      [
+        JSON.stringify({
+          type: 'assistant.message',
+          data: { content: `\`\`\`aamf-json\n${JSON.stringify(payload)}\n\`\`\`` },
+        }),
+        JSON.stringify({
+          type: 'result',
+          exitCode: 0,
+          usage: { inputTokens: 120, cachedInputTokens: 60, outputTokens: 30 },
+        }),
+      ].join('\n');
+
+    let responseIdx = 0;
+    const responses = [
+      makeJsonl(okPlan),
+      makeJsonl({ ...okPlan, status: 'failed', summary: 'Could not triage' }),
+      makeJsonl({ status: 'completed', summary: 'Wrong schema shape' }),
+    ];
+
+    const launcher = new AgentLauncher({
+      spec,
+      sandbox: {
+        confined: true,
+        exec: vi.fn(async (): Promise<SandboxExecResult> => ({
+          exitCode: 0,
+          stdout: responses[responseIdx++]!,
+          stderr: '',
+          durationMs: 10,
+          timedOut: false,
+        })),
+      },
+    });
+
+    const okRes = await launcher.launch({
+      role: 'architect',
+      stage: 'stage4',
+      generation: 0,
+      prompt,
+      cwd: '/work/target',
+      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+    });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.output.packages[0]?.id).toBe('wp-1');
+    }
+
+    const semRes = await launcher.launch({
+      role: 'architect',
+      stage: 'stage4',
+      generation: 0,
+      prompt,
+      cwd: '/work/target',
+      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+    });
+    expect(semRes.ok).toBe(false);
+    if (!semRes.ok) {
+      expect(semRes.errorKind).toBe('semantic');
+      expect(semRes.error).toBe('Could not triage');
+    }
+
+    const schemaRes = await launcher.launch({
+      role: 'architect',
+      stage: 'stage4',
+      generation: 0,
+      prompt,
+      cwd: '/work/target',
+      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+    });
+    expect(schemaRes.ok).toBe(false);
+    if (!schemaRes.ok) {
+      expect(schemaRes.errorKind).toBe('schema');
+    }
   });
 
   it('streams live stdout/stderr chunks to agentLogDir with running-to-completed metadata', async () => {

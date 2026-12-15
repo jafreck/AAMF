@@ -31,7 +31,13 @@ import { createCostEstimatorFromSpec, type CostEstimator } from '../budget/cost-
 import { fileExists, readJson, writeJson } from '../util/fs.js';
 import { isPidAlive } from '../workspace/run-lock.js';
 import { getRoleDefinition } from './roles.js';
-import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
+import {
+  parseOutputWithSchema,
+  parseRoleOutput,
+  type OutputSchemaOverride,
+  type ParseOutputResult,
+  type RoleOutputMap,
+} from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
 import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
@@ -208,7 +214,7 @@ export interface AgentLauncherOptions {
   readonly idGenerator?: () => string;
 }
 
-export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
+export interface LaunchAgentRequest<R extends AgentRole = AgentRole, TOutput = RoleOutputMap[R]> {
   readonly role: R;
   readonly stage: string;
   readonly generation: number;
@@ -234,6 +240,8 @@ export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
   readonly totalTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+  /** Optional output schema override matching the schema injected via `PromptAssembler.assemble`. */
+  readonly outputSchema?: OutputSchemaOverride<TOutput>;
 }
 
 export type LaunchFailureKind =
@@ -246,11 +254,11 @@ export type LaunchFailureKind =
   | 'cancelled'
   | 'cli';
 
-export type LaunchAgentResult<R extends AgentRole = AgentRole> =
+export type LaunchAgentResult<R extends AgentRole = AgentRole, TOutput = RoleOutputMap[R]> =
   | {
       readonly ok: true;
       readonly role: R;
-      readonly output: RoleOutputMap[R];
+      readonly output: TOutput;
       readonly rawText: string;
       readonly model: ResolvedModel;
       readonly invocation: InvocationRecord;
@@ -261,7 +269,7 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
       readonly role: R;
       readonly errorKind: LaunchFailureKind;
       readonly error: string;
-      readonly output?: RoleOutputMap[R];
+      readonly output?: TOutput;
       readonly rawText: string;
       readonly model: ResolvedModel;
       readonly invocation: InvocationRecord;
@@ -379,8 +387,8 @@ export class AgentLauncher {
     }
   }
 
-  private makeRecord<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
+  private makeRecord<R extends AgentRole, TOutput>(
+    req: LaunchAgentRequest<R, TOutput>,
     model: ResolvedModel,
     id: string,
     transportRetries: number,
@@ -441,11 +449,11 @@ export class AgentLauncher {
     }
   }
 
-  private async emitCancelledResult<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
+  private async emitCancelledResult<R extends AgentRole, TOutput>(
+    req: LaunchAgentRequest<R, TOutput>,
     model: ResolvedModel,
     transportRetries = 0,
-  ): Promise<LaunchAgentResult<R>> {
+  ): Promise<LaunchAgentResult<R, TOutput>> {
     const error = 'Agent invocation cancelled';
     const invocation: InvocationRecord = {
       ...this.makeRecord(req, model, this.idGenerator(), transportRetries, 0, 'cancelled', undefined, error),
@@ -470,9 +478,9 @@ export class AgentLauncher {
    * transport/rate-limit retries transparently without mutating the caller's
    * semantic `attempt` count.
    */
-  async launch<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
-  ): Promise<LaunchAgentResult<R>> {
+  async launch<R extends AgentRole, TOutput = RoleOutputMap[R]>(
+    req: LaunchAgentRequest<R, TOutput>,
+  ): Promise<LaunchAgentResult<R, TOutput>> {
     const roleDef = getRoleDefinition(req.role);
     const semanticAttempt = req.attempt ?? 1;
     const model = resolveAgentModel(this.spec, req.role, {
@@ -508,12 +516,12 @@ export class AgentLauncher {
     });
   }
 
-  private async executeLaunch<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
+  private async executeLaunch<R extends AgentRole, TOutput>(
+    req: LaunchAgentRequest<R, TOutput>,
     roleDef: ReturnType<typeof getRoleDefinition>,
     model: ResolvedModel,
     semanticAttempt: number,
-  ): Promise<LaunchAgentResult<R>> {
+  ): Promise<LaunchAgentResult<R, TOutput>> {
     let activePrompt = req.prompt;
     let cmdSpec = this.backend.buildCommand({
       role: req.role,
@@ -773,7 +781,9 @@ export class AgentLauncher {
         };
       }
 
-      const roleParsed = parseRoleOutput(req.role, finalRawText);
+      const roleParsed = req.outputSchema
+        ? parseOutputWithSchema<TOutput>(req.role, finalRawText, req.outputSchema.schema)
+        : (parseRoleOutput(req.role, finalRawText) as ParseOutputResult<TOutput>);
       if (!roleParsed.ok) {
         const invocation = await emitRecord('failed', roleParsed.error);
         return {
@@ -788,8 +798,14 @@ export class AgentLauncher {
         };
       }
 
-      if (roleParsed.data.status === 'failed') {
-        const error = roleParsed.data.summary;
+      if (
+        isPlainRecord(roleParsed.data)
+        && roleParsed.data['status'] === 'failed'
+      ) {
+        const rawSummary = roleParsed.data['summary'];
+        const error = typeof rawSummary === 'string' && rawSummary.length > 0
+          ? rawSummary
+          : 'Agent reported status="failed"';
         const invocation = await emitRecord('failed', error);
         return {
           ok: false,

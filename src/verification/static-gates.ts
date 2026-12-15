@@ -83,8 +83,9 @@ const CLASS_RANK: Readonly<Record<DiffClass, number>> = {
 const maxClass = (a: DiffClass, b: DiffClass): DiffClass => (CLASS_RANK[a] >= CLASS_RANK[b] ? a : b);
 const normalizeRepoPath = (raw: string): string =>
   posix.normalize(raw.replaceAll('\\', '/').replace(/^(?:a|b)\//, '').replace(/^\.\//, ''));
-const isTestFilePath = (p: string, extra?: readonly RegExp[]): boolean =>
-  Boolean(p) && p !== '/dev/null' && (DEFAULT_TEST_PATH_PATTERNS.some((r) => r.test(p)) || (extra?.some((r) => r.test(p)) ?? false));
+export function isTestFilePath(p: string, extra?: readonly RegExp[]): boolean {
+  return Boolean(p) && p !== '/dev/null' && (DEFAULT_TEST_PATH_PATTERNS.some((r) => r.test(p)) || (extra?.some((r) => r.test(p)) ?? false));
+}
 
 function isWhitespaceOnly(removed: readonly string[], added: readonly string[]): boolean {
   const r = removed.filter((l) => l.trim().length > 0);
@@ -213,7 +214,7 @@ function matchesOwnedPath(filePath: string, ownedPath: string): boolean {
   return normFile === normOwned || normFile.startsWith(`${normOwned}/`);
 }
 
-function isProtectedManifest(filePath: string, pack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>): boolean {
+export function isProtectedManifest(filePath: string, pack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>): boolean {
   const base = basename(filePath);
   const ext = extname(base);
   return pack.manifestNames.includes(base) || GENERIC_MANIFEST_NAMES.includes(base) || (ext.length > 0 && pack.manifestExtensions.includes(ext));

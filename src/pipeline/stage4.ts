@@ -15,15 +15,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
 import { ReportGenerator } from '../observability/report.js';
 import { countStage4VerifiedRounds } from '../observability/stage4-progress.js';
 import type {
   CompilationUnitSpec,
+  GateFinding,
   GateResult,
   ObligationRecord,
+  Stage4FindingAttempt,
   Stage4OwnershipBlockedFinding,
   Stage4PendingSerialHandoff,
+  Stage4RemediationBatch,
   UnitCertificate,
 } from '../spec/contracts.js';
 import { resolveSourceAssetRole } from '../spec/schema.js';
@@ -39,16 +41,28 @@ import {
   type BoundGateStep,
 } from '../verification/index.js';
 import {
+  buildStage4SourceContextSection,
   createStage4CrossUnitAuditState,
+  evaluateStage4DiffAuditTrigger,
+  formatDiffAuditFindingsSection,
+  hydrateStage4AuditState,
   runShardedCrossUnitAudit,
+  runStage4DiffAudit,
+  serializeStage4AuditState,
   type Stage4CrossUnitAuditState,
 } from './stage4-audit.js';
+import {
+  executeStage4RemediationBatch,
+  formatPhase4bOracleAttributionSection,
+  runStage4RemediationTriage,
+} from './stage4-remediation.js';
 import {
   areDeterministicGatesPassing,
   buildStage4DeterministicGateSteps,
   buildStage4FailureManifestJson,
   extractGateRawStreams,
   extractStage4FailureItems,
+  formatFullStage4Diagnostics,
   formatStage4FailureSummaryMarkdown,
   isPureTimeoutOracleFailure,
   mergeOwnershipBlockedFindings,
@@ -57,6 +71,7 @@ import {
   runStage4ParallelWave,
 } from './stage4-waves.js';
 import {
+  authoredDeltaFromDiffs,
   buildStage4WorkspaceUnitPrefix,
   materializeDeclaredAssets,
   parseStopBoundary,
@@ -284,42 +299,6 @@ export function computeStage4FailureSignature(
     totalUniqueFindings: uniqueFindings.size,
     signature,
   };
-}
-
-function formatFullStage4Diagnostics(results: readonly GateResult[]): string {
-  const failed = results.filter((r) => !r.passed);
-  const sections: string[] = [];
-  for (const gate of failed) {
-    const lines: string[] = [
-      `=== Gate: ${gate.gateName} (tier ${gate.tier}, ${gate.findings.length} finding(s)) ===`,
-    ];
-    if (gate.findings.length > 0) {
-      lines.push('--- Findings ---');
-      for (const f of gate.findings) {
-        const loc = f.filePath
-          ? f.line !== undefined
-            ? ` (${f.filePath}:${f.line})`
-            : ` (${f.filePath})`
-          : '';
-        lines.push(
-          `[${f.severity.toUpperCase()}/${f.category}] ${f.id}${loc}: ${stripVTControlCharacters(f.message)}`,
-        );
-        if (f.suggestedFix) {
-          lines.push(`  Suggested fix: ${stripVTControlCharacters(f.suggestedFix)}`);
-        }
-      }
-    }
-    for (const stream of extractGateRawStreams(gate)) {
-      if (stream.stderr) {
-        lines.push(`--- ${stream.label} stderr ---`, stream.stderr);
-      }
-      if (stream.stdout) {
-        lines.push(`--- ${stream.label} stdout ---`, stream.stdout);
-      }
-    }
-    sections.push(lines.join('\n'));
-  }
-  return `${sections.join('\n\n')}\n`;
 }
 
 function formatOpenAuditDebtSummary(
@@ -764,10 +743,73 @@ interface Stage4ConvergenceResult {
   readonly auditResult?: GateResult;
 }
 
+function collectAuditStateFindings(
+  auditState: Stage4CrossUnitAuditState | undefined,
+  extraFindings?: readonly GateFinding[],
+): Map<string, GateFinding> {
+  const byId = new Map<string, GateFinding>();
+  if (auditState) {
+    for (const st of auditState.shardStates.values()) {
+      for (const [id, f] of st.frozenQueue.entries()) byId.set(id, f);
+      for (const [id, f] of st.activeRegressions.entries()) byId.set(id, f);
+    }
+  }
+  for (const f of extraFindings ?? []) {
+    byId.set(f.id, f);
+  }
+  return byId;
+}
+
+function collectOracleRemediationFindings(
+  failedOracleGates: readonly GateResult[],
+  units: readonly CompilationUnitSpec[] | undefined,
+): GateFinding[] {
+  const items = extractStage4FailureItems(failedOracleGates, units);
+  const rawFindings = failedOracleGates.flatMap((g) => g.findings);
+  if (items.length > rawFindings.length) {
+    return items.map((item) => ({
+      id: item.findingId ?? `oracle:${item.subject}`,
+      severity: 'critical' as const,
+      category: 'oracle-failure',
+      ...(item.filePath ? { filePath: item.filePath } : {}),
+      ...(item.repairPaths && item.repairPaths.length > 0
+        ? { repairPaths: [...item.repairPaths] }
+        : {}),
+      message: `${item.subject}: ${item.reason}`,
+    }));
+  }
+  if (rawFindings.length > 0) return [...rawFindings];
+  return failedOracleGates.map((g) => ({
+    id: `${g.gateName}:failed`,
+    severity: 'critical' as const,
+    category: 'oracle-failure',
+    message: `Oracle gate ${g.gateName} failed`,
+  }));
+}
+
+function mergeFindingsById(
+  primary: readonly GateFinding[],
+  extra: readonly GateFinding[],
+): GateFinding[] {
+  if (extra.length === 0) return [...primary];
+  const seen = new Set(primary.map((f) => f.id));
+  const merged = [...primary];
+  for (const f of extra) {
+    if (!seen.has(f.id)) {
+      seen.add(f.id);
+      merged.push(f);
+    }
+  }
+  return merged;
+}
+
 /**
- * Standard Stage 4 bounded verification + cross-unit audit + resolver
- * convergence loop (cold round 1 -> warm incremental rounds 2..N + mandatory
- * cold certification -> cross-unit audit -> parallel wave or serial resolver).
+ * Standard Stage 4 bounded verification + cross-unit audit + two-mode
+ * convergence loop:
+ * - **Phase 4A** (verification/oracle failure): parallel cluster waves or
+ *   full-workspace serial resolver.
+ * - **Phase 4B** (cross-unit audit failure): read-only `architect` triage ->
+ *   sequential full-workspace Work Packages with warm deterministic gates.
  */
 async function runStage4ConvergenceLoop(
   options: Stage4ConvergenceOptions,
@@ -823,13 +865,141 @@ async function runStage4ConvergenceLoop(
     );
   }
 
-  const hasOperatorOracle = Boolean(
-    ctx.spec.oracle.verifyCommand
-    || ctx.spec.oracle.differentialCommand
-    || ctx.spec.oracle.policyCommand,
-  );
+  const findingHistory: Record<string, Stage4FindingAttempt[]> = {};
+  let activeBatch: Stage4RemediationBatch | undefined;
+  let lastCompletedBatch: Stage4RemediationBatch | undefined;
+  let pendingDiffAuditFindings: GateFinding[] = [];
+
+  const persistRemediationState = (): void => {
+    if (!includeCrossUnitAudit || !auditState) return;
+    ctx.ledger.saveStage4RemediationState(generation, {
+      scopeLabel,
+      auditShards: serializeStage4AuditState(auditState),
+      findingHistory,
+      ...(activeBatch ? { activeBatch } : {}),
+      ...(lastCompletedBatch ? { lastCompletedBatch } : {}),
+      ...(pendingDiffAuditFindings.length > 0 ? { pendingDiffAuditFindings } : {}),
+    });
+  };
+
+  const runPostOraclePromotionDiffAudit = async (
+    preRoundTree: string,
+    round: number,
+    roundSpanId: string | undefined,
+  ): Promise<void> => {
+    // Clear prior round's consumed findings once edits promoted on this round.
+    pendingDiffAuditFindings = [];
+    if (!includeCrossUnitAudit || activeTree === preRoundTree) {
+      persistRemediationState();
+      return;
+    }
+    const diffs = await ctx.gitRepo.diffTrees(preRoundTree, activeTree);
+    const patch = await ctx.gitRepo.diffTreesPatch(preRoundTree, activeTree).catch(() => '');
+    const trigger = evaluateStage4DiffAuditTrigger(
+      diffs,
+      patch,
+      ctx.frozenPlan?.units,
+      ctx.languagePack,
+    );
+    if (trigger.shouldAudit) {
+      const diffAudit = await runStage4DiffAudit({
+        ctx,
+        commitOid: activeCommit,
+        treeOid: activeTree,
+        scopeLabel,
+        round,
+        changedProductionFiles: trigger.changedProductionFiles,
+        triggerReasons: trigger.reasons,
+        patch,
+        ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+      });
+      if (diffAudit.gateResult) {
+        recordStage4Gates(ctx, generation, scopeLabel, [diffAudit.gateResult]);
+      }
+      if (diffAudit.blockingFindings.length > 0) {
+        pendingDiffAuditFindings = [...diffAudit.blockingFindings];
+      }
+    }
+    persistRemediationState();
+  };
+
+  if (includeCrossUnitAudit && auditState) {
+    const savedState = ctx.ledger.loadStage4RemediationState(generation, scopeLabel);
+    if (savedState) {
+      hydrateStage4AuditState(auditState, savedState.auditShards);
+      for (const [fid, attempts] of Object.entries(savedState.findingHistory)) {
+        findingHistory[fid] = [...attempts];
+      }
+      activeBatch = savedState.activeBatch;
+      lastCompletedBatch = savedState.lastCompletedBatch;
+      pendingDiffAuditFindings = [...(savedState.pendingDiffAuditFindings ?? [])];
+      ctx.logger.info(
+        `Stage 4 (${scopeLabel}): hydrated remediation state (${savedState.auditShards.length} audit shard(s), ${Object.keys(findingHistory).length} tracked finding(s)${activeBatch ? `, active batch ${activeBatch.batchId}` : ''}${pendingDiffAuditFindings.length > 0 ? `, ${pendingDiffAuditFindings.length} pending diff-audit finding(s)` : ''})`,
+      );
+    }
+  }
 
   try {
+    // Durable mid-batch resume: drain pending WPs before running redundant cold verify/oracle/audit.
+    if (
+      includeCrossUnitAudit
+      && auditState
+      && activeBatch
+      && activeBatch.packages.some((p) => p.status === 'pending')
+    ) {
+      activeCommit = await ctx.gitRepo.getTipCommit();
+      activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+      if (
+        activeBatch.lastPromotedCommit === activeCommit
+        && activeBatch.lastPromotedTree === activeTree
+      ) {
+        const pendingCount = activeBatch.packages.filter((p) => p.status === 'pending').length;
+        ctx.logger.info(
+          `Stage 4 (${scopeLabel}): resuming active remediation batch ${activeBatch.batchId} (${pendingCount} pending Work Package(s) on tree ${activeTree.slice(0, 12)})`,
+        );
+        const resumed = await executeStage4RemediationBatch({
+          ctx,
+          scopeLabel,
+          globalRound: activeBatch.sourceRound,
+          batch: activeBatch,
+          blockingFindingsById: collectAuditStateFindings(auditState, activeBatch.findings),
+          findingHistory,
+          auditState,
+          stage4CacheKey,
+          ...(lastCompletedBatch ? { lastCompletedBatch } : {}),
+          ...(pendingDiffAuditFindings.length > 0 ? { pendingDiffAuditFindings } : {}),
+          ...(parentSpanId ? { parentSpanId } : {}),
+        });
+        activeCommit = resumed.commitOid;
+        activeTree = resumed.treeOid;
+        activeBatch = undefined;
+        if (resumed.batch.batchMode === 'oracle') {
+          if (resumed.batch.packages.some((p) => p.status === 'promoted')) {
+            lastCompletedBatch = undefined;
+            await runPostOraclePromotionDiffAudit(
+              resumed.batch.preBatchTree,
+              resumed.batch.sourceRound,
+              parentSpanId,
+            );
+          } else {
+            persistRemediationState();
+          }
+        } else {
+          if (resumed.batch.packages.some((p) => p.status === 'promoted')) {
+            lastCompletedBatch = resumed.batch;
+            pendingDiffAuditFindings = [];
+          }
+          persistRemediationState();
+        }
+      } else {
+        ctx.logger.warn(
+          `Stage 4 (${scopeLabel}): discarding stale active remediation batch ${activeBatch.batchId} (expected commit ${activeBatch.lastPromotedCommit.slice(0, 12)} / tree ${activeBatch.lastPromotedTree.slice(0, 12)}, current tip is ${activeCommit.slice(0, 12)} / ${activeTree.slice(0, 12)})`,
+        );
+        activeBatch = undefined;
+        persistRemediationState();
+      }
+    }
+
     for (let sessionAttempt = 1; sessionAttempt <= maxAttempts; sessionAttempt++) {
       const globalRound = priorRounds + sessionAttempt;
       const roundLabel =
@@ -874,6 +1044,7 @@ async function runStage4ConvergenceLoop(
                 attempt: globalRound,
               });
               lastAuditedTree = activeTree;
+              persistRemediationState();
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
 
               if (ctx.signal?.aborted) {
@@ -895,7 +1066,8 @@ async function runStage4ConvergenceLoop(
             }
           }
 
-          if (!includeCrossUnitAudit || auditResult?.passed) {
+          const hasPendingDiffAudit = pendingDiffAuditFindings.length > 0;
+          if (!includeCrossUnitAudit || (auditResult?.passed && !hasPendingDiffAudit)) {
             // Defer mandatory cold-cache certification until BOTH warm verification
             // and cross-unit audit pass so intermediate audit rounds avoid wasted cold rebuilds.
             if (ctx.languagePack.cacheSeed !== undefined && lastColdCertifiedTree !== activeTree) {
@@ -915,9 +1087,13 @@ async function runStage4ConvergenceLoop(
 
               if (verifyOutcome.passed) {
                 lastColdCertifiedTree = activeTree;
+                lastCompletedBatch = undefined;
                 if (pendingSerialHandoff) {
                   ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
                   pendingSerialHandoff = undefined;
+                }
+                if (includeCrossUnitAudit) {
+                  ctx.ledger.clearStage4RemediationState(generation, scopeLabel);
                 }
                 return 'passed';
               }
@@ -928,24 +1104,42 @@ async function runStage4ConvergenceLoop(
                 `Stage 4 cold-cache final certification (${scopeLabel}) failed after warm pass (${roundLabel}); continuing convergence loop`,
               );
             } else {
+              lastCompletedBatch = undefined;
               if (pendingSerialHandoff) {
                 ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
                 pendingSerialHandoff = undefined;
+              }
+              if (includeCrossUnitAudit) {
+                ctx.ledger.clearStage4RemediationState(generation, scopeLabel);
               }
               return 'passed';
             }
           }
         }
 
+        const hasPendingDiffAudit = pendingDiffAuditFindings.length > 0;
         const isAuditOnlyFailure =
-          verifyOutcome.passed && auditResult !== undefined && !auditResult.passed;
+          verifyOutcome.passed
+          && ((auditResult !== undefined && !auditResult.passed) || hasPendingDiffAudit);
         const actionableAuditResult: GateResult | undefined =
-          isAuditOnlyFailure && auditResult!.evidence?.['auditorInvocationFailed'] === true
-            ? {
-                ...auditResult!,
-                findings: auditResult!.findings.filter((f) => f.category !== 'audit-error'),
-              }
-            : auditResult;
+          isAuditOnlyFailure && auditResult !== undefined && !auditResult.passed
+            ? auditResult.evidence?.['auditorInvocationFailed'] === true
+              ? {
+                  ...auditResult,
+                  findings: auditResult.findings.filter((f) => f.category !== 'audit-error'),
+                }
+              : auditResult
+            : isAuditOnlyFailure && hasPendingDiffAudit
+              ? {
+                  gateName: `${scopeLabel}-diff-audit`,
+                  tier: 3,
+                  passed: false,
+                  treeOid: activeTree,
+                  durationMs: 0,
+                  findings: pendingDiffAuditFindings,
+                  evidence: { gateKind: 'diff-audit' },
+                }
+              : auditResult;
         const roundResults: readonly GateResult[] = isAuditOnlyFailure
           ? [...verifyOutcome.results, actionableAuditResult!]
           : verifyOutcome.results;
@@ -984,39 +1178,101 @@ async function runStage4ConvergenceLoop(
           );
         }
 
-        // Persist full untruncated verification/oracle/audit diagnostics AND a grouped failure summary
+        // ── Phase 4B: Cross-Unit Audit Remediation (Architect Triage -> Sequential Full-Workspace WPs) ──
+        if (isAuditOnlyFailure && auditState) {
+          lastCompletedBatch = undefined;
+          const rawBlocking = actionableAuditResult!.findings.filter(
+            (f) => f.severity === 'critical' || f.severity === 'major',
+          );
+          const baseBlocking =
+            rawBlocking.length > 0 ? rawBlocking : actionableAuditResult!.findings;
+          const blockingFindings = mergeFindingsById(baseBlocking, pendingDiffAuditFindings);
+
+          const triageRes = await runStage4RemediationTriage({
+            ctx,
+            commitOid: activeCommit,
+            treeOid: activeTree,
+            scopeLabel,
+            globalRound,
+            blockingFindings,
+            findingHistory,
+            mode: 'audit',
+            ...(pendingDiffAuditFindings.length > 0 ? { pendingDiffAuditFindings } : {}),
+            ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+          });
+
+          activeBatch = triageRes.batch;
+          persistRemediationState();
+
+          const batchRes = await executeStage4RemediationBatch({
+            ctx,
+            scopeLabel,
+            globalRound,
+            batch: activeBatch,
+            blockingFindingsById: collectAuditStateFindings(auditState, blockingFindings),
+            findingHistory,
+            auditState,
+            stage4CacheKey,
+            ...(pendingDiffAuditFindings.length > 0 ? { pendingDiffAuditFindings } : {}),
+            ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+          });
+
+          activeCommit = batchRes.commitOid;
+          activeTree = batchRes.treeOid;
+          activeBatch = undefined;
+
+          if (batchRes.promotedCount > 0) {
+            consecutiveZeroEditRounds = 0;
+            lastCompletedBatch = batchRes.batch;
+            pendingDiffAuditFindings = [];
+            persistRemediationState();
+          } else {
+            consecutiveZeroEditRounds += 1;
+            persistRemediationState();
+            ctx.logger.warn(
+              `Stage 4 remediation batch ${batchRes.batch.batchId} (${roundLabel}) promoted 0 Work Packages — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+            );
+            if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+              throw new Error(
+                `${stallPrefix} after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
+              );
+            }
+          }
+
+          return 'continue';
+        }
+
+        // ── Phase 4A: Deterministic / Oracle Convergence (Unified Triage, Parallel Waves, or Serial Resolver) ──
+        // Persist full untruncated verification/oracle diagnostics AND a grouped failure summary
         // in a read-only scratch directory outside the worktree so `writeTreeFromDir` can never
         // commit scratch logs into the target repo.
+        const preRoundTree = activeTree;
         const roundDiagDir = join(stage4DiagRoot, `round-${globalRound}`);
         await ensureDir(roundDiagDir);
         const diagLogPath = join(roundDiagDir, 'verification-output.log');
         const failureSummaryPath = join(roundDiagDir, 'failure-summary.md');
         const failureManifestPath = join(roundDiagDir, 'failure-clusters.json');
 
-        const allOpenAuditDebt = includeOpenAuditDebt
+        const relevantOpenAuditDebt = includeOpenAuditDebt
           ? ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })
           : [];
-        const relevantOpenAuditDebt = verifyOutcome.operatorOraclePassed
-          ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:'))
-          : allOpenAuditDebt;
-        // Never let non-blocking historical Stage 3 audit-debt inflate parallel wave
-        // clustering while deterministic or operator-oracle gates are failing (when an
-        // operator oracle is configured, non-routed audit-debt is discharged empirically
-        // once the oracle passes).
-        const clusterOpenAuditDebt = hasOperatorOracle
-          ? (isAuditOnlyFailure ? allOpenAuditDebt.filter((o) => o.id.startsWith('routed-audit:')) : [])
-          : (isAuditOnlyFailure ? allOpenAuditDebt : []);
+
         const effectiveWaveWidth = Math.min(
           ctx.spec.verification.stage4ParallelWidth,
           ctx.spec.agents.concurrency,
         );
         const deterministicGatesPassed = areDeterministicGatesPassing(roundResults);
+        const failedOracleGates = roundResults.filter(
+          (r) => !r.passed && (r.evidence?.['gateKind'] === 'oracle' || r.gateName.includes('oracle')),
+        );
+        const hasOracleFailure = failedOracleGates.length > 0;
         const failurePartition = partitionStage4FailureClusters({
           results: roundResults,
           maxClusters: effectiveWaveWidth,
           units: ctx.frozenPlan?.units,
-          openAuditDebt: clusterOpenAuditDebt,
         });
+        const oracleAttributionSection = formatPhase4bOracleAttributionSection(lastCompletedBatch);
+        const diffAuditFindingsSection = formatDiffAuditFindingsSection(pendingDiffAuditFindings);
 
         await Promise.all([
           writeFile(diagLogPath, formatFullStage4Diagnostics(roundResults), 'utf-8'),
@@ -1053,7 +1309,6 @@ async function runStage4ConvergenceLoop(
             pendingSerialHandoff,
             roundResults,
             ctx.frozenPlan?.units,
-            isAuditOnlyFailure ? clusterOpenAuditDebt : undefined,
           );
           activeBlockedFindings = reconciled.activeInCurrentRound;
           pendingHandoffSourceRound = pendingSerialHandoff.sourceRound;
@@ -1084,6 +1339,7 @@ async function runStage4ConvergenceLoop(
         const canRunParallelWave =
           !forceSerialNextRound
           && !hasActiveOwnershipHandoff
+          && !lastCompletedBatch
           && effectiveWaveWidth >= 2
           && deterministicGatesPassed
           && failurePartition.clusters.length >= 2;
@@ -1138,7 +1394,8 @@ async function runStage4ConvergenceLoop(
                 failureSummaryPath,
                 failureManifestPath,
                 stage4CacheKey,
-                openAuditDebt: clusterOpenAuditDebt,
+                ...(oracleAttributionSection ? { oracleAttributionSection } : {}),
+                ...(diffAuditFindingsSection ? { diffAuditFindingsSection } : {}),
                 ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
               });
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
@@ -1148,6 +1405,12 @@ async function runStage4ConvergenceLoop(
                 activeTree = waveRes.mergedTree;
                 consecutiveZeroEditRounds = 0;
                 forceSerialNextRound = false;
+                if (hasOracleFailure) {
+                  await runPostOraclePromotionDiffAudit(preRoundTree, globalRound, roundSpanId);
+                } else if (pendingDiffAuditFindings.length > 0) {
+                  pendingDiffAuditFindings = [];
+                  persistRemediationState();
+                }
               }
 
               if (waveRes.ownershipBlockedFindings.length > 0) {
@@ -1184,10 +1447,97 @@ async function runStage4ConvergenceLoop(
           return 'continue';
         }
 
+        // Unified root-cause & parity triage for non-trivial oracle failures (when
+        // deterministic gates pass and parallel wave partitioning did not apply).
+        const oracleFindings =
+          deterministicGatesPassed && hasOracleFailure
+            ? collectOracleRemediationFindings(failedOracleGates, ctx.frozenPlan?.units)
+            : [];
+        const oracleTouchedUnits = new Set<string>(
+          failurePartition.families.flatMap((f) => f.targetUnits),
+        );
+        const shouldRunOracleTriage =
+          includeCrossUnitAudit
+          && auditState !== undefined
+          && !hasActiveOwnershipHandoff
+          && deterministicGatesPassed
+          && hasOracleFailure
+          && (
+            lastCompletedBatch !== undefined
+            || oracleFindings.length >= 2
+            || oracleTouchedUnits.size >= 2
+            || oracleFindings.some((f) => (findingHistory[f.id]?.length ?? 0) > 0)
+          );
+
+        if (shouldRunOracleTriage) {
+          forceSerialNextRound = false;
+          const triageRes = await runStage4RemediationTriage({
+            ctx,
+            commitOid: activeCommit,
+            treeOid: activeTree,
+            scopeLabel,
+            globalRound,
+            blockingFindings: oracleFindings,
+            findingHistory,
+            mode: 'oracle',
+            oracleDiagnosticSummary: pack.commandOutput ?? pack.summary,
+            roundDiagDir,
+            diagLogPath,
+            failureSummaryPath,
+            failureManifestPath,
+            ...(lastCompletedBatch ? { lastCompletedBatch } : {}),
+            ...(pendingDiffAuditFindings.length > 0 ? { pendingDiffAuditFindings } : {}),
+            ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+          });
+
+          activeBatch = triageRes.batch;
+          persistRemediationState();
+
+          const batchRes = await executeStage4RemediationBatch({
+            ctx,
+            scopeLabel,
+            globalRound,
+            batch: activeBatch,
+            blockingFindingsById: collectAuditStateFindings(auditState, oracleFindings),
+            findingHistory,
+            auditState,
+            stage4CacheKey,
+            ...(lastCompletedBatch ? { lastCompletedBatch } : {}),
+            ...(pendingDiffAuditFindings.length > 0 ? { pendingDiffAuditFindings } : {}),
+            roundDiagDir,
+            diagLogPath,
+            failureSummaryPath,
+            failureManifestPath,
+            oracleCommandOutput: pack.commandOutput ?? pack.summary,
+            ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+          });
+
+          activeCommit = batchRes.commitOid;
+          activeTree = batchRes.treeOid;
+          activeBatch = undefined;
+
+          if (batchRes.promotedCount > 0) {
+            consecutiveZeroEditRounds = 0;
+            lastCompletedBatch = undefined;
+            await runPostOraclePromotionDiffAudit(preRoundTree, globalRound, roundSpanId);
+          } else {
+            consecutiveZeroEditRounds += 1;
+            persistRemediationState();
+            ctx.logger.warn(
+              `Stage 4 oracle remediation batch ${batchRes.batch.batchId} (${roundLabel}) promoted 0 Work Packages — stall ${consecutiveZeroEditRounds}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+            );
+            if (consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+              throw new Error(
+                `${stallPrefix} after ${consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
+              );
+            }
+          }
+
+          return 'continue';
+        }
+
         forceSerialNextRound = false;
-        const failureKindLabel = isAuditOnlyFailure
-          ? `cross-unit audit (${scopeLabel})`
-          : `verification (${scopeLabel})`;
+        const failureKindLabel = `verification (${scopeLabel})`;
         ctx.logger.warn(
           hasActiveOwnershipHandoff
             ? `Stage 4 ${failureKindLabel} has ${activeBlockedFindings.length} pending ownership-blocked finding(s) (${roundLabel}); invoking full-workspace serial resolver on merged tree ${activeTree.slice(0, 12)}`
@@ -1217,14 +1567,25 @@ async function runStage4ConvergenceLoop(
               'Stage 4 Full-Workspace Repair Contract': [
                 'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
                 '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
+                'Compare failing target behavior directly against the mapped upstream source files and preserve behavioral parity — never introduce stubs, test-specific special cases, or weaken clean cross-unit invariants.',
                 'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
                 'Prefer fast targeted repro commands (single test / filtered case) while iterating before running the full test suite.',
               ].join('\n'),
               'Full Untruncated Verification Log & Failure Map': [
                 `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`). Start here to see all distinct failing families.`,
-                `- Read-only full verification/oracle/audit output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
+                `- Read-only full verification/oracle output: \`${diagLogPath}\`. Inspect it directly if the summary below is truncated.`,
               ].join('\n'),
             };
+
+            if (oracleAttributionSection) {
+              extraSections['Recent Cross-Unit Audit Remediation Context (Possible Regression Source)'] =
+                oracleAttributionSection;
+            }
+
+            if (diffAuditFindingsSection) {
+              extraSections['Incremental Diff-Scoped Parity Audit Findings'] =
+                diffAuditFindingsSection;
+            }
 
             if (hasActiveOwnershipHandoff) {
               extraSections['Ownership-Blocked Findings From Prior Parallel Wave'] =
@@ -1263,6 +1624,27 @@ async function runStage4ConvergenceLoop(
               );
             }
 
+            const promotedAttributionPaths = (lastCompletedBatch?.packages ?? [])
+              .filter((p) => p.status === 'promoted')
+              .flatMap((p) => p.modifiedFiles ?? []);
+            const serialSourceContext =
+              buildStage4SourceContextSection(ctx, {
+                targetUnitIds: [...oracleTouchedUnits],
+                findings: [...serialFindings, ...pendingDiffAuditFindings],
+                extraPaths: [
+                  ...promotedAttributionPaths,
+                  ...activeBlockedFindings.flatMap((b) => b.requiredPaths),
+                ],
+              })
+              ?? (hasOracleFailure && ctx.frozenPlan && ctx.frozenPlan.units.length > 0
+                ? buildStage4SourceContextSection(ctx, {
+                    targetUnitIds: ctx.frozenPlan.units.map((u) => u.id),
+                  })
+                : undefined);
+            if (serialSourceContext) {
+              extraSections['Upstream Source Context'] = serialSourceContext;
+            }
+
             const repairLease = await ctx.worktreePool.acquire(activeCommit, {
               leaseId: `stage4-resolver-${scopeLabel}-a${globalRound}-${randomUUID().slice(0, 6)}`,
               ...(ctx.languagePack.cacheSeed
@@ -1280,9 +1662,7 @@ async function runStage4ConvergenceLoop(
                 },
                 diagnosticPack: {
                   attempt: globalRound,
-                  reason: isAuditOnlyFailure
-                    ? `Stage 4 cross-unit audit (${scopeLabel}) failed (${roundLabel})`
-                    : `Stage 4 full verification / oracle (${scopeLabel}) failed (${roundLabel})`,
+                  reason: `Stage 4 full verification / oracle (${scopeLabel}) failed (${roundLabel})`,
                   commandOutput: pack.commandOutput ?? pack.summary,
                   findings: serialFindings.map((f) => ({
                     id: f.id,
@@ -1335,15 +1715,17 @@ async function runStage4ConvergenceLoop(
                   kind: 'repair',
                   expectedParentCommit: activeCommit,
                   resultTreeOid: repairedTree,
-                  authoredDelta: {
-                    added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-                    modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-                    deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-                  },
+                  authoredDelta: authoredDeltaFromDiffs(diffs),
                   subject: `${repairSubjectPrefix} attempt ${globalRound}`,
                 });
                 activeCommit = promoted.commitOid;
                 activeTree = promoted.treeOid;
+                if (hasOracleFailure) {
+                  await runPostOraclePromotionDiffAudit(preRoundTree, globalRound, roundSpanId);
+                } else if (pendingDiffAuditFindings.length > 0) {
+                  pendingDiffAuditFindings = [];
+                  persistRemediationState();
+                }
                 if (emittedApiReq) {
                   ctx.logger.warn(
                     `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
@@ -1423,6 +1805,7 @@ async function rollbackIntegrationToTree(
 ): Promise<void> {
   try {
     ctx.ledger.clearStage4PendingHandoff(ctx.getGeneration(), scopeLabel);
+    ctx.ledger.clearStage4RemediationState(ctx.getGeneration(), scopeLabel);
     const currentCommit = await ctx.gitRepo.getTipCommit();
     const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
     if (currentTree === baseTree) return;
@@ -1433,11 +1816,7 @@ async function rollbackIntegrationToTree(
       kind: 'repair',
       expectedParentCommit: currentCommit,
       resultTreeOid: baseTree,
-      authoredDelta: {
-        added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-        modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-        deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-      },
+      authoredDelta: authoredDeltaFromDiffs(diffs),
       subject: `aamf: rollback failed stage4 ${scopeLabel}`,
     });
     ctx.logger.warn(
@@ -1559,11 +1938,7 @@ async function runFinalizationRoleImpl(
           kind: 'stage',
           expectedParentCommit: baseCommit,
           resultTreeOid: nextTree,
-          authoredDelta: {
-            added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-            modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-            deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-          },
+          authoredDelta: authoredDeltaFromDiffs(diffs),
           subject: `aamf: stage4 ${role}`,
         });
         activeCommit = promoted.commitOid;
@@ -1664,11 +2039,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               kind: 'stage',
               expectedParentCommit: verifiedCommit,
               resultTreeOid: nextTree,
-              authoredDelta: {
-                added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-                modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-                deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-              },
+              authoredDelta: authoredDeltaFromDiffs(diffs),
               subject: 'aamf: materialize declared source assets',
             });
             verifiedCommit = promoted.commitOid;
@@ -1700,7 +2071,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
         maxPriorStage4RoundSpan = Math.floor(rawRound);
       }
     } else if (
-      (span.kind === 'stage4-resolver' || span.kind === 'stage4-wave')
+      (span.kind === 'stage4-resolver' || span.kind === 'stage4-wave' || span.kind === 'stage4-triage')
       && (span.meta?.['scopeLabel'] === undefined || span.meta?.['scopeLabel'] === 'verified')
     ) {
       const rawAttempt = span.meta?.['round'] ?? span.meta?.['attempt'];

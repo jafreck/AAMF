@@ -1951,6 +1951,63 @@ describe('observability/run-state-projector', () => {
     expect(s4Substeps.find((s) => s.kind === 'stage4-audit-shard')?.label).toBe('Cross-Unit Audit Shards');
   });
 
+  it('projects live stage4-diff-audit spans as Diff-Scoped Audit with auditor role', async () => {
+    const dir = await makeTempDir('stage4-diff-audit-projector');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-s4-diff-audit',
+        planHash: 'p'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-diff',
+        generation: 0,
+        pid: 63636,
+        hostname: 'diff-host',
+        command: 'run',
+        startedAt: '2026-12-14T20:00:00.000Z',
+      });
+      ledger.startSpan({
+        sessionId: 'ses-diff',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-diff-audit',
+        label: 'Diff-scoped parity audit (verified, round 1)',
+        startedAt: '2026-12-14T20:01:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    await writeJson(join(dir, 'run.lock'), {
+      version: 1,
+      projectName: 'diff-proj',
+      runId: 'run-s4-diff-audit',
+      pid: 63636,
+      hostname: 'diff-host',
+      acquiredAt: '2026-12-14T20:00:00.000Z',
+    });
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'diff-proj',
+      hostname: 'diff-host',
+      isPidAlive: (pid) => pid === 63636,
+      now: () => Date.parse('2026-12-14T20:02:00.000Z'),
+    });
+    expect(snap).toBeDefined();
+    expect(snap!.activeWorkers).toBe(1);
+    expect(snap!.activeAgents).toHaveLength(1);
+    expect(snap!.activeAgents![0]).toMatchObject({
+      role: 'auditor',
+      label: 'Diff-scoped parity audit (verified, round 1)',
+    });
+    const s4Substeps = snap!.stages!.find((s) => s.stage === 4)!.substeps;
+    expect(s4Substeps.find((s) => s.kind === 'stage4-diff-audit')?.label).toBe('Diff-Scoped Audit');
+  });
+
   it('preserves activePhase for live spine/integrate/task spans during local verification without inflating activeAgents', async () => {
     const dir = await makeTempDir('span-local-verify-phases');
     const ledger = new RunLedger(join(dir, 'run.db'));

@@ -68,6 +68,44 @@ export const ArchitectOutputSchema = z.object({
 
 export type ArchitectOutput = z.infer<typeof ArchitectOutputSchema>;
 
+export const Stage4RemediationDuplicateSchema = z.object({
+  duplicateId: z.string().min(1),
+  canonicalId: z.string().min(1),
+  reason: z.string().min(1),
+}).strict();
+
+export type Stage4RemediationDuplicate = z.infer<typeof Stage4RemediationDuplicateSchema>;
+
+export const Stage4RemediationPlanPackageSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  findingIds: z.array(z.string().min(1)).min(1),
+  targetUnits: z.array(z.string().min(1)),
+  affectedPaths: z.array(z.string().min(1)),
+  dependsOn: z.array(z.string().min(1)),
+  designBrief: z.string().min(1),
+  antiPatterns: z.array(z.string().min(1)),
+  verificationHint: z.string(),
+}).strict();
+
+export type Stage4RemediationPlanPackage = z.infer<typeof Stage4RemediationPlanPackageSchema>;
+
+export const Stage4RemediationPlanSchema = z.object({
+  status: z.enum(['completed', 'ok', 'needs-review', 'failed']),
+  summary: z.string().min(1),
+  outputFiles: z.array(z.string().min(1)).max(0).default([]),
+  notes: z.string().optional(),
+  duplicates: z.array(Stage4RemediationDuplicateSchema).default([]),
+  packages: z.array(Stage4RemediationPlanPackageSchema).min(1),
+}).strict();
+
+export type Stage4RemediationPlan = z.infer<typeof Stage4RemediationPlanSchema>;
+
+export interface OutputSchemaOverride<TOutput = unknown> {
+  readonly key: string;
+  readonly schema: z.ZodType<TOutput>;
+}
+
 export const ApiChangeRequestSchema = z.object({
   targetUnit: z.string().min(1),
   kind: z.enum(['additive', 'breaking']),
@@ -239,6 +277,24 @@ function canonicalizeJson(value: unknown): unknown {
 }
 
 const schemaSummaryCache = new Map<AgentRole, string>();
+const customSchemaSummaryCache = new WeakMap<z.ZodType, string>();
+
+function formatRenderedSchemaSummary(schema: z.ZodType): string {
+  const rawJsonSchema = z.toJSONSchema(schema, {
+    io: 'input',
+    unrepresentable: 'any',
+  });
+  const canonical = canonicalizeJson(rawJsonSchema);
+  return [
+    '## Output Schema (Required)',
+    '',
+    'End your final response with a single fenced `aamf-json` block matching this JSON Schema:',
+    '',
+    '```json',
+    JSON.stringify(canonical),
+    '```',
+  ].join('\n');
+}
 
 /**
  * Render a deterministic JSON Schema summary for `role` to be injected into
@@ -250,23 +306,23 @@ export function renderSchemaSummary(role: AgentRole): string {
     return cached;
   }
 
-  const schema = ROLE_OUTPUT_SCHEMAS[role];
-  const rawJsonSchema = z.toJSONSchema(schema, {
-    io: 'input',
-    unrepresentable: 'any',
-  });
-  const canonical = canonicalizeJson(rawJsonSchema);
-  const rendered = [
-    '## Output Schema (Required)',
-    '',
-    'End your final response with a single fenced `aamf-json` block matching this JSON Schema:',
-    '',
-    '```json',
-    JSON.stringify(canonical),
-    '```',
-  ].join('\n');
-
+  const rendered = formatRenderedSchemaSummary(ROLE_OUTPUT_SCHEMAS[role]);
   schemaSummaryCache.set(role, rendered);
+  return rendered;
+}
+
+/**
+ * Render (and cache by schema identity) a deterministic JSON Schema summary
+ * for an explicit override Zod schema (for example Stage 4 architect triage).
+ */
+export function renderSchemaSummaryForZod(schema: z.ZodType): string {
+  const cached = customSchemaSummaryCache.get(schema);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const rendered = formatRenderedSchemaSummary(schema);
+  customSchemaSummaryCache.set(schema, rendered);
   return rendered;
 }
 
@@ -314,19 +370,21 @@ export function hasCompleteAamfJsonBlock(content: string): boolean {
   return isolateLastCompleteFencedBlock(content, 'aamf-json') !== null;
 }
 
-export type ParseRoleOutputResult<R extends AgentRole> =
-  | { readonly ok: true; readonly data: RoleOutputMap[R] }
+export type ParseOutputResult<T> =
+  | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: string };
 
+export type ParseRoleOutputResult<R extends AgentRole> = ParseOutputResult<RoleOutputMap[R]>;
+
 /**
- * Extract the final fenced `aamf-json` block from `rawText` via Cadre's
- * `extractCadreJsonWithError` and validate it against the strict Zod schema
- * registered for `role`.
+ * Extract the final fenced `aamf-json` block from `rawText` and validate it
+ * against the explicit `schemaOverride`.
  */
-export function parseRoleOutput<R extends AgentRole>(
-  role: R,
+export function parseOutputWithSchema<T>(
+  role: AgentRole,
   rawText: string,
-): ParseRoleOutputResult<R> {
+  schemaOverride: z.ZodType<T>,
+): ParseOutputResult<T> {
   const isolated = isolateLastCompleteFencedBlock(rawText, 'aamf-json');
   const extracted = extractCadreJsonWithError(isolated ?? rawText, 'aamf-json', { select: 'last' });
 
@@ -337,8 +395,7 @@ export function parseRoleOutput<R extends AgentRole>(
     return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
   }
 
-  const schema = ROLE_OUTPUT_SCHEMAS[role];
-  const validated = schema.safeParse(extracted.parsed);
+  const validated = schemaOverride.safeParse(extracted.parsed);
   if (!validated.success) {
     const issues = validated.error.issues
       .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
@@ -347,4 +404,16 @@ export function parseRoleOutput<R extends AgentRole>(
   }
 
   return { ok: true, data: validated.data };
+}
+
+/**
+ * Extract the final fenced `aamf-json` block from `rawText` via Cadre's
+ * `extractCadreJsonWithError` and validate it against the strict Zod schema
+ * registered for `role`.
+ */
+export function parseRoleOutput<R extends AgentRole>(
+  role: R,
+  rawText: string,
+): ParseRoleOutputResult<R> {
+  return parseOutputWithSchema<RoleOutputMap[R]>(role, rawText, ROLE_OUTPUT_SCHEMAS[role]);
 }

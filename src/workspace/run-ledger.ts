@@ -17,6 +17,7 @@ import {
   GateFindingSchema,
   PromotionReceiptSchema,
   Stage4PendingSerialHandoffSchema,
+  Stage4RemediationStateSchema,
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
@@ -29,6 +30,7 @@ import {
   type SafePointKind,
   type SafePointRecord,
   type Stage4PendingSerialHandoff,
+  type Stage4RemediationState,
   type UnitCertificate,
 } from '../spec/contracts.js';
 import { isPidAlive } from './run-lock.js';
@@ -578,6 +580,13 @@ CREATE TABLE IF NOT EXISTS stage4_pending_handoffs (
   source_round INTEGER NOT NULL,
   base_tree_oid TEXT NOT NULL,
   handoff_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage4_remediation_state (
+  scope_label TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  state_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
@@ -1521,6 +1530,52 @@ export class RunLedger {
     });
   }
 
+  saveStage4RemediationState(
+    expectedGeneration: number,
+    state: Omit<Stage4RemediationState, 'generation' | 'updatedAt'> & {
+      readonly updatedAt?: string;
+    },
+  ): Stage4RemediationState {
+    const record: Stage4RemediationState = Stage4RemediationStateSchema.parse({
+      ...state,
+      generation: expectedGeneration,
+      updatedAt: state.updatedAt ?? new Date().toISOString(),
+    });
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db
+        .prepare(
+          `INSERT INTO stage4_remediation_state (
+             scope_label, generation, state_json, updated_at
+           )
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope_label) DO UPDATE SET
+             generation = excluded.generation,
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          record.scopeLabel,
+          record.generation,
+          JSON.stringify(record),
+          record.updatedAt,
+        );
+    });
+    return record;
+  }
+
+  clearStage4RemediationState(expectedGeneration: number, scopeLabel?: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      if (!this.hasTable('stage4_remediation_state')) return;
+      if (scopeLabel !== undefined) {
+        this.db
+          .prepare('DELETE FROM stage4_remediation_state WHERE scope_label = ?')
+          .run(scopeLabel);
+      } else {
+        this.db.prepare('DELETE FROM stage4_remediation_state').run();
+      }
+    });
+  }
+
   /** Reserve a receipt before dispatch so a process crash cannot disappear from usage coverage. */
   beginInvocation(input: RecordInvocationInput): void {
     this.writeInvocation({ ...input, status: 'failed', usageStatus: 'unavailable' }, true);
@@ -1955,9 +2010,12 @@ export class RunLedger {
       // Abort any uncommitted pending intents from prior generations.
       this.db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
 
-      // Invalidate flow snapshots and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
+      // Invalidate flow snapshots, pending Stage 4 handoffs, and remediation state so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
       this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
+      if (this.hasTable('stage4_remediation_state')) {
+        this.db.prepare('DELETE FROM stage4_remediation_state').run();
+      }
 
       const preservedUnits = new Map<string, UnitCertificate>();
       for (const cert of options?.preservedUnitCerts ?? []) {
@@ -2322,6 +2380,29 @@ export class RunLedger {
       return undefined;
     }
     const parsed = Stage4PendingSerialHandoffSchema.safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  loadStage4RemediationState(
+    generation: number,
+    scopeLabel: string,
+  ): Stage4RemediationState | undefined {
+    if (!this.hasTable('stage4_remediation_state')) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT state_json
+         FROM stage4_remediation_state
+         WHERE scope_label = ? AND generation = ?`,
+      )
+      .get(scopeLabel, generation) as RawRow | undefined;
+    if (!row) return undefined;
+    let raw: unknown;
+    try {
+      raw = parseJson<unknown>(str(row['state_json']));
+    } catch {
+      return undefined;
+    }
+    const parsed = Stage4RemediationStateSchema.safeParse(raw);
     return parsed.success ? parsed.data : undefined;
   }
 
