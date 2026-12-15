@@ -1383,4 +1383,72 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       sse.close();
     }
   });
+
+  it('skips redundant SQLite re-projections across idle poll ticks and refreshes when state changes', async () => {
+    const stateDir = await makeTempDir('watch-idle-skip');
+    const dbPath = join(stateDir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    try {
+      const c0 = '1'.repeat(40);
+      ledger.initRun({
+        runId: 'run-idle-skip',
+        planHash: 'h'.repeat(64),
+        activeCommit: c0,
+        status: 'completed',
+      });
+      ledger.upsertUnit(0, { unitId: 'u1', targetPath: 'crates/u1', status: 'certified' });
+      ledger.upsertTask(0, {
+        taskId: 't1',
+        unitId: 'u1',
+        ownedPaths: ['crates/u1/src/lib.rs'],
+        dependsOn: [],
+        status: 'integrated',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const summarySpy = vi.spyOn(RunLedger.prototype, 'listGateResultSummaries');
+    try {
+      const server = new MigrationVisualizerServer({
+        stateDir,
+        projectName: 'idle-proj',
+        port: 0,
+        pollIntervalMs: 30,
+        clockResyncIntervalMs: 5_000,
+        heartbeatIntervalMs: 60_000,
+      });
+      activeServers.push(server);
+      await server.start();
+
+      expect(summarySpy).toHaveBeenCalledTimes(1);
+
+      // Across several poll intervals with no disk mutations, SQLite must not be re-queried
+      await new Promise((r) => setTimeout(r, 180));
+      expect(summarySpy).toHaveBeenCalledTimes(1);
+
+      // Mutating run.db must trigger a refresh and surface the new task
+      const writer = new RunLedger(dbPath);
+      try {
+        writer.upsertTask(0, {
+          taskId: 't2',
+          unitId: 'u1',
+          ownedPaths: ['crates/u1/src/extra.rs'],
+          dependsOn: ['t1'],
+          status: 'integrated',
+        });
+      } finally {
+        writer.close();
+      }
+
+      const deadline = Date.now() + 1_500;
+      while (Date.now() < deadline && server.getCurrentSnapshot().tasksTotal < 2) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(server.getCurrentSnapshot().tasksTotal).toBe(2);
+      expect(summarySpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      summarySpy.mockRestore();
+    }
+  });
 });

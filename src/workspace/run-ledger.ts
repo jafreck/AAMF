@@ -234,6 +234,23 @@ export interface GateResultRow {
   readonly createdAt: string;
 }
 
+export interface GateResultSummaryRow {
+  readonly id: string;
+  readonly generation: number;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly gateName: string;
+  readonly treeOid: string;
+  readonly passed: boolean;
+  readonly findingCount: number;
+  readonly firstFindingMessage?: string;
+  readonly deferred: boolean;
+  readonly deferralReason?: string;
+  readonly durationMs: number;
+  readonly sessionId?: string;
+  readonly createdAt: string;
+}
+
 export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'stage'> & {
   stage: number;
   pending?: true;
@@ -245,6 +262,12 @@ export interface FlowSnapshotRow {
   readonly flowId: string;
   readonly generation: number;
   readonly snapshot: unknown;
+  readonly updatedAt: string;
+}
+
+export interface FlowStatusSummary {
+  readonly status?: string;
+  readonly error?: string;
   readonly updatedAt: string;
 }
 
@@ -516,6 +539,7 @@ CREATE TABLE IF NOT EXISTS gate_results (
   session_id TEXT,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_gate_results_created_at ON gate_results(created_at);
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,
@@ -2128,10 +2152,83 @@ export class RunLedger {
         `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
                 passed, findings_json, evidence_json, deferred, deferral_reason,
                 ${durationCol}, ${sessionCol}, created_at
-         FROM gate_results ${where} ORDER BY created_at ASC`,
+         FROM gate_results ${where} ORDER BY rowid ASC`,
       )
       .all(...params) as RawRow[];
-    return rows.map((row) => this.mapGateResult(row));
+    return rows
+      .map((row) => this.mapGateResult(row))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  /**
+   * Lightweight gate summary listing that avoids loading or parsing full
+   * `findings_json` / `evidence_json` blobs (which can grow to tens of MB).
+   */
+  listGateResultSummaries(filter?: {
+    readonly scopeKind?: string;
+    readonly scopeId?: string;
+    readonly generation?: number;
+  }): GateResultSummaryRow[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter?.scopeKind !== undefined) {
+      clauses.push('scope_kind = ?');
+      params.push(filter.scopeKind);
+    }
+    if (filter?.scopeId !== undefined) {
+      clauses.push('scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    if (filter?.generation !== undefined) {
+      clauses.push('generation = ?');
+      params.push(filter.generation);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const durationCol = this.hasColumn('gate_results', 'duration_ms')
+      ? 'duration_ms'
+      : '0 AS duration_ms';
+    const sessionCol = this.hasColumn('gate_results', 'session_id')
+      ? 'session_id'
+      : 'NULL AS session_id';
+    const rows = this.db
+      .prepare(
+        `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
+                passed, deferred, deferral_reason,
+                ${durationCol}, ${sessionCol}, created_at,
+                CASE WHEN passed = 0 AND json_valid(findings_json)
+                  THEN COALESCE(json_array_length(findings_json), 0)
+                  ELSE 0
+                END AS finding_count,
+                CASE WHEN passed = 0 AND json_valid(findings_json)
+                  THEN json_extract(findings_json, '$[0].message')
+                  ELSE NULL
+                END AS first_finding_message
+         FROM gate_results ${where} ORDER BY rowid ASC`,
+      )
+      .all(...params) as RawRow[];
+    return rows
+      .map((row): GateResultSummaryRow => {
+        const deferralReason = optStr(row['deferral_reason']);
+        const sessionId = optStr(row['session_id']);
+        const firstFindingMessage = optStr(row['first_finding_message']);
+        return {
+          id: str(row['id']),
+          generation: num(row['generation']),
+          scopeKind: str(row['scope_kind']),
+          scopeId: str(row['scope_id']),
+          gateName: str(row['gate_name']),
+          treeOid: str(row['tree_oid']),
+          passed: num(row['passed']) === 1,
+          findingCount: num(row['finding_count']),
+          ...(firstFindingMessage !== undefined ? { firstFindingMessage } : {}),
+          deferred: num(row['deferred']) === 1,
+          ...(deferralReason !== undefined ? { deferralReason } : {}),
+          durationMs: num(row['duration_ms'] ?? 0),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          createdAt: str(row['created_at']),
+        };
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   getFlowSnapshot(flowId: string): FlowSnapshotRow | undefined {
@@ -2143,6 +2240,51 @@ export class RunLedger {
       flowId: str(row['flow_id']),
       generation: num(row['generation']),
       snapshot: parseJson<unknown>(str(row['snapshot_json'])),
+      updatedAt: str(row['updated_at']),
+    };
+  }
+
+  /**
+   * Extract latest flow `status` and `error` directly in SQLite without
+   * transferring or parsing multi-megabyte `snapshot_json` payloads.
+   */
+  getLatestFlowStatus(generation?: number): FlowStatusSummary | undefined {
+    const selectClause = `
+      SELECT
+        CASE WHEN json_valid(snapshot_json) AND json_type(snapshot_json, '$.status') = 'text'
+          THEN json_extract(snapshot_json, '$.status')
+          ELSE NULL
+        END AS status,
+        CASE
+          WHEN NOT json_valid(snapshot_json) THEN NULL
+          WHEN json_type(snapshot_json, '$.error') = 'text'
+            THEN json_extract(snapshot_json, '$.error')
+          WHEN json_type(snapshot_json, '$.error') = 'object'
+               AND json_type(snapshot_json, '$.error.message') = 'text'
+            THEN json_extract(snapshot_json, '$.error.message')
+          ELSE NULL
+        END AS error,
+        updated_at
+      FROM flow_snapshots
+    `;
+    let row: RawRow | undefined;
+    if (generation !== undefined) {
+      row = this.db
+        .prepare(`${selectClause} WHERE generation = ? ORDER BY updated_at DESC LIMIT 1`)
+        .get(generation) as RawRow | undefined;
+    }
+    if (!row) {
+      row = this.db
+        .prepare(`${selectClause} ORDER BY updated_at DESC LIMIT 1`)
+        .get() as RawRow | undefined;
+    }
+    if (!row) return undefined;
+    const status = optStr(row['status']);
+    const rawError = optStr(row['error'])?.trim();
+    const error = rawError && rawError.length > 0 ? rawError : undefined;
+    return {
+      ...(status !== undefined ? { status } : {}),
+      ...(error !== undefined ? { error } : {}),
       updatedAt: str(row['updated_at']),
     };
   }

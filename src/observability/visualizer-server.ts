@@ -15,6 +15,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import {
   createServer,
   type IncomingMessage,
@@ -64,6 +65,45 @@ import {
 
 export const DEFAULT_VISUALIZER_HOST = '127.0.0.1';
 export const DEFAULT_VISUALIZER_PORT = 4173;
+
+const WATCH_DEBOUNCE_MS = 50;
+
+const WATCHED_STATE_REL_PATHS: readonly string[] = [
+  'run.db',
+  'run.db-wal',
+  'progress.json',
+  'run.lock',
+  join('plan', 'frozen-plan.json'),
+  join('plan', 'architecture-proposal.json'),
+  join('logs', 'agents'),
+  'stage4-diagnostics',
+];
+
+async function statToken(filePath: string, ignoreZeroByte = false): Promise<string> {
+  try {
+    const info = await stat(filePath, { bigint: true });
+    if (ignoreZeroByte && info.size === 0n) return '-';
+    return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch {
+    return '-';
+  }
+}
+
+async function computeStateDirFingerprint(
+  stateDir: string,
+  activeAgentIds: readonly string[],
+): Promise<string> {
+  const entries: Array<readonly [path: string, ignoreZeroByte: boolean]> =
+    WATCHED_STATE_REL_PATHS.map((rel) => [join(stateDir, rel), rel === 'run.db-wal'] as const);
+  if (activeAgentIds.length > 0) {
+    const sortedIds = [...new Set(activeAgentIds)].sort();
+    for (const id of sortedIds) {
+      entries.push([join(stateDir, 'logs', 'agents', `${id}.meta.json`), false]);
+    }
+  }
+  const tokens = await Promise.all(entries.map(([p, ignoreZero]) => statToken(p, ignoreZero)));
+  return tokens.join('|');
+}
 
 const VALID_INSPECT_KINDS: ReadonlySet<string> = new Set<InspectionEntityKind>([
   'stage',
@@ -388,7 +428,11 @@ export class MigrationVisualizerServer {
   private fsWatcher?: FSWatcher;
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private watchDebounceTimer?: ReturnType<typeof setTimeout>;
   private refreshInFlight = false;
+  private refreshPending = false;
+  private lastDiskFingerprint?: string;
+  private lastDiskRefreshAtMs = 0;
   private broadcastQueue: Promise<void> = Promise.resolve();
 
   private readonly clients = new Set<ServerResponse>();
@@ -592,6 +636,7 @@ export class MigrationVisualizerServer {
   async start(): Promise<VisualizerServerAddress> {
     if (this.address) return this.address;
 
+    let watchStateDir = false;
     let initialSnapshot = this.currentSnapshot;
     if (this.reporter) {
       initialSnapshot = this.reporter.getSnapshot();
@@ -599,14 +644,22 @@ export class MigrationVisualizerServer {
     } else if (this.planPath) {
       initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
     } else if (this.stateDir) {
+      this.lastDiskRefreshAtMs = Date.now();
       initialSnapshot =
         (await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
           maxStage4Rounds: this.maxStage4Rounds,
         }))
         ?? this.currentSnapshot;
-      this.attachStateDirWatch();
+      const activeIds = (initialSnapshot.activeAgents ?? [])
+        .map((a) => a.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      this.lastDiskFingerprint = await computeStateDirFingerprint(this.stateDir, activeIds);
+      watchStateDir = true;
     }
     await this.applyPayload(initialSnapshot, false);
+    if (watchStateDir) {
+      this.attachStateDirWatch();
+    }
 
     const server = createServer((req, res) => {
       this.handleRequest(req, res);
@@ -654,6 +707,10 @@ export class MigrationVisualizerServer {
     this.fsWatcher?.close();
     this.fsWatcher = undefined;
 
+    if (this.watchDebounceTimer) {
+      clearTimeout(this.watchDebounceTimer);
+      this.watchDebounceTimer = undefined;
+    }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
@@ -682,6 +739,15 @@ export class MigrationVisualizerServer {
     const dir = this.stateDir;
     if (!dir) return;
 
+    const scheduleWatchRefresh = (): void => {
+      if (this.watchDebounceTimer) return;
+      this.watchDebounceTimer = setTimeout(() => {
+        this.watchDebounceTimer = undefined;
+        void this.refreshFromDisk();
+      }, WATCH_DEBOUNCE_MS);
+      this.watchDebounceTimer.unref();
+    };
+
     const tryWatch = (): void => {
       if (this.fsWatcher || !existsSync(dir)) return;
       try {
@@ -693,7 +759,7 @@ export class MigrationVisualizerServer {
             || filename === 'run.db-wal'
             || filename === 'run.lock'
           ) {
-            void this.refreshFromDisk();
+            scheduleWatchRefresh();
           }
         });
         this.fsWatcher.on('error', () => {
@@ -714,17 +780,54 @@ export class MigrationVisualizerServer {
   }
 
   private async refreshFromDisk(): Promise<void> {
-    if (!this.stateDir || this.refreshInFlight) return;
+    const dir = this.stateDir;
+    if (!dir) return;
+    if (this.refreshInFlight) {
+      this.refreshPending = true;
+      return;
+    }
     this.refreshInFlight = true;
     try {
-      const next = await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
+      const activeIds = (this.currentSnapshot.activeAgents ?? [])
+        .map((a) => a.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      const fingerprint = await computeStateDirFingerprint(dir, activeIds);
+      const now = Date.now();
+      const unchanged =
+        this.lastDiskFingerprint !== undefined && fingerprint === this.lastDiskFingerprint;
+
+      if (unchanged) {
+        if (this.currentSnapshot.runStatus !== 'running') {
+          return;
+        }
+        if (now - this.lastDiskRefreshAtMs < this.clockResyncIntervalMs) {
+          return;
+        }
+      }
+
+      this.lastDiskFingerprint = fingerprint;
+      this.lastDiskRefreshAtMs = now;
+      const next = await loadSnapshotFromStateDir(dir, this.projectName, {
         maxStage4Rounds: this.maxStage4Rounds,
       });
       if (next) {
+        const nextActiveIds = (next.activeAgents ?? [])
+          .map((a) => a.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
+        if (
+          nextActiveIds.length !== activeIds.length
+          || nextActiveIds.some((id, i) => id !== activeIds[i])
+        ) {
+          this.lastDiskFingerprint = await computeStateDirFingerprint(dir, nextActiveIds);
+        }
         this.broadcast(next);
       }
     } finally {
       this.refreshInFlight = false;
+      if (this.refreshPending) {
+        this.refreshPending = false;
+        void this.refreshFromDisk();
+      }
     }
   }
 
