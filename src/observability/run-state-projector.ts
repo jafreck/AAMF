@@ -115,7 +115,6 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
   'stage2-scaffold': 'scaffolder',
   'unit-audit-shard': 'auditor',
   'unit-resolver': 'resolver',
-  'stage4-audit': 'auditor',
   'stage4-audit-shard': 'auditor',
   'stage4-resolver': 'resolver',
   'stage4-wave-worker': 'resolver',
@@ -840,7 +839,7 @@ async function projectActiveAgents(params: {
       && [...byKey.values()].some(
         (a) =>
           a.stage === span.stage
-          && (span.taskId ? a.taskId === span.taskId : span.unitId ? a.unitId === span.unitId && a.role === role : a.role === role),
+          && (span.taskId ? a.taskId === span.taskId : a.unitId === span.unitId && a.role === role),
       );
     if (alreadyCovered) continue;
 

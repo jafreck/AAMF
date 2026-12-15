@@ -1845,6 +1845,112 @@ describe('observability/run-state-projector', () => {
     expect(childTraces.find((t) => t.title.includes('3-way merge'))?.subtitle).toBe('2 promoted · 1 deferred');
   });
 
+  it('projects exact activeAgents count for multi-shard Stage 4 audit without double-counting stage4-audit container or shadowing workspace-seam', async () => {
+    const dir = await makeTempDir('stage4-audit-shards-active-agents');
+    const agentsDir = join(dir, 'logs', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-s4-audit-tel',
+        planHash: 'p'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      ledger.startSession({
+        sessionId: 'ses-audit',
+        generation: 0,
+        pid: 62626,
+        hostname: 'audit-host',
+        command: 'run',
+        startedAt: '2026-12-14T19:00:00.000Z',
+      });
+      const auditContainerId = ledger.startSpan({
+        sessionId: 'ses-audit',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-audit',
+        label: 'Cross-unit audit (verified)',
+        startedAt: '2026-12-14T19:01:00.000Z',
+        meta: { scopeLabel: 'verified', attempt: 1, shardCount: 3 },
+      });
+      ledger.startSpan({
+        sessionId: 'ses-audit',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-audit-shard',
+        parentSpanId: auditContainerId,
+        unitId: 'api',
+        label: 'Cross-unit audit shard: public-boundary:api',
+        startedAt: '2026-12-14T19:01:01.000Z',
+      });
+      ledger.startSpan({
+        sessionId: 'ses-audit',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-audit-shard',
+        parentSpanId: auditContainerId,
+        unitId: 'engine',
+        label: 'Cross-unit audit shard: integrator:engine',
+        startedAt: '2026-12-14T19:01:02.000Z',
+      });
+      ledger.startSpan({
+        sessionId: 'ses-audit',
+        generation: 0,
+        stage: 4,
+        kind: 'stage4-audit-shard',
+        parentSpanId: auditContainerId,
+        label: 'Cross-unit audit shard: workspace-seam',
+        startedAt: '2026-12-14T19:01:03.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    await writeJson(join(dir, 'run.lock'), {
+      version: 1,
+      projectName: 'audit-tel-proj',
+      runId: 'run-s4-audit-tel',
+      pid: 62626,
+      hostname: 'audit-host',
+      acquiredAt: '2026-12-14T19:00:00.000Z',
+    });
+    // Live `.meta.json` for `api` unit shard must deduplicate cleanly with its span,
+    // while `engine` and `workspace-seam` (unitId: undefined) remain visible and unshadowed.
+    await writeJson(join(agentsDir, 'inv-audit-api.meta.json'), {
+      id: 'inv-audit-api',
+      stage: 4,
+      role: 'auditor',
+      unitId: 'api',
+      model: 'sonnet',
+      attempt: 1,
+      status: 'running',
+      pid: 62626,
+      hostname: 'audit-host',
+      sessionId: 'ses-audit',
+      generation: 0,
+      startedAt: '2026-12-14T19:01:01.100Z',
+    });
+
+    const snap = await projectRunState(dir, {
+      fallbackProjectName: 'audit-tel-proj',
+      hostname: 'audit-host',
+      isPidAlive: (pid) => pid === 62626,
+      now: () => Date.parse('2026-12-14T19:02:00.000Z'),
+    });
+    expect(snap).toBeDefined();
+    expect(snap!.activeWorkers).toBe(3);
+    expect(snap!.activeAgents).toHaveLength(3);
+    expect(snap!.activeAgents!.map((a) => a.unitId)).toEqual(['api', 'engine', undefined]);
+    expect(snap!.activeAgents!.some((a) => a.label.includes('workspace-seam'))).toBe(true);
+    expect(snap!.activeAgents!.some((a) => a.label.includes('Cross-unit audit (verified)'))).toBe(false);
+
+    const s4Substeps = snap!.stages!.find((s) => s.stage === 4)!.substeps;
+    expect(s4Substeps.find((s) => s.kind === 'stage4-audit')?.label).toBe('Cross-Unit Audit');
+    expect(s4Substeps.find((s) => s.kind === 'stage4-audit-shard')?.label).toBe('Cross-Unit Audit Shards');
+  });
+
   it('preserves activePhase for live spine/integrate/task spans during local verification without inflating activeAgents', async () => {
     const dir = await makeTempDir('span-local-verify-phases');
     const ledger = new RunLedger(join(dir, 'run.db'));

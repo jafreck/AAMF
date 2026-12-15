@@ -25,9 +25,12 @@ import {
   applyStage4ShardCausalFilter,
   buildStage4AuditShardPromptSections,
   buildStage4CrossUnitAuditShards,
+  createStage4CrossUnitAuditState,
   didChangesInvalidateShard,
   partitionStage4FailureClusters,
   resolveStage4AuditFreezeAfterSweeps,
+  runShardedCrossUnitAudit,
+  type PipelineContext,
 } from '../../src/pipeline/index.js';
 import {
   parseMigrationSpec,
@@ -74,6 +77,7 @@ function makeMinimalSpec(overrides?: Partial<{
   readonly stage4AuditFreezeAfterSweeps?: number;
   readonly assets?: MigrationSpec['source']['assets'];
   readonly buildProfiles?: MigrationSpec['source']['buildProfiles'];
+  readonly waivers?: MigrationSpec['policy']['waivers'];
 }>): MigrationSpec {
   return parseMigrationSpec({
     projectName: 'stage4-audit-unit-test',
@@ -89,6 +93,7 @@ function makeMinimalSpec(overrides?: Partial<{
         ? { stage4AuditFreezeAfterSweeps: overrides.stage4AuditFreezeAfterSweeps }
         : {}),
     },
+    ...(overrides?.waivers ? { policy: { waivers: [...overrides.waivers] } } : {}),
   });
 }
 
@@ -436,6 +441,16 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
 
     const assetEdit = new Set(['assets/seed.sql']);
     expect(didChangesInvalidateShard(wsShard!, assetEdit, allUnitPaths)).toBe(true);
+
+    // `/`-bounded path non-collision: `crates/foo-ext` must NOT invalidate `crates/foo`
+    const fooUnits: CompilationUnitSpec[] = [
+      { id: 'foo', name: 'Foo', targetPath: 'crates/foo', sourceFiles: ['foo.c'], dependsOn: [], isPublicBoundary: true },
+      { id: 'foo-ext', name: 'Foo Ext', targetPath: 'crates/foo-ext', sourceFiles: ['ext.c'], dependsOn: [] },
+    ];
+    const [fooShard, fooWsShard] = buildStage4CrossUnitAuditShards(makePlan(fooUnits), makeMinimalSpec(), []);
+    const fooExtEdit = new Set(['crates/foo-ext/src/lib.rs']);
+    expect(didChangesInvalidateShard(fooShard!, fooExtEdit, ['crates/foo', 'crates/foo-ext'])).toBe(false);
+    expect(didChangesInvalidateShard(fooWsShard!, fooExtEdit, ['crates/foo', 'crates/foo-ext'])).toBe(false);
   });
 
   it('enforces relaxed causal filtering on Sweep 2..freezeAfterSweeps and strict frozen causal filtering on Sweep > freezeAfterSweeps', () => {
@@ -1083,5 +1098,462 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     // Round 2 resolver MUST see structural `missing-export` finding and NEVER see dropped `tests` nit
     expect(resolverPrompts[1]).toContain('Missing public re-export for engine API');
     expect(resolverPrompts[1]).not.toContain('Non-structural test-harness nit');
+  });
+
+  // ─── 3. Direct Unit/Integration Regression Tests for Edge Cases ───────────
+
+  function makeDirectAuditContext(options: {
+    readonly spec: MigrationSpec;
+    readonly signal?: AbortSignal;
+    readonly onLaunch: (req: {
+      readonly unitId?: string;
+      readonly attempt: number;
+      readonly prompt: string;
+    }) => Promise<
+      | { readonly ok: true; readonly output: Record<string, unknown> }
+      | { readonly ok: false; readonly errorKind: string; readonly error: string }
+    >;
+    readonly onLeaseRelease?: () => void;
+    readonly onSpanStart?: (kind: string, label?: string) => string;
+    readonly onSpanEnd?: (spanId: string, status: string) => void;
+    readonly diffTrees?: (fromTree: string, toTree: string) => Promise<readonly { path: string }[]>;
+  }): PipelineContext {
+    let spanCounter = 0;
+    return {
+      spec: options.spec,
+      getGeneration: () => 0,
+      ...(options.signal ? { signal: options.signal } : {}),
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined },
+      progress: { notify: () => undefined },
+      obligationLedger: { list: () => [] },
+      getMcpServers: () => ({}),
+      gitRepo: {
+        diffTrees: options.diffTrees ?? (async () => []),
+        diffTreesPatch: async () => '',
+      },
+      withSpan: async <T>(
+        spanInput: { kind: string; label?: string },
+        fn: (spanId: string) => Promise<T>,
+      ): Promise<T> => {
+        const spanId = options.onSpanStart
+          ? options.onSpanStart(spanInput.kind, spanInput.label)
+          : `span-${++spanCounter}`;
+        let status = 'ok';
+        try {
+          return await fn(spanId);
+        } catch (err) {
+          status = 'error';
+          throw err;
+        } finally {
+          options.onSpanEnd?.(spanId, status);
+        }
+      },
+      worktreePool: {
+        acquire: async () => ({
+          path: '/mock/worktree',
+          release: async () => {
+            options.onLeaseRelease?.();
+          },
+        }),
+      },
+      promptAssembler: {
+        assemble: async (req: { taskContext?: { extraSections?: Record<string, string> } }) => ({
+          combinedPrompt: JSON.stringify(req.taskContext?.extraSections ?? {}),
+        }),
+      },
+      launcher: {
+        launch: async (req: { unitId?: string; attempt: number; prompt: { combinedPrompt: string } }) =>
+          options.onLaunch({
+            ...(req.unitId ? { unitId: req.unitId } : {}),
+            attempt: req.attempt,
+            prompt: req.prompt.combinedPrompt,
+          }),
+      },
+    } as unknown as PipelineContext;
+  }
+
+  it('fails closed on unrecovered single-shard crash after retry (auditorInvocationFailed + resets lastPassed) while sibling shards succeed', async () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
+    ];
+    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    // Pre-seed api shard as previously clean with an existing frozen finding to prove error resets lastPassed without mutating sweepsRun/F_0
+    const apiState = auditState.shardStates.get('public-boundary:api')!;
+    apiState.lastPassed = true;
+    apiState.sweepsRun = 1;
+    apiState.lastAuditedTree = '1'.repeat(40);
+    apiState.frozenQueue.set('existing-f0', {
+      id: 'existing-f0',
+      severity: 'major',
+      category: 'parity',
+      message: 'Keep intact on crash',
+    });
+
+    const apiAttempts: number[] = [];
+    let wsCalls = 0;
+    const ctx = makeDirectAuditContext({
+      spec,
+      diffTrees: async () => [{ path: 'crates/api/src/lib.rs' }],
+      onLaunch: async (req) => {
+        if (req.unitId === 'api') {
+          apiAttempts.push(req.attempt);
+          return { ok: false, errorKind: 'cli', error: 'persistent provider failure' };
+        }
+        wsCalls += 1;
+        return {
+          ok: true,
+          output: {
+            status: 'completed',
+            summary: 'workspace ok',
+            passed: true,
+            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['workspace'] },
+            findings: [],
+          },
+        };
+      },
+    });
+
+    const result = await runShardedCrossUnitAudit({
+      ctx,
+      commitOid: 'c'.repeat(40),
+      treeOid: '2'.repeat(40),
+      scopeLabel: 'verified',
+      auditState,
+      operatorOraclePassed: false,
+      attempt: 1,
+    });
+
+    expect(result.passed).toBe(false);
+    expect(result.evidence?.['auditorInvocationFailed']).toBe(true);
+    expect(apiAttempts).toEqual([1, 2]); // initial + 1 retry
+    expect(wsCalls).toBe(1);
+    // Api shard reset lastPassed to false while preserving sweepsRun & F_0
+    expect(apiState.lastPassed).toBe(false);
+    expect(apiState.sweepsRun).toBe(1);
+    expect(apiState.frozenQueue.has('existing-f0')).toBe(true);
+    // Sibling workspace-seam shard succeeded cleanly
+    expect(auditState.shardStates.get('workspace-seam')!.lastPassed).toBe(true);
+    expect(result.findings.some((f) => f.category === 'audit-error')).toBe(true);
+  });
+
+  it('settles all in-flight shards and closes child spans before releasing worktree lease on cancellation, and aborts before retry launch', async () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
+    ];
+    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const abortController = new AbortController();
+    const events: string[] = [];
+    const spanLabels = new Map<string, string>();
+    let spanSeq = 0;
+
+    const ctx = makeDirectAuditContext({
+      spec,
+      signal: abortController.signal,
+      onSpanStart: (_kind, label) => {
+        const id = `sp-${++spanSeq}`;
+        spanLabels.set(id, label ?? id);
+        return id;
+      },
+      onSpanEnd: (spanId) => {
+        events.push(`span-end:${spanLabels.get(spanId)}`);
+      },
+      onLeaseRelease: () => {
+        events.push('lease-release');
+      },
+      onLaunch: async (req) => {
+        if (req.unitId === 'api') {
+          abortController.abort();
+          return { ok: false, errorKind: 'cancelled', error: 'user aborted' };
+        }
+        // Sibling shard takes longer to finish; lease must NOT be released until this finishes & closes its span!
+        await new Promise((r) => setTimeout(r, 40));
+        events.push('sibling-settled');
+        return {
+          ok: true,
+          output: {
+            status: 'completed',
+            summary: 'ok',
+            passed: true,
+            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
+            findings: [],
+          },
+        };
+      },
+    });
+
+    await expect(
+      runShardedCrossUnitAudit({
+        ctx,
+        commitOid: 'c'.repeat(40),
+        treeOid: '3'.repeat(40),
+        scopeLabel: 'verified',
+        auditState,
+        operatorOraclePassed: false,
+        attempt: 1,
+      }),
+    ).rejects.toThrow(/cancelled/i);
+
+    const leaseIdx = events.indexOf('lease-release');
+    const siblingIdx = events.indexOf('sibling-settled');
+    const spanEndIndices = events.map((e, i) => (e.startsWith('span-end:') ? i : -1)).filter((i) => i >= 0);
+    expect(siblingIdx).toBeGreaterThanOrEqual(0);
+    expect(leaseIdx).toBeGreaterThan(siblingIdx);
+    expect(spanEndIndices).toHaveLength(2);
+    expect(Math.max(...spanEndIndices)).toBeLessThan(leaseIdx);
+
+    // Pre-aborted signal must bail BEFORE calling launcher.launch
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let launchesWhenAborted = 0;
+    const abortedCtx = makeDirectAuditContext({
+      spec,
+      signal: preAborted.signal,
+      onLaunch: async () => {
+        launchesWhenAborted += 1;
+        return { ok: true, output: { status: 'completed', summary: 'ok', passed: true, findings: [] } };
+      },
+    });
+    const freshState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    await expect(
+      runShardedCrossUnitAudit({
+        ctx: abortedCtx,
+        commitOid: 'c'.repeat(40),
+        treeOid: '3'.repeat(40),
+        scopeLabel: 'verified',
+        auditState: freshState,
+        operatorOraclePassed: false,
+        attempt: 1,
+      }),
+    ).rejects.toThrow(/cancelled/i);
+    expect(launchesWhenAborted).toBe(0);
+  });
+
+  it('preserves distinct cross-shard findings with colliding generic IDs (F1) while deduplicating true duplicates by keeping higher severity', async () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'leaf-b', name: 'Leaf B', targetPath: 'crates/leaf-b', sourceFiles: ['b.c'], dependsOn: [] },
+      { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['e.c'], dependsOn: ['leaf-a', 'leaf-b'] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['engine'], isPublicBoundary: true },
+    ];
+    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+
+    const ctx = makeDirectAuditContext({
+      spec,
+      onLaunch: async (req) => {
+        if (req.unitId === 'api') {
+          return {
+            ok: true,
+            output: {
+              status: 'completed',
+              summary: 'api findings',
+              passed: false,
+              coverage: { checkedFiles: ['crates/api/src/lib.rs'], checkedSymbols: ['api'] },
+              findings: [
+                { id: 'F1', severity: 'major', category: 'missing-export', filePath: 'crates/api/src/lib.rs', line: 10, message: 'API missing export' },
+                { id: 'SHARED', severity: 'major', category: 'parity', filePath: './crates/engine/src/seam.rs', line: 42, message: 'Shared seam defect (major)' },
+              ],
+            },
+          };
+        }
+        if (req.unitId === 'engine') {
+          return {
+            ok: true,
+            output: {
+              status: 'completed',
+              summary: 'engine findings',
+              passed: false,
+              coverage: { checkedFiles: ['crates/engine/src/wire.rs'], checkedSymbols: ['engine'] },
+              findings: [
+                // Colliding ID `F1`, DIFFERENT file/category -> MUST be preserved and disambiguated!
+                { id: 'F1', severity: 'major', category: 'unwired-integration', filePath: 'crates/engine/src/wire.rs', line: 25, message: 'Engine host unwired' },
+                // True duplicate of SHARED (same normalized path, line, category, id) with HIGHER severity -> deduplicate & keep critical!
+                { id: 'SHARED', severity: 'critical', category: 'parity', filePath: 'crates/engine/src/seam.rs', line: 42, message: 'Shared seam defect (critical)' },
+              ],
+            },
+          };
+        }
+        return {
+          ok: true,
+          output: {
+            status: 'completed',
+            summary: 'ws ok',
+            passed: true,
+            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
+            findings: [],
+          },
+        };
+      },
+    });
+
+    const result = await runShardedCrossUnitAudit({
+      ctx,
+      commitOid: 'c'.repeat(40),
+      treeOid: '4'.repeat(40),
+      scopeLabel: 'verified',
+      auditState,
+      operatorOraclePassed: false,
+      attempt: 1,
+    });
+
+    expect(result.passed).toBe(false);
+    expect(result.findings).toHaveLength(3);
+    expect(result.findings.find((f) => f.id === 'F1')?.filePath).toBe('crates/api/src/lib.rs');
+    expect(result.findings.find((f) => f.id === 'integrator:engine:F1')?.filePath).toBe('crates/engine/src/wire.rs');
+    expect(result.findings.find((f) => f.id === 'SHARED')?.severity).toBe('critical');
+    // Per-shard frozenQueues still track local IDs cleanly
+    expect(auditState.shardStates.get('public-boundary:api')!.frozenQueue.has('F1')).toBe(true);
+    expect(auditState.shardStates.get('integrator:engine')!.frozenQueue.has('F1')).toBe(true);
+  });
+
+  it('excludes policy-waived findings from F_0 without tripping empty-coverage, passes minor-only Sweep 1, and prunes findings downgraded to minor from F_0', async () => {
+    const spec = makeMinimalSpec({
+      waivers: [
+        { id: 'w-api-1', scope: 'audit-debt:api:waived-f1', reason: 'Accepted ABI variance' },
+      ],
+    });
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
+    ];
+    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    let wsSweep = 0;
+
+    const ctx = makeDirectAuditContext({
+      spec,
+      diffTrees: async () => [{ path: 'Cargo.toml' }],
+      onLaunch: async (req) => {
+        if (req.unitId === 'api') {
+          // Only finding is waived AND auditor omitted checkedFiles/checkedSymbols -> must pass cleanly without semantic-audit-empty-coverage!
+          return {
+            ok: true,
+            output: {
+              status: 'completed',
+              summary: 'Only waived finding',
+              passed: false,
+              coverage: { checkedFiles: [], checkedSymbols: [] },
+              findings: [
+                { id: 'waived-f1', severity: 'critical', category: 'abi', filePath: 'crates/api/src/ffi.rs', message: 'Waived ABI difference' },
+              ],
+            },
+          };
+        }
+        wsSweep += 1;
+        if (wsSweep === 1) {
+          // Sweep 1: one major finding entering F_0 + one minor finding
+          return {
+            ok: true,
+            output: {
+              status: 'completed',
+              summary: 'ws sweep 1',
+              passed: false,
+              coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
+              findings: [
+                { id: 'f0-downgraded', severity: 'major', category: 'parity', filePath: 'Cargo.toml', message: 'Needs check' },
+              ],
+            },
+          };
+        }
+        // Sweep 2: f0-downgraded is downgraded to minor -> must pass AND be pruned from frozenQueue!
+        return {
+          ok: true,
+          output: {
+            status: 'completed',
+            summary: 'ws sweep 2 minor only',
+            passed: false,
+            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
+            findings: [
+              { id: 'f0-downgraded', severity: 'minor', category: 'parity', filePath: 'Cargo.toml', message: 'Now minor nit only' },
+            ],
+          },
+        };
+      },
+    });
+
+    // Round 1: api passes (waived finding excluded from F_0), ws fails with f0-downgraded in F_0
+    const round1 = await runShardedCrossUnitAudit({
+      ctx,
+      commitOid: 'c'.repeat(40),
+      treeOid: '5'.repeat(40),
+      scopeLabel: 'verified',
+      auditState,
+      operatorOraclePassed: false,
+      attempt: 1,
+    });
+    expect(round1.passed).toBe(false);
+    expect(auditState.shardStates.get('public-boundary:api')!.lastPassed).toBe(true);
+    expect(auditState.shardStates.get('public-boundary:api')!.frozenQueue.size).toBe(0);
+    expect(round1.findings.map((f) => f.id)).toEqual(['f0-downgraded']);
+    expect(auditState.shardStates.get('workspace-seam')!.frozenQueue.has('f0-downgraded')).toBe(true);
+
+    // Round 2: api skipped clean, ws downgrades f0-downgraded to minor -> passes and prunes F_0!
+    const round2 = await runShardedCrossUnitAudit({
+      ctx,
+      commitOid: 'd'.repeat(40),
+      treeOid: '6'.repeat(40),
+      scopeLabel: 'verified',
+      auditState,
+      operatorOraclePassed: false,
+      attempt: 2,
+    });
+    expect(round2.passed).toBe(true);
+    expect(auditState.shardStates.get('workspace-seam')!.frozenQueue.size).toBe(0);
+
+    // Unified Sweep 1 minor-only pass + fail-closed on passed:false with 0 findings
+    const singleSpec = makeMinimalSpec();
+    const minorState = createStage4CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
+    const minorCtx = makeDirectAuditContext({
+      spec: singleSpec,
+      onLaunch: async () => ({
+        ok: true,
+        output: {
+          status: 'completed',
+          summary: 'minor only on sweep 1',
+          passed: false,
+          coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
+          findings: [{ id: 'm1', severity: 'minor', category: 'style', filePath: 'src/lib.rs', message: 'Minor style note' }],
+        },
+      }),
+    });
+    const minorRes = await runShardedCrossUnitAudit({
+      ctx: minorCtx,
+      commitOid: 'c'.repeat(40),
+      treeOid: '7'.repeat(40),
+      scopeLabel: 'verified',
+      auditState: minorState,
+      operatorOraclePassed: false,
+      attempt: 1,
+    });
+    expect(minorRes.passed).toBe(true);
+    expect(minorState.shardStates.get('workspace')!.frozenQueue.size).toBe(0);
+
+    const zeroFindingFailState = createStage4CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
+    const zeroFailCtx = makeDirectAuditContext({
+      spec: singleSpec,
+      onLaunch: async () => ({
+        ok: true,
+        output: {
+          status: 'completed',
+          summary: 'failed with empty findings',
+          passed: false,
+          coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
+          findings: [],
+        },
+      }),
+    });
+    const zeroFailRes = await runShardedCrossUnitAudit({
+      ctx: zeroFailCtx,
+      commitOid: 'c'.repeat(40),
+      treeOid: '7'.repeat(40),
+      scopeLabel: 'verified',
+      auditState: zeroFindingFailState,
+      operatorOraclePassed: false,
+      attempt: 1,
+    });
+    expect(zeroFailRes.passed).toBe(false);
   });
 });
