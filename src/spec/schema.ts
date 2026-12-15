@@ -218,6 +218,11 @@ export const VerificationSpecSchema = z.object({
   maxStage4Rounds: z.number().int().min(1).max(50).optional(),
   /** Maximum concurrent resolvers in a Stage 4 parallel convergence wave (1 disables parallel waves). */
   stage4ParallelWidth: z.number().int().min(1).max(8).default(3),
+  /**
+   * Number of Stage 4 cross-unit audit sweeps per shard before switching to
+   * strict frozen causal filtering (defaults to 1 for < 10 units, 2 for >= 10 units).
+   */
+  stage4AuditFreezeAfterSweeps: z.number().int().min(1).max(5).optional(),
   /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
   maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
