@@ -38,7 +38,7 @@ import {
   formatStage4FailureSummaryMarkdown,
   partitionStage4FailureClusters,
 } from '../../src/pipeline/index.js';
-import { RunLedger } from '../../src/workspace/index.js';
+import { GitWorkspaceRepo, RunLedger } from '../../src/workspace/index.js';
 import {
   parseMigrationSpec,
   type AgentRole,
@@ -2430,6 +2430,277 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
       expect(finalGates.some((g) => g.gateName === 'final-cross-unit-audit' && g.passed)).toBe(true);
     } finally {
       ledger.close();
+    }
+  });
+
+  it('retries auditor schema validation errors and routes status=failed auditor findings into Stage 4 convergence', async () => {
+    const root = await makeTempDir('stage4-audit-schema-and-semantic');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-audit-schema-semantic',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 3, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    let stage4AuditAttempts = 0;
+    let resolverCalls = 0;
+    let sawSchemaRetryFeedback = false;
+
+    const baseHandler = makeStandardAgentHandler(units, {
+      auditor: async (req) => {
+        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Stage 3 unit audit ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        stage4AuditAttempts += 1;
+        if (req.prompt.includes('failed schema validation')) {
+          sawSchemaRetryFeedback = true;
+        }
+        const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        if (!content.includes('FIXED_FROM_SEMANTIC_AUDIT')) {
+          // Attempt 2 (after schema retry on attempt 1): returns status="failed" with concrete findings!
+          return {
+            json: {
+              status: 'failed',
+              summary: 'Audit failed with concrete defect',
+              outputFiles: [],
+              passed: false,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [
+                {
+                  id: 'parity:u1:semantic-status',
+                  severity: 'critical',
+                  category: 'parity',
+                  filePath: 'crates/u1/src/impl_u1.rs',
+                  message: 'Missing FIXED_FROM_SEMANTIC_AUDIT behavior',
+                },
+              ],
+            },
+          };
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Cross-unit audit passed',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+            findings: [],
+          },
+        };
+      },
+      resolver: async (req) => {
+        resolverCalls += 1;
+        await writeTargetFile(
+          req.cwd,
+          'crates/u1/src/impl_u1.rs',
+          '// FIXED_FROM_SEMANTIC_AUDIT\npub fn run_u1() -> i32 { 7 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 7); } }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Fixed semantic-status audit finding',
+            resolvedFindingIds: ['parity:u1:semantic-status'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const baseSandbox = createMockSandbox(baseHandler);
+    let injectedMalformedSchemaOnce = false;
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(req) {
+        if (
+          !injectedMalformedSchemaOnce
+          && req.profile === 'online-agent'
+          && req.command === 'mock-agent'
+          && req.args?.[0] === 'auditor'
+          && (req.stdin ?? '').includes('Cross-Unit Final Audit Scope')
+        ) {
+          injectedMalformedSchemaOnce = true;
+          stage4AuditAttempts += 1;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              textContent: 'No fenced json block here!',
+              usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 5 },
+            }),
+            stderr: '',
+            durationMs: 1,
+            timedOut: false,
+          };
+        }
+        return baseSandbox.exec(req);
+      },
+    };
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-audit-schema-semantic',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(sawSchemaRetryFeedback).toBe(true);
+    expect(resolverCalls).toBe(1);
+    // Attempt 1 (schema error) -> Attempt 2 (retry returns status=failed + findings) -> resolver fixes -> Attempt 3 (passes)
+    expect(stage4AuditAttempts).toBe(3);
+  });
+
+  it('rolls back integration to safe/verified when finalization fails and does not inflate priorVerifiedRounds on resume', async () => {
+    const root = await makeTempDir('stage4-finalization-rollback');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-finalization-rollback',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 3, stage4ParallelWidth: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    let failE2e = true;
+    let resolverAttemptCount = 0;
+
+    const handler = makeStandardAgentHandler(units, {
+      'e2e-tester': async (req) => {
+        if (failE2e) {
+          await writeTargetFile(req.cwd, 'tests/e2e.rs', '// UNFIXABLE_E2E\n#[test] fn bad() { panic!(); }\n');
+        } else {
+          await writeTargetFile(req.cwd, 'tests/e2e.rs', '// CLEAN_E2E\n#[test] fn good() { assert!(true); }\n');
+        }
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Wrote e2e test',
+            suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: ['u1'], scenarios: ['smoke'] }],
+          },
+        };
+      },
+      'doc-writer': async (req) => {
+        await writeTargetFile(req.cwd, 'MIGRATION.md', '# Migration Notes\n');
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Wrote migration docs',
+            documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
+          },
+        };
+      },
+      resolver: async (req) => {
+        resolverAttemptCount += 1;
+        // Make a partial edit that does not fix UNFIXABLE_E2E on attempts 1..3 so resolver runs 3 times before exhausting maxFinalRetries
+        await writeTargetFile(
+          req.cwd,
+          'tests/e2e.rs',
+          `// UNFIXABLE_E2E attempt ${req.attempt}\n#[test] fn bad() { panic!(); }\n`,
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: `Attempted e2e fix ${req.attempt}`,
+            resolvedFindingIds: [],
+            unresolvedFindingIds: ['e2e'],
+            modifiedFiles: ['tests/e2e.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'mock-test') {
+        const e2e = await readFile(join(req.cwd, 'tests/e2e.rs'), 'utf-8').catch(() => '');
+        if (e2e.includes('UNFIXABLE_E2E')) {
+          return { exitCode: 1, stdout: 'test bad ... FAILED', stderr: `failed: ${e2e.split('\n')[0]}`, durationMs: 1, timedOut: false };
+        }
+      }
+      return undefined;
+    });
+
+    const makeRuntime = () =>
+      new AamfRuntime(spec, {
+        runId: 'run-finalization-rollback',
+        sandbox,
+        backend: new MockBackendAdapter(),
+        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      });
+
+    // Session 1: verified passes in 1 round (0 resolvers), then e2e-tester fails after 3 resolver attempts
+    await expect(makeRuntime().run({ until: 'final' })).rejects.toThrow(
+      /Stage 4 post-e2e-tester verification failed/i,
+    );
+    expect(resolverAttemptCount).toBe(3);
+
+    // Integration tip MUST have been rolled back to the exact certified safe/verified tree!
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-finalization-rollback' });
+    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const verifiedSp = ledgerCheck.getSafePoint('verified');
+      expect(verifiedSp).toBeDefined();
+      const tipCommit = await gitRepo.getTipCommit();
+      const tipTree = await gitRepo.getCommitTree(tipCommit);
+      expect(tipTree).toBe(verifiedSp!.treeOid);
+      const entries = await gitRepo.readTreeEntries(tipTree);
+      expect(entries.has('tests/e2e.rs')).toBe(false);
+    } finally {
+      ledgerCheck.close();
+    }
+
+    // Session 2: resume cleanly -> priorVerifiedRounds must be 1 (NOT inflated to 3 by final-e2e-tester resolvers!)
+    failE2e = false;
+    const resumed = await makeRuntime().resume({ until: 'final' });
+    expect(resumed.status).toBe('completed');
+
+    const ledgerAfter = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const roundSpans = ledgerAfter
+        .listSpans({ stage: 4 })
+        .filter((sp) => sp.kind === 'stage4-round');
+      expect(roundSpans.map((sp) => sp.meta?.['round'])).toEqual([1, 2]);
+    } finally {
+      ledgerAfter.close();
     }
   });
 });

@@ -487,7 +487,10 @@ async function runCrossUnitAuditImpl(
         semanticRetry > 0 && launched && !launched.ok
           ? {
               ...extraSections,
-              'Previous Auditor Invocation Feedback': `Previous audit attempt failed validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`,
+              'Previous Auditor Invocation Feedback':
+                launched.errorKind === 'schema'
+                  ? `Previous audit attempt failed schema validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`
+                  : `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" with \`passed: false\` and structured \`findings\` when reporting audit defects.`,
             }
           : extraSections;
       const prompt = await ctx.promptAssembler.assemble({
@@ -514,13 +517,24 @@ async function runCrossUnitAuditImpl(
       if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
         throw new Error(`Stage 4 cross-unit audit (${scopeLabel}) cancelled: ${launched.error}`);
       }
-      if (launched.errorKind !== 'semantic' || semanticRetry >= MAX_AUDITOR_SEMANTIC_RETRIES) {
+      const isRetryableOutputError =
+        launched.errorKind === 'schema' || launched.errorKind === 'semantic';
+      if (!isRetryableOutputError || semanticRetry >= MAX_AUDITOR_SEMANTIC_RETRIES) {
         break;
       }
       ctx.logger.warn(
-        `Stage 4 cross-unit audit (${scopeLabel}) attempt ${attempt} returned semantic error (${launched.error}); retrying auditor once`,
+        `Stage 4 cross-unit audit (${scopeLabel}) attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying auditor once`,
       );
     }
+
+    const recoverableSemanticOutput =
+      !launched!.ok
+      && launched!.errorKind === 'semantic'
+      && launched!.output !== undefined
+      && !launched!.output.passed
+      && launched!.output.findings.length > 0
+        ? launched!.output
+        : undefined;
 
     const rawResult: GateResult = launched!.ok
       ? auditorOutputToGateResult(
@@ -530,26 +544,34 @@ async function runCrossUnitAuditImpl(
           Date.now() - start,
           launched!.output,
         )
-      : {
-          gateName: `${scopeLabel}-cross-unit-audit`,
-          tier: 3,
-          passed: false,
-          treeOid,
-          durationMs: Date.now() - start,
-          findings: [
-            {
-              id: `${scopeLabel}-cross-unit-audit:error`,
-              severity: 'critical',
-              category: 'audit-error',
-              message: launched!.error,
+      : recoverableSemanticOutput
+        ? auditorOutputToGateResult(
+            `${scopeLabel}-cross-unit-audit`,
+            3,
+            treeOid,
+            Date.now() - start,
+            recoverableSemanticOutput,
+          )
+        : {
+            gateName: `${scopeLabel}-cross-unit-audit`,
+            tier: 3,
+            passed: false,
+            treeOid,
+            durationMs: Date.now() - start,
+            findings: [
+              {
+                id: `${scopeLabel}-cross-unit-audit:error`,
+                severity: 'critical',
+                category: 'audit-error',
+                message: launched!.error,
+              },
+            ],
+            evidence: {
+              gateKind: 'semantic-audit',
+              status: 'failed',
+              auditorInvocationFailed: true,
             },
-          ],
-          evidence: {
-            gateKind: 'semantic-audit',
-            status: 'failed',
-            auditorInvocationFailed: true,
-          },
-        };
+          };
 
     const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
     const enforced = await runner.runAll(treeOid, [
@@ -1123,6 +1145,44 @@ async function runStage4ConvergenceLoop(
   throw new Error(`${verifyFailurePrefix} after ${maxAttempts} attempt(s)`);
 }
 
+/**
+ * Promote an append-only rollback commit restoring `baseTree` on `integration`
+ * when post-`safe/verified` finalization convergence fails or is cancelled,
+ * keeping `integration` pinned to a verified tree.
+ */
+async function rollbackIntegrationToTree(
+  ctx: PipelineContext,
+  baseTree: string,
+  scopeLabel: string,
+): Promise<void> {
+  try {
+    const currentCommit = await ctx.gitRepo.getTipCommit();
+    const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
+    if (currentTree === baseTree) return;
+    const diffs = await ctx.gitRepo.diffTrees(currentTree, baseTree);
+    await ctx.gitRepo.promote(ctx.ledger, {
+      generation: ctx.getGeneration(),
+      planHash: ctx.getRunPlanHash(),
+      kind: 'repair',
+      expectedParentCommit: currentCommit,
+      resultTreeOid: baseTree,
+      authoredDelta: {
+        added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
+        modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
+        deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
+      },
+      subject: `aamf: rollback failed stage4 ${scopeLabel}`,
+    });
+    ctx.logger.warn(
+      `Stage 4 rolled back unverified ${scopeLabel} edits on integration to prior verified tree ${baseTree.slice(0, 12)}`,
+    );
+  } catch (rollbackErr) {
+    ctx.logger.warn(
+      `Stage 4 failed to roll back unverified ${scopeLabel} edits: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+    );
+  }
+}
+
 async function runFinalizationRole(
   ctx: PipelineContext,
   role: 'e2e-tester' | 'doc-writer' | 'refactorer',
@@ -1248,27 +1308,34 @@ async function runFinalizationRoleImpl(
 
   // Re-verify ALL build, lint, test, and oracle gates cold on the exact resulting tree
   // with bounded Stage 4 resolver recovery if the finalization role introduced a regression.
-  const converged = await runStage4ConvergenceLoop({
-    ctx,
-    scopeLabel: `final-${role}`,
-    initialCommit: activeCommit,
-    initialTree: activeTree,
-    maxAttempts: maxRoleAttempts,
-    parentSpanId: roleSpanId,
-    emitRoundSpans: false,
-    includeCrossUnitAudit: false,
-    verifyFailurePrefix: `Stage 4 post-${role} verification failed`,
-    auditFailurePrefix: `Stage 4 post-${role} cross-unit audit failed`,
-    stallPrefix: `Stage 4 post-${role} verification failed (convergence stalled)`,
-    repairSubjectPrefix: `aamf: stage4 post-${role} repair`,
-    includeOpenAuditDebt: false,
-  });
+  // If recovery fails or is cancelled, restore `integration` to `baseTree` so unverified
+  // role/repair commits are never left at the tip.
+  try {
+    const converged = await runStage4ConvergenceLoop({
+      ctx,
+      scopeLabel: `final-${role}`,
+      initialCommit: activeCommit,
+      initialTree: activeTree,
+      maxAttempts: maxRoleAttempts,
+      parentSpanId: roleSpanId,
+      emitRoundSpans: false,
+      includeCrossUnitAudit: false,
+      verifyFailurePrefix: `Stage 4 post-${role} verification failed`,
+      auditFailurePrefix: `Stage 4 post-${role} cross-unit audit failed`,
+      stallPrefix: `Stage 4 post-${role} verification failed (convergence stalled)`,
+      repairSubjectPrefix: `aamf: stage4 post-${role} repair`,
+      includeOpenAuditDebt: false,
+    });
 
-  return {
-    commitOid: converged.commitOid,
-    treeOid: converged.treeOid,
-    verifyOutcome: converged.verifyOutcome,
-  };
+    return {
+      commitOid: converged.commitOid,
+      treeOid: converged.treeOid,
+      verifyOutcome: converged.verifyOutcome,
+    };
+  } catch (err) {
+    await rollbackIntegrationToTree(ctx, baseTree, `final-${role}`);
+    throw err;
+  }
 }
 
 /**
@@ -1352,19 +1419,33 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
   const priorGateRounds = countStage4VerifiedRounds(
     ctx.ledger.listGateResults({ generation, scopeId: 'verified' }),
   );
+  const stage4Spans = ctx.ledger.listSpans({ generation, stage: 4 });
   let maxPriorStage4RoundSpan = 0;
-  for (const span of ctx.ledger.listSpans({ generation, stage: 4 })) {
-    if (span.kind !== 'stage4-round') continue;
-    const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
-    if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorStage4RoundSpan) {
-      maxPriorStage4RoundSpan = Math.floor(rawRound);
+  let maxPriorVerifiedResolverSpan = 0;
+  for (const span of stage4Spans) {
+    if (span.kind === 'stage4-round') {
+      const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
+      if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorStage4RoundSpan) {
+        maxPriorStage4RoundSpan = Math.floor(rawRound);
+      }
+    } else if (
+      (span.kind === 'stage4-resolver' || span.kind === 'stage4-wave')
+      && (span.meta?.['scopeLabel'] === undefined || span.meta?.['scopeLabel'] === 'verified')
+    ) {
+      const rawAttempt = span.meta?.['round'] ?? span.meta?.['attempt'];
+      if (typeof rawAttempt === 'number' && Number.isFinite(rawAttempt) && rawAttempt > maxPriorVerifiedResolverSpan) {
+        maxPriorVerifiedResolverSpan = Math.floor(rawAttempt);
+      }
     }
   }
-  let maxPriorStage4ResolverAttempt = 0;
-  for (const inv of ctx.ledger.listInvocations()) {
-    if (inv.generation !== generation || inv.stage !== 4 || inv.role !== 'resolver') continue;
-    if (Number.isFinite(inv.attempt) && inv.attempt > maxPriorStage4ResolverAttempt) {
-      maxPriorStage4ResolverAttempt = Math.floor(inv.attempt);
+  let maxPriorStage4ResolverAttempt = maxPriorVerifiedResolverSpan;
+  // Legacy fallback when no Stage 4 activity spans exist in run.db
+  if (stage4Spans.length === 0) {
+    for (const inv of ctx.ledger.listInvocations()) {
+      if (inv.generation !== generation || inv.stage !== 4 || inv.role !== 'resolver') continue;
+      if (Number.isFinite(inv.attempt) && inv.attempt > maxPriorStage4ResolverAttempt) {
+        maxPriorStage4ResolverAttempt = Math.floor(inv.attempt);
+      }
     }
   }
   const priorVerifiedRounds = Math.max(
@@ -1508,26 +1589,32 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
     // Bind cross-unit audit + cold-cache verification evidence to exact finalTree
     // if finalization mutated the tree, using bounded Stage 4 convergence on failure.
     if (finalTree !== verifiedTree) {
-      const finalConvergence = await runStage4ConvergenceLoop({
-        ctx,
-        scopeLabel: 'final',
-        initialCommit: finalCommit,
-        initialTree: finalTree,
-        maxAttempts: Math.max(1, 1 + ctx.spec.verification.maxFinalRetries),
-        parentSpanId: stageSpanId,
-        emitRoundSpans: false,
-        includeCrossUnitAudit: true,
-        initialVerifyOutcome: finalVerifyOutcome,
-        initialVerifiedTree: finalTree,
-        verifyFailurePrefix: 'Stage 4 final verification failed',
-        auditFailurePrefix: 'Stage 4 final cross-unit audit failed',
-        stallPrefix: 'Stage 4 final cross-unit audit failed (convergence stalled)',
-        repairSubjectPrefix: 'aamf: stage4 final repair',
-        includeOpenAuditDebt: false,
-      });
-      finalCommit = finalConvergence.commitOid;
-      finalTree = finalConvergence.treeOid;
-      finalVerifyOutcome = finalConvergence.verifyOutcome;
+      const preFinalAuditTree = finalTree;
+      try {
+        const finalConvergence = await runStage4ConvergenceLoop({
+          ctx,
+          scopeLabel: 'final',
+          initialCommit: finalCommit,
+          initialTree: finalTree,
+          maxAttempts: Math.max(1, 1 + ctx.spec.verification.maxFinalRetries),
+          parentSpanId: stageSpanId,
+          emitRoundSpans: false,
+          includeCrossUnitAudit: true,
+          initialVerifyOutcome: finalVerifyOutcome,
+          initialVerifiedTree: finalTree,
+          verifyFailurePrefix: 'Stage 4 final verification failed',
+          auditFailurePrefix: 'Stage 4 final cross-unit audit failed',
+          stallPrefix: 'Stage 4 final cross-unit audit failed (convergence stalled)',
+          repairSubjectPrefix: 'aamf: stage4 final repair',
+          includeOpenAuditDebt: false,
+        });
+        finalCommit = finalConvergence.commitOid;
+        finalTree = finalConvergence.treeOid;
+        finalVerifyOutcome = finalConvergence.verifyOutcome;
+      } catch (err) {
+        await rollbackIntegrationToTree(ctx, preFinalAuditTree, 'final');
+        throw err;
+      }
     }
 
     const finalSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
