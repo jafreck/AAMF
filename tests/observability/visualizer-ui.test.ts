@@ -241,11 +241,23 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(css).toContain('.metric-box-label.artifact-name');
     expect(css).toContain('.panel-card-head .card-meta');
     expect(css).toContain('text-transform: none;');
+    expect(css).toContain('.stage4-fanout-grid');
+    expect(css).toContain('.stage4-worker-card');
+    expect(css).toContain('.wave-badge');
+    expect(css).toContain('.stage4-wave-lanes');
+    expect(css).toContain('.stage4-wave-merge-bar');
+    expect(css).toContain('.trace-item.trace-item-child');
 
     // Client script parses cleanly with zero syntax errors and exposes key capabilities
     const js = renderVisualizerClientScript();
     expect(() => new Script(js)).not.toThrow();
     expect(js).toContain('patchGraphSvgInPlace');
+    expect(js).toContain('renderStage4ActiveBanner');
+    expect(js).toContain('renderStage4WaveDetailsRow');
+    expect(js).toContain('data-collapse-key');
+    expect(js).toContain('stage4WaveOutcomeMeta');
+    expect(js).toContain('prevScrollTop');
+    expect(js).toContain('trace-item-child');
     expect(js).toContain('/api/layout/unit/');
     expect(js).toContain('/api/inspect/');
     expect(js).toContain('/api/timeline');
@@ -386,6 +398,7 @@ describe('observability/visualizer-ui modular renderer', () => {
           { role: 'doc-writer', attempt: 1, status: 'failed', createdAt: '2026-12-14T16:37:00.000Z' },
         ],
         openObligations: { total: 0, byUnit: [], byKind: {} },
+        activeInvocations: [],
       },
     };
 

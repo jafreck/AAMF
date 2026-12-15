@@ -38,6 +38,9 @@ import type {
   Stage4ProgressView,
   Stage4RoundView,
   Stage4SubstepSummary,
+  Stage4WaveSummary,
+  Stage4WaveWorkerStatus,
+  Stage4WaveWorkerSummary,
 } from './progress.js';
 
 export const STAGE4_LABEL = 'Stage 4: Finalize & Certify';
@@ -47,7 +50,7 @@ const MAX_FINDING_MESSAGE_CHARS = 300;
 const MAX_ERROR_CHARS = 300;
 const MAX_OPEN_OBLIGATION_ITEMS = 200;
 const ROUND_CLUSTER_WINDOW_MS = 15_000;
-const MAX_RECENT_META_FILES = 12;
+const MAX_RECENT_META_FILES = 24;
 const MAX_AGENTS_DIR_CACHE_ENTRIES = 64;
 const PAUSE_GAP_THRESHOLD_MS = 20 * 60 * 1000;
 
@@ -57,6 +60,19 @@ interface InternalGateEntry {
   readonly status: Stage4GateStatus;
   readonly durationMs: number;
   readonly sessionId?: string;
+}
+
+interface InternalStage4Span {
+  readonly spanId: string;
+  readonly parentSpanId?: string;
+  readonly kind: string;
+  readonly label?: string;
+  readonly invocationId?: string;
+  readonly status: string;
+  readonly startedAt: string;
+  readonly endedAt?: string;
+  readonly durationMs?: number;
+  readonly meta?: Record<string, unknown>;
 }
 
 interface MutableRound {
@@ -70,9 +86,10 @@ interface MutableRound {
   sessionId?: string;
   resolver?: Stage4InvocationSummary;
   resolverAttempts: number;
+  wave?: Stage4WaveSummary;
 }
 
-interface ActiveStage4MetaFilter {
+export interface ActiveStage4MetaFilter {
   readonly generation: number;
   readonly completedIds: ReadonlySet<string>;
   readonly latestGateAt?: string;
@@ -86,7 +103,7 @@ interface ActiveStage4MetaFilter {
 interface AgentsDirCacheEntry {
   readonly dirMtimeNs: bigint;
   readonly filterKey: string;
-  activeFilePath?: string;
+  activeFilePaths: string[];
 }
 
 const agentsDirCache = new Map<string, AgentsDirCacheEntry>();
@@ -140,6 +157,17 @@ function cleanAndTruncate(text: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
+function hasTable(db: DatabaseSync, table: string): boolean {
+  try {
+    const row = db
+      .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(table) as RawRow | undefined;
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   try {
     const rows = db.prepare(`PRAGMA table_info(${table})`).all() as RawRow[];
@@ -147,6 +175,28 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   } catch {
     return false;
   }
+}
+
+function parseMetaJson(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+}
+
+function asOptionalNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return undefined;
 }
 
 function parseStage4Findings(rawJson: unknown): {
@@ -287,23 +337,30 @@ function storeAgentsDirCache(agentsDir: string, entry: AgentsDirCacheEntry): voi
   agentsDirCache.set(agentsDir, entry);
 }
 
+function compareStage4Invocations(a: Stage4InvocationSummary, b: Stage4InvocationSummary): number {
+  const aTs = a.startedAt ?? a.createdAt;
+  const bTs = b.startedAt ?? b.createdAt;
+  return aTs.localeCompare(bTs) || (a.id ?? '').localeCompare(b.id ?? '');
+}
+
 /**
  * Inspect only the newest agent `.meta.json` files under `<stateDir>/logs/agents/`
  * with directory `mtimeNs` caching and strict orphan filtering so dead PIDs,
  * mismatched sessions, cross-generation files, or pre-lock/pre-gate `.meta.json`
- * files never masquerade as live Stage 4 work.
+ * files never masquerade as live Stage 4 work. Returns ALL currently live
+ * Stage 4 invocations sorted deterministically by `startedAt` ascending.
  */
-async function findActiveStage4Meta(
+export async function findActiveStage4Metas(
   stateDir: string,
   filter: ActiveStage4MetaFilter,
-): Promise<Stage4InvocationSummary | undefined> {
+): Promise<readonly Stage4InvocationSummary[]> {
   const agentsDir = join(resolve(stateDir), 'logs', 'agents');
   let dirMtimeNs: bigint;
   try {
     dirMtimeNs = (await stat(agentsDir, { bigint: true })).mtimeNs;
   } catch {
     agentsDirCache.delete(agentsDir);
-    return undefined;
+    return [];
   }
 
   const filterKey = [
@@ -317,16 +374,24 @@ async function findActiveStage4Meta(
 
   const cached = agentsDirCache.get(agentsDir);
   if (cached && cached.dirMtimeNs === dirMtimeNs && cached.filterKey === filterKey) {
-    if (!cached.activeFilePath) return undefined;
-    try {
-      const fileStat = await stat(cached.activeFilePath);
-      const parsed = await parseActiveStage4MetaFile(cached.activeFilePath, fileStat.mtimeMs, filter);
-      if (parsed) return parsed;
-    } catch {
-      // Cached active file disappeared; invalidate below
-    }
-    cached.activeFilePath = undefined;
-    return undefined;
+    if (cached.activeFilePaths.length === 0) return [];
+    const refreshed = await Promise.all(
+      cached.activeFilePaths.map(async (filePath) => {
+        try {
+          const fileStat = await stat(filePath);
+          const parsed = await parseActiveStage4MetaFile(filePath, fileStat.mtimeMs, filter);
+          return parsed ? { filePath, parsed } : undefined;
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    const valid = refreshed.filter(
+      (item): item is { filePath: string; parsed: Stage4InvocationSummary } => item !== undefined,
+    );
+    valid.sort((a, b) => compareStage4Invocations(a.parsed, b.parsed));
+    cached.activeFilePaths = valid.map((item) => item.filePath);
+    return valid.map((item) => item.parsed);
   }
 
   let names: string[];
@@ -334,11 +399,11 @@ async function findActiveStage4Meta(
     names = (await readdir(agentsDir)).filter((f) => f.endsWith('.meta.json'));
   } catch {
     agentsDirCache.delete(agentsDir);
-    return undefined;
+    return [];
   }
   if (names.length === 0) {
-    storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey });
-    return undefined;
+    storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey, activeFilePaths: [] });
+    return [];
   }
 
   const statEntries = await Promise.all(
@@ -358,16 +423,23 @@ async function findActiveStage4Meta(
     .sort((a, b) => b.mtimeMs - a.mtimeMs || b.fullPath.localeCompare(a.fullPath))
     .slice(0, MAX_RECENT_META_FILES);
 
-  for (const item of newest) {
-    const parsed = await parseActiveStage4MetaFile(item.fullPath, item.mtimeMs, filter);
-    if (parsed) {
-      storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey, activeFilePath: item.fullPath });
-      return parsed;
-    }
-  }
+  const parsedEntries = await Promise.all(
+    newest.map(async (item) => {
+      const parsed = await parseActiveStage4MetaFile(item.fullPath, item.mtimeMs, filter);
+      return parsed ? { filePath: item.fullPath, parsed } : undefined;
+    }),
+  );
 
-  storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey });
-  return undefined;
+  const active = parsedEntries
+    .filter((item): item is { filePath: string; parsed: Stage4InvocationSummary } => item !== undefined)
+    .sort((a, b) => compareStage4Invocations(a.parsed, b.parsed));
+
+  storeAgentsDirCache(agentsDir, {
+    dirMtimeNs,
+    filterKey,
+    activeFilePaths: active.map((item) => item.filePath),
+  });
+  return active.map((item) => item.parsed);
 }
 
 function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRound[] {
@@ -444,6 +516,278 @@ function pairResolversWithRounds(
     const target = rounds[matchedIdx]!;
     target.resolver = inv;
     target.resolverAttempts += 1;
+  }
+}
+
+function isTerminalWaveOutcomeStatus(value: unknown): value is Exclude<Stage4WaveWorkerStatus, 'running' | 'completed'> {
+  return (
+    value === 'merged'
+    || value === 'conflicted'
+    || value === 'regressed'
+    || value === 'no-edits'
+    || value === 'failed'
+  );
+}
+
+function buildWaveSummaryFromSpans(params: {
+  readonly waveSpan: InternalStage4Span;
+  readonly workerSpans: readonly InternalStage4Span[];
+  readonly mergeSpan?: InternalStage4Span;
+  readonly isRunLive: boolean;
+  readonly invocationsById: ReadonlyMap<string, Stage4InvocationSummary>;
+  readonly activeResolvers: readonly Stage4InvocationSummary[];
+}): Stage4WaveSummary {
+  const { waveSpan, workerSpans, mergeSpan, isRunLive, invocationsById, activeResolvers } = params;
+
+  const outcomeByClusterId = new Map<string, Record<string, unknown>>();
+  const outcomeByIndex = new Map<number, Record<string, unknown>>();
+  const rawOutcomes = mergeSpan?.meta?.['outcomes'];
+  if (Array.isArray(rawOutcomes)) {
+    for (const item of rawOutcomes) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const cid = asOptionalString(rec['clusterId']);
+      const cidx = asOptionalNumber(rec['clusterIndex']);
+      if (cid) outcomeByClusterId.set(cid, rec);
+      if (cidx !== undefined) outcomeByIndex.set(cidx, rec);
+    }
+  }
+
+  const sortedWorkerSpans = [...workerSpans].sort((a, b) => {
+    const aIdx = asOptionalNumber(a.meta?.['clusterIndex']) ?? Number.MAX_SAFE_INTEGER;
+    const bIdx = asOptionalNumber(b.meta?.['clusterIndex']) ?? Number.MAX_SAFE_INTEGER;
+    return aIdx - bIdx || a.startedAt.localeCompare(b.startedAt);
+  });
+
+  const claimedActiveIndices = new Set<number>();
+  const workers: Stage4WaveWorkerSummary[] = [];
+
+  if (sortedWorkerSpans.length > 0) {
+    for (let i = 0; i < sortedWorkerSpans.length; i += 1) {
+      const ws = sortedWorkerSpans[i]!;
+      const meta = ws.meta ?? {};
+      const clusterIndex = asOptionalNumber(meta['clusterIndex']) ?? i;
+      const clusterId = asOptionalString(meta['clusterId']) ?? `cluster-${clusterIndex + 1}`;
+      const label = asOptionalString(meta['label']) ?? ws.label ?? clusterId;
+      const families = asStringArray(meta['families']);
+      const itemCount = Math.max(0, asNumber(meta['itemCount']));
+      const targetUnits = asStringArray(meta['targetUnits']);
+      const mergeOutcome = outcomeByClusterId.get(clusterId) ?? outcomeByIndex.get(clusterIndex);
+
+      let invocationId =
+        ws.invocationId
+        ?? asOptionalString(meta['invocationId'])
+        ?? asOptionalString(mergeOutcome?.['invocationId']);
+      let matchedInv = invocationId ? invocationsById.get(invocationId) : undefined;
+
+      if (!matchedInv && ws.status === 'running' && isRunLive) {
+        const candidateIdx = activeResolvers.findIndex(
+          (inv, idx) => !claimedActiveIndices.has(idx) && (!inv.id || !invocationId || inv.id === invocationId),
+        );
+        if (candidateIdx >= 0) {
+          claimedActiveIndices.add(candidateIdx);
+          matchedInv = activeResolvers[candidateIdx]!;
+          invocationId ??= matchedInv.id;
+        }
+      }
+
+      const rawMergeStatus = mergeOutcome?.['status'];
+      const rawWorkerStatus = meta['workerStatus'];
+      let status: Stage4WaveWorkerStatus;
+      if (isTerminalWaveOutcomeStatus(rawMergeStatus)) {
+        status = rawMergeStatus;
+      } else if (ws.status === 'running' && isRunLive) {
+        status = 'running';
+      } else if (ws.status === 'failed' || ws.status === 'cancelled' || rawWorkerStatus === 'failed') {
+        status = 'failed';
+      } else if (rawWorkerStatus === 'no-edits') {
+        status = 'no-edits';
+      } else {
+        status = 'completed';
+      }
+
+      const durationMs =
+        asOptionalNumber(mergeOutcome?.['durationMs'])
+        ?? asOptionalNumber(meta['durationMs'])
+        ?? matchedInv?.durationMs
+        ?? ws.durationMs;
+      const costUsd =
+        asOptionalNumber(mergeOutcome?.['costUsd'])
+        ?? asOptionalNumber(meta['costUsd'])
+        ?? matchedInv?.costUsd;
+      const model =
+        asOptionalString(mergeOutcome?.['model'])
+        ?? asOptionalString(meta['model'])
+        ?? matchedInv?.model;
+      const startedAt = matchedInv?.startedAt ?? ws.startedAt;
+      const completedAt = ws.endedAt ?? (matchedInv && matchedInv.status !== 'running' ? matchedInv.createdAt : undefined);
+      const summary = asOptionalString(mergeOutcome?.['summary']) ?? asOptionalString(meta['summary']);
+      const rawError =
+        asOptionalString(mergeOutcome?.['error'])
+        ?? asOptionalString(meta['error'])
+        ?? matchedInv?.error;
+      const error = rawError ? cleanAndTruncate(rawError, MAX_ERROR_CHARS) : undefined;
+
+      workers.push({
+        clusterId,
+        clusterIndex,
+        label,
+        families,
+        itemCount,
+        targetUnits,
+        status,
+        ...(invocationId !== undefined ? { invocationId } : {}),
+        ...(durationMs !== undefined ? { durationMs: Math.max(0, durationMs) } : {}),
+        ...(costUsd !== undefined ? { costUsd: Math.max(0, costUsd) } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(completedAt !== undefined ? { completedAt } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(error !== undefined ? { error } : {}),
+      });
+    }
+  } else if (Array.isArray(waveSpan.meta?.['clusters'])) {
+    const rawClusters = waveSpan.meta['clusters'] as unknown[];
+    for (let i = 0; i < rawClusters.length; i += 1) {
+      const item = rawClusters[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const clusterIndex = asOptionalNumber(rec['clusterIndex']) ?? i;
+      const clusterId = asOptionalString(rec['clusterId']) ?? `cluster-${clusterIndex + 1}`;
+      const label = asOptionalString(rec['label']) ?? clusterId;
+      const matchedInv = activeResolvers[i];
+      workers.push({
+        clusterId,
+        clusterIndex,
+        label,
+        families: asStringArray(rec['families']),
+        itemCount: Math.max(0, asNumber(rec['itemCount'])),
+        targetUnits: asStringArray(rec['targetUnits']),
+        status: waveSpan.status === 'running' && isRunLive ? 'running' : 'completed',
+        ...(matchedInv?.id !== undefined ? { invocationId: matchedInv.id } : {}),
+        ...(matchedInv?.model !== undefined ? { model: matchedInv.model } : {}),
+        startedAt: matchedInv?.startedAt ?? waveSpan.startedAt,
+      });
+    }
+  }
+
+  let mergeStatus: Stage4WaveSummary['mergeStatus'];
+  if (mergeSpan) {
+    mergeStatus = mergeSpan.status === 'running' && isRunLive ? 'merging' : 'completed';
+  } else if (waveSpan.status !== 'running' || !isRunLive) {
+    mergeStatus = 'completed';
+  } else {
+    mergeStatus = 'pending';
+  }
+
+  const runningCount = workers.filter((w) => w.status === 'running').length;
+  const promotedCount =
+    asOptionalNumber(mergeSpan?.meta?.['promotedCount'])
+    ?? workers.filter((w) => w.status === 'merged').length;
+  const skippedCount =
+    asOptionalNumber(mergeSpan?.meta?.['skippedCount'])
+    ?? workers.filter((w) => w.status === 'conflicted' || w.status === 'regressed').length;
+  const clusterCount = Math.max(workers.length, asNumber(waveSpan.meta?.['clusterCount']));
+
+  return {
+    clusterCount,
+    runningCount,
+    promotedCount,
+    skippedCount,
+    mergeStatus,
+    workers,
+  };
+}
+
+function attachWavesToRounds(params: {
+  readonly rounds: MutableRound[];
+  readonly spans: readonly InternalStage4Span[];
+  readonly invocations: readonly Stage4InvocationSummary[];
+  readonly activeInvocations: readonly Stage4InvocationSummary[];
+  readonly isRunLive: boolean;
+}): void {
+  const { rounds, spans, invocations, activeInvocations, isRunLive } = params;
+  if (rounds.length === 0) return;
+
+  const invocationsById = new Map<string, Stage4InvocationSummary>();
+  for (const inv of invocations) {
+    if (inv.id) invocationsById.set(inv.id, inv);
+  }
+  for (const inv of activeInvocations) {
+    if (inv.id) invocationsById.set(inv.id, inv);
+  }
+  const activeResolvers = activeInvocations.filter((inv) => inv.role === 'resolver');
+
+  const waveSpans = spans.filter((sp) => sp.kind === 'stage4-wave');
+  const workerSpansByParent = new Map<string, InternalStage4Span[]>();
+  const mergeSpanByParent = new Map<string, InternalStage4Span>();
+
+  for (const sp of spans) {
+    if (!sp.parentSpanId) continue;
+    if (sp.kind === 'stage4-wave-worker') {
+      const list = workerSpansByParent.get(sp.parentSpanId) ?? [];
+      list.push(sp);
+      workerSpansByParent.set(sp.parentSpanId, list);
+    } else if (sp.kind === 'stage4-wave-merge') {
+      mergeSpanByParent.set(sp.parentSpanId, sp);
+    }
+  }
+
+  for (const waveSpan of waveSpans) {
+    const waveTs = waveSpan.startedAt;
+    const waveTree = asOptionalString(waveSpan.meta?.['verifiedTree']);
+    let matchedIdx = -1;
+    for (let i = 0; i < rounds.length; i += 1) {
+      const round = rounds[i]!;
+      const nextRound = rounds[i + 1];
+      if (round.startedAt <= waveTs && (!nextRound || waveTs <= nextRound.startedAt)) {
+        matchedIdx = i;
+      }
+    }
+    if (matchedIdx < 0 && waveTree) {
+      matchedIdx = rounds.findLastIndex((r) => r.treeOid === waveTree);
+    }
+    if (matchedIdx < 0) continue;
+
+    const target = rounds[matchedIdx]!;
+    const isLatestRound = matchedIdx === rounds.length - 1;
+    target.wave = buildWaveSummaryFromSpans({
+      waveSpan,
+      workerSpans: workerSpansByParent.get(waveSpan.spanId) ?? [],
+      mergeSpan: mergeSpanByParent.get(waveSpan.spanId),
+      isRunLive,
+      invocationsById,
+      activeResolvers: isLatestRound ? activeResolvers : [],
+    });
+  }
+
+  // Graceful fallback for in-flight parallel runs before wave spans exist
+  const latestRound = rounds[rounds.length - 1]!;
+  if (!latestRound.wave && activeResolvers.length > 1) {
+    const roundActive = activeResolvers.filter(
+      (inv) => (inv.startedAt ?? inv.createdAt) >= latestRound.startedAt,
+    );
+    if (roundActive.length > 1) {
+      latestRound.wave = {
+        clusterCount: roundActive.length,
+        runningCount: roundActive.length,
+        promotedCount: 0,
+        skippedCount: 0,
+        mergeStatus: 'pending',
+        workers: roundActive.map((inv, idx) => ({
+          clusterId: `worker-${idx + 1}`,
+          clusterIndex: idx,
+          label: `Worker ${idx + 1}`,
+          families: [],
+          itemCount: 0,
+          targetUnits: [],
+          status: 'running',
+          ...(inv.id !== undefined ? { invocationId: inv.id } : {}),
+          ...(inv.model !== undefined ? { model: inv.model } : {}),
+          ...(inv.startedAt !== undefined ? { startedAt: inv.startedAt } : {}),
+        })),
+      };
+    }
   }
 }
 
@@ -564,9 +908,9 @@ function computeActiveStage4ElapsedMs(params: {
   readonly sessions?: readonly SessionSummary[];
   readonly gates: readonly InternalGateEntry[];
   readonly invocations: readonly Stage4InvocationSummary[];
-  readonly activeInvocation?: Stage4InvocationSummary;
+  readonly activeInvocations: readonly Stage4InvocationSummary[];
 }): number {
-  const { startedAt, updatedAt, sessions, gates, invocations, activeInvocation } = params;
+  const { startedAt, updatedAt, sessions, gates, invocations, activeInvocations } = params;
   if (!startedAt || !updatedAt) return 0;
   const s4Start = Date.parse(startedAt);
   const s4End = Date.parse(updatedAt);
@@ -598,9 +942,11 @@ function computeActiveStage4ElapsedMs(params: {
     const start = inv.startedAt ? Date.parse(inv.startedAt) : end - Math.max(0, inv.durationMs ?? 0);
     if (Number.isFinite(end)) intervals.push([Number.isFinite(start) ? Math.min(start, end) : end, end]);
   }
-  if (activeInvocation?.startedAt) {
-    const activeStart = Date.parse(activeInvocation.startedAt);
-    if (Number.isFinite(activeStart)) intervals.push([activeStart, Math.max(activeStart, s4End)]);
+  for (const activeInv of activeInvocations) {
+    if (activeInv.startedAt) {
+      const activeStart = Date.parse(activeInv.startedAt);
+      if (Number.isFinite(activeStart)) intervals.push([activeStart, Math.max(activeStart, s4End)]);
+    }
   }
   if (intervals.length === 0) return Math.max(0, s4End - s4Start);
 
@@ -635,7 +981,7 @@ function buildStage4Substeps(params: {
   readonly rounds: readonly Stage4RoundView[];
   readonly latestGates: readonly Stage4GateStatus[];
   readonly invocations: readonly Stage4InvocationSummary[];
-  readonly activeInvocation?: Stage4InvocationSummary;
+  readonly activeInvocations: readonly Stage4InvocationSummary[];
   readonly openObligations: Stage4OpenObligationsSummary;
 }): readonly Stage4SubstepSummary[] {
   const {
@@ -645,7 +991,7 @@ function buildStage4Substeps(params: {
     rounds,
     latestGates,
     invocations,
-    activeInvocation,
+    activeInvocations,
     openObligations,
   } = params;
   const isRunning = runStatus === 'running';
@@ -666,7 +1012,8 @@ function buildStage4Substeps(params: {
     readonly durationMs: number;
   } => {
     const matched = invocations.filter((i) => matcher(i.role));
-    const active = Boolean(activeInvocation && matcher(activeInvocation.role)) || matched.some((i) => i.status === 'running');
+    const active =
+      activeInvocations.some((a) => matcher(a.role)) || matched.some((i) => i.status === 'running');
     return {
       count: matched.length,
       anyOk: matched.some((i) => i.status === 'ok'),
@@ -765,9 +1112,9 @@ function resolveStage4Status(params: {
   readonly safePointNames: ReadonlySet<string>;
   readonly rounds: readonly Stage4RoundView[];
   readonly latestGates: readonly Stage4GateStatus[];
-  readonly activeInvocation?: Stage4InvocationSummary;
+  readonly activeInvocations: readonly Stage4InvocationSummary[];
 }): Stage4PhaseStatus {
-  const { runStatus, safePointNames, rounds, latestGates, activeInvocation } = params;
+  const { runStatus, safePointNames, rounds, latestGates, activeInvocations } = params;
   const latestRound = rounds[rounds.length - 1];
   const latestPassed = latestRound !== undefined && latestRound.passed;
 
@@ -782,10 +1129,17 @@ function resolveStage4Status(params: {
     return 'failed';
   }
 
-  if (activeInvocation) {
-    if (activeInvocation.role === 'resolver') return 'resolving';
-    if (activeInvocation.role === 'auditor') return 'auditing';
+  if (activeInvocations.length > 0) {
+    if (activeInvocations.some((inv) => inv.role === 'resolver')) return 'resolving';
+    if (activeInvocations.some((inv) => inv.role === 'auditor')) return 'auditing';
     return 'finalizing';
+  }
+
+  if (
+    latestRound?.wave
+    && (latestRound.wave.runningCount > 0 || latestRound.wave.mergeStatus === 'merging')
+  ) {
+    return 'resolving';
   }
 
   if (safePointNames.has('verified')) {
@@ -810,6 +1164,7 @@ function createMinimalStage4View(params: {
     safePointNames: params.safePointNames,
     rounds: [],
     latestGates: [],
+    activeInvocations: [],
   });
   const openObligations: Stage4OpenObligationsSummary = { total: 0, byUnit: [], byKind: {}, items: [] };
   return {
@@ -824,6 +1179,7 @@ function createMinimalStage4View(params: {
     currentSessionRound: 0,
     latestGates: [],
     rounds: [],
+    activeInvocations: [],
     openObligations,
     substeps: buildStage4Substeps({
       status,
@@ -832,6 +1188,7 @@ function createMinimalStage4View(params: {
       rounds: [],
       latestGates: [],
       invocations: [],
+      activeInvocations: [],
       openObligations,
     }),
     finalizationInvocations: [],
@@ -864,6 +1221,7 @@ export async function loadStage4Progress(
   let db: DatabaseSync | undefined;
   let gateEntries: InternalGateEntry[] = [];
   let invocations: Stage4InvocationSummary[] = [];
+  let stage4Spans: InternalStage4Span[] = [];
   let openObligations: Stage4OpenObligationsSummary = { total: 0, byUnit: [], byKind: {}, items: [] };
   let generation = 0;
 
@@ -909,6 +1267,19 @@ export async function loadStage4Progress(
       )
       .all(generation) as RawRow[];
 
+    const spanRows = hasTable(db, 'activity_spans')
+      ? (db
+          .prepare(
+            `SELECT span_id, parent_span_id, kind, label, invocation_id, status, started_at, ended_at, duration_ms, meta_json
+             FROM activity_spans
+             WHERE generation = ?
+               AND stage = 4
+               AND kind IN ('stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver')
+             ORDER BY started_at ASC, rowid ASC`,
+          )
+          .all(generation) as RawRow[])
+      : [];
+
     gateEntries = gateRows.map((row) => {
       const { findingCount, findings } = parseStage4Findings(row['findings_json']);
       const sessionId = asOptionalString(row['session_id']);
@@ -949,8 +1320,33 @@ export async function loadStage4Progress(
       };
     });
 
+    stage4Spans = spanRows.map((row) => {
+      const parentSpanId = asOptionalString(row['parent_span_id']);
+      const label = asOptionalString(row['label']);
+      const invocationId = asOptionalString(row['invocation_id']);
+      const endedAt = asOptionalString(row['ended_at']);
+      const durationMs = asOptionalNumber(row['duration_ms']);
+      const meta = parseMetaJson(row['meta_json']);
+      return {
+        spanId: asString(row['span_id']),
+        ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+        kind: asString(row['kind']),
+        ...(label !== undefined ? { label } : {}),
+        ...(invocationId !== undefined ? { invocationId } : {}),
+        status: asString(row['status']) || 'running',
+        startedAt: asString(row['started_at']),
+        ...(endedAt !== undefined ? { endedAt } : {}),
+        ...(durationMs !== undefined ? { durationMs: Math.max(0, durationMs) } : {}),
+        ...(meta !== undefined ? { meta } : {}),
+      };
+    });
+
     const hasDbStage4Activity =
-      gateEntries.length > 0 || invocations.length > 0 || options.currentStage >= 4 || hasStage4SafePoint;
+      gateEntries.length > 0
+      || invocations.length > 0
+      || stage4Spans.length > 0
+      || options.currentStage >= 4
+      || hasStage4SafePoint;
 
     if (!hasDbStage4Activity) {
       return undefined;
@@ -983,7 +1379,7 @@ export async function loadStage4Progress(
     }
   }
 
-  let activeMeta: Stage4InvocationSummary | undefined;
+  let activeInvocations: Stage4InvocationSummary[] = [];
   if (options.runStatus === 'running') {
     const completedIds = new Set(
       invocations.flatMap((inv) => inv.id && inv.status !== 'unsettled' ? [inv.id] : []),
@@ -1004,7 +1400,7 @@ export async function loadStage4Progress(
         }
       }
     }
-    activeMeta = await findActiveStage4Meta(options.stateDir, {
+    const activeMetas = await findActiveStage4Metas(options.stateDir, {
       generation,
       completedIds,
       latestGateAt,
@@ -1017,45 +1413,94 @@ export async function loadStage4Progress(
     invocations = invocations.map((inv) => inv.status === 'unsettled'
       && isPendingDispatchLive(inv.startedAt ?? inv.createdAt, inv.sessionId, options.activeSessionId, lockAcquiredAt)
       ? { ...inv, status: 'running', error: undefined } : inv);
+
     // A durable receipt wins over dispatch metadata even if its log still claims to be live.
-    const metaReceipt = activeMeta && invocations.find((inv) => inv.id === activeMeta?.id);
-    if (metaReceipt) activeMeta = metaReceipt.status === 'running' ? metaReceipt : undefined;
-    activeMeta ??= invocations.findLast((inv) => inv.status === 'running');
-    if (activeMeta?.id) invocations = invocations.filter((inv) => inv.id !== activeMeta?.id);
+    const invById = new Map(invocations.flatMap((inv) => (inv.id ? [[inv.id, inv] as const] : [])));
+    const activeById = new Map<string, Stage4InvocationSummary>();
+    const anonymousActive: Stage4InvocationSummary[] = [];
+    for (const meta of activeMetas) {
+      if (meta.id) {
+        const receipt = invById.get(meta.id);
+        if (receipt) {
+          if (receipt.status === 'running') {
+            activeById.set(meta.id, {
+              ...receipt,
+              hasLogFile: Boolean(meta.hasLogFile || receipt.hasLogFile),
+            });
+          }
+        } else {
+          activeById.set(meta.id, meta);
+        }
+      } else {
+        anonymousActive.push(meta);
+      }
+    }
+    for (const inv of invocations) {
+      if (inv.status === 'running' && inv.id && !activeById.has(inv.id)) {
+        activeById.set(inv.id, inv);
+      }
+    }
+    activeInvocations = [...activeById.values(), ...anonymousActive].sort(compareStage4Invocations);
+    if (activeById.size > 0) {
+      invocations = invocations.filter((inv) => !inv.id || !activeById.has(inv.id));
+    }
   }
 
   const mutableRounds = groupGatesIntoRounds(gateEntries);
   const completedResolvers = invocations.filter((inv) => inv.role === 'resolver');
   pairResolversWithRounds(mutableRounds, completedResolvers);
 
-  let activeInvocation: Stage4InvocationSummary | undefined = activeMeta;
   const latestMutable = mutableRounds[mutableRounds.length - 1];
   const latestMutableFailed =
     latestMutable !== undefined && latestMutable.gates.some((g) => !g.passed);
 
-  if (activeInvocation === undefined && options.runStatus === 'running' && latestMutable && latestMutableFailed) {
+  if (
+    activeInvocations.length === 0
+    && options.runStatus === 'running'
+    && latestMutable
+    && latestMutableFailed
+    && !stage4Spans.some((sp) => sp.kind === 'stage4-wave-merge' && sp.status === 'running')
+  ) {
     const hasCompletedAfter = invocations.some((inv) => inv.createdAt >= latestMutable.lastGateAt);
     if (!hasCompletedAfter) {
-      activeInvocation = {
-        role: 'resolver',
-        attempt: completedResolvers.length + 1,
-        status: 'running',
-        startedAt: latestMutable.lastGateAt,
-        createdAt: latestMutable.lastGateAt,
-      };
+      activeInvocations = [
+        {
+          role: 'resolver',
+          attempt: completedResolvers.length + 1,
+          status: 'running',
+          startedAt: latestMutable.lastGateAt,
+          createdAt: latestMutable.lastGateAt,
+        },
+      ];
     }
   }
 
-  const activeTs = activeInvocation ? (activeInvocation.startedAt ?? activeInvocation.createdAt) : undefined;
+  attachWavesToRounds({
+    rounds: mutableRounds,
+    spans: stage4Spans,
+    invocations,
+    activeInvocations,
+    isRunLive: options.runStatus === 'running',
+  });
+
+  const activeInvocation: Stage4InvocationSummary | undefined =
+    activeInvocations[activeInvocations.length - 1];
+  const activeResolvers = activeInvocations.filter((inv) => inv.role === 'resolver');
+  const latestActiveResolver = activeResolvers[activeResolvers.length - 1];
+  const activeTs = latestActiveResolver
+    ? (latestActiveResolver.startedAt ?? latestActiveResolver.createdAt)
+    : undefined;
   if (
-    activeInvocation?.role === 'resolver'
+    latestActiveResolver
     && activeTs !== undefined
     && latestMutable
     && activeTs >= latestMutable.startedAt
     && (!latestMutable.resolver || activeTs >= latestMutable.resolver.createdAt)
   ) {
-    latestMutable.resolver = activeInvocation;
-    latestMutable.resolverAttempts += 1;
+    latestMutable.resolver = latestActiveResolver;
+    if (!latestMutable.wave) {
+      latestMutable.resolverAttempts += activeResolvers.length;
+    }
   }
 
   const rounds: Stage4RoundView[] = [];
@@ -1077,7 +1522,8 @@ export async function loadStage4Progress(
       findingCount,
       gates: r.gates,
       ...(r.resolver !== undefined ? { resolver: r.resolver } : {}),
-      ...(r.resolverAttempts > 1 ? { resolverAttempts: r.resolverAttempts } : {}),
+      ...(!r.wave && r.resolverAttempts > 1 ? { resolverAttempts: r.resolverAttempts } : {}),
+      ...(r.wave !== undefined ? { wave: r.wave } : {}),
       ...(sessionMatch.sessionId !== undefined ? { sessionId: sessionMatch.sessionId } : {}),
       ...(sessionMatch.sessionIndex !== undefined ? { sessionIndex: sessionMatch.sessionIndex } : {}),
       verifyDurationMs,
@@ -1105,7 +1551,9 @@ export async function loadStage4Progress(
     ...gateEntries.map((g) => g.status.createdAt),
     ...invocations.map((i) => i.createdAt),
     ...invocations.map((i) => i.startedAt ?? ''),
-    ...(activeInvocation?.startedAt ? [activeInvocation.startedAt] : []),
+    ...activeInvocations.map((i) => i.startedAt ?? i.createdAt),
+    ...stage4Spans.map((sp) => sp.startedAt),
+    ...stage4Spans.map((sp) => sp.endedAt ?? ''),
   ].filter((t) => t.length > 0 && Number.isFinite(Date.parse(t)));
 
   let startedAt: string | undefined;
@@ -1134,7 +1582,7 @@ export async function loadStage4Progress(
     sessions: options.sessions,
     gates: gateEntries,
     invocations,
-    activeInvocation,
+    activeInvocations,
   });
 
   const status = resolveStage4Status({
@@ -1142,12 +1590,12 @@ export async function loadStage4Progress(
     safePointNames,
     rounds,
     latestGates,
-    activeInvocation,
+    activeInvocations,
   });
 
   const finalizationInvocations: Stage4InvocationSummary[] = [
     ...invocations.filter((inv) => inv.role !== 'resolver'),
-    ...(activeInvocation && activeInvocation.role !== 'resolver' ? [activeInvocation] : []),
+    ...activeInvocations.filter((inv) => inv.role !== 'resolver'),
   ];
 
   const substeps = buildStage4Substeps({
@@ -1157,7 +1605,7 @@ export async function loadStage4Progress(
     rounds,
     latestGates,
     invocations,
-    activeInvocation,
+    activeInvocations,
     openObligations,
   });
 
@@ -1176,6 +1624,7 @@ export async function loadStage4Progress(
     latestGates,
     rounds,
     ...(activeInvocation !== undefined ? { activeInvocation } : {}),
+    activeInvocations,
     openObligations,
     substeps,
     finalizationInvocations,
@@ -1229,10 +1678,16 @@ export async function reconcileStage4Snapshot(
         ? Math.max(snapshot.wallTimeMs, computedWall)
         : snapshot.wallTimeMs;
 
+  const activeWorkers =
+    runStatus === 'running'
+      ? Math.max(snapshot.activeWorkers, stage4.activeInvocations.length)
+      : snapshot.activeWorkers;
+
   return {
     ...snapshot,
     currentStage: Math.max(snapshot.currentStage, 4),
     stageLabel: snapshot.currentStage < 4 ? STAGE4_LABEL : snapshot.stageLabel,
+    activeWorkers,
     updatedAt,
     wallTimeMs,
     stage4,

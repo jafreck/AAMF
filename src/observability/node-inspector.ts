@@ -156,6 +156,7 @@ export interface NodePlanMetadata {
 export interface ChronologicalTraceItem {
   readonly kind: 'invocation' | 'attempt' | 'gate' | 'span';
   readonly id: string;
+  readonly parentSpanId?: string;
   readonly timestamp: string;
   readonly endedAt?: string;
   readonly durationMs?: number;
@@ -955,10 +956,40 @@ function buildChronologicalTrace(params: {
 
   for (const span of params.spans) {
     if (span.invocationId && invocationIds.has(span.invocationId)) continue;
-    const subtitle = span.taskId ? `${span.taskId} · ${span.kind}` : span.kind;
+    const metaInvocationId =
+      span.invocationId ?? (typeof span.meta?.['invocationId'] === 'string' ? span.meta['invocationId'] : undefined);
+    const metaCostUsd =
+      typeof span.meta?.['costUsd'] === 'number' && Number.isFinite(span.meta['costUsd'])
+        ? span.meta['costUsd']
+        : undefined;
+    let subtitle = span.taskId ? `${span.taskId} · ${span.kind}` : span.kind;
+    if (span.kind === 'stage4-wave') {
+      const count = typeof span.meta?.['clusterCount'] === 'number' ? span.meta['clusterCount'] : undefined;
+      subtitle = count !== undefined ? `stage4-wave · ${count} clusters` : 'stage4-wave';
+    } else if (span.kind === 'stage4-wave-worker') {
+      const families = Array.isArray(span.meta?.['families'])
+        ? (span.meta['families'] as unknown[]).filter((f): f is string => typeof f === 'string')
+        : [];
+      const itemCount = typeof span.meta?.['itemCount'] === 'number' ? span.meta['itemCount'] : undefined;
+      const parts: string[] = [];
+      if (families.length > 0) parts.push(families.slice(0, 4).join(', '));
+      if (itemCount !== undefined) parts.push(`${itemCount} item${itemCount === 1 ? '' : 's'}`);
+      if (typeof span.meta?.['workerStatus'] === 'string') parts.push(span.meta['workerStatus']);
+      subtitle = parts.length > 0 ? parts.join(' · ') : 'stage4-wave-worker';
+    } else if (span.kind === 'stage4-wave-merge') {
+      const promoted = typeof span.meta?.['promotedCount'] === 'number' ? span.meta['promotedCount'] : undefined;
+      const skipped = typeof span.meta?.['skippedCount'] === 'number' ? span.meta['skippedCount'] : undefined;
+      subtitle =
+        promoted !== undefined
+          ? `${promoted} promoted · ${skipped ?? 0} deferred`
+          : span.status === 'running'
+            ? 'merging & verifying…'
+            : 'stage4-wave-merge';
+    }
     items.push({
       kind: 'span',
       id: span.spanId,
+      ...(span.parentSpanId !== undefined ? { parentSpanId: span.parentSpanId } : {}),
       timestamp: span.startedAt,
       ...(span.endedAt !== undefined ? { endedAt: span.endedAt } : {}),
       ...(span.durationMs !== undefined ? { durationMs: span.durationMs } : {}),
@@ -969,7 +1000,8 @@ function buildChronologicalTrace(params: {
       ...(span.sessionId !== undefined ? { sessionId: span.sessionId } : {}),
       ...(span.taskId !== undefined ? { taskId: span.taskId } : {}),
       ...(span.unitId !== undefined ? { unitId: span.unitId } : {}),
-      ...(span.invocationId !== undefined ? { invocationId: span.invocationId } : {}),
+      ...(metaInvocationId !== undefined ? { invocationId: metaInvocationId } : {}),
+      ...(metaCostUsd !== undefined ? { costUsd: metaCostUsd } : {}),
     });
   }
 

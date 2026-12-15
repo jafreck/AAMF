@@ -190,6 +190,11 @@ export function renderVisualizerClientScript(): string {
       if (!s) return '';
       const s4 = s.stage4 || {};
       const spLen = Array.isArray(s.safePoints) ? s.safePoints.length : 0;
+      const s4ActiveLen = Array.isArray(s4.activeInvocations) ? s4.activeInvocations.length : (s4.activeInvocation ? 1 : 0);
+      const lastRound = Array.isArray(s4.rounds) && s4.rounds.length > 0 ? s4.rounds[s4.rounds.length - 1] : null;
+      const lastWaveSig = lastRound && lastRound.wave
+        ? lastRound.wave.mergeStatus + ':' + lastRound.wave.runningCount + ':' + lastRound.wave.promotedCount + ':' + lastRound.wave.skippedCount + ':' + (lastRound.wave.workers || []).map((w) => w.status).join(',')
+        : '';
       return [
         s.runStatus || '',
         s.currentStage != null ? s.currentStage : '',
@@ -204,13 +209,15 @@ export function renderVisualizerClientScript(): string {
         s4.currentRound != null ? s4.currentRound : '',
         s4.status || '',
         s4.updatedAt || '',
+        s4ActiveLen,
+        lastWaveSig,
       ].join('|');
     }
 
     function restoreDetailsState(root) {
       if (!root) return;
-      root.querySelectorAll('details[data-details-key]').forEach((det) => {
-        const key = det.getAttribute('data-details-key');
+      root.querySelectorAll('details[data-collapse-key], details[data-details-key]').forEach((det) => {
+        const key = det.getAttribute('data-collapse-key') || det.getAttribute('data-details-key');
         if (!key) return;
         if (openDetailsKeys.has(key)) det.setAttribute('open', '');
         else if (closedDetailsKeys.has(key)) det.removeAttribute('open');
@@ -220,7 +227,7 @@ export function renderVisualizerClientScript(): string {
     document.addEventListener('toggle', (ev) => {
       const t = ev.target;
       if (!(t instanceof Element) || t.tagName !== 'DETAILS') return;
-      const key = t.getAttribute('data-details-key');
+      const key = t.getAttribute('data-collapse-key') || t.getAttribute('data-details-key');
       if (!key) return;
       if (t.hasAttribute('open')) {
         openDetailsKeys.add(key);
@@ -1239,9 +1246,172 @@ export function renderVisualizerClientScript(): string {
       return { cls: base.cls, label, live: base.live };
     }
 
+    function waveOutcomeMeta(status) {
+      const table = CONFIG.stage4WaveOutcomeMeta || {};
+      return table[status] || table.completed || { cls: 'wave-pill-completed', dotCls: 'wave-dot-completed', sym: '●', label: String(status || 'Completed') };
+    }
+
+    function renderWaveFamilyChips(families, itemCount) {
+      const list = Array.isArray(families) ? families : [];
+      const shown = list.slice(0, 4);
+      const overflow = list.length - shown.length;
+      const chips = shown.map((f) => '<span class="stage4-family-chip" title="' + esc(f) + '">' + esc(String(f).replace(/^unit:/, '')) + '</span>').join('');
+      const extra = overflow > 0 ? '<span class="stage4-family-chip">+' + overflow + '</span>' : '';
+      const count = itemCount > 0 ? '<span class="stage4-item-count">' + itemCount + ' item' + (itemCount === 1 ? '' : 's') + '</span>' : '';
+      return '<div class="stage4-family-chips">' + chips + extra + count + '</div>';
+    }
+
+    function renderWavePill(status) {
+      const m = waveOutcomeMeta(status);
+      const icon = status === 'running' ? '<span class="live-dot"></span>' : '<span>' + esc(m.sym) + '</span>';
+      return '<span class="wave-pill ' + esc(m.cls) + '">' + icon + esc(m.label) + '</span>';
+    }
+
+    function renderWorkerDuration(worker) {
+      if (worker.status === 'running' && worker.startedAt) {
+        const startMs = Date.parse(worker.startedAt);
+        const elapsed = Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : 0;
+        return '<span data-live-started-at="' + esc(worker.startedAt) + '">' + esc(fmtDuration(elapsed)) + '</span>';
+      }
+      const parts = [];
+      if (worker.durationMs != null) parts.push(fmtDuration(worker.durationMs));
+      if (worker.costUsd > 0) parts.push(fmtCost(worker.costUsd));
+      return parts.length ? '<span>' + esc(parts.join(' · ')) + '</span>' : '';
+    }
+
+    function renderStage4ActiveBanner(s4) {
+      const activeInvs = Array.isArray(s4.activeInvocations) && s4.activeInvocations.length > 0
+        ? s4.activeInvocations
+        : (s4.activeInvocation ? [s4.activeInvocation] : []);
+      const latestRound = Array.isArray(s4.rounds) && s4.rounds.length > 0 ? s4.rounds[s4.rounds.length - 1] : null;
+      const latestWave = latestRound && latestRound.wave;
+      const isActiveWave = Boolean(
+        latestWave && (latestWave.runningCount > 0 || latestWave.mergeStatus === 'merging' || (latestWave.mergeStatus === 'pending' && activeInvs.length > 0))
+      );
+
+      if (isActiveWave && latestWave) {
+        const runningText = latestWave.runningCount > 0
+          ? latestWave.runningCount + ' worker' + (latestWave.runningCount === 1 ? '' : 's') + ' running'
+          : 'All ' + latestWave.clusterCount + ' workers finished';
+        const mergeText = latestWave.mergeStatus === 'merging'
+          ? 'Merge: merging & verifying…'
+          : latestWave.mergeStatus === 'completed'
+            ? 'Merge: ' + latestWave.promotedCount + ' promoted · ' + latestWave.skippedCount + ' deferred'
+            : 'Merge: pending';
+        const cardsHtml = (latestWave.workers || []).map((w) => {
+          const durHtml = renderWorkerDuration(w);
+          const modelHtml = w.model ? '<span class="stage4-model-pill" title="' + esc(w.model) + '">' + esc(w.model) + '</span>' : '';
+          const outBtn = w.invocationId ? '<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(w.invocationId) + '">Inspect →</button>' : '';
+          return '<div class="stage4-worker-card worker-' + esc(w.status) + '">'
+            + '<div class="stage4-worker-top">'
+            + '<span class="stage4-worker-label" title="' + esc(w.label) + '"><span class="stage4-worker-idx">W' + ((w.clusterIndex || 0) + 1) + '</span>' + esc(w.label) + '</span>'
+            + renderWavePill(w.status)
+            + '</div>'
+            + renderWaveFamilyChips(w.families, w.itemCount || 0)
+            + '<div class="stage4-worker-foot"><span>' + modelHtml + (modelHtml && durHtml ? ' ' : '') + durHtml + '</span>' + outBtn + '</div>'
+            + '</div>';
+        }).join('');
+        return '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
+          + '<div class="stage4-fanout-head">'
+          + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
+          + '<div class="stage4-fanout-pills">'
+          + '<span class="pill pill-mono">' + esc(runningText) + '</span>'
+          + '<span class="pill pill-mono">' + esc(mergeText) + '</span>'
+          + (latestRound ? '<span class="card-meta">Round #' + latestRound.round + ' · ' + latestWave.clusterCount + ' clusters</span>' : '')
+          + '</div></div>'
+          + '<div class="stage4-fanout-grid">' + cardsHtml + '</div></div>';
+      }
+
+      if (activeInvs.length > 1) {
+        const cardsHtml = activeInvs.map((inv, idx) => {
+          const startMs = inv.startedAt ? Date.parse(inv.startedAt) : NaN;
+          const durHtml = inv.startedAt
+            ? '<span data-live-started-at="' + esc(inv.startedAt) + '">' + esc(fmtDuration(Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : 0)) + '</span>'
+            : '';
+          const modelHtml = inv.model ? '<span class="stage4-model-pill" title="' + esc(inv.model) + '">' + esc(inv.model) + '</span>' : '';
+          const outBtn = inv.id ? '<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(inv.id) + '">Inspect →</button>' : '';
+          return '<div class="stage4-worker-card worker-running">'
+            + '<div class="stage4-worker-top">'
+            + '<span class="stage4-worker-label"><span class="stage4-worker-idx">W' + (idx + 1) + '</span>' + esc(inv.role) + ' #' + inv.attempt + '</span>'
+            + renderWavePill('running')
+            + '</div>'
+            + '<div class="stage4-worker-foot"><span>' + modelHtml + (modelHtml && durHtml ? ' ' : '') + durHtml + '</span>' + outBtn + '</div>'
+            + '</div>';
+        }).join('');
+        return '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
+          + '<div class="stage4-fanout-head">'
+          + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
+          + '<div class="stage4-fanout-pills">'
+          + '<span class="pill pill-mono">' + activeInvs.length + ' workers running</span>'
+          + '<span class="pill pill-mono">Merge: pending</span>'
+          + '</div></div>'
+          + '<div class="stage4-fanout-grid">' + cardsHtml + '</div></div>';
+      }
+
+      if (activeInvs.length === 1) {
+        const inv = activeInvs[0];
+        const startMs = inv.startedAt ? Date.parse(inv.startedAt) : NaN;
+        const durHtml = inv.startedAt
+          ? '<span class="card-meta" data-live-started-at="' + esc(inv.startedAt) + '">' + esc(fmtDuration(Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : 0)) + '</span>'
+          : '';
+        const outBtn = inv.id ? '<button type="button" class="ctrl-btn ctrl-btn-sm ctrl-btn-primary" data-open-output="' + esc(inv.id) + '">Inspect Output →</button>' : '';
+        return '<div class="stage4-active-bar" id="stage4-active-bar">'
+          + '<div class="stage4-active-bar-left"><span class="live-dot"></span><strong>Active ' + esc(inv.role) + ' #' + inv.attempt + '</strong>'
+          + (inv.model ? '<span class="stage4-model-pill">' + esc(inv.model) + '</span>' : '')
+          + durHtml + '</div>'
+          + '<div class="stage4-active-bar-right">' + outBtn + '</div></div>';
+      }
+      return '';
+    }
+
+    function renderStage4WaveDetailsRow(r, wave, isActiveWave) {
+      const lanesHtml = (wave.workers || []).map((w) => {
+        const durHtml = renderWorkerDuration(w);
+        const outBtn = w.invocationId ? '<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(w.invocationId) + '">Output →</button>' : '';
+        const noteText = w.error || w.summary;
+        const noteHtml = noteText
+          ? '<div class="stage4-wave-lane-note' + (w.error ? ' is-error' : '') + '" title="' + esc(noteText) + '">' + esc(trunc(noteText, 160)) + '</div>'
+          : '';
+        return '<div class="stage4-wave-lane">'
+          + '<div class="stage4-wave-lane-main">'
+          + '<span class="stage4-worker-idx">W' + ((w.clusterIndex || 0) + 1) + '</span>'
+          + '<strong title="' + esc(w.label) + '">' + esc(w.label) + '</strong>'
+          + renderWaveFamilyChips(w.families, w.itemCount || 0)
+          + '</div>'
+          + '<div class="stage4-wave-lane-right">'
+          + (durHtml ? '<span class="card-meta">' + durHtml + '</span>' : '')
+          + renderWavePill(w.status) + outBtn
+          + '</div>' + noteHtml + '</div>';
+      }).join('');
+
+      const noEditCount = (wave.workers || []).filter((w) => w.status === 'no-edits').length;
+      const failedCount = (wave.workers || []).filter((w) => w.status === 'failed').length;
+      let mergeText = '';
+      if (wave.mergeStatus === 'merging') {
+        mergeText = '<span class="live-dot"></span> Merging &amp; verifying…';
+      } else if (wave.mergeStatus === 'pending') {
+        mergeText = 'Pending 3-way merge (' + wave.runningCount + ' worker' + (wave.runningCount === 1 ? '' : 's') + ' running)';
+      } else {
+        const extra = [];
+        if (noEditCount > 0) extra.push(noEditCount + ' no edits');
+        if (failedCount > 0) extra.push(failedCount + ' failed');
+        mergeText = '3-way merge: ' + wave.promotedCount + ' promoted · ' + wave.skippedCount + ' deferred' + (extra.length ? ' · ' + extra.join(' · ') : '');
+      }
+
+      return '<tr class="stage4-wave-detail-row"><td colspan="6">'
+        + '<details class="stage4-wave-details collapsible-section" data-collapse-key="s4-wave:r' + r.round + '"' + (isActiveWave ? ' open' : '') + '>'
+        + '<summary>Fan-Out / Fan-In · ' + wave.clusterCount + ' cluster lanes → 3-way merge</summary>'
+        + '<div class="stage4-wave-lanes">' + lanesHtml + '</div>'
+        + '<div class="stage4-wave-merge-bar' + (wave.mergeStatus === 'merging' ? ' merge-active' : '') + '">'
+        + '<span>↳ ' + mergeText + '</span>'
+        + '<span class="card-meta">' + wave.promotedCount + '/' + wave.clusterCount + ' promoted</span>'
+        + '</div></details></td></tr>';
+    }
+
     function renderStage4Workspace() {
       const panel = $('stage4-panel');
       if (!panel) return;
+      const prevScrollTop = panel.scrollTop;
       const s = current.snapshot;
       const runStatus = resolveClientRunStatus(s);
       const s4 = s.stage4 || {
@@ -1252,6 +1422,7 @@ export function renderVisualizerClientScript(): string {
         elapsedMs: 0,
         latestGates: [],
         rounds: [],
+        activeInvocations: [],
         openObligations: { total: 0, byUnit: [], byKind: {}, items: [] },
         substeps: [],
         finalizationInvocations: [],
@@ -1276,6 +1447,8 @@ export function renderVisualizerClientScript(): string {
           }).join('') + '</div>'
         : '';
 
+      const activeBannerHtml = renderStage4ActiveBanner(s4);
+
       // Gates grid
       const gatesHtml = s4.latestGates.length > 0
         ? s4.latestGates.map((g) => {
@@ -1299,7 +1472,7 @@ export function renderVisualizerClientScript(): string {
       // Session-grouped convergence timeline (newest first)
       const newestRounds = [...s4.rounds].reverse();
       let lastSes = null;
-      const roundsRows = newestRounds.map((r) => {
+      const roundsRows = newestRounds.map((r, rIdx) => {
         let divider = '';
         if (r.sessionIndex != null && r.sessionIndex !== lastSes) {
           divider = '<tr class="session-divider-row"><td colspan="6">— Session #' + r.sessionIndex + (r.sessionIndex > 1 ? ' (Resumed)' : '') + ' —</td></tr>';
@@ -1316,7 +1489,28 @@ export function renderVisualizerClientScript(): string {
         const verifyMeta = r.verifyDurationMs > 0 ? '<div class="card-meta">' + esc(fmtCompact(r.verifyDurationMs)) + '</div>' : '';
         let resolverHtml = '<span class="muted">—</span>';
         let notesHtml = r.passed ? '<span class="muted">All gates passed</span>' : '<span class="muted">—</span>';
-        if (r.resolver) {
+        let waveDetailRowHtml = '';
+
+        if (r.wave) {
+          const w = r.wave;
+          const isActiveWave = rIdx === 0 && (w.runningCount > 0 || w.mergeStatus === 'merging' || w.mergeStatus === 'pending');
+          const statusSummary = w.runningCount > 0
+            ? w.runningCount + ' running'
+            : w.mergeStatus === 'merging'
+              ? 'merging…'
+              : w.promotedCount + '/' + w.clusterCount + ' merged';
+          const dotsHtml = (w.workers || []).map((worker) => {
+            const m = waveOutcomeMeta(worker.status);
+            return '<span class="wave-dot ' + esc(m.dotCls) + '" title="' + esc(worker.label + ': ' + m.label) + '">' + esc(m.sym) + '</span>';
+          }).join('');
+          resolverHtml = '<span class="wave-badge">Wave · ' + w.clusterCount + ' clusters · ' + esc(statusSummary) + '</span><span class="wave-dot-strip">' + dotsHtml + '</span>';
+          notesHtml = w.mergeStatus === 'merging'
+            ? '<span>Serialized 3-way merge &amp; verification…</span>'
+            : w.runningCount > 0
+              ? '<span>Parallel fan-out active (' + w.runningCount + '/' + w.clusterCount + ' workers running)</span>'
+              : '<span class="muted">3-way merge: ' + w.promotedCount + ' promoted · ' + w.skippedCount + ' deferred</span>';
+          waveDetailRowHtml = renderStage4WaveDetailsRow(r, w, isActiveWave);
+        } else if (r.resolver) {
           const rv = r.resolver;
           const attemptsText = r.resolverAttempts > 1 ? ' · ' + r.resolverAttempts + ' attempts' : '';
           const outBtn = rv.id ? '<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(rv.id) + '">Inspect Output →</button>' : '';
@@ -1349,7 +1543,7 @@ export function renderVisualizerClientScript(): string {
           + '<td class="stage4-col-findings num">' + r.findingCount + deltaHtml + '</td>'
           + '<td class="stage4-col-resolver"><div class="stage4-resolver-cell">' + resolverHtml + '</div></td>'
           + '<td class="stage4-col-notes">' + notesHtml + '</td>'
-          + '</tr>';
+          + '</tr>' + waveDetailRowHtml;
       }).join('');
 
       // Finalization & Audit Invocations (newest first)
@@ -1410,6 +1604,7 @@ export function renderVisualizerClientScript(): string {
         + '</div></div>'
         + substepsHtml
         + '<div class="stage4-body" id="stage4-body">'
+        + activeBannerHtml
         + '<div class="stage4-section"><div class="stage4-section-head"><span>Latest Verification Gates</span></div><div class="stage4-gates-grid">' + gatesHtml + '</div></div>'
         + (newestRounds.length > 0
           ? '<div class="stage4-section"><div class="stage4-section-head"><span>Convergence Timeline (' + newestRounds.length + ' round' + (newestRounds.length === 1 ? '' : 's') + ', newest first)</span></div>'
@@ -1422,6 +1617,7 @@ export function renderVisualizerClientScript(): string {
         + obItemsHtml
         + '</div></div>';
       restoreDetailsState(panel);
+      panel.scrollTop = prevScrollTop;
     }
 
     // ─── Unified Breadcrumb Inspector ───────────────────────────────────────
@@ -1802,14 +1998,16 @@ export function renderVisualizerClientScript(): string {
       }
 
       const kindTag = { invocation: 'INV', attempt: 'ATT', gate: 'GATE', span: 'SPAN' };
+      const presentIds = new Set(items.map((x) => x.id));
       const rows = items.map((it) => {
         const meta = [];
         if (it.durationMs != null && it.durationMs > 0) meta.push(fmtCompact(it.durationMs));
         if (it.costUsd != null && it.costUsd > 0) meta.push(fmtCost(it.costUsd));
         if (it.generation != null) meta.push('G' + it.generation);
         if (it.sessionId) meta.push('ses:' + it.sessionId.slice(0, 6));
-        const streamBtn = it.kind === 'invocation' && (it.invocationId || it.id)
-          ? '<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(it.invocationId || it.id) + '">Stream Output →</button>'
+        const streamTargetId = it.invocationId || (it.kind === 'invocation' ? it.id : '');
+        const streamBtn = streamTargetId
+          ? '<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="' + esc(streamTargetId) + '">Stream Output →</button>'
           : '';
         let extra = '';
         const traceKeyBase = 'insp:' + d.kind + ':' + d.id + ':trace:' + (it.id || (it.timestamp + ':' + it.title));
@@ -1832,7 +2030,8 @@ export function renderVisualizerClientScript(): string {
         const taskChip = it.taskId && !(d.kind === 'task' && d.id === it.taskId)
           ? '<button type="button" class="trace-task-chip" data-inspect-kind="task" data-inspect-id="' + esc(it.taskId) + '" title="Inspect task ' + esc(it.taskId) + '">' + esc(it.taskId) + '</button>'
           : '';
-        return '<div class="trace-item">'
+        const isChild = Boolean(it.parentSpanId && presentIds.has(it.parentSpanId));
+        return '<div class="trace-item' + (isChild ? ' trace-item-child' : '') + '">'
           + '<div class="trace-item-head"><span class="trace-item-title"><span class="trace-kind">' + esc(kindTag[it.kind] || it.kind) + '</span><strong>' + esc(it.title) + '</strong>' + taskChip + '</span>'
           + '<span class="mini-badge ' + statusBadgeClass(it.status) + '">' + esc(it.status) + '</span></div>'
           + (it.subtitle ? '<div class="card-meta">' + esc(it.subtitle) + '</div>' : '')

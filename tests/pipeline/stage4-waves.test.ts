@@ -33,6 +33,7 @@ import {
   formatStage4FailureSummaryMarkdown,
   partitionStage4FailureClusters,
 } from '../../src/pipeline/index.js';
+import { RunLedger } from '../../src/workspace/index.js';
 import {
   parseMigrationSpec,
   type AgentRole,
@@ -1388,5 +1389,194 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     );
     expect(waveCheckBuilds).toBe(1);
     expect(serialWorkers).toBe(0);
+  });
+
+  it('records stage4-wave parent span, K stage4-wave-worker child spans, and stage4-wave-merge child span with merged/conflicted/regressed/no-edits outcomes in run.db', async () => {
+    const root = await makeTempDir('parallel-wave-spans');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-wave-spans',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 4, stage4ParallelWidth: 4 },
+      agents: { runtime: 'replay', concurrency: 4 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Alpha', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
+      { id: 'u2', name: 'Beta', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: [] },
+    ];
+
+    const handler = makeStandardAgentHandler(units, {
+      resolver: async (req) => {
+        if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
+          if (req.prompt.includes('`alpha`')) {
+            // Cluster 1 -> merged cleanly
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/impl_u1.rs',
+              '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 10); } }\n',
+            );
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Fixed alpha cleanly',
+                resolvedFindingIds: ['alpha'],
+                unresolvedFindingIds: [],
+                modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+              },
+            };
+          }
+          if (req.prompt.includes('`beta`')) {
+            // Cluster 2 -> edits same line in impl_u1.rs -> conflicted on 3-way merge
+            await writeTargetFile(
+              req.cwd,
+              'crates/u1/src/impl_u1.rs',
+              '// BETA_CONFLICT\npub fn run_u1() -> i32 { 99 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 99); } }\n',
+            );
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Conflicting beta patch',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: [],
+                modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+              },
+            };
+          }
+          if (req.prompt.includes('`gamma`')) {
+            // Cluster 3 -> disjoint file but fails deterministic tests -> regressed
+            await writeTargetFile(
+              req.cwd,
+              'crates/u2/src/impl_u2.rs',
+              '// GAMMA_REGRESSION BREAKS_TESTS\npub fn run_u2() -> i32 { 0 }\n',
+            );
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Gamma edit that regresses tests',
+                resolvedFindingIds: [],
+                unresolvedFindingIds: [],
+                modifiedFiles: ['crates/u2/src/impl_u2.rs'],
+              },
+            };
+          }
+          // Cluster 4 (`delta`) -> makes no edits -> no-edits
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Investigated delta, no edits needed',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: [],
+            },
+          };
+        }
+
+        // Serial follow-up resolves everything so Stage 4 completes
+        await writeTargetFile(
+          req.cwd,
+          'crates/u1/src/impl_u1.rs',
+          '// ALPHA_FIXED BETA_FIXED GAMMA_FIXED DELTA_FIXED\npub fn run_u1() -> i32 { 42 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 42); } }\n',
+        );
+        return {
+          json: {
+            status: 'completed',
+            summary: 'Resolved remaining clusters serially',
+            resolvedFindingIds: ['beta', 'gamma', 'delta'],
+            unresolvedFindingIds: [],
+            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+          },
+        };
+      },
+    });
+
+    const sandbox = createMockSandbox(handler, async (req) => {
+      if (req.command === 'mock-test') {
+        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+        if (u2.includes('BREAKS_TESTS')) {
+          return { exitCode: 1, stdout: 'test result: FAILED. 0 passed; 1 failed;\n', stderr: 'u2 regressed', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      }
+      if (req.command === 'verify-oracle') {
+        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        const failures: string[] = [];
+        if (!u1.includes('ALPHA_FIXED')) failures.push('  [TCL FAIL] alpha1.test (errors=1/2): ! alpha err');
+        if (!u1.includes('BETA_FIXED')) failures.push('  [TCL FAIL] beta1.test (errors=1/2): ! beta err');
+        if (!u1.includes('GAMMA_FIXED')) failures.push('  [TCL FAIL] gamma1.test (errors=1/2): ! gamma err');
+        if (!u1.includes('DELTA_FIXED')) failures.push('  [TCL FAIL] delta1.test (errors=1/2): ! delta err');
+        if (failures.length > 0) {
+          return { exitCode: 1, stdout: '', stderr: failures.join('\n'), durationMs: 1, timedOut: false };
+        }
+        return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-wave-spans',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'alpha' },
+        { path: 'src/beta.c', symbolName: 'beta' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const s4Spans = ledger.listSpans({ stage: 4 });
+      const waveSpans = s4Spans.filter((s) => s.kind === 'stage4-wave');
+      expect(waveSpans).toHaveLength(1);
+      const waveSpan = waveSpans[0]!;
+      expect(waveSpan.status).toBe('ok');
+      expect(waveSpan.meta?.['clusterCount']).toBe(4);
+
+      const workerSpans = s4Spans.filter(
+        (s) => s.kind === 'stage4-wave-worker' && s.parentSpanId === waveSpan.spanId,
+      );
+      expect(workerSpans).toHaveLength(4);
+      for (const ws of workerSpans) {
+        expect(ws.status).toBe('ok');
+        expect(typeof ws.meta?.['clusterId']).toBe('string');
+        expect(typeof ws.meta?.['invocationId']).toBe('string');
+        expect(Array.isArray(ws.meta?.['families'])).toBe(true);
+        expect(ws.meta?.['itemCount']).toBe(1);
+      }
+
+      const mergeSpans = s4Spans.filter(
+        (s) => s.kind === 'stage4-wave-merge' && s.parentSpanId === waveSpan.spanId,
+      );
+      expect(mergeSpans).toHaveLength(1);
+      const mergeMeta = mergeSpans[0]!.meta!;
+      expect(mergeMeta['promotedCount']).toBe(1);
+      expect(mergeMeta['skippedCount']).toBe(2);
+      expect(mergeMeta['noEditCount']).toBe(1);
+      const outcomes = mergeMeta['outcomes'] as Array<{ label: string; status: string }>;
+      expect(outcomes).toHaveLength(4);
+      const statusByLabel = new Map(outcomes.map((o) => [o.label, o.status]));
+      expect(statusByLabel.get('alpha')).toBe('merged');
+      expect(statusByLabel.get('beta')).toBe('conflicted');
+      expect(statusByLabel.get('gamma')).toBe('regressed');
+      expect(statusByLabel.get('delta')).toBe('no-edits');
+    } finally {
+      ledger.close();
+    }
   });
 });

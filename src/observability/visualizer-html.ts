@@ -32,8 +32,13 @@ import type {
   ProgressSnapshot,
   RunProcessStatus,
   Stage4GateStatus,
+  Stage4InvocationSummary,
   Stage4PhaseStatus,
   Stage4ProgressView,
+  Stage4RoundView,
+  Stage4WaveSummary,
+  Stage4WaveWorkerStatus,
+  Stage4WaveWorkerSummary,
 } from './progress.js';
 import { renderVisualizerClientScript } from './visualizer-ui/client.js';
 import { renderVisualizerStyles } from './visualizer-ui/styles.js';
@@ -223,6 +228,24 @@ const STAGE4_STATUS_META: Readonly<Record<Stage4PhaseStatus, Stage4StatusPresent
   failed: { cls: 'stage4-status-failed', label: 'Failed', live: false },
 });
 
+interface Stage4WaveOutcomePresentation {
+  readonly cls: string;
+  readonly dotCls: string;
+  readonly sym: string;
+  readonly label: string;
+}
+
+const STAGE4_WAVE_OUTCOME_META: Readonly<Record<Stage4WaveWorkerStatus, Stage4WaveOutcomePresentation>> =
+  Object.freeze({
+    running: { cls: 'wave-pill-running', dotCls: 'wave-dot-running', sym: '●', label: 'Running…' },
+    completed: { cls: 'wave-pill-completed', dotCls: 'wave-dot-completed', sym: '●', label: 'Completed' },
+    merged: { cls: 'wave-pill-merged', dotCls: 'wave-dot-merged', sym: '✓', label: 'Merged' },
+    conflicted: { cls: 'wave-pill-conflicted', dotCls: 'wave-dot-conflicted', sym: '⊘', label: 'Conflict' },
+    regressed: { cls: 'wave-pill-regressed', dotCls: 'wave-dot-regressed', sym: '✗', label: 'Regressed' },
+    'no-edits': { cls: 'wave-pill-no-edits', dotCls: 'wave-dot-no-edits', sym: '–', label: 'No edits' },
+    failed: { cls: 'wave-pill-failed', dotCls: 'wave-dot-failed', sym: '✕', label: 'Failed' },
+  });
+
 const STAGE4_GATE_LABELS: readonly {
   readonly suffix?: string;
   readonly includes?: string;
@@ -293,6 +316,212 @@ function renderStage4GateCardHtml(gate: Stage4GateStatus): string {
   );
 }
 
+function renderStage4FamilyChipsHtml(families: readonly string[], itemCount: number): string {
+  const maxChips = 4;
+  const shown = families.slice(0, maxChips);
+  const overflow = families.length - shown.length;
+  const chips = shown
+    .map((f) => `<span class="stage4-family-chip" title="${escapeHtml(f)}">${escapeHtml(f.replace(/^unit:/, ''))}</span>`)
+    .join('');
+  const extra = overflow > 0 ? `<span class="stage4-family-chip">+${overflow}</span>` : '';
+  const count = itemCount > 0 ? `<span class="stage4-item-count">${itemCount} item${itemCount === 1 ? '' : 's'}</span>` : '';
+  return `<div class="stage4-family-chips">${chips}${extra}${count}</div>`;
+}
+
+function renderStage4WavePillHtml(status: Stage4WaveWorkerStatus): string {
+  const m = STAGE4_WAVE_OUTCOME_META[status] ?? STAGE4_WAVE_OUTCOME_META.completed;
+  const icon = status === 'running' ? '<span class="live-dot"></span>' : `<span>${m.sym}</span>`;
+  return `<span class="wave-pill ${m.cls}">${icon}${escapeHtml(m.label)}</span>`;
+}
+
+function renderStage4WorkerDurationHtml(worker: Stage4WaveWorkerSummary, refMs: number): string {
+  if (worker.status === 'running' && worker.startedAt) {
+    const startMs = Date.parse(worker.startedAt);
+    const initial = Number.isFinite(startMs) && Number.isFinite(refMs) ? Math.max(0, refMs - startMs) : 0;
+    return `<span data-live-started-at="${escapeHtml(worker.startedAt)}">${escapeHtml(formatDuration(initial))}</span>`;
+  }
+  const parts: string[] = [];
+  if (worker.durationMs !== undefined) parts.push(formatDuration(worker.durationMs));
+  if (worker.costUsd !== undefined && worker.costUsd > 0) parts.push(formatCostUsd(worker.costUsd));
+  return parts.length > 0 ? `<span>${escapeHtml(parts.join(' · '))}</span>` : '';
+}
+
+function renderStage4ActiveBannerHtml(s4: Stage4ProgressView, refMs: number): string {
+  const activeInvs: readonly Stage4InvocationSummary[] =
+    s4.activeInvocations.length > 0
+      ? s4.activeInvocations
+      : s4.activeInvocation
+        ? [s4.activeInvocation]
+        : [];
+  const latestRound = s4.rounds[s4.rounds.length - 1];
+  const latestWave = latestRound?.wave;
+  const isActiveWave = Boolean(
+    latestWave && (latestWave.runningCount > 0 || latestWave.mergeStatus === 'merging' || (latestWave.mergeStatus === 'pending' && activeInvs.length > 0)),
+  );
+
+  if (isActiveWave && latestWave) {
+    const runningText =
+      latestWave.runningCount > 0
+        ? `${latestWave.runningCount} worker${latestWave.runningCount === 1 ? '' : 's'} running`
+        : `All ${latestWave.clusterCount} workers finished`;
+    const mergeText =
+      latestWave.mergeStatus === 'merging'
+        ? 'Merge: merging & verifying…'
+        : latestWave.mergeStatus === 'completed'
+          ? `Merge: ${latestWave.promotedCount} promoted · ${latestWave.skippedCount} deferred`
+          : 'Merge: pending';
+    const cardsHtml = latestWave.workers
+      .map((w) => {
+        const durHtml = renderStage4WorkerDurationHtml(w, refMs);
+        const modelHtml = w.model ? `<span class="stage4-model-pill" title="${escapeHtml(w.model)}">${escapeHtml(w.model)}</span>` : '';
+        const outBtn = w.invocationId
+          ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(w.invocationId)}">Inspect →</button>`
+          : '';
+        return (
+          `<div class="stage4-worker-card worker-${escapeHtml(w.status)}">`
+          + '<div class="stage4-worker-top">'
+          + `<span class="stage4-worker-label" title="${escapeHtml(w.label)}"><span class="stage4-worker-idx">W${w.clusterIndex + 1}</span>${escapeHtml(w.label)}</span>`
+          + renderStage4WavePillHtml(w.status)
+          + '</div>'
+          + renderStage4FamilyChipsHtml(w.families, w.itemCount)
+          + `<div class="stage4-worker-foot"><span>${modelHtml}${modelHtml && durHtml ? ' ' : ''}${durHtml}</span>${outBtn}</div>`
+          + '</div>'
+        );
+      })
+      .join('');
+
+    return (
+      '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
+      + '<div class="stage4-fanout-head">'
+      + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
+      + '<div class="stage4-fanout-pills">'
+      + `<span class="pill pill-mono">${escapeHtml(runningText)}</span>`
+      + `<span class="pill pill-mono">${escapeHtml(mergeText)}</span>`
+      + (latestRound ? `<span class="card-meta">Round #${latestRound.round} · ${latestWave.clusterCount} clusters</span>` : '')
+      + '</div></div>'
+      + `<div class="stage4-fanout-grid">${cardsHtml}</div>`
+      + '</div>'
+    );
+  }
+
+  if (activeInvs.length > 1) {
+    const cardsHtml = activeInvs
+      .map((inv, idx) => {
+        const startMs = inv.startedAt ? Date.parse(inv.startedAt) : Number.NaN;
+        const durHtml = inv.startedAt
+          ? `<span data-live-started-at="${escapeHtml(inv.startedAt)}">${escapeHtml(formatDuration(Number.isFinite(startMs) && Number.isFinite(refMs) ? Math.max(0, refMs - startMs) : 0))}</span>`
+          : '';
+        const modelHtml = inv.model ? `<span class="stage4-model-pill" title="${escapeHtml(inv.model)}">${escapeHtml(inv.model)}</span>` : '';
+        const outBtn = inv.id
+          ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(inv.id)}">Inspect →</button>`
+          : '';
+        return (
+          '<div class="stage4-worker-card worker-running">'
+          + '<div class="stage4-worker-top">'
+          + `<span class="stage4-worker-label"><span class="stage4-worker-idx">W${idx + 1}</span>${escapeHtml(inv.role)} #${inv.attempt}</span>`
+          + renderStage4WavePillHtml('running')
+          + '</div>'
+          + `<div class="stage4-worker-foot"><span>${modelHtml}${modelHtml && durHtml ? ' ' : ''}${durHtml}</span>${outBtn}</div>`
+          + '</div>'
+        );
+      })
+      .join('');
+
+    return (
+      '<div class="stage4-fanout-panel" id="stage4-fanout-panel">'
+      + '<div class="stage4-fanout-head">'
+      + '<span class="stage4-fanout-title"><span class="live-dot"></span>Parallel Wave Fan-Out</span>'
+      + '<div class="stage4-fanout-pills">'
+      + `<span class="pill pill-mono">${activeInvs.length} workers running</span>`
+      + '<span class="pill pill-mono">Merge: pending</span>'
+      + '</div></div>'
+      + `<div class="stage4-fanout-grid">${cardsHtml}</div>`
+      + '</div>'
+    );
+  }
+
+  if (activeInvs.length === 1) {
+    const inv = activeInvs[0]!;
+    const startMs = inv.startedAt ? Date.parse(inv.startedAt) : Number.NaN;
+    const durHtml = inv.startedAt
+      ? `<span class="card-meta" data-live-started-at="${escapeHtml(inv.startedAt)}">${escapeHtml(formatDuration(Number.isFinite(startMs) && Number.isFinite(refMs) ? Math.max(0, refMs - startMs) : 0))}</span>`
+      : '';
+    const outBtn = inv.id
+      ? `<button type="button" class="ctrl-btn ctrl-btn-sm ctrl-btn-primary" data-open-output="${escapeHtml(inv.id)}">Inspect Output →</button>`
+      : '';
+    return (
+      '<div class="stage4-active-bar" id="stage4-active-bar">'
+      + '<div class="stage4-active-bar-left">'
+      + '<span class="live-dot"></span>'
+      + `<strong>Active ${escapeHtml(inv.role)} #${inv.attempt}</strong>`
+      + (inv.model ? `<span class="stage4-model-pill">${escapeHtml(inv.model)}</span>` : '')
+      + durHtml
+      + '</div>'
+      + `<div class="stage4-active-bar-right">${outBtn}</div>`
+      + '</div>'
+    );
+  }
+
+  return '';
+}
+
+function renderStage4WaveDetailsRowHtml(r: Stage4RoundView, wave: Stage4WaveSummary, isActiveWave: boolean, refMs: number): string {
+  const lanesHtml = wave.workers
+    .map((w) => {
+      const durHtml = renderStage4WorkerDurationHtml(w, refMs);
+      const outBtn = w.invocationId
+        ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(w.invocationId)}">Output →</button>`
+        : '';
+      const noteText = w.error ?? w.summary;
+      const noteHtml = noteText
+        ? `<div class="stage4-wave-lane-note${w.error ? ' is-error' : ''}" title="${escapeHtml(noteText)}">${escapeHtml(truncateText(noteText, 160))}</div>`
+        : '';
+      return (
+        '<div class="stage4-wave-lane">'
+        + '<div class="stage4-wave-lane-main">'
+        + `<span class="stage4-worker-idx">W${w.clusterIndex + 1}</span>`
+        + `<strong title="${escapeHtml(w.label)}">${escapeHtml(w.label)}</strong>`
+        + renderStage4FamilyChipsHtml(w.families, w.itemCount)
+        + '</div>'
+        + '<div class="stage4-wave-lane-right">'
+        + (durHtml ? `<span class="card-meta">${durHtml}</span>` : '')
+        + renderStage4WavePillHtml(w.status)
+        + outBtn
+        + '</div>'
+        + noteHtml
+        + '</div>'
+      );
+    })
+    .join('');
+
+  const noEditCount = wave.workers.filter((w) => w.status === 'no-edits').length;
+  const failedCount = wave.workers.filter((w) => w.status === 'failed').length;
+  let mergeText: string;
+  if (wave.mergeStatus === 'merging') {
+    mergeText = '<span class="live-dot"></span> Merging &amp; verifying…';
+  } else if (wave.mergeStatus === 'pending') {
+    mergeText = `Pending 3-way merge (${wave.runningCount} worker${wave.runningCount === 1 ? '' : 's'} running)`;
+  } else {
+    const extra: string[] = [];
+    if (noEditCount > 0) extra.push(`${noEditCount} no edits`);
+    if (failedCount > 0) extra.push(`${failedCount} failed`);
+    mergeText = `3-way merge: ${wave.promotedCount} promoted · ${wave.skippedCount} deferred${extra.length > 0 ? ` · ${extra.join(' · ')}` : ''}`;
+  }
+
+  return (
+    '<tr class="stage4-wave-detail-row"><td colspan="6">'
+    + `<details class="stage4-wave-details collapsible-section" data-collapse-key="s4-wave:r${r.round}"${isActiveWave ? ' open' : ''}>`
+    + `<summary>Fan-Out / Fan-In · ${wave.clusterCount} cluster lanes → 3-way merge</summary>`
+    + `<div class="stage4-wave-lanes">${lanesHtml}</div>`
+    + `<div class="stage4-wave-merge-bar${wave.mergeStatus === 'merging' ? ' merge-active' : ''}">`
+    + `<span>↳ ${mergeText}</span>`
+    + `<span class="card-meta">${wave.promotedCount}/${wave.clusterCount} promoted</span>`
+    + '</div>'
+    + '</details>'
+    + '</td></tr>'
+  );
+}
+
 function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
   const statusMeta = getStage4StatusPresentation(s4.status, s4.currentRound);
   const roundLabel =
@@ -323,9 +552,10 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
 
   const newestRounds = [...s4.rounds].reverse();
   const refMs = s4.updatedAt ? Date.parse(s4.updatedAt) : Number.NaN;
+  const activeBannerHtml = renderStage4ActiveBannerHtml(s4, refMs);
   let lastSessionIdx: number | undefined;
   const roundsRowsHtml = newestRounds
-    .map((r) => {
+    .map((r, rIdx) => {
       let divider = '';
       if (r.sessionIndex !== undefined && r.sessionIndex !== lastSessionIdx) {
         divider = `<tr class="session-divider-row"><td colspan="6">— Session #${r.sessionIndex}${r.sessionIndex > 1 ? ' (Resumed)' : ''} —</td></tr>`;
@@ -352,7 +582,34 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
 
       let resolverHtml = '<span class="muted">—</span>';
       let notesHtml = r.passed ? '<span class="muted">All gates passed</span>' : '<span class="muted">—</span>';
-      if (r.resolver) {
+      let waveDetailRowHtml = '';
+
+      if (r.wave) {
+        const w = r.wave;
+        const isActiveWave = rIdx === 0 && (w.runningCount > 0 || w.mergeStatus === 'merging' || w.mergeStatus === 'pending');
+        const statusSummary =
+          w.runningCount > 0
+            ? `${w.runningCount} running`
+            : w.mergeStatus === 'merging'
+              ? 'merging…'
+              : `${w.promotedCount}/${w.clusterCount} merged`;
+        const dotsHtml = w.workers
+          .map((worker) => {
+            const m = STAGE4_WAVE_OUTCOME_META[worker.status] ?? STAGE4_WAVE_OUTCOME_META.completed;
+            return `<span class="wave-dot ${m.dotCls}" title="${escapeHtml(`${worker.label}: ${m.label}`)}">${m.sym}</span>`;
+          })
+          .join('');
+        resolverHtml =
+          `<span class="wave-badge">Wave · ${w.clusterCount} clusters · ${escapeHtml(statusSummary)}</span>`
+          + `<span class="wave-dot-strip">${dotsHtml}</span>`;
+        notesHtml =
+          w.mergeStatus === 'merging'
+            ? '<span>Serialized 3-way merge &amp; verification…</span>'
+            : w.runningCount > 0
+              ? `<span>Parallel fan-out active (${w.runningCount}/${w.clusterCount} workers running)</span>`
+              : `<span class="muted">3-way merge: ${w.promotedCount} promoted · ${w.skippedCount} deferred</span>`;
+        waveDetailRowHtml = renderStage4WaveDetailsRowHtml(r, w, isActiveWave, refMs);
+      } else if (r.resolver) {
         const rv = r.resolver;
         const attemptsText =
           r.resolverAttempts && r.resolverAttempts > 1 ? ` · ${r.resolverAttempts} attempts` : '';
@@ -400,7 +657,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
         + `<td class="stage4-col-findings num">${r.findingCount}${deltaHtml}</td>`
         + `<td class="stage4-col-resolver"><div class="stage4-resolver-cell">${resolverHtml}</div></td>`
         + `<td class="stage4-col-notes">${notesHtml}</td>`
-        + '</tr>'
+        + `</tr>${waveDetailRowHtml}`
       );
     })
     .join('');
@@ -458,6 +715,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
     + '</div>'
     + substepsHtml
     + '<div class="stage4-body" id="stage4-body">'
+    + activeBannerHtml
     + '<div class="stage4-section">'
     + '<div class="stage4-section-head"><span>Latest Verification Gates</span></div>'
     + `<div class="stage4-gates-grid">${gatesHtml}</div>`
@@ -627,6 +885,7 @@ export function renderVisualizerPayloadHtml(
     elapsedMs: 0,
     latestGates: [],
     rounds: [],
+    activeInvocations: [],
     openObligations: { total: 0, byUnit: [], byKind: {} },
   };
   const stage4ContentHtml = showStage4Initial ? renderStage4PanelContentHtml(initialStage4View) : '';
@@ -647,6 +906,7 @@ export function renderVisualizerPayloadHtml(
     edgeColors: EDGE_COLORS,
     runStatusMeta: RUN_STATUS_META,
     stage4StatusMeta: STAGE4_STATUS_META,
+    stage4WaveOutcomeMeta: STAGE4_WAVE_OUTCOME_META,
     stage4GateLabels: STAGE4_GATE_LABELS,
     defaultStages: DEFAULT_STAGES,
   });
