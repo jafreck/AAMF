@@ -1028,6 +1028,19 @@ function normalizeUnitTargetPath(targetPath: string): string | undefined {
   return norm;
 }
 
+function normalizeDiffAuditFilePath(filePath?: string): string | undefined {
+  if (!filePath) return undefined;
+  const cleaned = filePath
+    .trim()
+    .replace(/:\d+(?::\d+)?$/, '')
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/|\/)+/, '');
+  if (!cleaned) return undefined;
+  const norm = posix.normalize(cleaned).replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!norm || norm === '.' || norm === '..') return undefined;
+  return norm;
+}
+
 function isPathUnderPrefix(filePath: string, prefix: string): boolean {
   const norm = filePath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
   return norm === prefix || norm.startsWith(`${prefix}/`);
@@ -1366,6 +1379,9 @@ export async function runStage4ParallelWave(
   const runPlanHash = ctx.getRunPlanHash();
   const totalWorkers = clusters.length;
   const boundariesByCluster = resolveClusterPathBoundaries(clusters, ctx.frozenPlan?.units);
+  const allClusterOwnedPaths = [
+    ...new Set([...boundariesByCluster.values()].flatMap((b) => b.ownedPaths)),
+  ];
 
   ctx.logger.info(
     `Stage 4 ${roundLabel}: launching parallel convergence wave with ${totalWorkers} cluster worker(s) [${clusters.map((c) => `${c.label}(${c.items.length})`).join(', ')}]`,
@@ -1765,10 +1781,11 @@ export async function runStage4ParallelWave(
               }
 
               const workerDiffAuditFindings = (input.pendingDiffAuditFindings ?? []).filter((f) => {
-                if (!f.filePath) return true;
-                const norm = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+                const norm = normalizeDiffAuditFilePath(f.filePath);
+                if (!norm) return idx === 0;
                 if (boundaries.ownedPaths.some((own) => isPathUnderPrefix(norm, own))) return true;
-                return !boundaries.siblingOwnedPaths.some((sib) => isPathUnderPrefix(norm, sib));
+                if (allClusterOwnedPaths.some((own) => isPathUnderPrefix(norm, own))) return false;
+                return idx === 0;
               });
               const diffAuditSection = formatDiffAuditFindingsSection(workerDiffAuditFindings);
               if (diffAuditSection) {

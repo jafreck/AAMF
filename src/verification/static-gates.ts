@@ -62,7 +62,7 @@ export interface DiffClassificationResult {
 const DEFAULT_TEST_PATH_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)(?:tests?|__tests__|spec)\//i,
   /\.(?:test|spec)\.[^/]+$/i,
-  /_test\.go$/i,
+  /_test\.[^/]+$/i,
   /(?:^|\/)test_[^/]+\.py$/i,
   /Tests?\.(?:cs|java)$/,
 ];
@@ -83,8 +83,16 @@ const CLASS_RANK: Readonly<Record<DiffClass, number>> = {
 const maxClass = (a: DiffClass, b: DiffClass): DiffClass => (CLASS_RANK[a] >= CLASS_RANK[b] ? a : b);
 const normalizeRepoPath = (raw: string): string =>
   posix.normalize(raw.replaceAll('\\', '/').replace(/^(?:a|b)\//, '').replace(/^\.\//, ''));
-const isTestFilePath = (p: string, extra?: readonly RegExp[]): boolean =>
-  Boolean(p) && p !== '/dev/null' && (DEFAULT_TEST_PATH_PATTERNS.some((r) => r.test(p)) || (extra?.some((r) => r.test(p)) ?? false));
+
+/** Language-agnostic predicate identifying test file paths. */
+export function isTestFilePath(filePath: string, extra?: readonly RegExp[]): boolean {
+  const norm = posix.normalize(filePath.trim().replaceAll('\\', '/').replace(/^\.\//, ''));
+  if (!norm || norm === '.' || norm === '/dev/null' || norm === 'dev/null') return false;
+  return (
+    DEFAULT_TEST_PATH_PATTERNS.some((r) => r.test(norm))
+    || (extra?.some((r) => r.test(norm)) ?? false)
+  );
+}
 
 function isWhitespaceOnly(removed: readonly string[], added: readonly string[]): boolean {
   const r = removed.filter((l) => l.trim().length > 0);

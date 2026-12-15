@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
 import {
   classifyUnifiedDiff,
+  isTestFilePath,
   ownedPathGuardGate,
   prohibitedDepsGate,
   stubAndFfiPolicyGate,
@@ -172,6 +173,26 @@ describe('classifyUnifiedDiff (fail-closed generic diff classifier)', () => {
 
     // Unrecognized / malformed non-empty diff
     expect(classifyUnifiedDiff('not a valid unified diff at all').overall).toBe('production-or-unknown');
+  });
+
+  it('exports isTestFilePath covering generic language test conventions and excluding production/null paths', () => {
+    expect(isTestFilePath('crates/core/tests/integration.rs')).toBe(true);
+    expect(isTestFilePath('./test/unit.ts')).toBe(true);
+    expect(isTestFilePath('src/__tests__/helper.ts')).toBe(true);
+    expect(isTestFilePath('spec/model_spec.rb')).toBe(true);
+    expect(isTestFilePath('src/foo_test.go')).toBe(true);
+    expect(isTestFilePath('crates/core/src/foo_test.rs')).toBe(true);
+    expect(isTestFilePath('src/foo.test.ts')).toBe(true);
+    expect(isTestFilePath('src/foo.spec.js')).toBe(true);
+    expect(isTestFilePath('pkg/test_parser.py')).toBe(true);
+    expect(isTestFilePath('src/ParserTest.java')).toBe(true);
+    expect(isTestFilePath('src/ParserTests.cs')).toBe(true);
+    expect(isTestFilePath('crates\\core\\src\\bar_test.rs')).toBe(true);
+
+    expect(isTestFilePath('crates/core/src/engine.rs')).toBe(false);
+    expect(isTestFilePath('/dev/null')).toBe(false);
+    expect(isTestFilePath('dev/null')).toBe(false);
+    expect(isTestFilePath('')).toBe(false);
   });
 });
 

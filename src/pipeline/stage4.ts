@@ -26,6 +26,7 @@ import {
   buildDiagnosticPack,
   explainAssuranceLevel,
   findMatchingObligationWaiver,
+  isTestFilePath,
   validateSynthesizedOracle,
   type BoundGateStep,
 } from '../verification/index.js';
@@ -34,7 +35,6 @@ import {
   countChangedProductionLines,
   createStage4CrossUnitAuditState,
   formatDiffAuditFindingsSection,
-  isTestFilePath,
   runShardedCrossUnitAudit,
   runStage4DiffAudit,
   type Stage4CrossUnitAuditState,
@@ -862,7 +862,6 @@ async function runStage4ConvergenceLoop(
         }
 
         const diffAuditFindingsForRound = pendingDiffAuditFindings;
-        pendingDiffAuditFindings = [];
 
         const canRunParallelWave =
           !forceSerialNextRound
@@ -1112,42 +1111,44 @@ async function runStage4ConvergenceLoop(
           );
         }
 
-        const diffAuditMinLines = ctx.spec.verification.stage4DiffAuditMinLines;
-        if (
-          includeCrossUnitAudit
-          && !isAuditOnlyFailure
-          && diffAuditMinLines > 0
-          && activeTree !== roundStartTree
-        ) {
-          const roundDiffs = await ctx.gitRepo.diffTrees(roundStartTree, activeTree);
-          const productionCandidatePaths = roundDiffs
-            .map((d) => d.path)
-            .filter((p) => !isTestFilePath(p));
-          if (productionCandidatePaths.length > 0) {
-            const fullPatch = await ctx.gitRepo.diffTreesPatch(
-              roundStartTree,
-              activeTree,
-              productionCandidatePaths,
-              512_000,
-            );
-            const diffStats = countChangedProductionLines(fullPatch, roundDiffs);
-            if (diffStats.changedProductionLines >= diffAuditMinLines) {
-              const diffAuditRes = await runStage4DiffAudit({
-                ctx,
-                commitOid: activeCommit,
-                treeOid: activeTree,
-                scopeLabel,
-                round: globalRound,
-                changedProductionFiles: diffStats.changedProductionFiles,
-                changedProductionLines: diffStats.changedProductionLines,
-                patch: fullPatch,
-                ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-              });
-              if (diffAuditRes.gateResult) {
-                recordStage4Gates(ctx, generation, scopeLabel, [diffAuditRes.gateResult]);
+        if (activeTree !== roundStartTree) {
+          pendingDiffAuditFindings = [];
+          const diffAuditMinLines = ctx.spec.verification.stage4DiffAuditMinLines;
+          if (
+            includeCrossUnitAudit
+            && !isAuditOnlyFailure
+            && diffAuditMinLines > 0
+          ) {
+            const roundDiffs = await ctx.gitRepo.diffTrees(roundStartTree, activeTree);
+            const productionCandidatePaths = roundDiffs
+              .map((d) => d.path)
+              .filter((p) => !isTestFilePath(p));
+            if (productionCandidatePaths.length > 0) {
+              const fullPatch = await ctx.gitRepo.diffTreesPatch(
+                roundStartTree,
+                activeTree,
+                productionCandidatePaths,
+                512_000,
+              );
+              const diffStats = countChangedProductionLines(fullPatch, roundDiffs);
+              if (diffStats.changedProductionLines >= diffAuditMinLines) {
+                const diffAuditRes = await runStage4DiffAudit({
+                  ctx,
+                  commitOid: activeCommit,
+                  treeOid: activeTree,
+                  scopeLabel,
+                  round: globalRound,
+                  changedProductionFiles: diffStats.changedProductionFiles,
+                  changedProductionLines: diffStats.changedProductionLines,
+                  patch: fullPatch,
+                  ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
+                });
+                if (diffAuditRes.gateResult) {
+                  recordStage4Gates(ctx, generation, scopeLabel, [diffAuditRes.gateResult]);
+                }
+                await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+                pendingDiffAuditFindings = diffAuditRes.blockingFindings;
               }
-              await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-              pendingDiffAuditFindings = diffAuditRes.blockingFindings;
             }
           }
         }

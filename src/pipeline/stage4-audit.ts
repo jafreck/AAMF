@@ -27,6 +27,7 @@ import {
   extractChangedDiffInfo,
   filterCausalReauditFindings,
   findMatchingObligationWaiver,
+  isTestFilePath,
   type ChangedDiffInfo,
 } from '../verification/index.js';
 import {
@@ -44,9 +45,18 @@ const MAX_TOTAL_SOURCE_FILES = 40;
 const MAX_BOUNDARY_CONTRACTS = 10;
 const MAX_DIFF_AUDIT_FILES_LISTED = 40;
 const MAX_DIFF_AUDIT_PATCH_CHARS = 16_000;
-const TEST_FILE_PATH_RE = /(?:^|\/)(?:tests|__tests__)\/|(?:_test|\.test|\.spec)\.[^/]+$/i;
-const DIFF_GIT_HEADER_RE = /^diff --git a\/(.+?) b\/(.+)$/;
-const DIFF_HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+const DIFF_HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const GIT_C_ESCAPES: Readonly<Record<string, number>> = {
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  '\\': 0x5c,
+};
 const LEAF_EXCLUSION_RULE =
   '- Do NOT re-litigate internal algorithms of already-certified leaf units unless a public boundary export, ABI contract, interface implementation, or cross-unit seam is broken.';
 const RETRYABLE_ERROR_KINDS = new Set([
@@ -1052,12 +1062,148 @@ export function buildStage4SourceContextSection(
   return lines.join('\n');
 }
 
-/**
- * Generic language-agnostic test-file path predicate used to avoid triggering
- * incremental production diff audits on pure test additions.
- */
-export function isTestFilePath(filePath: string): boolean {
-  return TEST_FILE_PATH_RE.test(normalizeRelPath(filePath));
+function decodeGitCQuotedString(quoted: string): string {
+  const inner = quoted.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '\\' && i + 1 < inner.length) {
+      const oct = /^[0-7]{3}/.exec(inner.slice(i + 1));
+      if (oct) {
+        bytes.push(Number.parseInt(oct[0], 8) & 0xff);
+        i += 3;
+        continue;
+      }
+      const next = inner[i + 1]!;
+      const mapped = GIT_C_ESCAPES[next];
+      if (mapped !== undefined) {
+        bytes.push(mapped);
+      } else {
+        for (const b of Buffer.from(next, 'utf8')) bytes.push(b);
+      }
+      i += 1;
+      continue;
+    }
+    const code = inner.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < inner.length) {
+      for (const b of Buffer.from(inner.slice(i, i + 2), 'utf8')) bytes.push(b);
+      i += 1;
+      continue;
+    }
+    for (const b of Buffer.from(inner[i]!, 'utf8')) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function parseGitHeaderPath(
+  raw: string,
+  prefix: 'a/' | 'b/',
+  stripTimestamp = false,
+): string | undefined {
+  let token = raw;
+  if (stripTimestamp) {
+    const tabIdx = token.indexOf('\t');
+    if (tabIdx >= 0) token = token.slice(0, tabIdx);
+  }
+  token = token.trim();
+  if (!token) return undefined;
+  const decoded =
+    token.length >= 2 && token.startsWith('"') && token.endsWith('"')
+      ? decodeGitCQuotedString(token)
+      : token;
+  if (decoded === '/dev/null' || decoded === 'dev/null') return undefined;
+  const unprefixed = decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded;
+  if (unprefixed === '/dev/null' || unprefixed === 'dev/null') return undefined;
+  const norm = normalizeRelPath(unprefixed);
+  if (!norm || norm === '/dev/null' || norm === 'dev/null') return undefined;
+  return norm;
+}
+
+function parseDiffGitHeader(
+  line: string,
+): { readonly oldPath?: string; readonly newPath?: string } | undefined {
+  if (!line.startsWith('diff --git ')) return undefined;
+  const rest = line.slice('diff --git '.length);
+  let tokA: string;
+  let tokB: string;
+
+  if (rest.startsWith('"')) {
+    let end = -1;
+    for (let i = 1; i < rest.length; i++) {
+      if (rest[i] === '\\') {
+        i += 1;
+        continue;
+      }
+      if (rest[i] === '"') {
+        end = i;
+        break;
+      }
+    }
+    if (end < 0 || rest[end + 1] !== ' ') return undefined;
+    tokA = rest.slice(0, end + 1);
+    tokB = rest.slice(end + 2);
+  } else if (rest.endsWith('"') && rest.includes(' "')) {
+    const sep = rest.indexOf(' "');
+    tokA = rest.slice(0, sep);
+    tokB = rest.slice(sep + 1);
+  } else {
+    let sep = -1;
+    if (rest.length % 2 === 1) {
+      const mid = (rest.length - 1) / 2;
+      if (
+        rest[mid] === ' '
+        && rest.startsWith('a/')
+        && rest.slice(mid + 1).startsWith('b/')
+        && rest.slice(2, mid) === rest.slice(mid + 3)
+      ) {
+        sep = mid;
+      }
+    }
+    if (sep < 0) {
+      sep = rest.endsWith(' /dev/null')
+        ? rest.length - ' /dev/null'.length
+        : rest.lastIndexOf(' b/');
+    }
+    if (sep < 0) return undefined;
+    tokA = rest.slice(0, sep);
+    tokB = rest.slice(sep + 1);
+  }
+
+  const oldPath = parseGitHeaderPath(tokA, 'a/');
+  const newPath = parseGitHeaderPath(tokB, 'b/');
+  return {
+    ...(oldPath ? { oldPath } : {}),
+    ...(newPath ? { newPath } : {}),
+  };
+}
+
+function stripTestFileDiffSections(patch: string): string {
+  if (!patch.includes('diff --git ')) return patch;
+  const kept: string[] = [];
+  let skipping = false;
+  for (const line of patch.split(/\r?\n/)) {
+    const header = parseDiffGitHeader(line);
+    if (header) {
+      const filePath = header.newPath ?? header.oldPath;
+      skipping = filePath !== undefined && isTestFilePath(filePath);
+    }
+    if (!skipping) {
+      kept.push(line);
+    }
+  }
+  return kept.join('\n');
+}
+
+function truncateDiffPatch(patch: string, maxChars: number): string {
+  const productionPatch = stripTestFileDiffSections(patch);
+  if (productionPatch.length <= maxChars) return productionPatch;
+  let cut = maxChars;
+  if (cut > 0) {
+    const lastCode = productionPatch.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return `${productionPatch.slice(0, cut)}\n... [truncated ${productionPatch.length - cut} chars]`;
 }
 
 /**
@@ -1080,54 +1226,76 @@ export function countChangedProductionLines(
   let currentFile: string | undefined;
   let currentIsProduction = false;
   let inHunk = false;
+  let remainingOld = 0;
+  let remainingNew = 0;
 
   for (const line of patch.split(/\r?\n/)) {
-    const diffMatch = DIFF_GIT_HEADER_RE.exec(line);
-    if (diffMatch?.[2]) {
+    const diffHeader = parseDiffGitHeader(line);
+    if (diffHeader) {
       inHunk = false;
-      currentFile = normalizeRelPath(diffMatch[2]);
-      currentIsProduction = Boolean(currentFile) && !isTestFilePath(currentFile);
+      remainingOld = 0;
+      remainingNew = 0;
+      currentFile = diffHeader.newPath ?? diffHeader.oldPath;
+      currentIsProduction = currentFile !== undefined && !isTestFilePath(currentFile);
       continue;
     }
 
-    if (
-      line.startsWith('--- ')
-      && (!inHunk || line.startsWith('--- a/') || line === '--- /dev/null')
-    ) {
-      inHunk = false;
-      const raw = line.slice(4).trim();
-      if (raw !== '/dev/null') {
-        currentFile = normalizeRelPath(raw.replace(/^a\//, ''));
-        currentIsProduction = Boolean(currentFile) && !isTestFilePath(currentFile);
+    const hunkMatch = DIFF_HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      remainingOld = hunkMatch[2] !== undefined ? Number.parseInt(hunkMatch[2], 10) : 1;
+      remainingNew = hunkMatch[4] !== undefined ? Number.parseInt(hunkMatch[4], 10) : 1;
+      inHunk = remainingOld > 0 || remainingNew > 0;
+      continue;
+    }
+
+    if (!inHunk) {
+      if (line.startsWith('--- ')) {
+        const parsed = parseGitHeaderPath(line.slice(4), 'a/', true);
+        if (parsed) {
+          currentFile = parsed;
+          currentIsProduction = !isTestFilePath(parsed);
+        }
+        continue;
+      }
+      if (line.startsWith('+++ ')) {
+        const parsed = parseGitHeaderPath(line.slice(4), 'b/', true);
+        if (parsed) {
+          currentFile = parsed;
+          currentIsProduction = !isTestFilePath(parsed);
+        }
+        continue;
       }
       continue;
     }
 
-    if (
-      line.startsWith('+++ ')
-      && (!inHunk || line.startsWith('+++ b/') || line === '+++ /dev/null')
-    ) {
-      inHunk = false;
-      const raw = line.slice(4).trim();
-      if (raw !== '/dev/null') {
-        currentFile = normalizeRelPath(raw.replace(/^b\//, ''));
-        currentIsProduction = Boolean(currentFile) && !isTestFilePath(currentFile);
+    if (line.startsWith('\\')) {
+      continue;
+    }
+
+    if (line.startsWith(' ') || line === '') {
+      if (remainingOld > 0) remainingOld -= 1;
+      if (remainingNew > 0) remainingNew -= 1;
+      if (remainingOld === 0 && remainingNew === 0) inHunk = false;
+      continue;
+    }
+
+    if (line.startsWith('-')) {
+      if (remainingOld > 0) remainingOld -= 1;
+      if (currentFile && currentIsProduction) {
+        changedProductionLines += 1;
+        productionFiles.add(currentFile);
       }
+      if (remainingOld === 0 && remainingNew === 0) inHunk = false;
       continue;
     }
 
-    if (DIFF_HUNK_HEADER_RE.test(line)) {
-      inHunk = true;
-      continue;
-    }
-
-    if (!inHunk && (line.startsWith('+++') || line.startsWith('---'))) {
-      continue;
-    }
-
-    if ((line.startsWith('+') || line.startsWith('-')) && currentFile && currentIsProduction) {
-      changedProductionLines += 1;
-      productionFiles.add(currentFile);
+    if (line.startsWith('+')) {
+      if (remainingNew > 0) remainingNew -= 1;
+      if (currentFile && currentIsProduction) {
+        changedProductionLines += 1;
+        productionFiles.add(currentFile);
+      }
+      if (remainingOld === 0 && remainingNew === 0) inHunk = false;
     }
   }
 
@@ -1206,10 +1374,7 @@ export async function runStage4DiffAudit(
       try {
         const listedFiles = changedProductionFiles.slice(0, MAX_DIFF_AUDIT_FILES_LISTED);
         const omittedFiles = changedProductionFiles.length - listedFiles.length;
-        const boundedPatch =
-          patch.length > MAX_DIFF_AUDIT_PATCH_CHARS
-            ? `${patch.slice(0, MAX_DIFF_AUDIT_PATCH_CHARS)}\n... [truncated ${patch.length - MAX_DIFF_AUDIT_PATCH_CHARS} chars]`
-            : patch;
+        const boundedPatch = truncateDiffPatch(patch, MAX_DIFF_AUDIT_PATCH_CHARS);
 
         const extraSections: Record<string, string> = {
           'Diff-Scoped Stage 4 Audit Scope': [

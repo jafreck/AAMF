@@ -1935,6 +1935,55 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     ]);
   });
 
+  it('countChangedProductionLines handles C-quoted Git paths, b/dev/null fallbacks, timestamps, and in-hunk --- a/ +++ b/ lines', () => {
+    const patch = [
+      // 1. C-quoted UTF-8 octal path + escaped quotes + timestamp on ---/+++
+      'diff --git "a/crates/caf\\303\\251/src/\\"lib\\".rs" "b/crates/caf\\303\\251/src/\\"lib\\".rs"',
+      '--- "a/crates/caf\\303\\251/src/\\"lib\\".rs"\t2026-12-15 00:00:00 +0000',
+      '+++ "b/crates/caf\\303\\251/src/\\"lib\\".rs"\t2026-12-15 00:00:01 +0000',
+      '@@ -1,2 +1,3 @@',
+      ' fn keep() {}',
+      '--- a/tests/fake_removed.rs',
+      '+++ b/tests/fake_added.rs',
+      '+fn still_in_quoted_prod_file() {}',
+      // 2. C-quoted test path must be excluded
+      'diff --git "a/crates/caf\\303\\251/tests/it.rs" "b/crates/caf\\303\\251/tests/it.rs"',
+      '--- "a/crates/caf\\303\\251/tests/it.rs"',
+      '+++ "b/crates/caf\\303\\251/tests/it.rs"',
+      '@@ -0,0 +1,2 @@',
+      '+++ b/crates/core/src/should_not_switch_to_prod.rs',
+      '+fn test_only_line() {}',
+      // 3. Deleted production file using b/dev/null (no ---/+++ headers) falls back to a/ path
+      'diff --git a/crates/core/src/gone.rs b/dev/null',
+      '@@ -1,2 +0,0 @@',
+      '-pub fn gone_a() {}',
+      '-pub fn gone_b() {}',
+      // 4. Plain unified diff (no diff --git) transitioning cleanly after hunk ends
+      '--- a/crates/core/src/plain_a.rs\t2026-12-15 00:00:00 +0000',
+      '+++ b/crates/core/src/plain_a.rs\t2026-12-15 00:00:01 +0000',
+      '@@ -1 +1,2 @@',
+      '--- a/should_stay_in_plain_a.rs',
+      '+++ b/tests/should_stay_in_plain_a.rs',
+      '+fn plain_a_added() {}',
+      '--- a/crates/core/src/plain_b_test.rs',
+      '+++ b/crates/core/src/plain_b_test.rs',
+      '@@ -0,0 +1 @@',
+      '+fn ignored_test_suffix() {}',
+    ].join('\n');
+
+    const res = countChangedProductionLines(patch);
+    // Quoted prod file: 3 changed lines (--- a/..., +++ b/..., +fn still_in_quoted_prod_file)
+    // Quoted test file: 0 (in-hunk +++ b/crates/core/... NOT misparsed as file header!)
+    // b/dev/null deleted prod file: 2 changed lines
+    // plain_a.rs: 3 changed lines; then hunk ends so plain_b_test.rs IS parsed as header and excluded (0 lines)!
+    expect(res.changedProductionLines).toBe(8);
+    expect(res.changedProductionFiles).toEqual([
+      'crates/café/src/"lib".rs',
+      'crates/core/src/gone.rs',
+      'crates/core/src/plain_a.rs',
+    ]);
+  });
+
   it('runStage4DiffAudit filters waivers & minor findings, includes Upstream Source Context, tolerates transient failures, and respects cancellation', async () => {
     const spec = makeMinimalSpec({
       waivers: [
@@ -2050,6 +2099,62 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
         patch: '+fn x() {}\n',
       }),
     ).rejects.toThrow(/cancelled/i);
+
+    // 4. Strips test-file diff --git sections before truncation and avoids splitting UTF-16 surrogate pairs
+    const hugeTestSection = [
+      'diff --git a/crates/core/tests/huge_test.rs b/crates/core/tests/huge_test.rs',
+      '--- a/crates/core/tests/huge_test.rs',
+      '+++ b/crates/core/tests/huge_test.rs',
+      '@@ -0,0 +1,1 @@',
+      `+${'T'.repeat(20_000)}`,
+    ].join('\n');
+    const prodHeader = [
+      'diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs',
+      '--- a/crates/core/src/lib.rs',
+      '+++ b/crates/core/src/lib.rs',
+      '@@ -0,0 +1,1 @@',
+      '+// PROD_SENTINEL ',
+    ].join('\n');
+    // Place UTF-16 surrogate pair '🚀' (2 code units) so its high surrogate lands exactly at index 15_999 (the 16_000 boundary!)
+    const padLen = 15_999 - prodHeader.length;
+    const mixedPatch = `${hugeTestSection}\n${prodHeader}${'p'.repeat(padLen)}🚀TRAILING_AFTER_EMOJI`;
+
+    await runStage4DiffAudit({
+      ctx: makeCtx(async () => ({
+        ok: true,
+        output: {
+          status: 'completed',
+          summary: 'clean',
+          passed: true,
+          coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['run'] },
+          findings: [],
+        },
+      })),
+      commitOid: 'a'.repeat(40),
+      treeOid: 'b'.repeat(40),
+      scopeLabel: 'verified',
+      round: 4,
+      changedProductionFiles: ['crates/core/src/lib.rs'],
+      changedProductionLines: 300,
+      patch: mixedPatch,
+    });
+
+    const scopeText = capturedSections?.['Diff-Scoped Stage 4 Audit Scope'] ?? '';
+    expect(scopeText).not.toContain('huge_test.rs');
+    expect(scopeText).toContain('PROD_SENTINEL');
+    expect(scopeText).toContain('... [truncated ');
+    // Extract the diff fence content and verify no lone high surrogate exists anywhere
+    const fenceMatch = /```diff\n([\s\S]*?)\n```/.exec(scopeText);
+    expect(fenceMatch?.[1]).toBeDefined();
+    const diffBody = fenceMatch![1]!;
+    for (let i = 0; i < diffBody.length; i++) {
+      const code = diffBody.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = diffBody.charCodeAt(i + 1);
+        expect(next).toBeGreaterThanOrEqual(0xdc00);
+        expect(next).toBeLessThanOrEqual(0xdfff);
+      }
+    }
   });
 
   it('triggers Stage 4 diff-scoped audit only above stage4DiffAuditMinLines, grounds serial resolvers with Upstream Source Context, forwards blocking findings once, and tolerates transient diff-audit errors', async () => {
@@ -2414,5 +2519,164 @@ describe('Stage 4 sharded cross-unit audit & staged causal freeze', () => {
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(diffAuditCalls).toBe(0);
+  });
+
+  it('retains pendingDiffAuditFindings across a zero-edit round and clears them only after edits are promoted', async () => {
+    const root = await makeTempDir('stage4-diff-audit-zero-edit-retention');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x + 1; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'stage4-diff-audit-zero-edit',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+      },
+      oracle: { verifyCommand: 'verify-oracle' },
+      verification: {
+        auditMode: 'risk-gated',
+        sampleRate: 0,
+        maxStage4Rounds: 6,
+        stage4ParallelWidth: 1,
+        stage4DiffAuditMinLines: 15,
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+
+    const units: CompilationUnitSpec[] = [
+      { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
+    ];
+
+    const resolverPrompts: string[] = [];
+    let diffAuditCalls = 0;
+
+    const sandbox = createMockSandbox(
+      async (req) => {
+        if (req.role === 'architect') {
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Arch',
+              outputFiles: [],
+              units,
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+            },
+          };
+        }
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { 0 }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Impl u1',
+              taskId: req.taskId!,
+              implementedFiles: ['crates/u1/src/impl_u1.rs'],
+              testFiles: ['crates/u1/src/impl_u1.rs'],
+              dischargedPlaceholders: [],
+            },
+          };
+        }
+        if (req.role === 'auditor') {
+          if (req.prompt.includes('Diff-Scoped Stage 4 Audit Scope')) {
+            diffAuditCalls += 1;
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Diff audit flagged defect',
+                passed: false,
+                coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+                findings: [
+                  {
+                    id: 'diff-survive-zero-edit',
+                    severity: 'critical',
+                    category: 'parity',
+                    filePath: 'crates/u1/src/impl_u1.rs',
+                    line: 3,
+                    message: 'Must survive zero-edit round',
+                  },
+                ],
+              },
+            };
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Audit ok',
+              passed: true,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+            },
+          };
+        }
+        if (req.role === 'resolver') {
+          resolverPrompts.push(req.prompt);
+          const idx = resolverPrompts.length;
+          if (idx === 1) {
+            // Round 1: substantial production edit -> triggers diff audit producing `diff-survive-zero-edit`
+            const body = Array.from({ length: 20 }, (_, i) => `pub fn h_${i}() -> i32 { ${i} }`).join('\n');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// R1\n${body}\npub fn run_u1() -> i32 { 1 }\n`);
+          } else if (idx === 2) {
+            // Round 2: ZERO edits -> pendingDiffAuditFindings MUST be retained for Round 3!
+          } else if (idx === 3) {
+            // Round 3: tiny production edit (< 15 lines) -> promotes edit & clears pendingDiffAuditFindings!
+            const existing = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', existing.replace('// R1', '// R3'));
+          } else {
+            // Round 4: tiny edit fixing oracle
+            const existing = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', existing.replace('// R3', '// ORACLE_PASS'));
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: `Resolver round ${idx}`,
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: idx === 2 ? [] : ['crates/u1/src/impl_u1.rs'],
+            },
+          };
+        }
+        return { json: { status: 'completed', summary: 'ok' } };
+      },
+      async (req) => {
+        if (req.command === 'verify-oracle') {
+          const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+          if (content.includes('ORACLE_PASS')) {
+            return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
+          }
+          const tag = content.includes('// R3') ? 'r3' : content.includes('// R1') ? 'r1' : 'r0';
+          return { exitCode: 1, stdout: '', stderr: `  [FAIL] crates/u1/src/impl_u1.rs: mismatch (${tag})\n`, durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      },
+    );
+
+    const runtime = new AamfRuntime(spec, {
+      runId: 'run-diff-audit-zero-edit',
+      sandbox,
+      backend: new MockBackendAdapter(),
+      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        { path: 'src/core.c', symbolName: 'core_fn' },
+      ]),
+    });
+
+    const res = await runtime.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(diffAuditCalls).toBe(1);
+    expect(resolverPrompts).toHaveLength(4);
+    // Round 2 receives finding from Round 1's diff audit, makes zero edits
+    expect(resolverPrompts[1]).toContain('Must survive zero-edit round');
+    // Round 3 STILL receives the finding because Round 2 promoted zero edits!
+    expect(resolverPrompts[2]).toContain('Must survive zero-edit round');
+    // Round 4 does NOT receive it because Round 3 promoted edits!
+    expect(resolverPrompts[3]).not.toContain('Must survive zero-edit round');
   });
 });

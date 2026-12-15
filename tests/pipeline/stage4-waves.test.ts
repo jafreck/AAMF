@@ -3544,15 +3544,28 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
                   id: 'diff-alpha',
                   severity: 'major',
                   category: 'parity',
-                  filePath: 'crates/alpha/src/impl_alpha.rs',
+                  filePath: './crates/alpha/src/impl_alpha.rs:12:4',
                   message: 'Alpha silent fallback introduced',
                 },
                 {
                   id: 'diff-beta',
                   severity: 'major',
                   category: 'parity',
-                  filePath: 'crates/beta/src/impl_beta.rs',
+                  filePath: 'crates\\beta\\src\\impl_beta.rs:7',
                   message: 'Beta silent fallback introduced',
+                },
+                {
+                  id: 'diff-unowned',
+                  severity: 'major',
+                  category: 'wiring',
+                  filePath: './Cargo.toml:3',
+                  message: 'Unowned workspace manifest finding',
+                },
+                {
+                  id: 'diff-no-path',
+                  severity: 'major',
+                  category: 'parity',
+                  message: 'Filepath-less cross-cutting finding',
                 },
               ],
             },
@@ -3658,12 +3671,26 @@ describe('Stage 4 warm verification, cold certification, and parallel convergenc
     expect(betaWorkerPrompts[0]).toContain('`src/beta.c`');
     expect(betaWorkerPrompts[0]).not.toContain('`src/alpha.c`');
 
-    // Round 2 wave workers receive ONLY their cluster's diff-audit finding (not sibling-owned findings!)
+    // Round 2 wave workers receive ONLY their cluster's diff-audit finding (not sibling-owned findings!),
+    // with :line(:col) & backslash normalization, and unowned / filePath-less findings go ONLY to worker 0!
     expect(alphaWorkerPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
     expect(alphaWorkerPrompts[1]).toContain('Alpha silent fallback introduced');
     expect(alphaWorkerPrompts[1]).not.toContain('Beta silent fallback introduced');
     expect(betaWorkerPrompts[1]).toContain('Diff-Scoped Audit Findings from Previous Round');
     expect(betaWorkerPrompts[1]).toContain('Beta silent fallback introduced');
     expect(betaWorkerPrompts[1]).not.toContain('Alpha silent fallback introduced');
+
+    const round2Worker0 = alphaWorkerPrompts[1]!.includes('You are worker 1/2')
+      ? alphaWorkerPrompts[1]!
+      : betaWorkerPrompts[1]!;
+    const round2Worker1 = alphaWorkerPrompts[1]!.includes('You are worker 2/2')
+      ? alphaWorkerPrompts[1]!
+      : betaWorkerPrompts[1]!;
+    expect(round2Worker0).toContain('You are worker 1/2');
+    expect(round2Worker1).toContain('You are worker 2/2');
+    expect(round2Worker0).toContain('Unowned workspace manifest finding');
+    expect(round2Worker0).toContain('Filepath-less cross-cutting finding');
+    expect(round2Worker1).not.toContain('Unowned workspace manifest finding');
+    expect(round2Worker1).not.toContain('Filepath-less cross-cutting finding');
   });
 });
