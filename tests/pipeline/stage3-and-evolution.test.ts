@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import { Logger } from '../../src/logging/logger.js';
 import {
+  PriorityWorkerPool,
   buildInitialObligations,
   extractSourceGraphSnapshot,
   type SourceIndexResult,
@@ -3379,8 +3380,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const events: string[] = [];
-    let unitLeasePath = '';
-    let unitLeaseCacheDir: string | undefined;
+    let stepAUnitLeasePath = '';
+    let spineEvoLeasePath = '';
+    let spineEvoLeaseCacheDir: string | undefined;
+    const leafLeasePaths: string[] = [];
     const origAcquire = Object.getOwnPropertyDescriptor(WorktreePool.prototype, 'acquire')!
       .value as WorktreePool['acquire'];
     const acquireSpy = vi.spyOn(WorktreePool.prototype, 'acquire').mockImplementation(async function (
@@ -3389,17 +3392,31 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       opts?: Parameters<WorktreePool['acquire']>[1],
     ) {
       const lease = await origAcquire.call(this, commitOid, opts);
-      if (opts?.leaseId?.startsWith('unit-wide-')) {
-        unitLeasePath = lease.path;
-        unitLeaseCacheDir = lease.cacheDir;
+      if (opts?.leaseId?.startsWith('unit-wide-spine-evo-')) {
+        spineEvoLeasePath = lease.path;
+        spineEvoLeaseCacheDir = lease.cacheDir;
         const origRelease = lease.release.bind(lease);
         return {
           ...lease,
           release: async () => {
-            events.push('unit-lease-release');
+            events.push('spine-evo-lease-release');
             return origRelease();
           },
         };
+      }
+      if (opts?.leaseId?.startsWith('unit-wide-')) {
+        stepAUnitLeasePath = lease.path;
+        const origRelease = lease.release.bind(lease);
+        return {
+          ...lease,
+          release: async () => {
+            events.push('step-a-unit-lease-release');
+            return origRelease();
+          },
+        };
+      }
+      if (opts?.leaseId?.startsWith('leaf-')) {
+        leafLeasePaths.push(lease.path);
       }
       return lease;
     });
@@ -3483,8 +3500,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 if (leaf1Calls === 1) {
                   activeReady += 1;
                   if (activeReady === 4) releaseActiveReady();
-                  await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
-                  await Promise.race([spineEvoEnteredPromise, new Promise((r) => setTimeout(r, 2000))]);
+                  await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 10000))]);
+                  await Promise.race([spineEvoEnteredPromise, new Promise((r) => setTimeout(r, 10000))]);
                 }
                 await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// ALWAYS_FAIL_LEAF1\npub fn fn_a() {}\n');
                 return {
@@ -3503,13 +3520,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 leaf2TaskId = req.taskId ?? '';
                 activeReady += 1;
                 if (activeReady === 4) releaseActiveReady();
-                await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
-                await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 2000))]);
+                await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 10000))]);
+                await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 10000))]);
                 await new Promise((r) => setTimeout(r, 30));
-                leaf2SawIntactLease =
-                  Boolean(unitLeasePath)
-                  && existsSync(unitLeasePath)
-                  && (unitLeaseCacheDir === undefined || existsSync(unitLeaseCacheDir));
+                leaf2SawIntactLease = existsSync(req.cwd);
                 await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// LEAF_B_SAVED\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
                 events.push('leaf2-returning-pass');
                 return {
@@ -3535,8 +3549,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 if (leaf4Calls === 1) {
                   activeReady += 1;
                   if (activeReady === 4) releaseActiveReady();
-                  await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
-                  await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 2000))]);
+                  await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 10000))]);
+                  await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 10000))]);
                 }
                 await writeTargetFile(req.cwd, 'crates/wide/src/d.rs', '// FAIL_LEAF4_ATTEMPT1\npub fn fn_d() {}\n');
                 events.push(`leaf4-attempt-${leaf4Calls}`);
@@ -3555,7 +3569,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               if (leaf5Calls === 1) {
                 activeReady += 1;
                 if (activeReady === 4) releaseActiveReady();
-                await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 2000))]);
+                await Promise.race([activeReadyPromise, new Promise((r) => setTimeout(r, 10000))]);
                 return {
                   status: 'needs-review',
                   summary: 'e requests local spine evolution',
@@ -3576,12 +3590,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             if (req.role === 'resolver') {
               // Inside evolveWideUnitSpine running on unit lease.path!
               releaseSpineEvoEntered();
-              await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await Promise.race([leaf1FailedPromise, new Promise((r) => setTimeout(r, 10000))]);
               await new Promise((r) => setTimeout(r, 30));
               spineEvoSawIntactLease =
                 existsSync(req.cwd)
-                && req.cwd === unitLeasePath
-                && (unitLeaseCacheDir === undefined || existsSync(unitLeaseCacheDir));
+                && req.cwd === spineEvoLeasePath
+                && (spineEvoLeaseCacheDir === undefined || existsSync(spineEvoLeaseCacheDir));
               await writeTargetFile(
                 req.cwd,
                 'crates/wide/src/spine.rs',
@@ -3659,13 +3673,18 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       ledger.close();
     }
 
-    // (e) unit lease.release() ran strictly AFTER all in-flight leaves settled (and cleaned up lease.path)
-    const releaseIdx = events.indexOf('unit-lease-release');
-    expect(releaseIdx).toBeGreaterThan(-1);
-    expect(events.indexOf('spine-evo-completed')).toBeLessThan(releaseIdx);
-    expect(events.indexOf('leaf2-returning-pass')).toBeLessThan(releaseIdx);
-    expect(events.indexOf('leaf4-attempt-1')).toBeLessThan(releaseIdx);
-    expect(existsSync(unitLeasePath)).toBe(false);
+    // (e) Step A unit lease was released BEFORE Step B ran, while spine-evo's short-lived lease
+    // stayed intact until spine-evo completed and all worktrees were cleaned up on drain.
+    const stepAReleaseIdx = events.indexOf('step-a-unit-lease-release');
+    const spineEvoReleaseIdx = events.indexOf('spine-evo-lease-release');
+    expect(stepAReleaseIdx).toBe(0);
+    expect(spineEvoReleaseIdx).toBeGreaterThan(-1);
+    expect(events.indexOf('spine-evo-completed')).toBeLessThan(spineEvoReleaseIdx);
+    expect(existsSync(stepAUnitLeasePath)).toBe(false);
+    expect(existsSync(spineEvoLeasePath)).toBe(false);
+    for (const lp of leafLeasePaths) {
+      expect(existsSync(lp)).toBe(false);
+    }
   });
 
   it('records wip-health gate results to RunLedger and logs diagnostic command excerpts in verifyAndRepairWipUnit, runBoundedUnitResolver, and Step B stale-epoch re-verification', async () => {
@@ -6430,5 +6449,1117 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     };
     expect(finalProgress.tasksRunning).toBe(0);
     expect(finalProgress.activeWorkers).toBe(0);
+  });
+
+  it('prevents wide-unit Step B leaves from starving higher-priority serialized stateful unit tasks and critical-path Unit Gate', async () => {
+    const root = await makeTempDir('stage3-cross-unit-priority');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    // `serial` (4 chained tasks) -> `downstream` (3 chained tasks, 500 LOC each)
+    // vs standalone `wide` (6 disjoint leaves, 600 LOC each).
+    // Even after `wide` queues all 6 Step B leaves in PriorityWorkerPool, every remaining
+    // `serial` task AND `serial`'s Unit Gate have higher criticalPathTail than `wide` leaves.
+    const files: Array<{ path: string; symbol: string; lines: number; calls?: readonly string[] }> = [];
+    const pad600 = '// pad\n'.repeat(600);
+    const pad500 = '// pad\n'.repeat(500);
+    const pad200 = '// pad\n'.repeat(200);
+
+    for (let i = 1; i <= 4; i++) {
+      const rel = `src/ser_${i}.c`;
+      await writeFile(join(sourceDir, rel), `${pad200}int ser_${i}_fn(int x) { return x; }\n`);
+      files.push({
+        path: rel,
+        symbol: `ser_${i}_fn`,
+        lines: 205,
+        ...(i > 1 ? { calls: [`ser_${i - 1}_fn`] } : {}),
+      });
+    }
+    for (let i = 1; i <= 3; i++) {
+      const rel = `src/ds_${i}.c`;
+      await writeFile(join(sourceDir, rel), `${pad500}int ds_${i}_fn(int x) { return x; }\n`);
+      files.push({
+        path: rel,
+        symbol: `ds_${i}_fn`,
+        lines: 505,
+        calls: i === 1 ? ['ser_4_fn'] : [`ds_${i - 1}_fn`],
+      });
+    }
+    for (let i = 1; i <= 6; i++) {
+      const rel = `src/wide_${i}.c`;
+      await writeFile(join(sourceDir, rel), `${pad600}int wide_${i}_fn(int x) { return x; }\n`);
+      files.push({ path: rel, symbol: `wide_${i}_fn`, lines: 605 });
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'cross-unit-priority',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 3000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const launchEvents: string[] = [];
+    let releaseFirstWideLeaf!: () => void;
+    const firstWideLeafEntered = new Promise<void>((r) => {
+      releaseFirstWideLeaf = r;
+    });
+    let wideLeavesStarted = 0;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-cross-unit-prio',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, files),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'serial -> downstream + wide',
+            outputFiles: [],
+            units: [
+              { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: [1, 2, 3, 4, 5, 6].map((i) => `src/wide_${i}.c`), dependsOn: [] },
+              { id: 'serial', name: 'Serial', targetPath: 'crates/serial', sourceFiles: [1, 2, 3, 4].map((i) => `src/ser_${i}.c`), dependsOn: [] },
+              { id: 'downstream', name: 'Downstream', targetPath: 'crates/downstream', sourceFiles: [1, 2, 3].map((i) => `src/ds_${i}.c`), dependsOn: ['serial'] },
+            ],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const uid = req.unitId!;
+          if (req.taskId === `spine:${uid}` || req.taskId === `integrate:${uid}`) {
+            launchEvents.push(`${uid}:${req.taskId}`);
+            const libRel = `crates/${uid}/src/lib.rs`;
+            await writeTargetFile(req.cwd, libRel, `pub fn ${uid}_root() -> i32 { 0 }\n#[test] fn t() {}\n`);
+            return implDone(req.taskId, [libRel], req.taskId);
+          }
+          const m = /src\/((?:ser|ds|wide)_\d+)\.c/.exec(req.prompt);
+          const stem = m?.[1] ?? 'item';
+          launchEvents.push(`${uid}:${stem}`);
+
+          // Hold `serial` task 1 until `wide` has entered Step B and queued all 6 leaves
+          if (stem === 'ser_1') {
+            await Promise.race([firstWideLeafEntered, new Promise((r) => setTimeout(r, 3000))]);
+          } else if (uid === 'wide') {
+            wideLeavesStarted += 1;
+            if (wideLeavesStarted === 1) {
+              // Give Step B loop a tick to enqueue all remaining leaves before releasing ser_1
+              await new Promise((r) => setTimeout(r, 25));
+              releaseFirstWideLeaf();
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          } else {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+
+          const outRel = `crates/${uid}/src/${stem}.rs`;
+          await writeTargetFile(req.cwd, outRel, `pub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+          return implDone(req.taskId ?? stem, [outRel], stem);
+        }
+        if (req.role === 'auditor') {
+          const uid = req.unitId ?? 'serial';
+          if (req.prompt.includes('Unit Gate Scope')) {
+            launchEvents.push(`${uid}:unit-gate-audit`);
+          }
+          const checkedFiles =
+            uid === 'wide'
+              ? ['crates/wide/src/lib.rs', ...[1, 2, 3, 4, 5, 6].map((i) => `crates/wide/src/wide_${i}.rs`)]
+              : uid === 'serial'
+                ? ['crates/serial/src/lib.rs', ...[1, 2, 3, 4].map((i) => `crates/serial/src/ser_${i}.rs`)]
+                : ['crates/downstream/src/lib.rs', ...[1, 2, 3].map((i) => `crates/downstream/src/ds_${i}.rs`)];
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles, checkedSymbols: [] },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(res.stage3?.certifiedUnits).toHaveLength(3);
+
+    // Every `serial` task and `serial`'s critical-path Unit Gate must start BEFORE `wide`'s tail queued leaves
+    const serialGateIdx = launchEvents.indexOf('serial:unit-gate-audit');
+    const wideLeafIndices = [1, 2, 3, 4, 5, 6].map((i) => launchEvents.indexOf(`wide:wide_${i}`));
+    const lastWideLeafIdx = Math.max(...wideLeafIndices);
+    expect(serialGateIdx).toBeGreaterThan(-1);
+    expect(launchEvents.indexOf('serial:ser_4')).toBeLessThan(lastWideLeafIdx);
+    expect(serialGateIdx).toBeLessThan(lastWideLeafIdx);
+  });
+
+  it('launches intra-unit Step B chain head ahead of alphabetically-earlier isolated leaves', async () => {
+    const root = await makeTempDir('stage3-stepb-intra-priority');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    const pad = '// pad\n'.repeat(400);
+    const files = [
+      { path: 'src/a_iso.c', symbol: 'a_iso_fn', lines: 405 },
+      { path: 'src/b_iso.c', symbol: 'b_iso_fn', lines: 405 },
+      { path: 'src/c_iso.c', symbol: 'c_iso_fn', lines: 405 },
+      { path: 'src/z_head.c', symbol: 'z_head_fn', lines: 405 },
+      { path: 'src/z_mid.c', symbol: 'z_mid_fn', lines: 405, calls: ['z_head_fn'] },
+      { path: 'src/z_tail.c', symbol: 'z_tail_fn', lines: 405, calls: ['z_mid_fn'] },
+    ];
+    for (const f of files) {
+      await writeFile(join(sourceDir, f.path), `${pad}int ${f.symbol}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'stepb-intra-prio',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 2000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    const stepBOrder: string[] = [];
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-stepb-intra-prio',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, files),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: '1 wide unit with chain + isolated leaves',
+            outputFiles: [],
+            units: [
+              { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: files.map((f) => f.path), dependsOn: [] },
+            ],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          if (req.taskId === 'spine:wide' || req.taskId === 'integrate:wide') {
+            const libRel = 'crates/wide/src/lib.rs';
+            await writeTargetFile(req.cwd, libRel, 'pub fn root() -> i32 { 0 }\n#[test] fn t() {}\n');
+            return implDone(req.taskId, [libRel], req.taskId);
+          }
+          const m = /src\/([a-z]+_[a-z]+)\.c/.exec(req.prompt);
+          const stem = m?.[1] ?? 'leaf';
+          stepBOrder.push(stem);
+          const outRel = `crates/wide/src/${stem}.rs`;
+          await writeTargetFile(req.cwd, outRel, `pub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+          return implDone(req.taskId ?? stem, [outRel], stem);
+        }
+        if (req.role === 'auditor') {
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: {
+              checkedFiles: [
+                'crates/wide/src/lib.rs',
+                'crates/wide/src/a_iso.rs',
+                'crates/wide/src/b_iso.rs',
+                'crates/wide/src/c_iso.rs',
+                'crates/wide/src/z_head.rs',
+                'crates/wide/src/z_mid.rs',
+                'crates/wide/src/z_tail.rs',
+              ],
+              checkedSymbols: [],
+            },
+            findings: [],
+          };
+        }
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+    });
+
+    const res = await rt.run({ until: 'unit:wide' });
+    expect(res.status).toBe('completed');
+    // At concurrency=1, the multi-step critical chain prefixes (z_head -> z_mid) win the slot
+    // strictly ahead of alphabetically-earlier isolated leaves (a_iso, b_iso, c_iso), after which
+    // all remaining equal-weight 1-step terminal leaves tie-break deterministically by workId ASC.
+    expect(stepBOrder.slice(0, 2)).toEqual(['z_head', 'z_mid']);
+    expect(stepBOrder.slice(2)).toEqual(['a_iso', 'b_iso', 'c_iso', 'z_tail']);
+  });
+
+  it('acquires unit worktrees lazily only upon winning a worker slot and releases wide-unit worktree during Step B', async () => {
+    const root = await makeTempDir('stage3-worktree-lifecycle');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    // `hub` (1 task) -> `queued` (1 task, lower priority than wide leaves if small),
+    // alongside `wide` (Step A + 4 leaves).
+    // At concurrency=2: `wide` finishes Step A, releases its unit lease BEFORE Step B,
+    // occupies both slots with 2 Step B leaves while `hub` finishes and unlocks `queued`.
+    // While both `wide` leaves run, `queued` waits in PriorityWorkerPool with ZERO worktrees acquired,
+    // and total live worktrees during Step B stays <= concurrency (2).
+    const pad = '// pad\n'.repeat(600);
+    const files = [
+      { path: 'src/hub.c', symbol: 'hub_fn', lines: 50 },
+      { path: 'src/queued.c', symbol: 'queued_fn', lines: 50, calls: ['hub_fn'] },
+      { path: 'src/w1.c', symbol: 'w1_fn', lines: 605 },
+      { path: 'src/w2.c', symbol: 'w2_fn', lines: 605 },
+      { path: 'src/w3.c', symbol: 'w3_fn', lines: 605 },
+      { path: 'src/w4.c', symbol: 'w4_fn', lines: 605 },
+    ];
+    for (const f of files) {
+      await writeFile(join(sourceDir, f.path), `${f.lines > 100 ? pad : ''}int ${f.symbol}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'worktree-lifecycle',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 2000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    let activeWorktrees = 0;
+    let activeWideWorktrees = 0;
+    let peakWideStepBWorktrees = 0;
+    let inStepB = false;
+    let stepALeaseReleasedBeforeFirstLeaf = false;
+    let stepALeaseReleased = false;
+    let firstLeafSeen = false;
+    let queuedAcquiredWhileTwoLeavesActive = false;
+    let activeStepBLeaves = 0;
+
+    const origAcquire = Object.getOwnPropertyDescriptor(WorktreePool.prototype, 'acquire')!
+      .value as WorktreePool['acquire'];
+    const acquireSpy = vi.spyOn(WorktreePool.prototype, 'acquire').mockImplementation(async function (
+      this: WorktreePool,
+      commitOid: string,
+      opts?: Parameters<WorktreePool['acquire']>[1],
+    ) {
+      const lease = await origAcquire.call(this, commitOid, opts);
+      const id = opts?.leaseId ?? '';
+      const isWideLease = id.startsWith('unit-wide-') || id.startsWith('leaf-');
+      activeWorktrees += 1;
+      if (isWideLease) activeWideWorktrees += 1;
+      if (id.startsWith('leaf-')) {
+        if (!firstLeafSeen) {
+          firstLeafSeen = true;
+          stepALeaseReleasedBeforeFirstLeaf = stepALeaseReleased;
+        }
+        inStepB = true;
+        activeStepBLeaves += 1;
+      }
+      if (id.startsWith('unit-queued-') && activeStepBLeaves >= 2) {
+        queuedAcquiredWhileTwoLeavesActive = true;
+      }
+      if (inStepB && activeStepBLeaves > 0) {
+        peakWideStepBWorktrees = Math.max(peakWideStepBWorktrees, activeWideWorktrees);
+      }
+      const origRelease = lease.release.bind(lease);
+      return {
+        ...lease,
+        release: async () => {
+          activeWorktrees -= 1;
+          if (isWideLease) activeWideWorktrees -= 1;
+          if (id.startsWith('unit-wide-') && !firstLeafSeen) {
+            stepALeaseReleased = true;
+          }
+          if (id.startsWith('leaf-')) {
+            activeStepBLeaves -= 1;
+          }
+          return origRelease();
+        },
+      };
+    });
+
+    try {
+      const rt = new AamfRuntime(spec, {
+        runId: 'run-worktree-lifecycle',
+        backend: new MockAdapter(),
+        sourceIndexService: createFakeSourceIndex(sourceDir, files),
+        sandbox: createMockSandbox(async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'hub -> queued + wide',
+              outputFiles: [],
+              units: [
+                { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/w1.c', 'src/w2.c', 'src/w3.c', 'src/w4.c'], dependsOn: [] },
+                { id: 'hub', name: 'Hub', targetPath: 'crates/hub', sourceFiles: ['src/hub.c'], dependsOn: [] },
+                { id: 'queued', name: 'Queued', targetPath: 'crates/queued', sourceFiles: ['src/queued.c'], dependsOn: ['hub'] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const uid = req.unitId!;
+            if (req.taskId === `spine:${uid}` || req.taskId === `integrate:${uid}`) {
+              const libRel = `crates/${uid}/src/lib.rs`;
+              await writeTargetFile(req.cwd, libRel, `pub fn ${uid}_root() -> i32 { 0 }\n#[test] fn t() {}\n`);
+              return implDone(req.taskId, [libRel], req.taskId);
+            }
+            if (uid === 'wide') {
+              await new Promise((r) => setTimeout(r, 35));
+            }
+            const m = /src\/(\w+)\.c/.exec(req.prompt);
+            const stem = m?.[1] ?? uid;
+            const outRel = `crates/${uid}/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, outRel, `pub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+            return implDone(req.taskId ?? stem, [outRel], stem);
+          }
+          if (req.role === 'auditor') {
+            const uid = req.unitId ?? 'wide';
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        }),
+      });
+
+      const res = await rt.run({ until: 'verified' });
+      expect(res.status).toBe('completed');
+      expect(stepALeaseReleasedBeforeFirstLeaf).toBe(true);
+      expect(peakWideStepBWorktrees).toBeLessThanOrEqual(2);
+      expect(queuedAcquiredWhileTwoLeavesActive).toBe(false);
+      expect(activeWorktrees).toBe(0);
+    } finally {
+      acquireSpy.mockRestore();
+    }
+  });
+
+  it('does not deadlock at concurrency=1 when a Step B leaf triggers evolveLocalSpine and rebaseUnitStepB repair', async () => {
+    const root = await makeTempDir('stage3-concurrency1-no-deadlock');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    const pad = '// pad\n'.repeat(400);
+    const files = [
+      { path: 'src/core.c', symbol: 'core_fn', lines: 50 },
+      { path: 'src/w1.c', symbol: 'w1_fn', lines: 405, calls: ['core_fn'] },
+      { path: 'src/w2.c', symbol: 'w2_fn', lines: 405, calls: ['core_fn'] },
+      { path: 'src/w3.c', symbol: 'w3_fn', lines: 405, calls: ['core_fn'] },
+    ];
+    for (const f of files) {
+      await writeFile(join(sourceDir, f.path), `${f.lines > 100 ? pad : ''}int ${f.symbol}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'c1-no-deadlock',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    let w1Calls = 0;
+    let w2Calls = 0;
+    let spineEvoResolved = false;
+    let rebaseRepairResolved = false;
+    let failNextWipHealthOnce = false;
+
+    const rt = new AamfRuntime(spec, {
+      runId: 'run-c1-no-deadlock',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, files),
+      sandbox: createMockSandbox(
+        async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'core -> wide',
+              outputFiles: [],
+              units: [
+                { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+                { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/w1.c', 'src/w2.c', 'src/w3.c'], dependsOn: ['core'] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const uid = req.unitId!;
+            if (req.taskId === 'spine:wide') {
+              await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod spine;\n');
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
+              return implDone('spine:wide', ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'], 'spine');
+            }
+            if (req.taskId === 'integrate:wide') {
+              await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod spine;\npub mod w1;\npub mod w2;\npub mod w3;\n#[test] fn t() {}\n');
+              return implDone('integrate:wide', ['crates/wide/src/lib.rs'], 'integrate');
+            }
+            if (uid === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+              return implDone(req.taskId ?? 'core', ['crates/core/src/core.rs'], 'core');
+            }
+            if (req.prompt.includes('src/w1.c')) {
+              w1Calls += 1;
+              if (w1Calls === 1) {
+                // Triggers evolveLocalSpine -> runBoundedUnitResolver INSIDE concurrency=1 slot
+                return {
+                  status: 'needs-review',
+                  summary: 'request local spine helper',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: {
+                    targetUnit: 'wide',
+                    kind: 'additive',
+                    reason: 'need shared spine helper',
+                    proposedApi: 'pub(crate) fn spine_helper() -> i32',
+                  },
+                };
+              }
+              await writeTargetFile(req.cwd, 'crates/wide/src/w1.rs', 'pub fn w1_fn(x: i32) -> i32 { x }\n#[test] fn t_w1() {}\n');
+              return implDone(req.taskId ?? 'w1', ['crates/wide/src/w1.rs'], 'w1');
+            }
+            if (req.prompt.includes('src/w2.c')) {
+              w2Calls += 1;
+              if (w2Calls === 1) {
+                // Triggers upstream API evolution -> rebaseUnitStepB -> verifyAndRepairWipUnit -> runBoundedUnitResolver INSIDE concurrency=1 slot
+                failNextWipHealthOnce = true;
+                return {
+                  status: 'needs-review',
+                  summary: 'request upstream core helper',
+                  taskId: req.taskId,
+                  implementedFiles: [],
+                  testFiles: [],
+                  dischargedPlaceholders: [],
+                  apiChangeRequest: {
+                    targetUnit: 'core',
+                    kind: 'additive',
+                    reason: 'need upstream helper',
+                    proposedApi: 'pub fn core_helper() -> i32',
+                  },
+                };
+              }
+              await writeTargetFile(req.cwd, 'crates/wide/src/w2.rs', 'pub fn w2_fn(x: i32) -> i32 { x }\n#[test] fn t_w2() {}\n');
+              return implDone(req.taskId ?? 'w2', ['crates/wide/src/w2.rs'], 'w2');
+            }
+            await writeTargetFile(req.cwd, 'crates/wide/src/w3.rs', 'pub fn w3_fn(x: i32) -> i32 { x }\n#[test] fn t_w3() {}\n');
+            return implDone(req.taskId ?? 'w3', ['crates/wide/src/w3.rs'], 'w3');
+          }
+          if (req.role === 'resolver') {
+            if (req.unitId === 'core') {
+              await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\npub fn core_helper() -> i32 { 1 }\n#[test] fn t() {}\n');
+              return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+            }
+            if (req.prompt.includes('Intra-Unit Spine Evolution Request')) {
+              spineEvoResolved = true;
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\npub(crate) fn spine_helper() -> i32 { 1 }\n');
+              return { status: 'completed', summary: 'evolved local spine', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+            }
+            if (req.prompt.includes('WIP Health Repair Policy')) {
+              rebaseRepairResolved = true;
+              await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\npub(crate) fn spine_helper() -> i32 { 2 }\n');
+              return { status: 'completed', summary: 'repaired rebased WIP', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+            }
+            return { status: 'completed', summary: 'resolved', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] };
+          }
+          if (req.role === 'auditor') {
+            const uid = req.unitId ?? 'wide';
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        },
+        async (req) => {
+          if (
+            failNextWipHealthOnce
+            && req.cwd.includes('unit-wide-rebase-')
+            && req.command.includes('mock-build -p wide')
+          ) {
+            failNextWipHealthOnce = false;
+            return { exitCode: 1, stdout: '', stderr: 'error[E0425]: rebase wip health failure', durationMs: 2, timedOut: false };
+          }
+          return undefined;
+        },
+      ),
+    });
+
+    const res = await rt.run({ until: 'verified' });
+    expect(res.status).toBe('completed');
+    expect(spineEvoResolved).toBe(true);
+    expect(rebaseRepairResolved).toBe(true);
+  });
+
+  it('preserves pre-evolution pinnedDependencyVersions on loadedWip resume when upstream evolves while queued so reverifyAfterRebase triggers', async () => {
+    const root = await makeTempDir('stage3-wip-queued-evo-pin');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    const pad = '// pad\n'.repeat(1500);
+    const files = [
+      { path: 'src/core.c', symbol: 'core_fn', lines: 50 },
+      { path: 'src/h1.c', symbol: 'h1_fn', lines: 1505, calls: ['core_fn'] },
+      { path: 'src/h2.c', symbol: 'h2_fn', lines: 1505, calls: ['core_fn'] },
+      { path: 'src/h3.c', symbol: 'h3_fn', lines: 1505, calls: ['core_fn'] },
+      { path: 'src/r1.c', symbol: 'r1_fn', lines: 40, calls: ['core_fn'] },
+    ];
+    for (const f of files) {
+      await writeFile(join(sourceDir, f.path), `${f.lines > 100 ? pad : ''}int ${f.symbol}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'wip-queued-evo-pin',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build -p {unit}',
+          unitTest: 'mock-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+    });
+
+    const sourceIndexService = createFakeSourceIndex(sourceDir, files);
+
+    // Run 1: certify `core`, then stop before `high` and `resumed` finish so we can seed a durable
+    // `loadedWip` for `resumed` at `forkCommit = core@v1` with `integrateDone: true` (`needsResumeHealth = false`).
+    const rt1 = new AamfRuntime(spec, {
+      runId: 'run-wip-queued-evo-pin',
+      backend: new MockAdapter(),
+      sourceIndexService,
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'core -> high (zero-spine wide) + resumed (stateful)',
+            outputFiles: [],
+            units: [
+              { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+              { id: 'high', name: 'High', targetPath: 'crates/high', sourceFiles: ['src/h1.c', 'src/h2.c', 'src/h3.c'], dependsOn: ['core'] },
+              { id: 'resumed', name: 'Resumed', targetPath: 'crates/resumed', sourceFiles: ['src/r1.c'], dependsOn: ['core'] },
+            ],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer' && req.unitId === 'core') {
+          await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          return implDone(req.taskId ?? 'core', ['crates/core/src/core.rs'], 'core');
+        }
+        if (req.role === 'auditor') {
+          return {
+            status: 'completed',
+            summary: 'ok',
+            outputFiles: [],
+            passed: true,
+            coverage: { checkedFiles: [`crates/${req.unitId ?? 'core'}/src/lib.rs`], checkedSymbols: [] },
+            findings: [],
+          };
+        }
+        throw new Error('pause after core');
+      }),
+    });
+    await expect(rt1.run({ until: 'verified' })).rejects.toThrow(/pause after core/);
+
+    // Seed durable WIP for `resumed` with all tasks completed and `integrateDone: true` at `core@v1` tip
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-queued-evo-pin' });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const planHash = ledger.getRunMeta()!.planHash;
+      const resumedTask = ledger.listTasks().find((t) => t.unitId === 'resumed')!;
+      const forkCommit = await gitRepo.getTipCommit();
+      const forkTreeOid = await gitRepo.getCommitTree(forkCommit);
+      const seedDir = join(root, 'seed-wip');
+      await mkdir(seedDir, { recursive: true });
+      await gitRepo.materializeTreeToDir(forkTreeOid, seedDir);
+      await writeTargetFile(
+        seedDir,
+        'crates/resumed/src/r1.rs',
+        'pub fn r1_fn(x: i32) -> i32 { x }\n#[test] fn t_r1() {}\n',
+      );
+      const wipTreeOid = await gitRepo.writeTreeFromDir(seedDir);
+      await gitRepo.saveUnitWip({
+        state: {
+          version: 1,
+          runId: 'run-wip-queued-evo-pin',
+          generation: 0,
+          planHash,
+          unitId: 'resumed',
+          mode: 'stateful-unit-branch',
+          forkCommit,
+          forkTreeOid,
+          completedTaskIds: [resumedTask.taskId],
+          spineDone: false,
+          integrateDone: true,
+          wiringDeltas: [],
+          dischargedObligationIds: [],
+          updatedAt: new Date().toISOString(),
+        },
+        treeOid: wipTreeOid,
+        expectedOldCommit: '',
+        subject: 'aamf: seed resumed wip at core@v1',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // Run 2 (resume): both `high` (zero-spine wide-unit, 3 leaves) and `resumed` (queued for `gate-init`)
+    // enter `executeUnitBranchImpl` concurrently while `core` is still at v1.
+    // `high` occupies BOTH worker slots with 2 Step B leaves (`h1`, `h2`):
+    //   - `h1` waits until `resumed` has queued `gate-init` behind both active slots, then triggers
+    //     upstream API evolution of `core` -> v2.
+    //   - `h2` holds slot 2 until `updateUnitRef('core', ..., 2)` completes so `resumed` cannot acquire
+    //     its `gate-init` slot (or call `ensureBaseInitialized`) until AFTER `core@v2` is published.
+    // Because `resumed` pinned `core@v1` BEFORE queuing, `submitUnitBranch` MUST detect stale `core`
+    // and run `reverifyAfterRebase` (adapting `resumed` for `core@v2`).
+    let h1Calls = 0;
+    let notifyResumedQueued!: () => void;
+    const resumedQueuedPromise = new Promise<void>((r) => {
+      notifyResumedQueued = r;
+    });
+    let coreV2Published = false;
+    let notifyCoreV2Published!: () => void;
+    const coreV2PublishedPromise = new Promise<void>((r) => {
+      notifyCoreV2Published = r;
+    });
+    let resumedQueuedBehindFullPool = false;
+    let publishRebaseResolverCalled = false;
+    let resumedRebasedOnPublish = false;
+
+    const origPoolRun = Object.getOwnPropertyDescriptor(PriorityWorkerPool.prototype, 'run')!
+      .value as PriorityWorkerPool['run'];
+    const poolRunSpy = vi.spyOn(PriorityWorkerPool.prototype, 'run').mockImplementation(function <T>(
+      this: PriorityWorkerPool,
+      priority: Parameters<PriorityWorkerPool['run']>[0],
+      fn: () => Promise<T>,
+      signal?: AbortSignal,
+    ): Promise<T> {
+      if (priority.workId === 'gate:resumed:gate-init') {
+        resumedQueuedBehindFullPool = this.activeCount === 2;
+        notifyResumedQueued();
+      }
+      return origPoolRun.call(this, priority, fn, signal) as Promise<T>;
+    });
+
+    const origUpdateUnitRef = Object.getOwnPropertyDescriptor(
+      GitWorkspaceRepo.prototype,
+      'updateUnitRef',
+    )!.value as GitWorkspaceRepo['updateUnitRef'];
+    const updateRefSpy = vi
+      .spyOn(GitWorkspaceRepo.prototype, 'updateUnitRef')
+      .mockImplementation(async function (this: GitWorkspaceRepo, unitId, commitOid, version) {
+        await origUpdateUnitRef.call(this, unitId, commitOid, version);
+        if (unitId === 'core' && version >= 2) {
+          coreV2Published = true;
+          notifyCoreV2Published();
+        }
+      });
+
+    const origSubmitUnitBranch = Object.getOwnPropertyDescriptor(
+      MergeQueue.prototype,
+      'submitUnitBranch',
+    )!.value as MergeQueue['submitUnitBranch'];
+    const submitSpy = vi
+      .spyOn(MergeQueue.prototype, 'submitUnitBranch')
+      .mockImplementation(async function (this: MergeQueue, candidate) {
+        const res = await origSubmitUnitBranch.call(this, candidate);
+        if (candidate.unitId === 'resumed' && res.status === 'merged') {
+          resumedRebasedOnPublish = res.rebasedOnUpstreamEvolution;
+        }
+        return res;
+      });
+
+    try {
+      const rt2 = new AamfRuntime(spec, {
+        runId: 'run-wip-queued-evo-pin',
+        backend: new MockAdapter(),
+        sourceIndexService,
+        sandbox: createMockSandbox(
+          async (req) => {
+            if (req.role === 'implementer') {
+              if (req.prompt.includes('src/h1.c')) {
+                h1Calls += 1;
+                if (h1Calls === 1) {
+                  await Promise.race([resumedQueuedPromise, new Promise((r) => setTimeout(r, 4000))]);
+                  return {
+                    status: 'needs-review',
+                    summary: 'request core v2 helper',
+                    taskId: req.taskId,
+                    implementedFiles: [],
+                    testFiles: [],
+                    dischargedPlaceholders: [],
+                    apiChangeRequest: {
+                      targetUnit: 'core',
+                      kind: 'additive',
+                      reason: 'need core v2 api',
+                      proposedApi: 'pub fn core_v2_api() -> i32',
+                    },
+                  };
+                }
+                await writeTargetFile(req.cwd, 'crates/high/src/h1.rs', 'pub fn h1_fn(x: i32) -> i32 { x }\n#[test] fn t_h1() {}\n');
+                return implDone(req.taskId ?? 'h1', ['crates/high/src/h1.rs'], 'h1');
+              }
+              if (req.prompt.includes('src/h2.c')) {
+                await Promise.race([coreV2PublishedPromise, new Promise((r) => setTimeout(r, 4000))]);
+                await writeTargetFile(req.cwd, 'crates/high/src/h2.rs', 'pub fn h2_fn(x: i32) -> i32 { x }\n#[test] fn t_h2() {}\n');
+                return implDone(req.taskId ?? 'h2', ['crates/high/src/h2.rs'], 'h2');
+              }
+              await writeTargetFile(req.cwd, 'crates/high/src/h3.rs', 'pub fn h3_fn(x: i32) -> i32 { x }\n#[test] fn t_h3() {}\n');
+              return implDone(req.taskId ?? 'h3', ['crates/high/src/h3.rs'], 'h3');
+            }
+            if (req.role === 'resolver') {
+              if (req.unitId === 'core') {
+                await writeTargetFile(
+                  req.cwd,
+                  'crates/core/src/core.rs',
+                  'pub fn core_fn(x: i32) -> i32 { x }\npub fn core_v2_api() -> i32 { 2 }\n#[test] fn t() {}\n',
+                );
+                return {
+                  status: 'completed',
+                  summary: 'evolved core to v2',
+                  resolvedFindingIds: [],
+                  unresolvedFindingIds: [],
+                  modifiedFiles: ['crates/core/src/core.rs'],
+                };
+              }
+              if (req.unitId === 'resumed' && req.prompt.includes('Upstream API Evolution Changelog')) {
+                publishRebaseResolverCalled = true;
+                await writeTargetFile(
+                  req.cwd,
+                  'crates/resumed/src/r1.rs',
+                  'pub fn r1_fn(x: i32) -> i32 { x }\npub fn adapted_for_v2() -> i32 { 2 }\n#[test] fn t_r1() {}\n',
+                );
+                return {
+                  status: 'completed',
+                  summary: 'adapted resumed for core v2',
+                  resolvedFindingIds: [],
+                  unresolvedFindingIds: [],
+                  modifiedFiles: ['crates/resumed/src/r1.rs'],
+                };
+              }
+              return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] };
+            }
+            if (req.role === 'auditor') {
+              return {
+                status: 'completed',
+                summary: 'ok',
+                outputFiles: [],
+                passed: true,
+                coverage: { checkedFiles: [`crates/${req.unitId ?? 'resumed'}/src/lib.rs`], checkedSymbols: [] },
+                findings: [],
+              };
+            }
+            return { status: 'completed', summary: 'ok', outputFiles: [] };
+          },
+          async (req) => {
+            // After `core@v2` is published, fail `mock-build -p resumed` on the rebased tree
+            // (where `crates/core/src/core.rs` has `core_v2_api`) until `reverifyAfterRebase`'s
+            // resolver writes `adapted_for_v2`.
+            if (coreV2Published && req.command.includes('mock-build -p resumed')) {
+              const coreText = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
+              const r1Text = await readFile(join(req.cwd, 'crates/resumed/src/r1.rs'), 'utf-8').catch(() => '');
+              if (coreText.includes('core_v2_api') && !r1Text.includes('adapted_for_v2')) {
+                return {
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: 'error[E0425]: resumed needs adaptation for core_v2_api',
+                  durationMs: 2,
+                  timedOut: false,
+                };
+              }
+            }
+            return undefined;
+          },
+        ),
+      });
+
+      const resumed = await rt2.resume({ until: 'verified' });
+      expect(resumed.status).toBe('completed');
+      expect(resumedQueuedBehindFullPool).toBe(true);
+      expect(coreV2Published).toBe(true);
+      expect(resumedRebasedOnPublish).toBe(true);
+      expect(publishRebaseResolverCalled).toBe(true);
+
+      // Verify the final published integration tree contains the adapted `resumed` code
+      const finalTip = await gitRepo.getTipCommit();
+      const finalTree = await gitRepo.getCommitTree(finalTip);
+      const verifyDir = join(root, 'verify-final');
+      await mkdir(verifyDir, { recursive: true });
+      await gitRepo.materializeTreeToDir(finalTree, verifyDir);
+      const publishedR1 = await readFile(join(verifyDir, 'crates/resumed/src/r1.rs'), 'utf-8');
+      expect(publishedR1).toContain('adapted_for_v2');
+    } finally {
+      poolRunSpy.mockRestore();
+      updateRefSpy.mockRestore();
+      submitSpy.mockRestore();
+    }
+  });
+
+  it('immediately evicts queued Step B sibling leaves on fatal error under contention from a higher-priority unit', async () => {
+    const root = await makeTempDir('stage3-stepb-fatal-evict');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+
+    const padWide = '// pad\n'.repeat(1000);
+    const padHigh = '// pad\n'.repeat(3000);
+    const files = [
+      // `high` (full wide-unit feeding `down`): Step B has `h_root -> [h_c1, h_c2, h_c3]` so
+      // finishing `h_root` enqueues 3 higher-priority leaves atomically BEFORE releasing slot 1.
+      { path: 'src/h_root.c', symbol: 'h_root_fn', lines: 3005 },
+      { path: 'src/h_c1.c', symbol: 'h_c1_fn', lines: 3005, calls: ['h_root_fn'] },
+      { path: 'src/h_c2.c', symbol: 'h_c2_fn', lines: 3005, calls: ['h_root_fn'] },
+      { path: 'src/h_c3.c', symbol: 'h_c3_fn', lines: 3005, calls: ['h_root_fn'] },
+      { path: 'src/d1.c', symbol: 'd1_fn', lines: 500, calls: ['h_c1_fn'] },
+      { path: 'src/d2.c', symbol: 'd2_fn', lines: 500, calls: ['d1_fn'] },
+      { path: 'src/d3.c', symbol: 'd3_fn', lines: 500, calls: ['d2_fn'] },
+      // `prep` unlocks `wide` once `h_root` already occupies slot 1, so `wide` gets slot 2 (`w1`)
+      // and queues `w2, w3, w4` in PriorityWorkerPool cleanly.
+      { path: 'src/prep.c', symbol: 'prep_fn', lines: 40 },
+      { path: 'src/w1.c', symbol: 'w1_fn', lines: 1005, calls: ['prep_fn'] },
+      { path: 'src/w2.c', symbol: 'w2_fn', lines: 1005, calls: ['prep_fn'] },
+      { path: 'src/w3.c', symbol: 'w3_fn', lines: 1005, calls: ['prep_fn'] },
+      { path: 'src/w4.c', symbol: 'w4_fn', lines: 1005, calls: ['prep_fn'] },
+    ];
+    for (const f of files) {
+      const prefix = f.lines >= 3000 ? padHigh : f.lines >= 1000 ? padWide : '';
+      await writeFile(join(sourceDir, f.path), `${prefix}int ${f.symbol}(int x) { return x; }\n`);
+    }
+
+    const spec = parseMigrationSpec({
+      projectName: 'stepb-fatal-evict',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: {
+          build: 'mock-build',
+          test: 'mock-test',
+          unitBuild: 'mock-build -p {unit}',
+          unitTest: 'mock-test -p {unit}',
+        },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: {
+        stateDir,
+        confinement: { enabled: false },
+        coalesceSmallTasks: false,
+        wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+    });
+
+    let wideUnitSpanId = '';
+    let wideUnitFailedWhileHighHeldSlots = false;
+    let highChildrenHoldingSlots = 0;
+    let notifyHRootEntered!: () => void;
+    const hRootEnteredPromise = new Promise<void>((r) => {
+      notifyHRootEntered = r;
+    });
+    let notifyW1Entered!: () => void;
+    const w1EnteredPromise = new Promise<void>((r) => {
+      notifyW1Entered = r;
+    });
+    let notifyHighChildEntered!: () => void;
+    const highChildEnteredPromise = new Promise<void>((r) => {
+      notifyHighChildEntered = r;
+    });
+    let notifyWideFailed!: () => void;
+    const wideFailedPromise = new Promise<void>((r) => {
+      notifyWideFailed = r;
+    });
+    const startedWideLeaves: string[] = [];
+
+    const origStartSpan = Object.getOwnPropertyDescriptor(RunLedger.prototype, 'startSpan')!
+      .value as RunLedger['startSpan'];
+    const origEndSpan = Object.getOwnPropertyDescriptor(RunLedger.prototype, 'endSpan')!
+      .value as RunLedger['endSpan'];
+    const startSpy = vi.spyOn(RunLedger.prototype, 'startSpan').mockImplementation(function (this: RunLedger, input) {
+      const id = origStartSpan.call(this, input);
+      if (input.kind === 'unit' && input.unitId === 'wide') {
+        wideUnitSpanId = id;
+      }
+      return id;
+    });
+    const endSpy = vi.spyOn(RunLedger.prototype, 'endSpan').mockImplementation(function (this: RunLedger, spanId, input) {
+      origEndSpan.call(this, spanId, input);
+      if (spanId === wideUnitSpanId && input.status === 'failed') {
+        wideUnitFailedWhileHighHeldSlots = highChildrenHoldingSlots > 0;
+        notifyWideFailed();
+      }
+    });
+
+    try {
+      const rt = new AamfRuntime(spec, {
+        runId: 'run-stepb-fatal-evict',
+        backend: new MockAdapter(),
+        sourceIndexService: createFakeSourceIndex(sourceDir, files),
+        sandbox: createMockSandbox(async (req) => {
+          if (req.role === 'architect') {
+            return {
+              status: 'completed',
+              summary: 'high -> down; prep -> wide',
+              outputFiles: [],
+              units: [
+                { id: 'high', name: 'High', targetPath: 'crates/high', sourceFiles: ['src/h_root.c', 'src/h_c1.c', 'src/h_c2.c', 'src/h_c3.c'], dependsOn: [] },
+                { id: 'down', name: 'Down', targetPath: 'crates/down', sourceFiles: ['src/d1.c', 'src/d2.c', 'src/d3.c'], dependsOn: ['high'] },
+                { id: 'prep', name: 'Prep', targetPath: 'crates/prep', sourceFiles: ['src/prep.c'], dependsOn: [] },
+                { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/w1.c', 'src/w2.c', 'src/w3.c', 'src/w4.c'], dependsOn: ['prep'] },
+              ],
+              patterns: '# Patterns',
+              boundaryContracts: [],
+              ownershipSketch: {},
+              risks: [],
+            };
+          }
+          if (req.role === 'implementer') {
+            const uid = req.unitId!;
+            if (req.taskId === 'spine:high') {
+              await writeTargetFile(req.cwd, 'crates/high/src/lib.rs', 'pub fn high_spine() -> i32 { 0 }\n#[test] fn t() {}\n');
+              return implDone('spine:high', ['crates/high/src/lib.rs'], 'spine:high');
+            }
+            if (req.taskId === 'integrate:high') {
+              await writeTargetFile(req.cwd, 'crates/high/src/lib.rs', 'pub fn high_root() -> i32 { 0 }\n#[test] fn t() {}\n');
+              return implDone('integrate:high', ['crates/high/src/lib.rs'], 'integrate:high');
+            }
+            if (uid === 'prep') {
+              // Hold `prep` until `high`'s `h_root` already occupies slot 1 so `wide` takes slot 2 (`w1`)
+              await Promise.race([hRootEnteredPromise, new Promise((r) => setTimeout(r, 4000))]);
+              await writeTargetFile(req.cwd, 'crates/prep/src/prep.rs', 'pub fn prep_fn(x: i32) -> i32 { x }\n#[test] fn t_prep() {}\n');
+              return implDone(req.taskId ?? 'prep', ['crates/prep/src/prep.rs'], 'prep');
+            }
+            if (uid === 'wide') {
+              const m = /src\/(\w+)\.c/.exec(req.prompt);
+              const stem = m?.[1] ?? 'unknown';
+              startedWideLeaves.push(stem);
+              notifyW1Entered();
+              // Wait until `h_root` finishes and its higher-priority child `h_c1` takes slot 1
+              // (with `h_c2` & `h_c3` queued ahead of `w2, w3, w4`), then fail fatally.
+              await Promise.race([highChildEnteredPromise, new Promise((r) => setTimeout(r, 4000))]);
+              throw new Error('step-b-leaf-fatal');
+            }
+            if (uid === 'high') {
+              const m = /src\/(\w+)\.c/.exec(req.prompt);
+              const stem = m?.[1] ?? 'h';
+              if (stem === 'h_root') {
+                notifyHRootEntered();
+                await Promise.race([w1EnteredPromise, new Promise((r) => setTimeout(r, 4000))]);
+              } else {
+                highChildrenHoldingSlots += 1;
+                notifyHighChildEntered();
+                try {
+                  // Hold BOTH worker slots until `wide` has ALREADY propagated its fatal failure
+                  // via immediate queue eviction (without eviction, `wide` stalls behind `high`!)
+                  await Promise.race([wideFailedPromise, new Promise((r) => setTimeout(r, 2500))]);
+                } finally {
+                  highChildrenHoldingSlots -= 1;
+                }
+              }
+              const outRel = `crates/high/src/${stem}.rs`;
+              await writeTargetFile(req.cwd, outRel, `pub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+              return implDone(req.taskId ?? stem, [outRel], stem);
+            }
+            const m = /src\/(\w+)\.c/.exec(req.prompt);
+            const stem = m?.[1] ?? uid;
+            const outRel = `crates/${uid}/src/${stem}.rs`;
+            await writeTargetFile(req.cwd, outRel, `pub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+            return implDone(req.taskId ?? stem, [outRel], stem);
+          }
+          if (req.role === 'auditor') {
+            return {
+              status: 'completed',
+              summary: 'ok',
+              outputFiles: [],
+              passed: true,
+              coverage: { checkedFiles: [`crates/${req.unitId ?? 'high'}/src/lib.rs`], checkedSymbols: [] },
+              findings: [],
+            };
+          }
+          return { status: 'completed', summary: 'ok', outputFiles: [] };
+        }),
+      });
+
+      await expect(rt.run({ until: 'verified' })).rejects.toThrow(/step-b-leaf-fatal/);
+      expect(wideUnitFailedWhileHighHeldSlots).toBe(true);
+      expect(startedWideLeaves).toHaveLength(1);
+    } finally {
+      startSpy.mockRestore();
+      endSpy.mockRestore();
+    }
   });
 });

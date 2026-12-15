@@ -2,12 +2,19 @@ import { describe, it, expect } from 'vitest';
 import { FlowCycleError } from '@cadre-dev/framework/flow';
 import type { FrozenPlan, TaskSpec } from '../../src/spec/index.js';
 import {
+  PriorityWorkerPool,
   classifyUnitExecutionMode,
+  compareWorkPriority,
   computeEffectiveParallelWidth,
+  computeIntraUnitTaskPriorities,
+  computeStage3SchedulePriorities,
+  computeTaskDurationWeight,
   computeUnitPriorities,
   estimateUnitDagCriticalPath,
+  orderUnitTasksByCriticalPath,
   runUnitDagStage3,
   topologicalOrderOrThrow,
+  type WorkPriorityKey,
 } from '../../src/analysis/index.js';
 
 function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>): TaskSpec {
@@ -344,5 +351,450 @@ describe('analysis/dag-scheduler', () => {
       }),
     );
     expect(classifyUnitExecutionMode(nearlySerial).mode).toBe('stateful-unit-branch');
+  });
+
+  it('weights serialized stateful units ahead of larger parallel wide units and prioritizes wide units feeding deep downstream chains', () => {
+    // Task duration weight includes W_base=400 and difficulty multipliers (0.85 / 1.0 / 1.35)
+    expect(computeTaskDurationWeight({ estimatedLines: 100, difficulty: 'low' })).toBe(485);
+    expect(computeTaskDurationWeight({ estimatedLines: 100, difficulty: 'medium' })).toBe(500);
+    expect(computeTaskDurationWeight({ estimatedLines: 100, difficulty: 'high' })).toBe(535);
+
+    // Scenario A: Serialized stateful unit (6 tasks, 6k LOC total) vs much larger parallel wide unit (12 disjoint leaves, 12k LOC total)
+    const statefulTasks = Array.from({ length: 6 }, (_, i) =>
+      makeTask({
+        id: `ser-${i}`,
+        unitId: 'serial-unit',
+        estimatedLines: 1000,
+        difficulty: 'medium',
+        dependsOn: i > 0 ? [`ser-${i - 1}`] : [],
+      }),
+    );
+    const wideTasks = Array.from({ length: 12 }, (_, i) =>
+      makeTask({
+        id: `wide-${i}`,
+        unitId: 'wide-unit',
+        estimatedLines: 1000,
+        difficulty: 'medium',
+      }),
+    );
+    const planA = makePlan(
+      [
+        { id: 'wide-unit', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['w.c'], dependsOn: [] },
+        { id: 'serial-unit', name: 'Serial', targetPath: 'crates/serial', sourceFiles: ['s.c'], dependsOn: [] },
+      ],
+      [...wideTasks, ...statefulTasks],
+    );
+
+    const priosA = computeUnitPriorities(planA);
+    expect(priosA.map((p) => p.unitId)).toEqual(['serial-unit', 'wide-unit']);
+    expect(priosA[0]!.mode).toBe('stateful-unit-branch');
+    expect(priosA[1]!.mode).toBe('wide-unit');
+    expect(priosA[0]!.criticalPathWeight).toBeGreaterThan(priosA[1]!.criticalPathWeight);
+
+    // Scenario B: Wide unit feeding a deep serialized downstream chain beats a standalone stateful unit
+    const downstreamChain = Array.from({ length: 5 }, (_, i) =>
+      makeTask({
+        id: `ds-${i}`,
+        unitId: 'downstream-serial',
+        estimatedLines: 800,
+        difficulty: 'medium',
+        dependsOn: i > 0 ? [`ds-${i - 1}`] : [],
+      }),
+    );
+    const standaloneStateful = Array.from({ length: 4 }, (_, i) =>
+      makeTask({
+        id: `solo-${i}`,
+        unitId: 'standalone-serial',
+        estimatedLines: 800,
+        difficulty: 'medium',
+        dependsOn: i > 0 ? [`solo-${i - 1}`] : [],
+      }),
+    );
+    const planB = makePlan(
+      [
+        { id: 'wide-feeder', name: 'Wide Feeder', targetPath: 'crates/feeder', sourceFiles: ['f.c'], dependsOn: [] },
+        { id: 'downstream-serial', name: 'Downstream', targetPath: 'crates/ds', sourceFiles: ['d.c'], dependsOn: ['wide-feeder'] },
+        { id: 'standalone-serial', name: 'Standalone', targetPath: 'crates/solo', sourceFiles: ['s.c'], dependsOn: [] },
+      ],
+      [
+        ...Array.from({ length: 10 }, (_, i) =>
+          makeTask({ id: `wf-${i}`, unitId: 'wide-feeder', estimatedLines: 1200, difficulty: 'medium' }),
+        ),
+        ...downstreamChain,
+        ...standaloneStateful,
+      ],
+    );
+    const priosB = computeUnitPriorities(planB);
+    expect(priosB[0]!.unitId).toBe('wide-feeder');
+    expect(priosB[1]!.unitId).toBe('downstream-serial');
+    expect(priosB[2]!.unitId).toBe('standalone-serial');
+  });
+
+  it('orders intra-unit tasks by critical path (chains ahead of alphabetical leaves, 5 small serial ahead of 1 larger leaf, LPT for heavier/harder leaves)', () => {
+    // 4-task chain (z-head -> z-2 -> z-3 -> z-tail) vs alphabetically-earlier isolated leaves (a-leaf, b-leaf)
+    const chainAndLeaves = [
+      makeTask({ id: 'a-leaf', unitId: 'u', estimatedLines: 200, difficulty: 'low' }),
+      makeTask({ id: 'b-leaf', unitId: 'u', estimatedLines: 200, difficulty: 'high' }),
+      makeTask({ id: 'z-head', unitId: 'u', estimatedLines: 100, difficulty: 'low' }),
+      makeTask({ id: 'z-2', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['z-head'] }),
+      makeTask({ id: 'z-3', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['z-2'] }),
+      makeTask({ id: 'z-tail', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['z-3'] }),
+    ];
+    const intra = computeIntraUnitTaskPriorities(chainAndLeaves);
+    expect(intra.get('z-head')!.intraSerialSteps).toBe(4);
+    expect(intra.get('z-head')!.intraDownstreamCount).toBe(3);
+
+    const ordered = orderUnitTasksByCriticalPath(chainAndLeaves);
+    // Multi-step chain prefixes (z-head, z-2, z-3) run ahead of isolated leaves; once down to
+    // terminal 1-step leaves, LPT orders them by duration weight: b-leaf (670) > a-leaf (570) > z-tail (485).
+    expect(ordered.map((t) => t.id)).toEqual(['z-head', 'z-2', 'z-3', 'b-leaf', 'a-leaf', 'z-tail']);
+
+    // 5 small serialized tasks (5 x 100 LOC, low) outweigh 1 larger standalone leaf (1 x 1200 LOC, medium) because of W_base=400
+    const fiveSmallVsOneLarge = [
+      makeTask({ id: 'a-large', unitId: 'u', estimatedLines: 1200, difficulty: 'medium' }),
+      makeTask({ id: 's1', unitId: 'u', estimatedLines: 100, difficulty: 'low' }),
+      makeTask({ id: 's2', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['s1'] }),
+      makeTask({ id: 's3', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['s2'] }),
+      makeTask({ id: 's4', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['s3'] }),
+      makeTask({ id: 's5', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['s4'] }),
+    ];
+    const smallChainOrder = orderUnitTasksByCriticalPath(fiveSmallVsOneLarge);
+    expect(smallChainOrder[0]!.id).toBe('s1');
+    expect(smallChainOrder.indexOf(smallChainOrder.find((t) => t.id === 's1')!)).toBeLessThan(
+      smallChainOrder.findIndex((t) => t.id === 'a-large'),
+    );
+  });
+
+  it('decays stateful task priorities monotonically and computes exact remaining serialized tails for all Stage 3 work items', () => {
+    const plan = makePlan(
+      [
+        { id: 'stateful', name: 'Stateful', targetPath: 'crates/st', sourceFiles: ['s.c'], dependsOn: [] },
+        { id: 'wide', name: 'Wide', targetPath: 'crates/w', sourceFiles: ['w.c'], dependsOn: [] },
+        { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['a.c'], dependsOn: ['stateful', 'wide'] },
+      ],
+      [
+        makeTask({ id: 'st-1', unitId: 'stateful', estimatedLines: 200, difficulty: 'medium' }),
+        makeTask({ id: 'st-2', unitId: 'stateful', estimatedLines: 300, difficulty: 'high', dependsOn: ['st-1'] }),
+        makeTask({ id: 'st-3', unitId: 'stateful', estimatedLines: 150, difficulty: 'low', dependsOn: ['st-2'] }),
+        makeTask({ id: 'w-a', unitId: 'wide', estimatedLines: 3500, difficulty: 'medium' }),
+        makeTask({ id: 'w-b', unitId: 'wide', estimatedLines: 3500, difficulty: 'medium' }),
+        makeTask({ id: 'w-c', unitId: 'wide', estimatedLines: 3500, difficulty: 'high' }),
+        makeTask({ id: 'w-c2', unitId: 'wide', estimatedLines: 500, difficulty: 'low', dependsOn: ['w-c'] }),
+        makeTask({ id: 'app-1', unitId: 'app', estimatedLines: 400, difficulty: 'medium', dependsOn: ['st-3', 'w-c2'] }),
+      ],
+    );
+
+    const schedule = computeStage3SchedulePriorities(plan);
+
+    // Stateful task priorities strictly decay t0 > t1 > t2 > unit gate
+    const p1 = schedule.getStatefulTaskPriority('stateful', 'st-1');
+    const p2 = schedule.getStatefulTaskPriority('stateful', 'st-2');
+    const p3 = schedule.getStatefulTaskPriority('stateful', 'st-3');
+    const pGate = schedule.getUnitGatePriority('stateful', 'audit:0');
+
+    expect(compareWorkPriority(p1, p2)).toBeLessThan(0);
+    expect(compareWorkPriority(p2, p3)).toBeLessThan(0);
+    expect(compareWorkPriority(p3, pGate)).toBeLessThan(0);
+    expect(p1.criticalPathTail - p2.criticalPathTail).toBe(p1.selfWeight);
+    expect(p2.criticalPathTail - p3.criticalPathTail).toBe(p2.selfWeight);
+    expect(p1.remainingSerialSteps).toBe(p2.remainingSerialSteps + 1);
+    expect(p2.remainingSerialSteps).toBe(p3.remainingSerialSteps + 1);
+    expect(p3.remainingSerialSteps).toBe(pGate.remainingSerialSteps + 1);
+
+    // Wide-unit spine > chain-head leaf (w-c) > isolated leaf (w-a) > integrate > unit gate
+    const wSpine = schedule.getWideSpinePriority('wide');
+    const wChainHead = schedule.getWideLeafPriority('wide', 'w-c');
+    const wIso = schedule.getWideLeafPriority('wide', 'w-a');
+    const wInt = schedule.getWideIntegratePriority('wide');
+    const wGate = schedule.getUnitGatePriority('wide', 'audit:0');
+
+    expect(compareWorkPriority(wSpine, wChainHead)).toBeLessThan(0);
+    expect(compareWorkPriority(wChainHead, wIso)).toBeLessThan(0);
+    expect(compareWorkPriority(wIso, wInt)).toBeLessThan(0);
+    expect(compareWorkPriority(wInt, wGate)).toBeLessThan(0);
+    expect(wChainHead.downstreamTransitiveWork).toBe(1 + 1); // w-c2 + app-1
+  });
+
+  it('PriorityWorkerPool dispatches highest-priority waiters ahead of FIFO, enforces capacity, tie-breaks deterministically, and evicts aborted waiters immediately', async () => {
+    const pool = new PriorityWorkerPool(1);
+    const makeKey = (
+      workId: string,
+      criticalPathTail: number,
+      remainingSerialSteps = 1,
+      downstreamTransitiveWork = 0,
+      selfWeight = 400,
+    ): WorkPriorityKey => ({
+      criticalPathTail,
+      remainingSerialSteps,
+      downstreamTransitiveWork,
+      selfWeight,
+      workId,
+    });
+
+    let releaseBlocker!: () => void;
+    const blockerDone = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+    const order: string[] = [];
+    let maxActive = 0;
+
+    const track = (label: string, key: WorkPriorityKey, signal?: AbortSignal) =>
+      pool.run(
+        key,
+        async () => {
+          maxActive = Math.max(maxActive, pool.activeCount);
+          order.push(label);
+          return label;
+        },
+        signal,
+      );
+
+    // Occupy the single slot
+    const pBlocker = pool.run(makeKey('blocker', 100), async () => {
+      maxActive = Math.max(maxActive, pool.activeCount);
+      await blockerDone;
+      order.push('blocker');
+    });
+
+    // Queue items in intentionally non-priority (FIFO-unfavorable) order
+    const abortController = new AbortController();
+    const pLow = track('low', makeKey('low', 500));
+    const pAborted = track('aborted', makeKey('aborted', 9999), abortController.signal);
+    const pTieB = track('tie-b', makeKey('tie-b', 2000, 3, 2, 500));
+    const pTieA = track('tie-a', makeKey('tie-a', 2000, 3, 2, 500));
+    const pHigh = track('high', makeKey('high', 5000, 5, 4, 600));
+
+    expect(pool.activeCount).toBe(1);
+    expect(pool.pendingCount).toBe(5);
+
+    // Abort queued high-priority waiter -> must reject immediately and drop pendingCount without consuming a slot
+    abortController.abort(new Error('cancelled while queued'));
+    await expect(pAborted).rejects.toThrow('cancelled while queued');
+    expect(pool.pendingCount).toBe(4);
+    expect(pool.activeCount).toBe(1);
+
+    // Pre-aborted signal rejects immediately before enqueueing
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(track('never', makeKey('never', 10_000), preAborted.signal)).rejects.toThrow(/aborted/i);
+    expect(pool.pendingCount).toBe(4);
+
+    // Release blocker and verify strict priority dispatch + deterministic workId ASC tie-break
+    releaseBlocker();
+    await Promise.all([pBlocker, pLow, pTieB, pTieA, pHigh]);
+
+    expect(maxActive).toBe(1);
+    expect(pool.activeCount).toBe(0);
+    expect(pool.pendingCount).toBe(0);
+    expect(order).toEqual(['blocker', 'high', 'tie-a', 'tie-b', 'low']);
+  });
+
+  it('computes consistent zero-spine wide-unit priorities, empty/single-task units, and diamond DAGs without double-counting shared descendants', () => {
+    // 1. Zero-spine wide-unit (4 disjoint 1000-LOC leaves = 4k LOC, below 10k full-wide threshold)
+    //    feeding a downstream unit `sink` (2 tasks).
+    const zeroSpinePlan = makePlan(
+      [
+        { id: 'zero', name: 'Zero', targetPath: 'crates/zero', sourceFiles: ['z0.c', 'z1.c', 'z2.c', 'z3.c'], dependsOn: [] },
+        { id: 'sink', name: 'Sink', targetPath: 'crates/sink', sourceFiles: ['s1.c', 's2.c'], dependsOn: ['zero'] },
+      ],
+      [
+        makeTask({ id: 'z0', unitId: 'zero', estimatedLines: 1000, difficulty: 'medium' }),
+        makeTask({ id: 'z1', unitId: 'zero', estimatedLines: 1000, difficulty: 'medium' }),
+        makeTask({ id: 'z2', unitId: 'zero', estimatedLines: 1000, difficulty: 'medium' }),
+        makeTask({ id: 'z3', unitId: 'zero', estimatedLines: 1000, difficulty: 'medium' }),
+        makeTask({ id: 's1', unitId: 'sink', estimatedLines: 300, difficulty: 'medium', dependsOn: ['z0'] }),
+        makeTask({ id: 's2', unitId: 'sink', estimatedLines: 300, difficulty: 'medium', dependsOn: ['s1'] }),
+      ],
+    );
+    const zeroSched = computeStage3SchedulePriorities(zeroSpinePlan);
+    const zeroInfo = zeroSched.unitsById.get('zero')!;
+    const sinkInfo = zeroSched.unitsById.get('sink')!;
+    expect(zeroInfo.modeDecision.mode).toBe('wide-unit');
+    expect(zeroInfo.modeDecision.zeroSpine).toBe(true);
+
+    const zLeaf = zeroSched.getWideLeafPriority('zero', 'z0');
+    const zInt = zeroSched.getWideIntegratePriority('zero');
+    const zGate = zeroSched.getUnitGatePriority('zero');
+
+    // Zero-spine Step C integrate adds 0 serial steps (1 gate + downstream), matching gate and strictly below any leaf
+    expect(zInt.selfWeight).toBe(0);
+    expect(zInt.remainingSerialSteps).toBe(1 + sinkInfo.unitSerialStepsTail);
+    expect(zGate.remainingSerialSteps).toBe(1 + sinkInfo.unitSerialStepsTail);
+    expect(zLeaf.remainingSerialSteps).toBe(1 + 1 + sinkInfo.unitSerialStepsTail);
+    expect(zInt.criticalPathTail).toBe(zGate.criticalPathTail);
+    expect(compareWorkPriority(zLeaf, zInt)).toBeLessThan(0);
+
+    // 2. Empty and single-task units
+    const edgePlan = makePlan(
+      [
+        { id: 'empty', name: 'Empty', targetPath: 'crates/empty', sourceFiles: [], dependsOn: [] },
+        { id: 'solo', name: 'Solo', targetPath: 'crates/solo', sourceFiles: ['solo.c'], dependsOn: [] },
+      ],
+      [makeTask({ id: 'solo-1', unitId: 'solo', estimatedLines: 200, difficulty: 'medium' })],
+    );
+    expect(computeIntraUnitTaskPriorities([]).size).toBe(0);
+    expect(orderUnitTasksByCriticalPath([])).toEqual([]);
+    const edgeSched = computeStage3SchedulePriorities(edgePlan);
+    expect(edgeSched.unitsById.get('empty')!.orderedTasks).toEqual([]);
+    expect(edgeSched.unitsById.get('empty')!.unitSerialStepsTail).toBe(1);
+    expect(edgeSched.getUnitGatePriority('empty').remainingSerialSteps).toBe(1);
+    const soloTaskPrio = edgeSched.getStatefulTaskPriority('solo', 'solo-1');
+    const soloGatePrio = edgeSched.getUnitGatePriority('solo');
+    expect(soloTaskPrio.remainingSerialSteps).toBe(2);
+    expect(soloTaskPrio.downstreamTransitiveWork).toBe(0);
+    expect(compareWorkPriority(soloTaskPrio, soloGatePrio)).toBeLessThan(0);
+
+    // 3. Intra-unit and inter-unit diamond DAGs must NOT double-count shared descendants
+    const intraDiamondTasks = [
+      makeTask({ id: 'd-root', unitId: 'u', estimatedLines: 100 }),
+      makeTask({ id: 'd-left', unitId: 'u', estimatedLines: 100, dependsOn: ['d-root'] }),
+      makeTask({ id: 'd-right', unitId: 'u', estimatedLines: 100, dependsOn: ['d-root'] }),
+      makeTask({ id: 'd-join', unitId: 'u', estimatedLines: 100, dependsOn: ['d-left', 'd-right'] }),
+    ];
+    const intraDiamond = computeIntraUnitTaskPriorities(intraDiamondTasks);
+    expect(intraDiamond.get('d-root')!.intraDownstreamCount).toBe(3);
+    expect(intraDiamond.get('d-left')!.intraDownstreamCount).toBe(1);
+    expect(intraDiamond.get('d-right')!.intraDownstreamCount).toBe(1);
+    expect(intraDiamond.get('d-join')!.intraDownstreamCount).toBe(0);
+
+    const interDiamondPlan = makePlan(
+      [
+        { id: 'u-root', name: 'Root', targetPath: 'crates/root', sourceFiles: ['r.c'], dependsOn: [] },
+        { id: 'u-left', name: 'Left', targetPath: 'crates/left', sourceFiles: ['l.c'], dependsOn: ['u-root'] },
+        { id: 'u-right', name: 'Right', targetPath: 'crates/right', sourceFiles: ['ri.c'], dependsOn: ['u-root'] },
+        { id: 'u-sink', name: 'Sink', targetPath: 'crates/sink', sourceFiles: ['s1.c', 's2.c'], dependsOn: ['u-left', 'u-right'] },
+      ],
+      [
+        makeTask({ id: 'r1', unitId: 'u-root' }),
+        makeTask({ id: 'l1', unitId: 'u-left', dependsOn: ['r1'] }),
+        makeTask({ id: 'ri1', unitId: 'u-right', dependsOn: ['r1'] }),
+        makeTask({ id: 's1', unitId: 'u-sink', dependsOn: ['l1', 'ri1'] }),
+        makeTask({ id: 's2', unitId: 'u-sink', dependsOn: ['s1'] }),
+      ],
+    );
+    const interSched = computeStage3SchedulePriorities(interDiamondPlan);
+    const rootUnitPrio = interSched.unitPriorities.find((p) => p.unitId === 'u-root')!;
+    expect(rootUnitPrio.downstreamUnitCount).toBe(3);
+    expect(rootUnitPrio.downstreamTransitiveTasks).toBe(4);
+    expect(interSched.getUnitGatePriority('u-root').downstreamTransitiveWork).toBe(4);
+  });
+
+  it('PriorityWorkerPool releases slot on throwing fn and prevents microtask abort race after slot handoff', async () => {
+    const makeKey = (workId: string, criticalPathTail: number): WorkPriorityKey => ({
+      criticalPathTail,
+      remainingSerialSteps: 1,
+      downstreamTransitiveWork: 0,
+      selfWeight: 400,
+      workId,
+    });
+
+    // 1. Exception safety: throwing fn releases the slot and dispatches highest-priority waiter next
+    const errPool = new PriorityWorkerPool(1);
+    let triggerFail!: () => void;
+    const failGate = new Promise<void>((r) => {
+      triggerFail = r;
+    });
+    const execOrder: string[] = [];
+
+    const pFail = errPool.run(makeKey('failing', 100), async () => {
+      await failGate;
+      throw new Error('worker boom');
+    });
+    const pLow = errPool.run(makeKey('low', 200), async () => {
+      execOrder.push('low');
+      return 'low';
+    });
+    const pHigh = errPool.run(makeKey('high', 5000), async () => {
+      execOrder.push('high');
+      return 'high';
+    });
+
+    triggerFail();
+    await expect(pFail).rejects.toThrow('worker boom');
+    await expect(Promise.all([pLow, pHigh])).resolves.toEqual(['low', 'high']);
+    expect(execOrder).toEqual(['high', 'low']);
+    expect(errPool.activeCount).toBe(0);
+    expect(errPool.pendingCount).toBe(0);
+
+    // 2. Microtask abort race: aborting signal AFTER releaseSlot() calls grant() and BEFORE
+    //    waiter's microtask executes fn() must skip fn() and release the transferred slot to the next waiter.
+    const racePool = new PriorityWorkerPool(1);
+    const raceAbort = new AbortController();
+    let releaseBlocker!: () => void;
+    const blockerGate = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+    let racedFnCalled = false;
+    let pendingCountAtAbort = -1;
+
+    const pBlocker = racePool.run(makeKey('blocker', 10), async () => {
+      await blockerGate;
+      // Schedule abort to run AFTER `finally { this.releaseSlot(); }` dequeues & grants `raced`,
+      // but BEFORE `raced`'s resumption microtask enters `try { ... }`.
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          pendingCountAtAbort = racePool.pendingCount;
+          raceAbort.abort(new Error('raced after grant'));
+        });
+      });
+    });
+
+    const pRaced = racePool.run(
+      makeKey('raced', 5000),
+      async () => {
+        racedFnCalled = true;
+        return 'should-not-run';
+      },
+      raceAbort.signal,
+    );
+    const pFallback = racePool.run(makeKey('fallback', 100), async () => 'fallback-ran');
+
+    expect(racePool.pendingCount).toBe(2);
+    releaseBlocker();
+
+    await pBlocker;
+    await expect(pRaced).rejects.toThrow('raced after grant');
+    await expect(pFallback).resolves.toBe('fallback-ran');
+    expect(pendingCountAtAbort).toBe(1); // proves `raced` was already dequeued & granted before abort fired
+    expect(racedFnCalled).toBe(false);
+    expect(racePool.activeCount).toBe(0);
+    expect(racePool.pendingCount).toBe(0);
+  });
+
+  it('getStatefulTaskPriority excludes already-completed tasks on non-prefix WIP resume', () => {
+    const plan = makePlan(
+      [
+        { id: 'u', name: 'U', targetPath: 'crates/u', sourceFiles: ['t1.c', 't2.c', 't3.c', 't4.c'], dependsOn: [] },
+        { id: 'down', name: 'Down', targetPath: 'crates/down', sourceFiles: ['d1.c', 'd2.c'], dependsOn: ['u'] },
+      ],
+      [
+        makeTask({ id: 't1', unitId: 'u', estimatedLines: 500, difficulty: 'high' }),
+        makeTask({ id: 't2', unitId: 'u', estimatedLines: 400, difficulty: 'medium' }),
+        makeTask({ id: 't3', unitId: 'u', estimatedLines: 300, difficulty: 'medium' }),
+        makeTask({ id: 't4', unitId: 'u', estimatedLines: 100, difficulty: 'low' }),
+        makeTask({ id: 'd1', unitId: 'down', estimatedLines: 200, difficulty: 'medium', dependsOn: ['t1'] }),
+        makeTask({ id: 'd2', unitId: 'down', estimatedLines: 200, difficulty: 'medium', dependsOn: ['d1'] }),
+      ],
+    );
+    const schedule = computeStage3SchedulePriorities(plan);
+    expect(schedule.unitsById.get('u')!.orderedTasks.map((t) => t.id)).toEqual(['t1', 't2', 't3', 't4']);
+
+    const w3 = computeTaskDurationWeight({ estimatedLines: 300, difficulty: 'medium' });
+    const fullP2 = schedule.getStatefulTaskPriority('u', 't2');
+    const prefixP2 = schedule.getStatefulTaskPriority('u', 't2', new Set(['t1']));
+    const nonPrefixP2 = schedule.getStatefulTaskPriority('u', 't2', new Set(['t1', 't3']));
+    const selfIncludedP2 = schedule.getStatefulTaskPriority('u', 't2', new Set(['t1', 't2', 't3']));
+
+    // Prefix completion matches the O(1) suffix fast path identically
+    expect(prefixP2).toEqual(fullP2);
+
+    // Non-prefix resume skips already-completed `t3` in criticalPathTail, remainingSerialSteps, and downstreamTransitiveWork
+    expect(nonPrefixP2.criticalPathTail).toBe(fullP2.criticalPathTail - w3);
+    expect(nonPrefixP2.remainingSerialSteps).toBe(fullP2.remainingSerialSteps - 1);
+    expect(nonPrefixP2.downstreamTransitiveWork).toBe(fullP2.downstreamTransitiveWork - 1);
+    expect(nonPrefixP2.selfWeight).toBe(fullP2.selfWeight);
+
+    // Always counts the queried task `t2` itself even if present in completedTaskIds
+    expect(selfIncludedP2).toEqual(nonPrefixP2);
   });
 });

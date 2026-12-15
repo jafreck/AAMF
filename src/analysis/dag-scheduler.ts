@@ -85,11 +85,53 @@ export interface UnitDagCriticalPathReport {
 
 export interface UnitPriorityInfo {
   readonly unitId: string;
+  readonly mode: UnitExecutionMode;
   readonly unitEstimatedLines: number;
+  readonly unitSerializedCost: number;
+  readonly unitSerialSteps: number;
   readonly downstreamTransitiveLines: number;
+  readonly downstreamTransitiveTasks: number;
   readonly criticalPathWeight: number;
+  readonly remainingSerialSteps: number;
   readonly downstreamUnitCount: number;
-  readonly unitTopoRank: number;
+}
+
+export interface WorkPriorityKey {
+  readonly criticalPathTail: number;
+  readonly remainingSerialSteps: number;
+  readonly downstreamTransitiveWork: number;
+  readonly selfWeight: number;
+  readonly workId: string;
+}
+
+export interface IntraUnitTaskPriority {
+  readonly taskId: string;
+  readonly selfWeight: number;
+  readonly intraCriticalPathTail: number;
+  readonly intraSerialSteps: number;
+  readonly intraDownstreamCount: number;
+}
+
+export interface Stage3UnitScheduleInfo {
+  readonly unitId: string;
+  readonly modeDecision: UnitExecutionModeDecision;
+  readonly orderedTasks: readonly TaskSpec[];
+  readonly unitCriticalPathTail: number;
+  readonly unitSerialStepsTail: number;
+}
+
+export interface Stage3SchedulePriorities {
+  readonly unitPriorities: readonly UnitPriorityInfo[];
+  readonly unitsById: ReadonlyMap<string, Stage3UnitScheduleInfo>;
+  getStatefulTaskPriority(
+    unitId: string,
+    taskId: string,
+    completedTaskIds?: ReadonlySet<string>,
+  ): WorkPriorityKey;
+  getWideSpinePriority(unitId: string): WorkPriorityKey;
+  getWideLeafPriority(unitId: string, taskId: string): WorkPriorityKey;
+  getWideIntegratePriority(unitId: string): WorkPriorityKey;
+  getUnitGatePriority(unitId: string, suffix?: string): WorkPriorityKey;
 }
 
 export interface UnitDagSchedulerOptions {
@@ -97,9 +139,171 @@ export interface UnitDagSchedulerOptions {
   readonly signal?: AbortSignal;
   /** Units already certified or provisional on resume (skipped cleanly). */
   readonly preCompletedUnitIds?: ReadonlySet<string>;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  /** Optional precomputed Stage 3 schedule priorities to avoid recomputing unit priorities. */
+  readonly schedulePriorities?: Stage3SchedulePriorities;
 }
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+const TASK_BASE_OVERHEAD_LINES = 400;
+const DIFFICULTY_WEIGHT_MULTIPLIER: Readonly<Record<TaskSpec['difficulty'], number>> = {
+  low: 0.85,
+  medium: 1.0,
+  high: 1.35,
+};
+const WIDE_UNIT_SPINE_WEIGHT = TASK_BASE_OVERHEAD_LINES + 200;
+const WIDE_UNIT_INTEGRATE_WEIGHT = TASK_BASE_OVERHEAD_LINES + 150;
+
+/**
+ * Duration-weight proxy (in line-equivalents) for a single Stage 3 task.
+ *
+ * Includes a fixed base overhead (`400`) capturing per-task LLM, build/test,
+ * and audit latency so a multi-step serialized chain of small tasks outweighs
+ * a single medium standalone leaf.
+ */
+export function computeTaskDurationWeight(
+  task: Pick<TaskSpec, 'estimatedLines' | 'difficulty'>,
+): number {
+  return Math.round(
+    TASK_BASE_OVERHEAD_LINES
+      + DIFFICULTY_WEIGHT_MULTIPLIER[task.difficulty] * Math.max(1, task.estimatedLines),
+  );
+}
+
+/**
+ * Strict total ordering over Stage 3 work items (negative means `a` has higher
+ * scheduling priority than `b`):
+ * 1. `criticalPathTail` DESC (most serialized remaining path to global completion)
+ * 2. `remainingSerialSteps` DESC (deepest remaining serial hop count)
+ * 3. `downstreamTransitiveWork` DESC (unblocks most downstream tasks/units)
+ * 4. `selfWeight` DESC (LPT: launch heavier/slower task first to prevent stragglers)
+ * 5. `workId` ASC (deterministic tie-break)
+ */
+export function compareWorkPriority(a: WorkPriorityKey, b: WorkPriorityKey): number {
+  return (
+    (b.criticalPathTail - a.criticalPathTail)
+    || (b.remainingSerialSteps - a.remainingSerialSteps)
+    || (b.downstreamTransitiveWork - a.downstreamTransitiveWork)
+    || (b.selfWeight - a.selfWeight)
+    || cmp(a.workId, b.workId)
+  );
+}
+
+/**
+ * Reverse-topological critical-path DP over a unit's intra-unit task DAG.
+ */
+export function computeIntraUnitTaskPriorities(
+  unitTasks: readonly TaskSpec[],
+): Map<string, IntraUnitTaskPriority> {
+  const result = new Map<string, IntraUnitTaskPriority>();
+  if (unitTasks.length === 0) return result;
+
+  const byId = new Map(unitTasks.map((t) => [t.id, t]));
+  const deps = new Map<string, readonly string[]>();
+  const succs = new Map<string, string[]>(unitTasks.map((t) => [t.id, []]));
+
+  for (const t of unitTasks) {
+    const intraDeps = [...new Set(t.dependsOn)].filter((d) => byId.has(d)).sort(cmp);
+    deps.set(t.id, intraDeps);
+    for (const d of intraDeps) {
+      succs.get(d)!.push(t.id);
+    }
+  }
+
+  const topo = topologicalOrderOrThrow(unitTasks.map((t) => t.id), deps, 'Intra-unit task DAG');
+  const descendantsByTask = new Map<string, Set<string>>();
+
+  for (let i = topo.length - 1; i >= 0; i--) {
+    const id = topo[i]!;
+    const selfWeight = computeTaskDurationWeight(byId.get(id)!);
+    let maxSuccTail = 0;
+    let maxSuccSteps = 0;
+    const descendants = new Set<string>();
+
+    for (const succId of succs.get(id) ?? []) {
+      const sp = result.get(succId)!;
+      if (sp.intraCriticalPathTail > maxSuccTail) maxSuccTail = sp.intraCriticalPathTail;
+      if (sp.intraSerialSteps > maxSuccSteps) maxSuccSteps = sp.intraSerialSteps;
+      descendants.add(succId);
+      for (const d of descendantsByTask.get(succId) ?? []) {
+        descendants.add(d);
+      }
+    }
+
+    descendantsByTask.set(id, descendants);
+    result.set(id, {
+      taskId: id,
+      selfWeight,
+      intraCriticalPathTail: selfWeight + maxSuccTail,
+      intraSerialSteps: 1 + maxSuccSteps,
+      intraDownstreamCount: descendants.size,
+    });
+  }
+
+  return result;
+}
+
+function orderUnitTasksWithPriorities(
+  unitTasks: readonly TaskSpec[],
+  intra: ReadonlyMap<string, IntraUnitTaskPriority>,
+): TaskSpec[] {
+  if (unitTasks.length <= 1) return [...unitTasks];
+
+  const byId = new Map(unitTasks.map((t) => [t.id, t]));
+  const inDegree = new Map<string, number>(unitTasks.map((t) => [t.id, 0]));
+  const succs = new Map<string, string[]>(unitTasks.map((t) => [t.id, []]));
+
+  for (const t of unitTasks) {
+    const intraDeps = [...new Set(t.dependsOn)].filter((d) => byId.has(d));
+    inDegree.set(t.id, intraDeps.length);
+    for (const d of intraDeps) {
+      succs.get(d)!.push(t.id);
+    }
+  }
+
+  const cmpTaskId = (aId: string, bId: string): number => {
+    const a = intra.get(aId)!;
+    const b = intra.get(bId)!;
+    return (
+      (b.intraCriticalPathTail - a.intraCriticalPathTail)
+      || (b.intraSerialSteps - a.intraSerialSteps)
+      || (b.intraDownstreamCount - a.intraDownstreamCount)
+      || (b.selfWeight - a.selfWeight)
+      || cmp(aId, bId)
+    );
+  };
+
+  const ready = unitTasks
+    .filter((t) => (inDegree.get(t.id) ?? 0) === 0)
+    .map((t) => t.id)
+    .sort(cmpTaskId);
+
+  const ordered: TaskSpec[] = [];
+  while (ready.length > 0) {
+    const cur = ready.shift()!;
+    ordered.push(byId.get(cur)!);
+    for (const next of succs.get(cur) ?? []) {
+      const deg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) {
+        ready.push(next);
+        ready.sort(cmpTaskId);
+      }
+    }
+  }
+  return ordered;
+}
+
+/**
+ * Priority-ordered Kahn's topological sort of intra-unit tasks, always picking
+ * the ready task with highest `intraCriticalPathTail DESC, intraSerialSteps DESC,
+ * intraDownstreamCount DESC, selfWeight DESC, id ASC`.
+ */
+export function orderUnitTasksByCriticalPath(unitTasks: readonly TaskSpec[]): TaskSpec[] {
+  if (unitTasks.length <= 1) return [...unitTasks];
+  return orderUnitTasksWithPriorities(unitTasks, computeIntraUnitTaskPriorities(unitTasks));
+}
 
 /** Kahn's topological sort with upfront cycle & unknown-dependency validation. */
 export function topologicalOrderOrThrow(
@@ -541,78 +745,421 @@ export function estimateUnitDagCriticalPath(
 }
 
 /**
- * Compute priority-inversion-free unit priorities weighted by critical-path
- * tail (`criticalPathWeight DESC`, `downstreamTransitiveLines DESC`,
- * `downstreamUnitCount DESC`, `unitId ASC`).
- *
- * Guarantees hub units (e.g. `core`, `extension-api`) ALWAYS launch ahead of
- * independent leaf units when concurrency slots are contested.
+ * Precompute execution-aware Stage 3 unit and task critical-path priorities
+ * and provide exact remaining-serialized-tail `WorkPriorityKey` constructors
+ * for every Stage 3 work item (stateful task, wide Step A spine, wide Step B
+ * leaf, wide Step C integration, and Unit Gate).
  */
-export function computeUnitPriorities(plan: FrozenPlan): UnitPriorityInfo[] {
+export function computeStage3SchedulePriorities(
+  plan: FrozenPlan,
+  wideUnitThresholds?: WideUnitModeThresholds,
+): Stage3SchedulePriorities {
   const unitIds = plan.units.map((u) => u.id);
   const unitDeps = new Map<string, readonly string[]>(
-    plan.units.map((u) => [u.id, [...u.dependsOn].sort(cmp)]),
+    plan.units.map((u) => [u.id, [...new Set(u.dependsOn)].sort(cmp)]),
   );
   const unitTopo = topologicalOrderOrThrow(unitIds, unitDeps, 'Unit DAG');
 
-  const unitLines = new Map<string, number>(plan.units.map((u) => [u.id, 0]));
+  const tasksByUnit = new Map<string, TaskSpec[]>(unitIds.map((id) => [id, []]));
   for (const task of plan.tasks) {
-    unitLines.set(task.unitId, (unitLines.get(task.unitId) ?? 0) + Math.max(1, task.estimatedLines));
-  }
-  for (const unit of plan.units) {
-    if ((unitLines.get(unit.id) ?? 0) === 0) unitLines.set(unit.id, 1);
+    tasksByUnit.get(task.unitId)?.push(task);
   }
 
-  const unitTopoRank = new Map<string, number>();
-  const unitRev = new Map<string, Set<string>>(unitIds.map((id) => [id, new Set()]));
+  const unitChildren = new Map<string, string[]>(unitIds.map((id) => [id, []]));
   for (const id of unitTopo) {
-    let rank = 0;
     for (const dep of unitDeps.get(id) ?? []) {
-      rank = Math.max(rank, (unitTopoRank.get(dep) ?? 0) + 1);
-      unitRev.get(dep)?.add(id);
+      unitChildren.get(dep)!.push(id);
     }
-    unitTopoRank.set(id, rank);
   }
 
-  const downstreamUnits = new Map<string, Set<string>>();
-  const criticalPathWeight = new Map<string, number>();
+  interface InternalUnitSchedule {
+    readonly unitId: string;
+    readonly modeDecision: UnitExecutionModeDecision;
+    readonly zeroSpine: boolean;
+    readonly orderedTasks: readonly TaskSpec[];
+    readonly intraTaskPriorities: ReadonlyMap<string, IntraUnitTaskPriority>;
+    readonly statefulIndexByTaskId: ReadonlyMap<string, number>;
+    readonly statefulSuffixWeight: readonly number[];
+    readonly spineWeight: number;
+    readonly integrateWeight: number;
+    readonly gateWeight: number;
+    readonly unitSerializedCost: number;
+    readonly unitSerialSteps: number;
+    downstreamUnitTail: number;
+    downstreamUnitSerialSteps: number;
+    downstreamTransitiveTasks: number;
+    downstreamTransitiveLines: number;
+    downstreamUnitCount: number;
+    unitCriticalPathTail: number;
+    unitSerialStepsTail: number;
+  }
+
+  const internalByUnit = new Map<string, InternalUnitSchedule>();
+  for (const unit of plan.units) {
+    const rawTasks = tasksByUnit.get(unit.id) ?? [];
+    const intraTaskPriorities = computeIntraUnitTaskPriorities(rawTasks);
+    const orderedTasks = orderUnitTasksWithPriorities(rawTasks, intraTaskPriorities);
+    const modeDecision = classifyUnitExecutionMode(orderedTasks, wideUnitThresholds);
+    const zeroSpine = modeDecision.mode === 'wide-unit' && modeDecision.zeroSpine === true;
+    const spineWeight = modeDecision.mode === 'wide-unit' && !zeroSpine ? WIDE_UNIT_SPINE_WEIGHT : 0;
+    const integrateWeight = modeDecision.mode === 'wide-unit' && !zeroSpine ? WIDE_UNIT_INTEGRATE_WEIGHT : 0;
+    const gateWeight = TASK_BASE_OVERHEAD_LINES + Math.round(0.15 * modeDecision.totalEstimatedLines);
+
+    const statefulIndexByTaskId = new Map<string, number>();
+    const statefulSuffixWeight = new Array<number>(orderedTasks.length + 1).fill(0);
+    for (let i = orderedTasks.length - 1; i >= 0; i--) {
+      const t = orderedTasks[i]!;
+      statefulIndexByTaskId.set(t.id, i);
+      statefulSuffixWeight[i] =
+        intraTaskPriorities.get(t.id)!.selfWeight + statefulSuffixWeight[i + 1]!;
+    }
+
+    let unitSerializedCost: number;
+    let unitSerialSteps: number;
+    if (modeDecision.mode === 'stateful-unit-branch') {
+      unitSerializedCost = statefulSuffixWeight[0]! + gateWeight;
+      unitSerialSteps = orderedTasks.length + 1;
+    } else {
+      let maxIntraTail = 0;
+      let maxIntraSteps = 0;
+      for (const t of orderedTasks) {
+        const ip = intraTaskPriorities.get(t.id)!;
+        if (ip.intraCriticalPathTail > maxIntraTail) maxIntraTail = ip.intraCriticalPathTail;
+        if (ip.intraSerialSteps > maxIntraSteps) maxIntraSteps = ip.intraSerialSteps;
+      }
+      unitSerializedCost = spineWeight + maxIntraTail + integrateWeight + gateWeight;
+      unitSerialSteps = (zeroSpine ? 0 : 2) + maxIntraSteps + 1;
+    }
+
+    internalByUnit.set(unit.id, {
+      unitId: unit.id,
+      modeDecision,
+      zeroSpine,
+      orderedTasks,
+      intraTaskPriorities,
+      statefulIndexByTaskId,
+      statefulSuffixWeight,
+      spineWeight,
+      integrateWeight,
+      gateWeight,
+      unitSerializedCost,
+      unitSerialSteps,
+      downstreamUnitTail: 0,
+      downstreamUnitSerialSteps: 0,
+      downstreamTransitiveTasks: 0,
+      downstreamTransitiveLines: 0,
+      downstreamUnitCount: 0,
+      unitCriticalPathTail: unitSerializedCost,
+      unitSerialStepsTail: unitSerialSteps,
+    });
+  }
+
+  const downstreamUnitsByUnit = new Map<string, Set<string>>();
+  const unitsById = new Map<string, Stage3UnitScheduleInfo>();
+
   for (let i = unitTopo.length - 1; i >= 0; i--) {
     const id = unitTopo[i]!;
+    const u = internalByUnit.get(id)!;
     const reach = new Set<string>();
-    let maxChildTail = 0;
-    for (const child of unitRev.get(id) ?? []) {
-      reach.add(child);
-      for (const gc of downstreamUnits.get(child) ?? []) reach.add(gc);
-      maxChildTail = Math.max(maxChildTail, criticalPathWeight.get(child) ?? 0);
+    let downstreamUnitTail = 0;
+    let downstreamUnitSerialSteps = 0;
+
+    for (const childId of unitChildren.get(id) ?? []) {
+      const child = internalByUnit.get(childId)!;
+      reach.add(childId);
+      for (const desc of downstreamUnitsByUnit.get(childId) ?? []) {
+        reach.add(desc);
+      }
+      if (child.unitCriticalPathTail > downstreamUnitTail) {
+        downstreamUnitTail = child.unitCriticalPathTail;
+      }
+      if (child.unitSerialStepsTail > downstreamUnitSerialSteps) {
+        downstreamUnitSerialSteps = child.unitSerialStepsTail;
+      }
     }
-    downstreamUnits.set(id, reach);
-    const selfLines = unitLines.get(id) ?? 1;
-    criticalPathWeight.set(id, selfLines + maxChildTail + reach.size * 500);
+
+    downstreamUnitsByUnit.set(id, reach);
+    let downstreamTransitiveTasks = 0;
+    let downstreamTransitiveLines = 0;
+    for (const descId of reach) {
+      const desc = internalByUnit.get(descId)!;
+      downstreamTransitiveTasks += desc.orderedTasks.length;
+      downstreamTransitiveLines += desc.modeDecision.totalEstimatedLines;
+    }
+
+    u.downstreamUnitTail = downstreamUnitTail;
+    u.downstreamUnitSerialSteps = downstreamUnitSerialSteps;
+    u.downstreamTransitiveTasks = downstreamTransitiveTasks;
+    u.downstreamTransitiveLines = downstreamTransitiveLines;
+    u.downstreamUnitCount = reach.size;
+    u.unitCriticalPathTail = u.unitSerializedCost + downstreamUnitTail;
+    u.unitSerialStepsTail = u.unitSerialSteps + downstreamUnitSerialSteps;
+
+    unitsById.set(id, {
+      unitId: id,
+      modeDecision: u.modeDecision,
+      orderedTasks: u.orderedTasks,
+      unitCriticalPathTail: u.unitCriticalPathTail,
+      unitSerialStepsTail: u.unitSerialStepsTail,
+    });
   }
 
-  return plan.units
+  const unitPriorities: UnitPriorityInfo[] = plan.units
     .map((unit) => {
-      const reach = downstreamUnits.get(unit.id) ?? new Set<string>();
-      let downstreamTransitiveLines = 0;
-      for (const childId of reach) {
-        downstreamTransitiveLines += unitLines.get(childId) ?? 0;
-      }
+      const u = internalByUnit.get(unit.id)!;
       return {
         unitId: unit.id,
-        unitEstimatedLines: unitLines.get(unit.id) ?? 1,
-        downstreamTransitiveLines,
-        criticalPathWeight: criticalPathWeight.get(unit.id) ?? 1,
-        downstreamUnitCount: reach.size,
-        unitTopoRank: unitTopoRank.get(unit.id) ?? 0,
+        mode: u.modeDecision.mode,
+        unitEstimatedLines: u.modeDecision.totalEstimatedLines,
+        unitSerializedCost: u.unitSerializedCost,
+        unitSerialSteps: u.unitSerialSteps,
+        downstreamTransitiveLines: u.downstreamTransitiveLines,
+        downstreamTransitiveTasks: u.downstreamTransitiveTasks,
+        criticalPathWeight: u.unitCriticalPathTail,
+        remainingSerialSteps: u.unitSerialStepsTail,
+        downstreamUnitCount: u.downstreamUnitCount,
       };
     })
     .sort(
       (a, b) =>
         (b.criticalPathWeight - a.criticalPathWeight)
+        || (b.remainingSerialSteps - a.remainingSerialSteps)
+        || (b.downstreamTransitiveTasks - a.downstreamTransitiveTasks)
         || (b.downstreamTransitiveLines - a.downstreamTransitiveLines)
         || (b.downstreamUnitCount - a.downstreamUnitCount)
+        || (b.unitSerializedCost - a.unitSerializedCost)
         || cmp(a.unitId, b.unitId),
     );
+
+  const requireUnit = (unitId: string): InternalUnitSchedule => {
+    const u = internalByUnit.get(unitId);
+    if (!u) {
+      throw new Error(`Unknown unit "${unitId}" in Stage 3 schedule priorities`);
+    }
+    return u;
+  };
+
+  const getUnitGatePriority = (unitId: string, suffix?: string): WorkPriorityKey => {
+    const u = requireUnit(unitId);
+    return {
+      criticalPathTail: u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps: 1 + u.downstreamUnitSerialSteps,
+      downstreamTransitiveWork: u.downstreamTransitiveTasks,
+      selfWeight: u.gateWeight,
+      workId: suffix ? `gate:${unitId}:${suffix}` : `gate:${unitId}`,
+    };
+  };
+
+  const getStatefulTaskPriority = (
+    unitId: string,
+    taskId: string,
+    completedTaskIds?: ReadonlySet<string>,
+  ): WorkPriorityKey => {
+    const u = requireUnit(unitId);
+    const idx = u.statefulIndexByTaskId.get(taskId);
+    if (idx === undefined) {
+      return getUnitGatePriority(unitId, `task:${taskId}`);
+    }
+    const selfWeight = u.intraTaskPriorities.get(taskId)!.selfWeight;
+    let remainingTasksWeight: number;
+    let remainingTaskCount: number;
+    if (!completedTaskIds || completedTaskIds.size === 0) {
+      remainingTasksWeight = u.statefulSuffixWeight[idx]!;
+      remainingTaskCount = u.orderedTasks.length - idx;
+    } else {
+      remainingTasksWeight = selfWeight;
+      remainingTaskCount = 1;
+      for (let j = idx + 1; j < u.orderedTasks.length; j++) {
+        const t = u.orderedTasks[j]!;
+        if (completedTaskIds.has(t.id)) continue;
+        remainingTasksWeight += u.intraTaskPriorities.get(t.id)!.selfWeight;
+        remainingTaskCount += 1;
+      }
+    }
+    return {
+      criticalPathTail: remainingTasksWeight + u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps: remainingTaskCount + 1 + u.downstreamUnitSerialSteps,
+      downstreamTransitiveWork: (remainingTaskCount - 1) + u.downstreamTransitiveTasks,
+      selfWeight,
+      workId: `task:${unitId}:${taskId}`,
+    };
+  };
+
+  const getWideSpinePriority = (unitId: string): WorkPriorityKey => {
+    const u = requireUnit(unitId);
+    return {
+      criticalPathTail: u.unitCriticalPathTail,
+      remainingSerialSteps: u.unitSerialStepsTail,
+      downstreamTransitiveWork: u.orderedTasks.length + u.downstreamTransitiveTasks,
+      selfWeight: u.spineWeight,
+      workId: `spine:${unitId}`,
+    };
+  };
+
+  const getWideLeafPriority = (unitId: string, taskId: string): WorkPriorityKey => {
+    const u = requireUnit(unitId);
+    const ip = u.intraTaskPriorities.get(taskId);
+    if (!ip) {
+      return getUnitGatePriority(unitId, `leaf:${taskId}`);
+    }
+    return {
+      criticalPathTail: ip.intraCriticalPathTail + u.integrateWeight + u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps: ip.intraSerialSteps + (u.zeroSpine ? 0 : 1) + 1 + u.downstreamUnitSerialSteps,
+      downstreamTransitiveWork: ip.intraDownstreamCount + u.downstreamTransitiveTasks,
+      selfWeight: ip.selfWeight,
+      workId: `leaf:${unitId}:${taskId}`,
+    };
+  };
+
+  const getWideIntegratePriority = (unitId: string): WorkPriorityKey => {
+    const u = requireUnit(unitId);
+    return {
+      criticalPathTail: u.integrateWeight + u.gateWeight + u.downstreamUnitTail,
+      remainingSerialSteps: (u.zeroSpine ? 0 : 1) + 1 + u.downstreamUnitSerialSteps,
+      downstreamTransitiveWork: u.downstreamTransitiveTasks,
+      selfWeight: u.integrateWeight,
+      workId: `integrate:${unitId}`,
+    };
+  };
+
+  return {
+    unitPriorities,
+    unitsById,
+    getStatefulTaskPriority,
+    getWideSpinePriority,
+    getWideLeafPriority,
+    getWideIntegratePriority,
+    getUnitGatePriority,
+  };
+}
+
+/**
+ * Compute execution-aware, priority-inversion-free unit priorities derived
+ * directly from `computeStage3SchedulePriorities`.
+ */
+export function computeUnitPriorities(
+  plan: FrozenPlan,
+  wideUnitThresholds?: WideUnitModeThresholds,
+): UnitPriorityInfo[] {
+  return [...computeStage3SchedulePriorities(plan, wideUnitThresholds).unitPriorities];
+}
+
+function createPriorityPoolAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('PriorityWorkerPool work item aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+interface PriorityWaiter {
+  readonly priority: WorkPriorityKey;
+  readonly grant: () => void;
+  readonly abort: () => void;
+  readonly signal?: AbortSignal;
+  readonly onAbort?: () => void;
+}
+
+/**
+ * Global priority-ordered work-slot scheduler replacing FIFO `p-limit`.
+ *
+ * Bounds concurrent Stage 3 work items to `capacity` while always admitting
+ * the highest-priority queued item according to `compareWorkPriority`.
+ * Aborted waiters are removed immediately without acquiring a slot.
+ */
+export class PriorityWorkerPool {
+  private readonly capacity: number;
+  private active = 0;
+  private readonly queue: PriorityWaiter[] = [];
+
+  constructor(capacity: number) {
+    const normalized = Number.isFinite(capacity) ? Math.floor(capacity) : 1;
+    this.capacity = Math.max(1, normalized);
+  }
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  get pendingCount(): number {
+    return this.queue.length;
+  }
+
+  async run<T>(
+    priority: WorkPriorityKey,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw createPriorityPoolAbortError(signal);
+    }
+
+    if (this.active >= this.capacity) {
+      await new Promise<void>((resolve, reject) => {
+        const waiter: PriorityWaiter = {
+          priority,
+          grant: () => {
+            if (signal && waiter.onAbort) {
+              signal.removeEventListener('abort', waiter.onAbort);
+            }
+            resolve();
+          },
+          abort: () => {
+            reject(createPriorityPoolAbortError(signal));
+          },
+          ...(signal ? { signal } : {}),
+          ...(signal
+            ? {
+                onAbort: () => {
+                  const idx = this.queue.indexOf(waiter);
+                  if (idx >= 0) {
+                    this.queue.splice(idx, 1);
+                  }
+                  waiter.abort();
+                },
+              }
+            : {}),
+        };
+        this.queue.push(waiter);
+        if (signal && waiter.onAbort) {
+          signal.addEventListener('abort', waiter.onAbort, { once: true });
+        }
+      });
+    } else {
+      this.active += 1;
+    }
+
+    try {
+      if (signal?.aborted) {
+        throw createPriorityPoolAbortError(signal);
+      }
+      return await fn();
+    } finally {
+      this.releaseSlot();
+    }
+  }
+
+  private releaseSlot(): void {
+    while (this.queue.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < this.queue.length; i++) {
+        if (compareWorkPriority(this.queue[i]!.priority, this.queue[bestIdx]!.priority) < 0) {
+          bestIdx = i;
+        }
+      }
+      const [next] = this.queue.splice(bestIdx, 1);
+      if (!next) break;
+      if (next.signal?.aborted) {
+        if (next.onAbort) next.signal.removeEventListener('abort', next.onAbort);
+        next.abort();
+        continue;
+      }
+      next.grant();
+      return;
+    }
+    this.active -= 1;
+  }
 }
 
 /**
@@ -628,7 +1175,9 @@ export async function runUnitDagStage3<TUnitOut>(
   runUnit: (unit: CompilationUnitSpec, priority: UnitPriorityInfo) => Promise<TUnitOut>,
   options: UnitDagSchedulerOptions,
 ): Promise<Map<string, TUnitOut>> {
-  const priorities = computeUnitPriorities(plan);
+  const priorities =
+    options.schedulePriorities?.unitPriorities
+    ?? computeUnitPriorities(plan, options.wideUnitThresholds);
   const priorityById = new Map(priorities.map((p) => [p.unitId, p]));
   const priorityRank = new Map(priorities.map((p, idx) => [p.unitId, idx]));
   const unitById = new Map(plan.units.map((u) => [u.id, u]));
