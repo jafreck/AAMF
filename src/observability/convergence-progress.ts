@@ -1,13 +1,12 @@
 /**
- * Read-only Stage 4 ("Finalize & Certify") progress reconciliation from
- * `<stateDir>/run.db` and active agent metadata under `<stateDir>/logs/agents/`.
+ * Generalized read-only convergence progress reconciliation for BOTH:
+ *   - Stage 4 ("Functional & Oracle Convergence", `safe/oracle`)
+ *   - Stage 5 ("Cross-Unit Parity Audit & Finalization", `safe/verified` -> `safe/final`)
  *
- * Designed to work live against already-running migrations even when
- * `progress.json` still reports Stage 3, with strictly read-only SQLite access,
- * orphan-safe `.meta.json` filtering, session-aware active timing, and bounded
- * payload sizes for `/api/snapshot` and SSE streaming.
+ * Reads strictly read-only from `<stateDir>/run.db` and active agent metadata
+ * under `<stateDir>/logs/agents/`, with zero duplicated projector logic.
  *
- * @module observability/stage4-progress
+ * @module observability/convergence-progress
  */
 
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -43,13 +42,17 @@ import type {
   Stage4WaveWorkerSummary,
 } from './progress.js';
 
-export const STAGE4_LABEL = 'Stage 4: Finalize & Certify';
+export type ConvergenceStage = 4 | 5;
+
+export const STAGE4_LABEL = 'Stage 4: Functional & Oracle Convergence';
+export const STAGE5_LABEL = 'Stage 5: Cross-Unit Parity Audit & Finalization';
 
 const MAX_FINDINGS_PER_GATE = 5;
 const MAX_FINDING_MESSAGE_CHARS = 300;
 const MAX_ERROR_CHARS = 300;
 const MAX_OPEN_OBLIGATION_ITEMS = 200;
 const ROUND_CLUSTER_WINDOW_MS = 15_000;
+const ROUND_SPAN_TOLERANCE_MS = 2_000;
 const MAX_RECENT_META_FILES = 24;
 const MAX_AGENTS_DIR_CACHE_ENTRIES = 64;
 const PAUSE_GAP_THRESHOLD_MS = 20 * 60 * 1000;
@@ -62,7 +65,7 @@ interface InternalGateEntry {
   readonly sessionId?: string;
 }
 
-interface InternalStage4Span {
+interface InternalConvergenceSpan {
   readonly spanId: string;
   readonly parentSpanId?: string;
   readonly kind: string;
@@ -83,7 +86,6 @@ interface MutableRound {
   lastGateAt: string;
   readonly gates: Stage4GateStatus[];
   readonly gateNames: Set<string>;
-  /** Gate names already replaced during an in-place cold-certification pass on this round. */
   replacedGateNames?: Set<string>;
   verifyDurationMs: number;
   sessionId?: string;
@@ -92,7 +94,8 @@ interface MutableRound {
   wave?: Stage4WaveSummary;
 }
 
-export interface ActiveStage4MetaFilter {
+export interface ActiveConvergenceMetaFilter {
+  readonly stage: ConvergenceStage;
   readonly generation: number;
   readonly completedIds: ReadonlySet<string>;
   readonly latestGateAt?: string;
@@ -111,14 +114,14 @@ interface AgentsDirCacheEntry {
 
 const agentsDirCache = new Map<string, AgentsDirCacheEntry>();
 
-export interface LoadStage4ProgressOptions {
+export interface LoadConvergenceProgressOptions {
+  readonly stage: ConvergenceStage;
   readonly stateDir: string;
   readonly dbPath: string;
   readonly currentStage: number;
   readonly runStatus: RunProcessStatus;
   readonly safePoints: readonly SafePointSummary[];
-  readonly maxStage4Rounds?: number;
-  /** Live `run.lock` `acquiredAt` timestamp (`null` if already inspected and inactive; `undefined` to inspect lazily). */
+  readonly maxConvergenceRounds?: number;
   readonly lockAcquiredAt?: string | null;
   readonly lockPid?: number;
   readonly activeSessionId?: string;
@@ -128,10 +131,10 @@ export interface LoadStage4ProgressOptions {
   readonly now?: () => number;
 }
 
-export interface ReconcileStage4Options {
+export interface ReconcileConvergenceOptions {
   readonly stateDir: string;
   readonly dbPath?: string;
-  readonly maxStage4Rounds?: number;
+  readonly maxConvergenceRounds?: number;
   readonly lockAcquiredAt?: string | null;
   readonly lockPid?: number;
   readonly activeSessionId?: string;
@@ -139,6 +142,19 @@ export interface ReconcileStage4Options {
   readonly hostname?: string;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly now?: () => number;
+}
+
+export interface ConvergenceGateRoundInput {
+  readonly scopeId: string;
+  readonly gateName: string;
+  readonly treeOid: string;
+  readonly passed: boolean;
+  readonly createdAt: string;
+  readonly sessionId?: string;
+}
+
+function primaryScopeForStage(stage: ConvergenceStage): 'oracle' | 'verified' {
+  return stage === 4 ? 'oracle' : 'verified';
 }
 
 function asString(value: unknown): string {
@@ -154,6 +170,16 @@ function asNumber(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+function asOptionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : [];
+}
+
 function cleanAndTruncate(text: string, maxChars: number): string {
   const cleaned = stripVTControlCharacters(text).replace(/\r\n/g, '\n').trim();
   if (cleaned.length <= maxChars) return cleaned;
@@ -162,10 +188,10 @@ function cleanAndTruncate(text: string, maxChars: number): string {
 
 function hasTable(db: DatabaseSync, table: string): boolean {
   try {
-    const row = db
-      .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`)
-      .get(table) as RawRow | undefined;
-    return row !== undefined;
+    return (
+      db.prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table)
+      !== undefined
+    );
   } catch {
     return false;
   }
@@ -192,17 +218,7 @@ function parseMetaJson(raw: unknown): Record<string, unknown> | undefined {
   }
 }
 
-function asStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
-}
-
-function asOptionalNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  return undefined;
-}
-
-function parseStage4Findings(rawJson: unknown): {
+function parseGateFindings(rawJson: unknown): {
   readonly findingCount: number;
   readonly findings: readonly Stage4FindingExcerpt[];
 } {
@@ -217,9 +233,7 @@ function parseStage4Findings(rawJson: unknown): {
       if (!item || typeof item !== 'object') continue;
       const rec = item as Record<string, unknown>;
       const filePath = asOptionalString(rec['filePath']);
-      const line = typeof rec['line'] === 'number' && Number.isFinite(rec['line'])
-        ? rec['line']
-        : undefined;
+      const line = asOptionalNumber(rec['line']);
       findings.push({
         id: asString(rec['id']) || 'finding',
         severity: asString(rec['severity']) || 'error',
@@ -243,11 +257,20 @@ function isDiffAuditGateName(gateName: string): boolean {
   return gateName === 'diff-audit' || gateName.endsWith('-diff-audit');
 }
 
+function isOracleGateName(gateName: string): boolean {
+  return (
+    gateName === 'oracle-verify'
+    || gateName === 'oracle'
+    || gateName.endsWith('-oracle')
+    || gateName.endsWith('-synthesized-oracle')
+  );
+}
+
 function canonicalGateRank(gateName: string): number {
-  if (gateName === 'verified-build' || gateName.endsWith('-build')) return 0;
-  if (gateName === 'verified-lint' || gateName.endsWith('-lint')) return 1;
-  if (gateName === 'verified-test' || gateName.endsWith('-test')) return 2;
-  if (gateName === 'oracle-verify' || gateName.includes('oracle')) return 3;
+  if (gateName.endsWith('-build')) return 0;
+  if (gateName.endsWith('-lint')) return 1;
+  if (gateName.endsWith('-test')) return 2;
+  if (isOracleGateName(gateName)) return 3;
   if (isAuditGateName(gateName)) return 4;
   return 5;
 }
@@ -259,26 +282,20 @@ function mapInvocationStatus(raw: string): Stage4InvocationSummary['status'] {
   return 'failed';
 }
 
-async function parseActiveStage4MetaFile(
+async function parseActiveMetaFile(
   filePath: string,
   fallbackMtimeMs: number,
-  filter: ActiveStage4MetaFilter,
+  filter: ActiveConvergenceMetaFilter,
 ): Promise<Stage4InvocationSummary | undefined> {
   try {
     const meta = JSON.parse(await readFile(filePath, 'utf-8')) as Record<string, unknown>;
     if (meta['status'] !== 'running') return undefined;
-    if (parseStageNumber(meta['stage']) !== 4) return undefined;
+    if (parseStageNumber(meta['stage']) !== filter.stage) return undefined;
 
     const id = asOptionalString(meta['id']);
     const startedAt = asOptionalString(meta['startedAt']) ?? new Date(fallbackMtimeMs).toISOString();
-    const metaGeneration =
-      typeof meta['generation'] === 'number' && Number.isFinite(meta['generation'])
-        ? meta['generation']
-        : undefined;
-    const pid =
-      typeof meta['pid'] === 'number' && Number.isFinite(meta['pid'])
-        ? meta['pid']
-        : undefined;
+    const metaGeneration = asOptionalNumber(meta['generation']);
+    const pid = asOptionalNumber(meta['pid']);
     const hostname = asOptionalString(meta['hostname']);
     const sessionId = asOptionalString(meta['sessionId']);
 
@@ -337,40 +354,39 @@ async function parseActiveStage4MetaFile(
   }
 }
 
-function storeAgentsDirCache(agentsDir: string, entry: AgentsDirCacheEntry): void {
-  if (agentsDirCache.size >= MAX_AGENTS_DIR_CACHE_ENTRIES && !agentsDirCache.has(agentsDir)) {
+function storeAgentsDirCache(cacheKey: string, entry: AgentsDirCacheEntry): void {
+  if (agentsDirCache.size >= MAX_AGENTS_DIR_CACHE_ENTRIES && !agentsDirCache.has(cacheKey)) {
     agentsDirCache.clear();
   }
-  agentsDirCache.set(agentsDir, entry);
+  agentsDirCache.set(cacheKey, entry);
 }
 
-function compareStage4Invocations(a: Stage4InvocationSummary, b: Stage4InvocationSummary): number {
+function compareInvocations(a: Stage4InvocationSummary, b: Stage4InvocationSummary): number {
   const aTs = a.startedAt ?? a.createdAt;
   const bTs = b.startedAt ?? b.createdAt;
   return aTs.localeCompare(bTs) || (a.id ?? '').localeCompare(b.id ?? '');
 }
 
 /**
- * Inspect only the newest agent `.meta.json` files under `<stateDir>/logs/agents/`
- * with directory `mtimeNs` caching and strict orphan filtering so dead PIDs,
- * mismatched sessions, cross-generation files, or pre-lock/pre-gate `.meta.json`
- * files never masquerade as live Stage 4 work. Returns ALL currently live
- * Stage 4 invocations sorted deterministically by `startedAt` ascending.
+ * Inspect newest `.meta.json` files under `<stateDir>/logs/agents/` with
+ * directory `mtimeNs` caching and strict orphan filtering for `filter.stage`.
  */
-export async function findActiveStage4Metas(
+export async function findActiveConvergenceMetas(
   stateDir: string,
-  filter: ActiveStage4MetaFilter,
+  filter: ActiveConvergenceMetaFilter,
 ): Promise<readonly Stage4InvocationSummary[]> {
   const agentsDir = join(resolve(stateDir), 'logs', 'agents');
+  const cacheBucket = `${agentsDir}#stage${filter.stage}`;
   let dirMtimeNs: bigint;
   try {
     dirMtimeNs = (await stat(agentsDir, { bigint: true })).mtimeNs;
   } catch {
-    agentsDirCache.delete(agentsDir);
+    agentsDirCache.delete(cacheBucket);
     return [];
   }
 
   const filterKey = [
+    filter.stage,
     filter.generation,
     filter.lockAcquiredAt ?? '',
     filter.lockPid ?? '',
@@ -379,14 +395,14 @@ export async function findActiveStage4Metas(
     filter.latestGateAt ?? '',
   ].join('|');
 
-  const cached = agentsDirCache.get(agentsDir);
+  const cached = agentsDirCache.get(cacheBucket);
   if (cached && cached.dirMtimeNs === dirMtimeNs && cached.filterKey === filterKey) {
     if (cached.activeFilePaths.length === 0) return [];
     const refreshed = await Promise.all(
       cached.activeFilePaths.map(async (filePath) => {
         try {
           const fileStat = await stat(filePath);
-          const parsed = await parseActiveStage4MetaFile(filePath, fileStat.mtimeMs, filter);
+          const parsed = await parseActiveMetaFile(filePath, fileStat.mtimeMs, filter);
           return parsed ? { filePath, parsed } : undefined;
         } catch {
           return undefined;
@@ -396,7 +412,7 @@ export async function findActiveStage4Metas(
     const valid = refreshed.filter(
       (item): item is { filePath: string; parsed: Stage4InvocationSummary } => item !== undefined,
     );
-    valid.sort((a, b) => compareStage4Invocations(a.parsed, b.parsed));
+    valid.sort((a, b) => compareInvocations(a.parsed, b.parsed));
     cached.activeFilePaths = valid.map((item) => item.filePath);
     return valid.map((item) => item.parsed);
   }
@@ -405,11 +421,11 @@ export async function findActiveStage4Metas(
   try {
     names = (await readdir(agentsDir)).filter((f) => f.endsWith('.meta.json'));
   } catch {
-    agentsDirCache.delete(agentsDir);
+    agentsDirCache.delete(cacheBucket);
     return [];
   }
   if (names.length === 0) {
-    storeAgentsDirCache(agentsDir, { dirMtimeNs, filterKey, activeFilePaths: [] });
+    storeAgentsDirCache(cacheBucket, { dirMtimeNs, filterKey, activeFilePaths: [] });
     return [];
   }
 
@@ -432,24 +448,22 @@ export async function findActiveStage4Metas(
 
   const parsedEntries = await Promise.all(
     newest.map(async (item) => {
-      const parsed = await parseActiveStage4MetaFile(item.fullPath, item.mtimeMs, filter);
+      const parsed = await parseActiveMetaFile(item.fullPath, item.mtimeMs, filter);
       return parsed ? { filePath: item.fullPath, parsed } : undefined;
     }),
   );
 
   const active = parsedEntries
     .filter((item): item is { filePath: string; parsed: Stage4InvocationSummary } => item !== undefined)
-    .sort((a, b) => compareStage4Invocations(a.parsed, b.parsed));
+    .sort((a, b) => compareInvocations(a.parsed, b.parsed));
 
-  storeAgentsDirCache(agentsDir, {
+  storeAgentsDirCache(cacheBucket, {
     dirMtimeNs,
     filterKey,
     activeFilePaths: active.map((item) => item.filePath),
   });
   return active.map((item) => item.parsed);
 }
-
-const ROUND_SPAN_TOLERANCE_MS = 2_000;
 
 function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRound[] {
   const rounds: MutableRound[] = [];
@@ -475,13 +489,10 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
       && !current.gateNames.has(gate.gateName)
       && (withinWindow || isAuditGateName(gate.gateName));
 
-    // Warm-pass (optionally followed by a passing cross-unit audit) followed by
-    // mandatory cold certification on the same tree inside the same round/session
-    // replaces the warm gates in place instead of opening a duplicate round. Any
-    // prior failing gate or sessionId change still opens a new round.
     const canReplaceColdCertGate =
       sameTreeAndScope
-      && (current.scopeId === 'verified'
+      && (current.scopeId === 'oracle'
+        || current.scopeId === 'verified'
         || current.scopeId === 'final'
         || current.scopeId.startsWith('final-'))
       && !isAuditGateName(gate.gateName)
@@ -503,11 +514,8 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
       }
     } else if (canReplaceColdCertGate) {
       const existingIdx = current.gates.findIndex((g) => g.gateName === gate.gateName);
-      if (existingIdx >= 0) {
-        current.gates[existingIdx] = gate;
-      } else {
-        current.gates.push(gate);
-      }
+      if (existingIdx >= 0) current.gates[existingIdx] = gate;
+      else current.gates.push(gate);
       current.replacedGateNames ??= new Set<string>();
       current.replacedGateNames.add(gate.gateName);
       current.verifyDurationMs += entry.durationMs;
@@ -538,24 +546,17 @@ function groupGatesIntoRounds(entries: readonly InternalGateEntry[]): MutableRou
   return rounds;
 }
 
-export interface Stage4GateRoundInput {
-  readonly scopeId: string;
-  readonly gateName: string;
-  readonly treeOid: string;
-  readonly passed: boolean;
-  readonly createdAt: string;
-  readonly sessionId?: string;
-}
-
 /**
- * Count distinct Stage 4 `verified` verification rounds using the exact same
- * round-grouping rules as the Stage 4 progress projector.
+ * Count distinct convergence rounds for `scopeId` (`'oracle'` in Stage 4,
+ * `'verified'` in Stage 5) using the exact same round-grouping rules as the
+ * convergence progress projector.
  */
-export function countStage4VerifiedRounds(
-  gates: readonly Stage4GateRoundInput[],
+export function countConvergenceRounds(
+  gates: readonly ConvergenceGateRoundInput[],
+  scopeId = 'oracle',
 ): number {
   const entries: InternalGateEntry[] = gates
-    .filter((g) => g.scopeId === 'verified')
+    .filter((g) => g.scopeId === scopeId)
     .map((g) => ({
       status: {
         gateName: g.gateName,
@@ -574,9 +575,10 @@ export function countStage4VerifiedRounds(
 
 function findCoveringRoundSpan(
   round: Pick<MutableRound, 'scopeId' | 'startedAt' | 'sessionId'>,
-  roundSpans: readonly InternalStage4Span[],
-): InternalStage4Span | undefined {
-  if (round.scopeId !== 'verified' || roundSpans.length === 0) return undefined;
+  primaryScope: string,
+  roundSpans: readonly InternalConvergenceSpan[],
+): InternalConvergenceSpan | undefined {
+  if (round.scopeId !== primaryScope || roundSpans.length === 0) return undefined;
 
   const spansToSearch =
     round.sessionId !== undefined
@@ -585,11 +587,7 @@ function findCoveringRoundSpan(
   if (spansToSearch.length === 0) return undefined;
 
   const roundStartMs = Date.parse(round.startedAt);
-
-  // Pass 1: strict containment (`spStartMs <= roundStartMs <= spEndMs`).
-  // Prefer the tightest finite span (breaking ties by earliest exact match);
-  // among open-ended spans, prefer the most recent start (`roundStartMs - spStartMs`).
-  let strictMatch: InternalStage4Span | undefined;
+  let strictMatch: InternalConvergenceSpan | undefined;
   let strictWidth = Number.POSITIVE_INFINITY;
   let strictStartDelta = Number.POSITIVE_INFINITY;
   for (const sp of spansToSearch) {
@@ -610,17 +608,13 @@ function findCoveringRoundSpan(
         }
       }
     } else if (sp.startedAt <= round.startedAt && (!sp.endedAt || round.startedAt <= sp.endedAt)) {
-      if (strictMatch === undefined) {
-        strictMatch = sp;
-      }
+      if (strictMatch === undefined) strictMatch = sp;
     }
   }
   if (strictMatch !== undefined) return strictMatch;
 
-  // Pass 2: fallback ±2_000ms tolerance only when no span strictly contains `roundStartMs`,
-  // picking the nearest span by minimum distance.
   if (!Number.isFinite(roundStartMs)) return undefined;
-  let nearestMatch: InternalStage4Span | undefined;
+  let nearestMatch: InternalConvergenceSpan | undefined;
   let nearestDistance = Number.POSITIVE_INFINITY;
   for (const sp of spansToSearch) {
     const spStartMs = Date.parse(sp.startedAt);
@@ -641,14 +635,14 @@ function findCoveringRoundSpan(
 }
 
 function findLastAttemptResetIndex(
-  verifiedRounds: readonly Stage4RoundView[],
-  verifiedRoundSpans: readonly (InternalStage4Span | undefined)[],
+  primaryRounds: readonly Stage4RoundView[],
+  primaryRoundSpans: readonly (InternalConvergenceSpan | undefined)[],
 ): number {
   let lastAttempt: number | undefined;
   let lastResetIdx = 0;
-  for (let i = 0; i < verifiedRounds.length; i += 1) {
-    const round = verifiedRounds[i]!;
-    const span = verifiedRoundSpans[i];
+  for (let i = 0; i < primaryRounds.length; i += 1) {
+    const round = primaryRounds[i]!;
+    const span = primaryRoundSpans[i];
     const spanAttempt =
       asOptionalNumber(span?.meta?.['sessionAttempt'])
       ?? asOptionalNumber(span?.meta?.['attempt']);
@@ -663,34 +657,33 @@ function findLastAttemptResetIndex(
 }
 
 function computeCurrentSessionRound(params: {
-  readonly verifiedRounds: readonly Stage4RoundView[];
-  readonly verifiedRoundSpans: readonly (InternalStage4Span | undefined)[];
-  readonly roundSpans: readonly InternalStage4Span[];
+  readonly primaryRounds: readonly Stage4RoundView[];
+  readonly primaryRoundSpans: readonly (InternalConvergenceSpan | undefined)[];
+  readonly roundSpans: readonly InternalConvergenceSpan[];
   readonly activeSessionId?: string;
   readonly sessions?: readonly SessionSummary[];
   readonly lockAcquiredAt?: string;
   readonly runStatus: RunProcessStatus;
 }): number {
   const {
-    verifiedRounds,
-    verifiedRoundSpans,
+    primaryRounds,
+    primaryRoundSpans,
     roundSpans,
     activeSessionId,
     sessions,
     lockAcquiredAt,
     runStatus,
   } = params;
-  const total = verifiedRounds.length;
+  const total = primaryRounds.length;
   if (total === 0) return 0;
 
-  const latestRound = verifiedRounds[total - 1]!;
-  const latestSpan = verifiedRoundSpans[total - 1];
+  const latestRound = primaryRounds[total - 1]!;
+  const latestSpan = primaryRoundSpans[total - 1];
   const latestSessionId =
     activeSessionId
     ?? latestRound.sessionId
     ?? sessions?.[sessions.length - 1]?.sessionId;
 
-  // 1. Authoritative `stage4-round` span `meta.sessionAttempt`
   const latestSpanSessionAttempt = asOptionalNumber(latestSpan?.meta?.['sessionAttempt']);
   if (latestSpanSessionAttempt !== undefined && latestSpanSessionAttempt >= 1) {
     const spanSessionId = latestSpan?.sessionId ?? latestRound.sessionId;
@@ -700,14 +693,13 @@ function computeCurrentSessionRound(params: {
     return Math.floor(latestSpanSessionAttempt);
   }
 
-  // 2. Explicit session partitioning across verified rounds (`session_id` / `sessions`)
   if (latestSessionId) {
     const inLatestSession: Stage4RoundView[] = [];
-    const inLatestSessionSpans: (InternalStage4Span | undefined)[] = [];
+    const inLatestSessionSpans: (InternalConvergenceSpan | undefined)[] = [];
     for (let i = 0; i < total; i += 1) {
-      if (verifiedRounds[i]!.sessionId === latestSessionId) {
-        inLatestSession.push(verifiedRounds[i]!);
-        inLatestSessionSpans.push(verifiedRoundSpans[i]);
+      if (primaryRounds[i]!.sessionId === latestSessionId) {
+        inLatestSession.push(primaryRounds[i]!);
+        inLatestSessionSpans.push(primaryRoundSpans[i]);
       }
     }
     if (inLatestSession.length < total) {
@@ -717,31 +709,23 @@ function computeCurrentSessionRound(params: {
     }
   }
 
-  // 3. Legacy fallback: detect `attempt` reset boundaries across rounds (e.g. 1..30, 1..4)
-  const resetIdx = findLastAttemptResetIndex(verifiedRounds, verifiedRoundSpans);
-  if (resetIdx > 0) {
-    return total - resetIdx;
-  }
+  const resetIdx = findLastAttemptResetIndex(primaryRounds, primaryRoundSpans);
+  if (resetIdx > 0) return total - resetIdx;
 
-  // 4. Legacy live-run fallback: `lockAcquiredAt` boundary when rounds span before & after current lock
   if (runStatus === 'running' && lockAcquiredAt !== undefined) {
     const lockMs = Date.parse(lockAcquiredAt);
     if (Number.isFinite(lockMs)) {
-      const sinceLock = verifiedRounds.filter((r) => {
+      const sinceLock = primaryRounds.filter((r) => {
         const ts = Date.parse(r.startedAt);
         return Number.isFinite(ts) && ts >= lockMs - 2_000;
       }).length;
-      if (sinceLock > 0 && sinceLock < total) {
-        return sinceLock;
-      }
+      if (sinceLock > 0 && sinceLock < total) return sinceLock;
       if (sinceLock === 0) {
         const hasLiveRoundSpanSinceLock = roundSpans.some((sp) => {
           const ts = Date.parse(sp.startedAt);
           return Number.isFinite(ts) && ts >= lockMs - 2_000;
         });
-        if (hasLiveRoundSpanSinceLock) {
-          return 0;
-        }
+        if (hasLiveRoundSpanSinceLock) return 0;
       }
     }
   }
@@ -782,8 +766,8 @@ function isTerminalWaveOutcomeStatus(value: unknown): value is Exclude<Stage4Wav
   );
 }
 
-function isStage4SpanLive(
-  span: InternalStage4Span,
+function isConvergenceSpanLive(
+  span: InternalConvergenceSpan,
   isRunLive: boolean,
   activeSessionId: string | undefined,
   lockAcquiredAt: string | undefined,
@@ -803,9 +787,9 @@ function isStage4SpanLive(
 }
 
 function buildWaveSummaryFromSpans(params: {
-  readonly waveSpan: InternalStage4Span;
-  readonly workerSpans: readonly InternalStage4Span[];
-  readonly mergeSpan?: InternalStage4Span;
+  readonly waveSpan: InternalConvergenceSpan;
+  readonly workerSpans: readonly InternalConvergenceSpan[];
+  readonly mergeSpan?: InternalConvergenceSpan;
   readonly isWaveLive: boolean;
   readonly invocationsById: ReadonlyMap<string, Stage4InvocationSummary>;
   readonly activeResolvers: readonly Stage4InvocationSummary[];
@@ -867,17 +851,11 @@ function buildWaveSummaryFromSpans(params: {
       const rawMergeStatus = mergeOutcome?.['status'];
       const rawWorkerStatus = meta['workerStatus'];
       let status: Stage4WaveWorkerStatus;
-      if (isTerminalWaveOutcomeStatus(rawMergeStatus)) {
-        status = rawMergeStatus;
-      } else if (ws.status === 'running') {
-        status = isWaveLive ? 'running' : 'failed';
-      } else if (ws.status === 'failed' || ws.status === 'cancelled' || rawWorkerStatus === 'failed') {
-        status = 'failed';
-      } else if (rawWorkerStatus === 'no-edits') {
-        status = 'no-edits';
-      } else {
-        status = 'completed';
-      }
+      if (isTerminalWaveOutcomeStatus(rawMergeStatus)) status = rawMergeStatus;
+      else if (ws.status === 'running') status = isWaveLive ? 'running' : 'failed';
+      else if (ws.status === 'failed' || ws.status === 'cancelled' || rawWorkerStatus === 'failed') status = 'failed';
+      else if (rawWorkerStatus === 'no-edits') status = 'no-edits';
+      else status = 'completed';
 
       const durationMs =
         asOptionalNumber(mergeOutcome?.['durationMs'])
@@ -950,13 +928,9 @@ function buildWaveSummaryFromSpans(params: {
 
   let mergeStatus: Stage4WaveSummary['mergeStatus'];
   if (mergeSpan) {
-    if (mergeSpan.status === 'running' && isWaveLive) {
-      mergeStatus = 'merging';
-    } else if (mergeSpan.status === 'ok') {
-      mergeStatus = 'completed';
-    } else {
-      mergeStatus = 'failed';
-    }
+    if (mergeSpan.status === 'running' && isWaveLive) mergeStatus = 'merging';
+    else if (mergeSpan.status === 'ok') mergeStatus = 'completed';
+    else mergeStatus = 'failed';
   } else if (waveSpan.status === 'ok') {
     mergeStatus = 'completed';
   } else if (isWaveLive) {
@@ -974,38 +948,28 @@ function buildWaveSummaryFromSpans(params: {
     ?? workers.filter((w) => w.status === 'conflicted' || w.status === 'regressed').length;
   const clusterCount = Math.max(workers.length, asNumber(waveSpan.meta?.['clusterCount']));
 
-  return {
-    clusterCount,
-    runningCount,
-    promotedCount,
-    skippedCount,
-    mergeStatus,
-    workers,
-  };
+  return { clusterCount, runningCount, promotedCount, skippedCount, mergeStatus, workers };
 }
 
 function attachWavesToRounds(params: {
+  readonly stage: ConvergenceStage;
   readonly rounds: MutableRound[];
-  readonly spans: readonly InternalStage4Span[];
+  readonly spans: readonly InternalConvergenceSpan[];
   readonly invocations: readonly Stage4InvocationSummary[];
   readonly activeInvocations: readonly Stage4InvocationSummary[];
-  readonly isSpanLive: (span: InternalStage4Span) => boolean;
+  readonly isSpanLive: (span: InternalConvergenceSpan) => boolean;
 }): void {
-  const { rounds, spans, invocations, activeInvocations, isSpanLive } = params;
-  if (rounds.length === 0) return;
+  const { stage, rounds, spans, invocations, activeInvocations, isSpanLive } = params;
+  if (stage !== 4 || rounds.length === 0) return;
 
   const invocationsById = new Map<string, Stage4InvocationSummary>();
-  for (const inv of invocations) {
-    if (inv.id) invocationsById.set(inv.id, inv);
-  }
-  for (const inv of activeInvocations) {
-    if (inv.id) invocationsById.set(inv.id, inv);
-  }
+  for (const inv of invocations) if (inv.id) invocationsById.set(inv.id, inv);
+  for (const inv of activeInvocations) if (inv.id) invocationsById.set(inv.id, inv);
   const activeResolvers = activeInvocations.filter((inv) => inv.role === 'resolver');
 
   const waveSpans = spans.filter((sp) => sp.kind === 'stage4-wave');
-  const workerSpansByParent = new Map<string, InternalStage4Span[]>();
-  const mergeSpanByParent = new Map<string, InternalStage4Span>();
+  const workerSpansByParent = new Map<string, InternalConvergenceSpan[]>();
+  const mergeSpanByParent = new Map<string, InternalConvergenceSpan>();
 
   for (const sp of spans) {
     if (!sp.parentSpanId) continue;
@@ -1047,7 +1011,6 @@ function attachWavesToRounds(params: {
     });
   }
 
-  // Graceful fallback for in-flight parallel runs before wave spans exist
   const latestRound = rounds[rounds.length - 1]!;
   if (!latestRound.wave && activeResolvers.length > 1) {
     const roundActive = activeResolvers.filter(
@@ -1081,13 +1044,8 @@ function buildLatestGates(rounds: readonly MutableRound[]): readonly Stage4GateS
   if (rounds.length === 0) return [];
   const latestRound = rounds[rounds.length - 1]!;
   const byName = new Map<string, Stage4GateStatus>();
-  for (const gate of latestRound.gates) {
-    byName.set(gate.gateName, gate);
-  }
-  // When the latest round consists solely of audit gate(s) on the same tree as
-  // the immediately preceding verification round (e.g. `final-cross-unit-audit`
-  // after `final-e2e-tester`), backfill the non-audit verification gates from
-  // that preceding round without pulling older failed audits forward.
+  for (const gate of latestRound.gates) byName.set(gate.gateName, gate);
+
   const isAuditOnlyLatest =
     latestRound.gates.length > 0 && latestRound.gates.every((g) => isAuditGateName(g.gateName));
   if (isAuditOnlyLatest && rounds.length >= 2) {
@@ -1134,11 +1092,7 @@ function queryOpenObligations(db: DatabaseSync): Stage4OpenObligationsSummary {
   }
 
   const byUnit: Stage4ObligationBucket[] = [...unitMap.entries()]
-    .map(([unitId, data]) => ({
-      unitId,
-      count: data.count,
-      byKind: data.byKind,
-    }))
+    .map(([unitId, data]) => ({ unitId, count: data.count, byKind: data.byKind }))
     .sort((a, b) => b.count - a.count || a.unitId.localeCompare(b.unitId));
 
   const itemRows = db
@@ -1187,7 +1141,7 @@ function matchRoundSession(
   return explicitSessionId !== undefined ? { sessionId: explicitSessionId } : {};
 }
 
-function computeActiveStage4ElapsedMs(params: {
+function computeActiveElapsedMs(params: {
   readonly startedAt?: string;
   readonly updatedAt?: string;
   readonly runStatus?: RunProcessStatus;
@@ -1198,26 +1152,23 @@ function computeActiveStage4ElapsedMs(params: {
 }): number {
   const { startedAt, updatedAt, sessions, gates, invocations, activeInvocations } = params;
   if (!startedAt || !updatedAt) return 0;
-  const s4Start = Date.parse(startedAt);
-  const s4End = Date.parse(updatedAt);
-  if (!Number.isFinite(s4Start) || !Number.isFinite(s4End) || s4End <= s4Start) return 0;
+  const sStart = Date.parse(startedAt);
+  const sEnd = Date.parse(updatedAt);
+  if (!Number.isFinite(sStart) || !Number.isFinite(sEnd) || sEnd <= sStart) return 0;
 
   if (sessions && sessions.length > 0) {
     let total = 0;
     for (const session of sessions) {
       const sesStart = Date.parse(session.startedAt);
-      const sesEnd = session.endedAt ? Date.parse(session.endedAt) : s4End;
+      const sesEnd = session.endedAt ? Date.parse(session.endedAt) : sEnd;
       if (!Number.isFinite(sesStart) || !Number.isFinite(sesEnd)) continue;
-      const overlapStart = Math.max(s4Start, sesStart);
-      const overlapEnd = Math.min(s4End, sesEnd);
-      if (overlapEnd > overlapStart) {
-        total += overlapEnd - overlapStart;
-      }
+      const overlapStart = Math.max(sStart, sesStart);
+      const overlapEnd = Math.min(sEnd, sesEnd);
+      if (overlapEnd > overlapStart) total += overlapEnd - overlapStart;
     }
-    return total > 0 ? total : Math.max(0, s4End - s4Start);
+    return total > 0 ? total : Math.max(0, sEnd - sStart);
   }
 
-  // Fallback without explicit sessions: merge activity intervals & exclude >20m pause gaps
   const intervals: Array<[number, number]> = [];
   for (const g of gates) {
     const end = Date.parse(g.status.createdAt);
@@ -1231,16 +1182,16 @@ function computeActiveStage4ElapsedMs(params: {
   for (const activeInv of activeInvocations) {
     if (activeInv.startedAt) {
       const activeStart = Date.parse(activeInv.startedAt);
-      if (Number.isFinite(activeStart)) intervals.push([activeStart, Math.max(activeStart, s4End)]);
+      if (Number.isFinite(activeStart)) intervals.push([activeStart, Math.max(activeStart, sEnd)]);
     }
   }
-  if (intervals.length === 0) return Math.max(0, s4End - s4Start);
+  if (intervals.length === 0) return Math.max(0, sEnd - sStart);
 
   intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   if (params.runStatus === 'running') {
-    const lastIntervalEnd = intervals.reduce((m, iv) => Math.max(m, iv[1]), s4Start);
-    if (s4End > lastIntervalEnd && s4End - lastIntervalEnd <= PAUSE_GAP_THRESHOLD_MS) {
-      intervals.push([lastIntervalEnd, s4End]);
+    const lastIntervalEnd = intervals.reduce((m, iv) => Math.max(m, iv[1]), sStart);
+    if (sEnd > lastIntervalEnd && sEnd - lastIntervalEnd <= PAUSE_GAP_THRESHOLD_MS) {
+      intervals.push([lastIntervalEnd, sEnd]);
     }
   }
   let clusterStart = intervals[0]![0];
@@ -1257,10 +1208,11 @@ function computeActiveStage4ElapsedMs(params: {
     }
   }
   activeMs += Math.max(0, clusterEnd - clusterStart);
-  return Math.min(activeMs, Math.max(0, s4End - s4Start));
+  return Math.min(activeMs, Math.max(0, sEnd - sStart));
 }
 
-function buildStage4Substeps(params: {
+function buildConvergenceSubsteps(params: {
+  readonly stage: ConvergenceStage;
   readonly status: Stage4PhaseStatus;
   readonly runStatus: RunProcessStatus;
   readonly safePointNames: ReadonlySet<string>;
@@ -1271,6 +1223,7 @@ function buildStage4Substeps(params: {
   readonly openObligations: Stage4OpenObligationsSummary;
 }): readonly Stage4SubstepSummary[] {
   const {
+    stage,
     status,
     runStatus,
     safePointNames,
@@ -1282,12 +1235,58 @@ function buildStage4Substeps(params: {
   } = params;
   const isRunning = runStatus === 'running';
   const isTerminalFail = runStatus === 'failed' || runStatus === 'stopped';
+  const latestRound = rounds[rounds.length - 1];
+  const resolverDuration = invocations
+    .filter((i) => i.role === 'resolver' || i.role === 'architect')
+    .reduce((s, i) => s + (i.durationMs ?? 0), 0);
+  const verifyGateDuration = rounds.reduce((s, r) => s + (r.verifyDurationMs ?? 0), 0);
+
+  if (stage === 4) {
+    const hasOracle = safePointNames.has('oracle') || safePointNames.has('verified') || safePointNames.has('final');
+    const latestPassed = latestRound !== undefined && latestRound.passed;
+    const detGates = latestGates.filter((g) => !isOracleGateName(g.gateName) && !isAuditGateName(g.gateName));
+    const detPassed = detGates.length > 0 && detGates.every((g) => g.passed);
+    const diffAuditorDuration = invocations
+      .filter((i) => i.role === 'auditor')
+      .reduce((s, i) => s + (i.durationMs ?? 0), 0);
+
+    const detStatus: Stage4SubstepSummary['status'] =
+      hasOracle || latestPassed || detPassed
+        ? 'done'
+        : isRunning && (status === 'verifying' || status === 'resolving')
+          ? 'active'
+          : isTerminalFail && detGates.some((g) => !g.passed)
+            ? 'failed'
+            : 'pending';
+    const oracleStatus: Stage4SubstepSummary['status'] =
+      hasOracle || latestPassed
+        ? 'done'
+        : isRunning && (status === 'verifying' || status === 'resolving' || status === 'auditing')
+          ? 'active'
+          : isTerminalFail && rounds.length > 0 && !latestPassed
+            ? 'failed'
+            : 'pending';
+    const safeOracleStatus: Stage4SubstepSummary['status'] =
+      hasOracle || (status === 'passed' && runStatus === 'completed')
+        ? 'done'
+        : isTerminalFail && !hasOracle
+          ? 'failed'
+          : 'pending';
+
+    return [
+      { key: 'verify', label: 'Build, Lint & Test', status: detStatus, durationMs: verifyGateDuration },
+      { key: 'oracle', label: 'Oracle Convergence', status: oracleStatus, durationMs: resolverDuration + diffAuditorDuration },
+      { key: 'safe-oracle', label: 'Oracle Safe Point', status: safeOracleStatus, durationMs: 0 },
+    ];
+  }
+
   const hasVerified = safePointNames.has('verified');
   const hasFinal = safePointNames.has('final');
-  const latestRound = rounds[rounds.length - 1];
+  const nonAuditGates = latestRound
+    ? latestRound.gates.filter((g) => !isAuditGateName(g.gateName))
+    : [];
   const latestNonAuditPassed =
-    latestRound !== undefined
-    && latestRound.gates.filter((g) => !isAuditGateName(g.gateName)).every((g) => g.passed);
+    nonAuditGates.length > 0 && nonAuditGates.every((g) => g.passed);
   const auditGate = latestGates.find((g) => isAuditGateName(g.gateName));
 
   const roleStats = (matcher: (role: string) => boolean): {
@@ -1309,20 +1308,6 @@ function buildStage4Substeps(params: {
     };
   };
 
-  const resolverDuration = invocations
-    .filter((i) => i.role === 'resolver' || i.role === 'architect')
-    .reduce((s, i) => s + (i.durationMs ?? 0), 0);
-  const verifyGateDuration = rounds.reduce((s, r) => s + (r.verifyDurationMs ?? 0), 0);
-
-  const verifyStatus: Stage4SubstepSummary['status'] =
-    hasVerified || hasFinal || latestNonAuditPassed
-      ? 'done'
-      : isRunning && (status === 'verifying' || status === 'resolving')
-        ? 'active'
-        : isTerminalFail && rounds.length > 0 && !latestNonAuditPassed
-          ? 'failed'
-          : 'pending';
-
   const auditorStats = roleStats((r) => r === 'auditor');
   const auditStatus: Stage4SubstepSummary['status'] =
     hasVerified || hasFinal || (auditGate?.passed === true)
@@ -1330,6 +1315,15 @@ function buildStage4Substeps(params: {
       : isRunning && (auditorStats.active || status === 'auditing')
         ? 'active'
         : isTerminalFail && (auditGate?.passed === false || auditorStats.anyFailed)
+          ? 'failed'
+          : 'pending';
+
+  const verifyStatus: Stage4SubstepSummary['status'] =
+    hasVerified || hasFinal || latestNonAuditPassed
+      ? 'done'
+      : isRunning && (status === 'verifying' || status === 'resolving')
+        ? 'active'
+        : isTerminalFail && rounds.length > 0 && !latestNonAuditPassed
           ? 'failed'
           : 'pending';
 
@@ -1383,8 +1377,8 @@ function buildStage4Substeps(params: {
         : 'pending';
 
   return [
-    { key: 'verify', label: 'Verification & Convergence', status: verifyStatus, durationMs: verifyGateDuration + resolverDuration },
-    { key: 'cross-unit-audit', label: 'Cross-Unit Audit', status: auditStatus, durationMs: auditorStats.durationMs },
+    { key: 'cross-unit-audit', label: 'Cross-Unit Audit', status: auditStatus, durationMs: auditorStats.durationMs + resolverDuration },
+    { key: 'verify', label: 'Oracle Guard & Cold Verify', status: verifyStatus, durationMs: verifyGateDuration },
     { key: 'obligations', label: 'Obligations Closure', status: obligationsStatus, durationMs: 0 },
     { key: 'e2e', label: 'E2E Testing', status: e2eStatus, durationMs: e2eStats.durationMs },
     { key: 'docs', label: 'Documentation', status: docsStatus, durationMs: docsStats.durationMs },
@@ -1393,28 +1387,56 @@ function buildStage4Substeps(params: {
   ];
 }
 
-function resolveStage4Status(params: {
+function resolveConvergenceStatus(params: {
+  readonly stage: ConvergenceStage;
+  readonly currentStage: number;
   readonly runStatus: RunProcessStatus;
   readonly safePointNames: ReadonlySet<string>;
   readonly rounds: readonly Stage4RoundView[];
   readonly latestGates: readonly Stage4GateStatus[];
   readonly activeInvocations: readonly Stage4InvocationSummary[];
 }): Stage4PhaseStatus {
-  const { runStatus, safePointNames, rounds, latestGates, activeInvocations } = params;
+  const { stage, currentStage, runStatus, safePointNames, rounds, latestGates, activeInvocations } = params;
   const latestRound = rounds[rounds.length - 1];
   const latestPassed = latestRound !== undefined && latestRound.passed;
+
+  if (stage === 4) {
+    if (
+      safePointNames.has('oracle')
+      || safePointNames.has('verified')
+      || safePointNames.has('final')
+      || currentStage >= 5
+      || (runStatus === 'completed' && (rounds.length === 0 || latestPassed))
+    ) {
+      return 'passed';
+    }
+    if (runStatus === 'failed' || runStatus === 'stopped') {
+      return 'failed';
+    }
+    if (activeInvocations.length > 0) {
+      if (activeInvocations.some((inv) => inv.role === 'resolver' || inv.role === 'architect')) {
+        return 'resolving';
+      }
+      if (activeInvocations.some((inv) => inv.role === 'auditor')) return 'auditing';
+    }
+    if (
+      latestRound?.wave
+      && (latestRound.wave.runningCount > 0 || latestRound.wave.mergeStatus === 'merging')
+    ) {
+      return 'resolving';
+    }
+    return latestPassed ? 'passed' : 'verifying';
+  }
 
   if (safePointNames.has('final') || (runStatus === 'completed' && (rounds.length === 0 || latestPassed))) {
     return 'passed';
   }
-
   if (runStatus === 'failed' || runStatus === 'stopped') {
     if (runStatus === 'stopped' && safePointNames.has('verified') && latestPassed) {
       return 'passed';
     }
     return 'failed';
   }
-
   if (activeInvocations.length > 0) {
     if (activeInvocations.some((inv) => inv.role === 'resolver' || inv.role === 'architect')) {
       return 'resolving';
@@ -1422,32 +1444,24 @@ function resolveStage4Status(params: {
     if (activeInvocations.some((inv) => inv.role === 'auditor')) return 'auditing';
     return 'finalizing';
   }
-
-  if (
-    latestRound?.wave
-    && (latestRound.wave.runningCount > 0 || latestRound.wave.mergeStatus === 'merging')
-  ) {
-    return 'resolving';
-  }
-
-  if (safePointNames.has('verified')) {
-    return 'finalizing';
-  }
-
+  if (safePointNames.has('verified')) return 'finalizing';
   if (latestPassed) {
     const hasPassedAudit = latestGates.some((g) => isAuditGateName(g.gateName) && g.passed);
     return hasPassedAudit ? 'finalizing' : 'auditing';
   }
-
   return 'verifying';
 }
 
-function createMinimalStage4View(params: {
+function createMinimalView(params: {
+  readonly stage: ConvergenceStage;
+  readonly currentStage: number;
   readonly runStatus: RunProcessStatus;
   readonly safePointNames: ReadonlySet<string>;
-  readonly maxStage4Rounds?: number;
+  readonly maxConvergenceRounds?: number;
 }): Stage4ProgressView {
-  const status = resolveStage4Status({
+  const status = resolveConvergenceStatus({
+    stage: params.stage,
+    currentStage: params.currentStage,
     runStatus: params.runStatus,
     safePointNames: params.safePointNames,
     rounds: [],
@@ -1458,7 +1472,7 @@ function createMinimalStage4View(params: {
   return {
     status,
     currentRound: 0,
-    ...(params.maxStage4Rounds !== undefined ? { maxRounds: params.maxStage4Rounds } : {}),
+    ...(params.maxConvergenceRounds !== undefined ? { maxRounds: params.maxConvergenceRounds } : {}),
     totalCostUsd: 0,
     totalDurationMs: 0,
     elapsedMs: 0,
@@ -1469,7 +1483,8 @@ function createMinimalStage4View(params: {
     rounds: [],
     activeInvocations: [],
     openObligations,
-    substeps: buildStage4Substeps({
+    substeps: buildConvergenceSubsteps({
+      stage: params.stage,
       status,
       runStatus: params.runStatus,
       safePointNames: params.safePointNames,
@@ -1485,20 +1500,27 @@ function createMinimalStage4View(params: {
 
 /**
  * Query `<stateDir>/run.db` strictly read-only to construct a live
- * `Stage4ProgressView` when Stage 4 activity exists (or `currentStage >= 4`).
- * Returns `undefined` during Stages 0–3 when no Stage 4 activity is present.
+ * `Stage4ProgressView` for either Stage 4 (`stage: 4`) or Stage 5 (`stage: 5`).
  */
-export async function loadStage4Progress(
-  options: LoadStage4ProgressOptions,
+export async function loadConvergenceProgress(
+  options: LoadConvergenceProgressOptions,
 ): Promise<Stage4ProgressView | undefined> {
+  const { stage } = options;
+  const primaryScope = primaryScopeForStage(stage);
   const safePointNames = new Set(options.safePoints.map((sp) => sp.name));
-  const hasStage4SafePoint = safePointNames.has('verified') || safePointNames.has('final');
+  const hasStageSafePoint =
+    stage === 4
+      ? safePointNames.has('oracle')
+      : safePointNames.has('verified') || safePointNames.has('final');
+
   const minimalOrUndefined = (): Stage4ProgressView | undefined =>
-    options.currentStage >= 4 || hasStage4SafePoint
-      ? createMinimalStage4View({
+    options.currentStage >= stage || hasStageSafePoint
+      ? createMinimalView({
+          stage,
+          currentStage: options.currentStage,
           runStatus: options.runStatus,
           safePointNames,
-          maxStage4Rounds: options.maxStage4Rounds,
+          maxConvergenceRounds: options.maxConvergenceRounds,
         })
       : undefined;
 
@@ -1509,7 +1531,7 @@ export async function loadStage4Progress(
   let db: DatabaseSync | undefined;
   let gateEntries: InternalGateEntry[] = [];
   let invocations: Stage4InvocationSummary[] = [];
-  let stage4Spans: InternalStage4Span[] = [];
+  let stageSpans: InternalConvergenceSpan[] = [];
   let openObligations: Stage4OpenObligationsSummary = { total: 0, byUnit: [], byKind: {}, items: [] };
   let generation = 0;
 
@@ -1518,67 +1540,68 @@ export async function loadStage4Progress(
     db.exec('PRAGMA busy_timeout = 5000;');
 
     const metaRow = db.prepare('SELECT generation FROM run_meta LIMIT 1').get() as RawRow | undefined;
-    if (!metaRow) {
-      return minimalOrUndefined();
-    }
+    if (!metaRow) return minimalOrUndefined();
     generation = asNumber(metaRow['generation']);
 
     const gateDurCol = hasColumn(db, 'gate_results', 'duration_ms') ? 'duration_ms' : '0 AS duration_ms';
     const gateSessCol = hasColumn(db, 'gate_results', 'session_id') ? 'session_id' : 'NULL AS session_id';
 
+    const gateWhere =
+      stage === 4
+        ? `(id LIKE 'stage4:%' OR (scope_kind = 'workspace' AND id NOT LIKE 'stage5:%') OR (scope_kind = 'stage' AND scope_id = 'oracle' AND id NOT LIKE 'stage5:%'))`
+        : `(
+             id LIKE 'stage5:%'
+             OR (scope_kind = 'stage' AND id NOT LIKE 'stage4:%' AND scope_id NOT IN ('stage0', 'stage1', 'stage2', 'stage3', 'oracle'))
+           )`;
+
     const gateRows = db
       .prepare(
         `SELECT scope_id, gate_name, tree_oid, passed, findings_json, ${gateDurCol}, ${gateSessCol}, created_at
          FROM gate_results
-         WHERE generation = ?
-           AND (
-             id LIKE 'stage4:%'
-             OR scope_kind = 'workspace'
-             OR (scope_kind = 'stage' AND scope_id NOT IN ('stage0', 'stage1', 'stage2', 'stage3'))
-             OR gate_name IN (
-               'verified-build', 'verified-lint', 'verified-test',
-               'oracle-verify', 'verified-synthesized-oracle',
-               'verified-cross-unit-audit', 'cross-unit-audit', 'final-cross-unit-audit'
-             )
-           )
+         WHERE generation = ? AND ${gateWhere}
          ORDER BY created_at ASC, rowid ASC`,
       )
       .all(generation) as RawRow[];
 
+    const stageTag = `stage${stage}`;
     const invRows = db
       .prepare(
         `SELECT *
          FROM invocations
          WHERE generation = ?
-           AND (stage = 4 OR CAST(stage AS TEXT) = 'stage4')
+           AND (stage = ? OR CAST(stage AS TEXT) = ?)
          ORDER BY created_at ASC, rowid ASC`,
       )
-      .all(generation) as RawRow[];
+      .all(generation, stage, stageTag) as RawRow[];
 
     const spanSessCol =
       hasTable(db, 'activity_spans') && hasColumn(db, 'activity_spans', 'session_id')
         ? 'session_id'
         : 'NULL AS session_id';
+    const spanKinds =
+      stage === 4
+        ? `'stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-triage', 'stage4-resolver', 'stage4-diff-audit'`
+        : `'stage5-round', 'stage5-triage', 'stage5-resolver', 'stage5-audit', 'stage5-audit-shard', 'stage5-dispute', 'stage5-oracle-guard', 'stage5-e2e', 'stage5-docs', 'stage5-polish'`;
     const spanRows = hasTable(db, 'activity_spans')
       ? (db
           .prepare(
             `SELECT span_id, parent_span_id, kind, label, invocation_id, ${spanSessCol}, status, started_at, ended_at, duration_ms, meta_json
              FROM activity_spans
              WHERE generation = ?
-               AND stage = 4
-               AND kind IN ('stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-triage', 'stage4-resolver')
+               AND stage = ?
+               AND kind IN (${spanKinds})
              ORDER BY started_at ASC, rowid ASC`,
           )
-          .all(generation) as RawRow[])
+          .all(generation, stage) as RawRow[])
       : [];
 
     gateEntries = gateRows.map((row) => {
-      const { findingCount, findings } = parseStage4Findings(row['findings_json']);
+      const { findingCount, findings } = parseGateFindings(row['findings_json']);
       const sessionId = asOptionalString(row['session_id']);
       return {
         status: {
           gateName: asString(row['gate_name']),
-          scopeId: asString(row['scope_id']) || 'verified',
+          scopeId: asString(row['scope_id']) || primaryScope,
           passed: asNumber(row['passed']) === 1,
           findingCount,
           findings,
@@ -1612,7 +1635,7 @@ export async function loadStage4Progress(
       };
     });
 
-    stage4Spans = spanRows.map((row) => {
+    stageSpans = spanRows.map((row) => {
       const parentSpanId = asOptionalString(row['parent_span_id']);
       const label = asOptionalString(row['label']);
       const invocationId = asOptionalString(row['invocation_id']);
@@ -1635,17 +1658,14 @@ export async function loadStage4Progress(
       };
     });
 
-    const hasDbStage4Activity =
+    const hasDbActivity =
       gateEntries.length > 0
       || invocations.length > 0
-      || stage4Spans.length > 0
-      || options.currentStage >= 4
-      || hasStage4SafePoint;
+      || stageSpans.length > 0
+      || options.currentStage >= stage
+      || hasStageSafePoint;
 
-    if (!hasDbStage4Activity) {
-      return undefined;
-    }
-
+    if (!hasDbActivity) return undefined;
     openObligations = queryOpenObligations(db);
   } catch {
     return minimalOrUndefined();
@@ -1653,7 +1673,6 @@ export async function loadStage4Progress(
     db?.close();
   }
 
-  // O(1) log file presence check for Stage 4 invocations
   const agentsDir = join(resolve(options.stateDir), 'logs', 'agents');
   invocations = await Promise.all(
     invocations.map(async (inv) => {
@@ -1678,7 +1697,7 @@ export async function loadStage4Progress(
   let lockAcquiredAt: string | undefined;
   if (options.runStatus === 'running') {
     const completedIds = new Set(
-      invocations.flatMap((inv) => inv.id && inv.status !== 'unsettled' ? [inv.id] : []),
+      invocations.flatMap((inv) => (inv.id && inv.status !== 'unsettled' ? [inv.id] : [])),
     );
     let lockPid: number | undefined = options.lockPid;
     if (options.lockAcquiredAt !== undefined) {
@@ -1695,7 +1714,8 @@ export async function loadStage4Progress(
         }
       }
     }
-    const activeMetas = await findActiveStage4Metas(options.stateDir, {
+    const activeMetas = await findActiveConvergenceMetas(options.stateDir, {
+      stage,
       generation,
       completedIds,
       latestGateAt,
@@ -1705,11 +1725,13 @@ export async function loadStage4Progress(
       hostname: options.hostname,
       isPidAlive: options.isPidAlive,
     });
-    invocations = invocations.map((inv) => inv.status === 'unsettled'
+    invocations = invocations.map((inv) =>
+      inv.status === 'unsettled'
       && isPendingDispatchLive(inv.startedAt ?? inv.createdAt, inv.sessionId, options.activeSessionId, lockAcquiredAt)
-      ? { ...inv, status: 'running', error: undefined } : inv);
+        ? { ...inv, status: 'running', error: undefined }
+        : inv,
+    );
 
-    // A durable receipt wins over dispatch metadata even if its log still claims to be live.
     const invById = new Map(invocations.flatMap((inv) => (inv.id ? [[inv.id, inv] as const] : [])));
     const activeById = new Map<string, Stage4InvocationSummary>();
     const anonymousActive: Stage4InvocationSummary[] = [];
@@ -1735,7 +1757,7 @@ export async function loadStage4Progress(
         activeById.set(inv.id, inv);
       }
     }
-    activeInvocations = [...activeById.values(), ...anonymousActive].sort(compareStage4Invocations);
+    activeInvocations = [...activeById.values(), ...anonymousActive].sort(compareInvocations);
     if (activeById.size > 0) {
       invocations = invocations.filter((inv) => !inv.id || !activeById.has(inv.id));
     }
@@ -1750,15 +1772,16 @@ export async function loadStage4Progress(
     latestMutable !== undefined && latestMutable.gates.some((g) => !g.passed);
 
   const isRunLive = options.runStatus === 'running';
-  const isSpanLive = (span: InternalStage4Span): boolean =>
-    isStage4SpanLive(span, isRunLive, options.activeSessionId, lockAcquiredAt);
+  const isSpanLive = (span: InternalConvergenceSpan): boolean =>
+    isConvergenceSpanLive(span, isRunLive, options.activeSessionId, lockAcquiredAt);
 
   if (
     activeInvocations.length === 0
     && isRunLive
+    && options.currentStage === stage
     && latestMutable
     && latestMutableFailed
-    && !stage4Spans.some((sp) => sp.kind === 'stage4-wave-merge' && isSpanLive(sp))
+    && !(stage === 4 && stageSpans.some((sp) => sp.kind === 'stage4-wave-merge' && isSpanLive(sp)))
   ) {
     const hasCompletedAfter = invocations.some((inv) => inv.createdAt >= latestMutable.lastGateAt);
     if (!hasCompletedAfter) {
@@ -1775,8 +1798,9 @@ export async function loadStage4Progress(
   }
 
   attachWavesToRounds({
+    stage,
     rounds: mutableRounds,
-    spans: stage4Spans,
+    spans: stageSpans,
     invocations,
     activeInvocations,
     isSpanLive,
@@ -1802,16 +1826,17 @@ export async function loadStage4Progress(
     }
   }
 
-  const roundSpans = stage4Spans.filter((sp) => sp.kind === 'stage4-round');
+  const roundSpanKind = stage === 4 ? 'stage4-round' : 'stage5-round';
+  const roundSpans = stageSpans.filter((sp) => sp.kind === roundSpanKind);
   const rounds: Stage4RoundView[] = [];
-  const verifiedRounds: Stage4RoundView[] = [];
-  const verifiedRoundSpans: (InternalStage4Span | undefined)[] = [];
+  const primaryRounds: Stage4RoundView[] = [];
+  const primaryRoundSpans: (InternalConvergenceSpan | undefined)[] = [];
   for (let idx = 0; idx < mutableRounds.length; idx += 1) {
     const r = mutableRounds[idx]!;
     const findingCount = r.gates.reduce((sum, g) => sum + g.findingCount, 0);
     const prevFindings = idx > 0 ? rounds[idx - 1]!.findingCount : undefined;
     const findingsDelta = prevFindings !== undefined ? findingCount - prevFindings : undefined;
-    const coveringSpan = findCoveringRoundSpan(r, roundSpans);
+    const coveringSpan = findCoveringRoundSpan(r, primaryScope, roundSpans);
     const effectiveSessionId = r.sessionId ?? coveringSpan?.sessionId ?? r.resolver?.sessionId;
     const sessionMatch = matchRoundSession(effectiveSessionId, r.startedAt, options.sessions);
     const spanMs = Math.max(0, Date.parse(r.lastGateAt) - Date.parse(r.startedAt));
@@ -1834,16 +1859,16 @@ export async function loadStage4Progress(
       ...(findingsDelta !== undefined ? { findingsDelta } : {}),
     };
     rounds.push(roundView);
-    if (roundView.scopeId === 'verified') {
-      verifiedRounds.push(roundView);
-      verifiedRoundSpans.push(coveringSpan);
+    if (roundView.scopeId === primaryScope) {
+      primaryRounds.push(roundView);
+      primaryRoundSpans.push(coveringSpan);
     }
   }
 
-  const currentRound = verifiedRounds.length;
+  const currentRound = primaryRounds.length;
   const currentSessionRound = computeCurrentSessionRound({
-    verifiedRounds,
-    verifiedRoundSpans,
+    primaryRounds,
+    primaryRoundSpans,
     roundSpans,
     activeSessionId: options.activeSessionId,
     sessions: options.sessions,
@@ -1852,7 +1877,6 @@ export async function loadStage4Progress(
   });
 
   const latestGates = buildLatestGates(mutableRounds);
-
   const totalCostUsd =
     Math.round(invocations.reduce((sum, inv) => sum + (inv.costUsd ?? 0), 0) * 1_000_000) / 1_000_000;
   const totalDurationMs = invocations.reduce((sum, inv) => sum + (inv.durationMs ?? 0), 0);
@@ -1862,8 +1886,8 @@ export async function loadStage4Progress(
     ...invocations.map((i) => i.createdAt),
     ...invocations.map((i) => i.startedAt ?? ''),
     ...activeInvocations.map((i) => i.startedAt ?? i.createdAt),
-    ...stage4Spans.map((sp) => sp.startedAt),
-    ...stage4Spans.map((sp) => sp.endedAt ?? ''),
+    ...stageSpans.map((sp) => sp.startedAt),
+    ...stageSpans.map((sp) => sp.endedAt ?? ''),
   ].filter((t) => t.length > 0 && Number.isFinite(Date.parse(t)));
 
   let startedAt: string | undefined;
@@ -1877,7 +1901,7 @@ export async function loadStage4Progress(
   const nowMs = (options.now ?? (() => Date.now()))();
   const nowIso = new Date(nowMs).toISOString();
   const effectiveEndAt =
-    options.runStatus === 'running' && startedAt !== undefined
+    options.runStatus === 'running' && options.currentStage === stage && startedAt !== undefined
       ? (updatedAt !== undefined && Date.parse(updatedAt) > nowMs ? updatedAt : nowIso)
       : updatedAt;
 
@@ -1885,7 +1909,7 @@ export async function loadStage4Progress(
     startedAt && effectiveEndAt
       ? Math.max(0, Date.parse(effectiveEndAt) - Date.parse(startedAt))
       : 0;
-  const activeElapsedMs = computeActiveStage4ElapsedMs({
+  const activeElapsedMs = computeActiveElapsedMs({
     startedAt,
     updatedAt: effectiveEndAt,
     runStatus: options.runStatus,
@@ -1895,7 +1919,9 @@ export async function loadStage4Progress(
     activeInvocations,
   });
 
-  const status = resolveStage4Status({
+  const status = resolveConvergenceStatus({
+    stage,
+    currentStage: options.currentStage,
     runStatus: options.runStatus,
     safePointNames,
     rounds,
@@ -1908,7 +1934,8 @@ export async function loadStage4Progress(
     ...activeInvocations.filter((inv) => inv.role !== 'resolver'),
   ];
 
-  const substeps = buildStage4Substeps({
+  const substeps = buildConvergenceSubsteps({
+    stage,
     status,
     runStatus: options.runStatus,
     safePointNames,
@@ -1922,7 +1949,7 @@ export async function loadStage4Progress(
   return {
     status,
     currentRound,
-    ...(options.maxStage4Rounds !== undefined ? { maxRounds: options.maxStage4Rounds } : {}),
+    ...(options.maxConvergenceRounds !== undefined ? { maxRounds: options.maxConvergenceRounds } : {}),
     totalCostUsd,
     totalDurationMs,
     elapsedMs: activeElapsedMs,
@@ -1942,14 +1969,12 @@ export async function loadStage4Progress(
 }
 
 /**
- * Reconcile live Stage 4 telemetry from `run.db` onto a `ProgressSnapshot`.
- * Automatically promotes `currentStage` to `4` and `stageLabel` to
- * `'Stage 4: Finalize & Certify'` when Stage 4 activity exists even if
- * `progress.json` still reports Stage 3.
+ * Reconcile BOTH live Stage 4 (`snapshot.stage4`) and Stage 5 (`snapshot.stage5`)
+ * telemetry from `run.db` onto a `ProgressSnapshot`.
  */
-export async function reconcileStage4Snapshot(
+export async function reconcileConvergenceSnapshots(
   snapshot: ProgressSnapshot,
-  options: ReconcileStage4Options,
+  options: ReconcileConvergenceOptions,
 ): Promise<ProgressSnapshot> {
   if (snapshot.runId === 'waiting' || snapshot.runId === 'plan-preview') {
     return snapshot;
@@ -1958,13 +1983,13 @@ export async function reconcileStage4Snapshot(
   const dbPath = options.dbPath ?? join(resolve(options.stateDir), 'run.db');
   const runStatus: RunProcessStatus = snapshot.runStatus ?? 'running';
   const activeSafePoints = snapshot.safePoints.filter((sp) => sp.activeLine !== false);
-  const stage4 = await loadStage4Progress({
+  const shared = {
     stateDir: options.stateDir,
     dbPath,
     currentStage: snapshot.currentStage,
     runStatus,
     safePoints: activeSafePoints,
-    maxStage4Rounds: options.maxStage4Rounds,
+    maxConvergenceRounds: options.maxConvergenceRounds,
     lockAcquiredAt: options.lockAcquiredAt,
     lockPid: options.lockPid,
     activeSessionId: options.activeSessionId,
@@ -1972,14 +1997,21 @@ export async function reconcileStage4Snapshot(
     hostname: options.hostname,
     isPidAlive: options.isPidAlive,
     now: options.now,
-  });
+  };
 
-  if (!stage4) return snapshot;
+  const [stage4, stage5] = await Promise.all([
+    loadConvergenceProgress({ ...shared, stage: 4 }),
+    loadConvergenceProgress({ ...shared, stage: 5 }),
+  ]);
 
-  const updatedAt =
-    stage4.updatedAt && Date.parse(stage4.updatedAt) > Date.parse(snapshot.updatedAt)
-      ? stage4.updatedAt
-      : snapshot.updatedAt;
+  if (!stage4 && !stage5) return snapshot;
+
+  let updatedAt = snapshot.updatedAt;
+  for (const view of [stage4, stage5]) {
+    if (view?.updatedAt && Date.parse(view.updatedAt) > Date.parse(updatedAt)) {
+      updatedAt = view.updatedAt;
+    }
+  }
   const computedWall = Date.parse(updatedAt) - Date.parse(snapshot.startedAt);
   const wallTimeMs =
     snapshot.activeWallTimeMs !== undefined && snapshot.activeWallTimeMs > 0
@@ -1988,18 +2020,33 @@ export async function reconcileStage4Snapshot(
         ? Math.max(snapshot.wallTimeMs, computedWall)
         : snapshot.wallTimeMs;
 
+  const currentStage = stage5
+    ? Math.max(snapshot.currentStage, 5)
+    : stage4
+      ? Math.max(snapshot.currentStage, 4)
+      : snapshot.currentStage;
+  const stageLabel =
+    stage5 && snapshot.currentStage < 5
+      ? STAGE5_LABEL
+      : stage4 && snapshot.currentStage < 4
+        ? STAGE4_LABEL
+        : snapshot.stageLabel;
+
+  const activeConvergenceCount =
+    (stage4?.activeInvocations.length ?? 0) + (stage5?.activeInvocations.length ?? 0);
   const activeWorkers =
     runStatus === 'running'
-      ? Math.max(snapshot.activeWorkers, stage4.activeInvocations.length)
+      ? Math.max(snapshot.activeWorkers, activeConvergenceCount)
       : snapshot.activeWorkers;
 
   return {
     ...snapshot,
-    currentStage: Math.max(snapshot.currentStage, 4),
-    stageLabel: snapshot.currentStage < 4 ? STAGE4_LABEL : snapshot.stageLabel,
+    currentStage,
+    stageLabel,
     activeWorkers,
     updatedAt,
     wallTimeMs,
-    stage4,
+    ...(stage4 !== undefined ? { stage4 } : {}),
+    ...(stage5 !== undefined ? { stage5 } : {}),
   };
 }

@@ -276,7 +276,7 @@ export function makeStandardAgentHandler(
     if (custom) return custom(req);
 
     if (req.role === 'architect') {
-      if (req.taskId?.startsWith('stage4-triage')) {
+      if (req.taskId?.startsWith('stage4-triage') || req.taskId?.startsWith('stage5-triage')) {
         const findingIds = [
           ...new Set(
             [...req.prompt.matchAll(/^- `([^`]+)` \*\*(?:CRITICAL|MAJOR|MINOR)\*\*/gm)].map(

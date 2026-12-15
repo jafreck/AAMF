@@ -405,12 +405,16 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   const debtSettled = debtUnits.length === 0 || operatorOracleOnFinal;
 
   // Deterministic failures on finalTreeOid always fail assurance. A contested
-  // Stage 3 semantic-audit gate on a provisional unit whose audit-debt was
-  // empirically discharged by the differential oracle or explicitly waived
-  // does not poison assurance once a passing Stage 4 semantic-audit exists.
+  // Stage 3 semantic-audit gate (or advisory Stage 4 diff-audit / superseded
+  // Stage 5 semantic-audit) does not poison assurance once a passing semantic-
+  // audit exists on finalTreeOid and audit debt is settled.
   const failedOnFinal = finalResults.filter((r) => {
     if (r.passed) return false;
-    if (r.evidence?.['gateKind'] === 'semantic-audit' && debtSettled && hasPassingKind('semantic-audit')) {
+    if (
+      (r.evidence?.['gateKind'] === 'semantic-audit' || r.evidence?.['gateKind'] === 'diff-audit')
+      && debtSettled
+      && hasPassingKind('semantic-audit')
+    ) {
       return false;
     }
     return true;

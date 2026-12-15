@@ -10,6 +10,7 @@ import { extractCadreJsonWithError } from '@cadre-dev/framework/runtime';
 import {
   CompilationUnitSpecSchema,
   DeclarativeWiringDeltaSchema,
+  DisputedFindingSchema,
   GateFindingSchema,
   type AgentRole,
 } from '../spec/contracts.js';
@@ -68,15 +69,15 @@ export const ArchitectOutputSchema = z.object({
 
 export type ArchitectOutput = z.infer<typeof ArchitectOutputSchema>;
 
-export const Stage4RemediationDuplicateSchema = z.object({
+export const RemediationDuplicateSchema = z.object({
   duplicateId: z.string().min(1),
   canonicalId: z.string().min(1),
   reason: z.string().min(1),
 }).strict();
 
-export type Stage4RemediationDuplicate = z.infer<typeof Stage4RemediationDuplicateSchema>;
+export type RemediationDuplicate = z.infer<typeof RemediationDuplicateSchema>;
 
-export const Stage4RemediationPlanPackageSchema = z.object({
+export const RemediationPlanPackageSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   findingIds: z.array(z.string().min(1)).min(1),
@@ -88,18 +89,57 @@ export const Stage4RemediationPlanPackageSchema = z.object({
   verificationHint: z.string(),
 }).strict();
 
-export type Stage4RemediationPlanPackage = z.infer<typeof Stage4RemediationPlanPackageSchema>;
+export type RemediationPlanPackage = z.infer<typeof RemediationPlanPackageSchema>;
 
-export const Stage4RemediationPlanSchema = z.object({
+export const RemediationPlanSchema = z.object({
   status: z.enum(['completed', 'ok', 'needs-review', 'failed']),
   summary: z.string().min(1),
   outputFiles: z.array(z.string().min(1)).max(0).default([]),
   notes: z.string().optional(),
-  duplicates: z.array(Stage4RemediationDuplicateSchema).default([]),
-  packages: z.array(Stage4RemediationPlanPackageSchema).min(1),
+  duplicates: z.array(RemediationDuplicateSchema).default([]),
+  packages: z.array(RemediationPlanPackageSchema).default([]),
+  disputedFindings: z.array(DisputedFindingSchema).default([]),
+}).strict().superRefine((data, ctx) => {
+  if (data.packages.length === 0 && data.disputedFindings.length === 0) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['packages'],
+      message: 'Remediation plan must contain at least one work package or one disputed finding',
+    });
+  }
+});
+
+export type RemediationPlan = z.infer<typeof RemediationPlanSchema>;
+
+export const Stage5DisputeVerdictSchema = z.object({
+  findingId: z.string().min(1),
+  decision: z.enum(['dismissed', 'upheld']),
+  rationale: z.string().min(1),
 }).strict();
 
-export type Stage4RemediationPlan = z.infer<typeof Stage4RemediationPlanSchema>;
+export type Stage5DisputeVerdict = z.infer<typeof Stage5DisputeVerdictSchema>;
+
+export const Stage5DisputeAdjudicationSchema = z.object({
+  status: z.enum(['completed', 'ok', 'needs-review', 'failed']),
+  summary: z.string().min(1),
+  outputFiles: z.array(z.string().min(1)).max(0).default([]),
+  notes: z.string().optional(),
+  coverage: z.object({
+    checkedFiles: z.array(z.string().min(1)),
+    checkedSymbols: z.array(z.string().min(1)),
+  }).strict(),
+  verdicts: z.array(Stage5DisputeVerdictSchema).min(1),
+}).strict().superRefine((data, ctx) => {
+  if (data.coverage.checkedFiles.length === 0 && data.coverage.checkedSymbols.length === 0) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['coverage'],
+      message: 'Dispute adjudication requires non-empty coverage (checkedFiles or checkedSymbols)',
+    });
+  }
+});
+
+export type Stage5DisputeAdjudication = z.infer<typeof Stage5DisputeAdjudicationSchema>;
 
 export interface OutputSchemaOverride<TOutput = unknown> {
   readonly key: string;
@@ -191,6 +231,7 @@ export const ResolverOutputSchema = z.object({
   resolvedFindingIds: z.array(z.string().min(1)).default([]),
   unresolvedFindingIds: z.array(z.string().min(1)).default([]),
   blockedFindings: z.array(ResolverBlockedFindingSchema).default([]),
+  disputedFindings: z.array(DisputedFindingSchema).default([]),
   modifiedFiles: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),

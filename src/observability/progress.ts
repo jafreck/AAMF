@@ -23,7 +23,7 @@ import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../works
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
-import { reconcileStage4Snapshot } from './stage4-progress.js';
+import { reconcileConvergenceSnapshots } from './convergence-progress.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
 import { formatUsageCoverage } from './usage.js';
 
@@ -37,7 +37,8 @@ const STAGE_LABELS: Readonly<Record<number, string>> = {
   1: 'Stage 1: Architect & Propose',
   2: 'Stage 2: Scaffold & Freeze DAG',
   3: 'Stage 3: Unit-Scoped DAG Build & Certification',
-  4: 'Stage 4: Finalize & Certify',
+  4: 'Stage 4: Functional & Oracle Convergence',
+  5: 'Stage 5: Cross-Unit Parity Audit & Finalization',
 };
 
 export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
@@ -334,6 +335,7 @@ export interface ProgressSnapshot {
   /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
   readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
   readonly stage4?: Stage4ProgressView;
+  readonly stage5?: Stage4ProgressView;
   readonly unitTelemetry?: Readonly<Record<string, UnitNodeTelemetry>>;
   readonly taskTelemetry?: Readonly<Record<string, TaskNodeTelemetry>>;
 }
@@ -344,7 +346,7 @@ export interface ProgressReporterOptions {
   readonly projectName: string;
   readonly runId: string;
   readonly maxWorkers?: number;
-  readonly maxStage4Rounds?: number;
+  readonly maxConvergenceRounds?: number;
   readonly now?: () => number;
   readonly startedAt?: string | number;
 }
@@ -389,7 +391,7 @@ export class ProgressReporter {
   private readonly projectName: string;
   private readonly runId: string;
   private readonly maxWorkers?: number;
-  private readonly maxStage4Rounds?: number;
+  private readonly maxConvergenceRounds?: number;
   private readonly nowFn: () => number;
   private startedAtMs: number;
   private startedAtIso: string;
@@ -423,12 +425,13 @@ export class ProgressReporter {
   private readonly listeners = new Set<ProgressSnapshotListener>();
   private readonly jsonWriteLock = pLimit(1);
   private cachedStage4?: Stage4ProgressView;
+  private cachedStage5?: Stage4ProgressView;
 
   constructor(options: ProgressReporterOptions) {
     this.projectName = options.projectName;
     this.runId = options.runId;
     this.maxWorkers = options.maxWorkers;
-    this.maxStage4Rounds = options.maxStage4Rounds;
+    this.maxConvergenceRounds = options.maxConvergenceRounds;
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
@@ -480,7 +483,7 @@ export class ProgressReporter {
       if (sp.generation === this.generation) {
         activeLine = true;
       } else if (sp.generation < this.generation) {
-        if (sp.name === 'final' || sp.name === 'verified') {
+        if (sp.name === 'final' || sp.name === 'verified' || sp.name === 'oracle') {
           activeLine = false;
         } else if (sp.kind === 'cut') {
           activeLine =
@@ -566,6 +569,8 @@ export class ProgressReporter {
     const hasUnitProgress = [...this.unitStatuses.values()].some((s) => s !== 'pending')
       || [...this.taskStatuses.values()].some((t) => t.status !== 'pending');
     if (spNames.has('final') || spNames.has('verified')) {
+      this.setStage(5, STAGE_LABELS[5]!);
+    } else if (spNames.has('oracle')) {
       this.setStage(4, STAGE_LABELS[4]!);
     } else if (hasCut || hasUnitProgress) {
       this.setStage(3, STAGE_LABELS[3]!);
@@ -615,6 +620,9 @@ export class ProgressReporter {
     this.stageLabel = label;
     if (stage < 4) {
       this.cachedStage4 = undefined;
+    }
+    if (stage < 5) {
+      this.cachedStage5 = undefined;
     }
     this.emit();
   }
@@ -1017,9 +1025,11 @@ export class ProgressReporter {
 
   private buildPersistableSnapshot(): ProgressSnapshot {
     const snapshot = this.getSnapshot();
-    return this.currentStage >= 4 && this.cachedStage4 !== undefined
-      ? { ...snapshot, stage4: this.cachedStage4 }
-      : snapshot;
+    return {
+      ...snapshot,
+      ...(this.currentStage >= 4 && this.cachedStage4 !== undefined ? { stage4: this.cachedStage4 } : {}),
+      ...(this.currentStage >= 5 && this.cachedStage5 !== undefined ? { stage5: this.cachedStage5 } : {}),
+    };
   }
 
   async writeJsonSnapshot(stateDir: string): Promise<string> {
@@ -1041,13 +1051,16 @@ export class ProgressReporter {
     if (snapshot.currentStage >= 4) {
       const dbPath = join(stateDir, 'run.db');
       if (await fileExists(dbPath)) {
-        snapshot = await reconcileStage4Snapshot(snapshot, {
+        snapshot = await reconcileConvergenceSnapshots(snapshot, {
           stateDir,
           dbPath,
-          maxStage4Rounds: this.maxStage4Rounds,
+          maxConvergenceRounds: this.maxConvergenceRounds,
         });
         if (this.currentStage >= 4) {
           this.cachedStage4 = snapshot.stage4;
+        }
+        if (this.currentStage >= 5) {
+          this.cachedStage5 = snapshot.stage5;
         }
       }
     }

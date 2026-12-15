@@ -515,7 +515,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     const res = await rt.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(stage4AuditSawRouted).toBe(true);
-    expect(res.stage4?.assuranceLevel).toBe('built-and-audited');
+    expect(res.stage5?.assuranceLevel).toBe('built-and-audited');
   });
 
   it('Issue 6 & 8: Phase 3B audit-resolver apiChangeRequest preserves prior gate edits and does NOT burn an audit round; auditor apiChangeRequest triggers evolution', async () => {

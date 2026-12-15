@@ -897,7 +897,7 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
           createdAt: '2026-12-08T00:04:00.000Z',
         });
         standalone.hydrateFromLedger(earlyLedger);
-        expect(standalone.getSnapshot().currentStage).toBe(4);
+        expect(standalone.getSnapshot().currentStage).toBe(5);
       } finally {
         earlyLedger.close();
       }

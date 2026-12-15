@@ -1,40 +1,47 @@
 /**
- * Stage 4 Sharded Seam Cross-Unit Audit + Per-Shard Staged Causal Freeze.
+ * Stage 5 Sharded Seam Cross-Unit Audit, Per-Shard Staged Causal Freeze, and
+ * Targeted Zero-Edit Dispute Adjudication.
  *
  * Deterministically partitions multi-unit workspaces into seam shards
  * (`public-boundary`, `integrator-seam`, `workspace-seam`), runs only
- * unresolved or watched-path-invalidated shards in parallel, and applies a
- * staged per-shard causal freeze (`discovery` -> `relaxed-causal` -> `strict-frozen`).
+ * unresolved or watched-path-invalidated shards in parallel, applies a staged
+ * per-shard causal freeze (`discovery` -> `relaxed-causal` -> `strict-frozen`)
+ * with permanent pre-filtering of adjudicated dismissals, and adjudicates
+ * architect/resolver disputes on owning shards without advancing `sweepsRun`.
  *
- * @module pipeline/stage4-audit
+ * @module pipeline/stage5-audit
  */
 
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
-import type { AuditorOutput } from '../agents/index.js';
-import type { LanguagePackMetadata } from '../languages/types.js';
+import {
+  Stage5DisputeAdjudicationSchema,
+  type AuditorOutput,
+  type OutputSchemaOverride,
+  type Stage5DisputeAdjudication,
+} from '../agents/index.js';
 import type {
   CompilationUnitSpec,
+  DisputedFinding,
   FrozenPlan,
   GateFinding,
   GateResult,
   ObligationRecord,
-  Stage4AuditShardSnapshot,
+  RemediationFindingAttempt,
+  Stage5AuditShardSnapshot,
 } from '../spec/contracts.js';
 import { resolveSourceAssetRole, type MigrationSpec } from '../spec/schema.js';
 import {
   STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   auditFindingToWaiverTarget,
-  detectProductionDiffHardRisk,
   enforcePositiveEvidence,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
   findMatchingObligationWaiver,
   hasStrictDiffHunkProof,
-  isTestFilePath,
   type ChangedDiffInfo,
 } from '../verification/index.js';
-import type { TreeDiffEntry } from '../workspace/index.js';
+import { MAX_FINDING_HISTORY_ENTRIES } from './remediation-batch.js';
 import { matchPathToCompilationUnit } from './stage4-waves.js';
 import {
   auditorOutputToGateResult,
@@ -47,11 +54,6 @@ import {
 const MAX_SHARD_RETRIES = 1;
 const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
 const LARGE_WORKSPACE_UNIT_THRESHOLD = 10;
-const MAX_SOURCE_FILES_PER_UNIT = 20;
-const MAX_TOTAL_SOURCE_FILES = 40;
-const MAX_BOUNDARY_CONTRACTS = 10;
-const MAX_DIFF_AUDIT_FILES_LISTED = 40;
-const MAX_DIFF_AUDIT_PATCH_CHARS = 16_000;
 export const MIN_STRICT_FROZEN_REGRESSIONS_PER_SHARD = 4;
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_STRING_MAP: ReadonlyMap<string, string> = new Map();
@@ -71,12 +73,18 @@ const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
   minor: 1,
 };
 
-export type Stage4AuditShardKind = 'workspace' | 'public-boundary' | 'integrator-seam' | 'workspace-seam';
-export type Stage4CausalPhase = 'discovery' | 'relaxed-causal' | 'strict-frozen';
+export const STAGE5_DISPUTE_ADJUDICATION_OUTPUT_SCHEMA: OutputSchemaOverride<Stage5DisputeAdjudication> =
+  Object.freeze({
+    key: 'stage5-dispute-adjudication',
+    schema: Stage5DisputeAdjudicationSchema,
+  });
 
-export interface Stage4CrossUnitAuditShard {
+export type Stage5AuditShardKind = 'workspace' | 'public-boundary' | 'integrator-seam' | 'workspace-seam';
+export type Stage5CausalPhase = 'discovery' | 'relaxed-causal' | 'strict-frozen';
+
+export interface Stage5CrossUnitAuditShard {
   readonly id: string;
-  readonly kind: Stage4AuditShardKind;
+  readonly kind: Stage5AuditShardKind;
   readonly label: string;
   readonly unitId?: string;
   readonly targetPath?: string;
@@ -88,7 +96,7 @@ export interface Stage4CrossUnitAuditShard {
   readonly routedObligations: readonly ObligationRecord[];
 }
 
-export interface Stage4AuditShardState {
+export interface Stage5AuditShardState {
   sweepsRun: number;
   lastAuditedTree?: string;
   /** Immutable original `F_0` findings from discovery/relaxed sweeps (frozen once in `strict-frozen`). */
@@ -104,17 +112,19 @@ export interface Stage4AuditShardState {
   lastCheckedSymbols: readonly string[];
 }
 
-export interface Stage4CrossUnitAuditState {
+export interface Stage5CrossUnitAuditState {
   readonly freezeAfterSweeps: number;
-  readonly shards: readonly Stage4CrossUnitAuditShard[];
-  readonly shardStates: Map<string, Stage4AuditShardState>;
+  readonly shards: readonly Stage5CrossUnitAuditShard[];
+  readonly shardStates: Map<string, Stage5AuditShardState>;
   readonly allUnitTargetPaths: readonly string[];
 }
 
-export interface ApplyStage4ShardCausalFilterInput {
+export interface ApplyStage5ShardCausalFilterInput {
+  readonly shardId?: string;
   readonly sweepNumber: number;
   readonly freezeAfterSweeps: number;
   readonly findings: readonly GateFinding[];
+  readonly dismissedFindingIds?: ReadonlySet<string>;
   readonly frozenQueueIds?: ReadonlySet<string>;
   readonly frozenQueue?: ReadonlyMap<string, GateFinding>;
   readonly activeRegressions?: ReadonlyMap<string, GateFinding>;
@@ -123,10 +133,11 @@ export interface ApplyStage4ShardCausalFilterInput {
   readonly changedDiffInfo?: ChangedDiffInfo;
 }
 
-export interface ApplyStage4ShardCausalFilterResult {
-  readonly phase: Stage4CausalPhase;
+export interface ApplyStage5ShardCausalFilterResult {
+  readonly phase: Stage5CausalPhase;
   readonly retainedFindings: readonly GateFinding[];
   readonly droppedFindings: readonly GateFinding[];
+  readonly droppedDismissedFindings: readonly GateFinding[];
   readonly droppedUmbrellaDriftFindings: readonly GateFinding[];
   readonly droppedBudgetExceededFindings: readonly GateFinding[];
   readonly addedToFrozenQueue: readonly GateFinding[];
@@ -134,17 +145,18 @@ export interface ApplyStage4ShardCausalFilterResult {
   readonly relocatedQueuePaths: ReadonlyMap<string, string>;
 }
 
-export interface Stage4AuditShardEvidence {
+export interface Stage5AuditShardEvidence {
   readonly id: string;
-  readonly kind: Stage4AuditShardKind;
+  readonly kind: Stage5AuditShardKind;
   readonly label: string;
   readonly unitId?: string;
   readonly skippedClean: boolean;
   readonly sweep: number;
-  readonly phase: Stage4CausalPhase | 'skipped-clean';
+  readonly phase: Stage5CausalPhase | 'skipped-clean';
   readonly passed: boolean;
   readonly findingCount: number;
   readonly droppedUnlinkedCount: number;
+  readonly droppedDismissedCount?: number;
   readonly droppedUmbrellaDriftCount?: number;
   readonly droppedBudgetExceededCount?: number;
   readonly frozenQueueSize: number;
@@ -158,17 +170,49 @@ export interface RunShardedCrossUnitAuditInput {
   readonly commitOid: string;
   readonly treeOid: string;
   readonly scopeLabel: string;
-  readonly auditState: Stage4CrossUnitAuditState;
+  readonly auditState: Stage5CrossUnitAuditState;
   readonly operatorOraclePassed: boolean;
   readonly attempt: number;
+  readonly dismissedFindingIds?: ReadonlySet<string>;
+  readonly handoffFindings?: readonly GateFinding[];
   readonly auditSpanId?: string;
 }
 
+export interface FindingShardOwner {
+  readonly shard: Stage5CrossUnitAuditShard;
+  readonly state: Stage5AuditShardState;
+  readonly rawFindingId: string;
+  readonly finding: GateFinding;
+}
+
+export interface RunStage5DisputeAdjudicationInput {
+  readonly ctx: PipelineContext;
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly scopeLabel: string;
+  readonly round: number;
+  readonly auditState: Stage5CrossUnitAuditState;
+  readonly disputes: readonly DisputedFinding[];
+  readonly dismissedFindingIds: Set<string>;
+  readonly disputeCounts: Record<string, number>;
+  readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
+  readonly parentSpanId?: string;
+}
+
+export interface RunStage5DisputeAdjudicationResult {
+  readonly dismissedCount: number;
+  readonly upheldCount: number;
+  readonly errorCount: number;
+  readonly adjudicatedCount: number;
+  readonly synthesizedPassingAuditGate?: GateResult;
+}
+
 interface PlannedShard {
-  readonly shard: Stage4CrossUnitAuditShard;
-  readonly state: Stage4AuditShardState;
+  readonly shard: Stage5CrossUnitAuditShard;
+  readonly state: Stage5AuditShardState;
   readonly active: boolean;
   readonly changedFiles: ReadonlySet<string>;
+  readonly handoffFindings: readonly GateFinding[];
 }
 
 interface ShardRunContext extends RunShardedCrossUnitAuditInput {
@@ -182,11 +226,11 @@ interface ShardLaunchOutcome {
 }
 
 interface ShardExecutionOutcome {
-  readonly shard: Stage4CrossUnitAuditShard;
+  readonly shard: Stage5CrossUnitAuditShard;
   readonly findings: readonly GateFinding[];
   readonly checkedFiles: readonly string[];
   readonly checkedSymbols: readonly string[];
-  readonly evidence: Stage4AuditShardEvidence;
+  readonly evidence: Stage5AuditShardEvidence;
 }
 
 function normalizeRelPath(p: string): string {
@@ -198,7 +242,7 @@ function isBlockingFinding(f: GateFinding): boolean {
   return f.severity === 'critical' || f.severity === 'major';
 }
 
-function causalPhaseForSweep(sweep: number, freezeAfterSweeps: number): Stage4CausalPhase {
+function causalPhaseForSweep(sweep: number, freezeAfterSweeps: number): Stage5CausalPhase {
   return sweep <= 1 ? 'discovery' : sweep <= freezeAfterSweeps ? 'relaxed-causal' : 'strict-frozen';
 }
 
@@ -216,36 +260,51 @@ function pushGrouped(map: Map<string, string[]>, key: string, value: string): vo
 }
 
 function makeShardEvidence(
-  shard: Stage4CrossUnitAuditShard,
-  fields: Omit<Stage4AuditShardEvidence, 'id' | 'kind' | 'label' | 'unitId'>,
-): Stage4AuditShardEvidence {
+  shard: Stage5CrossUnitAuditShard,
+  fields: Omit<Stage5AuditShardEvidence, 'id' | 'kind' | 'label' | 'unitId'>,
+): Stage5AuditShardEvidence {
   return { id: shard.id, kind: shard.kind, label: shard.label, ...(shard.unitId ? { unitId: shard.unitId } : {}), ...fields };
 }
 
+export function dismissedFindingKey(shardId: string, rawFindingId: string): string {
+  return `${shardId}::${rawFindingId}`;
+}
+
+function isDismissedForShard(
+  findingId: string,
+  shardId: string | undefined,
+  dismissedFindingIds: ReadonlySet<string> | undefined,
+): boolean {
+  if (!dismissedFindingIds || dismissedFindingIds.size === 0) return false;
+  if (dismissedFindingIds.has(findingId)) return true;
+  if (shardId && dismissedFindingIds.has(dismissedFindingKey(shardId, findingId))) return true;
+  return false;
+}
+
 /**
- * Resolve effective Stage 4 cross-unit audit freeze threshold:
- * explicit `verification.stage4AuditFreezeAfterSweeps`, or `1` (<10 units) / `2` (>=10 units).
+ * Resolve effective Stage 5 cross-unit audit freeze threshold:
+ * explicit `verification.auditFreezeAfterSweeps`, or `1` (<10 units) / `2` (>=10 units).
  */
-export function resolveStage4AuditFreezeAfterSweeps(
+export function resolveStage5AuditFreezeAfterSweeps(
   spec: MigrationSpec,
   plan?: Pick<FrozenPlan, 'units'>,
 ): number {
   return (
-    spec.verification.stage4AuditFreezeAfterSweeps
+    spec.verification.auditFreezeAfterSweeps
     ?? ((plan?.units.length ?? 0) >= LARGE_WORKSPACE_UNIT_THRESHOLD ? 2 : 1)
   );
 }
 
 /**
- * Deterministically partition a workspace into seam-scoped Stage 4 cross-unit
+ * Deterministically partition a workspace into seam-scoped Stage 5 cross-unit
  * audit shards (`public-boundary`, `integrator-seam`, and `workspace-seam`),
  * falling back to a single `'workspace'` shard for missing/single-unit plans.
  */
-export function buildStage4CrossUnitAuditShards(
+export function buildStage5CrossUnitAuditShards(
   plan: Pick<FrozenPlan, 'units' | 'boundaryContracts' | 'cycleBreaks'> | undefined,
   spec: MigrationSpec,
   routedAuditObs: readonly ObligationRecord[],
-): readonly Stage4CrossUnitAuditShard[] {
+): readonly Stage5CrossUnitAuditShard[] {
   if (!plan || plan.units.length <= 1) {
     return [{
       id: 'workspace',
@@ -274,7 +333,7 @@ export function buildStage4CrossUnitAuditShards(
 
   const assignedObsIds = new Set<string>();
   const profileNames = spec.source.buildProfiles.map((p) => p.name);
-  const shards: Stage4CrossUnitAuditShard[] = [];
+  const shards: Stage5CrossUnitAuditShard[] = [];
 
   const addUnitSeamShard = (
     unit: CompilationUnitSpec,
@@ -386,27 +445,26 @@ export function buildStage4CrossUnitAuditShards(
 
 /**
  * Resolve total new diff-proven regression admissions permitted for a shard
- * across its entire `strict-frozen` phase (`Math.max(4, frozenBaselineSize)`),
- * guaranteeing finite convergence while still catching genuine regressions.
+ * across its entire `strict-frozen` phase (`Math.max(4, frozenBaselineSize)`).
  */
 export function resolveStrictFrozenRegressionBudget(frozenBaselineSize: number): number {
   return Math.max(MIN_STRICT_FROZEN_REGRESSIONS_PER_SHARD, Math.max(0, frozenBaselineSize));
 }
 
 /**
- * Initialize per-shard Stage 4 cross-unit audit state for a single convergence loop.
+ * Initialize per-shard Stage 5 cross-unit audit state for a convergence loop.
  */
-export function createStage4CrossUnitAuditState(input: {
+export function createStage5CrossUnitAuditState(input: {
   readonly plan?: Pick<FrozenPlan, 'units' | 'boundaryContracts' | 'cycleBreaks'>;
   readonly spec: MigrationSpec;
   readonly routedAuditObs: readonly ObligationRecord[];
-}): Stage4CrossUnitAuditState {
-  const shards = buildStage4CrossUnitAuditShards(input.plan, input.spec, input.routedAuditObs);
+}): Stage5CrossUnitAuditState {
+  const shards = buildStage5CrossUnitAuditShards(input.plan, input.spec, input.routedAuditObs);
   const allUnitTargetPaths = [
     ...new Set((input.plan?.units ?? []).map((u) => normalizeRelPath(u.targetPath)).filter(Boolean)),
   ].sort((a, b) => a.localeCompare(b));
   return {
-    freezeAfterSweeps: resolveStage4AuditFreezeAfterSweeps(input.spec, input.plan),
+    freezeAfterSweeps: resolveStage5AuditFreezeAfterSweeps(input.spec, input.plan),
     shards,
     shardStates: new Map(
       shards.map((shard) => [
@@ -427,13 +485,13 @@ export function createStage4CrossUnitAuditState(input: {
 }
 
 /**
- * Serialize mutable per-shard Stage 4 cross-unit audit state for durable
+ * Serialize mutable per-shard Stage 5 cross-unit audit state for durable
  * persistence across crashes and `aamf resume`.
  */
-export function serializeStage4AuditState(
-  state: Stage4CrossUnitAuditState,
-): Stage4AuditShardSnapshot[] {
-  const snapshots: Stage4AuditShardSnapshot[] = [];
+export function serializeStage5AuditState(
+  state: Stage5CrossUnitAuditState,
+): Stage5AuditShardSnapshot[] {
+  const snapshots: Stage5AuditShardSnapshot[] = [];
   for (const shard of state.shards) {
     const st = state.shardStates.get(shard.id);
     if (!st) continue;
@@ -456,12 +514,12 @@ export function serializeStage4AuditState(
 }
 
 /**
- * Hydrate persisted per-shard Stage 4 cross-unit audit snapshots back into
+ * Hydrate persisted per-shard Stage 5 cross-unit audit snapshots back into
  * `state`, matching by `shard.id` and safely ignoring removed shard IDs.
  */
-export function hydrateStage4AuditState(
-  state: Stage4CrossUnitAuditState,
-  snapshots: readonly Stage4AuditShardSnapshot[],
+export function hydrateStage5AuditState(
+  state: Stage5CrossUnitAuditState,
+  snapshots: readonly Stage5AuditShardSnapshot[],
 ): void {
   const byId = new Map(snapshots.map((snap) => [snap.shardId, snap]));
   for (const shard of state.shards) {
@@ -491,7 +549,7 @@ export function hydrateStage4AuditState(
  * paths or (when `shard.watchWorkspaceRoot` is true) outside all unit target paths.
  */
 export function didChangesInvalidateShard(
-  shard: Stage4CrossUnitAuditShard,
+  shard: Stage5CrossUnitAuditShard,
   changedFiles: ReadonlySet<string>,
   allUnitTargetPaths: readonly string[],
 ): boolean {
@@ -507,22 +565,135 @@ export function didChangesInvalidateShard(
 }
 
 /**
- * Pure per-shard staged causal filter:
- * - Sweep 1 (`discovery`): retain all findings; blocking findings establish `F_0`.
+ * Route Stage 4 diff-audit handoff findings to the Stage 5 audit shard(s)
+ * whose `watchedPaths` or `unitId` match the finding's paths, falling back to
+ * `workspace-seam` (or `workspace`) for unmatched findings.
+ */
+export function partitionHandoffFindingsByShard(
+  shards: readonly Stage5CrossUnitAuditShard[],
+  handoffFindings: readonly GateFinding[] | undefined,
+  units: readonly CompilationUnitSpec[] | undefined,
+): Map<string, GateFinding[]> {
+  const byShard = new Map<string, GateFinding[]>();
+  for (const shard of shards) byShard.set(shard.id, []);
+  if (!handoffFindings || handoffFindings.length === 0 || shards.length === 0) {
+    return byShard;
+  }
+
+  const fallbackShard =
+    shards.find((s) => s.id === 'workspace-seam')
+    ?? shards.find((s) => s.kind === 'workspace')
+    ?? shards[shards.length - 1]!;
+
+  for (const finding of handoffFindings) {
+    const rawPaths = [
+      ...(finding.filePath ? [finding.filePath] : []),
+      ...(finding.repairPaths ?? []),
+    ]
+      .map((p) => normalizeRelPath(p.replace(/:\d+(?::\d+)?$/, '').trim()))
+      .filter(Boolean);
+    const matchedUnitIds = new Set(
+      rawPaths
+        .map((p) => matchPathToCompilationUnit(p, units)?.id)
+        .filter((id): id is string => Boolean(id)),
+    );
+
+    const matchedShards = shards.filter((shard) => {
+      if (shard.kind === 'workspace') return true;
+      if (shard.unitId && matchedUnitIds.has(shard.unitId)) return true;
+      if (shard.watchedPaths.includes('*')) return false;
+      return rawPaths.some((rp) => shard.watchedPaths.some((wp) => isPathInsidePrefix(rp, wp)));
+    });
+
+    const targets = matchedShards.length > 0 ? matchedShards : [fallbackShard];
+    for (const target of targets) {
+      byShard.get(target.id)!.push(finding);
+    }
+  }
+
+  return byShard;
+}
+
+function findingDupKey(f: GateFinding): string {
+  return `${f.id}\0${f.filePath ? normalizeRelPath(f.filePath) : ''}\0${f.line ?? ''}\0${f.category}`;
+}
+
+/**
+ * Resolve all Stage 5 audit shards that currently own `findingId` in their
+ * `frozenQueue` or `activeRegressions`. Handles direct raw IDs, cross-shard
+ * deduplicated IDs (multiple owners matching the first owner's `dupKey`), and
+ * shard-prefixed IDs (`${shardId}:${rawId}` or `${shardId}:${rawId}:${suffix}`).
+ */
+export function resolveFindingShardOwners(
+  auditState: Stage5CrossUnitAuditState,
+  findingId: string,
+): FindingShardOwner[] {
+  const owners: FindingShardOwner[] = [];
+  const seenKeys = new Set<string>();
+  let unprefixedDupKey: string | undefined;
+
+  const tryAdd = (
+    shard: Stage5CrossUnitAuditShard,
+    state: Stage5AuditShardState,
+    rawId: string,
+    isUnprefixed: boolean,
+  ): void => {
+    const finding = state.frozenQueue.get(rawId) ?? state.activeRegressions.get(rawId);
+    if (!finding) return;
+    if (isUnprefixed) {
+      const dupKey = findingDupKey(finding);
+      if (unprefixedDupKey === undefined) {
+        unprefixedDupKey = dupKey;
+      } else if (dupKey !== unprefixedDupKey) {
+        return;
+      }
+    }
+    const key = dismissedFindingKey(shard.id, rawId);
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    owners.push({ shard, state, rawFindingId: rawId, finding });
+  };
+
+  for (const shard of auditState.shards) {
+    const st = auditState.shardStates.get(shard.id);
+    if (!st) continue;
+    tryAdd(shard, st, findingId, true);
+
+    const prefix = `${shard.id}:`;
+    if (findingId.startsWith(prefix)) {
+      const stripped = findingId.slice(prefix.length);
+      tryAdd(shard, st, stripped, false);
+      const suffixStripped = stripped.replace(/:\d+$/, '');
+      if (suffixStripped !== stripped) {
+        tryAdd(shard, st, suffixStripped, false);
+      }
+    }
+  }
+
+  return owners;
+}
+
+/**
+ * Pure per-shard staged causal filter with pre-filtering of permanently
+ * dismissed adjudicated findings (`dismissedFindingIds`):
+ * - Any finding in `dismissedFindingIds` is immediately dropped before phase logic.
+ * - Sweep 1 (`discovery`): retain all non-dismissed findings; blocking establish `F_0`.
  * - Sweep `2..freezeAfterSweeps` (`relaxed-causal`): retain `F_0` + causally-linked
  *   regressions + brand-new blocking findings in `STRUCTURAL_BLOCKING_AUDIT_CATEGORIES`.
  * - Sweep `> freezeAfterSweeps` (`strict-frozen`): `F_0` never grows. Retain only
- *   unresolved `F_0` (guarded against cross-file umbrella ID drift), already-admitted
+ *   unresolved `F_0` (guarded against umbrella ID drift), already-admitted
  *   `activeRegressions`, and newly diff-hunk-proven regressions up to the shard's
  *   bounded `strictFrozenRegressionBudgetRemaining`.
  */
-export function applyStage4ShardCausalFilter(
-  input: ApplyStage4ShardCausalFilterInput,
-): ApplyStage4ShardCausalFilterResult {
+export function applyStage5ShardCausalFilter(
+  input: ApplyStage5ShardCausalFilterInput,
+): ApplyStage5ShardCausalFilterResult {
   const {
+    shardId,
     sweepNumber,
     freezeAfterSweeps,
     findings,
+    dismissedFindingIds,
     frozenQueueIds,
     frozenQueue,
     activeRegressions,
@@ -531,14 +702,25 @@ export function applyStage4ShardCausalFilter(
     changedDiffInfo,
   } = input;
 
+  const droppedDismissedFindings: GateFinding[] = [];
+  const activeFindings: GateFinding[] = [];
+  for (const f of findings) {
+    if (isDismissedForShard(f.id, shardId, dismissedFindingIds)) {
+      droppedDismissedFindings.push(f);
+    } else {
+      activeFindings.push(f);
+    }
+  }
+
   if (sweepNumber <= 1) {
     return {
       phase: 'discovery',
-      retainedFindings: [...findings],
-      droppedFindings: [],
+      retainedFindings: [...activeFindings],
+      droppedFindings: [...droppedDismissedFindings],
+      droppedDismissedFindings,
       droppedUmbrellaDriftFindings: [],
       droppedBudgetExceededFindings: [],
-      addedToFrozenQueue: findings.filter(isBlockingFinding),
+      addedToFrozenQueue: activeFindings.filter(isBlockingFinding),
       addedToActiveRegressions: [],
       relocatedQueuePaths: EMPTY_STRING_MAP,
     };
@@ -552,14 +734,14 @@ export function applyStage4ShardCausalFilter(
 
   if (phase === 'relaxed-causal') {
     const causal = filterCausalReauditFindings(
-      findings,
+      activeFindings,
       effectiveFrozenIds,
       changedFiles,
       changedDiffInfo?.changedSymbols ?? EMPTY_STRING_SET,
       changedDiffInfo?.changedLinesByFile,
     );
     const retainedFindings = [...causal.retainedFindings];
-    const droppedFindings: GateFinding[] = [];
+    const droppedFindings: GateFinding[] = [...droppedDismissedFindings];
     for (const f of causal.droppedUnlinkedFindings) {
       if (isBlockingFinding(f) && STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has(f.category)) {
         retainedFindings.push(f);
@@ -571,6 +753,7 @@ export function applyStage4ShardCausalFilter(
       phase,
       retainedFindings,
       droppedFindings,
+      droppedDismissedFindings,
       droppedUmbrellaDriftFindings: [],
       droppedBudgetExceededFindings: [],
       addedToFrozenQueue: retainedFindings.filter((f) => isBlockingFinding(f) && !effectiveFrozenIds.has(f.id)),
@@ -579,15 +762,13 @@ export function applyStage4ShardCausalFilter(
     };
   }
 
-  // `strict-frozen`: F_0 is strictly immutable/frozen; guard against umbrella file-jump drift
-  // and require strict diff-hunk proof + bounded regression budget for new blocking findings.
   const knownIds = new Set<string>([
     ...effectiveFrozenIds,
     ...(activeRegressions?.keys() ?? []),
   ]);
   const causallyLinked = new Set(
     filterCausalReauditFindings(
-      findings,
+      activeFindings,
       EMPTY_STRING_SET,
       changedFiles,
       changedDiffInfo?.changedSymbols ?? EMPTY_STRING_SET,
@@ -600,10 +781,9 @@ export function applyStage4ShardCausalFilter(
   const isStrictDiffProven = (finding: GateFinding): boolean =>
     causallyLinked.has(finding) && (!hasHunkOrSymbolEvidence || hasStrictDiffHunkProof(finding, changedDiffInfo));
 
-  // Step 1: prioritize critical over major regressions when allocating remaining strict-frozen budget.
   const budget = Math.max(0, strictFrozenRegressionBudgetRemaining ?? Number.POSITIVE_INFINITY);
   const admittedNewIds = new Set<string>();
-  const newBlockingCandidates = findings
+  const newBlockingCandidates = activeFindings
     .filter((f) => !knownIds.has(f.id) && isBlockingFinding(f) && isStrictDiffProven(f))
     .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
   for (const candidate of newBlockingCandidates) {
@@ -611,16 +791,15 @@ export function applyStage4ShardCausalFilter(
     admittedNewIds.add(candidate.id);
   }
 
-  // Step 2: partition findings in original order.
   const retainedFindings: GateFinding[] = [];
-  const droppedFindings: GateFinding[] = [];
+  const droppedFindings: GateFinding[] = [...droppedDismissedFindings];
   const droppedUmbrellaDriftFindings: GateFinding[] = [];
   const droppedBudgetExceededFindings: GateFinding[] = [];
   const addedToActiveRegressions: GateFinding[] = [];
   const relocatedQueuePaths = new Map<string, string>();
   const recordedNewIds = new Set<string>();
 
-  for (const finding of findings) {
+  for (const finding of activeFindings) {
     if (knownIds.has(finding.id)) {
       const original = frozenQueue?.get(finding.id) ?? activeRegressions?.get(finding.id);
       const origPath = original?.filePath ? normalizeRelPath(original.filePath) : '';
@@ -656,6 +835,7 @@ export function applyStage4ShardCausalFilter(
     phase,
     retainedFindings,
     droppedFindings,
+    droppedDismissedFindings,
     droppedUmbrellaDriftFindings,
     droppedBudgetExceededFindings,
     addedToFrozenQueue: [],
@@ -670,10 +850,10 @@ function formatQueuedFindingLine(f: GateFinding): string {
 }
 
 /**
- * Assemble prompt `extraSections` for a single Stage 4 cross-unit audit shard.
+ * Assemble prompt `extraSections` for a single Stage 5 cross-unit audit shard.
  */
-export function buildStage4AuditShardPromptSections(input: {
-  readonly shard: Stage4CrossUnitAuditShard;
+export function buildStage5AuditShardPromptSections(input: {
+  readonly shard: Stage5CrossUnitAuditShard;
   readonly treeOid: string;
   readonly sweepNumber: number;
   readonly freezeAfterSweeps: number;
@@ -682,6 +862,7 @@ export function buildStage4AuditShardPromptSections(input: {
   readonly unresolvedActiveRegressions?: readonly GateFinding[];
   readonly strictFrozenRegressionBudgetRemaining?: number;
   readonly changedFiles: ReadonlySet<string>;
+  readonly handoffFindings?: readonly GateFinding[];
   readonly retryFeedback?: string;
 }): Record<string, string> {
   const {
@@ -694,6 +875,7 @@ export function buildStage4AuditShardPromptSections(input: {
     unresolvedActiveRegressions,
     strictFrozenRegressionBudgetRemaining,
     changedFiles,
+    handoffFindings,
     retryFeedback,
   } = input;
   const scopeLines =
@@ -719,6 +901,13 @@ export function buildStage4AuditShardPromptSections(input: {
     sections['External Oracle Status'] = [
       `The external verification and differential oracle suite has already PASSED on this exact tree (\`${treeOid.slice(0, 12)}\`).`,
       'Do NOT duplicate external oracle checks or demand in-crate copies of external oracle harnesses; focus strictly on cross-unit seams, public boundary completeness, build-profile feature flags, deliverable assets, and routed obligations.',
+    ].join('\n');
+  }
+
+  if (sweepNumber <= 1 && handoffFindings && handoffFindings.length > 0) {
+    sections['Stage 4 Diff-Audit Handoff Findings'] = [
+      'Stage 4 incremental diff-scoped parity audits flagged the following blocking finding(s) on oracle-fixing edits before `safe/oracle` was certified. Verify whether each finding still exists on this tree and report any that remain unresolved:',
+      ...handoffFindings.map(formatQueuedFindingLine),
     ].join('\n');
   }
 
@@ -794,16 +983,12 @@ function auditShardObligationPriority(ob: ObligationRecord): number {
 }
 
 /**
- * Select only genuinely open, shard-relevant obligations for a Stage 4
- * cross-unit audit shard. Excludes already-discharged/waived obligations and
- * (when the external operator oracle passed) non-routed Stage 3 audit-debt,
- * prioritizing routed/boundary/profile obligations before capping so large
- * repositories never overflow the Layer 3 dynamic budget or crowd out
- * shard-critical obligations.
+ * Select only genuinely open, shard-relevant obligations for a Stage 5
+ * cross-unit audit shard.
  */
-export function selectStage4AuditShardObligations(
+export function selectStage5AuditShardObligations(
   allObligations: readonly ObligationRecord[],
-  shard: Stage4CrossUnitAuditShard,
+  shard: Stage5CrossUnitAuditShard,
   operatorOraclePassed: boolean,
 ): readonly ObligationRecord[] {
   const openRelevant = allObligations.filter((ob) => {
@@ -845,7 +1030,7 @@ async function launchShardWithRetry(
   nextSweep: number,
 ): Promise<ShardLaunchOutcome> {
   const { ctx, scopeLabel, treeOid, generation, attempt, auditState, operatorOraclePassed } = env;
-  const { shard, state: st, changedFiles } = planItem;
+  const { shard, state: st, changedFiles, handoffFindings } = planItem;
   const unresolvedFrozenFindings = [...st.frozenQueue.values()];
   const unresolvedActiveRegressions = [...st.activeRegressions.values()];
   const strictFrozenRegressionBudgetRemaining =
@@ -857,7 +1042,7 @@ async function launchShardWithRetry(
         )
       : undefined;
   const workspaceUnit = shard.unitId ? undefined : buildStage4WorkspaceUnitPrefix(ctx);
-  const shardObligations = selectStage4AuditShardObligations(
+  const shardObligations = selectStage5AuditShardObligations(
     ctx.obligationLedger.list(),
     shard,
     operatorOraclePassed,
@@ -866,7 +1051,7 @@ async function launchShardWithRetry(
 
   for (let retry = 0; retry <= MAX_SHARD_RETRIES; retry++) {
     if (ctx.signal?.aborted) {
-      throw new Error(`Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}) cancelled`);
+      throw new Error(`Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) cancelled`);
     }
 
     const retryFeedback =
@@ -885,7 +1070,7 @@ async function launchShardWithRetry(
       ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
       taskContext: {
         ...(shardObligations.length > 0 ? { obligations: shardObligations } : {}),
-        extraSections: buildStage4AuditShardPromptSections({
+        extraSections: buildStage5AuditShardPromptSections({
           shard,
           treeOid,
           sweepNumber: nextSweep,
@@ -897,6 +1082,7 @@ async function launchShardWithRetry(
             ? { strictFrozenRegressionBudgetRemaining }
             : {}),
           changedFiles,
+          ...(handoffFindings.length > 0 ? { handoffFindings } : {}),
           ...(retryFeedback ? { retryFeedback } : {}),
         }),
       },
@@ -905,7 +1091,7 @@ async function launchShardWithRetry(
     ctx.progress.notify();
     launched = await ctx.launcher.launch({
       role: 'auditor',
-      stage: 'stage4',
+      stage: 'stage5',
       generation,
       ...(shard.unitId ? { unitId: shard.unitId } : {}),
       prompt,
@@ -919,12 +1105,12 @@ async function launchShardWithRetry(
     if (launched.ok) break;
     if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
       throw new Error(
-        `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}) cancelled: ${launched.error}`,
+        `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) cancelled: ${launched.error}`,
       );
     }
     if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
     ctx.logger.warn(
-      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}) attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying shard once`,
+      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying shard once`,
     );
   }
 
@@ -941,16 +1127,15 @@ function evaluateShardOutput(
   env: ShardRunContext,
   planItem: PlannedShard,
   nextSweep: number,
-  expectedPhase: Stage4CausalPhase,
+  expectedPhase: Stage5CausalPhase,
   diffInfo: ChangedDiffInfo | undefined,
   shardDurationMs: number,
   outcome: ShardLaunchOutcome,
 ): ShardExecutionOutcome {
-  const { ctx, auditState, gateName, scopeLabel, treeOid } = env;
+  const { ctx, auditState, gateName, scopeLabel, treeOid, dismissedFindingIds } = env;
   const { shard, state: st, changedFiles } = planItem;
   const { effectiveOutput, errorMessage } = outcome;
 
-  // Fail closed on unrecovered invocation error without mutating F_0 or sweepsRun.
   if (!effectiveOutput) {
     st.lastPassed = false;
     return {
@@ -994,7 +1179,7 @@ function evaluateShardOutput(
   const waivedCount = rawShardGate.findings.length - unwaivedFindings.length;
   if (waivedCount > 0) {
     ctx.logger.info(
-      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}) waived ${waivedCount} finding(s) via policy.waivers`,
+      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) waived ${waivedCount} finding(s) via policy.waivers`,
     );
   }
 
@@ -1003,10 +1188,12 @@ function evaluateShardOutput(
   );
   const strictFrozenBudgetRemaining = Math.max(0, strictFrozenBudget - st.strictFrozenRegressionsAdded);
 
-  const filtered = applyStage4ShardCausalFilter({
+  const filtered = applyStage5ShardCausalFilter({
+    shardId: shard.id,
     sweepNumber: nextSweep,
     freezeAfterSweeps: auditState.freezeAfterSweeps,
     findings: unwaivedFindings,
+    dismissedFindingIds,
     frozenQueue: st.frozenQueue,
     activeRegressions: st.activeRegressions,
     strictFrozenRegressionBudgetRemaining: strictFrozenBudgetRemaining,
@@ -1014,6 +1201,11 @@ function evaluateShardOutput(
     changedDiffInfo: diffInfo,
   });
 
+  if (filtered.droppedDismissedFindings.length > 0) {
+    ctx.logger.info(
+      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}) pre-filtered ${filtered.droppedDismissedFindings.length} previously dismissed finding(s): ${filtered.droppedDismissedFindings.map((f) => f.id).join(', ')}`,
+    );
+  }
   if (filtered.droppedUmbrellaDriftFindings.length > 0) {
     const driftDetails = filtered.droppedUmbrellaDriftFindings
       .map((f) => {
@@ -1022,23 +1214,24 @@ function evaluateShardOutput(
       })
       .join(', ');
     ctx.logger.info(
-      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) dropped ${filtered.droppedUmbrellaDriftFindings.length} umbrella-drifted queued finding(s): ${driftDetails}`,
+      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) dropped ${filtered.droppedUmbrellaDriftFindings.length} umbrella-drifted queued finding(s): ${driftDetails}`,
     );
   }
   if (filtered.droppedBudgetExceededFindings.length > 0) {
     const usedAfter = st.strictFrozenRegressionsAdded + filtered.addedToActiveRegressions.length;
     ctx.logger.info(
-      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) dropped ${filtered.droppedBudgetExceededFindings.length} new regression(s) after exhausting strict-frozen regression budget (${usedAfter}/${strictFrozenBudget}): ${filtered.droppedBudgetExceededFindings.map((f) => f.id).join(', ')}`,
+      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) dropped ${filtered.droppedBudgetExceededFindings.length} new regression(s) after exhausting strict-frozen regression budget (${usedAfter}/${strictFrozenBudget}): ${filtered.droppedBudgetExceededFindings.map((f) => f.id).join(', ')}`,
     );
   }
   const excludedSpecialDrops = new Set<GateFinding>([
+    ...filtered.droppedDismissedFindings,
     ...filtered.droppedUmbrellaDriftFindings,
     ...filtered.droppedBudgetExceededFindings,
   ]);
   const otherDropped = filtered.droppedFindings.filter((f) => !excludedSpecialDrops.has(f));
   if (otherDropped.length > 0) {
     ctx.logger.info(
-      `Stage 4 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) mechanically dropped ${otherDropped.length} unlinked finding(s): ${otherDropped.map((f) => f.id).join(', ')}`,
+      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}, sweep ${nextSweep}, ${filtered.phase}) mechanically dropped ${otherDropped.length} unlinked finding(s): ${otherDropped.map((f) => f.id).join(', ')}`,
     );
   }
 
@@ -1048,7 +1241,6 @@ function evaluateShardOutput(
 
   let checkedFiles = readStringArrayEvidence(rawShardGate.evidence, 'checkedFiles');
   const checkedSymbols = readStringArrayEvidence(rawShardGate.evidence, 'checkedSymbols');
-  // Avoid spurious empty-coverage failure when waivers, causal drops, or minor-only findings cleared a failed raw report.
   if (passedBeforeEvidence && !rawShardGate.passed && checkedFiles.length === 0 && checkedSymbols.length === 0) {
     const fromFindings = rawShardGate.findings.map((f) => f.filePath).filter((p): p is string => Boolean(p));
     const concreteWatched = shard.watchedPaths.filter((p) => p !== '*');
@@ -1077,18 +1269,15 @@ function evaluateShardOutput(
     if (filtered.phase === 'strict-frozen' && st.strictFrozenBaselineSize === undefined) {
       st.strictFrozenBaselineSize = st.frozenQueue.size;
     }
-    // Preserve original immutable F_0 entries; never overwrite an existing ID's message.
     for (const added of filtered.addedToFrozenQueue) {
       if (!st.frozenQueue.has(added.id)) st.frozenQueue.set(added.id, added);
     }
-    // Track strict-frozen diff-proven regressions separately without expanding F_0.
     for (const reg of filtered.addedToActiveRegressions) {
       if (!st.activeRegressions.has(reg.id) && !st.frozenQueue.has(reg.id)) {
         st.activeRegressions.set(reg.id, reg);
         st.strictFrozenRegressionsAdded += 1;
       }
     }
-    // Update tracked filePath when a queued finding relocates with diff-hunk proof (keeping message immutable).
     for (const [id, newPath] of filtered.relocatedQueuePaths) {
       const f0 = st.frozenQueue.get(id);
       if (f0) st.frozenQueue.set(id, { ...f0, filePath: newPath });
@@ -1121,6 +1310,9 @@ function evaluateShardOutput(
       passed: enforcedShard.passed,
       findingCount: enforcedShard.findings.length,
       droppedUnlinkedCount: filtered.droppedFindings.length,
+      ...(filtered.droppedDismissedFindings.length > 0
+        ? { droppedDismissedCount: filtered.droppedDismissedFindings.length }
+        : {}),
       ...(filtered.droppedUmbrellaDriftFindings.length > 0
         ? { droppedUmbrellaDriftCount: filtered.droppedUmbrellaDriftFindings.length }
         : {}),
@@ -1152,7 +1344,7 @@ function aggregateShardOutcomes(
     if (!outcome.evidence.passed) allPassed = false;
     if (outcome.evidence.auditorInvocationFailed) anyInvocationFailed = true;
     for (const f of outcome.findings) {
-      const dupKey = `${f.id}\0${f.filePath ? normalizeRelPath(f.filePath) : ''}\0${f.line ?? ''}\0${f.category}`;
+      const dupKey = findingDupKey(f);
       const existingIdx = dedupIndex.get(dupKey);
       if (existingIdx !== undefined) {
         const existing = aggregatedFindings[existingIdx]!;
@@ -1187,6 +1379,7 @@ function aggregateShardOutcomes(
 
   const activeCount = outcomes.filter((o) => !o.evidence.skippedClean).length;
   const passed = allPassed && !anyInvocationFailed;
+  const totalDismissed = outcomes.reduce((sum, o) => sum + (o.evidence.droppedDismissedCount ?? 0), 0);
   const totalUmbrellaDrift = outcomes.reduce((sum, o) => sum + (o.evidence.droppedUmbrellaDriftCount ?? 0), 0);
   const totalBudgetExceeded = outcomes.reduce((sum, o) => sum + (o.evidence.droppedBudgetExceededCount ?? 0), 0);
 
@@ -1207,6 +1400,7 @@ function aggregateShardOutcomes(
         activeShardCount: activeCount,
         skippedShardCount: outcomes.length - activeCount,
         droppedUnlinkedCount: outcomes.reduce((sum, o) => sum + o.evidence.droppedUnlinkedCount, 0),
+        ...(totalDismissed > 0 ? { droppedDismissedCount: totalDismissed } : {}),
         ...(totalUmbrellaDrift > 0 ? { droppedUmbrellaDriftCount: totalUmbrellaDrift } : {}),
         ...(totalBudgetExceeded > 0 ? { droppedBudgetExceededCount: totalBudgetExceeded } : {}),
         shards: outcomes.map((o) => o.evidence),
@@ -1218,10 +1412,10 @@ function aggregateShardOutcomes(
 }
 
 /**
- * Execute all active Stage 4 cross-unit audit shards in parallel (bounded by
- * `AgentLauncher`'s semaphore), apply per-shard staged causal freeze filtering,
- * and fan-in deterministically into ONE aggregated `${scopeLabel}-cross-unit-audit`
- * `GateResult` enforced via `enforcePositiveEvidence`.
+ * Execute all active Stage 5 cross-unit audit shards in parallel, apply
+ * per-shard staged causal freeze filtering (with permanent pre-filtering of
+ * dismissed findings), and fan-in deterministically into ONE aggregated
+ * `${scopeLabel}-cross-unit-audit` `GateResult`.
  */
 export async function runShardedCrossUnitAudit(
   input: RunShardedCrossUnitAuditInput,
@@ -1231,6 +1425,11 @@ export async function runShardedCrossUnitAudit(
   const overallStart = Date.now();
   const changedFilesCache = new Map<string, ReadonlySet<string>>();
   const diffInfoCache = new Map<string, ChangedDiffInfo | undefined>();
+  const handoffByShard = partitionHandoffFindingsByShard(
+    auditState.shards,
+    input.handoffFindings,
+    ctx.frozenPlan?.units,
+  );
 
   const getChangedFilesSince = async (prevTree?: string): Promise<ReadonlySet<string>> => {
     if (!prevTree || prevTree === treeOid) return new Set<string>();
@@ -1259,19 +1458,25 @@ export async function runShardedCrossUnitAudit(
         state.sweepsRun === 0
         || !state.lastPassed
         || didChangesInvalidateShard(shard, changedFiles, auditState.allUnitTargetPaths);
-      return { shard, state, active, changedFiles };
+      return {
+        shard,
+        state,
+        active,
+        changedFiles,
+        handoffFindings: state.sweepsRun === 0 ? (handoffByShard.get(shard.id) ?? []) : [],
+      };
     }),
   );
 
   const skippedIds = planned.filter((p) => !p.active).map((p) => p.shard.id);
   if (skippedIds.length > 0) {
     ctx.logger.info(
-      `Stage 4 cross-unit audit (${scopeLabel}) skipping ${skippedIds.length} clean untouched shard(s): ${skippedIds.join(', ')}`,
+      `Stage 5 cross-unit audit (${scopeLabel}) skipping ${skippedIds.length} clean untouched shard(s): ${skippedIds.join(', ')}`,
     );
   }
 
   const lease = planned.some((p) => p.active)
-    ? await ctx.worktreePool.acquire(commitOid, { leaseId: `stage4-audit-${scopeLabel}-${randomUUID().slice(0, 8)}` })
+    ? await ctx.worktreePool.acquire(commitOid, { leaseId: `stage5-audit-${scopeLabel}-${randomUUID().slice(0, 8)}` })
     : undefined;
 
   try {
@@ -1303,8 +1508,8 @@ export async function runShardedCrossUnitAudit(
       return runWithSpan(
         ctx,
         {
-          stage: 4,
-          kind: 'stage4-audit-shard',
+          stage: 5,
+          kind: 'stage5-audit-shard',
           ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
           ...(shard.unitId ? { unitId: shard.unitId } : {}),
           label: `Cross-unit audit shard: ${shard.label}`,
@@ -1318,7 +1523,6 @@ export async function runShardedCrossUnitAudit(
       );
     };
 
-    // Settle all in-flight shards (closing child spans) before releasing the shared worktree lease.
     const settled = await Promise.allSettled(planned.map((item) => executeShard(item)));
     const firstRejection = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (firstRejection) throw firstRejection.reason;
@@ -1333,416 +1537,350 @@ export async function runShardedCrossUnitAudit(
   }
 }
 
-// ─── Stage 4 Source Grounding & Incremental Diff-Scoped Parity Audit ─────────
+// ─── Stage 5 Targeted Zero-Edit Dispute Adjudication ─────────────────────────
 
-export interface BuildStage4SourceContextOptions {
-  readonly targetUnitIds?: readonly string[];
-  readonly findings?: readonly GateFinding[];
-  readonly extraPaths?: readonly string[];
-}
-
-export interface Stage4DiffAuditTriggerResult {
-  readonly shouldAudit: boolean;
-  readonly reasons: readonly string[];
-  readonly changedProductionFiles: readonly string[];
-}
-
-export interface RunStage4DiffAuditInput {
-  readonly ctx: PipelineContext;
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly scopeLabel: string;
-  readonly round: number;
-  readonly changedProductionFiles: readonly string[];
-  readonly triggerReasons: readonly string[];
-  readonly patch: string;
-  readonly parentSpanId?: string;
-}
-
-export interface RunStage4DiffAuditResult {
-  readonly blockingFindings: readonly GateFinding[];
-  readonly gateResult?: GateResult;
-}
-
-function cleanPathForUnitMatch(rawPath: string): string {
-  return rawPath.replace(/:\d+(?::\d+)?$/, '').trim();
+interface ShardDisputeItem {
+  readonly dispute: DisputedFinding;
+  readonly rawFindingId: string;
+  readonly finding: GateFinding;
 }
 
 /**
- * Build a concise Markdown `'Upstream Source Context'` section mapping affected
- * Stage 4 compilation units to bounded upstream `sourceFiles` (up to 20/unit,
- * 40 total) and relevant `boundaryContracts` (up to 10), paired with explicit
- * behavioral parity preservation rules.
+ * Run targeted, strictly read-only Stage 5 Dispute Adjudication on ONLY the
+ * owning shard(s) for each disputed finding.
+ *
+ * Never mutates `sweepsRun` or causal phase. Retries once on retryable errors,
+ * fails closed on unrecovered errors or omitted verdicts (still incrementing
+ * `disputeCounts` to guarantee termination), and synthesizes a passing
+ * `${scopeLabel}-cross-unit-audit` `GateResult` if dismissals clear every shard.
  */
-export function buildStage4SourceContextSection(
-  ctx: { readonly frozenPlan?: Pick<FrozenPlan, 'units' | 'boundaryContracts'> },
-  options: BuildStage4SourceContextOptions,
-): string | undefined {
-  const plan = ctx.frozenPlan;
-  if (!plan || plan.units.length === 0) return undefined;
-
-  const unitById = new Map<string, CompilationUnitSpec>(plan.units.map((u) => [u.id, u]));
-  const matchedUnitIds = new Set<string>();
-
-  for (const unitId of options.targetUnitIds ?? []) {
-    if (unitById.has(unitId)) matchedUnitIds.add(unitId);
-  }
-  const addMatchedPath = (rawPath: string): void => {
-    const matched = matchPathToCompilationUnit(cleanPathForUnitMatch(rawPath), plan.units);
-    if (matched) matchedUnitIds.add(matched.id);
-  };
-  for (const finding of options.findings ?? []) {
-    if (finding.filePath) addMatchedPath(finding.filePath);
-    for (const repairPath of finding.repairPaths ?? []) addMatchedPath(repairPath);
-  }
-  for (const extraPath of options.extraPaths ?? []) {
-    addMatchedPath(extraPath);
-  }
-
-  if (matchedUnitIds.size === 0) return undefined;
-
-  const matchedUnits = [...matchedUnitIds]
-    .sort((a, b) => a.localeCompare(b))
-    .map((id) => unitById.get(id)!);
-
-  const lines: string[] = ['Mapped upstream source files for the affected target unit(s):'];
-  let remainingBudget = MAX_TOTAL_SOURCE_FILES;
-
-  for (const unit of matchedUnits) {
-    const uniqueFiles = [...new Set(unit.sourceFiles)];
-    if (uniqueFiles.length === 0) {
-      lines.push(`- \`${unit.id}\` (\`${unit.targetPath}\`): *(no mapped source files)*`);
-      continue;
-    }
-    const allowed = Math.min(MAX_SOURCE_FILES_PER_UNIT, remainingBudget);
-    const shown = uniqueFiles.slice(0, allowed);
-    remainingBudget -= shown.length;
-    const omitted = uniqueFiles.length - shown.length;
-    const fileList = shown.map((f) => `\`${f}\``).join(', ');
-    const overflow =
-      omitted > 0
-        ? `${shown.length > 0 ? ', ' : ''}... (+${omitted} more; use Lore MCP to inspect)`
-        : '';
-    lines.push(`- \`${unit.id}\` (\`${unit.targetPath}\`): ${fileList}${overflow}`);
-  }
-
-  const relevantContracts = (plan.boundaryContracts ?? []).filter((bc) =>
-    matchedUnitIds.has(bc.unitId),
-  );
-  if (relevantContracts.length > 0) {
-    lines.push('', 'Relevant boundary contracts:');
-    for (const bc of relevantContracts.slice(0, MAX_BOUNDARY_CONTRACTS)) {
-      const typesSuffix = bc.sharedTypes?.length
-        ? ` (shared types: ${bc.sharedTypes.join(', ')})`
-        : '';
-      lines.push(`- \`${bc.unitId}\`: ${bc.contract}${typesSuffix}`);
-    }
-    if (relevantContracts.length > MAX_BOUNDARY_CONTRACTS) {
-      lines.push(
-        `- ... (+${relevantContracts.length - MAX_BOUNDARY_CONTRACTS} more boundary contract(s))`,
-      );
-    }
-  }
-
-  lines.push(
-    '',
-    'Compare failing target behavior directly against the mapped upstream source files and boundary contracts before editing. Fix the true behavioral root cause cleanly across units — never introduce stubs, test-specific special cases, or weaken clean cross-unit invariants just to turn an oracle test green.',
-    'Use Lore MCP (`aamf-kb`) to inspect additional upstream symbols or call sites when needed.',
-  );
-
-  return lines.join('\n');
-}
-
-function stripTestFileDiffSections(patch: string): string {
-  if (!patch.includes('diff --git ')) return patch;
-  const kept: string[] = [];
-  let skipping = false;
-  for (const line of patch.split(/\r?\n/)) {
-    if (line.startsWith('diff --git ')) {
-      const m = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/.exec(line);
-      const rawPath = m?.[2] && m[2] !== 'dev/null' ? m[2] : m?.[1];
-      const filePath = rawPath ? normalizeRelPath(rawPath) : undefined;
-      skipping = filePath !== undefined && isTestFilePath(filePath);
-    }
-    if (!skipping) {
-      kept.push(line);
-    }
-  }
-  return kept.join('\n');
-}
-
-function truncateDiffPatch(patch: string, maxChars: number): string {
-  const productionPatch = stripTestFileDiffSections(patch);
-  if (productionPatch.length <= maxChars) return productionPatch;
-  let cut = maxChars;
-  if (cut > 0) {
-    const lastCode = productionPatch.charCodeAt(cut - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-      cut -= 1;
-    }
-  }
-  return `${productionPatch.slice(0, cut)}\n... [truncated ${productionPatch.length - cut} chars]`;
-}
-
-/**
- * Pure deterministic structural + hard-risk trigger for Stage 4 incremental
- * diff-scoped parity audits on non-deleted production file changes.
- */
-export function evaluateStage4DiffAuditTrigger(
-  diffs: readonly Pick<TreeDiffEntry, 'path' | 'status'>[],
-  diffText: string,
-  units?: readonly CompilationUnitSpec[],
-  languagePack?: Pick<LanguagePackMetadata, 'policyPatterns'>,
-): Stage4DiffAuditTriggerResult {
-  const prodDiffs = diffs
-    .map((d) => ({ path: normalizeRelPath(d.path), status: d.status }))
-    .filter((d) => d.status !== 'D' && d.path.length > 0 && !isTestFilePath(d.path));
-
-  const changedProductionFiles = [...new Set(prodDiffs.map((d) => d.path))].sort((a, b) =>
-    a.localeCompare(b),
-  );
-  if (changedProductionFiles.length === 0) {
-    return { shouldAudit: false, reasons: [], changedProductionFiles: [] };
-  }
-
-  const reasons: string[] = [];
-
-  if (prodDiffs.some((d) => d.status === 'A')) {
-    reasons.push('new-production-file');
-  }
-
-  const touchedUnits = new Map<string, CompilationUnitSpec>();
-  for (const filePath of changedProductionFiles) {
-    const matched = matchPathToCompilationUnit(filePath, units);
-    if (matched) touchedUnits.set(matched.id, matched);
-  }
-  if (touchedUnits.size >= 2) {
-    reasons.push('cross-unit-seam-edit');
-  }
-  if ([...touchedUnits.values()].some((u) => u.isPublicBoundary === true)) {
-    reasons.push('public-boundary-edit');
-  }
-
-  if (diffText.trim().length > 0) {
-    const diffRisk = detectProductionDiffHardRisk(diffText, languagePack);
-    if (diffRisk.hasWireOrAbi) {
-      reasons.push('wire-format-or-external-abi');
-    }
-    if (diffRisk.hasConcurrencyUnsafeOrPlatform) {
-      reasons.push('concurrency-unsafe-or-platform');
-    }
-  }
-
-  return {
-    shouldAudit: reasons.length > 0,
-    reasons,
-    changedProductionFiles,
-  };
-}
-
-/**
- * Format blocking diff-scoped parity audit findings from the previous round
- * into a concise prompt section for the next round's remediation.
- */
-export function formatDiffAuditFindingsSection(
-  findings: readonly GateFinding[],
-): string | undefined {
-  if (findings.length === 0) return undefined;
-  const lines = [
-    "An incremental diff-scoped parity audit of the previous round's promoted production diff flagged the following blocking defect(s). Address them directly while resolving the remaining failures:",
-    ...findings.map((f) => {
-      const loc = f.filePath
-        ? ` (${f.filePath}${f.line !== undefined ? `:${f.line}` : ''})`
-        : '';
-      const repairHint =
-        f.repairPaths && f.repairPaths.length > 0
-          ? ` [repair: ${f.repairPaths.join(', ')}]`
-          : '';
-      const fix = f.suggestedFix ? ` — Suggested fix: ${f.suggestedFix}` : '';
-      return `- [${f.severity.toUpperCase()}/${f.category}] \`${f.id}\`${loc}${repairHint}: ${f.message}${fix}`;
-    }),
-  ];
-  return lines.join('\n');
-}
-
-/**
- * Run a focused, resilient, advisory diff-scoped Stage 4 parity audit on a
- * newly promoted high-risk or seam-spanning oracle-fix diff.
- */
-export async function runStage4DiffAudit(
-  input: RunStage4DiffAuditInput,
-): Promise<RunStage4DiffAuditResult> {
+export async function runStage5DisputeAdjudication(
+  input: RunStage5DisputeAdjudicationInput,
+): Promise<RunStage5DisputeAdjudicationResult> {
   const {
     ctx,
     commitOid,
     treeOid,
     scopeLabel,
     round,
-    changedProductionFiles,
-    triggerReasons,
-    patch,
+    auditState,
+    disputes,
+    dismissedFindingIds,
+    disputeCounts,
+    findingHistory,
     parentSpanId,
   } = input;
 
-  if (ctx.signal?.aborted) {
-    throw new Error(`Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) cancelled`);
+  if (disputes.length === 0) {
+    return { dismissedCount: 0, upheldCount: 0, errorCount: 0, adjudicatedCount: 0 };
   }
 
-  const reasonList = triggerReasons.join(', ') || 'production-diff';
+  const itemsByShard = new Map<
+    string,
+    { shard: Stage5CrossUnitAuditShard; state: Stage5AuditShardState; items: ShardDisputeItem[] }
+  >();
+
+  for (const dispute of disputes) {
+    const owners = resolveFindingShardOwners(auditState, dispute.findingId);
+    for (const owner of owners) {
+      let bucket = itemsByShard.get(owner.shard.id);
+      if (!bucket) {
+        bucket = { shard: owner.shard, state: owner.state, items: [] };
+        itemsByShard.set(owner.shard.id, bucket);
+      }
+      if (!bucket.items.some((item) => item.rawFindingId === owner.rawFindingId)) {
+        bucket.items.push({
+          dispute,
+          rawFindingId: owner.rawFindingId,
+          finding: owner.finding,
+        });
+      }
+    }
+  }
+
+  if (itemsByShard.size === 0) {
+    return { dismissedCount: 0, upheldCount: 0, errorCount: 0, adjudicatedCount: 0 };
+  }
 
   return runWithSpan(
     ctx,
     {
-      stage: 4,
-      kind: 'stage4-diff-audit',
+      stage: 5,
+      kind: 'stage5-dispute',
       ...(parentSpanId ? { parentSpanId } : {}),
-      label: `Diff-scoped parity audit (${scopeLabel}, round ${round})`,
+      label: `Stage 5 dispute adjudication (${scopeLabel}, round ${round})`,
       meta: {
         scopeLabel,
         round,
-        triggerReasons: [...triggerReasons],
-        changedProductionFileCount: changedProductionFiles.length,
+        disputeCount: disputes.length,
+        shardCount: itemsByShard.size,
       },
     },
     async () => {
-      const start = Date.now();
-      const gateName = `${scopeLabel}-diff-audit`;
-      ctx.logger.info(
-        `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) triggered by [${reasonList}] across ${changedProductionFiles.length} production file(s)`,
-      );
+      const generation = ctx.getGeneration();
+      const overallStart = Date.now();
       const lease = await ctx.worktreePool.acquire(commitOid, {
-        leaseId: `stage4-diff-audit-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
+        leaseId: `stage5-dispute-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
       });
 
+      let dismissedCount = 0;
+      let upheldCount = 0;
+      let errorCount = 0;
+      let adjudicatedCount = 0;
+      const adjudicatedDismissals: Array<{ shardId: string; findingId: string; rationale: string }> = [];
+      const incrementedDisputeKeys = new Set<string>();
+
+      const bumpDisputeCount = (disputeFindingId: string): void => {
+        if (!incrementedDisputeKeys.has(disputeFindingId)) {
+          incrementedDisputeKeys.add(disputeFindingId);
+          disputeCounts[disputeFindingId] = (disputeCounts[disputeFindingId] ?? 0) + 1;
+        }
+      };
+
+      const appendHistory = (
+        disputeFindingId: string,
+        outcome: 'dispute-upheld' | 'dispute-error',
+        summary: string,
+        failureReason?: string,
+      ): void => {
+        const entry: RemediationFindingAttempt = {
+          round,
+          workPackageId: 'dispute-adjudication',
+          outcome,
+          summary,
+          modifiedFiles: [],
+          ...(failureReason ? { failureReason } : {}),
+        };
+        const prev = findingHistory[disputeFindingId] ?? [];
+        findingHistory[disputeFindingId] = [...prev, entry].slice(-MAX_FINDING_HISTORY_ENTRIES);
+      };
+
       try {
-        const listedFiles = changedProductionFiles.slice(0, MAX_DIFF_AUDIT_FILES_LISTED);
-        const omittedFiles = changedProductionFiles.length - listedFiles.length;
-        const boundedPatch = truncateDiffPatch(patch, MAX_DIFF_AUDIT_PATCH_CHARS);
-
-        const extraSections: Record<string, string> = {
-          'Diff-Scoped Stage 4 Parity Audit Scope': [
-            `Incremental diff-scoped Stage 4 parity audit of ${changedProductionFiles.length} changed production file(s) on tree \`${treeOid}\` (round ${round}; triggered by: ${reasonList}).`,
-            `Changed production files: ${listedFiles.map((f) => `\`${f}\``).join(', ')}${omittedFiles > 0 ? `, ... (+${omittedFiles} more)` : ''}`,
-            'Inspect **strictly** for critical or major parity/correctness regressions introduced by this diff:',
-            '- Behavioral divergence from the mapped upstream source files or boundary contracts.',
-            '- Test-specific special cases, stubs, or silent error / no-op fallback defaults masking real behavior.',
-            '- Missing production hooks, registrations, or cross-unit seam wiring.',
-            '- Lock/mutex deadlocks, re-entrancy hazards, resource leaks, or unchecked panics on reachable inputs.',
-            'Do NOT re-audit untouched code or report minor style nits.',
-            '',
-            '```diff',
-            boundedPatch,
-            '```',
-          ].join('\n'),
-        };
-
-        const sourceContext = buildStage4SourceContextSection(ctx, {
-          extraPaths: changedProductionFiles,
-        });
-        if (sourceContext) {
-          extraSections['Upstream Source Context'] = sourceContext;
-        }
-
-        const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
-        const prompt = await ctx.promptAssembler.assemble({
-          role: 'auditor',
-          ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-          taskContext: {
-            targetFiles: [...changedProductionFiles],
-            extraSections,
-          },
-        });
-
-        ctx.progress.notify();
-        let launched: Awaited<ReturnType<typeof ctx.launcher.launch<'auditor'>>>;
-        try {
-          launched = await ctx.launcher.launch({
-            role: 'auditor',
-            stage: 'stage4',
-            generation: ctx.getGeneration(),
-            taskId: `stage4-diff-audit-${scopeLabel}-r${round}`,
-            prompt,
-            cwd: lease.path,
-            readOnlyDirs: [lease.path, ctx.spec.source.path],
-            attempt: round,
-            mcpServers: ctx.getMcpServers(),
-            signal: ctx.signal,
+        for (const { shard, state: st, items } of itemsByShard.values()) {
+          const workspaceUnit = shard.unitId ? undefined : buildStage4WorkspaceUnitPrefix(ctx);
+          const disputeBlocks = items.map(({ dispute, rawFindingId, finding }) => {
+            const loc = finding.filePath
+              ? ` (${finding.filePath}${finding.line !== undefined ? `:${finding.line}` : ''})`
+              : '';
+            const cited =
+              dispute.citedFiles.length > 0
+                ? dispute.citedFiles.map((p) => `\`${p}\``).join(', ')
+                : 'none';
+            return [
+              `#### Finding \`${rawFindingId}\`${dispute.findingId !== rawFindingId ? ` (aggregated ID: \`${dispute.findingId}\`)` : ''}`,
+              `- Original finding [${finding.severity}/${finding.category}]${loc}: ${finding.message}`,
+              ...(finding.suggestedFix ? [`- Original suggestedFix: ${finding.suggestedFix}`] : []),
+              `- Dispute reason: \`${dispute.reason}\``,
+              `- Dispute evidence: ${dispute.evidence}`,
+              `- Cited files: ${cited}`,
+            ].join('\n');
           });
-        } catch (err) {
-          if (ctx.signal?.aborted) throw err;
-          ctx.logger.warn(
-            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) threw transiently (${err instanceof Error ? err.message : String(err)}); continuing convergence`,
-          );
-          return { blockingFindings: [] };
+
+          let launched: Awaited<ReturnType<typeof ctx.launcher.launch<'auditor', Stage5DisputeAdjudication>>> | undefined;
+
+          for (let retry = 0; retry <= MAX_SHARD_RETRIES; retry++) {
+            if (ctx.signal?.aborted) {
+              throw new Error(`Stage 5 dispute adjudication (${scopeLabel}, shard "${shard.id}") cancelled`);
+            }
+            const extraSections: Record<string, string> = {
+              'Stage 5 Dispute Adjudication Scope': [
+                `You are adjudicating ${items.length} disputed audit finding(s) for shard \`${shard.label}\` on exact tree \`${treeOid}\`.`,
+                'Inspect every cited file, symbol, upstream source mapping, and active migration policy objectively.',
+                'For EACH disputed finding ID listed below, return one verdict in `verdicts`:',
+                '- `decision: "dismissed"` ONLY if the evidence proves the finding is already fixed, factually false, verified against upstream source parity, out of scope, or contradicts active policy.',
+                '- `decision: "upheld"` if the defect genuinely persists on this tree; explain concretely in `rationale` what remains wrong so the resolver fixes it cleanly.',
+                'Do NOT report new findings during dispute adjudication. Always include non-empty `coverage` (`checkedFiles` / `checkedSymbols`).',
+              ].join('\n'),
+              'Disputed Findings to Adjudicate': disputeBlocks.join('\n\n'),
+            };
+            if (retry > 0 && launched && !launched.ok) {
+              extraSections['Previous Adjudication Attempt Feedback'] =
+                `Previous adjudication attempt failed (${launched.error}). Return a schema-valid \`aamf-json\` block with non-empty \`coverage\` and a verdict for every listed finding ID.`;
+            }
+
+            const prompt = await ctx.promptAssembler.assemble({
+              role: 'auditor',
+              ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
+              outputSchema: STAGE5_DISPUTE_ADJUDICATION_OUTPUT_SCHEMA,
+              taskContext: { extraSections },
+            });
+
+            ctx.progress.notify();
+            launched = await ctx.launcher.launch({
+              role: 'auditor',
+              stage: 'stage5',
+              generation,
+              ...(shard.unitId ? { unitId: shard.unitId } : {}),
+              taskId: `stage5-dispute-${shard.id}-r${round}`,
+              prompt,
+              cwd: lease.path,
+              readOnlyDirs: [lease.path, ctx.spec.source.path],
+              attempt: round + retry,
+              mcpServers: ctx.getMcpServers(),
+              signal: ctx.signal,
+              outputSchema: STAGE5_DISPUTE_ADJUDICATION_OUTPUT_SCHEMA,
+            });
+
+            if (launched.ok) break;
+            if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
+              throw new Error(
+                `Stage 5 dispute adjudication (${scopeLabel}, shard "${shard.id}") cancelled: ${launched.error}`,
+              );
+            }
+            if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
+            ctx.logger.warn(
+              `Stage 5 dispute adjudication shard "${shard.id}" (${scopeLabel}) returned ${launched.errorKind} (${launched.error}); retrying once`,
+            );
+          }
+
+          if (!launched || !launched.ok) {
+            const errMsg = launched && !launched.ok ? launched.error : 'Adjudication returned no output';
+            ctx.logger.warn(
+              `Stage 5 dispute adjudication shard "${shard.id}" (${scopeLabel}) failed closed (${errMsg}); keeping ${items.length} disputed finding(s) open`,
+            );
+            for (const { dispute } of items) {
+              bumpDisputeCount(dispute.findingId);
+              appendHistory(
+                dispute.findingId,
+                'dispute-error',
+                `Dispute adjudication failed closed: ${errMsg}`,
+                errMsg,
+              );
+              errorCount += 1;
+              adjudicatedCount += 1;
+            }
+            continue;
+          }
+
+          const output = launched.output;
+          const verdictById = new Map(output.verdicts.map((v) => [v.findingId.trim(), v]));
+          const mergedCheckedFiles = [...new Set([...st.lastCheckedFiles, ...output.coverage.checkedFiles])];
+          const mergedCheckedSymbols = [...new Set([...st.lastCheckedSymbols, ...output.coverage.checkedSymbols])];
+          st.lastCheckedFiles = mergedCheckedFiles;
+          st.lastCheckedSymbols = mergedCheckedSymbols;
+
+          for (const { dispute, rawFindingId } of items) {
+            bumpDisputeCount(dispute.findingId);
+            adjudicatedCount += 1;
+            const verdict = verdictById.get(rawFindingId) ?? verdictById.get(dispute.findingId);
+            if (!verdict) {
+              const errMsg = `Auditor omitted verdict for disputed finding ${rawFindingId}`;
+              appendHistory(
+                dispute.findingId,
+                'dispute-error',
+                errMsg,
+                errMsg,
+              );
+              errorCount += 1;
+              continue;
+            }
+
+            if (verdict.decision === 'dismissed') {
+              dismissedFindingIds.add(dismissedFindingKey(shard.id, rawFindingId));
+              st.frozenQueue.delete(rawFindingId);
+              st.activeRegressions.delete(rawFindingId);
+              dismissedCount += 1;
+              adjudicatedDismissals.push({
+                shardId: shard.id,
+                findingId: rawFindingId,
+                rationale: verdict.rationale,
+              });
+              ctx.logger.info(
+                `Stage 5 dispute adjudication (${scopeLabel}): DISMISSED \`${rawFindingId}\` on shard "${shard.id}" — ${verdict.rationale}`,
+              );
+            } else {
+              appendHistory(
+                dispute.findingId,
+                'dispute-upheld',
+                verdict.rationale,
+              );
+              upheldCount += 1;
+              ctx.logger.info(
+                `Stage 5 dispute adjudication (${scopeLabel}): UPHELD \`${rawFindingId}\` on shard "${shard.id}" — ${verdict.rationale}`,
+              );
+            }
+          }
+
+          if (
+            st.lastAuditedTree === treeOid
+            && st.frozenQueue.size === 0
+            && st.activeRegressions.size === 0
+            && st.sweepsRun > 0
+          ) {
+            st.lastPassed = true;
+          }
         }
 
-        if (!launched.ok && (launched.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-          throw new Error(
-            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) cancelled: ${launched.error}`,
+        // If adjudication caused ALL shards to pass on `treeOid`, synthesize a
+        // passing cross-unit audit GateResult carrying forward positive evidence.
+        let synthesizedPassingAuditGate: GateResult | undefined;
+        const allShardsPassed =
+          dismissedCount > 0
+          && auditState.shards.length > 0
+          && auditState.shards.every((shard) => {
+            const st = auditState.shardStates.get(shard.id);
+            return (
+              st !== undefined
+              && st.sweepsRun > 0
+              && st.lastPassed
+              && st.lastAuditedTree === treeOid
+            );
+          });
+
+        if (allShardsPassed) {
+          const checkedFiles = new Set<string>();
+          const checkedSymbols = new Set<string>();
+          const shardEvidences: Stage5AuditShardEvidence[] = [];
+          for (const shard of auditState.shards) {
+            const st = auditState.shardStates.get(shard.id)!;
+            for (const f of st.lastCheckedFiles) checkedFiles.add(f);
+            for (const s of st.lastCheckedSymbols) checkedSymbols.add(s);
+            shardEvidences.push(
+              makeShardEvidence(shard, {
+                skippedClean: false,
+                sweep: st.sweepsRun,
+                phase: causalPhaseForSweep(st.sweepsRun, auditState.freezeAfterSweeps),
+                passed: true,
+                findingCount: 0,
+                droppedUnlinkedCount: 0,
+                frozenQueueSize: 0,
+                durationMs: 0,
+              }),
+            );
+          }
+          synthesizedPassingAuditGate = enforcePositiveEvidence(
+            {
+              gateName: `${scopeLabel}-cross-unit-audit`,
+              tier: 3,
+              passed: true,
+              treeOid,
+              durationMs: Date.now() - overallStart,
+              findings: [],
+              evidence: {
+                gateKind: 'semantic-audit',
+                status: 'passed',
+                checkedFiles: [...checkedFiles],
+                checkedSymbols: [...checkedSymbols],
+                freezeAfterSweeps: auditState.freezeAfterSweeps,
+                adjudicatedDismissals,
+                shards: shardEvidences,
+              },
+            },
+            {
+              expectedTreeOid: treeOid,
+              gateKind: 'semantic-audit',
+              waivers: ctx.spec.policy.waivers,
+            },
           );
         }
 
-        const effectiveOutput = launched.ok
-          ? launched.output
-          : launched.errorKind === 'semantic'
-              && launched.output
-              && !launched.output.passed
-              && launched.output.findings.length > 0
-            ? launched.output
-            : undefined;
-
-        if (!effectiveOutput) {
-          ctx.logger.warn(
-            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) failed transiently (${launched.ok ? 'no output' : launched.error}); continuing convergence`,
-          );
-          return { blockingFindings: [] };
-        }
-
-        const durationMs = Date.now() - start;
-        const rawGate = auditorOutputToGateResult(gateName, 3, treeOid, durationMs, effectiveOutput);
-        const waivers = ctx.spec.policy.waivers;
-
-        const unwaivedFindings = rawGate.findings.filter((f) => {
-          const matchedUnitId = f.filePath
-            ? matchPathToCompilationUnit(cleanPathForUnitMatch(f.filePath), ctx.frozenPlan?.units)?.id
-            : undefined;
-          return (
-            findMatchingObligationWaiver(waivers, auditFindingToWaiverTarget(f, matchedUnitId))
-            === undefined
-          );
-        });
-        const waivedCount = rawGate.findings.length - unwaivedFindings.length;
-        if (waivedCount > 0) {
-          ctx.logger.info(
-            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}) waived ${waivedCount} finding(s) via policy.waivers`,
-          );
-        }
-
-        const blockingFindings = unwaivedFindings.filter(isBlockingFinding);
-        const passed = blockingFindings.length === 0;
-
-        if (blockingFindings.length > 0) {
-          ctx.logger.warn(
-            `Stage 4 diff-scoped audit (${scopeLabel}, round ${round}, triggers: ${reasonList}) flagged ${blockingFindings.length} blocking finding(s) across ${changedProductionFiles.length} production file(s); forwarding to next round`,
-          );
-        }
-
-        const gateResult: GateResult = {
-          ...rawGate,
-          passed,
-          findings: blockingFindings,
-          evidence: {
-            ...(rawGate.evidence ?? {}),
-            gateKind: 'diff-audit',
-            status: passed ? 'passed' : 'failed',
-            round,
-            triggerReasons: [...triggerReasons],
-            changedProductionFiles: [...changedProductionFiles],
-            waivedCount,
-          },
+        return {
+          dismissedCount,
+          upheldCount,
+          errorCount,
+          adjudicatedCount,
+          ...(synthesizedPassingAuditGate ? { synthesizedPassingAuditGate } : {}),
         };
-
-        return { blockingFindings, gateResult };
       } finally {
         await lease.release();
       }

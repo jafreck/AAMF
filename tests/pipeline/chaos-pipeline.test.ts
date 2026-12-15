@@ -167,7 +167,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     const resumed = await resumedRuntime.resume();
     expect(resumed.status).toBe('completed');
-    expect(resumed.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
     // Crucial invariant: crashed unit was reconciled from Git CAS receipt and NEVER re-executed!
     expect(implCounts.get(crashedUnitTaskId)).toBe(1);
 
@@ -353,7 +353,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     expect(res1.status).toBe('completed');
     expect(res1.generation).toBe(1);
-    expect(res1.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(res1.stage5?.assuranceLevel).toBe('differentially-verified');
 
     // u1 was already certified in cut-1 so it was NOT re-implemented; u2 re-ran in gen 1
     expect(u1Gen1Calls).toBe(0);
@@ -690,19 +690,23 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     const res = await runtime.run();
     expect(res.status).toBe('completed');
-    expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     // Resolver had to run TWICE because attempt 1's fix (ORACLE_OK + TESTS_BROKEN) was REJECTED!
     expect(resolverAttempt).toBe(2);
 
-    // Verify the broken-test tree ran ALL 4 gates (build, lint, test, oracle) and failed test while passing oracle
+    // Verify the broken-test tree was caught by pre-promote deterministic gates (build, lint, test)
+    // and never promoted, while the repaired tree passed all 4 gates (build, lint, test, oracle)
     const brokenStateChecks = stage4GateLog.filter((g) => g.state === 'TESTS_BROKEN+ORACLE_OK');
     expect(brokenStateChecks.map((g) => g.cmd).sort()).toEqual([
       'mock-build',
       'mock-lint',
       'mock-test',
-      'verify-oracle',
     ]);
-    expect(brokenStateChecks.find((g) => g.cmd === 'verify-oracle')?.passed).toBe(true);
     expect(brokenStateChecks.find((g) => g.cmd === 'mock-test')?.passed).toBe(false);
+    const fixedStateChecks = stage4GateLog.filter((g) => g.state === 'TESTS_OK+ORACLE_OK');
+    expect(new Set(fixedStateChecks.map((g) => g.cmd))).toEqual(
+      new Set(['mock-build', 'mock-lint', 'mock-test', 'verify-oracle']),
+    );
+    expect(fixedStateChecks.every((g) => g.passed)).toBe(true);
   });
 });

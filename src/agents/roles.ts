@@ -17,7 +17,7 @@ import type {
   SandboxProfile,
 } from '../spec/contracts.js';
 
-export type PipelineStage = 1 | 3 | 4;
+export type PipelineStage = 1 | 3 | 4 | 5;
 
 export interface RoleDefinition {
   readonly role: AgentRole;
@@ -49,7 +49,7 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   architect: defineRole({
     role: 'architect',
     stage: 1,
-    stages: [1, 4],
+    stages: [1, 4, 5],
     capabilities: ['read', 'search', 'source-kb', 'target-kb'],
     defaultTier: 'frontier',
     templateFile: 'architect.md',
@@ -69,7 +69,7 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   auditor: defineRole({
     role: 'auditor',
     stage: 3,
-    stages: [3, 4],
+    stages: [3, 4, 5],
     capabilities: ['read', 'search', 'source-kb', 'target-kb'],
     defaultTier: 'balanced',
     templateFile: 'auditor.md',
@@ -79,7 +79,7 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   resolver: defineRole({
     role: 'resolver',
     stage: 3,
-    stages: [3, 4],
+    stages: [3, 4, 5],
     capabilities: ['read', 'search', 'write', 'execute', 'source-kb', 'target-kb'],
     defaultTier: 'frontier',
     templateFile: 'resolver.md',
@@ -88,8 +88,8 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   }),
   'e2e-tester': defineRole({
     role: 'e2e-tester',
-    stage: 4,
-    stages: [4],
+    stage: 5,
+    stages: [5],
     capabilities: ['read', 'search', 'write', 'execute', 'source-kb', 'target-kb'],
     defaultTier: 'balanced',
     templateFile: 'e2e-tester.md',
@@ -98,8 +98,8 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   }),
   'doc-writer': defineRole({
     role: 'doc-writer',
-    stage: 4,
-    stages: [4],
+    stage: 5,
+    stages: [5],
     capabilities: ['read', 'search', 'write', 'source-kb', 'target-kb'],
     defaultTier: 'fast',
     templateFile: 'doc-writer.md',
@@ -108,8 +108,8 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   }),
   refactorer: defineRole({
     role: 'refactorer',
-    stage: 4,
-    stages: [4],
+    stage: 5,
+    stages: [5],
     capabilities: ['read', 'search', 'write', 'execute', 'target-kb'],
     defaultTier: 'balanced',
     templateFile: 'refactorer.md',

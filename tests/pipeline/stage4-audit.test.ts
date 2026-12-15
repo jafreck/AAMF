@@ -23,17 +23,17 @@ import type {
 } from '../../src/agents/index.js';
 import {
   AamfRuntime,
-  applyStage4ShardCausalFilter,
-  buildStage4AuditShardPromptSections,
-  buildStage4CrossUnitAuditShards,
+  applyStage5ShardCausalFilter,
+  buildStage5AuditShardPromptSections,
+  buildStage5CrossUnitAuditShards,
   buildStage4WorkspaceUnitPrefix,
-  createStage4CrossUnitAuditState,
+  createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   partitionStage4FailureClusters,
-  resolveStage4AuditFreezeAfterSweeps,
+  resolveStage5AuditFreezeAfterSweeps,
   resolveStrictFrozenRegressionBudget,
   runShardedCrossUnitAudit,
-  selectStage4AuditShardObligations,
+  selectStage5AuditShardObligations,
   type PipelineContext,
 } from '../../src/pipeline/index.js';
 import {
@@ -81,7 +81,7 @@ afterAll(async () => {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function makeMinimalSpec(overrides?: Partial<{
-  readonly stage4AuditFreezeAfterSweeps?: number;
+  readonly auditFreezeAfterSweeps?: number;
   readonly assets?: MigrationSpec['source']['assets'];
   readonly buildProfiles?: MigrationSpec['source']['buildProfiles'];
   readonly waivers?: MigrationSpec['policy']['waivers'];
@@ -96,8 +96,8 @@ function makeMinimalSpec(overrides?: Partial<{
     },
     target: { outputPath: '/target', language: 'rust' },
     verification: {
-      ...(overrides?.stage4AuditFreezeAfterSweeps !== undefined
-        ? { stage4AuditFreezeAfterSweeps: overrides.stage4AuditFreezeAfterSweeps }
+      ...(overrides?.auditFreezeAfterSweeps !== undefined
+        ? { auditFreezeAfterSweeps: overrides.auditFreezeAfterSweeps }
         : {}),
     },
     ...(overrides?.waivers ? { policy: { waivers: [...overrides.waivers] } } : {}),
@@ -293,7 +293,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'routed-audit:1', kind: 'audit-debt', subject: 'Check root export', status: 'open' },
     ];
 
-    const noPlanShards = buildStage4CrossUnitAuditShards(undefined, spec, obs);
+    const noPlanShards = buildStage5CrossUnitAuditShards(undefined, spec, obs);
     expect(noPlanShards).toHaveLength(1);
     expect(noPlanShards[0]).toMatchObject({
       id: 'workspace',
@@ -306,7 +306,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const singlePlan = makePlan([
       { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
     ]);
-    const singleShards = buildStage4CrossUnitAuditShards(singlePlan, spec, obs);
+    const singleShards = buildStage5CrossUnitAuditShards(singlePlan, spec, obs);
     expect(singleShards).toHaveLength(1);
     expect(singleShards[0]!.id).toBe('workspace');
     expect(singleShards[0]!.kind).toBe('workspace');
@@ -349,7 +349,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'routed-audit:root', kind: 'audit-debt', subject: 'Workspace license', status: 'open' },
     ];
 
-    const shards = buildStage4CrossUnitAuditShards(makePlan(units), spec, routedObs);
+    const shards = buildStage5CrossUnitAuditShards(makePlan(units), spec, routedObs);
     expect(shards.map((s) => `${s.kind}:${s.id}`)).toEqual([
       'public-boundary:public-boundary:public-api',
       'integrator-seam:integrator:engine',
@@ -383,14 +383,14 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['a.c'], dependsOn: [] },
       { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['b.c'], dependsOn: ['u1'] },
     ];
-    const shards = buildStage4CrossUnitAuditShards(makePlan(units), spec, []);
+    const shards = buildStage5CrossUnitAuditShards(makePlan(units), spec, []);
     expect(shards).toHaveLength(1);
     expect(shards[0]!.id).toBe('workspace-seam');
     expect(shards[0]!.watchedPaths).toEqual(['*']);
     expect(didChangesInvalidateShard(shards[0]!, new Set(['crates/u1/src/lib.rs']), ['crates/u1', 'crates/u2'])).toBe(true);
   });
 
-  it('resolves stage4AuditFreezeAfterSweeps automatically (<10 units -> 1, >=10 units -> 2) and respects explicit config', () => {
+  it('resolves auditFreezeAfterSweeps automatically (<10 units -> 1, >=10 units -> 2) and respects explicit config', () => {
     const autoSpec = makeMinimalSpec();
     const nineUnits = Array.from({ length: 9 }, (_, i) => ({
       id: `u${i}`,
@@ -404,15 +404,15 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'u9', name: 'U9', targetPath: 'crates/u9', sourceFiles: ['f9.c'], dependsOn: [] },
     ];
 
-    expect(resolveStage4AuditFreezeAfterSweeps(autoSpec, undefined)).toBe(1);
-    expect(resolveStage4AuditFreezeAfterSweeps(autoSpec, makePlan(nineUnits))).toBe(1);
-    expect(resolveStage4AuditFreezeAfterSweeps(autoSpec, makePlan(tenUnits))).toBe(2);
+    expect(resolveStage5AuditFreezeAfterSweeps(autoSpec, undefined)).toBe(1);
+    expect(resolveStage5AuditFreezeAfterSweeps(autoSpec, makePlan(nineUnits))).toBe(1);
+    expect(resolveStage5AuditFreezeAfterSweeps(autoSpec, makePlan(tenUnits))).toBe(2);
 
-    const explicitSpec = makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 3 });
-    expect(resolveStage4AuditFreezeAfterSweeps(explicitSpec, makePlan(nineUnits))).toBe(3);
+    const explicitSpec = makeMinimalSpec({ auditFreezeAfterSweeps: 3 });
+    expect(resolveStage5AuditFreezeAfterSweeps(explicitSpec, makePlan(nineUnits))).toBe(3);
 
-    expect(() => makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 0 })).toThrow();
-    expect(() => makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 6 })).toThrow();
+    expect(() => makeMinimalSpec({ auditFreezeAfterSweeps: 0 })).toThrow();
+    expect(() => makeMinimalSpec({ auditFreezeAfterSweeps: 6 })).toThrow();
   });
 
   it('invalidates only shards whose watched paths or workspace-root scope changed', () => {
@@ -426,7 +426,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['engine'], isPublicBoundary: true },
     ];
     const allUnitPaths = units.map((u) => u.targetPath);
-    const [apiShard, engineShard, wsShard] = buildStage4CrossUnitAuditShards(makePlan(units), spec, []);
+    const [apiShard, engineShard, wsShard] = buildStage5CrossUnitAuditShards(makePlan(units), spec, []);
 
     // Edit inside `crates/api` invalidates ONLY `apiShard`
     const apiEdit = new Set(['crates/api/src/export.rs']);
@@ -454,7 +454,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'foo', name: 'Foo', targetPath: 'crates/foo', sourceFiles: ['foo.c'], dependsOn: [], isPublicBoundary: true },
       { id: 'foo-ext', name: 'Foo Ext', targetPath: 'crates/foo-ext', sourceFiles: ['ext.c'], dependsOn: [] },
     ];
-    const [fooShard, fooWsShard] = buildStage4CrossUnitAuditShards(makePlan(fooUnits), makeMinimalSpec(), []);
+    const [fooShard, fooWsShard] = buildStage5CrossUnitAuditShards(makePlan(fooUnits), makeMinimalSpec(), []);
     const fooExtEdit = new Set(['crates/foo-ext/src/lib.rs']);
     expect(didChangesInvalidateShard(fooShard!, fooExtEdit, ['crates/foo', 'crates/foo-ext'])).toBe(false);
     expect(didChangesInvalidateShard(fooWsShard!, fooExtEdit, ['crates/foo', 'crates/foo-ext'])).toBe(false);
@@ -523,7 +523,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const allFindings = [f0, causalRegression, newStructural, newUnwired, newNitTests, newNitStyle];
 
     // Sweep 2 with freezeAfterSweeps = 2 -> relaxed-causal
-    const relaxed = applyStage4ShardCausalFilter({
+    const relaxed = applyStage5ShardCausalFilter({
       sweepNumber: 2,
       freezeAfterSweeps: 2,
       findings: allFindings,
@@ -547,7 +547,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     // Sweep 3 with freezeAfterSweeps = 2 -> strict-frozen (drops ALL unlinked new findings, even missing-export,
     // and tracks diff-proven regressions in activeRegressions rather than expanding F_0!)
-    const strict = applyStage4ShardCausalFilter({
+    const strict = applyStage5ShardCausalFilter({
       sweepNumber: 3,
       freezeAfterSweeps: 2,
       findings: allFindings,
@@ -575,10 +575,10 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['e.c'], dependsOn: ['leaf-a', 'leaf-b'] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['engine'], isPublicBoundary: true },
     ];
-    const [apiShard] = buildStage4CrossUnitAuditShards(makePlan(units), spec, []);
+    const [apiShard] = buildStage5CrossUnitAuditShards(makePlan(units), spec, []);
     const treeOid = '0123456789abcdef0123456789abcdef01234567';
 
-    const withOracle = buildStage4AuditShardPromptSections({
+    const withOracle = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 1,
@@ -591,7 +591,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(withOracle['External Oracle Status']).toContain('0123456789ab');
     expect(withOracle['External Oracle Status']).toContain('Do NOT duplicate external oracle checks');
 
-    const withoutOracle = buildStage4AuditShardPromptSections({
+    const withoutOracle = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 1,
@@ -672,7 +672,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       verification: {
         auditMode: 'risk-gated',
         sampleRate: 0,
-        maxStage4Rounds: 4,
+        maxConvergenceRounds: 4,
         stage4ParallelWidth: 1,
         // 4 units (< 10) -> auto freezeAfterSweeps === 1
       },
@@ -848,7 +848,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
-    expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(resolverCalls).toBe(1);
 
     // Leaf units were never audited as dedicated Stage 4 shards.
@@ -864,7 +864,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     // Every executed shard prompt received the oracle-aware note
     expect(shardPromptsWithOracleNote).toHaveLength(5);
 
-    // Ledger recorded aggregated `verified-cross-unit-audit` gate results with `evidence.shards` AND `stage4-audit-shard` spans
+    // Ledger recorded aggregated `verified-cross-unit-audit` gate results with `evidence.shards` AND `stage5-audit-shard` spans
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
       const generation = ledger.getRunMeta()?.generation ?? 0;
@@ -885,8 +885,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       ]);
 
       const shardSpans = ledger
-        .listSpans({ generation, stage: 4 })
-        .filter((sp) => sp.kind === 'stage4-audit-shard');
+        .listSpans({ generation, stage: 5 })
+        .filter((sp) => sp.kind === 'stage5-audit-shard');
       expect(shardSpans).toHaveLength(5);
     } finally {
       ledger.close();
@@ -926,9 +926,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       verification: {
         auditMode: 'risk-gated',
         sampleRate: 0,
-        maxStage4Rounds: 5,
+        maxConvergenceRounds: 5,
         stage4ParallelWidth: 1,
-        stage4AuditFreezeAfterSweeps: 2,
+        auditFreezeAfterSweeps: 2,
       },
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: { stateDir, confinement: { enabled: false } },
@@ -1196,7 +1196,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
     ];
-    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const auditState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
     // Pre-seed api shard as previously clean with an existing frozen finding to prove error resets lastPassed without mutating sweepsRun/F_0
     const apiState = auditState.shardStates.get('public-boundary:api')!;
     apiState.lastPassed = true;
@@ -1262,7 +1262,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
     ];
-    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const auditState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
     const abortController = new AbortController();
     const events: string[] = [];
     const spanLabels = new Map<string, string>();
@@ -1335,7 +1335,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
         return { ok: true, output: { status: 'completed', summary: 'ok', passed: true, findings: [] } };
       },
     });
-    const freshState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const freshState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
     await expect(
       runShardedCrossUnitAudit({
         ctx: abortedCtx,
@@ -1358,7 +1358,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['e.c'], dependsOn: ['leaf-a', 'leaf-b'] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['engine'], isPublicBoundary: true },
     ];
-    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const auditState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
 
     const ctx = makeDirectAuditContext({
       spec,
@@ -1438,7 +1438,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
     ];
-    const auditState = createStage4CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const auditState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
     let wsSweep = 0;
 
     const ctx = makeDirectAuditContext({
@@ -1523,7 +1523,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     // Unified Sweep 1 minor-only pass + fail-closed on passed:false with 0 findings
     const singleSpec = makeMinimalSpec();
-    const minorState = createStage4CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
+    const minorState = createStage5CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
     const minorCtx = makeDirectAuditContext({
       spec: singleSpec,
       onLaunch: async () => ({
@@ -1549,7 +1549,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(minorRes.passed).toBe(true);
     expect(minorState.shardStates.get('workspace')!.frozenQueue.size).toBe(0);
 
-    const zeroFindingFailState = createStage4CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
+    const zeroFindingFailState = createStage5CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
     const zeroFailCtx = makeDirectAuditContext({
       spec: singleSpec,
       onLaunch: async () => ({
@@ -1577,7 +1577,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
   it('retries safety-refusal shard failures with neutral framing without echoing provider safety text', async () => {
     const spec = makeMinimalSpec();
-    const auditState = createStage4CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
 
     const ctx = makeDirectAuditContext({
@@ -1643,7 +1643,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       verification: {
         auditMode: 'risk-gated',
         sampleRate: 0,
-        maxStage4Rounds: 4,
+        maxConvergenceRounds: 4,
         stage4ParallelWidth: 2,
       },
       agents: { runtime: 'replay', concurrency: 3 },
@@ -1829,7 +1829,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       subject: 'routed api obligation',
       status: 'open',
     };
-    const shards = buildStage4CrossUnitAuditShards(makePlan(units), spec, [routedLeafOb, routedApiOb]);
+    const shards = buildStage5CrossUnitAuditShards(makePlan(units), spec, [routedLeafOb, routedApiOb]);
     const apiShard = shards.find((s) => s.id === 'public-boundary:api')!;
     const workspaceSeamShard = shards.find((s) => s.id === 'workspace-seam')!;
 
@@ -1850,18 +1850,18 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     ];
 
     // With operatorOraclePassed=true: apiShard sees routed obligation first, then build-profile
-    expect(selectStage4AuditShardObligations(allObs, apiShard, true).map((o) => o.id)).toEqual([
+    expect(selectStage5AuditShardObligations(allObs, apiShard, true).map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
       'build-profile:default',
     ]);
     // With operatorOraclePassed=false: apiShard keeps routed + build-profile ahead of historical audit-debt (still never discharged or engine's debt)
-    expect(selectStage4AuditShardObligations(allObs, apiShard, false).map((o) => o.id)).toEqual([
+    expect(selectStage5AuditShardObligations(allObs, apiShard, false).map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
       'build-profile:default',
       'audit-debt:api:historical',
     ]);
     // workspace-seam sees routed leaf-a + workspace-level open obligations in priority order (never api's or discharged)
-    expect(selectStage4AuditShardObligations(allObs, workspaceSeamShard, true).map((o) => o.id)).toEqual([
+    expect(selectStage5AuditShardObligations(allObs, workspaceSeamShard, true).map((o) => o.id)).toEqual([
       'routed-audit:leaf-a:edge',
       'build-profile:default',
       'entry-point:src/main.c',
@@ -1873,11 +1873,11 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },
       { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/u2.c'], dependsOn: ['u1'] },
     ];
-    const [fallbackWsShard] = buildStage4CrossUnitAuditShards(makePlan(linearUnits), spec, []);
+    const [fallbackWsShard] = buildStage5CrossUnitAuditShards(makePlan(linearUnits), spec, []);
     expect(fallbackWsShard?.kind).toBe('workspace-seam');
     expect(fallbackWsShard?.watchedPaths).toEqual(['*']);
     expect(
-      selectStage4AuditShardObligations(allObs, fallbackWsShard!, false).map((o) => o.id),
+      selectStage5AuditShardObligations(allObs, fallbackWsShard!, false).map((o) => o.id),
     ).toContain('audit-debt:engine:historical');
 
     // Priority cap check: >60 bulk audit-debt + non-code-asset items MUST NOT crowd out routed-audit or build-profile
@@ -1900,14 +1900,14 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'build-profile:default', kind: 'build-profile', subject: 'default', status: 'open' },
       { id: 'boundary-contract:api', kind: 'boundary-contract', unitId: 'api', subject: 'C ABI', status: 'open' },
     ];
-    const cappedApi = selectStage4AuditShardObligations(mixedManyObs, apiShard, false);
+    const cappedApi = selectStage5AuditShardObligations(mixedManyObs, apiShard, false);
     expect(cappedApi).toHaveLength(60);
     expect(cappedApi.slice(0, 3).map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
       'boundary-contract:api',
       'build-profile:default',
     ]);
-    const cappedWs = selectStage4AuditShardObligations(mixedManyObs, workspaceSeamShard, true);
+    const cappedWs = selectStage5AuditShardObligations(mixedManyObs, workspaceSeamShard, true);
     expect(cappedWs).toHaveLength(60);
     expect(cappedWs.slice(0, 2).map((o) => o.id)).toEqual([
       'routed-audit:leaf-a:edge',
@@ -1940,7 +1940,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
     ];
-    const [apiShard] = buildStage4CrossUnitAuditShards(makePlan(units), spec, []);
+    const [apiShard] = buildStage5CrossUnitAuditShards(makePlan(units), spec, []);
     const treeOid = 'a'.repeat(40);
     const f0Finding: GateFinding = {
       id: 'missing-export:crates/api/src/ext.rs:fn_a',
@@ -1961,7 +1961,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     };
 
     // Sweep 1 (discovery): atomic-finding guidance, no Re-Audit Causal Scope
-    const sweep1 = buildStage4AuditShardPromptSections({
+    const sweep1 = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 1,
@@ -1975,7 +1975,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(sweep1['Re-Audit Causal Scope']).toBeUndefined();
 
     // Sweep 2 (relaxed-causal): no-ID-reuse guidance + verbatim original F_0
-    const sweep2 = buildStage4AuditShardPromptSections({
+    const sweep2 = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 2,
@@ -1989,7 +1989,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(sweep2['Re-Audit Causal Scope']).toContain('Original F_0 defect: fn_a export missing');
 
     // Sweep 2 with zero unresolved queued findings omits the queued-finding verification rule
-    const sweep2Empty = buildStage4AuditShardPromptSections({
+    const sweep2Empty = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 2,
@@ -2001,7 +2001,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(sweep2Empty['Re-Audit Causal Scope']).not.toContain('verify ONLY the specific defect originally stated');
 
     // Sweep 3 with only active regressions (no unresolved F_0) still emits the queued-finding verification rule
-    const sweep3ActiveRegOnly = buildStage4AuditShardPromptSections({
+    const sweep3ActiveRegOnly = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 3,
@@ -2014,7 +2014,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(sweep3ActiveRegOnly['Re-Audit Causal Scope']).toContain('verify ONLY the specific defect originally stated');
 
     // Sweep 3 (strict-frozen with budget exhausted): regression-only rule + active regressions + budget-exhausted notice
-    const sweep3 = buildStage4AuditShardPromptSections({
+    const sweep3 = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
       sweepNumber: 3,
@@ -2077,7 +2077,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       [f0DiffProvenJump.id, f0DiffProvenJump],
     ]);
 
-    const res = applyStage4ShardCausalFilter({
+    const res = applyStage5ShardCausalFilter({
       sweepNumber: 2,
       freezeAfterSweeps: 1,
       frozenQueue,
@@ -2148,8 +2148,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
   });
 
   it('preserves immutable original F_0 text across sweeps and logs + drops umbrella-drifted F_0 IDs in strict-frozen', async () => {
-    const spec = makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 1 });
-    const auditState = createStage4CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
     const infoLogs: string[] = [];
     let call = 0;
@@ -2281,8 +2281,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
   });
 
   it('retains genuine strict-frozen regressions across rounds that edit unrelated files without expanding F_0, until verified fixed', async () => {
-    const spec = makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 1 });
-    const auditState = createStage4CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
     let round = 0;
 
@@ -2411,8 +2411,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
   });
 
   it('bounds strict-frozen new-regression admissions per shard so repeated edge-case spawning converges finitely to passed: true', async () => {
-    const spec = makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 1 });
-    const auditState = createStage4CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
     const infoLogs: string[] = [];
     const expectedBudget = resolveStrictFrozenRegressionBudget(1);
@@ -2517,8 +2517,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
   });
 
   it('tracks diff-proven relocated filePath (a.rs -> b.rs) while keeping message immutable so a subsequent unrelated c.rs edit does not falsely drop it as umbrella drift', async () => {
-    const spec = makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 1 });
-    const auditState = createStage4CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
     let round = 0;
 
@@ -2665,8 +2665,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
   });
 
   it('snapshots strictFrozenBaselineSize above floor of 4 (F_0.size = 6 shrinking to 1) so budget remains 6 on subsequent sweeps', async () => {
-    const spec = makeMinimalSpec({ stage4AuditFreezeAfterSweeps: 1 });
-    const auditState = createStage4CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const infoLogs: string[] = [];
     let sweep = 0;
 

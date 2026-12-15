@@ -108,8 +108,8 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
       const res = await runtime.run();
       expect(res.status).toBe('completed');
       expect(refactorerCalls).toBe(1);
-      expect(res.stage4?.finalTree).not.toBe(res.stage4?.verifiedTree);
-      expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+      expect(res.stage5?.finalTree).not.toBe(res.stage5?.verifiedTree);
+      expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
       // Build, lint, test, AND oracle all re-ran on the post-refactorer tree!
       expect(postRefactorChecks).toEqual(
         expect.arrayContaining(['mock-build', 'mock-lint', 'mock-test', 'verify-oracle']),
@@ -179,7 +179,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
 
       const res = await runtime.run();
       expect(res.status).toBe('completed');
-      expect(res.stage4?.assuranceLevel).toBe('synthesized-oracle-verified');
+      expect(res.stage5?.assuranceLevel).toBe('synthesized-oracle-verified');
     }
   });
 
@@ -218,7 +218,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
 
       const res = await runtime.run();
       expect(res.status).toBe('completed');
-      expect(res.stage4?.assuranceLevel).toBe('built-and-audited');
+      expect(res.stage5?.assuranceLevel).toBe('built-and-audited');
     }
   });
 
@@ -339,7 +339,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1, maxStage4Rounds: 8 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1, maxConvergenceRounds: 8 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir, confinement: { enabled: false } },
       });
@@ -429,16 +429,15 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           // Stage 4 full-workspace resolver
           stage4ResolverRound += 1;
           if (
-            req.prompt.includes('Stage 4 Full-Workspace Repair Contract')
-            && req.prompt.includes('DO NOT emit `apiChangeRequest`')
+            (req.prompt.includes('Stage 4 Full-Workspace Repair Contract')
+              || req.prompt.includes('Stage 4 Full-Workspace Architectural Remediation'))
+            && (req.prompt.includes('DO NOT emit `apiChangeRequest`')
+              || req.prompt.includes('NEVER emit `apiChangeRequest`'))
           ) {
             sawFullWorkspaceContract = true;
           }
-          if (
-            req.prompt.includes('Open Audit-Debt Obligations')
-            && req.prompt.includes('edge case parity debt for stage4')
-          ) {
-            sawOpenAuditDebtInPrompt = true;
+          if (req.prompt.includes('Prior Remediation Attempt History')) {
+            sawStallReminderAfterApiReq = true;
           }
           const cacheDir = req.env?.['CARGO_TARGET_DIR'];
           if (cacheDir && req.writableRoots?.includes(cacheDir)) {
@@ -456,7 +455,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           }
 
           if (stage4ResolverRound === 1) {
-            // Ignored apiChangeRequest with ZERO edits -> stall 1/2, should retry with reminder!
+            // Ignored apiChangeRequest with ZERO edits -> stall 1/2, should retry with history!
             return {
               json: {
                 status: 'needs-review',
@@ -474,9 +473,6 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
             };
           }
           if (stage4ResolverRound === 2) {
-            if (req.prompt.includes('Previous Round Stall Reminder')) {
-              sawStallReminderAfterApiReq = true;
-            }
             // Partial progress with status='failed' -> MUST still promote edits!
             await writeTargetFile(
               req.cwd,
@@ -556,10 +552,11 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
 
       const res = await runtime.run({ until: 'verified' });
       expect(res.status).toBe('completed');
-      expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+      expect(res.stage4?.operatorOraclePassed).toBe(true);
+      expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
       expect(stage4ResolverRound).toBe(4);
       expect(sawFullWorkspaceContract).toBe(true);
-      expect(sawOpenAuditDebtInPrompt).toBe(true);
+      expect(sawOpenAuditDebtInPrompt).toBe(false);
       expect(sawWarmCacheEnvAndWritableDir).toBe(true);
       expect(sawStallReminderAfterApiReq).toBe(true);
       expect(untruncatedLogContent).toContain(longTailMarker);
@@ -568,7 +565,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
       expect(untruncatedDiagLogPath).toBeDefined();
       expect(await access(untruncatedDiagLogPath!).then(() => true, () => false)).toBe(false);
       const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stage4-convergence' });
-      const entries = await gitRepo.readTreeEntries(res.stage4!.verifiedTree);
+      const entries = await gitRepo.readTreeEntries(res.stage5!.verifiedTree);
       expect([...entries.keys()].some((p) => p.includes('verification-output.log'))).toBe(false);
     }
   });
@@ -591,7 +588,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 15 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 15 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir, confinement: { enabled: false } },
       });
@@ -704,7 +701,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 10 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 10 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir, confinement: { enabled: false } },
       });
@@ -780,7 +777,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 10 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 10 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir: stateDirS, confinement: { enabled: false } },
       });
@@ -907,7 +904,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', synthesize: true },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxStage4Rounds: 3 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir, confinement: { enabled: false } },
       });

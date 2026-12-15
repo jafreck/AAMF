@@ -148,7 +148,7 @@
     "maxTaskRetries": 4,
     "maxUnitRetries": 3,
     "maxAuditRounds": 3,
-    "maxStage4Rounds": 15,
+    "maxConvergenceRounds": 15,
     "stage4ParallelWidth": 3,
     "commandTimeoutMs": 900000
   },

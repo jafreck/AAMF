@@ -1,6 +1,6 @@
 /**
  * Shared types, stop boundaries, and deterministic workspace helpers for the
- * AAMF 5-stage pipeline.
+ * AAMF 6-stage pipeline.
  *
  * @module pipeline/types
  */
@@ -79,18 +79,19 @@ export function authoredDeltaFromDiffs(
 export type StopBoundary =
   | 'plan'
   | 'skeleton'
+  | 'oracle'
   | 'verified'
   | 'final'
   | `unit:${string}`;
 
 export interface ParsedStopBoundary {
-  readonly kind: 'plan' | 'skeleton' | 'unit' | 'verified' | 'final';
+  readonly kind: 'plan' | 'skeleton' | 'unit' | 'oracle' | 'verified' | 'final';
   readonly unitId?: string;
 }
 
 export function parseStopBoundary(raw?: StopBoundary): ParsedStopBoundary {
   if (!raw || raw === 'final') return { kind: 'final' };
-  if (raw === 'plan' || raw === 'skeleton' || raw === 'verified') {
+  if (raw === 'plan' || raw === 'skeleton' || raw === 'oracle' || raw === 'verified') {
     return { kind: raw };
   }
   if (raw.startsWith('unit:')) {
@@ -170,6 +171,13 @@ export interface Stage3Output {
 }
 
 export interface Stage4Output {
+  readonly oracleCommit: string;
+  readonly oracleTree: string;
+  readonly operatorOraclePassed: boolean;
+  readonly synthesizedOracleVerified: boolean;
+}
+
+export interface Stage5Output {
   readonly verifiedCommit: string;
   readonly verifiedTree: string;
   readonly finalCommit: string;
@@ -245,6 +253,7 @@ export interface PipelineContext {
   stage2?: Stage2Output;
   stage3?: Stage3Output;
   stage4?: Stage4Output;
+  stage5?: Stage5Output;
 
   getGeneration(): number;
   getRunPlanHash(): string;

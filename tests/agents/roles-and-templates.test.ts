@@ -9,7 +9,8 @@ import {
   ROLE_OUTPUT_SCHEMAS,
   ROLE_REGISTRY,
   ResolverOutputSchema,
-  Stage4RemediationPlanSchema,
+  RemediationPlanSchema,
+  Stage5DisputeAdjudicationSchema,
   MISSING_BLOCK_ERROR,
   defaultTemplateRoot,
   parseOutputWithSchema,
@@ -36,7 +37,7 @@ describe('roles, templates, and schemas', () => {
 
     expect(ROLE_REGISTRY.architect).toMatchObject({
       stage: 1,
-      stages: [1, 4],
+      stages: [1, 4, 5],
       defaultTier: 'frontier',
       readOnly: true,
       sandboxProfile: 'online-agent',
@@ -51,32 +52,35 @@ describe('roles, templates, and schemas', () => {
     });
     expect(ROLE_REGISTRY.auditor).toMatchObject({
       stage: 3,
-      stages: [3, 4],
+      stages: [3, 4, 5],
       defaultTier: 'balanced',
       readOnly: true,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY.resolver).toMatchObject({
       stage: 3,
-      stages: [3, 4],
+      stages: [3, 4, 5],
       defaultTier: 'frontier',
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY['e2e-tester']).toMatchObject({
-      stage: 4,
+      stage: 5,
+      stages: [5],
       defaultTier: 'balanced',
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY['doc-writer']).toMatchObject({
-      stage: 4,
+      stage: 5,
+      stages: [5],
       defaultTier: 'fast',
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY.refactorer).toMatchObject({
-      stage: 4,
+      stage: 5,
+      stages: [5],
       defaultTier: 'balanced',
       readOnly: false,
       sandboxProfile: 'online-agent',
@@ -316,7 +320,7 @@ describe('roles, templates, and schemas', () => {
     }
   });
 
-  it('validates Stage4RemediationPlanSchema, parseOutputWithSchema, and PromptAssembler outputSchema caching', async () => {
+  it('validates RemediationPlanSchema, Stage5DisputeAdjudicationSchema, parseOutputWithSchema, and PromptAssembler outputSchema caching', async () => {
     const validPlan = {
       status: 'completed' as const,
       summary: 'Grouped 3 findings into 1 work package and collapsed 1 duplicate',
@@ -340,29 +344,66 @@ describe('roles, templates, and schemas', () => {
       ],
     };
 
-    expect(Stage4RemediationPlanSchema.safeParse(validPlan).success).toBe(true);
+    expect(RemediationPlanSchema.safeParse(validPlan).success).toBe(true);
     // Tolerates legacy 'ok' status as well
-    expect(Stage4RemediationPlanSchema.safeParse({ ...validPlan, status: 'ok' }).success).toBe(true);
-    // Rejects non-empty outputFiles (read-only role) and empty packages
+    expect(RemediationPlanSchema.safeParse({ ...validPlan, status: 'ok' }).success).toBe(true);
+    // Allows packages: [] when disputedFindings is non-empty
     expect(
-      Stage4RemediationPlanSchema.safeParse({ ...validPlan, outputFiles: ['a.rs'] }).success,
+      RemediationPlanSchema.safeParse({
+        status: 'completed',
+        summary: 'All findings disputed with evidence',
+        outputFiles: [],
+        packages: [],
+        disputedFindings: [
+          {
+            findingId: 'f-1',
+            reason: 'already-fixed',
+            evidence: 'Verified symbol is exported at crates/core/src/lib.rs:10',
+            citedFiles: ['crates/core/src/lib.rs'],
+          },
+        ],
+      }).success,
+    ).toBe(true);
+    // Rejects non-empty outputFiles (read-only role) and empty packages + empty disputes
+    expect(
+      RemediationPlanSchema.safeParse({ ...validPlan, outputFiles: ['a.rs'] }).success,
     ).toBe(false);
     expect(
-      Stage4RemediationPlanSchema.safeParse({ ...validPlan, packages: [] }).success,
+      RemediationPlanSchema.safeParse({ ...validPlan, packages: [] }).success,
+    ).toBe(false);
+
+    // Stage5DisputeAdjudicationSchema requires non-empty coverage and verdicts
+    expect(
+      Stage5DisputeAdjudicationSchema.safeParse({
+        status: 'completed',
+        summary: 'Adjudicated disputed finding',
+        outputFiles: [],
+        coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['foo'] },
+        verdicts: [{ findingId: 'f-1', decision: 'dismissed', rationale: 'Export verified on disk' }],
+      }).success,
+    ).toBe(true);
+    expect(
+      Stage5DisputeAdjudicationSchema.safeParse({
+        status: 'completed',
+        summary: 'Missing coverage',
+        outputFiles: [],
+        coverage: { checkedFiles: [], checkedSymbols: [] },
+        verdicts: [{ findingId: 'f-1', decision: 'dismissed', rationale: 'Empty coverage' }],
+      }).success,
     ).toBe(false);
 
     const parsed = parseOutputWithSchema(
       'architect',
       `\`\`\`aamf-json\n${JSON.stringify(validPlan)}\n\`\`\``,
-      Stage4RemediationPlanSchema,
+      RemediationPlanSchema,
     );
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
       expect(parsed.data.packages[0]?.id).toBe('wp-1');
     }
 
-    const renderedCustom = renderSchemaSummaryForZod(Stage4RemediationPlanSchema);
-    expect(renderedCustom).toBe(renderSchemaSummaryForZod(Stage4RemediationPlanSchema));
+    const renderedCustom = renderSchemaSummaryForZod(RemediationPlanSchema);
+    expect(renderedCustom).toBe(renderSchemaSummaryForZod(RemediationPlanSchema));
     expect(renderedCustom).toContain('"packages"');
     expect(renderedCustom).toContain('"designBrief"');
 
@@ -376,20 +417,20 @@ describe('roles, templates, and schemas', () => {
     const defaultPrompt = await assembler.assemble({ role: 'architect' });
     const overridePrompt = await assembler.assemble({
       role: 'architect',
-      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
     });
     const overridePromptAgain = await assembler.assemble({
       role: 'architect',
-      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
     });
     // Override key named 'default' must NOT collide with default schema, and distinct schema with same key must NOT return stale cache
     const defaultKeyOverridePrompt = await assembler.assemble({
       role: 'architect',
-      outputSchema: { key: 'default', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'default', schema: RemediationPlanSchema },
     });
     const swappedSchemaPrompt = await assembler.assemble({
       role: 'architect',
-      outputSchema: { key: 'stage4-remediation-plan', schema: ResolverOutputSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: ResolverOutputSchema },
     });
 
     expect(defaultPrompt.layer1Sha256).not.toBe(overridePrompt.layer1Sha256);

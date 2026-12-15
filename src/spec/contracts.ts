@@ -222,37 +222,59 @@ export const Stage4PendingSerialHandoffSchema = z.object({
 
 export type Stage4PendingSerialHandoff = z.infer<typeof Stage4PendingSerialHandoffSchema>;
 
-export const Stage4FindingAttemptOutcomeSchema = z.enum([
+export const DisputedFindingReasonSchema = z.enum([
+  'already-fixed',
+  'false-positive',
+  'policy-contradiction',
+  'out-of-scope',
+  'source-parity-verified',
+]);
+
+export type DisputedFindingReason = z.infer<typeof DisputedFindingReasonSchema>;
+
+export const DisputedFindingSchema = z.object({
+  findingId: z.string().min(1),
+  reason: DisputedFindingReasonSchema,
+  evidence: z.string().min(1),
+  citedFiles: z.array(z.string().min(1)).default([]),
+}).strict();
+
+export type DisputedFinding = z.infer<typeof DisputedFindingSchema>;
+
+export const RemediationFindingAttemptOutcomeSchema = z.enum([
   'promoted',
   'gate-failed',
   'no-edits',
   'agent-failed',
   'skipped-dep',
+  'dispute-upheld',
+  'dispute-error',
+  'oracle-regressed-rolled-back',
 ]);
 
-export type Stage4FindingAttemptOutcome = z.infer<typeof Stage4FindingAttemptOutcomeSchema>;
+export type RemediationFindingAttemptOutcome = z.infer<typeof RemediationFindingAttemptOutcomeSchema>;
 
-export const Stage4FindingAttemptSchema = z.object({
+export const RemediationFindingAttemptSchema = z.object({
   round: z.number().int().positive(),
   workPackageId: z.string().min(1),
-  outcome: Stage4FindingAttemptOutcomeSchema,
+  outcome: RemediationFindingAttemptOutcomeSchema,
   summary: z.string(),
   modifiedFiles: z.array(z.string().min(1)),
   failureReason: z.string().min(1).optional(),
 }).strict();
 
-export type Stage4FindingAttempt = z.infer<typeof Stage4FindingAttemptSchema>;
+export type RemediationFindingAttempt = z.infer<typeof RemediationFindingAttemptSchema>;
 
-export const Stage4RemediationPackageStatusSchema = z.enum([
+export const RemediationPackageStatusSchema = z.enum([
   'pending',
   'promoted',
   'failed',
   'skipped',
 ]);
 
-export type Stage4RemediationPackageStatus = z.infer<typeof Stage4RemediationPackageStatusSchema>;
+export type RemediationPackageStatus = z.infer<typeof RemediationPackageStatusSchema>;
 
-export const Stage4RemediationPackageSchema = z.object({
+export const RemediationPackageSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   findingIds: z.array(z.string().min(1)).min(1),
@@ -262,42 +284,51 @@ export const Stage4RemediationPackageSchema = z.object({
   designBrief: z.string().min(1),
   antiPatterns: z.array(z.string().min(1)),
   verificationHint: z.string(),
-  status: Stage4RemediationPackageStatusSchema,
+  status: RemediationPackageStatusSchema,
   commitOid: z.string().min(1).optional(),
   modifiedFiles: z.array(z.string().min(1)).optional(),
   failureReason: z.string().min(1).optional(),
+  disputedFindings: z.array(DisputedFindingSchema).optional(),
 }).strict();
 
-export type Stage4RemediationPackage = z.infer<typeof Stage4RemediationPackageSchema>;
+export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
 
-export const Stage4RemediationBatchDuplicateSchema = z.object({
+export const RemediationBatchDuplicateSchema = z.object({
   duplicateId: z.string().min(1),
   canonicalId: z.string().min(1),
   reason: z.string().min(1),
 }).strict();
 
-export type Stage4RemediationBatchDuplicate = z.infer<typeof Stage4RemediationBatchDuplicateSchema>;
+export type RemediationBatchDuplicate = z.infer<typeof RemediationBatchDuplicateSchema>;
 
-export const Stage4RemediationBatchModeSchema = z.enum(['audit', 'oracle']);
-
-export type Stage4RemediationBatchMode = z.infer<typeof Stage4RemediationBatchModeSchema>;
-
-export const Stage4RemediationBatchSchema = z.object({
+export const RemediationBatchSchema = z.object({
   batchId: z.string().min(1),
-  batchMode: Stage4RemediationBatchModeSchema.default('audit'),
   sourceRound: z.number().int().positive(),
   preBatchCommit: z.string().min(1),
   preBatchTree: z.string().min(1),
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
-  packages: z.array(Stage4RemediationPackageSchema),
-  duplicates: z.array(Stage4RemediationBatchDuplicateSchema).optional(),
+  packages: z.array(RemediationPackageSchema),
+  duplicates: z.array(RemediationBatchDuplicateSchema).optional(),
   findings: z.array(GateFindingSchema).optional(),
+  triageDisputes: z.array(DisputedFindingSchema).optional(),
 }).strict();
 
-export type Stage4RemediationBatch = z.infer<typeof Stage4RemediationBatchSchema>;
+export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
 
-export const Stage4AuditShardSnapshotSchema = z.object({
+export const Stage4OracleStateSchema = z.object({
+  scopeLabel: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)),
+  activeBatch: RemediationBatchSchema.optional(),
+  pendingDiffAuditFindings: z.array(GateFindingSchema).optional(),
+  handoffFindings: z.array(GateFindingSchema).optional(),
+  updatedAt: z.string().min(1),
+}).strict();
+
+export type Stage4OracleState = z.infer<typeof Stage4OracleStateSchema>;
+
+export const Stage5AuditShardSnapshotSchema = z.object({
   shardId: z.string().min(1),
   sweepsRun: z.number().int().nonnegative(),
   lastAuditedTree: z.string().min(1).optional(),
@@ -310,20 +341,36 @@ export const Stage4AuditShardSnapshotSchema = z.object({
   lastCheckedSymbols: z.array(z.string()),
 }).strict();
 
-export type Stage4AuditShardSnapshot = z.infer<typeof Stage4AuditShardSnapshotSchema>;
+export type Stage5AuditShardSnapshot = z.infer<typeof Stage5AuditShardSnapshotSchema>;
 
-export const Stage4RemediationStateSchema = z.object({
+export const Stage5PendingOracleGuardSchema = z.object({
+  batch: RemediationBatchSchema,
+  preBatchTree: z.string().min(1),
+  postBatchCommit: z.string().min(1),
+  postBatchTree: z.string().min(1),
+  round: z.number().int().positive(),
+  resolverDisputes: z.array(DisputedFindingSchema).default([]),
+  triageDisputes: z.array(DisputedFindingSchema).default([]),
+}).strict();
+
+export type Stage5PendingOracleGuard = z.infer<typeof Stage5PendingOracleGuardSchema>;
+
+export const Stage5RemediationStateSchema = z.object({
   scopeLabel: z.string().min(1),
   generation: z.number().int().nonnegative(),
-  auditShards: z.array(Stage4AuditShardSnapshotSchema),
-  findingHistory: z.record(z.string().min(1), z.array(Stage4FindingAttemptSchema)),
-  activeBatch: Stage4RemediationBatchSchema.optional(),
-  lastCompletedBatch: Stage4RemediationBatchSchema.optional(),
-  pendingDiffAuditFindings: z.array(GateFindingSchema).optional(),
+  auditShards: z.array(Stage5AuditShardSnapshotSchema),
+  findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)),
+  activeBatch: RemediationBatchSchema.optional(),
+  lastKnownOracleGreenTree: z.string().min(1).optional(),
+  pendingOracleGuard: Stage5PendingOracleGuardSchema.optional(),
+  dismissedFindingIds: z.array(z.string().min(1)).default([]),
+  disputeCounts: z.record(z.string().min(1), z.number().int().nonnegative()).default({}),
+  pendingDisputes: z.array(DisputedFindingSchema).default([]),
+  stage4HandoffConsumed: z.boolean().optional(),
   updatedAt: z.string().min(1),
 }).strict();
 
-export type Stage4RemediationState = z.infer<typeof Stage4RemediationStateSchema>;
+export type Stage5RemediationState = z.infer<typeof Stage5RemediationStateSchema>;
 
 export const GateTierSchema = z.union([
   z.literal(0),

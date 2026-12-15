@@ -10,7 +10,7 @@ import {
   CopilotBackendAdapter,
   ROLE_REGISTRY,
   ReplayBackendAdapter,
-  Stage4RemediationPlanSchema,
+  RemediationPlanSchema,
   AgentLauncher,
   PromptAssembler,
   createBackendAdapter,
@@ -1215,7 +1215,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     const assembler = new PromptAssembler(spec);
     const prompt = await assembler.assemble({
       role: 'architect',
-      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
     });
 
     const okPlan = {
@@ -1278,7 +1278,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       generation: 0,
       prompt,
       cwd: '/work/target',
-      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
     });
     expect(okRes.ok).toBe(true);
     if (okRes.ok) {
@@ -1291,7 +1291,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       generation: 0,
       prompt,
       cwd: '/work/target',
-      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
     });
     expect(semRes.ok).toBe(false);
     if (!semRes.ok) {
@@ -1305,7 +1305,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       generation: 0,
       prompt,
       cwd: '/work/target',
-      outputSchema: { key: 'stage4-remediation-plan', schema: Stage4RemediationPlanSchema },
+      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
     });
     expect(schemaRes.ok).toBe(false);
     if (!schemaRes.ok) {

@@ -55,7 +55,7 @@ import {
   type PlanPreviewFile,
   type TimelinePayload,
 } from './run-state-projector.js';
-import { reconcileStage4Snapshot } from './stage4-progress.js';
+import { reconcileConvergenceSnapshots } from './convergence-progress.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
@@ -131,8 +131,8 @@ export interface MigrationVisualizerServerOptions {
   readonly projectName?: string;
   /** Configured worker concurrency cap displayed alongside active workers. */
   readonly maxWorkers?: number;
-  /** Configured Stage 4 convergence round cap (`spec.verification.maxStage4Rounds`). */
-  readonly maxStage4Rounds?: number;
+  /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
+  readonly maxConvergenceRounds?: number;
   /** Bind host (defaults to loopback `127.0.0.1`). */
   readonly host?: string;
   /** Bind port (`0` selects an available OS port; defaults to `4173`). */
@@ -146,8 +146,8 @@ export interface MigrationVisualizerServerOptions {
 }
 
 export interface LoadSnapshotOptions extends InspectRunLockOptions {
-  /** Configured Stage 4 convergence round cap (`spec.verification.maxStage4Rounds`). */
-  readonly maxStage4Rounds?: number;
+  /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
+  readonly maxConvergenceRounds?: number;
   /** Optional clock override for deterministic tests. */
   readonly now?: () => number;
 }
@@ -333,6 +333,7 @@ function computeSnapshotFingerprint(snapshot: ProgressSnapshot, topologyHash: st
     calendarSpanMs: _calendarSpanMs,
     pausedTimeMs: _pausedTimeMs,
     stage4,
+    stage5,
     activeAgents,
     sessions,
     stages,
@@ -348,17 +349,18 @@ function computeSnapshotFingerprint(snapshot: ProgressSnapshot, topologyHash: st
     snapshot.units.filter((u) => u.status === 'in-progress').map((u) => u.unitId),
   );
 
-  const stableStage4 = stage4
-    ? (() => {
-        const {
-          elapsedMs: _e,
-          activeElapsedMs: _ae,
-          calendarElapsedMs: _ce,
-          ...s4Rest
-        } = stage4;
-        return s4Rest;
-      })()
-    : undefined;
+  const stripVolatileConvergence = (view: ProgressSnapshot['stage4']) => {
+    if (!view) return undefined;
+    const {
+      elapsedMs: _e,
+      activeElapsedMs: _ae,
+      calendarElapsedMs: _ce,
+      ...vRest
+    } = view;
+    return vRest;
+  };
+  const stableStage4 = stripVolatileConvergence(stage4);
+  const stableStage5 = stripVolatileConvergence(stage5);
 
   const stableAgents = activeAgents?.map(({ elapsedMs: _em, ...aRest }) => aRest);
   const stableSessions = sessions?.map(({ durationMs: _dm, ...sRest }) => sRest);
@@ -400,6 +402,7 @@ function computeSnapshotFingerprint(snapshot: ProgressSnapshot, topologyHash: st
     snapshot: {
       ...rest,
       ...(stableStage4 !== undefined ? { stage4: stableStage4 } : {}),
+      ...(stableStage5 !== undefined ? { stage5: stableStage5 } : {}),
       ...(stableAgents !== undefined ? { activeAgents: stableAgents } : {}),
       ...(stableSessions !== undefined ? { sessions: stableSessions } : {}),
       ...(stableStages !== undefined ? { stages: stableStages } : {}),
@@ -415,7 +418,7 @@ export class MigrationVisualizerServer {
   private readonly planPath?: string;
   private readonly projectName: string;
   private readonly maxWorkers?: number;
-  private readonly maxStage4Rounds?: number;
+  private readonly maxConvergenceRounds?: number;
   private readonly host: string;
   private readonly port: number;
   private readonly pollIntervalMs: number;
@@ -451,7 +454,7 @@ export class MigrationVisualizerServer {
     this.planPath = options.planPath ? resolve(options.planPath) : undefined;
     this.projectName = options.projectName ?? 'migration';
     this.maxWorkers = options.maxWorkers;
-    this.maxStage4Rounds = options.maxStage4Rounds;
+    this.maxConvergenceRounds = options.maxConvergenceRounds;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
     this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
@@ -493,13 +496,14 @@ export class MigrationVisualizerServer {
 
   private async enrichEmbeddedSnapshot(snapshot: ProgressSnapshot): Promise<ProgressSnapshot> {
     if (!this.reporter || !this.stateDir) return snapshot;
-    const resolvedMaxStage4Rounds = this.maxStage4Rounds ?? snapshot.stage4?.maxRounds;
+    const resolvedMaxRounds =
+      this.maxConvergenceRounds ?? snapshot.stage5?.maxRounds ?? snapshot.stage4?.maxRounds;
     const dbPath = join(this.stateDir, 'run.db');
     if (await fileExists(dbPath)) {
       const projected = await projectRunState(this.stateDir, {
         fallbackProjectName: this.projectName,
         expectedLedgerRunId: snapshot.runId,
-        maxStage4Rounds: resolvedMaxStage4Rounds,
+        maxConvergenceRounds: resolvedMaxRounds,
         embeddedRunStatus: snapshot.runStatus ?? 'running',
       });
       if (projected) {
@@ -552,22 +556,34 @@ export class MigrationVisualizerServer {
           ...(projected.unitTelemetry !== undefined ? { unitTelemetry: projected.unitTelemetry } : {}),
           ...(projected.taskTelemetry !== undefined ? { taskTelemetry: projected.taskTelemetry } : {}),
           ...(projected.stage4 !== undefined ? { stage4: projected.stage4 } : {}),
+          ...(projected.stage5 !== undefined ? { stage5: projected.stage5 } : {}),
         };
       }
       return snapshot;
     }
     if (snapshot.currentStage >= 4) {
-      if (snapshot.stage4 === undefined) {
-        return reconcileStage4Snapshot(snapshot, {
+      if (snapshot.stage4 === undefined || (snapshot.currentStage >= 5 && snapshot.stage5 === undefined)) {
+        return reconcileConvergenceSnapshots(snapshot, {
           stateDir: this.stateDir,
-          maxStage4Rounds: resolvedMaxStage4Rounds,
+          maxConvergenceRounds: resolvedMaxRounds,
         });
       }
-      if (snapshot.stage4.maxRounds === undefined && resolvedMaxStage4Rounds !== undefined) {
-        return {
-          ...snapshot,
-          stage4: { ...snapshot.stage4, maxRounds: resolvedMaxStage4Rounds },
-        };
+      if (resolvedMaxRounds !== undefined) {
+        const nextStage4 =
+          snapshot.stage4 && snapshot.stage4.maxRounds === undefined
+            ? { ...snapshot.stage4, maxRounds: resolvedMaxRounds }
+            : snapshot.stage4;
+        const nextStage5 =
+          snapshot.stage5 && snapshot.stage5.maxRounds === undefined
+            ? { ...snapshot.stage5, maxRounds: resolvedMaxRounds }
+            : snapshot.stage5;
+        if (nextStage4 !== snapshot.stage4 || nextStage5 !== snapshot.stage5) {
+          return {
+            ...snapshot,
+            ...(nextStage4 !== undefined ? { stage4: nextStage4 } : {}),
+            ...(nextStage5 !== undefined ? { stage5: nextStage5 } : {}),
+          };
+        }
       }
     }
     return snapshot;
@@ -647,7 +663,7 @@ export class MigrationVisualizerServer {
       this.lastDiskRefreshAtMs = Date.now();
       initialSnapshot =
         (await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
-          maxStage4Rounds: this.maxStage4Rounds,
+          maxConvergenceRounds: this.maxConvergenceRounds,
         }))
         ?? this.currentSnapshot;
       const activeIds = (initialSnapshot.activeAgents ?? [])
@@ -808,7 +824,7 @@ export class MigrationVisualizerServer {
       this.lastDiskFingerprint = fingerprint;
       this.lastDiskRefreshAtMs = now;
       const next = await loadSnapshotFromStateDir(dir, this.projectName, {
-        maxStage4Rounds: this.maxStage4Rounds,
+        maxConvergenceRounds: this.maxConvergenceRounds,
       });
       if (next) {
         const nextActiveIds = (next.activeAgents ?? [])
@@ -1032,7 +1048,7 @@ export class MigrationVisualizerServer {
     const payload: TimelinePayload = this.stateDir
       ? await loadTimelinePayload(this.stateDir, {
           fallbackProjectName: this.projectName,
-          maxStage4Rounds: this.maxStage4Rounds,
+          maxConvergenceRounds: this.maxConvergenceRounds,
         })
       : {
           runId: this.currentSnapshot.runId,
@@ -1057,7 +1073,7 @@ export class MigrationVisualizerServer {
     const payload: HistoryPayload = this.stateDir
       ? await loadHistoryPayload(this.stateDir, {
           fallbackProjectName: this.projectName,
-          maxStage4Rounds: this.maxStage4Rounds,
+          maxConvergenceRounds: this.maxConvergenceRounds,
         })
       : {
           runId: this.currentSnapshot.runId,

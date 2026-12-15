@@ -16,8 +16,9 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
   PromotionReceiptSchema,
+  Stage4OracleStateSchema,
   Stage4PendingSerialHandoffSchema,
-  Stage4RemediationStateSchema,
+  Stage5RemediationStateSchema,
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
@@ -29,8 +30,9 @@ import {
   type PromotionReceipt,
   type SafePointKind,
   type SafePointRecord,
+  type Stage4OracleState,
   type Stage4PendingSerialHandoff,
-  type Stage4RemediationState,
+  type Stage5RemediationState,
   type UnitCertificate,
 } from '../spec/contracts.js';
 import { isPidAlive } from './run-lock.js';
@@ -583,7 +585,14 @@ CREATE TABLE IF NOT EXISTS stage4_pending_handoffs (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS stage4_remediation_state (
+CREATE TABLE IF NOT EXISTS stage4_oracle_state (
+  scope_label TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  state_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage5_remediation_state (
   scope_label TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
   state_json TEXT NOT NULL,
@@ -1530,13 +1539,13 @@ export class RunLedger {
     });
   }
 
-  saveStage4RemediationState(
+  saveStage4OracleState(
     expectedGeneration: number,
-    state: Omit<Stage4RemediationState, 'generation' | 'updatedAt'> & {
+    state: Omit<Stage4OracleState, 'generation' | 'updatedAt'> & {
       readonly updatedAt?: string;
     },
-  ): Stage4RemediationState {
-    const record: Stage4RemediationState = Stage4RemediationStateSchema.parse({
+  ): Stage4OracleState {
+    const record: Stage4OracleState = Stage4OracleStateSchema.parse({
       ...state,
       generation: expectedGeneration,
       updatedAt: state.updatedAt ?? new Date().toISOString(),
@@ -1544,7 +1553,7 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => {
       this.db
         .prepare(
-          `INSERT INTO stage4_remediation_state (
+          `INSERT INTO stage4_oracle_state (
              scope_label, generation, state_json, updated_at
            )
            VALUES (?, ?, ?, ?)
@@ -1563,15 +1572,61 @@ export class RunLedger {
     return record;
   }
 
-  clearStage4RemediationState(expectedGeneration: number, scopeLabel?: string): void {
+  clearStage4OracleState(expectedGeneration: number, scopeLabel?: string): void {
     this.withImmediateTx(expectedGeneration, () => {
-      if (!this.hasTable('stage4_remediation_state')) return;
+      if (!this.hasTable('stage4_oracle_state')) return;
       if (scopeLabel !== undefined) {
         this.db
-          .prepare('DELETE FROM stage4_remediation_state WHERE scope_label = ?')
+          .prepare('DELETE FROM stage4_oracle_state WHERE scope_label = ?')
           .run(scopeLabel);
       } else {
-        this.db.prepare('DELETE FROM stage4_remediation_state').run();
+        this.db.prepare('DELETE FROM stage4_oracle_state').run();
+      }
+    });
+  }
+
+  saveStage5RemediationState(
+    expectedGeneration: number,
+    state: Omit<Stage5RemediationState, 'generation' | 'updatedAt'> & {
+      readonly updatedAt?: string;
+    },
+  ): Stage5RemediationState {
+    const record: Stage5RemediationState = Stage5RemediationStateSchema.parse({
+      ...state,
+      generation: expectedGeneration,
+      updatedAt: state.updatedAt ?? new Date().toISOString(),
+    });
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db
+        .prepare(
+          `INSERT INTO stage5_remediation_state (
+             scope_label, generation, state_json, updated_at
+           )
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope_label) DO UPDATE SET
+             generation = excluded.generation,
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          record.scopeLabel,
+          record.generation,
+          JSON.stringify(record),
+          record.updatedAt,
+        );
+    });
+    return record;
+  }
+
+  clearStage5RemediationState(expectedGeneration: number, scopeLabel?: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      if (!this.hasTable('stage5_remediation_state')) return;
+      if (scopeLabel !== undefined) {
+        this.db
+          .prepare('DELETE FROM stage5_remediation_state WHERE scope_label = ?')
+          .run(scopeLabel);
+      } else {
+        this.db.prepare('DELETE FROM stage5_remediation_state').run();
       }
     });
   }
@@ -2010,11 +2065,14 @@ export class RunLedger {
       // Abort any uncommitted pending intents from prior generations.
       this.db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
 
-      // Invalidate flow snapshots, pending Stage 4 handoffs, and remediation state so the pipeline resumes cleanly at the rewind target.
+      // Invalidate flow snapshots, pending Stage 4 handoffs, and Stage 4/5 remediation state so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
       this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
-      if (this.hasTable('stage4_remediation_state')) {
-        this.db.prepare('DELETE FROM stage4_remediation_state').run();
+      if (this.hasTable('stage4_oracle_state')) {
+        this.db.prepare('DELETE FROM stage4_oracle_state').run();
+      }
+      if (this.hasTable('stage5_remediation_state')) {
+        this.db.prepare('DELETE FROM stage5_remediation_state').run();
       }
 
       const preservedUnits = new Map<string, UnitCertificate>();
@@ -2383,15 +2441,15 @@ export class RunLedger {
     return parsed.success ? parsed.data : undefined;
   }
 
-  loadStage4RemediationState(
+  loadStage4OracleState(
     generation: number,
     scopeLabel: string,
-  ): Stage4RemediationState | undefined {
-    if (!this.hasTable('stage4_remediation_state')) return undefined;
+  ): Stage4OracleState | undefined {
+    if (!this.hasTable('stage4_oracle_state')) return undefined;
     const row = this.db
       .prepare(
         `SELECT state_json
-         FROM stage4_remediation_state
+         FROM stage4_oracle_state
          WHERE scope_label = ? AND generation = ?`,
       )
       .get(scopeLabel, generation) as RawRow | undefined;
@@ -2402,7 +2460,30 @@ export class RunLedger {
     } catch {
       return undefined;
     }
-    const parsed = Stage4RemediationStateSchema.safeParse(raw);
+    const parsed = Stage4OracleStateSchema.safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  loadStage5RemediationState(
+    generation: number,
+    scopeLabel: string,
+  ): Stage5RemediationState | undefined {
+    if (!this.hasTable('stage5_remediation_state')) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT state_json
+         FROM stage5_remediation_state
+         WHERE scope_label = ? AND generation = ?`,
+      )
+      .get(scopeLabel, generation) as RawRow | undefined;
+    if (!row) return undefined;
+    let raw: unknown;
+    try {
+      raw = parseJson<unknown>(str(row['state_json']));
+    } catch {
+      return undefined;
+    }
+    const parsed = Stage5RemediationStateSchema.safeParse(raw);
     return parsed.success ? parsed.data : undefined;
   }
 

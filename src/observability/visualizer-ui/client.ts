@@ -189,8 +189,10 @@ export function renderVisualizerClientScript(): string {
     function snapshotDataKey(s) {
       if (!s) return '';
       const s4 = s.stage4 || {};
+      const s5 = s.stage5 || {};
       const spLen = Array.isArray(s.safePoints) ? s.safePoints.length : 0;
       const s4ActiveLen = Array.isArray(s4.activeInvocations) ? s4.activeInvocations.length : (s4.activeInvocation ? 1 : 0);
+      const s5ActiveLen = Array.isArray(s5.activeInvocations) ? s5.activeInvocations.length : (s5.activeInvocation ? 1 : 0);
       const lastRound = Array.isArray(s4.rounds) && s4.rounds.length > 0 ? s4.rounds[s4.rounds.length - 1] : null;
       const lastWaveSig = lastRound && lastRound.wave
         ? lastRound.wave.mergeStatus + ':' + lastRound.wave.runningCount + ':' + lastRound.wave.promotedCount + ':' + lastRound.wave.skippedCount + ':' + (lastRound.wave.workers || []).map((w) => w.status).join(',')
@@ -210,6 +212,10 @@ export function renderVisualizerClientScript(): string {
         s4.status || '',
         s4.updatedAt || '',
         s4ActiveLen,
+        s5.currentRound != null ? s5.currentRound : '',
+        s5.status || '',
+        s5.updatedAt || '',
+        s5ActiveLen,
         lastWaveSig,
       ].join('|');
     }
@@ -241,12 +247,13 @@ export function renderVisualizerClientScript(): string {
     function deriveInitialFocusedStage(snap) {
       if (!snap || snap.runId === 'waiting') return 3;
       const st = Number(snap.currentStage != null ? snap.currentStage : 0);
-      if (st >= 4 && (snap.stage4 || st >= 4)) return 4;
+      if (st >= 5 || snap.stage5) return 5;
+      if (st >= 4 || snap.stage4) return 4;
       if (st >= 3) return 3;
       if ((current.unitLayout && current.unitLayout.nodes.length > 0) || (current.taskLayout && current.taskLayout.nodes.length > 0)) {
         return 3;
       }
-      return Math.max(0, Math.min(4, st));
+      return Math.max(0, Math.min(5, st));
     }
 
     function deriveInitialGraphScope(payload) {
@@ -452,9 +459,10 @@ export function renderVisualizerClientScript(): string {
         const iconMap = { done: '✓', active: '●', failed: '✕', stopped: '■', pending: String(st.stage) };
         const isFocused = primaryView === 'graph' && focusedStage === st.stage;
         let sub = '';
-        if (st.stage === 4 && s.stage4) {
-          const rLbl = formatStage4StepperRoundLabel(s.stage4);
-          sub = rLbl + ' · ' + fmtCompact(computeLiveStage4Elapsed(s.stage4, runStatus)) + ' · ' + fmtCost(s.stage4.totalCostUsd);
+        const convView = st.stage === 4 ? s.stage4 : st.stage === 5 ? s.stage5 : null;
+        if (convView) {
+          const rLbl = formatStage4StepperRoundLabel(convView);
+          sub = rLbl + ' · ' + fmtCompact(computeLiveStage4Elapsed(convView, runStatus)) + ' · ' + fmtCost(convView.totalCostUsd);
         } else if (st.activeDurationMs > 0 || st.costUsd > 0) {
           const parts = [];
           if (st.activeDurationMs > 0) parts.push(fmtCompact(st.activeDurationMs));
@@ -485,14 +493,14 @@ export function renderVisualizerClientScript(): string {
 
       if (primaryView === 'graph') {
         const showEarly = focusedStage < 3;
-        const showStage4 = focusedStage === 4;
+        const showConvergence = focusedStage === 4 || focusedStage === 5;
         const showStage3 = focusedStage === 3;
         $('stage-early-workspace').classList.toggle('hidden', !showEarly);
         $('stage3-workspace').classList.toggle('hidden', !showStage3);
         const s4Panel = $('stage4-panel');
         if (s4Panel) {
-          s4Panel.classList.toggle('visible', showStage4 || (s.currentStage >= 4 && showStage4));
-          if (showStage4 && (!liveTick || dataChanged)) renderStage4Workspace();
+          s4Panel.classList.toggle('visible', showConvergence);
+          if (showConvergence && (!liveTick || dataChanged)) renderStage4Workspace();
         }
         if (showEarly) renderEarlyStageWorkspace(focusedStage);
         if (showStage3) renderStage3Graph(forceFit);
@@ -1425,7 +1433,7 @@ export function renderVisualizerClientScript(): string {
 
       const sessionKeys = new Set();
       for (const r of (s4.rounds || [])) {
-        if (r.scopeId && r.scopeId !== 'verified') continue;
+        if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
         if (r.sessionId) sessionKeys.add(r.sessionId);
         else if (r.sessionIndex != null) sessionKeys.add(r.sessionIndex);
       }
@@ -1458,7 +1466,7 @@ export function renderVisualizerClientScript(): string {
 
       const sessionKeys = new Set();
       for (const r of (s4.rounds || [])) {
-        if (r.scopeId && r.scopeId !== 'verified') continue;
+        if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
         if (r.sessionId) sessionKeys.add(r.sessionId);
         else if (r.sessionIndex != null) sessionKeys.add(r.sessionIndex);
       }
@@ -1491,7 +1499,13 @@ export function renderVisualizerClientScript(): string {
       const prevScrollTop = panel.scrollTop;
       const s = current.snapshot;
       const runStatus = resolveClientRunStatus(s);
-      const s4 = s.stage4 || {
+      const convStage = focusedStage === 5 ? 5 : 4;
+      const convTitle = convStage === 5
+        ? 'Stage 5: Cross-Unit Parity Audit &amp; Finalization'
+        : 'Stage 4: Functional &amp; Oracle Convergence';
+      const convShort = 'Stage ' + convStage;
+      const rawView = convStage === 5 ? s.stage5 : s.stage4;
+      const s4 = rawView || {
         status: runStatus === 'completed' ? 'passed' : runStatus === 'failed' ? 'failed' : 'verifying',
         currentRound: 0,
         totalCostUsd: 0,
@@ -1550,7 +1564,7 @@ export function renderVisualizerClientScript(): string {
           divider = '<tr class="session-divider-row"><td colspan="6">— Session #' + r.sessionIndex + (r.sessionIndex > 1 ? ' (Resumed)' : '') + ' —</td></tr>';
           lastSes = r.sessionIndex;
         }
-        const scopeTag = r.scopeId && r.scopeId !== 'verified' ? ' <span class="stage4-scope-tag">' + esc(r.scopeId) + '</span>' : '';
+        const scopeTag = r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle' ? ' <span class="stage4-scope-tag">' + esc(r.scopeId) + '</span>' : '';
         const gateBadges = r.gates.map((g) => '<span class="stage4-mini-gate ' + (g.passed ? 'pass' : 'fail') + '" title="' + esc(g.gateName) + '">' + esc(shortGateName(g.gateName)) + ' ' + (g.passed ? '✓' : '✕') + '</span>').join('');
         let deltaHtml = '';
         if (r.findingsDelta != null) {
@@ -1670,12 +1684,12 @@ export function renderVisualizerClientScript(): string {
       panel.innerHTML =
         '<div class="stage4-head">'
         + '<div class="stage4-head-left">'
-        + '<span class="stage4-title">Stage 4: Finalize &amp; Certify</span>'
+        + '<span class="stage4-title">' + convTitle + '</span>'
         + '<span class="pill ' + stMeta.cls + '" id="stage4-status-pill">' + (stMeta.live ? '<span class="live-dot"></span>' : '') + esc(stMeta.label) + '</span>'
         + '<span class="pill pill-mono" id="stage4-round-pill">' + esc(roundLabel) + '</span>'
         + '</div>'
         + '<div class="stage4-head-right">'
-        + '<span class="stage4-meta-text" title="' + esc(calTip) + '">Stage 4 estimate: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(activeElapsed)) + '</span></span>'
+        + '<span class="stage4-meta-text" title="' + esc(calTip) + '">' + convShort + ' estimate: ' + esc(fmtCost(s4.totalCostUsd)) + ' · Elapsed: <span id="stage4-elapsed">' + esc(fmtDuration(activeElapsed)) + '</span></span>'
         + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
         + '</div></div>'
         + substepsHtml
@@ -2350,7 +2364,10 @@ export function renderVisualizerClientScript(): string {
 
     function buildOfflineHistory() {
       const s = current.snapshot;
-      const obItems = (s.stage4 && s.stage4.openObligations && s.stage4.openObligations.items) || [];
+      const obItems =
+        (s.stage5 && s.stage5.openObligations && s.stage5.openObligations.items)
+        || (s.stage4 && s.stage4.openObligations && s.stage4.openObligations.items)
+        || [];
       return {
         runId: s.runId, generation: s.generation || 0,
         sessions: s.sessions || [],
@@ -2517,6 +2534,14 @@ export function renderVisualizerClientScript(): string {
 
     function jumpToFailure() {
       const s = current.snapshot;
+      if (s.stage5 && s.stage5.status === 'failed') {
+        primaryView = 'graph';
+        focusedStage = 5;
+        renderHeaderAndRail();
+        renderWorkspaces(false);
+        void inspectEntity('stage', '5', { tab: 'trace' });
+        return;
+      }
       if (s.stage4 && s.stage4.status === 'failed') {
         primaryView = 'graph';
         focusedStage = 4;
@@ -3036,7 +3061,9 @@ export function renderVisualizerClientScript(): string {
       const nextDataKey = snapshotDataKey(next.snapshot);
       const dataChanged = nextDataKey !== prevDataKey;
 
-      if (prevStage < 4 && next.snapshot.currentStage >= 4 && !selectedEntity) {
+      if (prevStage < 5 && next.snapshot.currentStage >= 5 && !selectedEntity) {
+        focusedStage = 5;
+      } else if (prevStage < 4 && next.snapshot.currentStage >= 4 && !selectedEntity) {
         focusedStage = 4;
       } else if (prevStage < 3 && next.snapshot.currentStage >= 3 && focusedStage < 3 && !selectedEntity) {
         focusedStage = 3;
@@ -3122,9 +3149,10 @@ export function renderVisualizerClientScript(): string {
 
     function tickStage4LiveDurations() {
       const s = current.snapshot;
-      if (!s || !s.stage4 || resolveClientRunStatus(s) !== 'running') return;
+      const convView = focusedStage === 5 ? s && s.stage5 : s && s.stage4;
+      if (!s || !convView || resolveClientRunStatus(s) !== 'running') return;
       const s4El = $('stage4-elapsed');
-      if (s4El) s4El.textContent = fmtDuration(computeLiveStage4Elapsed(s.stage4, 'running'));
+      if (s4El) s4El.textContent = fmtDuration(computeLiveStage4Elapsed(convView, 'running'));
       const now = Date.now();
       document.querySelectorAll('[data-live-started-at]').forEach((node) => {
         const startMs = Date.parse(node.getAttribute('data-live-started-at') || '');

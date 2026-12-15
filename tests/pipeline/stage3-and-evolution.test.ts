@@ -636,13 +636,13 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const withOracle = await runWithOracleOrWaiver('oracle');
     expect(withOracle.status).toBe('completed');
     expect(withOracle.stage3?.certifiedUnits[0]?.status).toBe('provisional');
-    expect(withOracle.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(withOracle.stage5?.assuranceLevel).toBe('differentially-verified');
 
     const withWaiver = await runWithOracleOrWaiver('waiver');
     expect(withWaiver.status).toBe('completed');
     expect(withWaiver.stage3?.certifiedUnits[0]?.status).toBe('provisional');
-    // Operator explicitly waived audit-debt:core -> Stage 4 passes as built-and-audited!
-    expect(withWaiver.stage4?.assuranceLevel).toBe('built-and-audited');
+    // Operator explicitly waived audit-debt:core -> Stage 5 passes as built-and-audited!
+    expect(withWaiver.stage5?.assuranceLevel).toBe('built-and-audited');
   });
 
   it.concurrent('runs concurrent API evolutions targeting distinct upstream units (core & vfs) in parallel without global lock blocking', async () => {

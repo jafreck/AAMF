@@ -80,7 +80,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       maxUnitRetries: 2,
       maxAuditRounds: 2,
       maxFinalRetries: 3,
-      maxStage4Rounds: 15,
+      maxConvergenceRounds: 15,
       stage4ParallelWidth: 3,
       offlineVerify: false,
       commandTimeoutMs: 300_000,
@@ -397,37 +397,37 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         ...minimalConfig.target,
         commands: { unitBoundaryCheck: 'python3 check_exports.py --unit {unit}' },
       },
-      verification: { maxStage4Rounds: 20, stage4ParallelWidth: 5, maxApiEvolutionsPerUnit: 12 },
+      verification: { maxConvergenceRounds: 20, stage4ParallelWidth: 5, maxApiEvolutionsPerUnit: 12 },
     }, workDir);
-    expect(customVerification.verification.maxStage4Rounds).toBe(20);
+    expect(customVerification.verification.maxConvergenceRounds).toBe(20);
     expect(customVerification.verification.stage4ParallelWidth).toBe(5);
     expect(customVerification.verification.maxApiEvolutionsPerUnit).toBe(12);
     expect(customVerification.target.commands.unitBoundaryCheck).toBe(
       'python3 check_exports.py --unit {unit}',
     );
 
-    // Explicit maxFinalRetries (including 0) MUST control maxStage4Rounds when maxStage4Rounds is omitted
+    // Explicit maxFinalRetries (including 0) MUST control maxConvergenceRounds when maxConvergenceRounds is omitted
     const zeroRetries = parseMigrationSpec(
       { ...minimalConfig, verification: { maxFinalRetries: 0 } },
       workDir,
     );
     expect(zeroRetries.verification.maxFinalRetries).toBe(0);
-    expect(zeroRetries.verification.maxStage4Rounds).toBe(1);
+    expect(zeroRetries.verification.maxConvergenceRounds).toBe(1);
 
     const twoRetries = parseMigrationSpec(
       { ...minimalConfig, verification: { maxFinalRetries: 2 } },
       workDir,
     );
     expect(twoRetries.verification.maxFinalRetries).toBe(2);
-    expect(twoRetries.verification.maxStage4Rounds).toBe(3);
+    expect(twoRetries.verification.maxConvergenceRounds).toBe(3);
 
-    // Explicit maxStage4Rounds takes precedence when both are configured
+    // Explicit maxConvergenceRounds takes precedence when both are configured
     const bothSet = parseMigrationSpec(
-      { ...minimalConfig, verification: { maxFinalRetries: 0, maxStage4Rounds: 8 } },
+      { ...minimalConfig, verification: { maxFinalRetries: 0, maxConvergenceRounds: 8 } },
       workDir,
     );
     expect(bothSet.verification.maxFinalRetries).toBe(0);
-    expect(bothSet.verification.maxStage4Rounds).toBe(8);
+    expect(bothSet.verification.maxConvergenceRounds).toBe(8);
   });
 
   it('throws clear errors for missing files, invalid JSON, and schema failures', async () => {

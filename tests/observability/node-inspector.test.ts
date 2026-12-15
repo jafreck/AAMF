@@ -630,9 +630,9 @@ describe('observability/node-inspector', () => {
       const stage2Insp = await loadEntityInspection(stateDir, 'stage', '2', inspectOpts);
       expect(stage2Insp.artifacts?.find((a) => a.name === 'frozen-plan.json')?.summary).toMatchObject({ units: 1, tasks: 2 });
       expect(stage2Insp.artifacts?.find((a) => a.name === 'parallel-width.json')?.summary).toMatchObject({ effectiveParallelWidth: 1 });
-      const stage4Insp = await loadEntityInspection(stateDir, 'stage', '4', inspectOpts);
-      expect(stage4Insp.artifacts?.find((a) => a.name === 'report.json')?.summary).toMatchObject({ assuranceLevel: 'verified' });
-      expect(stage4Insp.artifacts?.find((a) => a.name === 'report.md')?.exists).toBe(true);
+      const stage5Insp = await loadEntityInspection(stateDir, 'stage', '5', inspectOpts);
+      expect(stage5Insp.artifacts?.find((a) => a.name === 'report.json')?.summary).toMatchObject({ assuranceLevel: 'verified' });
+      expect(stage5Insp.artifacts?.find((a) => a.name === 'report.md')?.exists).toBe(true);
 
       // Integrated task with legacy stale wip_completed=1 never reports wipCompleted: true in inspection
       const rwLedger = new RunLedger(join(stateDir, 'run.db'));

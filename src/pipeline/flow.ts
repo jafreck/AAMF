@@ -1,8 +1,8 @@
 /**
- * Composable 5-stage Cadre Flow recipe for AAMF.
+ * Composable 6-stage Cadre Flow recipe for AAMF.
  *
  * Defines the `PipelineRecipe` interface and `createDefaultMigrationFlow`,
- * cleanly supporting `--until plan|skeleton|unit:<id>|verified|final`.
+ * cleanly supporting `--until plan|skeleton|unit:<id>|oracle|verified|final`.
  *
  * @module pipeline/flow
  */
@@ -13,6 +13,7 @@ import { runStage1 } from './stage1.js';
 import { runStage2 } from './stage2.js';
 import { runStage3 } from './stage3.js';
 import { runStage4 } from './stage4.js';
+import { runStage5 } from './stage5.js';
 import { parseStopBoundary, type PipelineContext } from './types.js';
 
 export const DEFAULT_FLOW_ID = 'aamf-migration';
@@ -22,7 +23,8 @@ export const STAGE_NODE_IDS = {
   stage1: 'stage1-architect-propose',
   stage2: 'stage2-scaffold-freeze',
   stage3: 'stage3-ready-dag',
-  stage4: 'stage4-finalize-certify',
+  stage4: 'stage4-oracle-convergence',
+  stage5: 'stage5-audit-finalize',
 } as const;
 
 export interface PipelineRecipe {
@@ -32,8 +34,8 @@ export interface PipelineRecipe {
 }
 
 /**
- * Create the default 5-stage AAMF Cadre `FlowDefinition`, honoring
- * `ctx.until` (`plan`, `skeleton`, `unit:<id>`, `verified`, `final`).
+ * Create the default 6-stage AAMF Cadre `FlowDefinition`, honoring
+ * `ctx.until` (`plan`, `skeleton`, `unit:<id>`, `oracle`, `verified`, `final`).
  */
 export function createDefaultMigrationFlow(
   ctx?: Pick<PipelineContext, 'until'>,
@@ -80,14 +82,26 @@ export function createDefaultMigrationFlow(
     );
   }
 
-  if (boundary.kind === 'verified' || boundary.kind === 'final') {
+  if (boundary.kind === 'oracle' || boundary.kind === 'verified' || boundary.kind === 'final') {
     nodes.push(
       step<PipelineContext>({
         id: STAGE_NODE_IDS.stage4,
-        name: 'Stage 4: Finalize & Certify',
-        description: 'Cold-cache full verification, oracle certification, obligation closure, E2E tests, and docs',
+        name: 'Stage 4: Functional & Oracle Convergence',
+        description: 'Full-workspace build, lint, test, policy, and oracle convergence to safe/oracle',
         dependsOn: [STAGE_NODE_IDS.stage3],
         run: async (execCtx) => runStage4(execCtx.context),
+      }),
+    );
+  }
+
+  if (boundary.kind === 'verified' || boundary.kind === 'final') {
+    nodes.push(
+      step<PipelineContext>({
+        id: STAGE_NODE_IDS.stage5,
+        name: 'Stage 5: Parity Audit & Finalization',
+        description: 'Cross-unit parity audit, dispute adjudication, oracle regression guard, E2E tests, docs, and final report',
+        dependsOn: [STAGE_NODE_IDS.stage4],
+        run: async (execCtx) => runStage5(execCtx.context),
       }),
     );
   }
@@ -95,12 +109,12 @@ export function createDefaultMigrationFlow(
   return defineFlow<PipelineContext>(
     flowId,
     nodes,
-    'AAMF 5-stage deterministic migration pipeline',
+    'AAMF 6-stage deterministic migration pipeline',
   );
 }
 
 export const DEFAULT_PIPELINE_RECIPE: PipelineRecipe = Object.freeze({
   id: DEFAULT_FLOW_ID,
-  description: 'Default 5-stage AAMF migration pipeline',
+  description: 'Default 6-stage AAMF migration pipeline',
   buildFlow: (ctx: PipelineContext) => createDefaultMigrationFlow(ctx, DEFAULT_FLOW_ID),
 });

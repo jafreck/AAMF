@@ -820,8 +820,8 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // Foreign build-profile obligation is marked unverified -> assuranceLevel is 'unverified'
     const res = await rt.run();
     expect(res.status).toBe('completed');
-    expect(res.stage4?.assuranceLevel).toBe('unverified');
-    expect(res.stage4?.report.obligations.unverifiedBuildProfiles.map((o) => o.subject)).toEqual([
+    expect(res.stage5?.assuranceLevel).toBe('unverified');
+    expect(res.stage5?.report.obligations.unverifiedBuildProfiles.map((o) => o.subject)).toEqual([
       'foreign-ci',
     ]);
 

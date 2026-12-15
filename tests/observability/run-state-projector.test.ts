@@ -390,7 +390,7 @@ describe('observability/run-state-projector', () => {
     expect(snap!.unitTelemetry?.['app']?.wipCompletedTasks).toBe(1);
     expect(snap!.unitTelemetry?.['core']?.publishedTasks).toBe(1);
     expect(snap!.unitTelemetry?.['app']?.openDebtCount).toBe(1);
-    expect(snap!.stages).toHaveLength(5);
+    expect(snap!.stages).toHaveLength(6);
 
     // Timeline payload
     const timeline = await loadTimelinePayload(dir, opts);
@@ -1277,15 +1277,15 @@ describe('observability/run-state-projector', () => {
       });
       spLedger.endSpan(oldGenShard, { status: 'ok', endedAt: '2026-12-14T10:01:20.000Z' });
 
-      // Stage 4 substep label check
-      const s4E2e = spLedger.startSpan({
+      // Stage 5 substep label check
+      const s5E2e = spLedger.startSpan({
         sessionId: 'ses-dead-1',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-e2e',
+        stage: 5,
+        kind: 'stage5-e2e',
         startedAt: '2026-12-14T10:01:30.000Z',
       });
-      spLedger.endSpan(s4E2e, { status: 'ok', endedAt: '2026-12-14T10:01:40.000Z' });
+      spLedger.endSpan(s5E2e, { status: 'ok', endedAt: '2026-12-14T10:01:40.000Z' });
 
       // Bump to Gen-1, but keep the crashed span unreconciled in a separate test first?
       // Wait: bumpGeneration interrupts Gen-0 spans, so insert a dead Gen-1 session with unreconciled span!
@@ -1387,7 +1387,7 @@ describe('observability/run-state-projector', () => {
     });
     const crashedSub = spSnap?.stages?.find((s) => s.stage === 3)?.substeps.find((sub) => sub.kind === 'unit-wip-health');
     expect(crashedSub).toMatchObject({ status: 'interrupted', durationMs: 30_000 });
-    expect(spSnap?.stages?.find((s) => s.stage === 4)?.substeps.find((sub) => sub.kind === 'stage4-e2e')?.label).toBe('E2E Verification');
+    expect(spSnap?.stages?.find((s) => s.stage === 5)?.substeps.find((sub) => sub.kind === 'stage5-e2e')?.label).toBe('E2E Verification');
     // Round 2 audit has 1 done / 2 total (NOT 3/4 counting Gen-0 + Round 1!)
     expect(spSnap?.unitTelemetry?.['core']?.activePhase).toBe('Audit 1/2');
 
@@ -1869,8 +1869,8 @@ describe('observability/run-state-projector', () => {
       const auditContainerId = ledger.startSpan({
         sessionId: 'ses-audit',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-audit',
+        stage: 5,
+        kind: 'stage5-audit',
         label: 'Cross-unit audit (verified)',
         startedAt: '2026-12-14T19:01:00.000Z',
         meta: { scopeLabel: 'verified', attempt: 1, shardCount: 3 },
@@ -1878,8 +1878,8 @@ describe('observability/run-state-projector', () => {
       ledger.startSpan({
         sessionId: 'ses-audit',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-audit-shard',
+        stage: 5,
+        kind: 'stage5-audit-shard',
         parentSpanId: auditContainerId,
         unitId: 'api',
         label: 'Cross-unit audit shard: public-boundary:api',
@@ -1888,8 +1888,8 @@ describe('observability/run-state-projector', () => {
       ledger.startSpan({
         sessionId: 'ses-audit',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-audit-shard',
+        stage: 5,
+        kind: 'stage5-audit-shard',
         parentSpanId: auditContainerId,
         unitId: 'engine',
         label: 'Cross-unit audit shard: integrator:engine',
@@ -1898,8 +1898,8 @@ describe('observability/run-state-projector', () => {
       ledger.startSpan({
         sessionId: 'ses-audit',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-audit-shard',
+        stage: 5,
+        kind: 'stage5-audit-shard',
         parentSpanId: auditContainerId,
         label: 'Cross-unit audit shard: workspace-seam',
         startedAt: '2026-12-14T19:01:03.000Z',
@@ -1920,7 +1920,7 @@ describe('observability/run-state-projector', () => {
     // while `engine` and `workspace-seam` (unitId: undefined) remain visible and unshadowed.
     await writeJson(join(agentsDir, 'inv-audit-api.meta.json'), {
       id: 'inv-audit-api',
-      stage: 4,
+      stage: 5,
       role: 'auditor',
       unitId: 'api',
       model: 'sonnet',
@@ -1946,9 +1946,9 @@ describe('observability/run-state-projector', () => {
     expect(snap!.activeAgents!.some((a) => a.label.includes('workspace-seam'))).toBe(true);
     expect(snap!.activeAgents!.some((a) => a.label.includes('Cross-unit audit (verified)'))).toBe(false);
 
-    const s4Substeps = snap!.stages!.find((s) => s.stage === 4)!.substeps;
-    expect(s4Substeps.find((s) => s.kind === 'stage4-audit')?.label).toBe('Cross-Unit Audit');
-    expect(s4Substeps.find((s) => s.kind === 'stage4-audit-shard')?.label).toBe('Cross-Unit Audit Shards');
+    const s5Substeps = snap!.stages!.find((s) => s.stage === 5)!.substeps;
+    expect(s5Substeps.find((s) => s.kind === 'stage5-audit')?.label).toBe('Cross-Unit Audit');
+    expect(s5Substeps.find((s) => s.kind === 'stage5-audit-shard')?.label).toBe('Cross-Unit Audit Shards');
   });
 
   it('projects live stage4-diff-audit spans as Diff-Scoped Audit with auditor role', async () => {
@@ -2046,10 +2046,10 @@ describe('observability/run-state-projector', () => {
     try {
       ledger.initRun({ runId: 'run-ord', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running', generation: 0 });
       ledger.recordGateResult(0, {
-        id: 'g-s4',
-        scopeKind: 'final',
-        scopeId: 'verified',
-        gateName: 'verified-build',
+        id: 'stage4:oracle:oracle-build',
+        scopeKind: 'stage',
+        scopeId: 'oracle',
+        gateName: 'oracle-build',
         passed: true,
         treeOid: 'b'.repeat(40),
         durationMs: 120,

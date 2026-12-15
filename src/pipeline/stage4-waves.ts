@@ -17,7 +17,6 @@ import type {
   CompilationUnitSpec,
   GateFinding,
   GateResult,
-  ObligationRecord,
   Stage4OwnershipBlockedFinding,
 } from '../spec/contracts.js';
 import {
@@ -33,7 +32,7 @@ import {
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import type { SpanStatus } from '../workspace/run-ledger.js';
-import { buildStage4SourceContextSection } from './stage4-audit.js';
+import { buildSourceContextSection } from './remediation-batch.js';
 import {
   authoredDeltaFromDiffs,
   buildStage4WorkspaceUnitPrefix,
@@ -142,7 +141,6 @@ export interface PartitionStage4FailureClustersInput {
   readonly results: readonly GateResult[];
   readonly maxClusters: number;
   readonly units?: readonly CompilationUnitSpec[];
-  readonly openAuditDebt?: readonly ObligationRecord[];
 }
 
 export type Stage4WaveClusterOutcomeStatus =
@@ -186,7 +184,6 @@ export interface Stage4ParallelWaveInput {
   readonly failureSummaryPath: string;
   readonly failureManifestPath: string;
   readonly stage4CacheKey: string;
-  readonly oracleAttributionSection?: string;
   readonly diffAuditFindingsSection?: string;
   readonly parentSpanId?: string;
 }
@@ -213,10 +210,10 @@ export function normalizeStage4DiagnosticText(text: string): string {
     .replace(/\r\n/g, '\n')
     // Normalize lease/worktree/diagnostics paths while preserving trailing relative paths
     .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\](?:worktrees|leases)[/\\][^/\\\s:'"`)\]]+/g, '<WORKTREE>')
-    .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\]stage4-diagnostics[/\\][^/\\\s:'"`)\]]+[/\\]round-\d+/g, '<DIAG_DIR>')
+    .replace(/(?:[A-Za-z]:)?(?:[/\\][^\s:'"`)\]]*)?[/\\]stage[45]-diagnostics[/\\][^/\\\s:'"`)\]]+[/\\]round-\d+/g, '<DIAG_DIR>')
     .replace(/\/var\/folders\/[^\s:'"`)\]]+\/T\/[^/\s:'"`)\]]+/g, '<TMP_DIR>')
     .replace(/\/(?:private\/)?tmp\/[^/\s:'"`)\]]+/g, '<TMP_DIR>')
-    .replace(/\bstage4-(?:verify|verified|resolver|audit|wave)-[A-Za-z0-9._-]+/g, '<LEASE_ID>')
+    .replace(/\bstage[45]-(?:verify|oracle|verified|final|resolver|audit|dispute|wave|wp)-[A-Za-z0-9._-]+/g, '<LEASE_ID>')
     // Normalize PIDs
     .replace(/\b(?:pid|process(?:\s+id)?)\s*[:=#]\s*\d+\b/gi, 'pid=<PID>')
     .replace(/\(\s*pid\s+\d+\s*\)/gi, '(pid <PID>)')
@@ -495,13 +492,11 @@ function boundLine(text: string): string {
 }
 
 /**
- * Extract structured failure items from failing Stage 4 gate results and
- * optional open `audit-debt` obligations.
+ * Extract structured failure items from failing Stage 4 gate results.
  */
 export function extractStage4FailureItems(
   results: readonly GateResult[],
   units?: readonly CompilationUnitSpec[],
-  openAuditDebt?: readonly ObligationRecord[],
 ): readonly Stage4FailureItem[] {
   const failedGates = results.filter((r) => !r.passed);
   if (failedGates.length === 0) return [];
@@ -642,20 +637,6 @@ export function extractStage4FailureItems(
     }
   }
 
-  if (openAuditDebt && openAuditDebt.length > 0) {
-    for (const ob of openAuditDebt) {
-      const subject = ob.unitId ? `${ob.unitId}:${ob.id}` : ob.id;
-      pushItem({
-        gateName: 'open-audit-debt',
-        subject,
-        findingId: ob.id,
-        reason: ob.subject,
-        rawLine: `[audit-debt] ${subject}: ${ob.subject}`,
-        ...(ob.unitId ? { forcedUnitId: ob.unitId } : {}),
-      });
-    }
-  }
-
   return items;
 }
 
@@ -697,7 +678,7 @@ function buildClusterSummary(
 export function partitionStage4FailureClusters(
   input: PartitionStage4FailureClustersInput,
 ): Stage4FailurePartition {
-  const items = extractStage4FailureItems(input.results, input.units, input.openAuditDebt);
+  const items = extractStage4FailureItems(input.results, input.units);
 
   // Build family groups sorted deterministically (count desc, family name asc)
   const byFamily = new Map<string, Stage4FailureItem[]>();
@@ -2244,7 +2225,7 @@ export async function runStage4ParallelWave(
                 boundaries.siblingOwnedPaths,
               );
               const promptFindings = clusterFindings.slice(0, MAX_FINDINGS_PER_CLUSTER_PROMPT);
-              const sourceContextSection = buildStage4SourceContextSection(ctx, {
+              const sourceContextSection = buildSourceContextSection(ctx, {
                 targetUnitIds: cluster.targetUnits,
                 findings: promptFindings,
                 extraPaths: boundaries.ownedPaths,
@@ -2290,10 +2271,6 @@ export async function runStage4ParallelWave(
               if (input.diffAuditFindingsSection) {
                 extraSections['Incremental Diff-Scoped Parity Audit Findings'] =
                   input.diffAuditFindingsSection;
-              }
-              if (input.oracleAttributionSection) {
-                extraSections['Recent Cross-Unit Audit Remediation Context (Possible Regression Source)'] =
-                  input.oracleAttributionSection;
               }
 
               const prompt = await ctx.promptAssembler.assemble({

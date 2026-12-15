@@ -218,6 +218,12 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       status: 'completed',
       stage3: { integratedTasks: ['t1', 't2'], certifiedUnits: [], safeCuts: [] },
       stage4: {
+        oracleCommit: 'a'.repeat(40),
+        oracleTree: 'b'.repeat(40),
+        operatorOraclePassed: false,
+        synthesizedOracleVerified: false,
+      },
+      stage5: {
         verifiedCommit: 'a'.repeat(40),
         verifiedTree: 'b'.repeat(40),
         finalCommit: 'c'.repeat(40),
