@@ -1138,6 +1138,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                   globalRound,
                   blockingFindings: oracleFindings,
                   findingHistory: flowState.findingHistory,
+                  ...(wasForcedSerial ? { maxGroups: 1 } : {}),
                 });
 
                 persistBatchMidStep(execCtx, batch);

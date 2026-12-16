@@ -49,20 +49,20 @@ afterAll(async () => {
 });
 
 describe('Stage 4 & Stage 5 deterministic connected-component partitioning & invariants', () => {
-  it('merges findings sharing a repairPath or unit, keeps disjoint groups separate, routes pathless findings to <workspace>, and caps at MAX_WORK_PACKAGES_PER_BATCH', () => {
+  it('unions findings strictly by shared repairPath without hub-unit collapse, routes pathless findings to <workspace>, and bin-packs overflow evenly by locality', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },
       { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/u2.c'], dependsOn: ['u1'] },
       { id: 'u3', name: 'U3', targetPath: 'crates/u3', sourceFiles: ['src/u3.c'], dependsOn: [] },
     ];
 
-    // f1 & f2 have different symptom filePaths, but f2's repairPaths points into u1 -> merged into u1 group!
-    // f3 & f4 are in u2 & u3 respectively -> disjoint groups!
-    // f5 & f6 share non-unit repairPath Cargo.toml -> merged into 1 Cargo.toml group!
-    // f7 & f8 have no paths -> merged into <workspace> group!
+    // f1 & f2 share exact repairPath crates/u1/src/a.rs -> glued into 1 atomic cluster!
+    // f3 & f4 are in u2 & u3 -> separate clusters!
+    // f5 & f6 share normalized Cargo.toml -> glued into 1 cluster!
+    // f7 & f8 have no paths -> merged into <workspace> cluster!
     const findings: GateFinding[] = [
       { id: 'f1', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/a.rs', repairPaths: ['crates/u1/src/a.rs'], message: 'u1 bug' },
-      { id: 'f2', severity: 'major', category: 'parity', filePath: 'crates/u2/src/symptom.rs', repairPaths: ['crates/u1/src/b.rs'], message: 'u2 symptom caused by u1' },
+      { id: 'f2', severity: 'major', category: 'parity', filePath: 'crates/u2/src/symptom.rs', repairPaths: ['crates/u1/src/a.rs'], message: 'u2 symptom caused by u1/src/a.rs' },
       { id: 'f3', severity: 'major', category: 'parity', filePath: 'crates/u2/src/c.rs', repairPaths: ['crates/u2/src/c.rs'], message: 'u2 own bug' },
       { id: 'f4', severity: 'minor', category: 'style', filePath: 'crates/u3/src/d.rs', message: 'u3 fallback to filePath' },
       { id: 'f5', severity: 'major', category: 'build', repairPaths: ['./Cargo.toml'], message: 'manifest 1' },
@@ -73,7 +73,6 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
 
     const groups = partitionFindingsDeterministically(findings, units);
     expect(groups).toHaveLength(5);
-    // Highest severity first: u1 (critical, 2 findings), then Cargo.toml (major, 2 findings), u2 (major, 1 finding), <workspace> (minor, 2 findings), u3 (minor, 1 finding)
     expect(groups[0]!.key).toBe('u1');
     expect(groups[0]!.findings.map((f) => f.id)).toEqual(['f1', 'f2']);
     expect(groups[0]!.targetUnits).toEqual(['u1']);
@@ -86,27 +85,26 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
     expect(groups[4]!.key).toBe('u3');
     expect(groups[4]!.findings.map((f) => f.id)).toEqual(['f4']);
 
-    // Transitive bridge finding connecting u1 and u2 collapses all u1+u2 findings into 1 component
-    const bridged = partitionFindingsDeterministically(
+    // Unrelated files in a hub crate (u2/src/b.rs vs u2/src/c.rs) MUST NOT transitively collapse!
+    const noHubCollapse = partitionFindingsDeterministically(
       [
-        { id: 'a', severity: 'critical', category: 'parity', repairPaths: ['crates/u1/src/a.rs'], message: 'a' },
-        { id: 'b', severity: 'major', category: 'parity', repairPaths: ['crates/u1/src/a.rs', 'crates/u2/src/b.rs'], message: 'bridge' },
-        { id: 'c', severity: 'major', category: 'parity', repairPaths: ['crates/u2/src/c.rs'], message: 'c' },
-        { id: 'd', severity: 'major', category: 'parity', repairPaths: ['crates/u3/src/d.rs'], message: 'd' },
+        { id: 'a', severity: 'critical', category: 'parity', repairPaths: ['crates/u1/src/a.rs', 'crates/u2/src/b.rs'], message: 'u1+u2 seam 1' },
+        { id: 'b', severity: 'major', category: 'parity', repairPaths: ['crates/u2/src/b.rs'], message: 'same file as a' },
+        { id: 'c', severity: 'major', category: 'parity', repairPaths: ['crates/u2/src/c.rs', 'crates/u3/src/d.rs'], message: 'disjoint u2+u3 seam' },
       ],
       units,
     );
-    expect(bridged).toHaveLength(2);
-    expect(bridged[0]!.targetUnits).toEqual(['u1', 'u2']);
-    expect(bridged[0]!.findings.map((f) => f.id)).toEqual(['a', 'b', 'c']);
-    expect(bridged[1]!.targetUnits).toEqual(['u3']);
+    expect(noHubCollapse).toHaveLength(2);
+    expect(noHubCollapse[0]!.findings.map((f) => f.id)).toEqual(['a', 'b']);
+    expect(noHubCollapse[1]!.findings.map((f) => f.id)).toEqual(['c']);
 
-    // Capping > MAX_WORK_PACKAGES_PER_BATCH merges overflow cleanly into the last group
-    const manyDisjoint: GateFinding[] = Array.from({ length: 7 }, (_, i) => ({
+    // Balanced locality bin-packing when > MAX_WORK_PACKAGES_PER_BATCH clusters exist
+    // (10 disjoint findings across 10 files -> evenly packed as 2 findings per bucket instead of 1,1,1,1,6!)
+    const manyDisjoint: GateFinding[] = Array.from({ length: 10 }, (_, i) => ({
       id: `f-${i + 1}`,
       severity: i === 0 ? 'critical' : 'major',
       category: 'build',
-      repairPaths: [`scripts/tool-${i + 1}.sh`],
+      repairPaths: [`scripts/tool-${i + 1}/run.sh`],
       message: `msg ${i + 1}`,
     }));
     let overflowReported: { groups: number; findings: number } | undefined;
@@ -116,8 +114,8 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
       },
     });
     expect(capped).toHaveLength(MAX_WORK_PACKAGES_PER_BATCH);
-    expect(overflowReported).toEqual({ groups: 2, findings: 2 });
-    expect(capped[MAX_WORK_PACKAGES_PER_BATCH - 1]!.findings).toHaveLength(3);
+    expect(overflowReported).toEqual({ groups: 5, findings: 5 });
+    expect(capped.map((g) => g.findings.length)).toEqual([2, 2, 2, 2, 2]);
   });
 
   it('builds bounded source-context sections, detects production diff hard risk, and serializes/hydrates shard state', async () => {

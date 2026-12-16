@@ -412,13 +412,20 @@ export interface PartitionFindingsOptions {
  *
  * - For each finding, computes effective `repairPaths` (`finding.repairPaths`
  *   when non-empty, else `[finding.filePath]` if present) and matched compilation
- *   units (from `units` via `matchPathToCompilationUnit`).
- * - Builds union-find connected components: any two findings sharing a
- *   normalized `repairPath` OR sharing a matched compilation unit belong to the
- *   same group. Findings with neither path nor unit go into `<workspace>`.
- * - Sorts groups deterministically by highest severity -> finding count -> group
- *   key, capping to `maxGroups` (default `MAX_WORK_PACKAGES_PER_BATCH`) by
- *   merging any overflow into the last group.
+ * Deterministically partition blocking findings at `$0` into balanced,
+ * locality-coherent groups using a 2-step file-union + affinity bin-pack:
+ *
+ * 1. **Atomic Conflict Clusters (file-level union-find):** Any two findings
+ *    sharing a normalized `repairPath` (falling back to `filePath`) are glued
+ *    into the same indivisible cluster so parallel workers never intentionally
+ *    race on the same file. Unlike unit-level unioning, unrelated files inside
+ *    a hub crate stay separate and never collapse into one mega-group.
+ * 2. **Locality-Aware Balanced Bin-Packing (`<= maxGroups`):** When more
+ *    atomic clusters exist than `maxGroups`, small clusters in the same
+ *    directory are coalesced up to `ceil(totalFindings / maxGroups)`, and any
+ *    remaining clusters are placed into the lightest bucket sharing a
+ *    directory/unit (or lightest bucket overall) — preventing both worker
+ *    proliferation and lopsided last-bucket overflow dumps.
  */
 export function partitionFindingsDeterministically(
   blockingFindings: readonly GateFinding[],
@@ -447,7 +454,6 @@ export function partitionFindingsDeterministically(
   const entryPaths: string[][] = [];
   const entryUnits: string[][] = [];
   const ownerByPath = new Map<string, number>();
-  const ownerByUnit = new Map<string, number>();
   let workspaceBucketOwner: number | undefined;
 
   for (let i = 0; i < n; i++) {
@@ -457,7 +463,7 @@ export function partitionFindingsDeterministically(
     entryPaths.push(repairPaths);
     entryUnits.push(matchedUnits);
 
-    if (repairPaths.length === 0 && matchedUnits.length === 0) {
+    if (repairPaths.length === 0) {
       if (workspaceBucketOwner === undefined) {
         workspaceBucketOwner = i;
       } else {
@@ -471,44 +477,165 @@ export function partitionFindingsDeterministically(
       if (prev === undefined) ownerByPath.set(p, i);
       else unionIdx(prev, i);
     }
-    for (const u of matchedUnits) {
-      const prev = ownerByUnit.get(u);
-      if (prev === undefined) ownerByUnit.set(u, i);
-      else unionIdx(prev, i);
-    }
   }
 
-  const componentMap = new Map<
-    number,
-    {
-      findings: GateFinding[];
-      targetUnits: Set<string>;
-      repairPaths: Set<string>;
-    }
-  >();
+  interface MutableCluster {
+    findings: GateFinding[];
+    targetUnits: Set<string>;
+    repairPaths: Set<string>;
+    dirs: Set<string>;
+  }
 
+  const dirOf = (p: string): string => {
+    const d = posix.dirname(p);
+    return d === '.' ? '' : d;
+  };
+
+  const componentMap = new Map<number, MutableCluster>();
   for (let i = 0; i < n; i++) {
     const root = findRoot(i);
     let comp = componentMap.get(root);
     if (!comp) {
-      comp = { findings: [], targetUnits: new Set(), repairPaths: new Set() };
+      comp = { findings: [], targetUnits: new Set(), repairPaths: new Set(), dirs: new Set() };
       componentMap.set(root, comp);
     }
     comp.findings.push(blockingFindings[i]!);
     for (const u of entryUnits[i]!) comp.targetUnits.add(u);
-    for (const p of entryPaths[i]!) comp.repairPaths.add(p);
+    for (const p of entryPaths[i]!) {
+      comp.repairPaths.add(p);
+      const d = dirOf(p);
+      if (d) comp.dirs.add(d);
+    }
   }
 
   const maxSev = (list: readonly GateFinding[]): number =>
     list.reduce((best, f) => Math.max(best, SEVERITY_RANK[f.severity]), 0);
 
-  const groups: DeterministicFindingGroup[] = [...componentMap.values()]
+  const clusterKey = (c: MutableCluster): string => {
+    const sortedPaths = [...c.repairPaths].sort();
+    const sortedUnits = [...c.targetUnits].sort();
+    if (sortedPaths.length === 0 && sortedUnits.length === 0) return WORKSPACE_BUCKET;
+    if (sortedUnits.length === 0) return sortedPaths[0]!;
+    if (sortedPaths.length === 1) return sortedPaths[0]!;
+    return sortedUnits.join('+');
+  };
+
+  const mergeInto = (dst: MutableCluster, src: MutableCluster): void => {
+    dst.findings.push(...src.findings);
+    for (const u of src.targetUnits) dst.targetUnits.add(u);
+    for (const p of src.repairPaths) dst.repairPaths.add(p);
+    for (const d of src.dirs) dst.dirs.add(d);
+  };
+
+  let clusters: MutableCluster[] = [...componentMap.values()];
+
+  // Step 2a: If more atomic clusters exist than `maxGroups`, coalesce small
+  // clusters sharing the same directory up to a balanced target size.
+  if (clusters.length > maxGroups) {
+    const targetSize = Math.max(1, Math.ceil(n / maxGroups));
+    const sortedForDir = [...clusters].sort(
+      (a, b) =>
+        b.findings.length - a.findings.length
+        || maxSev(b.findings) - maxSev(a.findings)
+        || clusterKey(a).localeCompare(clusterKey(b)),
+    );
+    const coalesced: MutableCluster[] = [];
+    for (const c of sortedForDir) {
+      if (c.dirs.size === 1) {
+        const onlyDir = [...c.dirs][0]!;
+        const partner = coalesced.find(
+          (existing) =>
+            existing.dirs.has(onlyDir)
+            && existing.findings.length + c.findings.length <= targetSize,
+        );
+        if (partner) {
+          mergeInto(partner, c);
+          continue;
+        }
+      }
+      coalesced.push(c);
+    }
+    clusters = coalesced;
+  }
+
+  // Step 2b: If still > `maxGroups`, balanced affinity bin-packing into
+  // `maxGroups` buckets (preferring directory affinity -> unit affinity -> lightest).
+  if (clusters.length > maxGroups) {
+    const sorted = [...clusters].sort(
+      (a, b) =>
+        b.findings.length - a.findings.length
+        || maxSev(b.findings) - maxSev(a.findings)
+        || clusterKey(a).localeCompare(clusterKey(b)),
+    );
+    const buckets: MutableCluster[] = sorted.slice(0, maxGroups);
+    const overflow = sorted.slice(maxGroups);
+    let overflowFindings = 0;
+
+    for (const item of overflow) {
+      overflowFindings += item.findings.length;
+      let bestBucketIdx = 0;
+      let bestScore = -1;
+      let bestSize = Number.POSITIVE_INFINITY;
+
+      for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
+        const bucket = buckets[bIdx]!;
+        let affinity = 0;
+        for (const d of item.dirs) {
+          if (bucket.dirs.has(d)) {
+            affinity = 2;
+            break;
+          }
+        }
+        if (affinity === 0) {
+          for (const u of item.targetUnits) {
+            if (bucket.targetUnits.has(u)) {
+              affinity = 1;
+              break;
+            }
+          }
+        }
+        const size = bucket.findings.length;
+        if (
+          affinity > bestScore
+          || (affinity === bestScore && size < bestSize)
+        ) {
+          bestScore = affinity;
+          bestSize = size;
+          bestBucketIdx = bIdx;
+        }
+      }
+
+      mergeInto(buckets[bestBucketIdx]!, item);
+    }
+
+    clusters = buckets;
+    options?.onOverflow?.(
+      overflow.length,
+      overflowFindings,
+      `${buckets.length} balanced bucket(s)`,
+    );
+  }
+
+  // Build readable deterministic keys (use unit name when unique across groups,
+  // or unit + representative path when a unit spans multiple parallel groups).
+  const unitGroupCounts = new Map<string, number>();
+  for (const c of clusters) {
+    if (c.targetUnits.size > 0) {
+      const uKey = [...c.targetUnits].sort().join('+');
+      unitGroupCounts.set(uKey, (unitGroupCounts.get(uKey) ?? 0) + 1);
+    }
+  }
+
+  return clusters
     .map((comp) => {
       const sortedUnits = [...comp.targetUnits].sort();
       const sortedPaths = [...comp.repairPaths].sort();
+      const unitKey = sortedUnits.join('+');
       const key =
         sortedUnits.length > 0
-          ? sortedUnits.join('+')
+          ? (unitGroupCounts.get(unitKey) ?? 0) > 1 && sortedPaths.length > 0
+            ? `${unitKey}:${sortedPaths[0]!}`
+            : unitKey
           : sortedPaths.length > 0
             ? sortedPaths[0]!
             : WORKSPACE_BUCKET;
@@ -525,27 +652,6 @@ export function partitionFindingsDeterministically(
         || b.findings.length - a.findings.length
         || a.key.localeCompare(b.key),
     );
-
-  if (groups.length <= maxGroups) {
-    return groups;
-  }
-
-  const capped = groups.slice(0, maxGroups);
-  const overflow = groups.slice(maxGroups);
-  const last = capped[maxGroups - 1]!;
-  const mergedFindings = [...last.findings, ...overflow.flatMap((g) => g.findings)];
-  const mergedUnits = [...new Set([...last.targetUnits, ...overflow.flatMap((g) => g.targetUnits)])].sort();
-  const mergedPaths = [...new Set([...last.repairPaths, ...overflow.flatMap((g) => g.repairPaths)])].sort();
-  const overflowFindingCount = overflow.reduce((sum, g) => sum + g.findings.length, 0);
-  const mergedKey = mergedUnits.length > 0 ? mergedUnits.join('+') : last.key;
-  capped[maxGroups - 1] = {
-    key: mergedKey,
-    findings: mergedFindings,
-    targetUnits: mergedUnits,
-    repairPaths: mergedPaths,
-  };
-  options?.onOverflow?.(overflow.length, overflowFindingCount, mergedKey);
-  return capped;
 }
 
 function makeDeterministicPackage(
@@ -599,6 +705,7 @@ export interface BuildDeterministicRemediationBatchInput {
   readonly globalRound: number;
   readonly blockingFindings: readonly GateFinding[];
   readonly findingHistory: Readonly<Record<string, readonly RemediationFindingAttempt[]>>;
+  readonly maxGroups?: number;
 }
 
 function buildRemediationSourceContext(
@@ -637,11 +744,15 @@ export function buildDeterministicRemediationBatch(
   const verificationHint = defaultVerificationHint(ctx);
   const batchId = `${stageTag}-batch-${scopeLabel}-r${globalRound}`;
 
+  const effectiveMaxGroups = Math.max(
+    1,
+    input.maxGroups ?? Math.min(8, Math.max(MAX_WORK_PACKAGES_PER_BATCH, ctx.spec.agents.concurrency)),
+  );
   const groups = partitionFindingsDeterministically(blockingFindings, ctx.frozenPlan?.units, {
-    maxGroups: MAX_WORK_PACKAGES_PER_BATCH,
+    maxGroups: effectiveMaxGroups,
     onOverflow: (overflowGroupCount, overflowFindingCount, mergedIntoKey) => {
       ctx.logger.info(
-        `Stage ${stage} ${kind} remediation (${scopeLabel}, round ${globalRound}): capped connected-component groups to ${MAX_WORK_PACKAGES_PER_BATCH} (merged ${overflowGroupCount} overflow group(s) / ${overflowFindingCount} finding(s) into "${mergedIntoKey}")`,
+        `Stage ${stage} ${kind} remediation (${scopeLabel}, round ${globalRound}): balanced ${overflowGroupCount} overflow cluster(s) (${overflowFindingCount} finding(s)) into ${mergedIntoKey} (cap ${effectiveMaxGroups})`,
       );
     },
   });
