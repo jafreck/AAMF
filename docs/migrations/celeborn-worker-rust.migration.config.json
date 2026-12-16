@@ -1,0 +1,116 @@
+{
+  "projectName": "celeborn-worker-rs",
+  "guidance": [
+    "Production replacement for the Apache Celeborn 0.7.0 Worker (pin 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23). Unchanged JVM Masters, JVM Workers and all shipped clients must interoperate with the Rust Worker; do not modify or fork the Master, LifecycleManager or client protocols.",
+    "Scope is the full Worker: reduce and map partitions, push and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, MEMORY/HDD/SSD/HDFS/S3/OSS storage with tiering and multipart upload, same-directory crash recovery, HA Master registration, TLS/SASL, the v1 REST API, metrics and graceful drain. Do not drop or stub any of these to make a gate pass.",
+    "Safe Rust only: every first-party crate root carries #![forbid(unsafe_code)]. Never add FFI, mmap, sendfile, io_uring, JNI or native bindings. If an essential contract or performance gate cannot be met in safe Rust, stop and record the blocker; any approved exception lives in one dedicated leaf crate behind a safe API, never in the wire codec, state machine or storage policy.",
+    "Match JVM wire bytes, status codes, ordering and side effects exactly; normalize only addresses, process IDs and timestamps. Never infer framing or error behavior from .proto files alone.",
+    "When recovery is enabled, persist commit metadata before acknowledging CommitFiles. Never publish partial, stale or expired data after restart.",
+    "Bound every queue, buffer, file handle and connection; apply backpressure instead of unbounded growth. No panics on untrusted network input."
+  ],
+  "source": {
+    "path": "../celeborn",
+    "language": "scala",
+    "languages": ["scala", "java"],
+    "branch": "v0.7.0",
+    "include": [
+      "worker/src/main/**",
+      "common/src/main/**",
+      "service/src/main/**",
+      "spi/src/main/**",
+      "multipart-uploader/multipart-uploader-s3/src/main/**",
+      "multipart-uploader/multipart-uploader-oss/src/main/**"
+    ],
+    "exclude": [
+      "node_modules", ".git", "dist", "build", "target", "__pycache__",
+      "client", "client-spark", "client-flink", "client-mr", "client-tez",
+      "cpp", "rust", "master", "lifecycle-manager", "cli", "web", "charts", "docker", "dev", "toolkit"
+    ],
+    "entryPoints": [
+      "worker/src/main/scala/org/apache/celeborn/service/deploy/worker/Worker.scala"
+    ],
+    "assets": [
+      { "path": "common/src/main/proto/TransportMessages.proto", "kind": "schema", "role": "schema", "notes": "Wire schema; envelope framing comes from TransportFrameDecoder and captured JVM traces." },
+      { "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml", "kind": "schema", "role": "schema", "notes": "Worker REST API v1 contract." },
+      { "path": "docs/configuration/worker.md", "kind": "config", "role": "reference", "notes": "Authoritative Worker settings and defaults for the compatibility inventory." },
+      { "path": "assets/grafana", "kind": "config", "role": "reference", "notes": "Dashboards that must keep working against Rust metrics." },
+      { "path": "worker/src/test", "kind": "other", "role": "reference", "notes": "JVM Worker tests used to derive oracle cases; not ported verbatim." },
+      { "path": "tests", "kind": "other", "role": "reference", "notes": "JVM integration suites used to derive oracle cases." }
+    ]
+  },
+  "target": {
+    "outputPath": "../celeborn-worker-rs",
+    "language": "rust",
+    "framework": "tokio",
+    "commands": {
+      "build": "cargo build --workspace --all-targets --all-features --locked",
+      "test": "cargo test --workspace --all-features --locked",
+      "unitBuild": "cargo build -p {unit} --all-targets --locked",
+      "unitTest": "cargo test -p {unit} --locked",
+      "lint": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D unsafe_code",
+      "format": "cargo fmt --all"
+    },
+    "git": {
+      "authorName": "AAMF Migration Bot",
+      "authorEmail": "aamf@local.invalid",
+      "autoInit": true
+    }
+  },
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "contract-defined",
+    "prohibitedDependencies": [
+      "jni", "j4rs", "bindgen", "cxx", "cc", "cmake",
+      "rocksdb", "librocksdb-sys", "leveldb", "memmap2", "memmap",
+      "io-uring", "tokio-uring", "glommio", "nix",
+      "hdfs-sys", "libhdfs3-sys", "fs-hdfs3", "openssl", "openssl-sys", "native-tls"
+    ],
+    "nonFunctionalRequirements": [
+      "Zero first-party unsafe code; every first-party crate root has #![forbid(unsafe_code)].",
+      "No panics, unbounded allocation or unbounded buffering on untrusted network input.",
+      "When recovery is enabled, no acknowledged commit is lost on process crash. With commit fsync and recovery-metadata sync enabled, no acknowledged commit is lost on power loss.",
+      "Throughput >= 0.90x and p99 push/commit/fetch latency <= 1.15x the tuned JVM Worker in every required performance profile, plus a preregistered >= 20% CPU or RSS win.",
+      "Unknown or unsupported Worker settings are rejected at startup, never silently ignored."
+    ],
+    "strictDeadCodeLint": true
+  },
+  "verification": {
+    "auditMode": "every-task",
+    "maxTaskRetries": 3,
+    "maxUnitRetries": 2,
+    "maxAuditRounds": 3,
+    "maxFinalRetries": 5,
+    "offlineVerify": true,
+    "commandTimeoutMs": 1800000
+  },
+  "oracle": {
+    "captureCommand": "node ../celeborn-oracle/oracle.mjs capture",
+    "differentialCommand": "node ../celeborn-oracle/oracle.mjs differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "unitCommand": "node ../celeborn-oracle/oracle.mjs unit --unit {unit} --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "sliceCommands": {
+      "celeborn-wire": "node ../celeborn-oracle/oracle.mjs slice --cases wire-data --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+      "celeborn-storage": "node ../celeborn-oracle/oracle.mjs slice --cases storage-pressure,crash-local,durability --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+      "celeborn-worker": "node ../celeborn-oracle/oracle.mjs slice --cases control-and-expiry,master-ha --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\""
+    },
+    "policyCommand": "node ../celeborn-oracle/oracle.mjs policy --target \"$AAMF_TARGET_PATH\"",
+    "synthesize": false,
+    "timeoutMs": 3600000
+  },
+  "agents": {
+    "runtime": "copilot",
+    "concurrency": 4,
+    "byRole": {
+      "architect": { "tier": "frontier", "effort": "xhigh" },
+      "auditor": { "tier": "frontier", "effort": "high" },
+      "resolver": { "tier": "frontier", "effort": "xhigh" }
+    },
+    "retryEscalation": { "tier": "frontier", "onAttempt": 2 }
+  },
+  "pipeline": {
+    "stateDir": ".aamf",
+    "maxLinesPerTask": 1200,
+    "polish": { "enabled": true },
+    "confinement": { "enabled": true }
+  }
+}
