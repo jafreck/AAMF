@@ -20,7 +20,15 @@ AAMF is an agent orchestration framework for large-scale language migrations: C 
 - **Steerable.** A short config picks the languages; optional policy and guidance control style, dependencies and unsafe code. You can retry a single unit with new instructions or adopt your own fix mid-run.
 - **Bring your own agent.** Works with GitHub Copilot CLI or Claude Code, with per-role model selection and token budgets.
 
-For an overview of the migration process and its architecture, see [docs/architecture.md](docs/architecture.md).
+## How a Migration Runs
+
+1. **Understand the source.** AAMF indexes the original codebase, records its build and test baseline, and maps how its modules depend on each other.
+2. **Plan the target.** An architect agent proposes the target project layout and shared conventions, then AAMF breaks the work into dependency-ordered units.
+3. **Port in parallel.** Many agents work at once, each in its own sandboxed workspace with only the context its unit needs. A unit is accepted only after it builds, passes its tests and clears an independent audit.
+4. **Converge on the whole program.** AAMF builds and tests the full project, compares it against the original's behavior, and sends any failures back to agents for repair.
+5. **Finish and report.** A final parity audit, end-to-end tests and documentation complete the port, along with a report of what was verified and what it cost.
+
+You can stop at any stage, review the result and resume later. Want the internals? See the [architecture guide](docs/architecture.md).
 
 ## Demo
 
@@ -37,10 +45,22 @@ For an overview of the migration process and its architecture, see [docs/archite
 
 ## Projects Ported Using AAMF
 
-| Project | Source | Target | Highlights | Repository |
-|---------|--------|--------|------------|------------|
-| [zstd](https://github.com/facebook/zstd) 1.5.7 compression library & CLI | C (114 files) | Pure safe Rust (5 crates, 91 `.rs` files, 75.5k LOC) | Zero `unsafe` code, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
-| lz4 compression library | C | Rust | Bit-for-bit identical compressed output across block, HC, and frame modes | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+| Project | Source | Target | Repository |
+|---------|--------|--------|------------|
+| [zstd 1.5.7](https://github.com/facebook/zstd) | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
+| lz4 | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+
+### Migration Stats & Highlights
+
+**zstd · Compression library and CLI**
+
+- **Scale:** 114 C source files ported to 5 Rust crates with 91 Rust files and 75.5k lines of code.
+- **Verification:** 734 tests and bit-for-bit compressed-output parity for levels `-1` through `-19`, multithreaded compression (`-T4`), long-distance matching (`--long`), and dictionary training and use (`--train` and `-D`).
+- **Performance:** [Benchmark results](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md).
+
+**lz4 · Compression library**
+
+- **Verification:** Bit-for-bit compressed-output parity across block, high-compression (HC), and frame modes.
 
 **Next migration:** [Apache Celeborn Worker to Rust](docs/migrations/celeborn-worker-rust.md), with production release gates for recovery, remote storage, mixed-cluster interoperability, and performance.
 
@@ -70,7 +90,7 @@ For an overview of the migration process and its architecture, see [docs/archite
 }
 ```
 
-Target build, test, unit-build, unit-test, lint, and format commands are automatically hydrated from the target Language Pack unless overridden in `target.commands`.
+AAMF fills in sensible build, test and lint commands for the target language; override them in `target.commands` if needed.
 
 ### CLI Commands
 
@@ -80,27 +100,25 @@ npm install && npm run build
 # 1. Check that the sandbox, Git, agent CLI and toolchains are ready
 npx aamf preflight -c migration.config.json [--json] [--skip-index]
 
-# 2. Run a migration (optionally stopping at a clean boundary, previewing with --dry-run, or serving the live task graph with --visualize)
+# 2. Run a migration (optionally stop at a stage, preview with --dry-run, or watch live with --visualize)
 npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|oracle|verified|final] [--dry-run] [--visualize] [--visualize-port 4173] [--log-level info]
 
-# 3. Resume an interrupted run or rewind cleanly to a named safe point
+# 3. Resume an interrupted run, or rewind to an earlier checkpoint
 npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>] [--visualize] [--visualize-port 4173]
 
-# 4. Surgically retry a specific task or compilation unit with transitive invalidation
+# 4. Retry one task or unit, optionally with new guidance or a different model
 npx aamf retry <target-id> -c migration.config.json [--guidance "<text>"] [--model <model>]
 
-# 5. Verify and adopt an explicit operator commit ref or unified patch into integration
+# 5. Verify and adopt your own fix (a commit or patch) into the run
 npx aamf adopt <ref-or-patch> -c migration.config.json [--message "<msg>"]
 
-# 6. Read-only inspection of the ledger and Git state
+# 6. Inspect progress, failures and cost
 npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c migration.config.json [--json]
 
-# 7. Live left-to-right migration task graph visualizer (including pre-start plan preview & static HTML export)
+# 7. Open the live migration dashboard
 npx aamf visualize -c migration.config.json [--plan .aamf/plan/frozen-plan.json] [--port 4173] [--host 127.0.0.1] [--open] [--output dashboard.html]
 ```
 
-Every progress snapshot also writes `<stateDir>/progress.html` atomically alongside `progress.json` and `progress.md` so an offline, color-coded left-to-right task graph is always in sync on disk.
+Set `agents.tokenBudget` to cap token spend; `inspect cost` shows usage and estimated cost so far.
 
-`inspect cost` shows recorded input and output tokens, cache usage, metering coverage, and estimated USD at the configured model rates. Set `agents.tokenBudget` to stop admitting new attempts when the run reaches its token limit. Retries and rewound work still count; estimates are not provider invoices.
-
-For full configuration options, policy controls, language pack overrides, and coverage thresholds, see [docs/configuration.md](docs/configuration.md). For how the pipeline works internally, see [docs/architecture.md](docs/architecture.md).
+For all configuration options, see [docs/configuration.md](docs/configuration.md). For internals, see [docs/architecture.md](docs/architecture.md).
