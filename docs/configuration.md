@@ -1,6 +1,6 @@
 # AAMF Configuration & Operations Reference
 
-This document is the authoritative reference for AAMF `migration.config.json`, CLI commands, policy controls, and local verification/coverage gates. For the architecture overview, see [README.md](../README.md).
+This document is the authoritative reference for AAMF `migration.config.json`, CLI commands, policy controls, and local verification/coverage gates. For the architecture and pipeline internals, see [architecture.md](architecture.md).
 
 ## Configuration (`MigrationSpecSchema`)
 

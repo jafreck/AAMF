@@ -4,7 +4,7 @@ AAMF is a pre-release TypeScript runtime that orchestrates AI agents to migrate 
 
 This is a greenfield pre-release project. There are no backwards-compatibility constraints, no legacy shims, and no deprecated code paths to preserve. Break things when it produces a better design.
 
-For user-facing pipeline overview and full configuration/CLI references, see [README.md](README.md) and [docs/configuration.md](docs/configuration.md).
+For the project overview, pipeline internals and full configuration/CLI references, see [README.md](README.md), [docs/architecture.md](docs/architecture.md) and [docs/configuration.md](docs/configuration.md).
 
 ## Ownership Boundaries
 
