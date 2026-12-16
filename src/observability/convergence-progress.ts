@@ -40,6 +40,8 @@ import type {
   Stage4WaveSummary,
   Stage4WaveWorkerStatus,
   Stage4WaveWorkerSummary,
+  Stage5WorkPackageBatchSummary,
+  Stage5WorkPackageSummary,
 } from './progress.js';
 
 export type ConvergenceStage = 4 | 5;
@@ -71,6 +73,7 @@ interface InternalConvergenceSpan {
   readonly kind: string;
   readonly label?: string;
   readonly invocationId?: string;
+  readonly taskId?: string;
   readonly sessionId?: string;
   readonly status: string;
   readonly startedAt: string;
@@ -92,6 +95,7 @@ interface MutableRound {
   resolver?: Stage4InvocationSummary;
   resolverAttempts: number;
   wave?: Stage4WaveSummary;
+  workPackageBatches?: Stage5WorkPackageBatchSummary[];
 }
 
 export interface ActiveConvergenceMetaFilter {
@@ -338,9 +342,11 @@ async function parseActiveMetaFile(
     }
 
     const model = asOptionalString(meta['model']);
+    const taskId = asOptionalString(meta['taskId']);
     const hasLogFile = await fileExists(filePath.replace(/\.meta\.json$/, '.log'));
     return {
       ...(id !== undefined ? { id } : {}),
+      ...(taskId !== undefined ? { taskId } : {}),
       role: asString(meta['role']) || 'resolver',
       attempt: Math.max(1, asNumber(meta['attempt']) || 1),
       status: 'running',
@@ -753,6 +759,91 @@ function pairResolversWithRounds(
     const target = rounds[matchedIdx]!;
     target.resolver = inv;
     target.resolverAttempts += 1;
+  }
+}
+
+function attachStage5WorkPackages(
+  rounds: MutableRound[],
+  spans: readonly InternalConvergenceSpan[],
+  invocations: readonly Stage4InvocationSummary[],
+  activeInvocations: readonly Stage4InvocationSummary[],
+): void {
+  const packagesByBatch = new Map<MutableRound, Map<number, Stage5WorkPackageSummary[]>>();
+  const candidates = [...invocations, ...activeInvocations];
+  const invocationsById = new Map(
+    candidates.flatMap((inv) => (inv.id ? [[inv.id, inv] as const] : [])),
+  );
+  const invocationsByTask = new Map<string, Stage4InvocationSummary[]>();
+  for (const inv of candidates) {
+    if (!inv.taskId) continue;
+    const list = invocationsByTask.get(inv.taskId) ?? [];
+    list.push(inv);
+    invocationsByTask.set(inv.taskId, list);
+  }
+
+  for (const span of spans) {
+    if (span.kind !== 'stage5-resolver') continue;
+    const roundIndex = rounds.findLastIndex((round) => round.startedAt <= span.startedAt);
+    if (roundIndex < 0) continue;
+
+    const meta = span.meta ?? {};
+    const workPackageId = asOptionalString(meta['workPackageId']);
+    if (!workPackageId) continue;
+    const index = Math.max(0, asNumber(meta['workPackageIndex']));
+    const total = Math.max(index + 1, asNumber(meta['totalWorkPackages']));
+    const roundNumber = asOptionalNumber(meta['round']);
+    const taskId =
+      span.taskId
+      ?? (roundNumber !== undefined
+        ? `stage5-wp-${workPackageId}-r${roundNumber}`
+        : undefined);
+    const matchingInvocations = taskId ? invocationsByTask.get(taskId) ?? [] : [];
+    const invocation =
+      (span.invocationId ? invocationsById.get(span.invocationId) : undefined)
+      ?? [...matchingInvocations].sort(compareInvocations).at(-1);
+    const status: Stage5WorkPackageSummary['status'] =
+      span.status === 'running'
+        ? 'running'
+        : span.status === 'failed'
+          ? 'failed'
+          : span.status === 'cancelled'
+            ? 'cancelled'
+            : 'completed';
+    const title = asOptionalString(meta['title']) ?? span.label ?? workPackageId;
+    const workPackage: Stage5WorkPackageSummary = {
+      workPackageId,
+      index,
+      total,
+      title,
+      status,
+      startedAt: span.startedAt,
+      ...(invocation?.id !== undefined ? { invocationId: invocation.id } : {}),
+      ...(invocation?.status !== undefined ? { resolverStatus: invocation.status } : {}),
+      ...(invocation?.model !== undefined ? { model: invocation.model } : {}),
+      ...(span.durationMs !== undefined ? { durationMs: span.durationMs } : {}),
+      ...(invocation?.costUsd !== undefined ? { costUsd: invocation.costUsd } : {}),
+      ...(invocation?.error ?? asOptionalString(meta['error'])
+        ? { error: invocation?.error ?? asOptionalString(meta['error']) }
+        : {}),
+    };
+    const target = rounds[roundIndex]!;
+    const batchAttempt = roundNumber ?? 0;
+    const byAttempt = packagesByBatch.get(target) ?? new Map<number, Stage5WorkPackageSummary[]>();
+    const workPackages = byAttempt.get(batchAttempt) ?? [];
+    workPackages.push(workPackage);
+    byAttempt.set(batchAttempt, workPackages);
+    packagesByBatch.set(target, byAttempt);
+  }
+
+  for (const [round, byAttempt] of packagesByBatch) {
+    round.workPackageBatches = [...byAttempt.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([attempt, workPackages]) => ({
+        attempt,
+        workPackages: workPackages.sort(
+          (a, b) => a.index - b.index || a.workPackageId.localeCompare(b.workPackageId),
+        ),
+      }));
   }
 }
 
@@ -1578,6 +1669,10 @@ export async function loadConvergenceProgress(
       hasTable(db, 'activity_spans') && hasColumn(db, 'activity_spans', 'session_id')
         ? 'session_id'
         : 'NULL AS session_id';
+    const spanTaskCol =
+      hasTable(db, 'activity_spans') && hasColumn(db, 'activity_spans', 'task_id')
+        ? 'task_id'
+        : 'NULL AS task_id';
     const spanKinds =
       stage === 4
         ? `'stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver', 'stage4-merge-resolve', 'stage4-diff-audit'`
@@ -1585,7 +1680,7 @@ export async function loadConvergenceProgress(
     const spanRows = hasTable(db, 'activity_spans')
       ? (db
           .prepare(
-            `SELECT span_id, parent_span_id, kind, label, invocation_id, ${spanSessCol}, status, started_at, ended_at, duration_ms, meta_json
+            `SELECT span_id, parent_span_id, kind, label, invocation_id, ${spanTaskCol}, ${spanSessCol}, status, started_at, ended_at, duration_ms, meta_json
              FROM activity_spans
              WHERE generation = ?
                AND stage = ?
@@ -1615,6 +1710,7 @@ export async function loadConvergenceProgress(
 
     invocations = invRows.map((row) => {
       const id = asOptionalString(row['id']);
+      const taskId = asOptionalString(row['task_id']);
       const pending = row['pending'] === 1;
       const model = asOptionalString(row['model']);
       const rawError = asOptionalString(row['error']);
@@ -1623,6 +1719,7 @@ export async function loadConvergenceProgress(
       const startedAt = computeInvocationStartedAt(createdAt, durationMs, asOptionalString(row['started_at']));
       return {
         ...(id !== undefined ? { id } : {}),
+        ...(taskId !== undefined ? { taskId } : {}),
         role: asString(row['role']) || 'resolver',
         attempt: Math.max(1, asNumber(row['attempt']) || 1),
         status: pending ? 'unsettled' : mapInvocationStatus(asString(row['status'])),
@@ -1639,6 +1736,7 @@ export async function loadConvergenceProgress(
       const parentSpanId = asOptionalString(row['parent_span_id']);
       const label = asOptionalString(row['label']);
       const invocationId = asOptionalString(row['invocation_id']);
+      const taskId = asOptionalString(row['task_id']);
       const sessionId = asOptionalString(row['session_id']);
       const endedAt = asOptionalString(row['ended_at']);
       const durationMs = asOptionalNumber(row['duration_ms']);
@@ -1649,6 +1747,7 @@ export async function loadConvergenceProgress(
         kind: asString(row['kind']),
         ...(label !== undefined ? { label } : {}),
         ...(invocationId !== undefined ? { invocationId } : {}),
+        ...(taskId !== undefined ? { taskId } : {}),
         ...(sessionId !== undefined ? { sessionId } : {}),
         status: asString(row['status']) || 'running',
         startedAt: asString(row['started_at']),
@@ -1826,6 +1925,10 @@ export async function loadConvergenceProgress(
     }
   }
 
+  if (stage === 5) {
+    attachStage5WorkPackages(mutableRounds, stageSpans, invocations, activeInvocations);
+  }
+
   const roundSpanKind = stage === 4 ? 'stage4-round' : 'stage5-round';
   const roundSpans = stageSpans.filter((sp) => sp.kind === roundSpanKind);
   const rounds: Stage4RoundView[] = [];
@@ -1853,6 +1956,7 @@ export async function loadConvergenceProgress(
       ...(r.resolver !== undefined ? { resolver: r.resolver } : {}),
       ...(!r.wave && r.resolverAttempts > 1 ? { resolverAttempts: r.resolverAttempts } : {}),
       ...(r.wave !== undefined ? { wave: r.wave } : {}),
+      ...(r.workPackageBatches !== undefined ? { workPackageBatches: r.workPackageBatches } : {}),
       ...(sessionMatch.sessionId !== undefined ? { sessionId: sessionMatch.sessionId } : {}),
       ...(sessionMatch.sessionIndex !== undefined ? { sessionIndex: sessionMatch.sessionIndex } : {}),
       verifyDurationMs,

@@ -185,7 +185,7 @@
     }
   },
   "kb": {
-    "reuse": false,
+    "reuse": true,
     "indexTimeout": 3600000,
     "execution": {
       "allowSubprocessExecution": true
@@ -204,7 +204,8 @@
     },
     "migration": {
       "epochs": {
-        "levelsPerSync": 2,
+        "scheduler": "ready-dag",
+        "levelsPerSync": 6,
         "testEveryNEpochs": 1,
         "maxConvergenceIterations": 5
       }
@@ -212,5 +213,11 @@
     "finalParity": {
       "maxIterations": 5
     }
+  },
+  "environment": {
+    "extraPath": [
+      "~/.cargo/bin",
+      "/opt/homebrew/bin"
+    ]
   }
 }

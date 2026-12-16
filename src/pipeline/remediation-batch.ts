@@ -1050,12 +1050,18 @@ export async function mergeCandidateWithResolution(
     `Stage ${stage} (${scopeLabel}, round ${round}) candidate "${label}" hit ${trigger === 'merge-conflict' ? `3-way merge conflict (${conflictedPaths.join(', ') || 'unknown paths'})` : `post-merge verification failure [${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ')}]`}; launching bounded merge-resolution agent (up to ${MAX_MERGE_RESOLUTION_ATTEMPTS} attempt(s))`,
   );
 
+  const accumulatedMergeVerifyFindings: GateFinding[] = [];
   try {
     for (
       let mergeAttempt = 1;
       mergeAttempt <= MAX_MERGE_RESOLUTION_ATTEMPTS && !ctx.signal?.aborted;
       mergeAttempt++
     ) {
+      if (latestVerify) {
+        accumulatedMergeVerifyFindings.push(
+          ...latestVerify.results.filter((r) => !r.passed).flatMap((r) => r.findings),
+        );
+      }
       const failedGatesNow = (latestVerify?.results ?? [])
         .filter((r) => !r.passed)
         .map((r) => r.gateName);
@@ -1189,11 +1195,18 @@ export async function mergeCandidateWithResolution(
         continue;
       }
 
+      const mergeLockfileOptions: SnapshotLockfileOptions = {
+        ...(lockfileOptions?.expectedPaths ? { expectedPaths: lockfileOptions.expectedPaths } : {}),
+        findings: [
+          ...(lockfileOptions?.findings ?? []),
+          ...accumulatedMergeVerifyFindings,
+        ],
+      };
       const snap = await snapshotWithManifestAwareLockfiles(
         ctx,
         mergedTree,
         checkLease!.path,
-        lockfileOptions,
+        mergeLockfileOptions,
       );
       if (snap.treeOid === mergedTree) {
         lastError = 'Merge-resolution agent produced zero promotable edits relative to mergedTree';
@@ -1493,6 +1506,7 @@ export async function executeRemediationBatch(
     baseTree: string,
   ): Promise<WorkPackageWorkerOutcome> => {
     const pkg = mutablePackages[wpIdx]!;
+    const taskId = `${stageTag}-wp-${pkg.id}-r${globalRound}`;
     if (ctx.signal?.aborted) {
       throw new Error(
         `Stage ${stage} remediation batch (${scopeLabel}) cancelled before ${pkg.id}`,
@@ -1504,6 +1518,7 @@ export async function executeRemediationBatch(
       {
         stage,
         kind: resolverSpanKind,
+        taskId,
         ...(parentSpanId ? { parentSpanId } : {}),
         label: `Stage ${stage} WP ${wpIdx + 1}/${totalPackages}: ${pkg.title}`,
         meta: {
@@ -1619,7 +1634,7 @@ export async function executeRemediationBatch(
             role: 'resolver',
             stage: stageTag,
             generation,
-            taskId: `${stageTag}-wp-${pkg.id}-r${globalRound}`,
+            taskId,
             prompt,
             cwd: lease.path,
             writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
@@ -1690,11 +1705,15 @@ export async function executeRemediationBatch(
             throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled during gate verification`);
           }
 
+          const retryVerifyFindings: GateFinding[] = [];
           for (
             let retryIdx = 0;
             !verifyCheck.passed && retryIdx < MAX_WP_GATE_RETRIES;
             retryIdx++
           ) {
+            retryVerifyFindings.push(
+              ...verifyCheck.results.filter((r) => !r.passed).flatMap((r) => r.findings),
+            );
             const failedNames = verifyCheck.results
               .filter((r) => !r.passed)
               .map((r) => r.gateName)
@@ -1771,7 +1790,10 @@ export async function executeRemediationBatch(
               resolverSummary = repairOut.summary;
               resolverNotes = repairOut.notes;
               resolverUnresolved = [...repairOut.unresolvedFindingIds];
-              snap = await snapshotWithManifestAwareLockfiles(ctx, baseTree, lease.path, lockfileOpts);
+              snap = await snapshotWithManifestAwareLockfiles(ctx, baseTree, lease.path, {
+                ...lockfileOpts,
+                findings: [...assignedFindings, ...retryVerifyFindings],
+              });
               if (snap.treeOid === baseTree) break;
               verifyCheck = await verifyTreeInLease(
                 lease,

@@ -1171,7 +1171,7 @@ export async function runWarmDeterministicGates(
 ): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
   const steps = buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv);
-  return runConvergenceGates(ctx, lease, treeOid, steps, { changedManifestPaths, failFast: true });
+  return runConvergenceGates(ctx, treeOid, steps, { changedManifestPaths, failFast: true });
 }
 
 type WaveWorkerOutcome =

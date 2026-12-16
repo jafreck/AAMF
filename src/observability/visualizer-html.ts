@@ -528,6 +528,50 @@ function renderStage4WaveDetailsRowHtml(r: Stage4RoundView, wave: Stage4WaveSumm
   );
 }
 
+function renderStage5WorkPackageRowHtml(round: Stage4RoundView, refMs: number): string {
+  return (round.workPackageBatches ?? []).map((batch) => {
+    const packages = batch.workPackages;
+    const completed = packages.filter((pkg) => pkg.status === 'completed').length;
+    const running = packages.filter((pkg) => pkg.status === 'running').length;
+    const cards = packages.map((pkg) => {
+      const statusLabel = pkg.status === 'completed' ? 'Completed' : pkg.status[0]!.toUpperCase() + pkg.status.slice(1);
+      const badgeClass =
+        pkg.status === 'completed' ? 'mini-ok' : pkg.status === 'running' ? 'mini-run' : pkg.status === 'failed' ? 'mini-fail' : 'mini-neutral';
+      const duration =
+        pkg.status === 'running'
+          ? `<span data-live-started-at="${escapeHtml(pkg.startedAt)}">${escapeHtml(formatDuration(Math.max(0, refMs - Date.parse(pkg.startedAt))))}</span>`
+          : pkg.durationMs !== undefined
+            ? `<span>${escapeHtml(formatDuration(pkg.durationMs))}</span>`
+            : '';
+      const invocationStatus = pkg.resolverStatus
+        ? `<span class="card-meta">Resolver ${escapeHtml(pkg.resolverStatus)}</span>`
+        : '';
+      const model = pkg.model
+        ? `<span class="stage4-model-pill" title="${escapeHtml(pkg.model)}">${escapeHtml(pkg.model)}</span>`
+        : '';
+      const output = pkg.invocationId
+        ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-open-output="${escapeHtml(pkg.invocationId)}">Inspect Output →</button>`
+        : '';
+      return `<article class="stage4-worker-card worker-${escapeHtml(pkg.status)} stage5-work-package-card">`
+        + '<div class="stage4-worker-top">'
+        + `<span class="stage4-worker-label" title="${escapeHtml(pkg.title)}"><span class="stage4-worker-idx">WP${pkg.index + 1}</span>${escapeHtml(pkg.title)}</span>`
+        + `<span class="mini-badge ${badgeClass}">${pkg.status === 'running' ? '<span class="live-dot"></span>' : ''}${statusLabel}</span>`
+        + '</div>'
+        + `<div class="card-meta">${escapeHtml(pkg.workPackageId)} · ${pkg.index + 1}/${pkg.total}${invocationStatus ? ` · ${invocationStatus}` : ''}</div>`
+        + `<div class="stage4-worker-foot"><span>${model}${model && duration ? ' ' : ''}${duration}${pkg.costUsd ? ` · ${escapeHtml(formatCostUsd(pkg.costUsd))}` : ''}</span>${output}</div>`
+        + (pkg.error ? `<div class="stage5-work-package-error">${escapeHtml(pkg.error)}</div>` : '')
+        + '</article>';
+    }).join('');
+    return '<tr class="stage5-work-packages-row"><td colspan="6">'
+      + '<section class="stage5-work-package-panel">'
+      + '<div class="stage4-fanout-head"><span class="stage4-fanout-title">Stage 5 Remediation Flow</span>'
+      + `<div class="stage4-fanout-pills"><span class="pill pill-mono">${completed}/${packages.length} completed</span><span class="pill pill-mono">${running} running</span><span class="card-meta">Attempt #${batch.attempt || round.round}</span></div></div>`
+      + '<div class="stage5-work-package-flow"><span class="stage5-flow-node">Audit findings</span><span class="stage5-flow-arrow">→</span><span class="stage5-flow-node">Parallel resolver work packages</span><span class="stage5-flow-arrow">→</span><span class="stage5-flow-node">Merge &amp; verify</span></div>'
+      + `<div class="stage4-fanout-grid">${cards}</div>`
+      + '</section></td></tr>';
+  }).join('');
+}
+
 export function formatStage4StepperRoundLabel(
   s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
 ): string {
@@ -738,7 +782,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
         + `<td class="stage4-col-findings num">${r.findingCount}${deltaHtml}</td>`
         + `<td class="stage4-col-resolver"><div class="stage4-resolver-cell">${resolverHtml}</div></td>`
         + `<td class="stage4-col-notes">${notesHtml}</td>`
-        + `</tr>${waveDetailRowHtml}`
+        + `</tr>${waveDetailRowHtml}${stageNum === 5 ? renderStage5WorkPackageRowHtml(r, refMs) : ''}`
       );
     })
     .join('');

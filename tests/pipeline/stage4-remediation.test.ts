@@ -184,7 +184,7 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
 });
 
 describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resolution runtime behavior', () => {
-  it('rejects a build-mutated tree and blocks a prohibited serial repair before it reaches integration', async () => {
+  it('blocks a prohibited serial manifest repair before build while preserving targeted lockfile updates', async () => {
     const label = 'guard-serial-manifest';
     const ws = await harness.setupWorkspace({
       label, policy: { prohibitedDependencies: ['banned_crate'], allowExternalDependencies: false },
@@ -208,7 +208,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       if (req.command === 'mock-build' && req.cwd.includes('stage4-oracle-')) {
         const text = await readFile(join(req.cwd, manifest), 'utf8');
         if (text.includes('banned_crate')) rejectedBuilds.push(req.cwd);
-        await writeTargetFile(req.cwd, 'Cargo.lock', 'reconciled');
+        const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
+        if (!lock.includes('reconciled')) {
+          return { exitCode: 1, stdout: '', stderr: 'Cargo.lock needs updating\n', durationMs: 1, timedOut: false };
+        }
       }
       return undefined;
     }).run({ until: 'oracle' });
@@ -653,5 +656,148 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
 
     expect(resumed.stage4?.operatorOraclePassed).toBe(true);
     expect(resumed.stage5).toBeUndefined();
+  });
+
+  it('allows verification worktree mutations without failing gates and keeps incidental lockfile edits uncommitted', async () => {
+    const label = 'verify-lease-mutations-ignored';
+    const ws = await harness.setupWorkspace({
+      label,
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 2,
+      maxConvergenceRounds: 3,
+    });
+
+    const result = await ws
+      .makeRuntime(
+        {
+          auditor: async (req) => {
+            if (!isStage5AuditRequest(req)) return makePassingAudit();
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8');
+            const findings: GateFinding[] = u1.includes('VERIFIED_OK')
+              ? []
+              : [{
+                  id: 'parity:u1:drift-safe',
+                  severity: 'major',
+                  category: 'parity',
+                  filePath: 'crates/u1/src/impl_u1.rs',
+                  repairPaths: ['crates/u1/src/impl_u1.rs'],
+                  message: 'Fix u1 logic',
+                }];
+            return makeStage5AuditResponse(req, findings);
+          },
+          resolver: async (req) => {
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* VERIFIED_OK */ 1 }\n');
+            await writeTargetFile(req.cwd, 'Cargo.lock', '# incidental build refresh during resolver\n');
+            return makeResolverOk('Fixed u1');
+          },
+        },
+        async (req) => {
+          // Simulate toolchain lockfile refresh and scratch test file inside the disposable verification lease.
+          if (req.command === 'mock-build') {
+            await writeTargetFile(req.cwd, 'Cargo.lock', '# refreshed during verification\n');
+          }
+          if (req.command === 'mock-test') {
+            await writeTargetFile(req.cwd, 'test-scratch.tmp', 'ephemeral\n');
+          }
+          return undefined;
+        },
+      )
+      .run({ until: 'verified' });
+
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
+    const entries = await repo.readTreeEntries(result.stage5!.verifiedTree);
+    expect(entries.has('test-scratch.tmp')).toBe(false);
+    const lockEntry = entries.get('Cargo.lock');
+    if (lockEntry) {
+      expect(await repo.readBlob(lockEntry.oid)).not.toContain('incidental');
+    }
+  });
+
+  it('preserves lockfile fixes during both WP gate retries and post-merge resolution when verification explicitly reports a lockfile error', async () => {
+    const label = 'retry-and-merge-lockfile-preserve';
+    const ws = await harness.setupWorkspace({
+      label,
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 2,
+      maxConvergenceRounds: 3,
+    });
+    let wpRetrySeen = false;
+    let mergeResolveSeen = false;
+
+    const result = await ws
+      .makeRuntime(
+        {
+          auditor: async (req) => {
+            if (!isStage5AuditRequest(req)) return makePassingAudit();
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8');
+            const findings: GateFinding[] = [];
+            if (!u1.includes('U1_LOCK_FIX')) {
+              findings.push({
+                id: 'parity:u1:lock-retry',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u1/src/impl_u1.rs',
+                repairPaths: ['crates/u1/src/impl_u1.rs'],
+                message: 'Fix u1',
+              });
+            }
+            if (!u2.includes('U2_MERGE_FIX')) {
+              findings.push({
+                id: 'parity:u2:merge-lock',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u2/src/impl_u2.rs',
+                repairPaths: ['crates/u2/src/impl_u2.rs'],
+                message: 'Fix u2',
+              });
+            }
+            return makeStage5AuditResponse(req, findings);
+          },
+          resolver: async (req) => {
+            if (req.prompt.includes('Stage 5 Merge-Resolution Mode')) {
+              mergeResolveSeen = true;
+              expect(req.prompt).toContain('Cargo.lock');
+              await writeTargetFile(req.cwd, 'Cargo.lock', '# LOCK_MERGED\n');
+              return makeResolverOk('Reconciled lockfile after merge');
+            }
+            if (req.prompt.includes('Work Package Gate Repair Retry')) {
+              wpRetrySeen = true;
+              expect(req.prompt).toContain('Cargo.lock');
+              await writeTargetFile(req.cwd, 'Cargo.lock', '# LOCK_U1\n');
+              return makeResolverOk('Updated Cargo.lock on retry');
+            }
+            if (req.prompt.includes('`parity:u1:lock-retry`')) {
+              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_LOCK_FIX */ 1 }\n');
+              return makeResolverOk('Fixed u1');
+            }
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_MERGE_FIX */ 2 }\n');
+            return makeResolverOk('Fixed u2');
+          },
+        },
+        async (req) => {
+          if (req.command === 'mock-build') {
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8').catch(() => '');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8').catch(() => '');
+            const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
+            if (u1.includes('U1_LOCK_FIX') && u2.includes('U2_MERGE_FIX') && !lock.includes('LOCK_MERGED')) {
+              return { exitCode: 1, stdout: '', stderr: 'error: Cargo.lock needs to be updated for combined workspace\n', durationMs: 1, timedOut: false };
+            }
+            if (u1.includes('U1_LOCK_FIX') && !u2.includes('U2_MERGE_FIX') && !lock.includes('LOCK_U1')) {
+              return { exitCode: 1, stdout: '', stderr: 'error: Cargo.lock needs to be updated (--locked)\n', durationMs: 1, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      )
+      .run({ until: 'verified' });
+
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(wpRetrySeen).toBe(true);
+    expect(mergeResolveSeen).toBe(true);
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
+    const entries = await repo.readTreeEntries(result.stage5!.verifiedTree);
+    expect(await repo.readBlob(entries.get('Cargo.lock')!.oid)).toContain('LOCK_MERGED');
   });
 });

@@ -4,7 +4,7 @@
  *
  * Deterministically partitions multi-unit workspaces into seam shards
  * (`public-boundary`, `integrator-seam`, `workspace-seam`), sub-sharding any
- * oversized seam unit (`> 5,000 LOC` or `> 16` live production files) via
+ * oversized seam unit (`> 20,000 LOC` or `> 16` live production files) via
  * `buildUnitAuditShards`, enriching prompts with mapped upstream source
  * provenance, boundary/cycle-break contracts, and Stage 4 diff hotspots.
  *
@@ -62,6 +62,9 @@ const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
 const MAX_MAPPED_SOURCE_REFS_PER_SHARD = 25;
 const MAX_STAGE4_HOTSPOTS_IN_PROMPT = 25;
 const MAX_CONFIRMATION_DIFF_CHARS = 24_000;
+// Cross-unit seam audits use a coarser line budget than Stage 3 unit audits;
+// per-file coverage evidence is still enforced for every assigned file.
+const STAGE5_SEAM_SHARD_LOC = 20_000;
 const LEAF_EXCLUSION_RULE =
   '- Do NOT re-litigate internal algorithms of already-certified leaf units unless a public boundary export, ABI contract, interface implementation, or cross-unit seam is broken.';
 const RETRYABLE_ERROR_KINDS = new Set([
@@ -474,7 +477,12 @@ export function buildStage5CrossUnitAuditShards(
     const contracts = boundaryContractsByUnit.get(unit.id);
     const cycleBreaks = cycleBreaksByUnit.get(unit.id);
     const liveFiles = options?.unitAuditFiles?.get(unit.id);
-    const subShards = liveFiles && liveFiles.length > 0 ? buildUnitAuditShards(liveFiles) : undefined;
+    const subShards = liveFiles && liveFiles.length > 0
+      ? buildUnitAuditShards(liveFiles, {
+          locTrigger: STAGE5_SEAM_SHARD_LOC,
+          targetLocPerShard: STAGE5_SEAM_SHARD_LOC,
+        })
+      : undefined;
     const isSplit = subShards !== undefined && subShards.length > 1;
     const unitFiles = isSplit ? new Set(liveFiles?.map((f) => normalizeRelPath(f.path))) : undefined;
     const debtOwners = new Map(unitObs.map((ob) => {
