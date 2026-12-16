@@ -800,4 +800,161 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     const entries = await repo.readTreeEntries(result.stage5!.verifiedTree);
     expect(await repo.readBlob(entries.get('Cargo.lock')!.oid)).toContain('LOCK_MERGED');
   });
+
+  it('defers Stage 5 oracle to a single uncontended end-of-wave run with post-wave repair, and discards the wave without individual fallback if retries exhaust', async () => {
+    // Part A: Parallel wave runs oracle only once at wave end (never inside parallel workers) and repairs an oracle regression before promoting.
+    const labelOk = 'stage5-wave-end-oracle-repair';
+    const wsOk = await harness.setupWorkspace({
+      label: labelOk,
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 2,
+      maxConvergenceRounds: 3,
+    });
+    const warmOracleCwds: string[] = [];
+    let postWaveRepairCalls = 0;
+
+    const okRes = await wsOk
+      .makeRuntime(
+        {
+          auditor: async (req) => {
+            if (!isStage5AuditRequest(req)) return makePassingAudit();
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8');
+            const findings: GateFinding[] = [];
+            if (!u1.includes('U1_WAVE_OK')) {
+              findings.push({
+                id: 'parity:u1:wave',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u1/src/impl_u1.rs',
+                repairPaths: ['crates/u1/src/impl_u1.rs'],
+                message: 'Fix u1 wave defect',
+              });
+            }
+            if (!u2.includes('U2_WAVE_OK')) {
+              findings.push({
+                id: 'parity:u2:wave',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u2/src/impl_u2.rs',
+                repairPaths: ['crates/u2/src/impl_u2.rs'],
+                message: 'Fix u2 wave defect',
+              });
+            }
+            return makeStage5AuditResponse(req, findings);
+          },
+          resolver: async (req) => {
+            if (req.prompt.includes('Post-Wave Verification & Oracle Repair')) {
+              postWaveRepairCalls += 1;
+              expect(req.prompt).toContain('combined wave oracle mismatch');
+              await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_WAVE_OK ORACLE_FIXED */ 2 }\n');
+              return makeResolverOk('Fixed post-wave oracle regression');
+            }
+            if (req.prompt.includes('`parity:u1:wave`')) {
+              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_WAVE_OK */ 1 }\n');
+              return makeResolverOk('Fixed u1');
+            }
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_WAVE_OK */ 2 }\n');
+            return makeResolverOk('Fixed u2');
+          },
+        },
+        async (req) => {
+          if (req.command === 'verify-oracle' && req.cwd.includes('stage5-')) {
+            warmOracleCwds.push(req.cwd);
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8').catch(() => '');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8').catch(() => '');
+            if (u1.includes('U1_WAVE_OK') && u2.includes('U2_WAVE_OK') && !u2.includes('ORACLE_FIXED')) {
+              return { exitCode: 1, stdout: '', stderr: 'combined wave oracle mismatch\n', durationMs: 1, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      )
+      .run({ until: 'verified' });
+
+    expect(okRes.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(postWaveRepairCalls).toBe(1);
+    // Oracle must NEVER have run in per-WP parallel worker leases (`stage5-wp-`), only in merge/cold leases.
+    expect(warmOracleCwds.some((cwd) => cwd.includes('stage5-wp-'))).toBe(false);
+    expect(warmOracleCwds.filter((cwd) => cwd.includes('stage5-batch-merge-'))).toHaveLength(2);
+
+    // Part B: If post-wave repair exhausts retries, discard the entire wave without promoting any individual WP.
+    const labelFail = 'stage5-wave-end-oracle-discard';
+    const wsFail = await harness.setupWorkspace({
+      label: labelFail,
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 2,
+      maxConvergenceRounds: 4,
+    });
+    let waveDiscardRepairCalls = 0;
+
+    await expect(
+      wsFail
+        .makeRuntime(
+          {
+            auditor: async (req) => {
+              if (!isStage5AuditRequest(req)) return makePassingAudit();
+              const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8');
+              const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8');
+              // Integration must never contain either WP's unverified edits!
+              expect(u1).not.toContain('U1_UNPROMOTED');
+              expect(u2).not.toContain('U2_BROKEN_ORACLE');
+              return makeStage5AuditResponse(req, [
+                {
+                  id: 'parity:u1:discard',
+                  severity: 'critical',
+                  category: 'parity',
+                  filePath: 'crates/u1/src/impl_u1.rs',
+                  repairPaths: ['crates/u1/src/impl_u1.rs'],
+                  message: 'Fix u1',
+                },
+                {
+                  id: 'parity:u2:discard',
+                  severity: 'critical',
+                  category: 'parity',
+                  filePath: 'crates/u2/src/impl_u2.rs',
+                  repairPaths: ['crates/u2/src/impl_u2.rs'],
+                  message: 'Fix u2',
+                },
+              ]);
+            },
+            resolver: async (req) => {
+              if (req.prompt.includes('Post-Wave Verification & Oracle Repair')) {
+                waveDiscardRepairCalls += 1;
+                await writeTargetFile(
+                  req.cwd,
+                  'crates/u2/src/impl_u2.rs',
+                  `pub fn run_u2() -> i32 { /* U2_BROKEN_ORACLE retry ${waveDiscardRepairCalls} */ 0 }\n`,
+                );
+                return makeResolverOk('Attempted post-wave repair');
+              }
+              if (req.prompt.includes('`parity:u1:discard`')) {
+                await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_UNPROMOTED */ 1 }\n');
+                return makeResolverOk('Fixed u1');
+              }
+              await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_BROKEN_ORACLE */ 0 }\n');
+              return makeResolverOk('Fixed u2');
+            },
+          },
+          async (req) => {
+            if (req.command === 'verify-oracle') {
+              const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8').catch(() => '');
+              if (u2.includes('U2_BROKEN_ORACLE')) {
+                return { exitCode: 1, stdout: '', stderr: 'unfixable wave oracle failure\n', durationMs: 1, timedOut: false };
+              }
+            }
+            return undefined;
+          },
+        )
+        .run({ until: 'verified' }),
+    ).rejects.toThrow();
+
+    expect(waveDiscardRepairCalls).toBeGreaterThanOrEqual(2);
+    const repoFail = harness.fakeWs.createGitRepo({ targetRoot: wsFail.targetDir, stateDir: wsFail.stateDir, runId: `run-${labelFail}` });
+    const tipCommit = await repoFail.getTipCommit();
+    const tipTree = await repoFail.getCommitTree(tipCommit);
+    const failEntries = await repoFail.readTreeEntries(tipTree);
+    expect(await repoFail.readBlob(failEntries.get('crates/u1/src/impl_u1.rs')!.oid)).not.toContain('U1_UNPROMOTED');
+    expect(await repoFail.readBlob(failEntries.get('crates/u2/src/impl_u2.rs')!.oid)).not.toContain('U2_BROKEN_ORACLE');
+  });
 });
