@@ -605,7 +605,7 @@ export async function runVerificationInLease(
     });
   }
 
-  const summary = await runConvergenceGates(ctx, lease, treeOid, steps, {
+  const summary = await runConvergenceGates(ctx, treeOid, steps, {
     failFast: false,
     changedManifestPaths: options?.changedManifestPaths,
   });

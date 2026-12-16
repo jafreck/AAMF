@@ -169,8 +169,10 @@ export interface Stage4GateStatus {
 
 export interface Stage4InvocationSummary {
   readonly id?: string;
+  readonly taskId?: string;
   readonly sessionId?: string;
   readonly role: string;
+  readonly contextLabel?: string;
   readonly attempt: number;
   readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
   readonly model?: string;
@@ -218,6 +220,26 @@ export interface Stage4WaveSummary {
   readonly workers: readonly Stage4WaveWorkerSummary[];
 }
 
+export interface Stage5WorkPackageSummary {
+  readonly workPackageId: string;
+  readonly index: number;
+  readonly total: number;
+  readonly title: string;
+  readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
+  readonly invocationId?: string;
+  readonly resolverStatus?: Stage4InvocationSummary['status'];
+  readonly model?: string;
+  readonly startedAt: string;
+  readonly durationMs?: number;
+  readonly costUsd?: number;
+  readonly error?: string;
+}
+
+export interface Stage5WorkPackageBatchSummary {
+  readonly attempt: number;
+  readonly workPackages: readonly Stage5WorkPackageSummary[];
+}
+
 export interface Stage4RoundView {
   readonly round: number;
   readonly scopeId: string;
@@ -229,6 +251,7 @@ export interface Stage4RoundView {
   readonly resolver?: Stage4InvocationSummary;
   readonly resolverAttempts?: number;
   readonly wave?: Stage4WaveSummary;
+  readonly workPackageBatches?: readonly Stage5WorkPackageBatchSummary[];
   readonly sessionId?: string;
   readonly sessionIndex?: number;
   readonly verifyDurationMs?: number;

@@ -432,9 +432,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       [
         'big-engine',
         [
-          { path: 'crates/big-engine/src/exec/run.rs', estimatedLines: 3200 },
-          { path: 'crates/big-engine/src/vm/part1.rs', estimatedLines: 2800 },
-          { path: 'crates/big-engine/src/vm/part2.rs', estimatedLines: 2600 },
+          { path: 'crates/big-engine/src/exec/run.rs', estimatedLines: 12_000 },
+          { path: 'crates/big-engine/src/vm/part1.rs', estimatedLines: 9_000 },
+          { path: 'crates/big-engine/src/vm/part2.rs', estimatedLines: 8_000 },
         ],
       ],
     ]);
@@ -447,9 +447,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     // Small unit stays a single clean shard without :s<N> suffix
     expect(shards.some((s) => s.id === 'public-boundary:small-api')).toBe(true);
-    // Oversized integrator unit splits into :s1 and :s2 (total 8,600 LOC > 5,000 trigger)
+    // Stage 5 packs seam sub-shards to ~20k LOC (not the 5k Stage 3 unit-audit budget): 29k LOC -> 2 shards
     const engineSubs = shards.filter((s) => s.id.startsWith('integrator:big-engine:s'));
-    expect(engineSubs.length).toBeGreaterThanOrEqual(2);
+    expect(engineSubs).toHaveLength(2);
     expect(engineSubs.map((s) => s.id)).toEqual(engineSubs.map((_, i) => `integrator:big-engine:s${i + 1}`));
 
     const execSub = engineSubs.find((s) => s.assignedFiles?.includes('crates/big-engine/src/exec/run.rs'))!;
@@ -1236,7 +1236,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     ];
     const auditState = createStage5CrossUnitAuditState({
       plan: makePlan(units), spec, routedAuditObs: [],
-      unitAuditFiles: new Map([['api', ['one', 'two'].map((name) => ({ path: `api/${name}.rs`, estimatedLines: 4000 }))]]),
+      unitAuditFiles: new Map([['api', ['one', 'two'].map((name) => ({ path: `api/${name}.rs`, estimatedLines: 12_000 }))]]),
     });
     const ctx = makeDirectAuditContext({
       spec,

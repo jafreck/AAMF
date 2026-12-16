@@ -535,7 +535,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
   });
 
   it('verifies Stage 5 audit WPs (including oracle) inside the lease BEFORE promotion: repairs in-lease and discards unrepairable oracle regressions without mutating integration', async () => {
-    const ws = await harness.setupWorkspace({ label: 'verify-before-promote', maxConvergenceRounds: 4 });
+    const ws = await harness.setupWorkspace({ label: 'verify-before-promote', concurrency: 1, maxConvergenceRounds: 4 });
     const seenOraclePayloads: string[] = [];
     let architectCalls = 0;
     let auditRound = 0;

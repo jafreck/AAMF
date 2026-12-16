@@ -1033,6 +1033,45 @@ export function renderVisualizerStyles(): string {
     .stage4-worker-card.worker-regressed,
     .stage4-worker-card.worker-failed { border-left-color: #f87171; }
     .stage4-worker-card.worker-no-edits { border-left-color: #64748b; }
+    .stage5-work-package-panel {
+      margin: 4px 0 8px;
+      padding: 12px 14px;
+      background: linear-gradient(180deg, rgba(14, 34, 62, 0.56), var(--surface));
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .stage5-work-package-card { min-height: 92px; }
+    .stage5-work-package-flow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 2px 0;
+    }
+    .stage5-flow-node {
+      padding: 5px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--surface-2);
+      color: var(--text-strong);
+      font-size: 11px;
+      font-weight: 650;
+    }
+    .stage5-flow-arrow {
+      color: #38bdf8;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .stage5-work-package-error {
+      color: #fca5a5;
+      font-size: 11px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
     .stage4-worker-top {
       display: flex;
       align-items: center;
