@@ -768,7 +768,7 @@ function attachStage5WorkPackages(
   invocations: readonly Stage4InvocationSummary[],
   activeInvocations: readonly Stage4InvocationSummary[],
 ): void {
-  const packagesByBatch = new Map<MutableRound, Map<number, Stage5WorkPackageSummary[]>>();
+  const packagesByBatch = new Map<MutableRound, Map<number, Map<string, Stage5WorkPackageSummary>>>();
   const candidates = [...invocations, ...activeInvocations];
   const invocationsById = new Map(
     candidates.flatMap((inv) => (inv.id ? [[inv.id, inv] as const] : [])),
@@ -828,9 +828,13 @@ function attachStage5WorkPackages(
     };
     const target = rounds[roundIndex]!;
     const batchAttempt = roundNumber ?? 0;
-    const byAttempt = packagesByBatch.get(target) ?? new Map<number, Stage5WorkPackageSummary[]>();
-    const workPackages = byAttempt.get(batchAttempt) ?? [];
-    workPackages.push(workPackage);
+    const byAttempt =
+      packagesByBatch.get(target) ?? new Map<number, Map<string, Stage5WorkPackageSummary>>();
+    const workPackages = byAttempt.get(batchAttempt) ?? new Map<string, Stage5WorkPackageSummary>();
+    const existing = workPackages.get(workPackageId);
+    if (!existing || existing.startedAt <= workPackage.startedAt) {
+      workPackages.set(workPackageId, workPackage);
+    }
     byAttempt.set(batchAttempt, workPackages);
     packagesByBatch.set(target, byAttempt);
   }
@@ -838,9 +842,9 @@ function attachStage5WorkPackages(
   for (const [round, byAttempt] of packagesByBatch) {
     round.workPackageBatches = [...byAttempt.entries()]
       .sort(([a], [b]) => a - b)
-      .map(([attempt, workPackages]) => ({
+      .map(([attempt, packagesById]) => ({
         attempt,
-        workPackages: workPackages.sort(
+        workPackages: [...packagesById.values()].sort(
           (a, b) => a.index - b.index || a.workPackageId.localeCompare(b.workPackageId),
         ),
       }));
@@ -2033,10 +2037,33 @@ export async function loadConvergenceProgress(
     activeInvocations,
   });
 
+  const auditShardLabelsByInvocationId = new Map(
+    stageSpans.flatMap((span) => {
+      if (span.kind !== 'stage5-audit-shard' || !span.invocationId) return [];
+      const meta = span.meta ?? {};
+      const shardId = asOptionalString(meta['shardId']);
+      if (!shardId) return [];
+      const discoveryPass = asOptionalNumber(meta['discoveryPass']);
+      const auditAttempt = asOptionalNumber(meta['attempt']);
+      const contextLabel = [
+        asOptionalString(meta['scopeLabel']),
+        shardId,
+        discoveryPass !== undefined ? `pass ${discoveryPass}` : undefined,
+        auditAttempt !== undefined ? `audit attempt ${auditAttempt}` : undefined,
+      ]
+        .filter((part): part is string => part !== undefined)
+        .join(' · ');
+      return [[span.invocationId, contextLabel] as const];
+    }),
+  );
+  const withAuditShardLabel = (inv: Stage4InvocationSummary): Stage4InvocationSummary => {
+    const contextLabel = inv.id ? auditShardLabelsByInvocationId.get(inv.id) : undefined;
+    return contextLabel ? { ...inv, contextLabel } : inv;
+  };
   const finalizationInvocations: Stage4InvocationSummary[] = [
     ...invocations.filter((inv) => inv.role !== 'resolver'),
     ...activeInvocations.filter((inv) => inv.role !== 'resolver'),
-  ];
+  ].map(withAuditShardLabel);
 
   const substeps = buildConvergenceSubsteps({
     stage,

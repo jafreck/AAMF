@@ -797,7 +797,8 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
         + `<tbody>${finInvs
           .map(
             (inv) =>
-              `<tr><td><strong>${escapeHtml(inv.role)}</strong> #${inv.attempt}</td>`
+              `<tr><td><strong>${escapeHtml(inv.role)}</strong> #${inv.attempt}`
+              + `${inv.contextLabel ? `<div class="card-meta">${escapeHtml(inv.contextLabel)}</div>` : ''}</td>`
               + `<td class="mono">${escapeHtml(inv.model ?? '—')}</td>`
               + `<td><span class="mini-badge ${inv.status === 'ok' ? 'mini-ok' : inv.status === 'running' ? 'mini-run' : inv.status === 'unsettled' ? 'mini-neutral' : 'mini-fail'}">${escapeHtml(inv.status)}</span></td>`
               + `<td class="mono">${inv.durationMs !== undefined ? escapeHtml(formatDuration(inv.durationMs)) : '—'}</td>`

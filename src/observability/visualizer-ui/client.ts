@@ -1677,7 +1677,8 @@ export function renderVisualizerClientScript(): string {
         ? '<div class="stage4-section"><div class="stage4-section-head"><span>Finalization &amp; Audit Invocations (' + finInvs.length + ')</span></div>'
           + '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Role</th><th>Model</th><th>Status</th><th>Duration</th><th>Estimated cost</th><th></th></tr></thead><tbody>'
           + finInvs.map((inv) =>
-              '<tr><td><strong>' + esc(inv.role) + '</strong> #' + inv.attempt + '</td>'
+              '<tr><td><strong>' + esc(inv.role) + '</strong> #' + inv.attempt
+              + (inv.contextLabel ? '<div class="card-meta">' + esc(inv.contextLabel) + '</div>' : '') + '</td>'
               + '<td class="mono">' + esc(inv.model || '—') + '</td>'
               + '<td><span class="mini-badge ' + statusBadgeClass(inv.status) + '">' + esc(inv.status) + '</span></td>'
               + '<td class="mono">' + esc(inv.durationMs != null ? fmtDuration(inv.durationMs) : '—') + '</td>'
