@@ -44,11 +44,20 @@ Run `npm run demo:generate -- --help` for all options (`--webp-width`, `--webp-f
 
 ## Projects Ported Using AAMF
 
-| Project | Source | Target | Highlights | Repository |
-|---------|--------|--------|------------|------------|
-| [SQLite](https://www.sqlite.org/) 3.55.0 embedded SQL database engine | C | Pure Rust (13 crates, 259 `.rs` files, ~348k LOC) | Zero external dependencies, `#![forbid(unsafe_code)]` across all 12 core/engine/storage/compiler/VM/extension crates (`unsafe` isolated to `capi`), 343 exported `sqlite3_*` C API symbols, bidirectional on-disk binary compatibility with upstream SQLite (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`), FTS3/4/5, R-tree, JSON/JSONB, session, 2,070 tests · [Architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md) | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
-| [zstd](https://github.com/facebook/zstd) 1.5.7 compression library & CLI | C (114 files) | Pure safe Rust (5 crates, 91 `.rs` files, 75.5k LOC) | Zero `unsafe` code, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
-| lz4 compression library | C | Rust | Bit-for-bit identical compressed output across block, HC, and frame modes | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+| Project | Source | Target | Repository |
+|---------|--------|--------|------------|
+| [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
+| [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Safe Rust | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
+| [lz4](https://github.com/lz4/lz4) | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+
+<details>
+<summary>Migration stats &amp; highlights</summary>
+
+- **[jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs)** *(SQLite 3.55.0, C → Rust)* — 13 crates, 259 `.rs` files (~348k LOC), zero external dependencies, `#![forbid(unsafe_code)]` across all 12 core/engine/storage/compiler/VM/extension crates (`unsafe` isolated to `capi`), 343 exported `sqlite3_*` C API symbols, bidirectional on-disk binary compatibility with upstream SQLite (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`), FTS3/4/5, R-tree, JSON/JSONB, session, 2,070 tests · [Architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md)
+- **[jafreck/zstdr](https://github.com/jafreck/zstdr)** *(zstd 1.5.7, C → Safe Rust)* — 114 C files → 5 crates, 91 `.rs` files (75.5k LOC), zero `unsafe` code, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md)
+- **[jafreck/lz4r](https://github.com/jafreck/lz4r)** *(lz4, C → Rust)* — Bit-for-bit identical compressed output across block, HC, and frame modes.
+
+</details>
 
 ---
 
