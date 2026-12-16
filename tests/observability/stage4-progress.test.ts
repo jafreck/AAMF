@@ -1597,6 +1597,117 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(html).toContain('Attempt #82');
   });
 
+  it('keeps only the latest resumed execution for each Stage 5 work package', async () => {
+    const dir = await makeTempDir('stage5-resumed-work-package');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-stage5-resumed-work-package',
+        planHash: 'r'.repeat(64),
+        activeCommit: 'a'.repeat(40),
+        status: 'running',
+        generation: 0,
+      });
+      recordVerificationPass(ledger, 0, {
+        treeOid: 'b'.repeat(40),
+        createdAt: '2026-12-14T10:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'finding-1', severity: 'critical', category: 'parity', message: 'A parity finding' }],
+      });
+      for (const [id, createdAt, status] of [
+        ['resolver-before-resume', '2026-12-14T10:01:00.000Z', 'ok'],
+        ['resolver-after-resume', '2026-12-14T12:01:00.000Z', 'ok'],
+      ] as const) {
+        ledger.recordInvocation({
+          id,
+          generation: 0,
+          stage: 5,
+          role: 'resolver',
+          taskId: 'stage5-wp-package-1-r81',
+          model: 'test-model',
+          attempt: 81,
+          inputTokens: 100,
+          cachedTokens: 0,
+          outputTokens: 50,
+          costUsd: 0.1,
+          durationMs: 30_000,
+          transportRetries: 0,
+          status,
+          createdAt,
+        });
+      }
+      const earlierSpan = ledger.startSpan({
+        generation: 0,
+        stage: 5,
+        kind: 'stage5-resolver',
+        invocationId: 'resolver-before-resume',
+        label: 'Stage 5 WP 1/1: Original package run',
+        startedAt: '2026-12-14T10:00:30.000Z',
+        meta: {
+          round: 81,
+          workPackageId: 'package-1',
+          workPackageIndex: 0,
+          totalWorkPackages: 1,
+          title: 'Original package run',
+        },
+      });
+      ledger.endSpan(earlierSpan, { status: 'ok', endedAt: '2026-12-14T10:02:00.000Z' });
+      ledger.startSpan({
+        generation: 0,
+        stage: 5,
+        kind: 'stage5-resolver',
+        invocationId: 'resolver-after-resume',
+        label: 'Stage 5 WP 1/1: Resumed package run',
+        startedAt: '2026-12-14T12:00:30.000Z',
+        meta: {
+          round: 81,
+          workPackageId: 'package-1',
+          workPackageIndex: 0,
+          totalWorkPackages: 1,
+          title: 'Resumed package run',
+        },
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const stage5 = await loadConvergenceProgress({
+      stage: 5,
+      stateDir: dir,
+      dbPath,
+      currentStage: 5,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(stage5?.rounds[0]?.workPackageBatches).toEqual([
+      {
+        attempt: 81,
+        workPackages: [
+          expect.objectContaining({
+            workPackageId: 'package-1',
+            title: 'Resumed package run',
+            status: 'running',
+            invocationId: 'resolver-after-resume',
+            resolverStatus: 'ok',
+          }),
+        ],
+      },
+    ]);
+
+    const html = await renderMigrationVisualizerHtml({
+      ...createWaitingSnapshot('stage5-resumed-work-package-ui'),
+      runId: 'run-stage5-resumed-work-package',
+      runStatus: 'running',
+      currentStage: 5,
+      stageLabel: 'Stage 5',
+      stage5: stage5!,
+    });
+    expect(html).toContain('0/1 completed');
+    expect(html).toContain('data-open-output="resolver-after-resume"');
+    expect(html).not.toContain('data-open-output="resolver-before-resume"');
+  });
+
   it('tracks multi-session Stage 4 rounds, activeElapsedMs, finalizationInvocations, and rejects dead/mismatched orphan metas', async () => {
     const dir = await makeTempDir('stage4-sessions-finalization');
     const dbPath = join(dir, 'run.db');
@@ -1662,6 +1773,16 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
           createdAt: ts,
         });
       }
+      const auditShardSpan = ledger.startSpan({
+        generation: 0,
+        stage: 5,
+        kind: 'stage5-audit-shard',
+        invocationId: 'inv-aud',
+        label: 'Cross-unit discovery shard: workspace-seam',
+        startedAt: '2026-12-14T12:17:00.000Z',
+        meta: { scopeLabel: 'verified', shardId: 'workspace-seam', discoveryPass: 1, attempt: 2 },
+      });
+      ledger.endSpan(auditShardSpan, { status: 'ok', endedAt: '2026-12-14T12:18:00.000Z' });
     } finally {
       ledger.close();
     }
@@ -1755,10 +1876,22 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       'doc-writer',
       'refactorer',
     ]);
+    expect(view!.finalizationInvocations?.find((i) => i.id === 'inv-aud')?.contextLabel).toBe(
+      'verified · workspace-seam · pass 1 · audit attempt 2',
+    );
     expect(view!.finalizationInvocations?.find((i) => i.id === 'inv-e2e')?.hasLogFile).toBe(true);
     expect(view!.substeps?.find((s) => s.key === 'e2e')?.status).toBe('done');
     expect(view!.substeps?.find((s) => s.key === 'docs')?.status).toBe('done');
     expect(view!.substeps?.find((s) => s.key === 'polish')?.status).toBe('done');
+    const auditHtml = await renderMigrationVisualizerHtml({
+      ...createWaitingSnapshot('audit-shard-context-ui'),
+      runId: 'run-s4-ses',
+      runStatus: 'running',
+      currentStage: 5,
+      stageLabel: 'Stage 5',
+      stage5: view!,
+    });
+    expect(auditHtml).toContain('workspace-seam');
 
     // Direct reconcileConvergenceSnapshots without explicit sessions exercises gap-clustering activeElapsedMs fallback
     const reconciled = await reconcileConvergenceSnapshots(

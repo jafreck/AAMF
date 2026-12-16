@@ -172,6 +172,7 @@ export interface Stage4InvocationSummary {
   readonly taskId?: string;
   readonly sessionId?: string;
   readonly role: string;
+  readonly contextLabel?: string;
   readonly attempt: number;
   readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
   readonly model?: string;
