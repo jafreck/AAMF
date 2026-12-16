@@ -60,8 +60,6 @@ See the [architecture guide](docs/architecture.md) for the pipeline and implemen
 
 </details>
 
-**Next migration:** [Apache Celeborn Worker to Rust](docs/migrations/celeborn-worker-rust.md), with production release gates for recovery, remote storage, mixed-cluster interoperability, and performance.
-
 ---
 
 ## Quick Start
