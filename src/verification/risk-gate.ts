@@ -177,6 +177,55 @@ export function computeDeterministicSampleValue(planHash: string, taskId: string
   return Number.parseInt(digest.slice(0, 8), 16) / 0x1_0000_0000;
 }
 
+export interface ProductionDiffHardRisk {
+  readonly hasWireOrAbi: boolean;
+  readonly hasConcurrencyUnsafeOrPlatform: boolean;
+  readonly productionAddedLineCount: number;
+}
+
+/**
+ * Inspect non-test, non-comment added lines in a unified diff for hard-risk
+ * signals (`wire-format-or-external-abi` and `concurrency-unsafe-or-platform`).
+ */
+export function detectProductionDiffHardRisk(
+  unifiedDiff: string,
+  languagePack?: Pick<LanguagePackMetadata, 'policyPatterns'>,
+  testFilePaths?: ReadonlySet<string>,
+): ProductionDiffHardRisk {
+  const effectiveTestPaths =
+    testFilePaths
+    ?? new Set(
+      classifyUnifiedDiff(unifiedDiff)
+        .files.filter((f) => f.isTestFile)
+        .map((f) => normalizePath(f.path)),
+    );
+  const prodAddedLines = extractProductionAddedLines(unifiedDiff, effectiveTestPaths).filter(
+    (l) => !isCommentOnlyLine(l) && !CFG_TEST_LINE_RE.test(l),
+  );
+  if (prodAddedLines.length === 0) {
+    return {
+      hasWireOrAbi: false,
+      hasConcurrencyUnsafeOrPlatform: false,
+      productionAddedLineCount: 0,
+    };
+  }
+  const hasFfiContext = prodAddedLines.some((l) => FFI_OR_EXTERN_CONTEXT_RE.test(l));
+  const hasWireOrAbi = prodAddedLines.some(
+    (l) => HARD_WIRE_OR_ABI_FORMAT_RE.test(l) || (hasFfiContext && PRIMITIVE_OR_TRANSPARENT_REPR_RE.test(l)),
+  );
+  const packFfiRegexes = (languagePack?.policyPatterns?.ffiPatterns ?? []).flatMap((raw) => {
+    try { return [new RegExp(raw)]; } catch { return []; }
+  });
+  const hasConcurrencyUnsafeOrPlatform = prodAddedLines.some(
+    (l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)),
+  );
+  return {
+    hasWireOrAbi,
+    hasConcurrencyUnsafeOrPlatform,
+    productionAddedLineCount: prodAddedLines.length,
+  };
+}
+
 /**
  * Evaluate task risk purely on the host from landed diff and task metadata.
  *
@@ -197,35 +246,30 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const testFilePaths = new Set(
     diffClass.files.filter((f) => f.isTestFile).map((f) => normalizePath(f.path)),
   );
-  const prodAddedLines = extractProductionAddedLines(input.unifiedDiff, testFilePaths)
-    .filter((l) => !isCommentOnlyLine(l) && !CFG_TEST_LINE_RE.test(l));
+  const diffHardRisk = detectProductionDiffHardRisk(
+    input.unifiedDiff,
+    input.languagePack,
+    testFilePaths,
+  );
 
   if (input.auditMode === 'every-task') reasons.push('audit-mode:every-task');
 
   // Hard trigger 1: Wire / on-disk binary format or explicit external ABI boundary path.
-  // Plain #[repr(u8|i32|transparent)] enums/newtypes trigger ONLY when paired with FFI/extern/unsafe
-  // context or an explicit public boundary path (preserving COM/FFI enum safety while avoiding
-  // blanket immediate audits on safe internal Rust enums).
-  const diffHasFfiContext = prodAddedLines.some((l) => FFI_OR_EXTERN_CONTEXT_RE.test(l));
-  const diffHasWireOrAbi = prodAddedLines.some(
-    (l) => HARD_WIRE_OR_ABI_FORMAT_RE.test(l) || (diffHasFfiContext && PRIMITIVE_OR_TRANSPARENT_REPR_RE.test(l)),
-  );
   const touchesExplicitPublicBoundary = matchesAnyPath(changedPaths, input.publicBoundaryPaths ?? []);
-  if (diffHasWireOrAbi || touchesExplicitPublicBoundary) {
+  if (diffHardRisk.hasWireOrAbi || touchesExplicitPublicBoundary) {
     hasHardTrigger = true;
     reasons.push('wire-format-or-external-abi');
     riskScore += 35;
   }
 
   // Hard trigger 2: Unsafe / FFI / concurrency / platform-specific code
-  const packFfiRegexes = (input.languagePack?.policyPatterns?.ffiPatterns ?? []).flatMap((raw) => {
-    try { return [new RegExp(raw)]; } catch { return []; }
-  });
-  const diffHasUnsafeOrPlatform = prodAddedLines.some(
-    (l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)),
+  const useTaskConcurrencyMeta = !(
+    input.preferLiveDiffForConcurrency && diffHardRisk.productionAddedLineCount > 0
   );
-  const useTaskConcurrencyMeta = !(input.preferLiveDiffForConcurrency && prodAddedLines.length > 0);
-  if ((useTaskConcurrencyMeta && input.task.touchesConcurrencyOrUnsafe) || diffHasUnsafeOrPlatform) {
+  if (
+    (useTaskConcurrencyMeta && input.task.touchesConcurrencyOrUnsafe)
+    || diffHardRisk.hasConcurrencyUnsafeOrPlatform
+  ) {
     hasHardTrigger = true;
     reasons.push('concurrency-unsafe-or-platform');
     riskScore += 35;

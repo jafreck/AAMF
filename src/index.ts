@@ -168,8 +168,11 @@ export function formatRunResult(result: RuntimeRunResult): string {
     );
   }
   if (result.stage4) {
-    lines.push(`  Assurance level: ${result.stage4.assuranceLevel}`);
-    lines.push(`  Report: ${result.stage4.reportMarkdownPath}`);
+    lines.push(`  Oracle safe point: ${result.stage4.oracleCommit.slice(0, 12)}`);
+  }
+  if (result.stage5) {
+    lines.push(`  Assurance level: ${result.stage5.assuranceLevel}`);
+    lines.push(`  Report: ${result.stage5.reportMarkdownPath}`);
   }
   return lines.join('\n');
 }
@@ -336,9 +339,9 @@ export function createCli(deps: CliDependencies = {}): Command {
 
   program
     .command('run')
-    .description('Execute a migration run through the 5-stage pipeline')
+    .description('Execute a migration run through the 6-stage pipeline')
     .requiredOption('-c, --config <path>', 'Path to migration.config.json')
-    .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|verified|final')
+    .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|oracle|verified|final')
     .option('--dry-run', 'Validate config and run $0 preflight preview only')
     .option('--visualize', 'Serve a live left-to-right task graph dashboard during the run')
     .option('--visualize-port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
@@ -383,8 +386,8 @@ export function createCli(deps: CliDependencies = {}): Command {
     .command('resume')
     .description('Resume an interrupted run or rewind cleanly to a named safe point')
     .requiredOption('-c, --config <path>', 'Path to migration.config.json')
-    .option('--from-safe-point <name>', 'Rewind to a named safe point (e.g. init|plan|skeleton|cut-N|verified)')
-    .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|verified|final')
+    .option('--from-safe-point <name>', 'Rewind to a named safe point (e.g. init|plan|skeleton|cut-N|oracle|verified)')
+    .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|oracle|verified|final')
     .option('--visualize', 'Serve a live left-to-right task graph dashboard during the run')
     .option('--visualize-port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
     .option('--log-level <level>', 'Log level (debug|info|warn|error)', 'info')
@@ -511,7 +514,7 @@ export function createCli(deps: CliDependencies = {}): Command {
             ? await loadSnapshotFromPlanFile(planPath, projectName)
             : (stateDir
                 ? await loadSnapshotFromStateDir(stateDir, projectName, {
-                    ...(spec ? { maxStage4Rounds: spec.verification.maxStage4Rounds } : {}),
+                    ...(spec ? { maxConvergenceRounds: spec.verification.maxConvergenceRounds } : {}),
                   })
                 : undefined)
               ?? createWaitingSnapshot(projectName);
@@ -532,7 +535,7 @@ export function createCli(deps: CliDependencies = {}): Command {
           ...(spec
             ? {
                 maxWorkers: spec.agents.concurrency,
-                maxStage4Rounds: spec.verification.maxStage4Rounds,
+                maxConvergenceRounds: spec.verification.maxConvergenceRounds,
               }
             : {}),
           host: opts.host,

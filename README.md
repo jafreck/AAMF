@@ -67,10 +67,11 @@ AAMF is organized around five hardened architectural pillars:
    - `MergeQueue.writerLock` wraps ONLY `<50ms` Git CAS + SQLite ledger projection (never LLM calls, builds, or tests).
    - Cross-unit `apiChangeRequest`s serialize per target upstream unit (`unitLock(U)`), verified via a language-generic Empirical Compatibility Gate (zero-LLM Fast Path upgrading dependent `UnitCertificate` dependency vectors, or single scoped Breaking Co-Evolution Path).
    - Zero-TOCTOU in-flight rebase: units finishing after an upstream unit evolved automatically rebase onto the fresh tip and re-verify before CAS publication.
-4. **Executable-First Verification Pyramid & Sharded Bounded Causal Auditing (Stages 3–4)**:
+4. **Executable-First Verification Pyramid & Sharded Bounded Causal Auditing (Stages 3–5)**:
    - Records `evidenceClass` (`differential-oracle` | `unit-oracle` | `unit-tests-only`) and three-state certification (`certified` | `provisional` | `blocked`) on every `UnitCertificate`.
    - Recalibrated task risk gate triggers task-level audits only on genuine hard-risk signals (`unsafe`/FFI, wire/binary formats, explicit external ABI boundaries, `auditMode: "every-task"`, waivers, missing test evidence, or benchmark sampling).
-   - Large units (> 5k LOC or > 6 files) audit in deterministic bounded shards with host-enforced out-of-unit finding routing, frozen Sweep 1 queue `F_0`, causal re-audit filtering (`causedByChange`), optional progressive `oracle.sliceCommands`, and Stage 4 final assurance gating on unresolved `openAuditDebt`.
+   - **Stage 4 — Functional & Oracle Convergence (`safe/oracle`)**: Converges build, strict lint, tests, policy, and configured oracle commands. Disjoint repairs run in isolated worktrees with serialized merge reconciliation. Manifest guards run before building; a verification command that changes deliverables (including a stale lockfile) cannot certify the original tree.
+   - **Stage 5 — Parity Audit & Finalization (`safe/verified` → `safe/final`)**: Auditors review assigned files and give individual verdicts on outstanding audit debt. AAMF groups blocking findings by overlapping `repairPaths`, verifies repairs before promotion, confirms each finding against the live diff, and checks affected seams again. Cold certification uses a fresh unseeded checkout. E2E tests, docs, optional polish, and final checks follow, with rollback to `safe/verified` on failure.
 5. **Priority-Inversion-Free Scheduling & Operational Hardening**:
    - Strict bottom-up critical-path-tail unit scheduler (`computeUnitPriorities`) ensures hub units are never starved.
    - Pre-build `externalDepsGuardGate` (`policy.allowExternalDependencies: false`), Rust `--offline` verification support (`verification.offlineVerify`), 3-axis monotonic timeouts (`inactivityTimeoutMs`, `progressTimeoutMs`, `totalBudgetTimeoutMs`) with process-group termination, and granular HTTP 422 classification (safety refusal neutral reframing retry vs. malformed-request fail fast).
@@ -112,7 +113,7 @@ npm install && npm run build
 npx aamf preflight -c migration.config.json [--json] [--skip-index]
 
 # 2. Run a migration (optionally stopping at a clean boundary, previewing with --dry-run, or serving the live task graph with --visualize)
-npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|verified|final] [--dry-run] [--visualize] [--visualize-port 4173] [--log-level info]
+npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|oracle|verified|final] [--dry-run] [--visualize] [--visualize-port 4173] [--log-level info]
 
 # 3. Resume an interrupted run or rewind cleanly to a named safe point
 npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>] [--visualize] [--visualize-port 4173]

@@ -19,7 +19,7 @@ import type {
 import type { GitWorkspaceRepo } from '../workspace/git-repo.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { CostBreakdown, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
-import type { ClosureReport, ObligationLedger } from '../verification/obligation-ledger.js';
+import { openAuditDebtUnits, type ClosureReport, type ObligationLedger } from '../verification/obligation-ledger.js';
 import { explainAssuranceLevel } from '../verification/oracle.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
@@ -190,38 +190,13 @@ export class ReportGenerator {
       ...(row.deferralReason !== undefined ? { deferralReason: row.deferralReason } : {}),
     }));
 
-    const auditDebtObs = obligationRecords.filter((r) => r.kind === 'audit-debt');
-    const settledDebtUnits = new Set(
-      unitCertificates
-        .filter((c) => {
-          const unitObs = auditDebtObs.filter((o) => o.unitId === c.unitId);
-          return unitObs.length > 0 && unitObs.every((o) => o.status === 'waived' || o.status === 'discharged');
-        })
-        .map((c) => c.unitId),
-    );
-    const openAuditDebtUnits = [
-      ...new Set([
-        ...unitCertificates
-          .filter(
-            (c) =>
-              c.status === 'provisional'
-              && (c.openAuditDebt?.length ?? 0) > 0
-              && !settledDebtUnits.has(c.unitId),
-          )
-          .map((c) => c.unitId),
-        ...auditDebtObs
-          .filter((r) => r.status === 'open' && r.unitId)
-          .map((r) => r.unitId!),
-      ]),
-    ].sort();
-
     const assurance = explainAssuranceLevel({
       finalTreeOid,
       gateResults,
       obligationClosure: closure,
       operatorOraclePassed: input.operatorOraclePassed,
       synthesizedOracleVerified: input.synthesizedOracleVerified,
-      openAuditDebtUnits,
+      openAuditDebtUnits: openAuditDebtUnits(unitCertificates, obligationRecords),
     });
 
     const unverifiedBuildProfiles = obligationRecords.filter(

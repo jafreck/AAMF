@@ -388,6 +388,17 @@ export interface AssuranceLevelExplanation {
   readonly reasons: readonly string[];
 }
 
+export function isPassingBehavioralOracle(
+  row: Pick<GateResult, 'passed' | 'deferred' | 'evidence'>,
+): boolean {
+  const evidence = row.evidence;
+  const commands = evidence?.['commandsRun'];
+  return row.passed && !row.deferred && evidence?.['runPassed'] !== false
+    && evidence?.['gateKind'] === 'oracle' && evidence['oracleSource'] === 'operator'
+    && evidence['mode'] === 'full' && Array.isArray(commands)
+    && (commands.includes('verify') || commands.includes('differential'));
+}
+
 export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLevelExplanation {
   const reasons: string[] = [];
   if (!input.finalTreeOid.trim()) return { level: 'unverified', reasons: ['missing finalTreeOid'] };
@@ -397,20 +408,22 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);
   const hasPassingKind = (kind: string): boolean =>
     finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === kind && !r.deferred);
-  const operatorOracleOnFinal =
-    input.operatorOraclePassed === true
-    || finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === 'oracle' && r.evidence?.['oracleSource'] !== 'synthesized');
+  const operatorOracleOnFinal = input.operatorOraclePassed !== false && finalResults.some(isPassingBehavioralOracle);
 
   const debtUnits = input.openAuditDebtUnits ?? [];
-  const debtSettled = debtUnits.length === 0 || operatorOracleOnFinal;
+  const debtSettled = debtUnits.length === 0;
 
-  // Deterministic failures on finalTreeOid always fail assurance. A contested
-  // Stage 3 semantic-audit gate on a provisional unit whose audit-debt was
-  // empirically discharged by the differential oracle or explicitly waived
-  // does not poison assurance once a passing Stage 4 semantic-audit exists.
-  const failedOnFinal = finalResults.filter((r) => {
+  // The ledger is chronological. An older pass cannot clear a newer rejection.
+  const lastPassingAudit = finalResults.findLastIndex((r) =>
+    r.passed && !r.deferred && r.evidence?.['gateKind'] === 'semantic-audit',
+  );
+  const failedOnFinal = finalResults.filter((r, index) => {
     if (r.passed) return false;
-    if (r.evidence?.['gateKind'] === 'semantic-audit' && debtSettled && hasPassingKind('semantic-audit')) {
+    if (
+      r.evidence?.['gateKind'] === 'semantic-audit'
+      && debtSettled
+      && index < lastPassingAudit
+    ) {
       return false;
     }
     return true;
@@ -420,12 +433,9 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   if (!hasPassingKind('test')) reasons.push('no passing executable test gate bound to finalTreeOid');
   if (!hasPassingKind('semantic-audit')) reasons.push('no passing semantic audit gate bound to finalTreeOid');
 
-  // Three-state unit certification gating: provisional units with open unwaived
-  // audit debt prevent Stage 4 from claiming verified/built-and-audited unless
-  // the full differential oracle passes (or the operator explicitly waived debt).
-  if (debtUnits.length > 0 && !operatorOracleOnFinal) {
+  if (!debtSettled) {
     reasons.push(
-      `${debtUnits.length} provisional unit(s) carry unwaived open audit debt without a passing differential oracle: ${debtUnits.join(', ')}`,
+      `${debtUnits.length} provisional unit(s) carry unwaived open audit debt: ${debtUnits.join(', ')}`,
     );
   }
 

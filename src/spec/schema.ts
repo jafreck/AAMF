@@ -204,7 +204,7 @@ export const AuditModeSchema = z.enum(['risk-gated', 'every-task']);
 export type AuditMode = z.infer<typeof AuditModeSchema>;
 
 const DEFAULT_MAX_FINAL_RETRIES = 3;
-const DEFAULT_MAX_STAGE4_ROUNDS = 15;
+const DEFAULT_MAX_CONVERGENCE_ROUNDS = 15;
 
 export const VerificationSpecSchema = z.object({
   auditMode: AuditModeSchema.default('risk-gated'),
@@ -214,15 +214,10 @@ export const VerificationSpecSchema = z.object({
   /** Maximum focused resolver rounds on the frozen unit audit finding queue F_0. */
   maxAuditRounds: z.number().int().min(1).max(10).default(2),
   maxFinalRetries: z.number().int().min(0).max(20).optional(),
-  /** Maximum iterative full-workspace convergence rounds in Stage 4 (defaults to `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set, otherwise 15). */
-  maxStage4Rounds: z.number().int().min(1).max(50).optional(),
+  /** Maximum iterative full-workspace convergence rounds shared by Stage 4 and Stage 5 (defaults to `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set, otherwise 15). */
+  maxConvergenceRounds: z.number().int().min(1).max(50).optional(),
   /** Maximum concurrent resolvers in a Stage 4 parallel convergence wave (1 disables parallel waves). */
   stage4ParallelWidth: z.number().int().min(1).max(8).default(3),
-  /**
-   * Number of Stage 4 cross-unit audit sweeps per shard before switching to
-   * strict frozen causal filtering (defaults to 1 for < 10 units, 2 for >= 10 units).
-   */
-  stage4AuditFreezeAfterSweeps: z.number().int().min(1).max(5).optional(),
   /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
   maxApiEvolutionsPerUnit: z.number().int().min(1).max(100).optional(),
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
@@ -231,9 +226,9 @@ export const VerificationSpecSchema = z.object({
 }).strict().transform((v) => ({
   ...v,
   maxFinalRetries: v.maxFinalRetries ?? DEFAULT_MAX_FINAL_RETRIES,
-  maxStage4Rounds:
-    v.maxStage4Rounds
-    ?? (v.maxFinalRetries !== undefined ? 1 + v.maxFinalRetries : DEFAULT_MAX_STAGE4_ROUNDS),
+  maxConvergenceRounds:
+    v.maxConvergenceRounds
+    ?? (v.maxFinalRetries !== undefined ? 1 + v.maxFinalRetries : DEFAULT_MAX_CONVERGENCE_ROUNDS),
 }));
 
 export type VerificationSpec = z.infer<typeof VerificationSpecSchema>;

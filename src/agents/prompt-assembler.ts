@@ -506,7 +506,10 @@ export class PromptAssembler {
     if (guidance) parts.push(guidance);
 
     const text = parts.join('\n\n');
-    const entry: CachedLayer = Object.freeze({ text, sha256: sha256Hex(text) });
+    const entry: CachedLayer = Object.freeze({
+      text,
+      sha256: sha256Hex(text),
+    });
     this.layer1Cache.set(role, entry);
     return entry;
   }

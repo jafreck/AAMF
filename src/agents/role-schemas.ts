@@ -96,12 +96,21 @@ export const AuditorCoverageSchema = z.object({
 
 export type AuditorCoverage = z.infer<typeof AuditorCoverageSchema>;
 
+export const AuditorFindingVerdictSchema = z.object({
+  findingId: z.string().min(1),
+  status: z.enum(['confirmed-fixed', 'incomplete', 'invalid']),
+  evidence: z.string().min(1),
+}).strict();
+
+export type AuditorFindingVerdict = z.infer<typeof AuditorFindingVerdictSchema>;
+
 const AuditorBaseObjectSchema = z.object({
   ...BaseRoleOutputFields,
   outputFiles: z.array(z.string().min(1)).max(0).default([]),
   passed: z.boolean(),
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
+  verdicts: z.array(AuditorFindingVerdictSchema).optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
@@ -126,6 +135,29 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
       path: ['passed'],
       message: 'Auditor cannot pass when critical or major findings are present',
     });
+  }
+  if (
+    data.passed
+    && data.verdicts?.some((v) => v.status === 'incomplete')
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['passed'],
+      message: 'Auditor cannot pass when any verdict has status "incomplete"',
+    });
+  }
+  for (let i = 0; i < data.findings.length; i++) {
+    const finding = data.findings[i]!;
+    if (
+      (finding.severity === 'critical' || finding.severity === 'major')
+      && (!finding.repairPaths || finding.repairPaths.length === 0)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['findings', i, 'repairPaths'],
+        message: `Auditor ${finding.severity} finding "${finding.id}" must include a non-empty repairPaths array pointing to the root-cause file(s) requiring edits`,
+      });
+    }
   }
 });
 
@@ -250,8 +282,7 @@ export function renderSchemaSummary(role: AgentRole): string {
     return cached;
   }
 
-  const schema = ROLE_OUTPUT_SCHEMAS[role];
-  const rawJsonSchema = z.toJSONSchema(schema, {
+  const rawJsonSchema = z.toJSONSchema(ROLE_OUTPUT_SCHEMAS[role], {
     io: 'input',
     unrepresentable: 'any',
   });
@@ -265,7 +296,6 @@ export function renderSchemaSummary(role: AgentRole): string {
     JSON.stringify(canonical),
     '```',
   ].join('\n');
-
   schemaSummaryCache.set(role, rendered);
   return rendered;
 }
@@ -337,8 +367,7 @@ export function parseRoleOutput<R extends AgentRole>(
     return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
   }
 
-  const schema = ROLE_OUTPUT_SCHEMAS[role];
-  const validated = schema.safeParse(extracted.parsed);
+  const validated = ROLE_OUTPUT_SCHEMAS[role].safeParse(extracted.parsed);
   if (!validated.success) {
     const issues = validated.error.issues
       .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)

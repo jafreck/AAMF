@@ -90,7 +90,8 @@ const DEFAULT_STAGES: readonly { readonly stage: number; readonly shortLabel: st
     { stage: 1, shortLabel: 'Stage 1', title: 'Architect' },
     { stage: 2, shortLabel: 'Stage 2', title: 'Scaffold & Freeze' },
     { stage: 3, shortLabel: 'Stage 3', title: 'Unit Build & Certify' },
-    { stage: 4, shortLabel: 'Stage 4', title: 'Finalize & Certify' },
+    { stage: 4, shortLabel: 'Stage 4', title: 'Functional & Oracle' },
+    { stage: 5, shortLabel: 'Stage 5', title: 'Parity Audit & Finalize' },
   ]);
 
 /**
@@ -538,7 +539,7 @@ export function formatStage4StepperRoundLabel(
 
   const sessionKeys = new Set<string | number>();
   for (const r of s4.rounds ?? []) {
-    if (r.scopeId && r.scopeId !== 'verified') continue;
+    if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
     if (r.sessionId) sessionKeys.add(r.sessionId);
     else if (r.sessionIndex !== undefined) sessionKeys.add(r.sessionIndex);
   }
@@ -573,7 +574,7 @@ export function formatStage4RoundPillLabel(
 
   const sessionKeys = new Set<string | number>();
   for (const r of s4.rounds ?? []) {
-    if (r.scopeId && r.scopeId !== 'verified') continue;
+    if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
     if (r.sessionId) sessionKeys.add(r.sessionId);
     else if (r.sessionIndex !== undefined) sessionKeys.add(r.sessionIndex);
   }
@@ -600,7 +601,12 @@ export function formatStage4RoundPillLabel(
   return `Round ${currentRound} / ${maxRounds}`;
 }
 
-function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
+function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 4): string {
+  const stageTitle =
+    stageNum === 5
+      ? 'Stage 5: Cross-Unit Parity Audit &amp; Finalization'
+      : 'Stage 4: Functional &amp; Oracle Convergence';
+  const stageShortName = stageNum === 5 ? 'Stage 5' : 'Stage 4';
   const statusMeta = getStage4StatusPresentation(s4.status, s4.currentRound);
   const roundLabel = formatStage4RoundPillLabel(s4);
 
@@ -779,12 +785,12 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView): string {
   return (
     '<div class="stage4-head">'
     + '<div class="stage4-head-left">'
-    + '<span class="stage4-title">Stage 4: Finalize &amp; Certify</span>'
+    + `<span class="stage4-title">${stageTitle}</span>`
     + `<span class="pill ${statusMeta.cls}" id="stage4-status-pill">${statusMeta.live ? '<span class="live-dot"></span>' : ''}${escapeHtml(statusMeta.label)}</span>`
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(roundLabel)}</span>`
     + '</div>'
     + '<div class="stage4-head-right">'
-    + `<span class="stage4-meta-text" id="stage4-meta-text">Stage 4 estimate: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
+    + `<span class="stage4-meta-text" id="stage4-meta-text">${stageShortName} estimate: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
     + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
     + '</div>'
     + '</div>'
@@ -838,10 +844,10 @@ function renderStagesStrip(snapshot: ProgressSnapshot, runStatus: RunProcessStat
     }
 
     let sub = 'pending';
-    if (def.stage === 4 && snapshot.stage4) {
-      const s4 = snapshot.stage4;
-      const rLbl = formatStage4StepperRoundLabel(s4);
-      sub = `${rLbl} · ${formatCompactDuration(s4.activeElapsedMs ?? s4.elapsedMs)} · ${formatCostUsd(s4.totalCostUsd)}`;
+    const convView = def.stage === 4 ? snapshot.stage4 : def.stage === 5 ? snapshot.stage5 : undefined;
+    if (convView) {
+      const rLbl = formatStage4StepperRoundLabel(convView);
+      sub = `${rLbl} · ${formatCompactDuration(convView.activeElapsedMs ?? convView.elapsedMs)} · ${formatCostUsd(convView.totalCostUsd)}`;
     } else if (projected && (projected.activeDurationMs > 0 || projected.costUsd > 0)) {
       const parts: string[] = [];
       if (projected.activeDurationMs > 0) parts.push(formatCompactDuration(projected.activeDurationMs));
@@ -951,19 +957,25 @@ export function renderVisualizerPayloadHtml(
           taskLayout.lifecycleCount,
         );
 
-  const showStage4Initial = snapshot.currentStage >= 4 || snapshot.stage4 !== undefined;
-  const initialStage4View: Stage4ProgressView = snapshot.stage4 ?? {
-    status: runStatus === 'completed' ? 'passed' : runStatus === 'failed' ? 'failed' : 'verifying',
-    currentRound: 0,
-    totalCostUsd: 0,
-    totalDurationMs: 0,
-    elapsedMs: 0,
-    latestGates: [],
-    rounds: [],
-    activeInvocations: [],
-    openObligations: { total: 0, byUnit: [], byKind: {} },
-  };
-  const stage4ContentHtml = showStage4Initial ? renderStage4PanelContentHtml(initialStage4View) : '';
+  const initialConvStage: 4 | 5 =
+    snapshot.currentStage >= 5 || snapshot.stage5 !== undefined ? 5 : 4;
+  const showStage4Initial =
+    snapshot.currentStage >= 4 || snapshot.stage4 !== undefined || snapshot.stage5 !== undefined;
+  const initialStage4View: Stage4ProgressView =
+    (initialConvStage === 5 ? snapshot.stage5 : snapshot.stage4) ?? {
+      status: runStatus === 'completed' ? 'passed' : runStatus === 'failed' ? 'failed' : 'verifying',
+      currentRound: 0,
+      totalCostUsd: 0,
+      totalDurationMs: 0,
+      elapsedMs: 0,
+      latestGates: [],
+      rounds: [],
+      activeInvocations: [],
+      openObligations: { total: 0, byUnit: [], byKind: {} },
+    };
+  const stage4ContentHtml = showStage4Initial
+    ? renderStage4PanelContentHtml(initialStage4View, initialConvStage)
+    : '';
 
   const unitOptions = snapshot.units
     .map((u) => `<option value="${escapeHtml(u.unitId)}">${escapeHtml(u.name)} (${escapeHtml(u.unitId)})</option>`)
@@ -1106,7 +1118,7 @@ export function renderVisualizerPayloadHtml(
             </div>
           </div>
 
-          <section class="stage4-panel${showStage4Initial ? ' visible' : ''}" id="stage4-panel" aria-label="Stage 4 finalization and convergence">
+          <section class="stage4-panel${showStage4Initial ? ' visible' : ''}" id="stage4-panel" aria-label="Stage 4 &amp; Stage 5 convergence and finalization">
             ${stage4ContentHtml}
           </section>
         </section>

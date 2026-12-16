@@ -428,7 +428,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
 
     expect(res.status).toBe('completed');
     expect(res.stage2?.plan.tasks.length).toBeGreaterThan(0);
-    expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(firstVerifiedUnitMs).toBeGreaterThanOrEqual(0);
     expect(firstVerifiedUnitMs).toBeLessThanOrEqual(totalWallMs + 50);
 
@@ -438,7 +438,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(implObs[0]!.layer1Sha256).toBe(implObs[1]!.layer1Sha256);
     expect(implObs[0]!.layer2Sha256).toBe(implObs[1]!.layer2Sha256);
 
-    const report = res.stage4!.report;
+    const report = res.stage5!.report;
     expect(report.cost.costUsd).toBeGreaterThan(0);
     expect(report.cost.cacheHitRate).toBeGreaterThan(0.5);
     expect(report.execution.mergeQueueWaitMs).toBeGreaterThanOrEqual(0);
@@ -671,6 +671,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
                       category: 'unsafe-semantic-defect',
                       message: `Detected SEEDED_DEFECT:HIGH in ${rel}`,
                       filePath: rel,
+                      repairPaths: [rel],
                     },
                   ],
                 },
@@ -694,6 +695,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
                       category: 'semantic-parity-defect',
                       message: `Detected SEEDED_DEFECT:LOW in ${rel}`,
                       filePath: rel,
+                      repairPaths: [rel],
                     },
                   ],
                 },
@@ -779,7 +781,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       const res = await runtime.run();
       const totalWallMs = Date.now() - runStartMs;
       expect(res.status).toBe('completed');
-      expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+      expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
 
       // Inspect parallel-width.json persisted in Stage 2
       const widthJson = JSON.parse(
@@ -793,7 +795,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         stateDir,
         runId: `bench-zstd-${auditMode}`,
       });
-      const finalEntries = await gitRepo.readTreeEntries(res.stage4!.finalTree);
+      const finalEntries = await gitRepo.readTreeEntries(res.stage5!.finalTree);
       const escapedDefects: string[] = [];
       for (const [relPath, entry] of finalEntries) {
         const blob = await gitRepo.readBlob(entry.oid);
@@ -825,7 +827,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         taskIdsByUnit[unit.id] = unitObs.map((o) => o.taskId!).sort();
       }
 
-      const report = res.stage4!.report;
+      const report = res.stage5!.report;
       return {
         mode: auditMode,
         planHash: res.stage2!.plan.planHash,

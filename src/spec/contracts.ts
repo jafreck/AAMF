@@ -191,6 +191,8 @@ export const GateFindingSchema = z.object({
   line: z.number().int().positive().optional(),
   /** Optional repo-relative file/directory paths expected to require edits when distinct from the `filePath` evidence location. */
   repairPaths: z.array(z.string().min(1)).optional(),
+  /** Optional upstream source reference (`path`, `path::symbol`, or `path:start-end`) grounding parity findings. */
+  sourceRef: z.string().min(1).optional(),
   suggestedFix: z.string().optional(),
   /** Concrete causal link (changed file/symbol in resolver diff) required for new findings on re-audit. */
   causedByChange: z.string().min(1).optional(),
@@ -222,6 +224,64 @@ export const Stage4PendingSerialHandoffSchema = z.object({
 
 export type Stage4PendingSerialHandoff = z.infer<typeof Stage4PendingSerialHandoffSchema>;
 
+export const RemediationFindingAttemptOutcomeSchema = z.enum([
+  'promoted',
+  'gate-failed',
+  'no-edits',
+  'agent-failed',
+]);
+
+export type RemediationFindingAttemptOutcome = z.infer<typeof RemediationFindingAttemptOutcomeSchema>;
+
+export const RemediationFindingAttemptSchema = z.object({
+  round: z.number().int().positive(),
+  workPackageId: z.string().min(1),
+  outcome: RemediationFindingAttemptOutcomeSchema,
+  summary: z.string(),
+  modifiedFiles: z.array(z.string().min(1)),
+  failureReason: z.string().min(1).optional(),
+}).strict();
+
+export type RemediationFindingAttempt = z.infer<typeof RemediationFindingAttemptSchema>;
+
+export const RemediationPackageStatusSchema = z.enum([
+  'pending',
+  'promoted',
+  'failed',
+]);
+
+export type RemediationPackageStatus = z.infer<typeof RemediationPackageStatusSchema>;
+
+export const RemediationPackageSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  findingIds: z.array(z.string().min(1)).min(1),
+  targetUnits: z.array(z.string().min(1)),
+  affectedPaths: z.array(z.string().min(1)),
+  designBrief: z.string().min(1),
+  antiPatterns: z.array(z.string().min(1)),
+  verificationHint: z.string(),
+  status: RemediationPackageStatusSchema,
+  commitOid: z.string().min(1).optional(),
+  modifiedFiles: z.array(z.string().min(1)).optional(),
+  failureReason: z.string().min(1).optional(),
+}).strict();
+
+export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
+
+export const RemediationBatchSchema = z.object({
+  batchId: z.string().min(1),
+  sourceRound: z.number().int().positive(),
+  preBatchCommit: z.string().min(1),
+  preBatchTree: z.string().min(1),
+  lastPromotedCommit: z.string().min(1),
+  lastPromotedTree: z.string().min(1),
+  packages: z.array(RemediationPackageSchema),
+  findings: z.array(GateFindingSchema).optional(),
+}).strict();
+
+export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
+
 export const GateTierSchema = z.union([
   z.literal(0),
   z.literal(1),
@@ -250,6 +310,92 @@ export interface VerificationGate<TInput = unknown> {
   readonly tier: GateTier;
   run(input: TInput): Promise<GateResult>;
 }
+
+export const ConvergenceFailureSignatureSchema = z.object({
+  failedGateCount: z.number().int().nonnegative(),
+  totalUniqueFindings: z.number().int().nonnegative(),
+  signature: z.string().min(1),
+}).strict();
+
+export type ConvergenceFailureSignature = z.infer<typeof ConvergenceFailureSignatureSchema>;
+
+/** Explicit serializable Cadre checkpoint state for Stage 4 (`aamf-migration/stage4`). */
+export const Stage4FlowStateSchema = z.object({
+  findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)).default({}),
+  activeBatch: RemediationBatchSchema.optional(),
+  consecutiveZeroEditRounds: z.number().int().nonnegative().default(0),
+  consecutiveSameFailureWithEdits: z.number().int().nonnegative().default(0),
+  previousFailureSig: ConvergenceFailureSignatureSchema.optional(),
+  lastVerifiedTree: z.string().min(1).optional(),
+  lastColdCertifiedTree: z.string().min(1).optional(),
+  forceSerialNextRound: z.boolean().default(false),
+  previousStallReminder: z.string().optional(),
+  operatorOraclePassed: z.boolean().default(false),
+  synthesizedOracleVerified: z.boolean().default(false),
+  converged: z.boolean().default(false),
+}).strict();
+
+export type Stage4FlowState = z.infer<typeof Stage4FlowStateSchema>;
+
+export const Stage5AuditShardSnapshotSchema = z.object({
+  shardId: z.string().min(1),
+  assignedFiles: z.array(z.string()).optional(),
+  discoveryPassesRun: z.number().int().nonnegative().default(0),
+  lastAuditedTree: z.string().min(1).optional(),
+  lastPassed: z.boolean(),
+  pendingConfirmation: z.boolean().optional(),
+  debtEvidence: z.record(z.string(), z.string().min(1)).optional(),
+  lastCheckedFiles: z.array(z.string()),
+  lastCheckedSymbols: z.array(z.string()),
+}).strict();
+
+export type Stage5AuditShardSnapshot = z.infer<typeof Stage5AuditShardSnapshotSchema>;
+
+/** Finding closed as invalid during Stage 5 confirmation, carried to Pass 2 discovery to prevent re-raising. */
+export const Stage5InvalidFindingSchema = z.object({
+  findingId: z.string().min(1),
+  evidence: z.string().min(1),
+}).strict();
+
+export type Stage5InvalidFinding = z.infer<typeof Stage5InvalidFindingSchema>;
+
+/** Lightweight resolver bailout rationale forwarded to Stage 5 diff-anchored confirmation. */
+export const Stage5ResolverFeedbackSchema = z.object({
+  findingIds: z.array(z.string().min(1)).min(1),
+  summary: z.string().min(1),
+  round: z.number().int().positive(),
+}).strict();
+
+export type Stage5ResolverFeedback = z.infer<typeof Stage5ResolverFeedbackSchema>;
+
+/** Explicit serializable Cadre checkpoint state for Stage 5 (`aamf-migration/stage5/<scope>`). */
+export const Stage5FlowStateSchema = z.object({
+  checkpointTree: z.string().min(1).optional(),
+  auditShards: z.array(Stage5AuditShardSnapshotSchema).default([]),
+  openFindings: z.array(GateFindingSchema).default([]),
+  invalidFindings: z.array(Stage5InvalidFindingSchema).default([]),
+  discoveryPass: z.number().int().nonnegative().default(0),
+  discoveryDone: z.boolean().default(false),
+  pass1StartTree: z.string().min(1).optional(),
+  pass1PromotedEdits: z.boolean().default(false),
+  preRoundTree: z.string().min(1).optional(),
+  needsConfirmation: z.boolean().default(false),
+  confirmationCheckedFiles: z.array(z.string()).default([]),
+  confirmationCheckedSymbols: z.array(z.string()).default([]),
+  findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)).default({}),
+  activeBatch: RemediationBatchSchema.optional(),
+  resolverFeedback: z.array(Stage5ResolverFeedbackSchema).default([]),
+  lastAuditedTree: z.string().min(1).optional(),
+  lastAuditResult: GateResultSchema.optional(),
+  consecutiveZeroBurndownRounds: z.number().int().nonnegative().default(0),
+  previousOpenBlockingCount: z.number().int().nonnegative().optional(),
+  previousOpenCriticalCount: z.number().int().nonnegative().optional(),
+  operatorOraclePassed: z.boolean().default(false),
+  synthesizedOracleVerified: z.boolean().default(false),
+  converged: z.boolean().default(false),
+}).strict();
+
+export type Stage5FlowState = z.infer<typeof Stage5FlowStateSchema>;
 
 // ─── Certificates, Safe Points & Promotion Receipts ──────────────────────────
 

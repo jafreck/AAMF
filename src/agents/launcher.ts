@@ -31,7 +31,10 @@ import { createCostEstimatorFromSpec, type CostEstimator } from '../budget/cost-
 import { fileExists, readJson, writeJson } from '../util/fs.js';
 import { isPidAlive } from '../workspace/run-lock.js';
 import { getRoleDefinition } from './roles.js';
-import { parseRoleOutput, type RoleOutputMap } from './role-schemas.js';
+import {
+  parseRoleOutput,
+  type RoleOutputMap,
+} from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
 import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
@@ -788,8 +791,14 @@ export class AgentLauncher {
         };
       }
 
-      if (roleParsed.data.status === 'failed') {
-        const error = roleParsed.data.summary;
+      if (
+        isPlainRecord(roleParsed.data)
+        && roleParsed.data['status'] === 'failed'
+      ) {
+        const rawSummary = roleParsed.data['summary'];
+        const error = typeof rawSummary === 'string' && rawSummary.length > 0
+          ? rawSummary
+          : 'Agent reported status="failed"';
         const invocation = await emitRecord('failed', error);
         return {
           ok: false,

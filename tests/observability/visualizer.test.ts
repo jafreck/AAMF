@@ -476,7 +476,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       ledger2.close();
     }
     const finalLedgerSnap = await loadSnapshotFromStateDir(ledgerDir, 'ledger-proj');
-    expect(finalLedgerSnap!.currentStage).toBe(4);
+    expect(finalLedgerSnap!.currentStage).toBe(5);
     expect(finalLedgerSnap!.unitsProvisional).toBe(1);
     expect(finalLedgerSnap!.tasksFailed).toBe(1);
     expect(finalLedgerSnap!.units.find((u) => u.unitId === 'app')?.status).toBe('failed');

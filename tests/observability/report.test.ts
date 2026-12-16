@@ -116,7 +116,7 @@ function seedLedgerWithGates(
       treeOid,
       passed: true,
       findings: [],
-      evidence: { gateKind: 'oracle', oracleSource: 'operator' },
+      evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['verify'] },
     });
   }
 
@@ -453,6 +453,14 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(res5.report.assuranceLevel).toBe('unverified');
       expect(res5.report.execution.provisionalUnits).toBe(1);
       expect(res5.markdown).toContain('`sql-compiler` | provisional | v2 | `unit-oracle` | 1');
+      ob5.remove('audit-debt:sql-compiler:f-debt');
+      const retired = 'audit-debt:sql-compiler:task:old:retired';
+      ob5.seed([{ id: retired, kind: 'audit-debt', subject: 'retired task', unitId: 'sql-compiler' }]);
+      ob5.discharge(retired, treeOid, 'superseded by unit gate');
+      const missing = await generator.generate({
+        projectName: 'demo', ledger: ledger5, obligationLedger: ob5, finalTreeOid: treeOid,
+      });
+      expect(missing.report.assuranceLevel).toBe('unverified');
     } finally {
       ledger5.close();
     }
@@ -897,7 +905,7 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
           createdAt: '2026-12-08T00:04:00.000Z',
         });
         standalone.hydrateFromLedger(earlyLedger);
-        expect(standalone.getSnapshot().currentStage).toBe(4);
+        expect(standalone.getSnapshot().currentStage).toBe(5);
       } finally {
         earlyLedger.close();
       }

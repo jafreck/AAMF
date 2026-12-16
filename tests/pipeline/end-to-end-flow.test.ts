@@ -503,7 +503,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(res.stage2?.plan.units.length).toBe(2);
     expect(res.stage3?.certifiedUnits.map((c) => c.unitId).sort()).toEqual(['u1', 'u2']);
     expect(res.stage3?.safeCuts).toEqual(['cut-1', 'cut-2']);
-    expect(res.stage4?.assuranceLevel).toBe('differentially-verified');
+    expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
 
     // Verify safe/cut-1 contains u1's alpha.rs and ZERO uncertified bytes from u2's beta.rs!
     const safePoints = (await runtime.inspect('safe-points')) as SafePointRecord[];
@@ -538,8 +538,8 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(cost.cachedTokens).toBeGreaterThan(0);
     expect(await runtime.inspect('failures')).toBeDefined();
 
-    // Verify Stage 4 report artifacts were written
-    const reportMd = await readFile(res.stage4!.reportMarkdownPath, 'utf-8');
+    // Verify Stage 5 report artifacts were written
+    const reportMd = await readFile(res.stage5!.reportMarkdownPath, 'utf-8');
     expect(reportMd).toContain('`differentially-verified`');
 
     // Verify unified SQLite telemetry: sessions, spans across stages 0..4, gate duration/session,
@@ -575,9 +575,10 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         'unit-audit-shard',
         'stage4-round',
         'stage4-verify',
-        'stage4-audit',
-        'stage4-e2e',
-        'stage4-docs',
+        'stage5-round',
+        'stage5-audit',
+        'stage5-e2e',
+        'stage5-docs',
       ]) {
         expect(spanKinds.has(expectedKind)).toBe(true);
       }
@@ -763,7 +764,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     // 3. Resume to completion
     const rFinal = await runtime.resume();
-    expect(rFinal.stage4?.assuranceLevel).toBe('built-and-audited');
+    expect(rFinal.stage5?.assuranceLevel).toBe('built-and-audited');
     expect(implementerCalls).toBe(1);
 
     const costBefore = (await runtime.inspect('cost')) as CostSummary;

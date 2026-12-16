@@ -281,7 +281,8 @@ const STAGE_TITLES: Readonly<Record<number, string>> = Object.freeze({
   1: 'Stage 1: Architect & Propose',
   2: 'Stage 2: Scaffold & Freeze DAG',
   3: 'Stage 3: Unit-Scoped DAG Build & Certification',
-  4: 'Stage 4: Finalize & Certify',
+  4: 'Stage 4: Functional & Oracle Convergence',
+  5: 'Stage 5: Cross-Unit Parity Audit & Finalization',
 });
 
 interface CachedDirListing {
@@ -1565,7 +1566,7 @@ async function loadStageArtifacts(stateDir: string, stage: number): Promise<read
               { name: 'frozen-plan.json', relPath: join('plan', 'frozen-plan.json') },
               { name: 'parallel-width.json', relPath: join('plan', 'parallel-width.json') },
             ]
-          : stage === 4
+          : stage === 5
             ? [
                 { name: 'report.json', relPath: join('reports', 'report.json') },
                 { name: 'report.md', relPath: join('reports', 'report.md') },
@@ -1619,11 +1620,17 @@ async function loadStageArtifacts(stateDir: string, stage: number): Promise<read
 }
 
 function gateBelongsToStage(gate: GateResultRow, stage: number): boolean {
+  if (stage === 5) {
+    return (
+      gate.id.startsWith('stage5:')
+      || (gate.scopeKind === 'stage' && (gate.scopeId === 'verified' || gate.scopeId === 'final' || gate.scopeId.startsWith('final-')))
+    );
+  }
   if (stage === 4) {
     return (
       gate.id.startsWith('stage4:')
-      || gate.scopeKind === 'workspace'
-      || (gate.scopeKind === 'stage' && !['stage0', 'stage1', 'stage2', 'stage3'].includes(gate.scopeId))
+      || (gate.scopeKind === 'workspace' && !gate.id.startsWith('stage5:'))
+      || (gate.scopeKind === 'stage' && gate.scopeId === 'oracle' && !gate.id.startsWith('stage5:'))
     );
   }
   if (stage === 3) {

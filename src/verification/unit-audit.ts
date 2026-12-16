@@ -182,34 +182,6 @@ function linkContainsSymbol(link: string, symbol: string): boolean {
   return new RegExp(`(?:^|[^A-Za-z0-9_])${escaped}(?:$|[^A-Za-z0-9_])`).test(link);
 }
 
-/**
- * Strict diff-hunk proof for `strict-frozen` re-audits: requires `causedByChange`
- * to match a symbol actually modified in `diffInfo.changedSymbols`, OR for the
- * finding's `filePath` and `line` to fall within tolerance of a modified hunk in
- * `diffInfo.changedLinesByFile` (rejecting bare file-level or unverified symbol
- * qualifiers on large modified files).
- */
-export function hasStrictDiffHunkProof(
-  finding: Pick<GateFinding, 'filePath' | 'line' | 'causedByChange'>,
-  diffInfo: ChangedDiffInfo,
-): boolean {
-  const link = finding.causedByChange?.trim();
-  if (!link) return false;
-
-  for (const sym of diffInfo.changedSymbols) {
-    if (linkContainsSymbol(link, sym)) return true;
-  }
-
-  if (finding.filePath !== undefined && finding.line !== undefined) {
-    const ranges = diffInfo.changedLinesByFile.get(normalizePath(finding.filePath));
-    if (ranges && ranges.length > 0 && lineNearChangedHunk(finding.line, ranges)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
 function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
   const nf = normalizePath(filePath);
   const nu = normalizePath(unitTargetPath);

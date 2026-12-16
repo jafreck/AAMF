@@ -99,6 +99,7 @@ import {
   type Stage2Output,
   type Stage3Output,
   type Stage4Output,
+  type Stage5Output,
   type StopBoundary,
 } from './types.js';
 
@@ -178,6 +179,7 @@ export interface RuntimeRunResult {
   readonly stage2?: Stage2Output;
   readonly stage3?: Stage3Output;
   readonly stage4?: Stage4Output;
+  readonly stage5?: Stage5Output;
 }
 
 export interface RequiresRewindResult {
@@ -244,10 +246,16 @@ function stageIndexForSafePoint(name: string): number {
   if (name === 'init') return 0;
   if (name === 'plan') return 1;
   if (name === 'skeleton') return 2;
-  if (name.startsWith('cut-')) return 2;
-  if (name === 'verified') return 3;
-  if (name === 'final') return 4;
+  if (name.startsWith('cut-')) return 3;
+  if (name === 'oracle') return 4;
+  if (name === 'verified') return 4;
+  if (name === 'final') return 5;
   return 2;
+}
+
+function completedStageIndexForSafePoint(name: string): number {
+  if (name.startsWith('cut-')) return 2;
+  return stageIndexForSafePoint(name);
 }
 
 function parseStageNumber(stage: string): number {
@@ -401,6 +409,7 @@ export class AamfRuntime {
         stage2: resources.ctx.stage2,
         stage3: resources.ctx.stage3,
         stage4: resources.ctx.stage4,
+        stage5: resources.ctx.stage5,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -447,6 +456,7 @@ export class AamfRuntime {
       until: opts.until,
       signal: opts.signal,
       sessionId,
+      ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
     });
 
     let visualizer: MigrationVisualizerServer | undefined;
@@ -463,13 +473,14 @@ export class AamfRuntime {
         await resources.worktreePool.cleanupOrphans();
 
         // Seed top-level flow snapshot so stages strictly BEFORE the safe point are skipped
-        const completedUpTo = stageIndexForSafePoint(opts.fromSafePoint);
+        const completedUpTo = completedStageIndexForSafePoint(opts.fromSafePoint);
         const stageOrder = [
           STAGE_NODE_IDS.stage0,
           STAGE_NODE_IDS.stage1,
           STAGE_NODE_IDS.stage2,
           STAGE_NODE_IDS.stage3,
           STAGE_NODE_IDS.stage4,
+          STAGE_NODE_IDS.stage5,
         ];
         const completedIds = stageOrder
           .slice(0, completedUpTo + 1)
@@ -508,8 +519,8 @@ export class AamfRuntime {
       resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
       resources.ctx.progress.setRunStatus('running');
 
-      // If previous run stopped early at --until unit:<id> or --until verified,
-      // allow Stage 3 / Stage 4 to continue completing remaining units / finalization.
+      // If previous run stopped early at --until unit:<id>, --until oracle, or --until verified,
+      // allow Stage 3 / Stage 4 / Stage 5 to continue completing remaining stages.
       if (!opts.fromSafePoint) {
         const existingSnap = resources.ledger.getFlowSnapshot(this.recipe.id);
         if (existingSnap && existingSnap.snapshot && typeof existingSnap.snapshot === 'object') {
@@ -519,13 +530,26 @@ export class AamfRuntime {
             resources.ctx.frozenPlan !== undefined
             && resources.ctx.frozenPlan.units.every((u) => resources.ledger.getUnit(u.id)?.cert !== undefined);
           if (!allUnitsCertified) {
-            updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage3}`));
+            updatedIds = updatedIds.filter(
+              (id) =>
+                !id.endsWith(`/${STAGE_NODE_IDS.stage3}`)
+                && !id.endsWith(`/${STAGE_NODE_IDS.stage4}`)
+                && !id.endsWith(`/${STAGE_NODE_IDS.stage5}`),
+            );
+          }
+          const currentGen = resources.ctx.getGeneration();
+          const oracleSp = resources.ledger.getSafePoint('oracle');
+          if (oracleSp === undefined) {
+            updatedIds = updatedIds.filter(
+              (id) =>
+                !id.endsWith(`/${STAGE_NODE_IDS.stage4}`)
+                && !id.endsWith(`/${STAGE_NODE_IDS.stage5}`),
+            );
           }
           const finalSp = resources.ledger.getSafePoint('final');
-          const hasActiveFinal =
-            finalSp !== undefined && finalSp.generation === resources.ctx.getGeneration();
+          const hasActiveFinal = finalSp !== undefined && finalSp.generation === currentGen;
           if (!hasActiveFinal) {
-            updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage4}`));
+            updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage5}`));
           }
           const needsStatusReset = snap.status !== 'running';
           if (updatedIds.length !== snap.completedExecutionIds.length || needsStatusReset) {
@@ -600,6 +624,7 @@ export class AamfRuntime {
         stage2: resources.ctx.stage2,
         stage3: resources.ctx.stage3,
         stage4: resources.ctx.stage4,
+        stage5: resources.ctx.stage5,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1515,6 +1540,7 @@ export class AamfRuntime {
       readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
       readonly freezeExistingBaseline?: boolean;
       readonly sessionId?: string;
+      readonly fromSafePoint?: string;
     },
   ): Promise<{
     readonly gitRepo: WorkspaceGitRepo;
@@ -1540,7 +1566,9 @@ export class AamfRuntime {
       : new GitWorkspaceRepo(gitRepoOpts);
     const gitDir = await gitRepo.ensureRepository();
 
-    const ledger = new RunLedger(this.dbPath);
+    const ledger = new RunLedger(this.dbPath, {
+      onWarn: (msg) => this.logger.warn(msg),
+    });
     const worktreePoolOpts: WorktreePoolOptions = {
       gitDir,
       stateDir: this.stateDir,
@@ -1572,7 +1600,7 @@ export class AamfRuntime {
       projectName: spec.projectName,
       runId,
       maxWorkers: spec.agents.concurrency,
-      maxStage4Rounds: spec.verification.maxStage4Rounds,
+      maxConvergenceRounds: spec.verification.maxConvergenceRounds,
     });
 
     const promptAssembler = new PromptAssembler(spec, {
@@ -1717,6 +1745,7 @@ export class AamfRuntime {
       taskGuidanceOverrides: runOpts.taskGuidanceOverrides,
       synthesizedOracleConfig: this.options.synthesizedOracleConfig,
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
+      ...(runOpts.fromSafePoint !== undefined ? { fromSafePoint: runOpts.fromSafePoint } : {}),
       startSpan,
       endSpan,
       withSpan,
@@ -1747,7 +1776,7 @@ export class AamfRuntime {
       stateDir: this.stateDir,
       projectName: this.spec.projectName,
       maxWorkers: this.spec.agents.concurrency,
-      maxStage4Rounds: this.spec.verification.maxStage4Rounds,
+      maxConvergenceRounds: this.spec.verification.maxConvergenceRounds,
       host: opts.visualizeHost,
       port: opts.visualizePort,
     });

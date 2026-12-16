@@ -820,8 +820,8 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // Foreign build-profile obligation is marked unverified -> assuranceLevel is 'unverified'
     const res = await rt.run();
     expect(res.status).toBe('completed');
-    expect(res.stage4?.assuranceLevel).toBe('unverified');
-    expect(res.stage4?.report.obligations.unverifiedBuildProfiles.map((o) => o.subject)).toEqual([
+    expect(res.stage5?.assuranceLevel).toBe('unverified');
+    expect(res.stage5?.report.obligations.unverifiedBuildProfiles.map((o) => o.subject)).toEqual([
       'foreign-ci',
     ]);
 
@@ -1696,8 +1696,8 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
-                  { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', line: 1 },
-                  { id: 'doc:LICENSE.md:missing', severity: 'major', category: 'doc', message: 'out-of-unit license note', filePath: 'LICENSE.md' },
+                  { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
+                  { id: 'doc:LICENSE.md:missing', severity: 'major', category: 'doc', message: 'out-of-unit license note', filePath: 'LICENSE.md', repairPaths: ['LICENSE.md'] },
                 ],
               },
             };
@@ -1711,9 +1711,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [
-                { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', line: 1 },
+                { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
                 // Unlinked new finding WITHOUT causedByChange -> host MUST drop!
-                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'major', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', line: 1 },
+                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'major', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
               ],
             },
           };
@@ -2025,7 +2025,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
-                findings: [{ id: 'parity:crates/u1/src/u1.rs:u1_fn', severity: 'critical', category: 'parity', message: 'fatal u1 defect' }],
+                findings: [{ id: 'parity:crates/u1/src/u1.rs:u1_fn', severity: 'critical', category: 'parity', message: 'fatal u1 defect', filePath: 'crates/u1/src/u1.rs', repairPaths: ['crates/u1/src/u1.rs'] }],
               },
             };
           }
@@ -2035,7 +2035,12 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               summary: 'ok',
               outputFiles: [],
               passed: true,
-              coverage: { checkedFiles: [`crates/${req.unitId}/src/${req.unitId}.rs`], checkedSymbols: [`${req.unitId}_fn`] },
+              coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
+              verdicts: [{
+                findingId: 'audit-debt:u1:parity:crates/u1/src/u1.rs:u1_fn',
+                status: 'confirmed-fixed',
+                evidence: 'Reviewed crates/u1/src/u1.rs::u1_fn',
+              }],
               findings: [],
             },
           };
@@ -2044,9 +2049,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       }),
     });
 
-    // In v3.1, when u1 exhausts audit rounds with passing deterministic gates, u1 becomes `provisional`
-    // (allowing u3 to proceed without deadlocking), and Stage 4 blocks `safe/verified` until differential
-    // oracle passes or open audit debt is waived!
+    // Provisional u1 lets u3 proceed; the individual verdict still needs behavioral verification.
     await expect(rt.run({ until: 'verified' })).rejects.toThrow(/Obligation Ledger not closed|open audit debt/);
     expect(u3ImplInvoked).toBe(true);
   }, 15_000);
@@ -2157,6 +2160,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                     category: 'parity',
                     message: 'missing edge case',
                     filePath: 'crates/core/src/core.rs',
+                    repairPaths: ['crates/core/src/core.rs'],
                     line: 1,
                   },
                 ],

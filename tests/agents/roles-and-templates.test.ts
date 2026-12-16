@@ -31,10 +31,13 @@ describe('roles, templates, and schemas', () => {
 
     expect(ROLE_REGISTRY.architect).toMatchObject({
       stage: 1,
+      stages: [1],
       defaultTier: 'frontier',
       readOnly: true,
       sandboxProfile: 'online-agent',
     });
+    expect(roleHasCapability('architect', 'source-kb')).toBe(true);
+    expect(roleHasCapability('architect', 'target-kb')).toBe(false);
     expect(ROLE_REGISTRY.implementer).toMatchObject({
       stage: 3,
       defaultTier: 'balanced',
@@ -43,32 +46,35 @@ describe('roles, templates, and schemas', () => {
     });
     expect(ROLE_REGISTRY.auditor).toMatchObject({
       stage: 3,
-      stages: [3, 4],
+      stages: [3, 4, 5],
       defaultTier: 'balanced',
       readOnly: true,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY.resolver).toMatchObject({
       stage: 3,
-      stages: [3, 4],
+      stages: [3, 4, 5],
       defaultTier: 'frontier',
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY['e2e-tester']).toMatchObject({
-      stage: 4,
+      stage: 5,
+      stages: [5],
       defaultTier: 'balanced',
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY['doc-writer']).toMatchObject({
-      stage: 4,
+      stage: 5,
+      stages: [5],
       defaultTier: 'fast',
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
     expect(ROLE_REGISTRY.refactorer).toMatchObject({
-      stage: 4,
+      stage: 5,
+      stages: [5],
       defaultTier: 'balanced',
       readOnly: false,
       sandboxProfile: 'online-agent',
@@ -126,6 +132,13 @@ describe('roles, templates, and schemas', () => {
     expect(auditorTemplate).toContain('policy-compliant target standard-library semantics');
     expect(auditorTemplate).toContain('unwired-integration');
     expect(auditorTemplate).toContain('missing-export');
+    expect(auditorTemplate).toContain('true root cause anywhere in the workspace');
+    expect(auditorTemplate).toContain('repairPaths');
+    expect(auditorTemplate).toContain('sourceRef');
+    expect(auditorTemplate).toContain('verdicts');
+
+    const resolverTemplate = await readFile(resolveTemplatePath('resolver'), 'utf-8');
+    expect(resolverTemplate).toContain('differential regression test');
   });
 
   it.each(AGENT_ROLES)('renders a deterministic JSON Schema summary for %s', (role: AgentRole) => {
@@ -226,6 +239,41 @@ describe('roles, templates, and schemas', () => {
     });
     expect(criticalFindingPass.success).toBe(false);
 
+    // Auditor cannot pass when any verdict has status "incomplete"
+    const incompleteVerdictPass = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Claimed pass despite incomplete verdict',
+      passed: true,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [],
+      verdicts: [
+        { findingId: 'parity:src/codec.rs:decode_frame', status: 'incomplete', evidence: 'Still fails edge case' },
+      ],
+    });
+    expect(incompleteVerdictPass.success).toBe(false);
+
+    // Valid confirmation output with confirmed-fixed + invalid verdicts and optional sourceRef passes
+    const validVerdictsPass = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Confirmed fixes and closed invalid finding',
+      passed: true,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [
+        {
+          id: 'style:src/codec.rs:nit',
+          severity: 'minor',
+          category: 'style',
+          sourceRef: 'src/codec.c::decode_frame',
+          message: 'Minor doc note',
+        },
+      ],
+      verdicts: [
+        { findingId: 'parity:src/codec.rs:decode_frame', status: 'confirmed-fixed', evidence: 'Checked src/codec.rs:42' },
+        { findingId: 'parity:src/codec.rs:contested', status: 'invalid', evidence: 'Exported at src/codec.rs::decode_frame' },
+      ],
+    });
+    expect(validVerdictsPass.success).toBe(true);
+
     // Non-empty coverage with zero critical/major findings passes
     const validPass = AuditorOutputSchema.safeParse({
       status: 'completed',
@@ -243,7 +291,7 @@ describe('roles, templates, and schemas', () => {
     });
     expect(validPass.success).toBe(true);
 
-    // Failing audit with findings is valid
+    // Failing audit with major finding and valid repairPaths is valid
     const validFail = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Found parity defect in decode_frame',
@@ -256,12 +304,69 @@ describe('roles, templates, and schemas', () => {
           category: 'parity',
           message: 'Empty buffer edge case panics instead of returning error',
           filePath: 'src/codec.rs',
+          repairPaths: ['src/codec.rs'],
           line: 42,
           suggestedFix: 'Return CodecError::EmptyInput on empty slice',
         },
       ],
     });
     expect(validFail.success).toBe(true);
+
+    // Critical finding missing repairPaths is rejected
+    const missingRepairCritical = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Critical finding without repairPaths',
+      passed: false,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [
+        {
+          id: 'parity:src/codec.rs:crc',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'src/codec.rs',
+          message: 'Missing CRC check',
+        },
+      ],
+    });
+    expect(missingRepairCritical.success).toBe(false);
+
+    // Major finding with empty repairPaths is rejected
+    const emptyRepairMajor = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Major finding with empty repairPaths',
+      passed: false,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [
+        {
+          id: 'parity:src/codec.rs:empty',
+          severity: 'major',
+          category: 'parity',
+          filePath: 'src/codec.rs',
+          repairPaths: [],
+          message: 'Missing edge case',
+        },
+      ],
+    });
+    expect(emptyRepairMajor.success).toBe(false);
+
+    // Critical finding pointing repairPaths to upstream root cause is accepted
+    const crossUnitRepair = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Upstream root cause traced',
+      passed: false,
+      coverage: { checkedFiles: ['crates/app/src/a.rs'], checkedSymbols: ['run'] },
+      findings: [
+        {
+          id: 'parity:crates/app/src/a.rs:run',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/app/src/a.rs',
+          repairPaths: ['crates/core/src/shared.rs'],
+          message: 'Upstream helper returns wrong code',
+        },
+      ],
+    });
+    expect(crossUnitRepair.success).toBe(true);
   });
 
   it('extracts and validates fenced aamf-json blocks via parseRoleOutput', () => {

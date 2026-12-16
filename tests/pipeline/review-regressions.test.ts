@@ -263,7 +263,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
-                findings: [{ id: 'parity:crates/core/src/core.rs:core_fn', severity: 'critical', category: 'parity', message: 'broken overflow', filePath: 'crates/core/src/core.rs' }],
+                findings: [{ id: 'parity:crates/core/src/core.rs:core_fn', severity: 'critical', category: 'parity', message: 'broken overflow', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'] }],
               },
             };
           }
@@ -488,7 +488,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   { id: 'doc:README.md:minor-typo', severity: 'minor', category: 'doc', message: 'minor typo', filePath: 'README.md' },
-                  { id: 'doc:LICENSE.md:missing-header', severity: 'major', category: 'doc', message: 'check root license', filePath: 'LICENSE.md' },
+                  { id: 'doc:LICENSE.md:missing-header', severity: 'major', category: 'doc', message: 'check root license', filePath: 'LICENSE.md', repairPaths: ['LICENSE.md'] },
                 ],
               },
             };
@@ -504,6 +504,11 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
               outputFiles: [],
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs', 'LICENSE.md'], checkedSymbols: ['core_fn'] },
+              verdicts: [{
+                findingId: /`(routed-audit:[^`]+)`/.exec(req.prompt)?.[1],
+                status: 'confirmed-fixed',
+                evidence: 'Verified upstream license in LICENSE.md',
+              }],
               findings: [],
             },
           };
@@ -515,7 +520,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     const res = await rt.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(stage4AuditSawRouted).toBe(true);
-    expect(res.stage4?.assuranceLevel).toBe('built-and-audited');
+    expect(res.stage5?.assuranceLevel).toBe('built-and-audited');
   });
 
   it('Issue 6 & 8: Phase 3B audit-resolver apiChangeRequest preserves prior gate edits and does NOT burn an audit round; auditor apiChangeRequest triggers evolution', async () => {
@@ -591,7 +596,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
               outputFiles: [],
               passed: false,
               coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
-              findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs core::extra()', filePath: 'crates/app/src/app.rs' }],
+              findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs core::extra()', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
             },
           };
         }
@@ -973,7 +978,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] },
-                findings: [{ id: 'parity:crates/wide/src/renamed_ghost.rs:bug', severity: 'major', category: 'parity', message: 'missing check', filePath: 'crates/wide/src/renamed_ghost.rs' }],
+                findings: [{ id: 'parity:crates/wide/src/renamed_ghost.rs:bug', severity: 'major', category: 'parity', message: 'missing check', filePath: 'crates/wide/src/renamed_ghost.rs', repairPaths: ['crates/wide/src/renamed_ghost.rs'] }],
               },
             };
           }
@@ -1054,7 +1059,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
-                findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'stale debt', filePath: 'crates/app/src/app.rs' }],
+                findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'stale debt', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
               },
             };
           }
@@ -1303,6 +1308,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                       category: 'parity',
                       message: 'core_fn must return x + 1',
                       filePath: 'crates/core/src/core.rs',
+                      repairPaths: ['crates/core/src/core.rs'],
                     },
                   ],
                 },
@@ -1324,6 +1330,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                     category: 'parity',
                     message: 'Unlinked brand-new nitpick not in F_0 and with no causedByChange',
                     filePath: 'crates/core/src/core.rs',
+                    repairPaths: ['crates/core/src/core.rs'],
                   },
                 ],
               },
@@ -1642,7 +1649,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                     outputFiles: [],
                     passed: false,
                     coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] },
-                    findings: [{ id: 'parity:crates/wide/src/m1.rs:m1_fn', severity: 'major', category: 'parity', message: 'fix m1', filePath: 'crates/wide/src/m1.rs' }],
+                    findings: [{ id: 'parity:crates/wide/src/m1.rs:m1_fn', severity: 'major', category: 'parity', message: 'fix m1', filePath: 'crates/wide/src/m1.rs', repairPaths: ['crates/wide/src/m1.rs'] }],
                   },
                 };
               }
@@ -1868,6 +1875,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                     category: 'parity',
                     message: 'Contested static edge case',
                     filePath: 'crates/core/src/core.rs',
+                    repairPaths: ['crates/core/src/core.rs'],
                     ...(taskAuditCalls > 1 ? { causedByChange: 'crates/core/src/core.rs' } : {}),
                   },
                 ],
@@ -2252,7 +2260,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                     outputFiles: [],
                     passed: false,
                     coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
-                    findings: [{ id: 'parity:app:needs-core-ext', severity: 'major', category: 'parity', message: 'Use core_ext', filePath: 'crates/app/src/app.rs' }],
+                    findings: [{ id: 'parity:app:needs-core-ext', severity: 'major', category: 'parity', message: 'Use core_ext', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                     apiChangeRequest: {
                       targetUnit: 'core',
                       kind: 'additive',
@@ -2366,7 +2374,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                   outputFiles: [],
                   passed: false,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
-                  findings: [{ id: 'parity:app:fix-locally', severity: 'major', category: 'parity', message: 'Fix locally', filePath: 'crates/app/src/app.rs' }],
+                  findings: [{ id: 'parity:app:fix-locally', severity: 'major', category: 'parity', message: 'Fix locally', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                   apiChangeRequest: {
                     targetUnit: 'nonexistent',
                     kind: 'additive',

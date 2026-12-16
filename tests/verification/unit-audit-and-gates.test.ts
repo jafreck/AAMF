@@ -330,15 +330,18 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(blockedAssurance.level).toBe('unverified');
     expect(blockedAssurance.reasons.join(' ')).toContain('sql-compiler');
 
-    // With passing differential oracle, empirical verification satisfies release assurance
+    // A passing differential suite is not proof that outstanding audit debt was resolved.
     const passedAssurance = explainAssuranceLevel({
       finalTreeOid: treeOid,
-      gateResults: baseGates,
+      gateResults: [...baseGates, {
+        gateName: 'oracle-verify', tier: 3, passed: true, treeOid, durationMs: 1, findings: [],
+        evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['differential'] },
+      }],
       obligationClosure: closedObligations,
       operatorOraclePassed: true,
       openAuditDebtUnits: ['sql-compiler'],
     });
-    expect(passedAssurance.level).toBe('differentially-verified');
+    expect(passedAssurance.level).toBe('unverified');
   });
 
   it('enforces pre-build externalDepsGuardGate and Rust --offline flag cleanly', async () => {

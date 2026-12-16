@@ -93,7 +93,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     const mcpArgs = roCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
     expect(mcpArgs).toHaveLength(2);
 
-    // Architect has source-kb only (no target-kb)
+    // Architect has source-kb only (Stage 1) while remaining strictly read-only
     const archCmd = adapter.buildCommand({
       role: 'architect',
       capabilities: ROLE_REGISTRY.architect.capabilities,
@@ -104,8 +104,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     });
     const archMcpArgs = archCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
     expect(archMcpArgs).toHaveLength(1);
-    expect(archMcpArgs[0]).toContain('aamf-kb');
-    expect(archMcpArgs[0]).not.toContain('aamf-kb-target');
+    expect(archMcpArgs.some((arg) => arg.includes('"aamf-kb"'))).toBe(true);
+    expect(archMcpArgs.some((arg) => arg.includes('"aamf-kb-target"'))).toBe(false);
     const archExcluded = archCmd.args.find((a) => a.startsWith('--excluded-tools='));
     expect(archExcluded).toContain('apply_patch');
 

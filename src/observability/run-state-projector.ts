@@ -6,7 +6,7 @@
  * `<stateDir>/plan/frozen-plan.json`, `<stateDir>/plan/architecture-proposal.json`,
  * `<stateDir>/progress.json`, and `<stateDir>/logs/agents/*.meta.json` into a
  * single consistent `ProgressSnapshot`, plus dedicated `TimelinePayload` and
- * `HistoryPayload` views across Stages 0–4, multi-session resumes, crashes, and
+ * `HistoryPayload` views across Stages 0–5, multi-session resumes, crashes, and
  * generation rewinds.
  *
  * Never acquires locks or mutates `run.db`.
@@ -65,7 +65,7 @@ import type {
   UnitProgressStatus,
 } from './progress.js';
 import { normalizeSnapshotMetering } from './progress.js';
-import { STAGE4_LABEL, loadStage4Progress } from './stage4-progress.js';
+import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence-progress.js';
 
 const PAUSE_GAP_THRESHOLD_MS = 20 * 60 * 1000;
 const PROGRESS_JSON_LOCK_GRACE_MS = 2_000;
@@ -77,7 +77,8 @@ const STAGE_META: readonly { readonly stage: number; readonly shortLabel: string
   { stage: 1, shortLabel: 'Stage 1', title: 'Architect & Propose', fullLabel: 'Stage 1: Architect & Propose' },
   { stage: 2, shortLabel: 'Stage 2', title: 'Scaffold & Freeze DAG', fullLabel: 'Stage 2: Scaffold & Freeze DAG' },
   { stage: 3, shortLabel: 'Stage 3', title: 'Unit Build & Certify', fullLabel: 'Stage 3: Unit-Scoped DAG Build & Certification' },
-  { stage: 4, shortLabel: 'Stage 4', title: 'Finalize & Certify', fullLabel: STAGE4_LABEL },
+  { stage: 4, shortLabel: 'Stage 4', title: 'Functional & Oracle', fullLabel: STAGE4_LABEL },
+  { stage: 5, shortLabel: 'Stage 5', title: 'Parity Audit & Finalize', fullLabel: STAGE5_LABEL },
 ]);
 
 const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
@@ -95,17 +96,23 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'unit-resolver': 'Unit Resolver',
   'unit-publish': 'Unit Publish',
   'api-evolution': 'API Evolution',
-  'stage4-round': 'Convergence Rounds',
+  'stage4-round': 'Oracle Convergence Rounds',
   'stage4-verify': 'Workspace Verification',
-  'stage4-audit': 'Cross-Unit Audit',
-  'stage4-audit-shard': 'Cross-Unit Audit Shards',
+  'stage4-diff-audit': 'Diff-Scoped Audit',
   'stage4-resolver': 'Stage 4 Resolver',
+  'stage4-merge-resolve': 'Stage 4 Merge Resolution',
   'stage4-wave': 'Parallel Waves',
   'stage4-wave-worker': 'Wave Cluster Workers',
   'stage4-wave-merge': 'Wave 3-Way Merge',
-  'stage4-e2e': 'E2E Verification',
-  'stage4-docs': 'Documentation',
-  'stage4-polish': 'Idiomatic Polish',
+  'stage5-round': 'Audit Convergence Rounds',
+  'stage5-verify': 'Cold Certification',
+  'stage5-audit': 'Cross-Unit Audit',
+  'stage5-audit-shard': 'Cross-Unit Audit Shards',
+  'stage5-resolver': 'Stage 5 Resolver',
+  'stage5-merge-resolve': 'Stage 5 Merge Resolution',
+  'stage5-e2e': 'E2E Verification',
+  'stage5-docs': 'Documentation',
+  'stage5-polish': 'Idiomatic Polish',
 });
 
 /** Span kinds that wrap a single LLM agent invocation (excluding container, task, and deterministic spans). */
@@ -115,19 +122,23 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
   'stage2-scaffold': 'scaffolder',
   'unit-audit-shard': 'auditor',
   'unit-resolver': 'resolver',
-  'stage4-audit-shard': 'auditor',
+  'stage4-diff-audit': 'auditor',
   'stage4-resolver': 'resolver',
+  'stage4-merge-resolve': 'resolver',
   'stage4-wave-worker': 'resolver',
-  'stage4-e2e': 'e2e-tester',
-  'stage4-docs': 'doc-writer',
-  'stage4-polish': 'refactorer',
+  'stage5-audit-shard': 'auditor',
+  'stage5-resolver': 'resolver',
+  'stage5-merge-resolve': 'resolver',
+  'stage5-e2e': 'e2e-tester',
+  'stage5-docs': 'doc-writer',
+  'stage5-polish': 'refactorer',
 });
 
 export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly fallbackProjectName?: string;
   /** Embedded reporters must never be enriched from stale files or a different run. */
   readonly expectedLedgerRunId?: string;
-  readonly maxStage4Rounds?: number;
+  readonly maxConvergenceRounds?: number;
   readonly embeddedRunStatus?: RunProcessStatus;
   readonly now?: () => number;
 }
@@ -654,7 +665,7 @@ function projectSafePoints(params: {
     if (sp.generation === currentGeneration) {
       activeLine = true;
     } else if (sp.generation < currentGeneration) {
-      if (sp.name === 'final' || sp.name === 'verified') {
+      if (sp.name === 'final' || sp.name === 'verified' || sp.name === 'oracle') {
         activeLine = false;
       } else if (sp.kind === 'cut') {
         activeLine =
@@ -874,9 +885,15 @@ async function projectActiveAgents(params: {
 
 function inferGateStage(gate: GateResultSummaryRow): number {
   if (
+    gate.id.startsWith('stage5:')
+    || (gate.scopeKind === 'stage' && (gate.scopeId === 'verified' || gate.scopeId === 'final' || gate.scopeId.startsWith('final-')))
+  ) {
+    return 5;
+  }
+  if (
     gate.id.startsWith('stage4:')
     || gate.scopeKind === 'workspace'
-    || (gate.scopeKind === 'stage' && !['stage0', 'stage1', 'stage2', 'stage3'].includes(gate.scopeId))
+    || (gate.scopeKind === 'stage' && gate.scopeId === 'oracle')
   ) {
     return 4;
   }
@@ -1021,6 +1038,7 @@ function buildStageSummaries(params: {
   const initSpMs = parseFiniteTs(spByName.get('init')?.recordedAt);
   const planSpMs = parseFiniteTs(spByName.get('plan')?.recordedAt);
   const skeletonSpMs = parseFiniteTs(spByName.get('skeleton')?.recordedAt);
+  const oracleSpMs = parseFiniteTs(spByName.get('oracle')?.recordedAt);
   const verifiedSpMs = parseFiniteTs(spByName.get('verified')?.recordedAt);
   const finalSpMs = parseFiniteTs(spByName.get('final')?.recordedAt);
   const cutSpMs = (activeSafePoints ?? [])
@@ -1126,10 +1144,18 @@ function buildStageSummaries(params: {
       } else if (sm.stage === 4) {
         fallbackStartMs = minTsStart;
         const endCandidates = [
+          oracleSpMs,
+          maxTsEnd,
+          lockActive && currentStage === 4 ? nowMs : undefined,
+        ].filter((v): v is number => v !== undefined);
+        fallbackEndMs = endCandidates.length > 0 ? Math.max(...endCandidates) : undefined;
+      } else if (sm.stage === 5) {
+        fallbackStartMs = oracleSpMs ?? minTsStart;
+        const endCandidates = [
           verifiedSpMs,
           finalSpMs,
           maxTsEnd,
-          lockActive && currentStage >= 4 ? nowMs : undefined,
+          lockActive && currentStage >= 5 ? nowMs : undefined,
         ].filter((v): v is number => v !== undefined);
         fallbackEndMs = endCandidates.length > 0 ? Math.max(...endCandidates) : undefined;
       }
@@ -1632,7 +1658,10 @@ function inferStageFromState(params: {
   const maxActiveAgentStage = params.activeAgents.reduce((m, a) => Math.max(m, a.stage), -1);
   const highestObserved = Math.max(params.maxCurrentGenStage, maxActiveAgentStage);
 
-  if (spNames.has('final') || spNames.has('verified') || highestObserved >= 4) {
+  if (spNames.has('final') || spNames.has('verified') || highestObserved >= 5) {
+    return { stage: 5, label: STAGE_META[5]!.fullLabel };
+  }
+  if (spNames.has('oracle') || highestObserved === 4) {
     return { stage: 4, label: STAGE_META[4]!.fullLabel };
   }
   if (
@@ -2203,13 +2232,13 @@ async function projectRunStateInternal(
     });
 
     const effectiveRunStatus = options.embeddedRunStatus ?? liveness.runStatus;
-    const stage4 = await loadStage4Progress({
+    const convergenceBase = {
       stateDir: resolvedDir,
       dbPath,
       currentStage: inferred.stage,
       runStatus: effectiveRunStatus,
       safePoints: activeSafePoints,
-      maxStage4Rounds: options.maxStage4Rounds,
+      maxConvergenceRounds: options.maxConvergenceRounds,
       lockAcquiredAt: lock.state === 'active' ? (lock.metadata.acquiredAt ?? null) : null,
       lockPid: lock.state === 'active' && typeof lock.metadata.pid === 'number' ? lock.metadata.pid : undefined,
       activeSessionId: sessionProj.activeSession?.sessionId,
@@ -2217,10 +2246,23 @@ async function projectRunStateInternal(
       hostname: localHostname,
       isPidAlive: checkPidAlive,
       now: options.now,
-    });
+    };
+    const [stage4, stage5] = await Promise.all([
+      loadConvergenceProgress({ ...convergenceBase, stage: 4 }),
+      loadConvergenceProgress({ ...convergenceBase, stage: 5 }),
+    ]);
 
-    const currentStage = stage4 ? Math.max(inferred.stage, 4) : inferred.stage;
-    const stageLabel = stage4 && inferred.stage < 4 ? STAGE4_LABEL : inferred.label;
+    const currentStage = stage5
+      ? Math.max(inferred.stage, 5)
+      : stage4
+        ? Math.max(inferred.stage, 4)
+        : inferred.stage;
+    const stageLabel =
+      stage5 && inferred.stage < 5
+        ? STAGE5_LABEL
+        : stage4 && inferred.stage < 4
+          ? STAGE4_LABEL
+          : inferred.label;
 
     const stages = buildStageSummaries({
       currentStage,
@@ -2293,6 +2335,7 @@ async function projectRunStateInternal(
     let updatedAt = maxIsoTimestamp(meta.updatedAt, dataset.flow?.updatedAt);
     if (progressJson?.updatedAt) updatedAt = maxIsoTimestamp(updatedAt, progressJson.updatedAt);
     if (stage4?.updatedAt) updatedAt = maxIsoTimestamp(updatedAt, stage4.updatedAt);
+    if (stage5?.updatedAt) updatedAt = maxIsoTimestamp(updatedAt, stage5.updatedAt);
     if (lock.state === 'active') updatedAt = maxIsoTimestamp(updatedAt, nowIso);
 
     const wallTimeMs =
@@ -2358,6 +2401,7 @@ async function projectRunStateInternal(
         tasks,
         ...(lifecycleTasks !== undefined ? { lifecycleTasks } : {}),
         ...(stage4 !== undefined ? { stage4 } : {}),
+        ...(stage5 !== undefined ? { stage5 } : {}),
         unitTelemetry,
         taskTelemetry,
       },

@@ -1,4 +1,4 @@
-# Refactorer (Stage 4 — Optional)
+# Refactorer (Stage 5 — Optional)
 
 ## Role
 

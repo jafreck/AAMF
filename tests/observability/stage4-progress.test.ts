@@ -7,14 +7,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   MigrationVisualizerServer,
   ProgressReporter,
-  countStage4VerifiedRounds,
+  countConvergenceRounds,
   createWaitingSnapshot,
-  findActiveStage4Metas,
+  findActiveConvergenceMetas,
   formatStage4RoundPillLabel,
   formatStage4StepperRoundLabel,
   loadSnapshotFromStateDir,
-  loadStage4Progress,
-  reconcileStage4Snapshot,
+  loadConvergenceProgress,
+  reconcileConvergenceSnapshots,
   renderMigrationVisualizerHtml,
   type ProgressSnapshot,
   type Stage4ProgressView,
@@ -106,10 +106,11 @@ function recordVerificationPass(
   },
 ): void {
   const scopeId = opts.scopeId ?? 'verified';
+  const stagePrefix = scopeId === 'oracle' ? 'stage4' : 'stage5';
   for (const suffix of ['build', 'lint', 'test']) {
     const gateName = `${scopeId}-${suffix}`;
     ledger.recordGateResult(generation, {
-      id: `stage4:${scopeId}:${gateName}:${randomUUID().slice(0, 8)}`,
+      id: `${stagePrefix}:${scopeId}:${gateName}:${randomUUID().slice(0, 8)}`,
       scopeKind: 'stage',
       scopeId,
       gateName,
@@ -120,7 +121,7 @@ function recordVerificationPass(
     });
   }
   ledger.recordGateResult(generation, {
-    id: `stage4:${scopeId}:oracle-verify:${randomUUID().slice(0, 8)}`,
+    id: `${stagePrefix}:${scopeId}:oracle-verify:${randomUUID().slice(0, 8)}`,
     scopeKind: 'stage',
     scopeId,
     gateName: 'oracle-verify',
@@ -268,7 +269,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     });
     await lock.acquire();
     try {
-      const snap = await loadSnapshotFromStateDir(dir, 's3-proj', { maxStage4Rounds: 8 });
+      const snap = await loadSnapshotFromStateDir(dir, 's3-proj', { maxConvergenceRounds: 8 });
       expect(snap).toBeDefined();
       expect(snap!.currentStage).toBe(3);
       expect(snap!.stage4).toBeUndefined();
@@ -321,7 +322,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger.recordInvocation({
         id: 'inv-r1',
         generation: 0,
-        stage: 4,
+        stage: 5,
         role: 'resolver',
         model: 'model-a',
         attempt: 1,
@@ -348,7 +349,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger.recordInvocation({
         id: 'inv-r2',
         generation: 0,
-        stage: 4,
+        stage: 5,
         role: 'resolver',
         model: 'model-a',
         attempt: 2,
@@ -412,13 +413,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await lock.acquire();
     try {
       // 1. Without .meta.json -> timestamp fallback heuristic detects in-flight resolver on Round 3
-      const snap = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxStage4Rounds: 10 });
+      const snap = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxConvergenceRounds: 10 });
       expect(snap).toBeDefined();
-      expect(snap!.currentStage).toBe(4);
-      expect(snap!.stageLabel).toBe('Stage 4: Finalize & Certify');
-      expect(snap!.stage4).toBeDefined();
+      expect(snap!.currentStage).toBe(5);
+      expect(snap!.stageLabel).toBe('Stage 5: Cross-Unit Parity Audit & Finalization');
+      expect(snap!.stage5).toBeDefined();
 
-      const s4 = snap!.stage4!;
+      const s4 = snap!.stage5!;
       expect(s4.status).toBe('resolving');
       expect(s4.currentRound).toBe(3);
       expect(s4.maxRounds).toBe(10);
@@ -462,7 +463,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const activeLedger = new RunLedger(join(dir, 'run.db'));
       try {
         activeLedger.beginInvocation({
-          id: 'inv-live-r3', generation: 0, stage: 4, role: 'resolver', model: 'live-resolver-model', attempt: 1,
+          id: 'inv-live-r3', generation: 0, stage: 5, role: 'resolver', model: 'live-resolver-model', attempt: 1,
           inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, transportRetries: 0,
           status: 'failed', error: 'Process interrupted before usage was settled', createdAt: liveStartedAt,
         });
@@ -473,7 +474,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       await writeJson(join(agentsDir, 'inv-r2.meta.json'), {
         id: 'inv-r2',
         generation: 0,
-        stage: 'stage4',
+        stage: 'stage5',
         role: 'resolver',
         model: 'old-model',
         attempt: 2,
@@ -483,7 +484,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       // Legacy pre-lock orphan meta (no pid/sessionId, predating current lock) must be ignored
       await writeJson(join(agentsDir, 'inv-orphan-legacy.meta.json'), {
         id: 'inv-orphan-legacy',
-        stage: 'stage4',
+        stage: 'stage5',
         role: 'resolver',
         model: 'orphan-model',
         attempt: 9,
@@ -493,7 +494,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       await writeJson(join(agentsDir, 'inv-live-r3.meta.json'), {
         id: 'inv-live-r3',
         generation: 0,
-        stage: 'stage4',
+        stage: 'stage5',
         role: 'resolver',
         model: 'live-resolver-model',
         attempt: 1,
@@ -502,24 +503,24 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         startedAt: liveStartedAt,
       });
 
-      const snapWithMeta = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxStage4Rounds: 10 });
-      expect(snapWithMeta!.stage4!.activeInvocation).toMatchObject({
+      const snapWithMeta = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxConvergenceRounds: 10 });
+      expect(snapWithMeta!.stage5!.activeInvocation).toMatchObject({
         id: 'inv-live-r3',
         role: 'resolver',
         model: 'live-resolver-model',
         attempt: 1,
         status: 'running',
       });
-      expect(snapWithMeta!.stage4!.rounds[2]?.resolver?.model).toBe('live-resolver-model');
+      expect(snapWithMeta!.stage5!.rounds[2]?.resolver?.model).toBe('live-resolver-model');
       // Verify enriched Stage 4 telemetry: findingsDelta, activeElapsedMs vs calendarElapsedMs, openObligations.items, substeps
-      expect(snapWithMeta!.stage4!.rounds[0]?.findingsDelta).toBeUndefined();
-      expect(snapWithMeta!.stage4!.rounds[1]?.findingsDelta).toBe(0);
-      expect(snapWithMeta!.stage4!.rounds[2]?.findingsDelta).toBe(6);
-      expect(snapWithMeta!.stage4!.calendarElapsedMs).toBeGreaterThan(snapWithMeta!.stage4!.activeElapsedMs!);
-      expect(snapWithMeta!.stage4!.openObligations.items).toHaveLength(6);
-      expect(snapWithMeta!.stage4!.substeps?.map((s) => s.key)).toEqual([
-        'verify',
+      expect(snapWithMeta!.stage5!.rounds[0]?.findingsDelta).toBeUndefined();
+      expect(snapWithMeta!.stage5!.rounds[1]?.findingsDelta).toBe(0);
+      expect(snapWithMeta!.stage5!.rounds[2]?.findingsDelta).toBe(6);
+      expect(snapWithMeta!.stage5!.calendarElapsedMs).toBeGreaterThan(snapWithMeta!.stage5!.activeElapsedMs!);
+      expect(snapWithMeta!.stage5!.openObligations.items).toHaveLength(6);
+      expect(snapWithMeta!.stage5!.substeps?.map((s) => s.key)).toEqual([
         'cross-unit-audit',
+        'verify',
         'obligations',
         'e2e',
         'docs',
@@ -531,10 +532,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     }
 
     // 3. When run.lock is released (run stopped/exited), Stage 4 reports 'failed' without in-flight resolver
-    const stoppedSnap = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxStage4Rounds: 10 });
-    expect(stoppedSnap!.stage4!.status).toBe('failed');
-    expect(stoppedSnap!.stage4!.activeInvocation).toBeUndefined();
-    expect(stoppedSnap!.stage4!.rounds[2]?.resolver).toMatchObject({ id: 'inv-live-r3', status: 'unsettled' });
+    const stoppedSnap = await loadSnapshotFromStateDir(dir, 'live-stage4-proj', { maxConvergenceRounds: 10 });
+    expect(stoppedSnap!.stage5!.status).toBe('failed');
+    expect(stoppedSnap!.stage5!.activeInvocation).toBeUndefined();
+    expect(stoppedSnap!.stage5!.rounds[2]?.resolver).toMatchObject({ id: 'inv-live-r3', status: 'unsettled' });
   });
 
   it('handles cross-unit audit merging, auditing/finalizing/passed states, activeMeta-only start, and missing run.db', async () => {
@@ -543,7 +544,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
     // Missing run.db with currentStage < 4 returns undefined; with currentStage = 4 returns clean shell
     expect(
-      await loadStage4Progress({
+      await loadConvergenceProgress({ stage: 5,
         stateDir: dir,
         dbPath,
         currentStage: 3,
@@ -552,13 +553,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       }),
     ).toBeUndefined();
 
-    const emptyStage4 = await loadStage4Progress({
+    const emptyStage4 = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 6,
+      maxConvergenceRounds: 6,
     });
     expect(emptyStage4).toMatchObject({
       status: 'verifying',
@@ -567,9 +568,9 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       openObligations: { total: 0 },
     });
 
-    // Waiting / plan-preview snapshots pass through reconcileStage4Snapshot untouched
+    // Waiting / plan-preview snapshots pass through reconcileConvergenceSnapshots untouched
     const waiting = createWaitingSnapshot('w');
-    expect(await reconcileStage4Snapshot(waiting, { stateDir: dir })).toBe(waiting);
+    expect(await reconcileConvergenceSnapshots(waiting, { stateDir: dir })).toBe(waiting);
 
     // Initialize run.db with passing round + cross-unit audit + finalization scopes
     const ledger = new RunLedger(dbPath);
@@ -593,7 +594,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await writeJson(join(agentsDir, 'auditor-live.meta.json'), {
       id: 'auditor-live',
       generation: 0,
-      stage: 4,
+      stage: 5,
       role: 'auditor',
       model: 'audit-model',
       attempt: 1,
@@ -603,7 +604,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
     // Stage 3 with no Stage 4 DB activity does NOT probe logs/agents/
     expect(
-      await loadStage4Progress({
+      await loadConvergenceProgress({ stage: 5,
         stateDir: dir,
         dbPath,
         currentStage: 3,
@@ -613,10 +614,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     ).toBeUndefined();
 
     // Once currentStage >= 4, active Stage 4 meta is detected alongside open obligations
-    const earlyMetaView = await loadStage4Progress({
+    const earlyMetaView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -626,17 +627,17 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     // Switch meta to e2e-tester -> finalizing
     await writeJson(join(agentsDir, 'auditor-live.meta.json'), {
       id: 'e2e-live',
-      stage: '4',
+      stage: '5',
       role: 'e2e-tester',
       model: 'e2e-model',
       attempt: 1,
       status: 'running',
       startedAt: '2026-12-14T16:05:00.000Z',
     });
-    const finMetaView = await loadStage4Progress({
+    const finMetaView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -654,10 +655,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       });
 
       // Before audit finishes: status is 'auditing'
-      const preAudit = await loadStage4Progress({
+      const preAudit = await loadConvergenceProgress({ stage: 5,
         stateDir: dir,
         dbPath,
-        currentStage: 4,
+        currentStage: 5,
         runStatus: 'running',
         safePoints: [],
       });
@@ -665,7 +666,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
       // Audit merges into Round 1 (same treeOid + scopeId) even though 2m later
       ledger2.recordGateResult(0, {
-        id: 'stage4:verified:verified-cross-unit-audit:1',
+        id: 'stage5:verified:verified-cross-unit-audit:1',
         scopeKind: 'stage',
         scopeId: 'verified',
         gateName: 'verified-cross-unit-audit',
@@ -678,10 +679,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger2.close();
     }
 
-    const postAudit = await loadStage4Progress({
+    const postAudit = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -696,30 +697,30 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(postAudit?.status).toBe('finalizing');
 
     // Clean stop at --until verified reports 'passed'
-    const stoppedAtVerified = await loadStage4Progress({
+    const stoppedAtVerified = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'stopped',
       safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T16:13:00.000Z' }],
     });
     expect(stoppedAtVerified?.status).toBe('passed');
 
     // Running after verified safe point reports 'finalizing'
-    const runningAfterVerified = await loadStage4Progress({
+    const runningAfterVerified = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T16:13:00.000Z' }],
     });
     expect(runningAfterVerified?.status).toBe('finalizing');
 
     // Final safe point reports 'passed'
-    const finalDone = await loadStage4Progress({
+    const finalDone = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'completed',
       safePoints: [{ name: 'final', kind: 'stage', recordedAt: '2026-12-14T16:20:00.000Z' }],
     });
@@ -885,7 +886,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       runId: 'run-s4-ui',
       runStatus: 'running',
       currentStage: 4,
-      stageLabel: 'Stage 4: Finalize & Certify',
+      stageLabel: 'Stage 4: Functional & Oracle Convergence',
       stage4: stage4View,
     };
 
@@ -970,7 +971,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     const server = new MigrationVisualizerServer({
       stateDir: dir,
       projectName: 'sse-s4-proj',
-      maxStage4Rounds: 12,
+      maxConvergenceRounds: 12,
       port: 0,
       pollIntervalMs: 60,
       heartbeatIntervalMs: 60_000,
@@ -980,16 +981,16 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
     const sse = waitForSseSnapshot(
       `${addr.url}/api/events`,
-      (s) => s.stage4?.currentRound === 2 && s.stage4?.status === 'auditing',
+      (s) => s.stage5?.currentRound === 2 && s.stage5?.status === 'auditing',
     );
     try {
       const snapRes = await httpGetText(`${addr.url}/api/snapshot`);
       expect(snapRes.status).toBe(200);
       const payload = JSON.parse(snapRes.body) as { snapshot: ProgressSnapshot };
-      expect(payload.snapshot.currentStage).toBe(4);
-      expect(payload.snapshot.stage4?.currentRound).toBe(1);
-      expect(payload.snapshot.stage4?.maxRounds).toBe(12);
-      expect(payload.snapshot.stage4?.status).toBe('resolving');
+      expect(payload.snapshot.currentStage).toBe(5);
+      expect(payload.snapshot.stage5?.currentRound).toBe(1);
+      expect(payload.snapshot.stage5?.maxRounds).toBe(12);
+      expect(payload.snapshot.stage5?.status).toBe('resolving');
 
       // Append resolver + passing Round 2 to run.db; watch mode streams SSE update automatically
       const ledgerUpdate = new RunLedger(join(dir, 'run.db'));
@@ -997,7 +998,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         ledgerUpdate.recordInvocation({
           id: 'inv-sse-r1',
           generation: 0,
-          stage: 4,
+          stage: 5,
           role: 'resolver',
           model: 'model-z',
           attempt: 1,
@@ -1020,37 +1021,37 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       }
 
       const updated = await sse.promise;
-      expect(updated.stage4?.currentRound).toBe(2);
-      expect(updated.stage4?.rounds[1]?.passed).toBe(true);
-      expect(updated.stage4?.status).toBe('auditing');
+      expect(updated.stage5?.currentRound).toBe(2);
+      expect(updated.stage5?.rounds[1]?.passed).toBe(true);
+      expect(updated.stage5?.status).toBe('auditing');
     } finally {
       sse.close();
       await lock.release();
     }
 
-    // Embedded reporter mode also reconciles Stage 4 from stateDir when currentStage >= 4
+    // Embedded reporter mode also reconciles Stage 5 from stateDir when currentStage >= 5
     const reporter = new ProgressReporter({
       projectName: 'embedded-s4-proj',
       runId: 'run-s4-sse',
-      maxStage4Rounds: 12,
+      maxConvergenceRounds: 12,
     });
-    reporter.setStage(4, 'Stage 4: Finalize & Certify');
+    reporter.setStage(5, 'Stage 5: Cross-Unit Parity Audit & Finalization');
     const embeddedSrv = new MigrationVisualizerServer({
       reporter,
       stateDir: dir,
       projectName: 'embedded-s4-proj',
-      maxStage4Rounds: 12,
+      maxConvergenceRounds: 12,
       port: 0,
       heartbeatIntervalMs: 60_000,
     });
     activeServers.push(embeddedSrv);
     const embeddedAddr = await embeddedSrv.start();
-    expect(embeddedSrv.getCurrentSnapshot().stage4?.currentRound).toBe(2);
+    expect(embeddedSrv.getCurrentSnapshot().stage5?.currentRound).toBe(2);
 
-    // Embedded --visualize pushes live Stage 4 SSE updates on reporter.notify() without waiting for recordInvocation
+    // Embedded --visualize pushes live Stage 5 SSE updates on reporter.notify() without waiting for recordInvocation
     const embeddedSse = waitForSseSnapshot(
       `${embeddedAddr.url}/api/events`,
-      (s) => s.stage4?.currentRound === 3,
+      (s) => s.stage5?.currentRound === 3,
     );
     try {
       const ledger3 = new RunLedger(join(dir, 'run.db'));
@@ -1066,17 +1067,17 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       }
       reporter.notify();
       const pushed = await embeddedSse.promise;
-      expect(pushed.stage4?.currentRound).toBe(3);
-      expect(pushed.stage4?.status).toBe('resolving');
+      expect(pushed.stage5?.currentRound).toBe(3);
+      expect(pushed.stage5?.status).toBe('resolving');
     } finally {
       embeddedSse.close();
     }
 
-    // writeSnapshot reconciles live Stage 4 data into static progress.json + progress.html
+    // writeSnapshot reconciles live Stage 5 data into static progress.json + progress.html
     const written = await reporter.writeSnapshot(dir);
     const staticHtml = await readFile(written.htmlPath, 'utf-8');
     const staticJson = JSON.parse(await readFile(written.jsonPath, 'utf-8')) as ProgressSnapshot;
-    expect(staticJson.stage4?.currentRound).toBe(3);
+    expect(staticJson.stage5?.currentRound).toBe(3);
     expect(staticJson.stage4?.maxRounds).toBe(12);
     expect(staticHtml).toContain('Round 3 / 12');
     expect(staticHtml).toContain('oracle-verify');
@@ -1090,7 +1091,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     // Empty or corrupt run.db: undefined during Stage 3, minimal shell during Stage 4
     await writeFile(dbPath, 'not-a-valid-sqlite-database', 'utf-8');
     expect(
-      await loadStage4Progress({
+      await loadConvergenceProgress({ stage: 5,
         stateDir: dir,
         dbPath,
         currentStage: 3,
@@ -1099,13 +1100,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       }),
     ).toBeUndefined();
     expect(
-      await loadStage4Progress({
+      await loadConvergenceProgress({ stage: 5,
         stateDir: dir,
         dbPath,
-        currentStage: 4,
+        currentStage: 5,
         runStatus: 'running',
         safePoints: [],
-        maxStage4Rounds: 15,
+        maxConvergenceRounds: 15,
       }),
     ).toMatchObject({ status: 'verifying', currentRound: 0, maxRounds: 15 });
     await rm(dbPath, { force: true });
@@ -1114,10 +1115,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     const emptyLedger = new RunLedger(dbPath);
     emptyLedger.close();
     expect(
-      await loadStage4Progress({
+      await loadConvergenceProgress({ stage: 5,
         stateDir: dir,
         dbPath,
-        currentStage: 4,
+        currentStage: 5,
         runStatus: 'running',
         safePoints: [],
       }),
@@ -1149,7 +1150,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await writeJson(join(agentsDir, 'gen0.meta.json'), {
       id: 'gen0',
       generation: 0,
-      stage: 4,
+      stage: 5,
       role: 'auditor',
       model: 'wrong-gen',
       attempt: 1,
@@ -1160,7 +1161,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await writeJson(join(agentsDir, 'pre-lock.meta.json'), {
       id: 'pre-lock',
       generation: 1,
-      stage: 4,
+      stage: 5,
       role: 'auditor',
       model: 'pre-lock-model',
       attempt: 1,
@@ -1171,7 +1172,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await writeJson(join(agentsDir, 'pre-gate.meta.json'), {
       id: 'pre-gate',
       generation: 1,
-      stage: 4,
+      stage: 5,
       role: 'resolver',
       model: 'old-round-model',
       attempt: 1,
@@ -1179,10 +1180,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       startedAt: '2026-12-14T10:05:00.000Z',
     });
 
-    const filteredOut = await loadStage4Progress({
+    const filteredOut = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
       lockAcquiredAt: '2026-12-14T10:15:00.000Z',
@@ -1190,10 +1191,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(filteredOut?.activeInvocation).toBeUndefined();
 
     // Also verify pre-gate filter alone (with earlier lockAcquiredAt) rejects pre-gate.meta.json
-    const preGateOnly = await loadStage4Progress({
+    const preGateOnly = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
       lockAcquiredAt: '2026-12-14T10:00:00.000Z',
@@ -1209,7 +1210,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       JSON.stringify({
         id: 'live-1',
         generation: 1,
-        stage: 4,
+        stage: 5,
         role: 'auditor',
         model: 'live-model',
         attempt: 1,
@@ -1219,10 +1220,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       'utf-8',
     );
 
-    const firstHit = await loadStage4Progress({
+    const firstHit = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
       lockAcquiredAt: '2026-12-14T10:15:00.000Z',
@@ -1236,7 +1237,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       JSON.stringify({
         id: 'sneaky-in-place',
         generation: 1,
-        stage: 4,
+        stage: 5,
         role: 'e2e-tester',
         model: 'sneaky',
         attempt: 1,
@@ -1245,10 +1246,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       }),
       'utf-8',
     );
-    const cachedHit = await loadStage4Progress({
+    const cachedHit = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
       lockAcquiredAt: '2026-12-14T10:15:00.000Z',
@@ -1261,7 +1262,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       JSON.stringify({
         id: 'live-1',
         generation: 1,
-        stage: 4,
+        stage: 5,
         role: 'auditor',
         model: 'live-model',
         attempt: 1,
@@ -1270,10 +1271,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       }),
       'utf-8',
     );
-    const afterComplete = await loadStage4Progress({
+    const afterComplete = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
       lockAcquiredAt: '2026-12-14T10:15:00.000Z',
@@ -1284,17 +1285,17 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await writeJson(join(agentsDir, 'live-2.meta.json'), {
       id: 'live-2',
       generation: 1,
-      stage: 4,
+      stage: 5,
       role: 'e2e-tester',
       model: 'e2e-model',
       attempt: 1,
       status: 'running',
       startedAt: '2026-12-14T10:30:00.000Z',
     });
-    const afterNewFile = await loadStage4Progress({
+    const afterNewFile = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
       lockAcquiredAt: '2026-12-14T10:15:00.000Z',
@@ -1326,7 +1327,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         oraclePassed: true,
       });
       ledger.recordGateResult(0, {
-        id: 'stage4:verified:verified-cross-unit-audit:1',
+        id: 'stage5:verified:verified-cross-unit-audit:1',
         scopeKind: 'stage',
         scopeId: 'verified',
         gateName: 'verified-cross-unit-audit',
@@ -1339,7 +1340,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger.recordInvocation({
         id: 'res-a1',
         generation: 0,
-        stage: 4,
+        stage: 5,
         role: 'resolver',
         model: 'm1',
         attempt: 1,
@@ -1355,7 +1356,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger.recordInvocation({
         id: 'res-a2',
         generation: 0,
-        stage: 4,
+        stage: 5,
         role: 'resolver',
         model: 'm1',
         attempt: 2,
@@ -1379,13 +1380,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger.close();
     }
 
-    const afterRound2 = await loadStage4Progress({
+    const afterRound2 = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 5,
+      maxConvergenceRounds: 5,
     });
     expect(afterRound2?.currentRound).toBe(2);
     expect(afterRound2?.rounds[0]?.resolver?.id).toBe('res-a2');
@@ -1409,7 +1410,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         oraclePassed: true,
       });
       ledger2.recordGateResult(0, {
-        id: 'stage4:final:final-cross-unit-audit:1',
+        id: 'stage5:final:final-cross-unit-audit:1',
         scopeKind: 'stage',
         scopeId: 'final',
         gateName: 'final-cross-unit-audit',
@@ -1422,13 +1423,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger2.close();
     }
 
-    const afterFinalAudit = await loadStage4Progress({
+    const afterFinalAudit = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 5,
+      maxConvergenceRounds: 5,
     });
     // Timeline has 4 entries (2 verified + final-e2e-tester + final), but currentRound counts ONLY 'verified' (2)!
     expect(afterFinalAudit?.rounds).toHaveLength(4);
@@ -1447,9 +1448,9 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ...createWaitingSnapshot('audit-ui'),
       runId: 'run-audit-rounds',
       runStatus: 'running',
-      currentStage: 4,
+      currentStage: 5,
       stageLabel: 'Stage 4: Finalize & Certify',
-      stage4: afterFinalAudit!,
+      stage5: afterFinalAudit!,
     });
     expect(html).toContain('Round 2 / 5');
     expect(html).toContain('2 attempts');
@@ -1487,7 +1488,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         oraclePassed: true,
       });
       ledger.recordGateResult(0, {
-        id: 'stage4:verified:verified-cross-unit-audit:1',
+        id: 'stage5:verified:verified-cross-unit-audit:1',
         scopeKind: 'stage',
         scopeId: 'verified',
         gateName: 'verified-cross-unit-audit',
@@ -1507,7 +1508,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         ledger.recordInvocation({
           id,
           generation: 0,
-          stage: 4,
+          stage: 5,
           role,
           model: 'sonnet',
           attempt: 1,
@@ -1531,18 +1532,18 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     await writeFile(join(agentsDir, 'inv-e2e.log'), 'e2e output\n', 'utf-8');
     // Dead-PID orphan & mismatched-session orphan must both be ignored!
     await writeJson(join(agentsDir, 'dead-s4.meta.json'), {
-      id: 'dead-s4', stage: 4, role: 'resolver', model: 'm', attempt: 1, status: 'running',
+      id: 'dead-s4', stage: 5, role: 'resolver', model: 'm', attempt: 1, status: 'running',
       pid: 999999, hostname: 'h1', sessionId: 'ses-2', startedAt: '2026-12-14T12:27:00.000Z',
     });
     await writeJson(join(agentsDir, 'wrong-ses-s4.meta.json'), {
-      id: 'wrong-ses-s4', stage: 4, role: 'resolver', model: 'm', attempt: 1, status: 'running',
+      id: 'wrong-ses-s4', stage: 5, role: 'resolver', model: 'm', attempt: 1, status: 'running',
       pid: 12345, hostname: 'h1', sessionId: 'ses-1', startedAt: '2026-12-14T12:27:00.000Z',
     });
 
-    const view = await loadStage4Progress({
+    const view = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T12:18:00.000Z' }],
       lockAcquiredAt: '2026-12-14T12:15:00.000Z',
@@ -1580,10 +1581,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(view!.activeElapsedMs!).toBeLessThan(30 * 60_000);
 
     // Advancing `now` by 60s while runStatus === 'running' advances both activeElapsedMs and calendarElapsedMs by 60s
-    const laterView = await loadStage4Progress({
+    const laterView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T12:18:00.000Z' }],
       lockAcquiredAt: '2026-12-14T12:15:00.000Z',
@@ -1620,8 +1621,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(view!.substeps?.find((s) => s.key === 'docs')?.status).toBe('done');
     expect(view!.substeps?.find((s) => s.key === 'polish')?.status).toBe('done');
 
-    // Direct reconcileStage4Snapshot without explicit sessions exercises gap-clustering activeElapsedMs fallback
-    const reconciled = await reconcileStage4Snapshot(
+    // Direct reconcileConvergenceSnapshots without explicit sessions exercises gap-clustering activeElapsedMs fallback
+    const reconciled = await reconcileConvergenceSnapshots(
       {
         ...createWaitingSnapshot('s4-rec', () => Date.parse('2026-12-14T09:00:00.000Z')),
         runId: 'run-s4-ses',
@@ -1630,8 +1631,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       },
       { stateDir: dir, dbPath },
     );
-    expect(reconciled.currentStage).toBe(4);
-    expect(reconciled.stage4?.activeElapsedMs).toBeLessThan(reconciled.stage4!.calendarElapsedMs!);
+    expect(reconciled.currentStage).toBe(5);
+    expect(reconciled.stage5?.activeElapsedMs).toBeLessThan(reconciled.stage5!.calendarElapsedMs!);
 
     // Failed finalization invocations surface 'failed' substep statuses when run exits failed
     const failDir = await makeTempDir('stage4-failed-substeps');
@@ -1653,7 +1654,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         failLedger.recordInvocation({
           id,
           generation: 0,
-          stage: 4,
+          stage: 5,
           role,
           model: 'sonnet',
           attempt: 1,
@@ -1671,10 +1672,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     } finally {
       failLedger.close();
     }
-    const failView = await loadStage4Progress({
+    const failView = await loadConvergenceProgress({ stage: 5,
       stateDir: failDir,
       dbPath: failDb,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'failed',
       safePoints: [],
     });
@@ -1713,10 +1714,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     }
 
     // 1. Active verification/resolver round with open obligations: verify='active', audit='pending', obligations='pending'
-    const verifyingView = await loadStage4Progress({
+    const verifyingView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -1726,10 +1727,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(verifyingView?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('pending');
 
     // 2. Failed during verification with open obligations: obligations MUST stay 'pending' (not 'failed')
-    const failedVerifyView = await loadStage4Progress({
+    const failedVerifyView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'failed',
       safePoints: [],
     });
@@ -1747,10 +1748,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     } finally {
       ledger2.close();
     }
-    const auditingView = await loadStage4Progress({
+    const auditingView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -1762,7 +1763,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     const ledger3 = new RunLedger(dbPath);
     try {
       ledger3.recordGateResult(0, {
-        id: 'stage4:verified:verified-cross-unit-audit:1',
+        id: 'stage5:verified:verified-cross-unit-audit:1',
         scopeKind: 'stage',
         scopeId: 'verified',
         gateName: 'verified-cross-unit-audit',
@@ -1774,10 +1775,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     } finally {
       ledger3.close();
     }
-    const postAuditRunning = await loadStage4Progress({
+    const postAuditRunning = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -1785,20 +1786,20 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(postAuditRunning?.substeps?.find((s) => s.key === 'cross-unit-audit')?.status).toBe('done');
     expect(postAuditRunning?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('active');
 
-    const postAuditFailed = await loadStage4Progress({
+    const postAuditFailed = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'failed',
       safePoints: [],
     });
     expect(postAuditFailed?.substeps?.find((s) => s.key === 'obligations')?.status).toBe('failed');
 
     // 5. Verified safe point marks obligations 'done'
-    const verifiedSafePointView = await loadStage4Progress({
+    const verifiedSafePointView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T15:07:00.000Z' }],
     });
@@ -1812,10 +1813,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     } finally {
       ledger4.close();
     }
-    const allDischargedView = await loadStage4Progress({
+    const allDischargedView = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
     });
@@ -1861,6 +1862,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     });
 
     const filter = {
+      stage: 4 as const,
       generation: 2,
       completedIds: new Set<string>(),
       latestGateAt: '2026-12-14T14:00:00.000Z',
@@ -1871,11 +1873,11 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       isPidAlive: (pid: number) => pid === 44444,
     };
 
-    const first = await findActiveStage4Metas(dir, filter);
+    const first = await findActiveConvergenceMetas(dir, filter);
     expect(first.map((m) => m.id)).toEqual(['inv-w1', 'inv-w2', 'inv-w3']);
 
     // Cache hit when agentsDir mtime unchanged still returns all 3 in order
-    const cached = await findActiveStage4Metas(dir, filter);
+    const cached = await findActiveConvergenceMetas(dir, filter);
     expect(cached.map((m) => m.id)).toEqual(['inv-w1', 'inv-w2', 'inv-w3']);
 
     // Completing w2 in place prunes only w2 on cache hit, keeping w1 and w3
@@ -1884,7 +1886,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       status: 'ok', pid: 44444, hostname: 'h1', sessionId: 'ses-live',
       startedAt: '2026-12-14T14:00:20.000Z',
     });
-    const afterOneDone = await findActiveStage4Metas(dir, filter);
+    const afterOneDone = await findActiveConvergenceMetas(dir, filter);
     expect(afterOneDone.map((m) => m.id)).toEqual(['inv-w1', 'inv-w3']);
   });
 
@@ -1909,6 +1911,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
       // Round 1: completed wave with 3 clusters (merged, conflicted, regressed)
       recordVerificationPass(ledger, 0, {
+        scopeId: 'oracle',
         treeOid: tree1,
         createdAt: '2026-12-14T15:00:00.000Z',
         oraclePassed: false,
@@ -2011,6 +2014,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
       // Round 2: in-flight live wave with 3 workers (2 running, 1 finished with no-edits)
       recordVerificationPass(ledger, 0, {
+        scopeId: 'oracle',
         treeOid: tree2,
         createdAt: '2026-12-14T15:03:00.000Z',
         oraclePassed: false,
@@ -2078,7 +2082,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       currentStage: 4,
       activeWorkers: 0,
     };
-    const reconciled = await reconcileStage4Snapshot(baseSnap, {
+    const reconciled = await reconcileConvergenceSnapshots(baseSnap, {
       stateDir: dir,
       dbPath,
       lockAcquiredAt: '2026-12-14T14:55:00.000Z',
@@ -2145,6 +2149,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     try {
       fbLedger.initRun({ runId: 'run-fb', planHash: 'f'.repeat(64), activeCommit: tree1, status: 'running', generation: 0 });
       recordVerificationPass(fbLedger, 0, {
+        scopeId: 'oracle',
         treeOid: tree1,
         createdAt: '2026-12-14T16:00:00.000Z',
         oraclePassed: false,
@@ -2159,7 +2164,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         status: 'running', pid: process.pid, startedAt: `2026-12-14T16:00:0${i}.000Z`,
       });
     }
-    const fbRec = await reconcileStage4Snapshot(
+    const fbRec = await reconcileConvergenceSnapshots(
       { ...createWaitingSnapshot('fb-proj'), runId: 'run-fb', runStatus: 'running', currentStage: 4, activeWorkers: 0 },
       { stateDir: fallbackDir, dbPath: fallbackDb, lockAcquiredAt: '2026-12-14T15:55:00.000Z', lockPid: process.pid },
     );
@@ -2178,7 +2183,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     // Legacy pre-PR #431 Stage4ProgressView without activeInvocations never throws in SSR
     const legacyS4 = { ...s4, activeInvocations: undefined } as unknown as Stage4ProgressView;
     const legacyHtml = await renderMigrationVisualizerHtml({ ...reconciled, stage4: legacyS4 });
-    expect(legacyHtml).toContain('Stage 4: Finalize &amp; Certify');
+    expect(legacyHtml).toContain('Stage 4: Functional &amp; Oracle Convergence');
   });
 
   it('rejects crashed prior-session running wave/merge spans after Session 2 resumes and maps abandoned spans to failed when dead', async () => {
@@ -2196,6 +2201,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         generation: 0,
       });
       recordVerificationPass(ledger, 0, {
+        scopeId: 'oracle',
         treeOid: tree1,
         createdAt: '2026-12-14T10:00:00.000Z',
         oraclePassed: false,
@@ -2250,7 +2256,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     }
 
     // 1. Resumed Session 2 (activeSessionId = 'ses-2'): Session 1's running wave/worker/merge spans must NOT stay live
-    const resumed = await loadStage4Progress({
+    const resumed = await loadConvergenceProgress({ stage: 4,
       stateDir: dir,
       dbPath,
       currentStage: 4,
@@ -2272,7 +2278,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(resumed!.activeInvocations[0]?.role).toBe('resolver');
 
     // 2. Same pre-lock rejection when activeSessionId is absent (relying on lockAcquiredAt)
-    const resumedByLock = await loadStage4Progress({
+    const resumedByLock = await loadConvergenceProgress({ stage: 4,
       stateDir: dir,
       dbPath,
       currentStage: 4,
@@ -2288,7 +2294,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(resumedByLock!.rounds[0]?.wave?.workers.map((w) => w.status)).toEqual(['failed', 'no-edits']);
 
     // 3. Inspected while dead (runStatus === 'failed'): abandoned running spans map to 'failed', never 'completed' or 'merging'
-    const dead = await loadStage4Progress({
+    const dead = await loadConvergenceProgress({ stage: 4,
       stateDir: dir,
       dbPath,
       currentStage: 4,
@@ -2442,7 +2448,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         legacyLedger.recordInvocation({
           id: `inv-legacy-${i}`,
           generation: 0,
-          stage: 4,
+          stage: 5,
           role: 'resolver',
           model: 'sonnet',
           attempt: i <= 30 ? i : i - 30,
@@ -2460,13 +2466,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       legacyLedger.close();
     }
 
-    const legacyView = await loadStage4Progress({
+    const legacyView = await loadConvergenceProgress({ stage: 5,
       stateDir: legacyDir,
       dbPath: legacyDb,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'failed',
       safePoints: [],
-      maxStage4Rounds: 50,
+      maxConvergenceRounds: 50,
       // Single synthesized pseudo-session covering the entire run (as projectSessions produces on <20m resume)
       sessions: [
         {
@@ -2520,13 +2526,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       lockLedger.close();
     }
 
-    const lockView = await loadStage4Progress({
+    const lockView = await loadConvergenceProgress({ stage: 5,
       stateDir: lockDir,
       dbPath: lockDb,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 50,
+      maxConvergenceRounds: 50,
       lockAcquiredAt: '2026-12-14T10:15:00.000Z',
     });
     expect(lockView?.currentRound).toBe(5);
@@ -2556,8 +2562,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         const spId = spanLedger.startSpan({
           sessionId: sesId,
           generation: 0,
-          stage: 4,
-          kind: 'stage4-round',
+          stage: 5,
+          kind: 'stage5-round',
           label: isSes2 ? `Stage 4 round ${i} (session ${sessionAttempt}/50)` : `Stage 4 round ${i}/50`,
           startedAt: spStart,
           meta: { round: i, attempt: i, sessionAttempt, maxAttempts: 50 },
@@ -2574,13 +2580,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       spanLedger.close();
     }
 
-    const spanView = await loadStage4Progress({
+    const spanView = await loadConvergenceProgress({ stage: 5,
       stateDir: spanDir,
       dbPath: spanDb,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 50,
+      maxConvergenceRounds: 50,
       activeSessionId: 'ses-2',
     });
     expect(spanView?.currentRound).toBe(54);
@@ -2588,13 +2594,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(formatStage4RoundPillLabel(spanView!)).toBe('Round 54 · session 4/50');
 
     // When a brand-new Session 3 starts before recording any gates, currentSessionRound resets cleanly to 0
-    const ses3StartView = await loadStage4Progress({
+    const ses3StartView = await loadConvergenceProgress({ stage: 5,
       stateDir: spanDir,
       dbPath: spanDb,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 50,
+      maxConvergenceRounds: 50,
       activeSessionId: 'ses-3',
     });
     expect(ses3StartView?.currentRound).toBe(54);
@@ -2636,7 +2642,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ];
       for (const g of gates) {
         ledger.recordGateResult(0, {
-          id: `stage4:verified:${g.name}:${randomUUID().slice(0, 8)}`,
+          id: `stage5:verified:${g.name}:${randomUUID().slice(0, 8)}`,
           scopeKind: 'stage',
           scopeId: 'verified',
           gateName: g.name,
@@ -2711,19 +2717,19 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         oraclePassed: true,
       });
 
-      // Verify countStage4VerifiedRounds agrees identically with loadStage4Progress
-      expect(countStage4VerifiedRounds(ledger.listGateResults({ generation: 0, scopeId: 'verified' }))).toBe(4);
+      // Verify countConvergenceRounds agrees identically with loadConvergenceProgress
+      expect(countConvergenceRounds(ledger.listGateResults({ generation: 0, scopeId: 'verified' }), 'verified')).toBe(4);
     } finally {
       ledger.close();
     }
 
-    const view = await loadStage4Progress({
+    const view = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'completed',
       safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T10:09:00.000Z' }],
-      maxStage4Rounds: 10,
+      maxConvergenceRounds: 10,
       activeSessionId: 'ses-2',
     });
 
@@ -2775,8 +2781,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const sp1 = ledger.startSpan({
         sessionId: 'ses-1',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-round',
+        stage: 5,
+        kind: 'stage5-round',
         label: 'Stage 4 round 1/50',
         startedAt: '2026-12-14T10:00:00.000Z',
         meta: { round: 1, attempt: 1, sessionAttempt: 1, maxAttempts: 50 },
@@ -2793,8 +2799,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const sp2 = ledger.startSpan({
         sessionId: 'ses-1',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-round',
+        stage: 5,
+        kind: 'stage5-round',
         label: 'Stage 4 round 2/50',
         startedAt: '2026-12-14T10:00:00.700Z',
         meta: { round: 2, attempt: 2, sessionAttempt: 2, maxAttempts: 50 },
@@ -2811,8 +2817,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const sp3 = ledger.startSpan({
         sessionId: 'ses-2',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-round',
+        stage: 5,
+        kind: 'stage5-round',
         label: 'Stage 4 round 3 (session 1/50)',
         startedAt: '2026-12-14T10:00:01.800Z',
         meta: { round: 3, attempt: 3, sessionAttempt: 1, maxAttempts: 50 },
@@ -2828,13 +2834,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       ledger.close();
     }
 
-    const view = await loadStage4Progress({
+    const view = await loadConvergenceProgress({ stage: 5,
       stateDir: dir,
       dbPath,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 50,
+      maxConvergenceRounds: 50,
       activeSessionId: 'ses-2',
     });
 
@@ -2863,8 +2869,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const js1 = jLedger.startSpan({
         sessionId: 'ses-1',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-round',
+        stage: 5,
+        kind: 'stage5-round',
         startedAt: '2026-12-14T10:00:00.000Z',
         meta: { round: 1, attempt: 1, sessionAttempt: 1, maxAttempts: 50 },
       });
@@ -2880,8 +2886,8 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       const js2 = jLedger.startSpan({
         sessionId: 'ses-2',
         generation: 0,
-        stage: 4,
-        kind: 'stage4-round',
+        stage: 5,
+        kind: 'stage5-round',
         startedAt: '2026-12-14T10:00:01.400Z',
         meta: { round: 2, attempt: 2, sessionAttempt: 1, maxAttempts: 50 },
       });
@@ -2890,13 +2896,13 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       jLedger.close();
     }
 
-    const jitterView = await loadStage4Progress({
+    const jitterView = await loadConvergenceProgress({ stage: 5,
       stateDir: jitterDir,
       dbPath: jitterDb,
-      currentStage: 4,
+      currentStage: 5,
       runStatus: 'running',
       safePoints: [],
-      maxStage4Rounds: 50,
+      maxConvergenceRounds: 50,
     });
     expect(jitterView?.rounds[0]?.sessionId).toBe('ses-1');
   });
@@ -2986,5 +2992,181 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       expect(stepMatch![1]!.startsWith(expectedSubPrefix)).toBe(true);
       expect(stepMatch![1]).not.toContain(forbidden);
     }
+  });
+
+  it('excludes advisory *-diff-audit gate rows from round counting, latestGates, and Stage 4 status transitions', async () => {
+    const dir = await makeTempDir('stage4-diff-audit-excluded');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-diff-audit-obs',
+        planHash: 'd'.repeat(64),
+        activeCommit: tree2,
+        status: 'running',
+        generation: 0,
+      });
+      recordVerificationPass(ledger, 0, {
+        scopeId: 'oracle',
+        treeOid: tree1,
+        createdAt: '2026-12-14T16:00:00.000Z',
+        oraclePassed: false,
+        oracleFindings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'r1 mismatch' }],
+      });
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:oracle-diff-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'oracle',
+        gateName: 'oracle-diff-audit',
+        treeOid: tree2,
+        passed: false,
+        findings: [{ id: 'da-1', severity: 'critical', category: 'parity', message: 'advisory diff regression' }],
+        durationMs: 2500,
+        createdAt: '2026-12-14T16:01:00.000Z',
+      });
+      ledger.recordGateResult(0, {
+        id: 'stage4:verified:diff-audit:2',
+        scopeKind: 'stage',
+        scopeId: 'oracle',
+        gateName: 'diff-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        durationMs: 1000,
+        createdAt: '2026-12-14T16:01:05.000Z',
+      });
+
+      expect(countConvergenceRounds(ledger.listGateResults({ generation: 0, scopeId: 'oracle' }), 'oracle')).toBe(1);
+    } finally {
+      ledger.close();
+    }
+
+    const view = await loadConvergenceProgress({ stage: 4,
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+      maxConvergenceRounds: 5,
+    });
+    expect(view).toBeDefined();
+    expect(view!.currentRound).toBe(1);
+    expect(view!.rounds).toHaveLength(1);
+    expect(view!.latestGates.some((g) => g.gateName.includes('diff-audit'))).toBe(false);
+    expect(view!.status).toBe('resolving');
+  });
+
+  it('does not mark Stage 5 verify substep done vacuously on audit-only rounds and aligns workspace gate attribution across Stage 4/5 (Must-Fix 8 & Should-Fix 4)', async () => {
+    const dir = await makeTempDir('stage5-audit-only-and-workspace-scope');
+    const dbPath = join(dir, 'run.db');
+    const tree1 = '1'.repeat(40);
+    const tree2 = '2'.repeat(40);
+
+    const ledger = new RunLedger(dbPath);
+    try {
+      ledger.initRun({
+        runId: 'run-mf8',
+        planHash: 'm'.repeat(64),
+        activeCommit: tree1,
+        status: 'running',
+        generation: 0,
+      });
+
+      // Stage 5 round containing ONLY an audit gate (zero non-audit gates)
+      ledger.recordGateResult(0, {
+        id: 'stage5:verified:verified-cross-unit-audit:1',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: tree1,
+        passed: false,
+        findings: [{ id: 'a1', severity: 'major', category: 'parity', message: 'audit defect' }],
+        durationMs: 2500,
+        createdAt: '2026-12-14T18:00:00.000Z',
+      });
+
+      // Workspace-scoped gate without stage5: prefix -> attributes to Stage 4 (not Stage 5)
+      ledger.recordGateResult(0, {
+        id: 'workspace:build:1',
+        scopeKind: 'workspace',
+        scopeId: 'workspace',
+        gateName: 'workspace-build',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        durationMs: 1000,
+        createdAt: '2026-12-14T17:55:00.000Z',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const s5Running = await loadConvergenceProgress({
+      stage: 5,
+      stateDir: dir,
+      dbPath,
+      currentStage: 5,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(s5Running).toBeDefined();
+    // Only the audit gate is in Stage 5 (workspace:build:1 belongs to Stage 4, not Stage 5!)
+    expect(s5Running!.rounds).toHaveLength(1);
+    expect(s5Running!.rounds[0]!.gates.map((g) => g.gateName)).toEqual(['verified-cross-unit-audit']);
+    // Must-Fix 8: nonAuditGates is empty -> latestNonAuditPassed MUST be false, so verify substep is NOT 'done'!
+    expect(s5Running!.substeps?.find((s) => s.key === 'verify')?.status).not.toBe('done');
+
+    const s5Failed = await loadConvergenceProgress({
+      stage: 5,
+      stateDir: dir,
+      dbPath,
+      currentStage: 5,
+      runStatus: 'failed',
+      safePoints: [],
+    });
+    expect(s5Failed!.substeps?.find((s) => s.key === 'verify')?.status).toBe('failed');
+
+    // Should-Fix 4: workspace-scoped gate without stage5: prefix shows up in Stage 4!
+    const s4View = await loadConvergenceProgress({
+      stage: 4,
+      stateDir: dir,
+      dbPath,
+      currentStage: 4,
+      runStatus: 'running',
+      safePoints: [],
+    });
+    expect(s4View).toBeDefined();
+    expect(s4View!.latestGates.map((g) => g.gateName)).toEqual(['workspace-build']);
+
+    // Stage 5 stopped cleanly at safe/verified after synthesized passing audit gate reports status='passed'
+    const ledger2 = new RunLedger(dbPath);
+    try {
+      ledger2.recordGateResult(0, {
+        id: 'stage5:verified:verified-cross-unit-audit:2',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        evidence: { gateKind: 'semantic-audit', status: 'passed', checkedFiles: ['src/lib.rs'] },
+        durationMs: 100,
+        createdAt: '2026-12-14T18:05:00.000Z',
+      });
+    } finally {
+      ledger2.close();
+    }
+    const s5StoppedVerified = await loadConvergenceProgress({
+      stage: 5,
+      stateDir: dir,
+      dbPath,
+      currentStage: 5,
+      runStatus: 'stopped',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T18:05:01.000Z' }],
+    });
+    expect(s5StoppedVerified?.status).toBe('passed');
   });
 });

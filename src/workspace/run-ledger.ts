@@ -542,6 +542,7 @@ CREATE TABLE IF NOT EXISTS gate_results (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gate_results_created_at ON gate_results(created_at);
+CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid);
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,
@@ -690,13 +691,21 @@ function computeDurationMs(startedAt: string, endedAt: string): number {
 export class RunLedger {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly onWarn?: (message: string) => void;
   private closed = false;
   private txDepth = 0;
   private readonly tablePresenceCache = new Map<string, boolean>();
   private readonly tableColumnsCache = new Map<string, ReadonlySet<string>>();
 
-  constructor(dbPath: string, options?: { readonly readOnly?: boolean }) {
+  constructor(
+    dbPath: string,
+    options?: {
+      readonly readOnly?: boolean;
+      readonly onWarn?: (message: string) => void;
+    },
+  ) {
     this.dbPath = dbPath;
+    this.onWarn = options?.onWarn;
     if (options?.readOnly) {
       this.db = new DatabaseSync(dbPath, { open: true, readOnly: true });
       this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -723,6 +732,9 @@ export class RunLedger {
       }
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status)');
+    if (this.hasTable('gate_results')) {
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid)');
+    }
     if (Number(this.getPragma('user_version')) < 2) this.db.exec('PRAGMA user_version = 2');
   }
 
@@ -1521,6 +1533,12 @@ export class RunLedger {
     });
   }
 
+  deleteFlowSnapshot(expectedGeneration: number, flowId: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db.prepare('DELETE FROM flow_snapshots WHERE flow_id = ?').run(flowId);
+    });
+  }
+
   /** Reserve a receipt before dispatch so a process crash cannot disappear from usage coverage. */
   beginInvocation(input: RecordInvocationInput): void {
     this.writeInvocation({ ...input, status: 'failed', usageStatus: 'unavailable' }, true);
@@ -1955,7 +1973,7 @@ export class RunLedger {
       // Abort any uncommitted pending intents from prior generations.
       this.db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
 
-      // Invalidate flow snapshots and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
+      // Invalidate flow snapshots (including nested Stage 4/5 Cadre checkpoints) and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
       this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
 
@@ -2183,6 +2201,7 @@ export class RunLedger {
     readonly scopeKind?: string;
     readonly scopeId?: string;
     readonly generation?: number;
+    readonly treeOid?: string;
   }): GateResultRow[] {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
@@ -2197,6 +2216,10 @@ export class RunLedger {
     if (filter?.generation !== undefined) {
       clauses.push('generation = ?');
       params.push(filter.generation);
+    }
+    if (filter?.treeOid !== undefined) {
+      clauses.push('tree_oid = ?');
+      params.push(filter.treeOid);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const durationCol = this.hasColumn('gate_results', 'duration_ms')
@@ -2294,10 +2317,19 @@ export class RunLedger {
       .prepare('SELECT flow_id, generation, snapshot_json, updated_at FROM flow_snapshots WHERE flow_id = ?')
       .get(flowId) as RawRow | undefined;
     if (!row) return undefined;
+    let snapshot: unknown;
+    try {
+      snapshot = parseJson<unknown>(str(row['snapshot_json']));
+    } catch (err) {
+      this.onWarn?.(
+        `Failed to parse flow_snapshots JSON for flow "${flowId}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
     return {
       flowId: str(row['flow_id']),
       generation: num(row['generation']),
-      snapshot: parseJson<unknown>(str(row['snapshot_json'])),
+      snapshot,
       updatedAt: str(row['updated_at']),
     };
   }
@@ -2326,7 +2358,7 @@ export class RunLedger {
   }
 
   /**
-   * Extract latest flow `status` and `error` directly in SQLite without
+   * Extract latest top-level flow `status` and `error` directly in SQLite without
    * transferring or parsing multi-megabyte `snapshot_json` payloads.
    */
   getLatestFlowStatus(generation?: number): FlowStatusSummary | undefined {
@@ -2348,15 +2380,16 @@ export class RunLedger {
         updated_at
       FROM flow_snapshots
     `;
+    const orderClause = `ORDER BY CASE WHEN instr(flow_id, '/') = 0 THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 1`;
     let row: RawRow | undefined;
     if (generation !== undefined) {
       row = this.db
-        .prepare(`${selectClause} WHERE generation = ? ORDER BY updated_at DESC LIMIT 1`)
+        .prepare(`${selectClause} WHERE generation = ? ${orderClause}`)
         .get(generation) as RawRow | undefined;
     }
     if (!row) {
       row = this.db
-        .prepare(`${selectClause} ORDER BY updated_at DESC LIMIT 1`)
+        .prepare(`${selectClause} ${orderClause}`)
         .get() as RawRow | undefined;
     }
     if (!row) return undefined;
