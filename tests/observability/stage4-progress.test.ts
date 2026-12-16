@@ -3140,5 +3140,33 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     });
     expect(s4View).toBeDefined();
     expect(s4View!.latestGates.map((g) => g.gateName)).toEqual(['workspace-build']);
+
+    // Stage 5 stopped cleanly at safe/verified after synthesized passing audit gate reports status='passed'
+    const ledger2 = new RunLedger(dbPath);
+    try {
+      ledger2.recordGateResult(0, {
+        id: 'stage5:verified:verified-cross-unit-audit:2',
+        scopeKind: 'stage',
+        scopeId: 'verified',
+        gateName: 'verified-cross-unit-audit',
+        treeOid: tree2,
+        passed: true,
+        findings: [],
+        evidence: { gateKind: 'semantic-audit', status: 'passed', checkedFiles: ['src/lib.rs'] },
+        durationMs: 100,
+        createdAt: '2026-12-14T18:05:00.000Z',
+      });
+    } finally {
+      ledger2.close();
+    }
+    const s5StoppedVerified = await loadConvergenceProgress({
+      stage: 5,
+      stateDir: dir,
+      dbPath,
+      currentStage: 5,
+      runStatus: 'stopped',
+      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: '2026-12-14T18:05:01.000Z' }],
+    });
+    expect(s5StoppedVerified?.status).toBe('passed');
   });
 });

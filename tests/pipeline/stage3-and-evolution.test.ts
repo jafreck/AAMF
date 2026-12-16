@@ -610,7 +610,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
-                findings: [{ id: 'parity:crates/core/src/core.rs:contested', severity: 'major', category: 'parity', message: 'contested style/parity', filePath: 'crates/core/src/core.rs' }],
+                findings: [{ id: 'parity:crates/core/src/core.rs:contested', severity: 'major', category: 'parity', message: 'contested style/parity', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'] }],
               };
             }
             return {
@@ -1105,6 +1105,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                           category: 'parity',
                           message: 'bug in shard 1',
                           filePath: 'crates/core/src/mod_01.rs',
+                          repairPaths: ['crates/core/src/mod_01.rs'],
                         },
                       ],
                     })}\n\`\`\``,
@@ -1129,6 +1130,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                           category: 'parity',
                           message: 'bug in shard 3',
                           filePath: 'crates/core/src/mod_14.rs',
+                          repairPaths: ['crates/core/src/mod_14.rs'],
                         },
                       ],
                     })}\n\`\`\``,
@@ -1186,6 +1188,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                       category: 'style',
                       message: 'unlinked pre-existing finding without causedByChange',
                       filePath: 'crates/core/src/mod_13.rs',
+                      repairPaths: ['crates/core/src/mod_13.rs'],
                     },
                   ],
                 })}\n\`\`\``,
@@ -1320,7 +1323,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/part_a.rs'], checkedSymbols: ['fn_a'] },
-                findings: [{ id: 'f:a:1', severity: 'major', category: 'parity', message: 'fix part_a', filePath: 'crates/core/src/part_a.rs' }],
+                findings: [{ id: 'f:a:1', severity: 'major', category: 'parity', message: 'fix part_a', filePath: 'crates/core/src/part_a.rs', repairPaths: ['crates/core/src/part_a.rs'] }],
               };
             }
           }
@@ -3336,7 +3339,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/c.rs'], checkedSymbols: ['fn_c'] },
-                findings: [{ id: 'aud-c-1', severity: 'major', category: 'parity', filePath: 'crates/wide/src/c.rs', message: 'Use shared spine_c_helper instead of inline constant' }],
+                findings: [{ id: 'aud-c-1', severity: 'major', category: 'parity', filePath: 'crates/wide/src/c.rs', repairPaths: ['crates/wide/src/c.rs'], message: 'Use shared spine_c_helper instead of inline constant' }],
                 apiChangeRequest: {
                   targetUnit: 'wide',
                   kind: 'additive',
@@ -3968,6 +3971,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 category: 'parity',
                 message: `defect ${i + 1}`,
                 filePath: 'crates/core/src/core.rs',
+                repairPaths: ['crates/core/src/core.rs'],
                 line: 1,
               }));
               return {
@@ -4159,7 +4163,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
-                findings: [{ id: 'parity:a:f0_bug', severity: 'critical', category: 'parity', message: 'wrong offset', filePath: 'crates/wide/src/a.rs', line: 1 }],
+                findings: [{ id: 'parity:a:f0_bug', severity: 'critical', category: 'parity', message: 'wrong offset', filePath: 'crates/wide/src/a.rs', repairPaths: ['crates/wide/src/a.rs'], line: 1 }],
               };
             }
             if (leafAAudits === 2) {
@@ -4170,7 +4174,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
-                findings: [{ id: 'parity:a:r2_new', severity: 'major', category: 'parity', message: 'r2 regression', filePath: 'crates/wide/src/a.rs', line: 1, causedByChange: 'fn_a' }],
+                findings: [{ id: 'parity:a:r2_new', severity: 'major', category: 'parity', message: 'r2 regression', filePath: 'crates/wide/src/a.rs', repairPaths: ['crates/wide/src/a.rs'], line: 1, causedByChange: 'fn_a' }],
               };
             }
             secondAuditPromptSawOriginalF0Only =
@@ -4799,7 +4803,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
-                findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', line: 1 }],
+                findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', repairPaths: ['crates/core/src/mod_01.rs'], line: 1 }],
               };
             }
             if (shardNum === 3) {
@@ -4809,7 +4813,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
-                findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', line: 1 }],
+                findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
               };
             }
             return {
@@ -4831,7 +4835,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
-                findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', line: 1 }],
+                findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
               };
             }
             return {
@@ -4952,7 +4956,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               outputFiles: [],
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
-              findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', line: 1 }],
+              findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', repairPaths: ['crates/core/src/mod_01.rs'], line: 1 }],
             };
           }
           if (shardNum === 3) {
@@ -4962,7 +4966,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               outputFiles: [],
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
-              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', line: 1 }],
+              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
             };
           }
           return {
@@ -4983,7 +4987,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               outputFiles: [],
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
-              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', line: 1 }],
+              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
             };
           }
           return {
@@ -5151,6 +5155,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 category: 'parity',
                 message: 'shard 1 parity bug',
                 filePath: 'crates/core/src/mod_01.rs',
+                repairPaths: ['crates/core/src/mod_01.rs'],
                 line: 1,
               },
             ],
@@ -5922,6 +5927,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                         category: 'parity',
                         message: 'needs 4 upstream helpers across core and vfs',
                         filePath: 'crates/capi/src/capi.rs',
+                        repairPaths: ['crates/capi/src/capi.rs'],
                       },
                     ],
                     // 1st evolution from Sweep 1 auditor
@@ -6109,6 +6115,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 category: 'missing-export',
                 message: 'Declared public ABI export capi_open is not exported',
                 filePath: 'crates/capi/src/capi.rs',
+                repairPaths: ['crates/capi/src/capi.rs'],
               },
             ],
           };
@@ -6217,7 +6224,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                   outputFiles: [],
                   passed: false,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
-                  findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs parity fix', filePath: 'crates/app/src/app.rs' }],
+                  findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs parity fix', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                 };
               }
             }
@@ -6353,7 +6360,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                   outputFiles: [],
                   passed: false,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
-                  findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs fix', filePath: 'crates/app/src/app.rs' }],
+                  findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs fix', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                   // Consumes the 1/1 unit evolution budget in Sweep 1
                   apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'initial', proposedApi: 'pub fn core_init() -> i32' },
                 };

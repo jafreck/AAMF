@@ -5,22 +5,16 @@ import {
   ArchitectOutputSchema,
   AuditorOutputSchema,
   ImplementerOutputSchema,
-  PromptAssembler,
   ROLE_OUTPUT_SCHEMAS,
   ROLE_REGISTRY,
   ResolverOutputSchema,
-  RemediationPlanSchema,
-  Stage5DisputeAdjudicationSchema,
   MISSING_BLOCK_ERROR,
   defaultTemplateRoot,
-  parseOutputWithSchema,
   parseRoleOutput,
   renderSchemaSummary,
-  renderSchemaSummaryForZod,
   resolveTemplatePath,
   roleHasCapability,
 } from '../../src/agents/index.js';
-import { parseMigrationSpec } from '../../src/spec/loader.js';
 import type { AgentRole } from '../../src/spec/contracts.js';
 
 describe('roles, templates, and schemas', () => {
@@ -37,13 +31,13 @@ describe('roles, templates, and schemas', () => {
 
     expect(ROLE_REGISTRY.architect).toMatchObject({
       stage: 1,
-      stages: [1, 4, 5],
+      stages: [1],
       defaultTier: 'frontier',
       readOnly: true,
       sandboxProfile: 'online-agent',
     });
     expect(roleHasCapability('architect', 'source-kb')).toBe(true);
-    expect(roleHasCapability('architect', 'target-kb')).toBe(true);
+    expect(roleHasCapability('architect', 'target-kb')).toBe(false);
     expect(ROLE_REGISTRY.implementer).toMatchObject({
       stage: 3,
       defaultTier: 'balanced',
@@ -138,6 +132,13 @@ describe('roles, templates, and schemas', () => {
     expect(auditorTemplate).toContain('policy-compliant target standard-library semantics');
     expect(auditorTemplate).toContain('unwired-integration');
     expect(auditorTemplate).toContain('missing-export');
+    expect(auditorTemplate).toContain('true root cause anywhere in the workspace');
+    expect(auditorTemplate).toContain('repairPaths');
+    expect(auditorTemplate).toContain('sourceRef');
+    expect(auditorTemplate).toContain('verdicts');
+
+    const resolverTemplate = await readFile(resolveTemplatePath('resolver'), 'utf-8');
+    expect(resolverTemplate).toContain('differential regression test');
   });
 
   it.each(AGENT_ROLES)('renders a deterministic JSON Schema summary for %s', (role: AgentRole) => {
@@ -238,6 +239,41 @@ describe('roles, templates, and schemas', () => {
     });
     expect(criticalFindingPass.success).toBe(false);
 
+    // Auditor cannot pass when any verdict has status "incomplete"
+    const incompleteVerdictPass = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Claimed pass despite incomplete verdict',
+      passed: true,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [],
+      verdicts: [
+        { findingId: 'parity:src/codec.rs:decode_frame', status: 'incomplete', evidence: 'Still fails edge case' },
+      ],
+    });
+    expect(incompleteVerdictPass.success).toBe(false);
+
+    // Valid confirmation output with confirmed-fixed + invalid verdicts and optional sourceRef passes
+    const validVerdictsPass = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Confirmed fixes and closed invalid finding',
+      passed: true,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [
+        {
+          id: 'style:src/codec.rs:nit',
+          severity: 'minor',
+          category: 'style',
+          sourceRef: 'src/codec.c::decode_frame',
+          message: 'Minor doc note',
+        },
+      ],
+      verdicts: [
+        { findingId: 'parity:src/codec.rs:decode_frame', status: 'confirmed-fixed', evidence: 'Checked src/codec.rs:42' },
+        { findingId: 'parity:src/codec.rs:contested', status: 'invalid', evidence: 'Exported at src/codec.rs::decode_frame' },
+      ],
+    });
+    expect(validVerdictsPass.success).toBe(true);
+
     // Non-empty coverage with zero critical/major findings passes
     const validPass = AuditorOutputSchema.safeParse({
       status: 'completed',
@@ -255,7 +291,7 @@ describe('roles, templates, and schemas', () => {
     });
     expect(validPass.success).toBe(true);
 
-    // Failing audit with findings is valid
+    // Failing audit with major finding and valid repairPaths is valid
     const validFail = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Found parity defect in decode_frame',
@@ -268,12 +304,69 @@ describe('roles, templates, and schemas', () => {
           category: 'parity',
           message: 'Empty buffer edge case panics instead of returning error',
           filePath: 'src/codec.rs',
+          repairPaths: ['src/codec.rs'],
           line: 42,
           suggestedFix: 'Return CodecError::EmptyInput on empty slice',
         },
       ],
     });
     expect(validFail.success).toBe(true);
+
+    // Critical finding missing repairPaths is rejected
+    const missingRepairCritical = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Critical finding without repairPaths',
+      passed: false,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [
+        {
+          id: 'parity:src/codec.rs:crc',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'src/codec.rs',
+          message: 'Missing CRC check',
+        },
+      ],
+    });
+    expect(missingRepairCritical.success).toBe(false);
+
+    // Major finding with empty repairPaths is rejected
+    const emptyRepairMajor = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Major finding with empty repairPaths',
+      passed: false,
+      coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
+      findings: [
+        {
+          id: 'parity:src/codec.rs:empty',
+          severity: 'major',
+          category: 'parity',
+          filePath: 'src/codec.rs',
+          repairPaths: [],
+          message: 'Missing edge case',
+        },
+      ],
+    });
+    expect(emptyRepairMajor.success).toBe(false);
+
+    // Critical finding pointing repairPaths to upstream root cause is accepted
+    const crossUnitRepair = AuditorOutputSchema.safeParse({
+      status: 'completed',
+      summary: 'Upstream root cause traced',
+      passed: false,
+      coverage: { checkedFiles: ['crates/app/src/a.rs'], checkedSymbols: ['run'] },
+      findings: [
+        {
+          id: 'parity:crates/app/src/a.rs:run',
+          severity: 'critical',
+          category: 'parity',
+          filePath: 'crates/app/src/a.rs',
+          repairPaths: ['crates/core/src/shared.rs'],
+          message: 'Upstream helper returns wrong code',
+        },
+      ],
+    });
+    expect(crossUnitRepair.success).toBe(true);
   });
 
   it('extracts and validates fenced aamf-json blocks via parseRoleOutput', () => {
@@ -318,129 +411,6 @@ describe('roles, templates, and schemas', () => {
     if (!schemaErr.ok) {
       expect(schemaErr.error).toContain('schema validation failed');
     }
-  });
-
-  it('validates RemediationPlanSchema, Stage5DisputeAdjudicationSchema, parseOutputWithSchema, and PromptAssembler outputSchema caching', async () => {
-    const validPlan = {
-      status: 'completed' as const,
-      summary: 'Grouped 3 findings into 1 work package and collapsed 1 duplicate',
-      outputFiles: [],
-      notes: 'Prioritized shared lock seam',
-      duplicates: [
-        { duplicateId: 'f-dup', canonicalId: 'f-1', reason: 'Same missing lock release across shards' },
-      ],
-      packages: [
-        {
-          id: 'wp-1',
-          title: 'Unify lock guard seam',
-          findingIds: ['f-1', 'f-2'],
-          targetUnits: ['core', 'engine'],
-          affectedPaths: ['crates/core/src/lock.rs', 'crates/engine/src/host.rs'],
-          dependsOn: [],
-          designBrief: 'Refactor shared lock trait to own guard drop semantics.',
-          antiPatterns: ['Do not snapshot lock state at each callsite'],
-          verificationHint: 'Run workspace build and tests.',
-        },
-      ],
-    };
-
-    expect(RemediationPlanSchema.safeParse(validPlan).success).toBe(true);
-    // Tolerates legacy 'ok' status as well
-    expect(RemediationPlanSchema.safeParse({ ...validPlan, status: 'ok' }).success).toBe(true);
-    // Allows packages: [] when disputedFindings is non-empty
-    expect(
-      RemediationPlanSchema.safeParse({
-        status: 'completed',
-        summary: 'All findings disputed with evidence',
-        outputFiles: [],
-        packages: [],
-        disputedFindings: [
-          {
-            findingId: 'f-1',
-            reason: 'already-fixed',
-            evidence: 'Verified symbol is exported at crates/core/src/lib.rs:10',
-            citedFiles: ['crates/core/src/lib.rs'],
-          },
-        ],
-      }).success,
-    ).toBe(true);
-    // Rejects non-empty outputFiles (read-only role) and empty packages + empty disputes
-    expect(
-      RemediationPlanSchema.safeParse({ ...validPlan, outputFiles: ['a.rs'] }).success,
-    ).toBe(false);
-    expect(
-      RemediationPlanSchema.safeParse({ ...validPlan, packages: [] }).success,
-    ).toBe(false);
-
-    // Stage5DisputeAdjudicationSchema requires non-empty coverage and verdicts
-    expect(
-      Stage5DisputeAdjudicationSchema.safeParse({
-        status: 'completed',
-        summary: 'Adjudicated disputed finding',
-        outputFiles: [],
-        coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['foo'] },
-        verdicts: [{ findingId: 'f-1', decision: 'dismissed', rationale: 'Export verified on disk' }],
-      }).success,
-    ).toBe(true);
-    expect(
-      Stage5DisputeAdjudicationSchema.safeParse({
-        status: 'completed',
-        summary: 'Missing coverage',
-        outputFiles: [],
-        coverage: { checkedFiles: [], checkedSymbols: [] },
-        verdicts: [{ findingId: 'f-1', decision: 'dismissed', rationale: 'Empty coverage' }],
-      }).success,
-    ).toBe(false);
-
-    const parsed = parseOutputWithSchema(
-      'architect',
-      `\`\`\`aamf-json\n${JSON.stringify(validPlan)}\n\`\`\``,
-      RemediationPlanSchema,
-    );
-    expect(parsed.ok).toBe(true);
-    if (parsed.ok) {
-      expect(parsed.data.packages[0]?.id).toBe('wp-1');
-    }
-
-    const renderedCustom = renderSchemaSummaryForZod(RemediationPlanSchema);
-    expect(renderedCustom).toBe(renderSchemaSummaryForZod(RemediationPlanSchema));
-    expect(renderedCustom).toContain('"packages"');
-    expect(renderedCustom).toContain('"designBrief"');
-
-    const spec = parseMigrationSpec({
-      projectName: 'schema-override-test',
-      source: { path: '/tmp/src', language: 'c' },
-      target: { outputPath: '/tmp/out', language: 'rust' },
-      pipeline: { stateDir: '/tmp/state' },
-    });
-    const assembler = new PromptAssembler(spec);
-    const defaultPrompt = await assembler.assemble({ role: 'architect' });
-    const overridePrompt = await assembler.assemble({
-      role: 'architect',
-      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
-    });
-    const overridePromptAgain = await assembler.assemble({
-      role: 'architect',
-      outputSchema: { key: 'stage-remediation-plan', schema: RemediationPlanSchema },
-    });
-    // Override key named 'default' must NOT collide with default schema, and distinct schema with same key must NOT return stale cache
-    const defaultKeyOverridePrompt = await assembler.assemble({
-      role: 'architect',
-      outputSchema: { key: 'default', schema: RemediationPlanSchema },
-    });
-    const swappedSchemaPrompt = await assembler.assemble({
-      role: 'architect',
-      outputSchema: { key: 'stage-remediation-plan', schema: ResolverOutputSchema },
-    });
-
-    expect(defaultPrompt.layer1Sha256).not.toBe(overridePrompt.layer1Sha256);
-    expect(overridePrompt.layer1Sha256).toBe(overridePromptAgain.layer1Sha256);
-    expect(defaultKeyOverridePrompt.layer1Sha256).toBe(overridePrompt.layer1Sha256);
-    expect(swappedSchemaPrompt.layer1Sha256).not.toBe(overridePrompt.layer1Sha256);
-    expect(swappedSchemaPrompt.systemPrefix).toContain('"resolvedFindingIds"');
-    expect(defaultPrompt.systemPrefix).toContain('"ownershipSketch"');
-    expect(overridePrompt.systemPrefix).toContain('"designBrief"');
-    expect(overridePrompt.systemPrefix).not.toContain('"ownershipSketch"');
   });
 
   it('validates ResolverOutputSchema blockedFindings and GateFindingSchema repairPaths', () => {

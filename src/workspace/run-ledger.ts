@@ -16,9 +16,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
   PromotionReceiptSchema,
-  Stage4OracleStateSchema,
   Stage4PendingSerialHandoffSchema,
-  Stage5RemediationStateSchema,
   UnitCertificateSchema,
   type AgentRole,
   type GateFinding,
@@ -30,9 +28,7 @@ import {
   type PromotionReceipt,
   type SafePointKind,
   type SafePointRecord,
-  type Stage4OracleState,
   type Stage4PendingSerialHandoff,
-  type Stage5RemediationState,
   type UnitCertificate,
 } from '../spec/contracts.js';
 import { isPidAlive } from './run-lock.js';
@@ -546,6 +542,7 @@ CREATE TABLE IF NOT EXISTS gate_results (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gate_results_created_at ON gate_results(created_at);
+CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid);
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,
@@ -582,20 +579,6 @@ CREATE TABLE IF NOT EXISTS stage4_pending_handoffs (
   source_round INTEGER NOT NULL,
   base_tree_oid TEXT NOT NULL,
   handoff_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS stage4_oracle_state (
-  scope_label TEXT PRIMARY KEY,
-  generation INTEGER NOT NULL,
-  state_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS stage5_remediation_state (
-  scope_label TEXT PRIMARY KEY,
-  generation INTEGER NOT NULL,
-  state_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
@@ -708,13 +691,21 @@ function computeDurationMs(startedAt: string, endedAt: string): number {
 export class RunLedger {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly onWarn?: (message: string) => void;
   private closed = false;
   private txDepth = 0;
   private readonly tablePresenceCache = new Map<string, boolean>();
   private readonly tableColumnsCache = new Map<string, ReadonlySet<string>>();
 
-  constructor(dbPath: string, options?: { readonly readOnly?: boolean }) {
+  constructor(
+    dbPath: string,
+    options?: {
+      readonly readOnly?: boolean;
+      readonly onWarn?: (message: string) => void;
+    },
+  ) {
     this.dbPath = dbPath;
+    this.onWarn = options?.onWarn;
     if (options?.readOnly) {
       this.db = new DatabaseSync(dbPath, { open: true, readOnly: true });
       this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -741,6 +732,9 @@ export class RunLedger {
       }
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status)');
+    if (this.hasTable('gate_results')) {
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid)');
+    }
     if (Number(this.getPragma('user_version')) < 2) this.db.exec('PRAGMA user_version = 2');
   }
 
@@ -1539,95 +1533,9 @@ export class RunLedger {
     });
   }
 
-  saveStage4OracleState(
-    expectedGeneration: number,
-    state: Omit<Stage4OracleState, 'generation' | 'updatedAt'> & {
-      readonly updatedAt?: string;
-    },
-  ): Stage4OracleState {
-    const record: Stage4OracleState = Stage4OracleStateSchema.parse({
-      ...state,
-      generation: expectedGeneration,
-      updatedAt: state.updatedAt ?? new Date().toISOString(),
-    });
+  deleteFlowSnapshot(expectedGeneration: number, flowId: string): void {
     this.withImmediateTx(expectedGeneration, () => {
-      this.db
-        .prepare(
-          `INSERT INTO stage4_oracle_state (
-             scope_label, generation, state_json, updated_at
-           )
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(scope_label) DO UPDATE SET
-             generation = excluded.generation,
-             state_json = excluded.state_json,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
-          record.scopeLabel,
-          record.generation,
-          JSON.stringify(record),
-          record.updatedAt,
-        );
-    });
-    return record;
-  }
-
-  clearStage4OracleState(expectedGeneration: number, scopeLabel?: string): void {
-    this.withImmediateTx(expectedGeneration, () => {
-      if (!this.hasTable('stage4_oracle_state')) return;
-      if (scopeLabel !== undefined) {
-        this.db
-          .prepare('DELETE FROM stage4_oracle_state WHERE scope_label = ?')
-          .run(scopeLabel);
-      } else {
-        this.db.prepare('DELETE FROM stage4_oracle_state').run();
-      }
-    });
-  }
-
-  saveStage5RemediationState(
-    expectedGeneration: number,
-    state: Omit<Stage5RemediationState, 'generation' | 'updatedAt'> & {
-      readonly updatedAt?: string;
-    },
-  ): Stage5RemediationState {
-    const record: Stage5RemediationState = Stage5RemediationStateSchema.parse({
-      ...state,
-      generation: expectedGeneration,
-      updatedAt: state.updatedAt ?? new Date().toISOString(),
-    });
-    this.withImmediateTx(expectedGeneration, () => {
-      this.db
-        .prepare(
-          `INSERT INTO stage5_remediation_state (
-             scope_label, generation, state_json, updated_at
-           )
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(scope_label) DO UPDATE SET
-             generation = excluded.generation,
-             state_json = excluded.state_json,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
-          record.scopeLabel,
-          record.generation,
-          JSON.stringify(record),
-          record.updatedAt,
-        );
-    });
-    return record;
-  }
-
-  clearStage5RemediationState(expectedGeneration: number, scopeLabel?: string): void {
-    this.withImmediateTx(expectedGeneration, () => {
-      if (!this.hasTable('stage5_remediation_state')) return;
-      if (scopeLabel !== undefined) {
-        this.db
-          .prepare('DELETE FROM stage5_remediation_state WHERE scope_label = ?')
-          .run(scopeLabel);
-      } else {
-        this.db.prepare('DELETE FROM stage5_remediation_state').run();
-      }
+      this.db.prepare('DELETE FROM flow_snapshots WHERE flow_id = ?').run(flowId);
     });
   }
 
@@ -2065,15 +1973,9 @@ export class RunLedger {
       // Abort any uncommitted pending intents from prior generations.
       this.db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
 
-      // Invalidate flow snapshots, pending Stage 4 handoffs, and Stage 4/5 remediation state so the pipeline resumes cleanly at the rewind target.
+      // Invalidate flow snapshots (including nested Stage 4/5 Cadre checkpoints) and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
       this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
-      if (this.hasTable('stage4_oracle_state')) {
-        this.db.prepare('DELETE FROM stage4_oracle_state').run();
-      }
-      if (this.hasTable('stage5_remediation_state')) {
-        this.db.prepare('DELETE FROM stage5_remediation_state').run();
-      }
 
       const preservedUnits = new Map<string, UnitCertificate>();
       for (const cert of options?.preservedUnitCerts ?? []) {
@@ -2299,6 +2201,7 @@ export class RunLedger {
     readonly scopeKind?: string;
     readonly scopeId?: string;
     readonly generation?: number;
+    readonly treeOid?: string;
   }): GateResultRow[] {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
@@ -2313,6 +2216,10 @@ export class RunLedger {
     if (filter?.generation !== undefined) {
       clauses.push('generation = ?');
       params.push(filter.generation);
+    }
+    if (filter?.treeOid !== undefined) {
+      clauses.push('tree_oid = ?');
+      params.push(filter.treeOid);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const durationCol = this.hasColumn('gate_results', 'duration_ms')
@@ -2410,10 +2317,19 @@ export class RunLedger {
       .prepare('SELECT flow_id, generation, snapshot_json, updated_at FROM flow_snapshots WHERE flow_id = ?')
       .get(flowId) as RawRow | undefined;
     if (!row) return undefined;
+    let snapshot: unknown;
+    try {
+      snapshot = parseJson<unknown>(str(row['snapshot_json']));
+    } catch (err) {
+      this.onWarn?.(
+        `Failed to parse flow_snapshots JSON for flow "${flowId}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
     return {
       flowId: str(row['flow_id']),
       generation: num(row['generation']),
-      snapshot: parseJson<unknown>(str(row['snapshot_json'])),
+      snapshot,
       updatedAt: str(row['updated_at']),
     };
   }
@@ -2441,54 +2357,8 @@ export class RunLedger {
     return parsed.success ? parsed.data : undefined;
   }
 
-  loadStage4OracleState(
-    generation: number,
-    scopeLabel: string,
-  ): Stage4OracleState | undefined {
-    if (!this.hasTable('stage4_oracle_state')) return undefined;
-    const row = this.db
-      .prepare(
-        `SELECT state_json
-         FROM stage4_oracle_state
-         WHERE scope_label = ? AND generation = ?`,
-      )
-      .get(scopeLabel, generation) as RawRow | undefined;
-    if (!row) return undefined;
-    let raw: unknown;
-    try {
-      raw = parseJson<unknown>(str(row['state_json']));
-    } catch {
-      return undefined;
-    }
-    const parsed = Stage4OracleStateSchema.safeParse(raw);
-    return parsed.success ? parsed.data : undefined;
-  }
-
-  loadStage5RemediationState(
-    generation: number,
-    scopeLabel: string,
-  ): Stage5RemediationState | undefined {
-    if (!this.hasTable('stage5_remediation_state')) return undefined;
-    const row = this.db
-      .prepare(
-        `SELECT state_json
-         FROM stage5_remediation_state
-         WHERE scope_label = ? AND generation = ?`,
-      )
-      .get(scopeLabel, generation) as RawRow | undefined;
-    if (!row) return undefined;
-    let raw: unknown;
-    try {
-      raw = parseJson<unknown>(str(row['state_json']));
-    } catch {
-      return undefined;
-    }
-    const parsed = Stage5RemediationStateSchema.safeParse(raw);
-    return parsed.success ? parsed.data : undefined;
-  }
-
   /**
-   * Extract latest flow `status` and `error` directly in SQLite without
+   * Extract latest top-level flow `status` and `error` directly in SQLite without
    * transferring or parsing multi-megabyte `snapshot_json` payloads.
    */
   getLatestFlowStatus(generation?: number): FlowStatusSummary | undefined {
@@ -2510,15 +2380,16 @@ export class RunLedger {
         updated_at
       FROM flow_snapshots
     `;
+    const orderClause = `ORDER BY CASE WHEN instr(flow_id, '/') = 0 THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 1`;
     let row: RawRow | undefined;
     if (generation !== undefined) {
       row = this.db
-        .prepare(`${selectClause} WHERE generation = ? ORDER BY updated_at DESC LIMIT 1`)
+        .prepare(`${selectClause} WHERE generation = ? ${orderClause}`)
         .get(generation) as RawRow | undefined;
     }
     if (!row) {
       row = this.db
-        .prepare(`${selectClause} ORDER BY updated_at DESC LIMIT 1`)
+        .prepare(`${selectClause} ${orderClause}`)
         .get() as RawRow | undefined;
     }
     if (!row) return undefined;

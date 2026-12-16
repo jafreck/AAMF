@@ -456,6 +456,7 @@ export class AamfRuntime {
       until: opts.until,
       signal: opts.signal,
       sessionId,
+      ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
     });
 
     let visualizer: MigrationVisualizerServer | undefined;
@@ -1539,6 +1540,7 @@ export class AamfRuntime {
       readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
       readonly freezeExistingBaseline?: boolean;
       readonly sessionId?: string;
+      readonly fromSafePoint?: string;
     },
   ): Promise<{
     readonly gitRepo: WorkspaceGitRepo;
@@ -1564,7 +1566,9 @@ export class AamfRuntime {
       : new GitWorkspaceRepo(gitRepoOpts);
     const gitDir = await gitRepo.ensureRepository();
 
-    const ledger = new RunLedger(this.dbPath);
+    const ledger = new RunLedger(this.dbPath, {
+      onWarn: (msg) => this.logger.warn(msg),
+    });
     const worktreePoolOpts: WorktreePoolOptions = {
       gitDir,
       stateDir: this.stateDir,
@@ -1741,6 +1745,7 @@ export class AamfRuntime {
       taskGuidanceOverrides: runOpts.taskGuidanceOverrides,
       synthesizedOracleConfig: this.options.synthesizedOracleConfig,
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
+      ...(runOpts.fromSafePoint !== undefined ? { fromSafePoint: runOpts.fromSafePoint } : {}),
       startSpan,
       endSpan,
       withSpan,

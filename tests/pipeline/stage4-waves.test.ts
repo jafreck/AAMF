@@ -828,7 +828,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(oracleCalls).toBe(3);
   });
 
-  it('safely skips a conflicting or regressing sibling candidate during 3-way merge without corrupting integration', async () => {
+  it('reconciles a 3-way merge conflict between parallel wave workers via the merge-resolution resolver agent, preserving both workers changes in one wave', async () => {
     const root = await makeTempDir('parallel-wave-conflict');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -855,7 +855,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     ];
 
     let waveRound = 0;
-    let serialFollowupCalls = 0;
+    let mergeResolveCalls = 0;
 
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
@@ -886,26 +886,31 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           };
         }
 
-        // Round 2 falls back to serial (only beta's 2 items remain -> <4 items) and fixes beta cleanly!
-        serialFollowupCalls += 1;
-        const current = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
-        // Candidate 1's ALPHA_FIXED MUST be intact with zero conflict markers!
-        expect(current).toContain('ALPHA_FIXED');
-        expect(current).not.toContain('<<<<<<<');
-        await writeTargetFile(
-          req.cwd,
-          'crates/u1/src/impl_u1.rs',
-          '// ALPHA_FIXED BETA_FIXED\npub fn run_u1() -> i32 { 30 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 30); } }\n',
-        );
-        return {
-          json: {
-            status: 'completed',
-            summary: 'fixed remaining beta serially',
-            resolvedFindingIds: ['beta'],
-            unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
-          },
-        };
+        if (req.prompt.includes('Stage 4 Merge-Resolution Mode')) {
+          mergeResolveCalls += 1;
+          expect(req.prompt).toContain('preserve ALL already-landed changes');
+          expect(req.prompt).toContain('BETA_CONFLICT_LINE');
+          const current = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+          // Candidate 1's ALPHA_FIXED MUST be intact with zero conflict markers!
+          expect(current).toContain('ALPHA_FIXED');
+          expect(current).not.toContain('<<<<<<<');
+          await writeTargetFile(
+            req.cwd,
+            'crates/u1/src/impl_u1.rs',
+            '// ALPHA_FIXED BETA_FIXED\npub fn run_u1() -> i32 { 30 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u1(), 30); } }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'reconciled beta onto alpha cleanly',
+              resolvedFindingIds: ['beta'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
+            },
+          };
+        }
+
+        throw new Error('Unexpected serial fallback after merge-resolution');
       },
     });
 
@@ -940,10 +945,10 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(waveRound).toBe(2); // 2 parallel workers in Round 1
-    expect(serialFollowupCalls).toBe(1); // Clean serial follow-up in Round 2 after conflict skip!
+    expect(mergeResolveCalls).toBe(1); // Reconciled via Merge-Resolution agent preserving both!
   });
 
-  it('discards a wave candidate that merges cleanly but regresses deterministic tests, and falls back to serial when build/test fails', async () => {
+  it('reconciles a wave candidate that merges cleanly but regresses deterministic tests via merge-resolution without losing earlier sibling edits', async () => {
     const root = await makeTempDir('parallel-wave-regression');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -972,7 +977,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     ];
 
     let waveWorkers = 0;
-    let serialWorkers = 0;
+    let mergeResolveCalls = 0;
 
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
@@ -1003,26 +1008,30 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           };
         }
 
-        serialWorkers += 1;
-        // Verify u2's regressing edit was discarded while u1's ALPHA_FIXED was kept!
-        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
-        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8');
-        expect(u1).toContain('ALPHA_FIXED');
-        expect(u2).not.toContain('BREAKS_TESTS');
-        await writeTargetFile(
-          req.cwd,
-          'crates/u2/src/impl_u2.rs',
-          '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u2(), 20); } }\n',
-        );
-        return {
-          json: {
-            status: 'completed',
-            summary: 'fixed beta cleanly',
-            resolvedFindingIds: ['beta'],
-            unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
-          },
-        };
+        if (req.prompt.includes('Stage 4 Merge-Resolution Mode')) {
+          mergeResolveCalls += 1;
+          // Worktree has BOTH u1's ALPHA_FIXED and u2's merged candidate so agent repairs u2 while keeping u1!
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8');
+          expect(u1).toContain('ALPHA_FIXED');
+          expect(u2).toContain('BREAKS_TESTS');
+          await writeTargetFile(
+            req.cwd,
+            'crates/u2/src/impl_u2.rs',
+            '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::run_u2(), 20); } }\n',
+          );
+          return {
+            json: {
+              status: 'completed',
+              summary: 'fixed beta post-merge regression cleanly',
+              resolvedFindingIds: ['beta'],
+              unresolvedFindingIds: [],
+              modifiedFiles: ['crates/u2/src/impl_u2.rs'],
+            },
+          };
+        }
+
+        throw new Error('Unexpected serial fallback after merge-resolution');
       },
     });
 
@@ -1068,7 +1077,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(waveWorkers).toBe(2);
-    expect(serialWorkers).toBe(1);
+    expect(mergeResolveCalls).toBe(1);
   });
 
   it('falls back to serial single-resolver whenever deterministic build/lint/test gates fail, even with multi-family oracle failures', async () => {
@@ -1489,6 +1498,19 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             json: {
               status: 'completed',
               summary: 'Investigated delta, no edits needed',
+              resolvedFindingIds: [],
+              unresolvedFindingIds: [],
+              modifiedFiles: [],
+            },
+          };
+        }
+
+        // Simulate merge-resolution agent failing to reconcile beta/gamma so bounded failure paths record conflicted/regressed cleanly
+        if (req.prompt.includes('Stage 4 Merge-Resolution Mode')) {
+          return {
+            json: {
+              status: 'failed',
+              summary: 'Could not reconcile conflict/regression in merge-resolution',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
               modifiedFiles: [],
@@ -2031,6 +2053,26 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         }
         stage4AuditCalls += 1;
         const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+          const fixed = content.includes('AUDIT_EXPORT_FIXED');
+          return {
+            json: {
+              status: 'completed',
+              summary: fixed ? 'Confirmed export fixed' : 'Export still missing',
+              outputFiles: [],
+              passed: fixed,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+              verdicts: [
+                {
+                  findingId: 'missing-export:crates/u1/src/impl_u1.rs:core_fn',
+                  status: fixed ? 'confirmed-fixed' : 'incomplete',
+                  evidence: fixed ? 'Found AUDIT_EXPORT_FIXED' : 'Missing AUDIT_EXPORT_FIXED',
+                },
+              ],
+            },
+          };
+        }
         if (!content.includes('AUDIT_EXPORT_FIXED')) {
           return {
             json: {
@@ -2045,6 +2087,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
                   severity: 'critical',
                   category: 'missing-export',
                   filePath: 'crates/u1/src/impl_u1.rs',
+                  repairPaths: ['crates/u1/src/impl_u1.rs'],
                   line: 1,
                   message: 'core_fn export missing from C surface',
                   suggestedFix: 'Export core_fn with AUDIT_EXPORT_FIXED marker',
@@ -2105,7 +2148,8 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
-    expect(stage4AuditCalls).toBe(2);
+    // Pass 1 discovery + diff-anchored confirmation + Pass 2 discovery on changed shard
+    expect(stage4AuditCalls).toBe(3);
     expect(resolverCalls).toBe(1);
     expect(sawSuggestedFix).toBe(true);
     // Round 1 cold -> audit fail -> resolver edit -> Round 2 warm -> Round 2 mandatory cold -> audit pass
@@ -2225,6 +2269,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
                 severity: 'critical',
                 category: 'parity',
                 filePath: 'crates/u1/src/impl_u1.rs',
+                repairPaths: ['crates/u1/src/impl_u1.rs'],
                 message: 'still missing feature',
               },
             ],
@@ -2341,6 +2386,26 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         }
         // Final cross-unit audit after e2e-tester + doc-writer
         finalAuditCalls += 1;
+        if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+          const fixed = !docs.includes('NEEDS_FINAL_AUDIT_FIX');
+          return {
+            json: {
+              status: 'completed',
+              summary: fixed ? 'final audit confirmed fixed' : 'draft marker still present',
+              outputFiles: [],
+              passed: fixed,
+              coverage: { checkedFiles: ['MIGRATION.md', 'tests/e2e.rs'], checkedSymbols: [] },
+              findings: [],
+              verdicts: [
+                {
+                  findingId: 'docs:MIGRATION.md:stale-note',
+                  status: fixed ? 'confirmed-fixed' : 'incomplete',
+                  evidence: fixed ? 'Draft marker removed from MIGRATION.md' : 'Draft marker remains',
+                },
+              ],
+            },
+          };
+        }
         if (docs.includes('NEEDS_FINAL_AUDIT_FIX')) {
           return {
             json: {
@@ -2355,6 +2420,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
                   severity: 'major',
                   category: 'documentation',
                   filePath: 'MIGRATION.md',
+                  repairPaths: ['MIGRATION.md'],
                   message: 'MIGRATION.md contains unresolved draft marker',
                   suggestedFix: 'Replace draft marker with verified documentation',
                 },
@@ -2495,6 +2561,26 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           sawSchemaRetryFeedback = true;
         }
         const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+          const fixed = content.includes('FIXED_FROM_SEMANTIC_AUDIT');
+          return {
+            json: {
+              status: 'completed',
+              summary: fixed ? 'Confirmed semantic fix' : 'Still missing fix',
+              outputFiles: [],
+              passed: fixed,
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+              verdicts: [
+                {
+                  findingId: 'parity:u1:semantic-status',
+                  status: fixed ? 'confirmed-fixed' : 'incomplete',
+                  evidence: fixed ? 'Verified FIXED_FROM_SEMANTIC_AUDIT' : 'Missing marker',
+                },
+              ],
+            },
+          };
+        }
         if (!content.includes('FIXED_FROM_SEMANTIC_AUDIT')) {
           // Attempt 2 (after schema retry on attempt 1): returns status="failed" with concrete findings!
           return {
@@ -2510,6 +2596,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
                   severity: 'critical',
                   category: 'parity',
                   filePath: 'crates/u1/src/impl_u1.rs',
+                  repairPaths: ['crates/u1/src/impl_u1.rs'],
                   message: 'Missing FIXED_FROM_SEMANTIC_AUDIT behavior',
                 },
               ],
@@ -2587,8 +2674,8 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(res.status).toBe('completed');
     expect(sawSchemaRetryFeedback).toBe(true);
     expect(resolverCalls).toBe(1);
-    // Attempt 1 (schema error) -> Attempt 2 (retry returns status=failed + findings) -> resolver fixes -> Attempt 3 (passes)
-    expect(stage4AuditAttempts).toBe(3);
+    // Attempt 1 (schema error) -> Attempt 2 (retry returns status=failed + findings) -> resolver fixes -> Attempt 3 (confirm) -> Attempt 4 (Pass 2 discovery)
+    expect(stage4AuditAttempts).toBe(4);
   });
 
   it('rolls back integration to safe/verified when finalization fails and does not inflate priorVerifiedRounds on resume', async () => {
@@ -2720,7 +2807,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       expect(tipTree).toBe(verifiedSp!.treeOid);
       const entries = await gitRepo.readTreeEntries(tipTree);
       expect(entries.has('tests/e2e.rs')).toBe(false);
-      expect(ledgerCheck.loadStage5RemediationState(0, 'final')).toBeUndefined();
+      expect(ledgerCheck.getFlowSnapshot('aamf-migration/stage5/final')).toBeUndefined();
     } finally {
       ledgerCheck.close();
     }
@@ -2791,9 +2878,9 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
               passed: false,
               coverage: { checkedFiles: [`crates/${u}/src/impl_${u}.rs`], checkedSymbols: [`run_${u}`] },
               findings: [
-                { id: `parity:${u}:debt-1`, severity: 'major', category: 'parity', message: `${u} edge 1`, filePath: `crates/${u}/src/impl_${u}.rs` },
-                { id: `parity:${u}:debt-2`, severity: 'major', category: 'parity', message: `${u} edge 2`, filePath: `crates/${u}/src/impl_${u}.rs` },
-                { id: `parity:${u}:debt-3`, severity: 'major', category: 'parity', message: `${u} edge 3`, filePath: `crates/${u}/src/impl_${u}.rs` },
+                { id: `parity:${u}:debt-1`, severity: 'major', category: 'parity', message: `${u} edge 1`, filePath: `crates/${u}/src/impl_${u}.rs`, repairPaths: [`crates/${u}/src/impl_${u}.rs`] },
+                { id: `parity:${u}:debt-2`, severity: 'major', category: 'parity', message: `${u} edge 2`, filePath: `crates/${u}/src/impl_${u}.rs`, repairPaths: [`crates/${u}/src/impl_${u}.rs`] },
+                { id: `parity:${u}:debt-3`, severity: 'major', category: 'parity', message: `${u} edge 3`, filePath: `crates/${u}/src/impl_${u}.rs`, repairPaths: [`crates/${u}/src/impl_${u}.rs`] },
               ],
             },
           };
@@ -3023,22 +3110,21 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           };
         }
 
-        // Round 2 serial follow-up: verify neither trespass nor overlapping edit was promoted!
+        // Round 2 follow-up: verify sibling trespass was rejected while gamma's non-conflicting 3-way merge WAS preserved!
         const trespass = await readFile(join(req.cwd, 'crates/u1/src/trespass.rs'), 'utf-8').catch(() => '');
         const shared = await readFile(join(req.cwd, 'shared.txt'), 'utf-8');
         expect(trespass).toBe('');
         expect(shared).toContain('LINE1_BY_U1');
-        expect(shared).not.toContain('GAMMA_CLEAN');
+        expect(shared).toContain('GAMMA_CLEAN');
 
         await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_CLEAN\npub fn run_u2() -> i32 { 1 }\n');
-        await writeTargetFile(req.cwd, 'shared.txt', 'LINE1_BY_U1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nGAMMA_CLEAN\n');
         return {
           json: {
             status: 'completed',
-            summary: 'fixed remaining serially',
-            resolvedFindingIds: ['crates/u2/src/impl_u2.rs:1', 'gamma.spec'],
+            summary: 'fixed remaining u2 serially',
+            resolvedFindingIds: ['crates/u2/src/impl_u2.rs:1'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u2/src/impl_u2.rs', 'shared.txt'],
+            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
           },
         };
       },
@@ -3094,8 +3180,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       expect(byLabel.get('u1')?.status).toBe('merged');
       expect(byLabel.get('u2')?.status).toBe('conflicted');
       expect(byLabel.get('u2')?.error).toContain('Out-of-scope sibling path');
-      expect(byLabel.get('gamma')?.status).toBe('conflicted');
-      expect(byLabel.get('gamma')?.error).toContain('Cross-cluster file overlap');
+      expect(byLabel.get('gamma')?.status).toBe('merged');
     } finally {
       ledger.close();
     }
@@ -3133,7 +3218,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
-        if (req.prompt.includes('Stage 4 Wave Lint-Fix Rescue')) {
+        if (req.prompt.includes('Stage 4 Merge-Resolution Mode')) {
           lintRescueCalls += 1;
           expect(req.prompt).toContain('clippy::unused_mut');
           await writeTargetFile(
@@ -3258,6 +3343,29 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           };
         }
         const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+        if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+          const step1Fixed = content.includes('AUDIT_STEP_1');
+          const step2Fixed = content.includes('AUDIT_STEP_2');
+          const verdicts = [
+            ...(req.prompt.includes('`audit:step1`')
+              ? [{ findingId: 'audit:step1', status: step1Fixed ? 'confirmed-fixed' : 'incomplete', evidence: step1Fixed ? 'AUDIT_STEP_1 present' : 'missing' }]
+              : []),
+            ...(req.prompt.includes('`audit:step2`')
+              ? [{ findingId: 'audit:step2', status: step2Fixed ? 'confirmed-fixed' : 'incomplete', evidence: step2Fixed ? 'AUDIT_STEP_2 present' : 'missing' }]
+              : []),
+          ];
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Confirmation result',
+              outputFiles: [],
+              passed: verdicts.every((v) => v.status === 'confirmed-fixed'),
+              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
+              findings: [],
+              verdicts,
+            },
+          };
+        }
         const openFindings = [];
         if (!content.includes('AUDIT_STEP_1')) {
           openFindings.push({
@@ -3265,6 +3373,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             severity: 'critical',
             category: 'parity',
             filePath: 'crates/u1/src/impl_u1.rs',
+            repairPaths: ['crates/u1/src/impl_u1.rs'],
             message: 'missing step1',
           });
         }
@@ -3274,6 +3383,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             severity: 'critical',
             category: 'parity',
             filePath: 'crates/u1/src/impl_u1.rs',
+            repairPaths: ['crates/u1/src/impl_u1.rs'],
             message: 'missing step2',
           });
         }

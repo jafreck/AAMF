@@ -186,7 +186,6 @@ export interface ProductionDiffHardRisk {
 /**
  * Inspect non-test, non-comment added lines in a unified diff for hard-risk
  * signals (`wire-format-or-external-abi` and `concurrency-unsafe-or-platform`).
- * Shared by Stage 3 `evaluateTaskRisk` and Stage 4 `evaluateStage4DiffAuditTrigger`.
  */
 export function detectProductionDiffHardRisk(
   unifiedDiff: string,

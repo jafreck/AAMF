@@ -48,7 +48,7 @@ migration.config.json → AamfRuntime (RunLockSet + runPreflight)
 - `src/verification/` — `GateRunner`, Tier 0 static/policy gates including pre-build `externalDepsGuardGate` (`static-gates.ts`), sharded bounded causal auditing & three-state certification (`unit-audit.ts`), `ObligationLedger`, `OracleRunner` (with progressive `sliceCommands`), calibrated hard-risk gate (`risk-gate.ts`), and `DiagnosticPack` builder (`diagnostic-pack.ts`).
 - `src/agents/` — Authoritative 7-role registry (`roles.ts`), Zod output schemas with `charter` & `apiChangeRequest` (`role-schemas.ts`), 3-layer prefix-cache-first `PromptAssembler` (including `charter.md` in Layer 2), single-pass `model-router.ts`, CLI/replay `backends.ts` with granular HTTP 422 classification, and `AgentLauncher` with neutral reframing retry & 3-axis timeouts.
 - `src/languages/` — Declarative Language Pack registry (`metadata.ts`, `registry.ts` with `--offline` verification flag support, `scaffolders.ts`, `rust-module-sync.ts`, `unit-manifest.ts`, `lint-policy.ts`).
-- `src/pipeline/` — 6-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage5.ts`, `remediation-batch.ts`, `stage4-diff-audit.ts`, `stage5-audit.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runPreflight`, and `AamfRuntime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
+- `src/pipeline/` — 6-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage5.ts`, `remediation-batch.ts`, `stage5-audit.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runPreflight`, and `AamfRuntime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
 - `src/observability/`, `src/budget/`, `src/logging/`, `src/util/` — Live progress reporter, ledger-backed JSON/Markdown reports with assurance level, token/cost tracking, structured logger, and filesystem/process utilities.
 - `agents/templates/` — Bundled concise Markdown templates for all 7 roles (`architect`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, `refactorer`).
 
@@ -60,8 +60,8 @@ migration.config.json → AamfRuntime (RunLockSet + runPreflight)
 | 1 | Architect & Propose | `$0` Lore Boundary Review + `architect` (`charter.md` + `patterns.md`) + bounded repair | `plan` |
 | 2 | Scaffold & Freeze DAG | *(deterministic `$0`)* Language Pack scaffold, deliverable asset materialization, CoW build-cache seed, and executable task DAG freeze | `skeleton` |
 | 3 | Unit-Scoped DAG Build & Certification | Priority-inversion-free unit scheduler, stateful unit branches (or wide-unit JIT spine + parallel leaves), `ApiEvolutionCoordinator`, sharded causal unit audits, three-state certification (`certified`/`provisional`/`blocked`), progressive oracle slices | `cut-N` |
-| 4 | Functional & Oracle Convergence | Full-workspace build/lint/test/policy/oracle convergence, parallel waves, architect-triaged Work Packages, incremental diff-scoped parity audit (`stage4-diff-audit`) | `oracle` |
-| 5 | Parity Audit & Finalization | Sharded cross-unit parity audit, targeted zero-edit Dispute Adjudication, crash-safe Oracle Regression Guard, cold-cache assurance gate, `e2e-tester`, `doc-writer`, optional `refactorer` (`pipeline.polish.enabled`), reports | `verified`, `final` |
+| 4 | Functional & Oracle Convergence | Checkpointed Cadre flow: full-workspace build/lint/test/policy/oracle convergence, disjoint parallel waves, `$0` connected-component remediation batches, and merge-resolution reconciliation | `oracle` |
+| 5 | Parity Audit & Finalization | Sharded cross-unit parity audit, verify-before-promote remediation with lightweight resolver bailout feedback, cold-cache assurance gate, `e2e-tester`, `doc-writer`, optional `refactorer` (`pipeline.polish.enabled`), reports | `verified`, `final` |
 
 ## Agent Runtimes & Role Contracts
 

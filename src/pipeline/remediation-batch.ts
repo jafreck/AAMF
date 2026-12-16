@@ -1,44 +1,41 @@
 /**
- * Stage-parameterized Architect-Triaged Cross-Unit Remediation (`stage: 4 | 5`).
+ * Stage-parameterized Deterministic Cross-Unit Remediation (`stage: 4 | 5`) &
+ * Shared Merge-Resolution Reconciliation.
  *
  * Shared cleanly between:
- *   - Stage 4 (`kind: 'oracle'`, `allowDisputes: false`): non-trivial oracle parity convergence.
- *   - Stage 5 (`kind: 'audit'`, `allowDisputes: true`): cross-unit audit remediation with Dispute Adjudication.
+ *   - Stage 4 (`kind: 'oracle'`): non-trivial oracle parity convergence.
+ *   - Stage 5 (`kind: 'audit'`): cross-unit audit remediation with verify-before-promote
+ *     (Tier 0 policy guards + build + lint + test + oracle inside the worktree lease)
+ *     and lightweight resolver bailout feedback forwarded to the next audit sweep.
  *
- * Provides:
- *   1. Shared `buildSourceContextSection` and `formatRemediationOracleAttributionSection`.
- *   2. Read-only `architect` triage (with a $0 bypass for small `<= 2` finding, `<= 1` unit,
- *      0-history batches) producing deduplicated, dependency-ordered Work Packages and
- *      (when `allowDisputes: true`) validated `disputedFindings`.
- *   3. Sequential full-workspace `resolver` execution per Work Package inside warm CoW
- *      worktrees, guarded by Tier 0 manifest dependency guards + warm deterministic gates
- *      (`build`, `lint`, `test`) with a 1-shot in-lease repair retry before promotion,
- *      persisting progress via an explicit `onPersist` callback.
+ * Uses `$0` deterministic connected-component partitioning over `repairPaths`
+ * and matched compilation units (zero LLM architect triage calls), executes
+ * disjoint groups concurrently in isolated warm CoW worktrees via Cadre `map`,
+ * and reconciles any 3-way merge conflicts or post-merge verification
+ * regressions via a bounded Merge-Resolution `resolver` agent so valid worker
+ * edits are never silently discarded.
  *
  * @module pipeline/remediation-batch
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { join, posix } from 'node:path';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { join, posix, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import {
-  RemediationPlanSchema,
-  type OutputSchemaOverride,
-  type RemediationPlan,
-} from '../agents/index.js';
+import { defineFlow, map, step } from '@cadre-dev/framework/flow';
 import type {
   CompilationUnitSpec,
-  DisputedFinding,
   FrozenPlan,
   GateFinding,
+  GateResult,
   RemediationBatch,
-  RemediationBatchDuplicate,
   RemediationFindingAttempt,
   RemediationFindingAttemptOutcome,
   RemediationPackage,
+  Stage5ResolverFeedback,
 } from '../spec/contracts.js';
 import { resolvePolicySpec } from '../spec/schema.js';
+import { ensureDir } from '../util/fs.js';
 import {
   bindGate,
   buildDiagnosticPack,
@@ -48,7 +45,12 @@ import {
   type BoundGateStep,
   type ManifestFileContent,
 } from '../verification/index.js';
-import { formatDiffAuditFindingsSection } from './stage4-diff-audit.js';
+import type { WorktreeLease } from '../workspace/index.js';
+import {
+  recordStageGates,
+  runCadreFlowUnwrapped,
+  runVerificationInLease,
+} from './convergence-helpers.js';
 import {
   formatFullStage4Diagnostics,
   matchPathToCompilationUnit,
@@ -64,18 +66,10 @@ import {
   type PipelineContext,
 } from './types.js';
 
-export const TRIAGE_MIN_FINDINGS = 3;
 export const MAX_WORK_PACKAGES_PER_BATCH = 5;
-export const MAX_WP_GATE_RETRIES = 1;
+export const MAX_WP_GATE_RETRIES = 2;
+export const MAX_MERGE_RESOLUTION_ATTEMPTS = 2;
 export const MAX_FINDING_HISTORY_ENTRIES = 5;
-export const MAX_DISPUTES_PER_FINDING = 1;
-export const MIN_DISPUTE_EVIDENCE_CHARS = 20;
-
-export const STAGE_REMEDIATION_OUTPUT_SCHEMA: OutputSchemaOverride<RemediationPlan> =
-  Object.freeze({
-    key: 'stage-remediation-plan',
-    schema: RemediationPlanSchema,
-  });
 
 const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
   critical: 3,
@@ -84,9 +78,13 @@ const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
 };
 
 const MAX_GATE_ERROR_CHARS = 12_000;
+const MAX_INLINE_MERGE_PATCH_CHARS = 12_000;
+const MAX_FULL_MERGE_PATCH_CHARS = 256 * 1024;
 const MAX_SOURCE_FILES_PER_UNIT = 20;
 const MAX_TOTAL_SOURCE_FILES = 40;
 const MAX_BOUNDARY_CONTRACTS = 10;
+export const MAX_SOURCE_REF_LINES_PER_FINDING = 80;
+export const MAX_SOURCE_REF_LINES_TOTAL = 300;
 const WORKSPACE_BUCKET = '<workspace>';
 const LOCKFILE_NAMES_LOWER = new Set(AUTO_GENERATED_LOCKFILES.map((l) => l.toLowerCase()));
 
@@ -188,25 +186,32 @@ export function buildSourceContextSection(
   return lines.join('\n');
 }
 
-function resolveFindingPaths(finding: GateFinding): string[] {
-  const paths = new Set<string>();
-  if (finding.filePath) {
-    const norm = normalizeRepoRelativePath(finding.filePath);
-    if (norm) paths.add(norm);
-  }
+/**
+ * Determine the normalized root-cause repair paths for a finding:
+ * `finding.repairPaths` when non-empty, else `[finding.filePath]` when present.
+ */
+function resolveEffectiveRepairPaths(finding: GateFinding): string[] {
+  const fromRepair = new Set<string>();
   for (const rp of finding.repairPaths ?? []) {
     const norm = normalizeRepoRelativePath(rp);
-    if (norm) paths.add(norm);
+    if (norm) fromRepair.add(norm);
   }
-  return [...paths].sort();
+  if (fromRepair.size > 0) {
+    return [...fromRepair].sort();
+  }
+  if (finding.filePath) {
+    const norm = normalizeRepoRelativePath(finding.filePath);
+    if (norm) return [norm];
+  }
+  return [];
 }
 
-function resolveFindingUnits(
-  finding: GateFinding,
+function resolveMatchedUnits(
+  repairPaths: readonly string[],
   units: readonly CompilationUnitSpec[] | undefined,
 ): string[] {
   const matched = new Set<string>();
-  for (const p of resolveFindingPaths(finding)) {
+  for (const p of repairPaths) {
     const unit = matchPathToCompilationUnit(p, units);
     if (unit) matched.add(unit.id);
   }
@@ -224,44 +229,6 @@ function defaultVerificationHint(ctx: PipelineContext): string {
     : 'Verify build, lint, and tests pass cleanly.';
 }
 
-/**
- * Bypass LLM triage when the blocking finding set is small (`<= 2` findings),
- * scoped to at most 1 compilation unit, and none of the findings have any
- * prior remediation attempts in `findingHistory` or prior disputes.
- * Supported for BOTH Stage 4 (`oracle`) and Stage 5 (`audit`).
- */
-export function shouldBypassRemediationTriage(
-  blockingFindings: readonly GateFinding[],
-  units: readonly CompilationUnitSpec[] | undefined,
-  findingHistory: Readonly<Record<string, readonly RemediationFindingAttempt[]>>,
-  disputeCounts?: Readonly<Record<string, number>>,
-): boolean {
-  if (blockingFindings.length === 0 || blockingFindings.length >= TRIAGE_MIN_FINDINGS) {
-    return false;
-  }
-  const buckets = new Set<string>();
-  for (const finding of blockingFindings) {
-    if ((findingHistory[finding.id]?.length ?? 0) > 0) {
-      return false;
-    }
-    if ((disputeCounts?.[finding.id] ?? 0) > 0) {
-      return false;
-    }
-    const paths = resolveFindingPaths(finding);
-    if (paths.length === 0) {
-      buckets.add(WORKSPACE_BUCKET);
-      continue;
-    }
-    for (const p of paths) {
-      buckets.add(matchPathToCompilationUnit(p, units)?.id ?? WORKSPACE_BUCKET);
-    }
-    if (buckets.size > 1) {
-      return false;
-    }
-  }
-  return buckets.size <= 1;
-}
-
 function formatRawFindingBlock(finding: GateFinding): string {
   const loc = finding.filePath
     ? finding.line !== undefined
@@ -272,13 +239,130 @@ function formatRawFindingBlock(finding: GateFinding): string {
     finding.repairPaths && finding.repairPaths.length > 0
       ? ` [repairPaths: ${finding.repairPaths.join(', ')}]`
       : '';
+  const srcRef = finding.sourceRef ? ` [sourceRef: ${finding.sourceRef}]` : '';
   const lines = [
-    `- \`${finding.id}\` **${finding.severity.toUpperCase()}** [${finding.category}]${loc}${repair}: ${stripVTControlCharacters(finding.message)}`,
+    `- \`${finding.id}\` **${finding.severity.toUpperCase()}** [${finding.category}]${loc}${repair}${srcRef}: ${stripVTControlCharacters(finding.message)}`,
   ];
   if (finding.suggestedFix) {
     lines.push(`  - Auditor note: ${stripVTControlCharacters(finding.suggestedFix)}`);
   }
   return lines.join('\n');
+}
+
+export interface ParsedSourceRef {
+  readonly relPath: string;
+  readonly symbolName?: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+}
+
+/**
+ * Parse a soft `sourceRef` token (`path`, `path::symbol`, or `path:start-end`).
+ */
+export function parseSourceRef(raw: string): ParsedSourceRef | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const symIdx = trimmed.indexOf('::');
+  if (symIdx > 0) {
+    const relPath = normalizeRepoRelativePath(trimmed.slice(0, symIdx));
+    const symbolName = trimmed.slice(symIdx + 2).trim();
+    return relPath ? { relPath, ...(symbolName ? { symbolName } : {}) } : undefined;
+  }
+  const rangeMatch = /^(.+?):(\d+)(?:-(\d+))?$/.exec(trimmed);
+  if (rangeMatch?.[1] && rangeMatch[2]) {
+    const relPath = normalizeRepoRelativePath(rangeMatch[1]);
+    const startLine = Math.max(1, Number.parseInt(rangeMatch[2], 10));
+    const parsedEnd = rangeMatch[3] ? Number.parseInt(rangeMatch[3], 10) : startLine;
+    const endLine = Math.max(startLine, parsedEnd);
+    return relPath ? { relPath, startLine, endLine } : undefined;
+  }
+  const relPath = normalizeRepoRelativePath(trimmed);
+  return relPath ? { relPath } : undefined;
+}
+
+/**
+ * Best-effort, hard-capped upstream snippet resolver for findings carrying
+ * `sourceRef` (`<= 80` lines per finding, `<= 300` lines total per prompt).
+ * Resolves `path::symbol` via `ctx.sourceIndex?.graph` symbol spans and
+ * `path:start-end` / `path` directly from `ctx.spec.source.path`, falling back
+ * cleanly to raw `sourceRef` + read-only source root / `aamf-kb` MCP.
+ */
+export async function resolveSourceRefSnippetsSection(
+  ctx: Pick<PipelineContext, 'spec' | 'sourceIndex'>,
+  findings: readonly GateFinding[],
+): Promise<string | undefined> {
+  const withRefs = findings.filter((f) => Boolean(f.sourceRef?.trim()));
+  if (withRefs.length === 0) return undefined;
+
+  const sourceRoot = resolve(ctx.spec.source.path);
+  const graph = ctx.sourceIndex?.graph;
+  const blocks: string[] = [];
+  let remainingTotal = MAX_SOURCE_REF_LINES_TOTAL;
+
+  const fallback = (f: GateFinding, note?: string): string =>
+    `- \`${f.id}\` -> \`${f.sourceRef}\`${note ? ` (${note})` : ''} — inspect under read-only upstream source root or via \`aamf-kb\` MCP.`;
+
+  for (const finding of withRefs) {
+    const parsed = parseSourceRef(finding.sourceRef!);
+    if (!parsed || remainingTotal <= 0) {
+      blocks.push(fallback(finding, remainingTotal <= 0 ? 'snippet budget reached' : undefined));
+      continue;
+    }
+
+    const absPath = resolve(sourceRoot, parsed.relPath);
+    if (absPath !== sourceRoot && !absPath.startsWith(`${sourceRoot}${sep}`)) {
+      blocks.push(fallback(finding));
+      continue;
+    }
+
+    let startLine = parsed.startLine;
+    let endLine = parsed.endLine;
+    if (parsed.symbolName) {
+      const candidates =
+        graph?.symbolsByFile.get(parsed.relPath)
+        ?? [...(graph?.symbolsByFile.entries() ?? [])].find(([p]) => p.endsWith(`/${parsed.relPath}`))?.[1];
+      const sym = candidates?.find(
+        (s) =>
+          s.name === parsed.symbolName
+          || s.name.endsWith(`::${parsed.symbolName}`)
+          || s.name.endsWith(`.${parsed.symbolName}`),
+      );
+      if (!sym) {
+        blocks.push(fallback(finding, 'symbol span not in source index'));
+        continue;
+      }
+      startLine = Math.max(1, sym.start_line);
+      endLine = Math.max(startLine, sym.end_line);
+    }
+
+    let fileLines: string[];
+    try {
+      const raw = await readFile(absPath, 'utf-8');
+      fileLines = raw.replace(/\r?\n$/, '').split(/\r?\n/);
+    } catch {
+      blocks.push(fallback(finding, 'file unavailable'));
+      continue;
+    }
+
+    const effectiveStart = Math.max(1, Math.min(startLine ?? 1, fileLines.length));
+    const maxForFinding = Math.min(MAX_SOURCE_REF_LINES_PER_FINDING, remainingTotal);
+    const requestedEnd = Math.min(endLine ?? effectiveStart + maxForFinding - 1, fileLines.length);
+    const clampedEnd = Math.min(requestedEnd, effectiveStart + maxForFinding - 1);
+    const slice = fileLines.slice(effectiveStart - 1, clampedEnd);
+    remainingTotal -= slice.length;
+    const truncated = clampedEnd < requestedEnd;
+
+    blocks.push(
+      [
+        `#### \`${finding.id}\` — \`${finding.sourceRef}\` (lines ${effectiveStart}-${clampedEnd}${truncated ? `, truncated from ${requestedEnd}` : ''})`,
+        '```',
+        ...slice.map((line, i) => `${effectiveStart + i}: ${line}`),
+        '```',
+      ].join('\n'),
+    );
+  }
+
+  return blocks.length > 0 ? blocks.join('\n\n') : undefined;
 }
 
 function formatFindingHistorySection(
@@ -287,8 +371,8 @@ function formatFindingHistorySection(
 ): string | undefined {
   const blocks: string[] = [];
   for (const id of findingIds) {
-    const attempts = findingHistory[id];
-    if (!attempts || attempts.length === 0) continue;
+    const attempts = findingHistory[id] ?? [];
+    if (attempts.length === 0) continue;
     const lines: string[] = [`#### Finding \`${id}\` (${attempts.length} prior attempt(s))`];
     if (attempts.length >= 2) {
       lines.push(
@@ -310,24 +394,182 @@ function formatFindingHistorySection(
   return blocks.length > 0 ? blocks.join('\n\n') : undefined;
 }
 
+export interface DeterministicFindingGroup {
+  readonly key: string;
+  readonly findings: readonly GateFinding[];
+  readonly targetUnits: readonly string[];
+  readonly repairPaths: readonly string[];
+}
+
+export interface PartitionFindingsOptions {
+  readonly maxGroups?: number;
+  readonly onOverflow?: (overflowGroupCount: number, overflowFindingCount: number, mergedIntoKey: string) => void;
+}
+
+/**
+ * `$0` deterministic connected-component partitioning over `repairPaths` and
+ * matched compilation units.
+ *
+ * - For each finding, computes effective `repairPaths` (`finding.repairPaths`
+ *   when non-empty, else `[finding.filePath]` if present) and matched compilation
+ *   units (from `units` via `matchPathToCompilationUnit`).
+ * - Builds union-find connected components: any two findings sharing a
+ *   normalized `repairPath` OR sharing a matched compilation unit belong to the
+ *   same group. Findings with neither path nor unit go into `<workspace>`.
+ * - Sorts groups deterministically by highest severity -> finding count -> group
+ *   key, capping to `maxGroups` (default `MAX_WORK_PACKAGES_PER_BATCH`) by
+ *   merging any overflow into the last group.
+ */
+export function partitionFindingsDeterministically(
+  blockingFindings: readonly GateFinding[],
+  units: readonly CompilationUnitSpec[] | undefined,
+  options?: PartitionFindingsOptions,
+): DeterministicFindingGroup[] {
+  if (blockingFindings.length === 0) return [];
+  const maxGroups = Math.max(1, options?.maxGroups ?? MAX_WORK_PACKAGES_PER_BATCH);
+
+  const n = blockingFindings.length;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const findRoot = (x: number): number => {
+    let curr = x;
+    while (parent[curr] !== curr) {
+      parent[curr] = parent[parent[curr]!]!;
+      curr = parent[curr]!;
+    }
+    return curr;
+  };
+  const unionIdx = (a: number, b: number): void => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const entryPaths: string[][] = [];
+  const entryUnits: string[][] = [];
+  const ownerByPath = new Map<string, number>();
+  const ownerByUnit = new Map<string, number>();
+  let workspaceBucketOwner: number | undefined;
+
+  for (let i = 0; i < n; i++) {
+    const finding = blockingFindings[i]!;
+    const repairPaths = resolveEffectiveRepairPaths(finding);
+    const matchedUnits = resolveMatchedUnits(repairPaths, units);
+    entryPaths.push(repairPaths);
+    entryUnits.push(matchedUnits);
+
+    if (repairPaths.length === 0 && matchedUnits.length === 0) {
+      if (workspaceBucketOwner === undefined) {
+        workspaceBucketOwner = i;
+      } else {
+        unionIdx(workspaceBucketOwner, i);
+      }
+      continue;
+    }
+
+    for (const p of repairPaths) {
+      const prev = ownerByPath.get(p);
+      if (prev === undefined) ownerByPath.set(p, i);
+      else unionIdx(prev, i);
+    }
+    for (const u of matchedUnits) {
+      const prev = ownerByUnit.get(u);
+      if (prev === undefined) ownerByUnit.set(u, i);
+      else unionIdx(prev, i);
+    }
+  }
+
+  const componentMap = new Map<
+    number,
+    {
+      findings: GateFinding[];
+      targetUnits: Set<string>;
+      repairPaths: Set<string>;
+    }
+  >();
+
+  for (let i = 0; i < n; i++) {
+    const root = findRoot(i);
+    let comp = componentMap.get(root);
+    if (!comp) {
+      comp = { findings: [], targetUnits: new Set(), repairPaths: new Set() };
+      componentMap.set(root, comp);
+    }
+    comp.findings.push(blockingFindings[i]!);
+    for (const u of entryUnits[i]!) comp.targetUnits.add(u);
+    for (const p of entryPaths[i]!) comp.repairPaths.add(p);
+  }
+
+  const maxSev = (list: readonly GateFinding[]): number =>
+    list.reduce((best, f) => Math.max(best, SEVERITY_RANK[f.severity]), 0);
+
+  const groups: DeterministicFindingGroup[] = [...componentMap.values()]
+    .map((comp) => {
+      const sortedUnits = [...comp.targetUnits].sort();
+      const sortedPaths = [...comp.repairPaths].sort();
+      const key =
+        sortedUnits.length > 0
+          ? sortedUnits.join('+')
+          : sortedPaths.length > 0
+            ? sortedPaths[0]!
+            : WORKSPACE_BUCKET;
+      return {
+        key,
+        findings: comp.findings,
+        targetUnits: sortedUnits,
+        repairPaths: sortedPaths,
+      };
+    })
+    .sort(
+      (a, b) =>
+        maxSev(b.findings) - maxSev(a.findings)
+        || b.findings.length - a.findings.length
+        || a.key.localeCompare(b.key),
+    );
+
+  if (groups.length <= maxGroups) {
+    return groups;
+  }
+
+  const capped = groups.slice(0, maxGroups);
+  const overflow = groups.slice(maxGroups);
+  const last = capped[maxGroups - 1]!;
+  const mergedFindings = [...last.findings, ...overflow.flatMap((g) => g.findings)];
+  const mergedUnits = [...new Set([...last.targetUnits, ...overflow.flatMap((g) => g.targetUnits)])].sort();
+  const mergedPaths = [...new Set([...last.repairPaths, ...overflow.flatMap((g) => g.repairPaths)])].sort();
+  const overflowFindingCount = overflow.reduce((sum, g) => sum + g.findings.length, 0);
+  const mergedKey = mergedUnits.length > 0 ? mergedUnits.join('+') : last.key;
+  capped[maxGroups - 1] = {
+    key: mergedKey,
+    findings: mergedFindings,
+    targetUnits: mergedUnits,
+    repairPaths: mergedPaths,
+  };
+  options?.onOverflow?.(overflow.length, overflowFindingCount, mergedKey);
+  return capped;
+}
+
 function makeDeterministicPackage(
   id: string,
-  title: string,
-  findings: readonly GateFinding[],
-  units: readonly CompilationUnitSpec[] | undefined,
+  group: DeterministicFindingGroup,
   verificationHint: string,
-  extraBriefNote?: string,
+  findingHistory: Readonly<Record<string, readonly RemediationFindingAttempt[]>>,
 ): RemediationPackage {
-  const targetUnitSet = new Set<string>();
-  const affectedPathSet = new Set<string>();
-  for (const f of findings) {
-    for (const u of resolveFindingUnits(f, units)) targetUnitSet.add(u);
-    for (const p of resolveFindingPaths(f)) affectedPathSet.add(p);
-  }
+  const escalatedIds = group.findings
+    .map((f) => f.id)
+    .filter((fid) => (findingHistory[fid]?.length ?? 0) >= 2);
+  const title =
+    group.key === WORKSPACE_BUCKET
+      ? 'Workspace-level remediation'
+      : `Remediate findings in ${group.key}`;
+
   const briefLines = [
     'Resolve the assigned blocking finding(s) at their architectural root cause across the full workspace:',
-    ...(extraBriefNote ? [extraBriefNote] : []),
-    ...findings.map(
+    ...(escalatedIds.length > 0
+      ? [
+          `**ESCALATED ARCHITECTURAL REDESIGN MANDATORY**: finding(s) ${escalatedIds.map((fid) => `\`${fid}\``).join(', ')} survived >= 2 prior remediation attempts. Redesign the underlying shared seam, ownership, or contract directly instead of repeating local workarounds.`,
+        ]
+      : []),
+    ...group.findings.map(
       (f) =>
         `- \`${f.id}\`: ${stripVTControlCharacters(f.message)}${f.suggestedFix ? ` (${stripVTControlCharacters(f.suggestedFix)})` : ''}`,
     ),
@@ -335,10 +577,9 @@ function makeDeterministicPackage(
   return {
     id,
     title,
-    findingIds: findings.map((f) => f.id),
-    targetUnits: [...targetUnitSet].sort(),
-    affectedPaths: [...affectedPathSet].sort(),
-    dependsOn: [],
+    findingIds: group.findings.map((f) => f.id),
+    targetUnits: [...group.targetUnits],
+    affectedPaths: [...group.repairPaths],
     designBrief: briefLines.join('\n'),
     antiPatterns: [
       'Do not apply per-callsite band-aid workarounds, suppressions, or weakened tests when refactoring the shared internal seam solves the defect class cleanly.',
@@ -348,443 +589,7 @@ function makeDeterministicPackage(
   };
 }
 
-function synthesizeDeterministicPackages(
-  blockingFindings: readonly GateFinding[],
-  units: readonly CompilationUnitSpec[] | undefined,
-  verificationHint: string,
-  singlePackage: boolean,
-): RemediationPackage[] {
-  if (blockingFindings.length === 0) return [];
-  if (singlePackage || blockingFindings.length <= 2) {
-    const matchedUnits = [
-      ...new Set(blockingFindings.flatMap((f) => resolveFindingUnits(f, units))),
-    ].sort();
-    const scopeTitle =
-      matchedUnits.length === 1
-        ? `Direct remediation for unit ${matchedUnits[0]}`
-        : 'Direct cross-unit remediation';
-    return [
-      makeDeterministicPackage(
-        'wp-1',
-        scopeTitle,
-        blockingFindings,
-        units,
-        verificationHint,
-      ),
-    ];
-  }
-
-  const grouped = new Map<string, GateFinding[]>();
-  for (const f of blockingFindings) {
-    const fUnits = resolveFindingUnits(f, units);
-    const key = fUnits.length > 0 ? fUnits.join('+') : WORKSPACE_BUCKET;
-    const list = grouped.get(key);
-    if (list) list.push(f);
-    else grouped.set(key, [f]);
-  }
-
-  const maxSev = (list: readonly GateFinding[]): number =>
-    list.reduce((best, f) => Math.max(best, SEVERITY_RANK[f.severity]), 0);
-
-  const sortedGroups = [...grouped.entries()].sort(
-    (a, b) =>
-      maxSev(b[1]) - maxSev(a[1])
-      || b[1].length - a[1].length
-      || a[0].localeCompare(b[0]),
-  );
-
-  const capped = sortedGroups.slice(0, MAX_WORK_PACKAGES_PER_BATCH);
-  if (sortedGroups.length > MAX_WORK_PACKAGES_PER_BATCH) {
-    const overflow = sortedGroups.slice(MAX_WORK_PACKAGES_PER_BATCH).flatMap(([, list]) => list);
-    const lastBucket = capped[capped.length - 1]!;
-    capped[capped.length - 1] = [lastBucket[0], [...lastBucket[1], ...overflow]];
-  }
-
-  return capped.map(([key, list], idx) =>
-    makeDeterministicPackage(
-      `wp-${idx + 1}`,
-      key === WORKSPACE_BUCKET
-        ? 'Workspace-level remediation'
-        : `Remediate findings in ${key}`,
-      list,
-      units,
-      verificationHint,
-    ),
-  );
-}
-
-export interface ValidateDisputesOptions {
-  readonly allowDisputes: boolean;
-  readonly activeFindingIds: ReadonlySet<string>;
-  readonly excludeFindingIds?: ReadonlySet<string>;
-  readonly disputeCounts?: Readonly<Record<string, number>>;
-}
-
-export interface ValidateDisputesResult {
-  readonly accepted: DisputedFinding[];
-  readonly rejectedIds: Set<string>;
-}
-
-/**
- * Validate candidate `DisputedFinding` entries against active blocking findings,
- * anti-ping-pong budget (`disputeCounts < MAX_DISPUTES_PER_FINDING`), minimum
- * evidence length (`>= 20` chars), and exclusion set (e.g. WP-assigned findings).
- */
-export function validateDisputedFindings(
-  candidates: readonly DisputedFinding[] | undefined,
-  options: ValidateDisputesOptions,
-): ValidateDisputesResult {
-  const accepted: DisputedFinding[] = [];
-  const rejectedIds = new Set<string>();
-  const seen = new Set<string>();
-
-  if (!candidates || candidates.length === 0) {
-    return { accepted, rejectedIds };
-  }
-
-  for (const raw of candidates) {
-    const findingId = raw.findingId.trim();
-    if (!findingId || !options.activeFindingIds.has(findingId)) continue;
-    if (options.excludeFindingIds?.has(findingId)) continue;
-    if (seen.has(findingId)) continue;
-    seen.add(findingId);
-
-    const evidence = raw.evidence.trim();
-    const priorDisputes = options.disputeCounts?.[findingId] ?? 0;
-    if (
-      !options.allowDisputes
-      || priorDisputes >= MAX_DISPUTES_PER_FINDING
-      || evidence.length < MIN_DISPUTE_EVIDENCE_CHARS
-    ) {
-      rejectedIds.add(findingId);
-      continue;
-    }
-
-    const citedFiles = [
-      ...new Set(
-        raw.citedFiles
-          .map((p) => normalizeRepoRelativePath(p) ?? p.trim())
-          .filter(Boolean),
-      ),
-    ];
-    accepted.push({
-      findingId,
-      reason: raw.reason,
-      evidence,
-      citedFiles,
-    });
-  }
-
-  return { accepted, rejectedIds };
-}
-
-export interface NormalizeRemediationPlanOptions {
-  readonly allowDisputes?: boolean;
-  readonly disputeCounts?: Readonly<Record<string, number>>;
-}
-
-/**
- * Enforce mechanical completeness, deduplication validity, dispute validation
- * (with cross-shard duplicate dispute propagation), topological dependency
- * ordering, and the 5-WP batch cap on an architect-produced `RemediationPlan`.
- */
-export function normalizeRemediationPlan(
-  plan: RemediationPlan,
-  blockingFindings: readonly GateFinding[],
-  units: readonly CompilationUnitSpec[] | undefined,
-  verificationHint: string,
-  options?: NormalizeRemediationPlanOptions,
-): {
-  readonly packages: RemediationPackage[];
-  readonly duplicates: RemediationBatchDuplicate[];
-  readonly disputedFindings: DisputedFinding[];
-  readonly rejectedDisputeIds: readonly string[];
-  readonly omittedCount: number;
-  readonly catchAllIncluded: boolean;
-} {
-  const allowDisputes = options?.allowDisputes === true;
-  const disputeCounts = options?.disputeCounts;
-  const findingsById = new Map(blockingFindings.map((f) => [f.id, f]));
-  const activeFindingIds = new Set(findingsById.keys());
-  const assignedCanonicalIds = new Set<string>();
-  const usedPkgIds = new Set<string>();
-  const keptPackages: RemediationPackage[] = [];
-
-  for (let i = 0; i < plan.packages.length; i++) {
-    const rawPkg = plan.packages[i]!;
-    const validFindingIds: string[] = [];
-    for (const rawFid of rawPkg.findingIds) {
-      const fid = rawFid.trim();
-      if (!findingsById.has(fid) || assignedCanonicalIds.has(fid)) continue;
-      assignedCanonicalIds.add(fid);
-      validFindingIds.push(fid);
-    }
-    if (validFindingIds.length === 0) continue;
-
-    let pkgId = rawPkg.id.trim() || `wp-${i + 1}`;
-    if (usedPkgIds.has(pkgId)) {
-      let suffix = 2;
-      while (usedPkgIds.has(`${pkgId}-${suffix}`)) suffix += 1;
-      pkgId = `${pkgId}-${suffix}`;
-    }
-    usedPkgIds.add(pkgId);
-
-    const affectedPaths = [
-      ...new Set(
-        rawPkg.affectedPaths
-          .map((p) => normalizeRepoRelativePath(p))
-          .filter((p): p is string => Boolean(p)),
-      ),
-    ];
-    const targetUnits = [...new Set(rawPkg.targetUnits.map((u) => u.trim()).filter(Boolean))];
-    const dependsOn = [...new Set(rawPkg.dependsOn.map((d) => d.trim()).filter(Boolean))];
-    const cleanAntiPatterns = rawPkg.antiPatterns.map((ap) => ap.trim()).filter(Boolean);
-    const fallbackBrief = validFindingIds
-      .map((fid) => `- \`${fid}\`: ${stripVTControlCharacters(findingsById.get(fid)?.message ?? fid)}`)
-      .join('\n');
-
-    keptPackages.push({
-      id: pkgId,
-      title: rawPkg.title.trim() || `Remediate ${pkgId}`,
-      findingIds: validFindingIds,
-      targetUnits,
-      affectedPaths,
-      dependsOn,
-      designBrief:
-        rawPkg.designBrief.trim()
-        || `Resolve the assigned blocking finding(s) at their root cause:\n${fallbackBrief}`,
-      antiPatterns:
-        cleanAntiPatterns.length > 0
-          ? cleanAntiPatterns
-          : ['Do not apply local band-aid workarounds when fixing the shared seam resolves the root cause.'],
-      verificationHint: rawPkg.verificationHint.trim() || verificationHint,
-      status: 'pending',
-    });
-  }
-
-  // Validate architect disputes (WP assignment takes precedence over disputes).
-  const directDisputes = validateDisputedFindings(plan.disputedFindings, {
-    allowDisputes,
-    activeFindingIds,
-    excludeFindingIds: assignedCanonicalIds,
-    disputeCounts,
-  });
-  const disputedById = new Map<string, DisputedFinding>(
-    directDisputes.accepted.map((d) => [d.findingId, d]),
-  );
-  const rejectedDisputeIds = new Set<string>(directDisputes.rejectedIds);
-
-  // Validate declared duplicates (resolving transitive chains C -> B -> A while
-  // guarding against duplicate cycles). Duplicates pointing to a WP-assigned
-  // canonical ID stay in `validDuplicates`; duplicates pointing to a validly
-  // disputed canonical ID propagate the dispute when eligible.
-  const rawDupTarget = new Map<string, string>();
-  for (const dup of plan.duplicates) {
-    const dupId = dup.duplicateId.trim();
-    const canonId = dup.canonicalId.trim();
-    if (!dupId || !canonId || dupId === canonId || rawDupTarget.has(dupId)) continue;
-    if (!findingsById.has(dupId) || !findingsById.has(canonId)) continue;
-    rawDupTarget.set(dupId, canonId);
-  }
-
-  const validDuplicates: RemediationBatchDuplicate[] = [];
-  const coveredDuplicateIds = new Set<string>();
-  for (const dup of plan.duplicates) {
-    const dupId = dup.duplicateId.trim();
-    if (
-      !dupId
-      || !rawDupTarget.has(dupId)
-      || assignedCanonicalIds.has(dupId)
-      || disputedById.has(dupId)
-      || coveredDuplicateIds.has(dupId)
-    ) {
-      continue;
-    }
-    const visited = new Set<string>([dupId]);
-    let target = rawDupTarget.get(dupId)!;
-    let cyclic = false;
-    while (!assignedCanonicalIds.has(target) && !disputedById.has(target)) {
-      if (visited.has(target)) {
-        cyclic = true;
-        break;
-      }
-      visited.add(target);
-      const next = rawDupTarget.get(target);
-      if (!next) break;
-      target = next;
-    }
-    if (cyclic) continue;
-    if (assignedCanonicalIds.has(target)) {
-      coveredDuplicateIds.add(dupId);
-      validDuplicates.push({
-        duplicateId: dupId,
-        canonicalId: target,
-        reason: dup.reason.trim() || 'Duplicate finding',
-      });
-    } else if (disputedById.has(target)) {
-      const canonicalDispute = disputedById.get(target)!;
-      if ((disputeCounts?.[dupId] ?? 0) < MAX_DISPUTES_PER_FINDING) {
-        disputedById.set(dupId, {
-          ...canonicalDispute,
-          findingId: dupId,
-        });
-      } else {
-        rejectedDisputeIds.add(dupId);
-      }
-    }
-  }
-
-  // Mechanical completeness invariant: auto-pack any omitted or rejected-dispute
-  // blocking findings into `wp-catchall`.
-  const omittedFindings = blockingFindings.filter(
-    (f) => !assignedCanonicalIds.has(f.id) && !coveredDuplicateIds.has(f.id) && !disputedById.has(f.id),
-  );
-  let catchAllId: string | undefined;
-  if (omittedFindings.length > 0) {
-    catchAllId = 'wp-catchall';
-    let suffix = 2;
-    while (usedPkgIds.has(catchAllId)) {
-      catchAllId = `wp-catchall-${suffix++}`;
-    }
-    usedPkgIds.add(catchAllId);
-    const rejectedInCatchAll = omittedFindings
-      .filter((f) => rejectedDisputeIds.has(f.id))
-      .map((f) => f.id);
-    const rejectedNote =
-      rejectedInCatchAll.length > 0
-        ? `Note: Prior dispute(s) for ${rejectedInCatchAll.map((id) => `\`${id}\``).join(', ')} were rejected or already upheld; implement a concrete code fix rather than disputing again.`
-        : undefined;
-    keptPackages.push(
-      makeDeterministicPackage(
-        catchAllId,
-        'Catch-all remediation for untriaged blocking findings',
-        omittedFindings,
-        units,
-        verificationHint,
-        rejectedNote,
-      ),
-    );
-  }
-
-  // Topological sort by `dependsOn` with deterministic priority tie-breaking
-  // (highest severity first, then original index) and iterative cycle breaking.
-  const indexById = new Map(keptPackages.map((p, idx) => [p.id, idx]));
-  const priorityOf = (pkg: RemediationPackage): number =>
-    pkg.findingIds.reduce(
-      (best, fid) => Math.max(best, SEVERITY_RANK[findingsById.get(fid)?.severity ?? 'minor']),
-      0,
-    );
-
-  const sanitizedDeps = new Map<string, string[]>();
-  const dependents = new Map<string, string[]>();
-  const inDegree = new Map<string, number>();
-
-  for (const pkg of keptPackages) {
-    const validDeps = pkg.dependsOn.filter((d) => d !== pkg.id && indexById.has(d));
-    sanitizedDeps.set(pkg.id, validDeps);
-    inDegree.set(pkg.id, validDeps.length);
-    for (const dep of validDeps) {
-      const list = dependents.get(dep);
-      if (list) list.push(pkg.id);
-      else dependents.set(dep, [pkg.id]);
-    }
-  }
-
-  const pkgById = new Map(keptPackages.map((p) => [p.id, p]));
-  const ready: RemediationPackage[] = keptPackages.filter(
-    (p) => (inDegree.get(p.id) ?? 0) === 0,
-  );
-  const sortReady = (): void => {
-    ready.sort(
-      (a, b) =>
-        priorityOf(b) - priorityOf(a)
-        || (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0),
-    );
-  };
-  sortReady();
-
-  const ordered: RemediationPackage[] = [];
-  const emitted = new Set<string>();
-
-  const isInRemainingCycle = (startId: string): boolean => {
-    const seen = new Set<string>();
-    const stack = (dependents.get(startId) ?? []).filter((d) => !emitted.has(d));
-    while (stack.length > 0) {
-      const curr = stack.pop()!;
-      if (curr === startId) return true;
-      if (seen.has(curr)) continue;
-      seen.add(curr);
-      for (const next of dependents.get(curr) ?? []) {
-        if (!emitted.has(next)) stack.push(next);
-      }
-    }
-    return false;
-  };
-
-  const emitPackage = (pkg: RemediationPackage): void => {
-    emitted.add(pkg.id);
-    ordered.push(pkg);
-    for (const depId of dependents.get(pkg.id) ?? []) {
-      if (emitted.has(depId)) continue;
-      const nextDeg = Math.max(0, (inDegree.get(depId) ?? 1) - 1);
-      inDegree.set(depId, nextDeg);
-      if (nextDeg === 0) {
-        const depPkg = pkgById.get(depId);
-        if (depPkg) {
-          ready.push(depPkg);
-          sortReady();
-        }
-      }
-    }
-  };
-
-  while (ordered.length < keptPackages.length) {
-    while (ready.length > 0) {
-      const next = ready.shift()!;
-      if (emitted.has(next.id)) continue;
-      emitPackage(next);
-    }
-    if (ordered.length < keptPackages.length) {
-      const remaining = keptPackages.filter((p) => !emitted.has(p.id));
-      const inCycleSet = new Set(
-        remaining.filter((p) => isInRemainingCycle(p.id)).map((p) => p.id),
-      );
-      remaining.sort(
-        (a, b) =>
-          Number(inCycleSet.has(b.id)) - Number(inCycleSet.has(a.id))
-          || (inDegree.get(a.id) ?? 0) - (inDegree.get(b.id) ?? 0)
-          || priorityOf(b) - priorityOf(a)
-          || (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0),
-      );
-      emitPackage(remaining[0]!);
-    }
-  }
-
-  const cappedOrdered = ordered.slice(0, MAX_WORK_PACKAGES_PER_BATCH);
-  const seenBefore = new Set<string>();
-  const finalPackages: RemediationPackage[] = cappedOrdered.map((pkg) => {
-    const cleanDeps = (sanitizedDeps.get(pkg.id) ?? []).filter((d) => seenBefore.has(d));
-    seenBefore.add(pkg.id);
-    return {
-      ...pkg,
-      dependsOn: cleanDeps,
-    };
-  });
-
-  const keptCanonicalIds = new Set(finalPackages.flatMap((p) => p.findingIds));
-  const finalDuplicates = validDuplicates.filter((d) => keptCanonicalIds.has(d.canonicalId));
-
-  return {
-    packages: finalPackages,
-    duplicates: finalDuplicates,
-    disputedFindings: [...disputedById.values()],
-    rejectedDisputeIds: [...rejectedDisputeIds],
-    omittedCount: omittedFindings.length,
-    catchAllIncluded: catchAllId !== undefined && finalPackages.some((p) => p.id === catchAllId),
-  };
-}
-
-export interface RunRemediationTriageInput {
+export interface BuildDeterministicRemediationBatchInput {
   readonly ctx: PipelineContext;
   readonly stage: RemediationStage;
   readonly kind: RemediationKind;
@@ -794,23 +599,6 @@ export interface RunRemediationTriageInput {
   readonly globalRound: number;
   readonly blockingFindings: readonly GateFinding[];
   readonly findingHistory: Readonly<Record<string, readonly RemediationFindingAttempt[]>>;
-  readonly allowDisputes?: boolean;
-  readonly disputeCounts?: Readonly<Record<string, number>>;
-  readonly oracleDiagnosticSummary?: string;
-  readonly roundDiagDir?: string;
-  readonly diagLogPath?: string;
-  readonly failureSummaryPath?: string;
-  readonly failureManifestPath?: string;
-  readonly pendingDiffAuditFindings?: readonly GateFinding[];
-  readonly pendingOwnershipHandoffSection?: string;
-  readonly parentSpanId?: string;
-}
-
-export interface RunRemediationTriageResult {
-  readonly batch: RemediationBatch;
-  readonly disputedFindings: readonly DisputedFinding[];
-  readonly bypassed: boolean;
-  readonly fellBackDeterministic: boolean;
 }
 
 function buildRemediationSourceContext(
@@ -828,13 +616,12 @@ function buildRemediationSourceContext(
 }
 
 /**
- * Produce a dependency-ordered `RemediationBatch` (and optional validated
- * `disputedFindings` when `allowDisputes: true`) for Stage 4 oracle failures
- * or Stage 5 cross-unit audit findings via read-only `architect` triage.
+ * Build a `$0` deterministic connected-component `RemediationBatch` for Stage 4
+ * oracle failures or Stage 5 cross-unit audit findings (zero LLM calls).
  */
-export async function runRemediationTriage(
-  input: RunRemediationTriageInput,
-): Promise<RunRemediationTriageResult> {
+export function buildDeterministicRemediationBatch(
+  input: BuildDeterministicRemediationBatchInput,
+): RemediationBatch {
   const {
     ctx,
     stage,
@@ -845,264 +632,38 @@ export async function runRemediationTriage(
     globalRound,
     blockingFindings,
     findingHistory,
-    disputeCounts,
-    oracleDiagnosticSummary,
-    roundDiagDir,
-    diagLogPath,
-    failureSummaryPath,
-    failureManifestPath,
-    pendingDiffAuditFindings,
-    pendingOwnershipHandoffSection,
-    parentSpanId,
   } = input;
-  const allowDisputes = input.allowDisputes === true;
   const stageTag = `stage${stage}`;
-  const spanKind = stage === 4 ? 'stage4-triage' : 'stage5-triage';
   const verificationHint = defaultVerificationHint(ctx);
   const batchId = `${stageTag}-batch-${scopeLabel}-r${globalRound}`;
-  const persistedFindings = [...blockingFindings];
 
-  if (
-    !pendingOwnershipHandoffSection
-    && shouldBypassRemediationTriage(
-      blockingFindings,
-      ctx.frozenPlan?.units,
-      findingHistory,
-      disputeCounts,
-    )
-  ) {
-    ctx.logger.info(
-      `Stage ${stage} (${scopeLabel}, round ${globalRound}): bypassing architect triage (${blockingFindings.length} blocking finding(s) in <=1 unit with no prior attempts)`,
-    );
-    const packages = synthesizeDeterministicPackages(
-      blockingFindings,
-      ctx.frozenPlan?.units,
-      verificationHint,
-      true,
-    );
-    return {
-      batch: {
-        batchId,
-        sourceRound: globalRound,
-        preBatchCommit: commitOid,
-        preBatchTree: treeOid,
-        lastPromotedCommit: commitOid,
-        lastPromotedTree: treeOid,
-        packages,
-        findings: persistedFindings,
-      },
-      disputedFindings: [],
-      bypassed: true,
-      fellBackDeterministic: false,
-    };
-  }
-
-  return runWithSpan(
-    ctx,
-    {
-      stage,
-      kind: spanKind,
-      ...(parentSpanId ? { parentSpanId } : {}),
-      label: `Stage ${stage} ${kind} remediation triage (round ${globalRound})`,
-      meta: {
-        round: globalRound,
-        attempt: globalRound,
-        scopeLabel,
-        kind,
-        blockingFindingCount: blockingFindings.length,
-      },
+  const groups = partitionFindingsDeterministically(blockingFindings, ctx.frozenPlan?.units, {
+    maxGroups: MAX_WORK_PACKAGES_PER_BATCH,
+    onOverflow: (overflowGroupCount, overflowFindingCount, mergedIntoKey) => {
+      ctx.logger.info(
+        `Stage ${stage} ${kind} remediation (${scopeLabel}, round ${globalRound}): capped connected-component groups to ${MAX_WORK_PACKAGES_PER_BATCH} (merged ${overflowGroupCount} overflow group(s) / ${overflowFindingCount} finding(s) into "${mergedIntoKey}")`,
+      );
     },
-    async () => {
-      const generation = ctx.getGeneration();
-      const lease = await ctx.worktreePool.acquire(commitOid, {
-        leaseId: `${stageTag}-triage-${scopeLabel}-r${globalRound}-${randomUUID().slice(0, 6)}`,
-      });
-      try {
-        const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
-        const historySection = formatFindingHistorySection(
-          blockingFindings.map((f) => f.id),
-          findingHistory,
-        );
-        const sourceContext = buildRemediationSourceContext(ctx, kind, {
-          findings: [...blockingFindings, ...(pendingDiffAuditFindings ?? [])],
-        });
-        const diffAuditSection = pendingDiffAuditFindings
-          ? formatDiffAuditFindingsSection(pendingDiffAuditFindings)
-          : undefined;
+  });
 
-        const triageSectionTitle =
-          kind === 'oracle'
-            ? `Stage ${stage} Oracle Root-Cause & Parity Remediation Triage`
-            : `Stage ${stage} Cross-Unit Audit Remediation Triage`;
-        const triageGuidance =
-          kind === 'oracle'
-            ? [
-                `You are performing read-only Stage ${stage} oracle root-cause and parity triage on exact tree \`${treeOid}\` (${blockingFindings.length} oracle failure item(s)).`,
-                'Compare the failing target behavior directly against the mapped upstream source files and boundary contracts to:',
-                '1. **Deduplicate** symptoms caused by the same underlying behavioral divergence into `duplicates` (`{ duplicateId, canonicalId, reason }`) pointing to one canonical finding ID.',
-                `2. **Group** distinct root causes into at most ${MAX_WORK_PACKAGES_PER_BATCH} cohesive cross-unit Work Packages (\`packages\`), ordered via \`dependsOn\` so foundational shared-seam fixes land first.`,
-                '3. **Preserve upstream parity**: in `designBrief`, specify the true behavioral fix across units verified against upstream source. In `antiPatterns`, explicitly reject stubs, test-specific special cases, or weakening invariants just to turn an oracle test green.',
-                '4. **Account for EVERY finding ID**: every finding ID listed below MUST appear either in one package\'s `findingIds` or as `duplicateId` in `duplicates` referencing a `canonicalId` included in a package.',
-              ]
-            : [
-                `You are performing read-only Stage ${stage} audit remediation triage on exact tree \`${treeOid}\` (${blockingFindings.length} blocking audit finding(s)).`,
-                'Inspect the target workspace and cross-unit seams to:',
-                '1. **Deduplicate** cross-shard duplicate findings into `duplicates` (`{ duplicateId, canonicalId, reason }`) pointing to a single canonical finding ID.',
-                `2. **Group** genuine defects into at most ${MAX_WORK_PACKAGES_PER_BATCH} cohesive cross-unit architectural Work Packages (\`packages\`), ordered via \`dependsOn\` so foundational shared-seam refactors land first.`,
-                '3. **Design root-cause fixes**: in `designBrief`, specify the exact shared trait, ownership/locking seam, or internal module contract to refactor across units. In `antiPatterns`, explicitly reject fragile local band-aid caches, per-callsite snapshots, or test-weakening workarounds.',
-                ...(allowDisputes
-                  ? [
-                      '4. **Dispute invalid findings (`disputedFindings`)**: if a finding is genuinely already fixed, factually false, out of scope, verified against upstream source parity, or contradicts active policy, emit it in `disputedFindings` (`{ findingId, reason, evidence, citedFiles }`) with >= 20 characters of concrete code/policy evidence instead of creating a Work Package. Findings with a prior upheld dispute cannot be disputed again.',
-                      '5. **Account for EVERY blocking finding ID**: every finding ID listed below MUST appear in `packages[].findingIds`, in `disputedFindings`, or as `duplicateId` in `duplicates` pointing to an accounted-for `canonicalId`.',
-                    ]
-                  : [
-                      '4. **Account for EVERY blocking finding ID**: every finding ID listed below MUST appear either in one package\'s `findingIds` or as `duplicateId` in `duplicates` referencing a `canonicalId` included in a package.',
-                    ]),
-              ];
-
-        const extraSections: Record<string, string> = {
-          [triageSectionTitle]: triageGuidance.join('\n'),
-          [kind === 'oracle' ? 'All Oracle Failure Items' : 'All Blocking Audit Findings (Untruncated)']:
-            blockingFindings.map(formatRawFindingBlock).join('\n'),
-        };
-        if (sourceContext) {
-          extraSections['Upstream Source Context'] = sourceContext;
-        }
-        if (kind === 'oracle' && oracleDiagnosticSummary) {
-          extraSections['Oracle Verification Diagnostics'] = oracleDiagnosticSummary;
-        }
-        if (kind === 'oracle' && diagLogPath && failureSummaryPath && failureManifestPath) {
-          extraSections['Full Untruncated Verification Log & Failure Map'] = [
-            `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`)`,
-            `- Full untruncated verification/oracle log: \`${diagLogPath}\``,
-          ].join('\n');
-        }
-        if (pendingOwnershipHandoffSection) {
-          extraSections['Ownership-Blocked Findings From Prior Parallel Wave'] =
-            pendingOwnershipHandoffSection;
-        }
-        if (diffAuditSection) {
-          extraSections['Incremental Diff-Scoped Parity Audit Findings'] = diffAuditSection;
-        }
-        if (historySection) {
-          extraSections['Prior Remediation Attempt History'] = historySection;
-        }
-        if (allowDisputes && disputeCounts) {
-          const exhausted = blockingFindings
-            .filter((f) => (disputeCounts[f.id] ?? 0) >= MAX_DISPUTES_PER_FINDING)
-            .map((f) => f.id);
-          if (exhausted.length > 0) {
-            extraSections['Findings Already Disputed (Dispute Budget Exhausted)'] =
-              `The following finding(s) have already been disputed and upheld — do NOT dispute them again; assign concrete remediation Work Packages: ${exhausted.map((id) => `\`${id}\``).join(', ')}`;
-          }
-        }
-
-        const prompt = await ctx.promptAssembler.assemble({
-          role: 'architect',
-          ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-          outputSchema: STAGE_REMEDIATION_OUTPUT_SCHEMA,
-          taskContext: { extraSections },
-        });
-
-        ctx.progress.notify();
-        const launched = await ctx.launcher.launch({
-          role: 'architect',
-          stage: stageTag,
-          generation,
-          taskId: `${stageTag}-triage-${scopeLabel}-r${globalRound}`,
-          prompt,
-          cwd: lease.path,
-          readOnlyDirs: [
-            lease.path,
-            ctx.spec.source.path,
-            ...(roundDiagDir ? [roundDiagDir] : []),
-          ],
-          attempt: globalRound,
-          mcpServers: ctx.getMcpServers(),
-          signal: ctx.signal,
-          outputSchema: STAGE_REMEDIATION_OUTPUT_SCHEMA,
-        });
-
-        if (!launched.ok) {
-          if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
-            throw new Error(
-              `Stage ${stage} remediation triage (${scopeLabel}, round ${globalRound}) cancelled: ${launched.error}`,
-            );
-          }
-          ctx.logger.warn(
-            `Stage ${stage} remediation triage (${scopeLabel}, round ${globalRound}) failed (${launched.error}); falling back to deterministic remediation plan`,
-          );
-          const fallbackPackages = synthesizeDeterministicPackages(
-            blockingFindings,
-            ctx.frozenPlan?.units,
-            verificationHint,
-            false,
-          );
-          return {
-            batch: {
-              batchId,
-              sourceRound: globalRound,
-              preBatchCommit: commitOid,
-              preBatchTree: treeOid,
-              lastPromotedCommit: commitOid,
-              lastPromotedTree: treeOid,
-              packages: fallbackPackages,
-              findings: persistedFindings,
-            },
-            disputedFindings: [],
-            bypassed: false,
-            fellBackDeterministic: true,
-          };
-        }
-
-        const normalized = normalizeRemediationPlan(
-          launched.output,
-          blockingFindings,
-          ctx.frozenPlan?.units,
-          verificationHint,
-          { allowDisputes, disputeCounts },
-        );
-        if (normalized.rejectedDisputeIds.length > 0) {
-          ctx.logger.warn(
-            `Stage ${stage} remediation triage (${scopeLabel}, round ${globalRound}) rejected ${normalized.rejectedDisputeIds.length} dispute(s) (${normalized.rejectedDisputeIds.join(', ')}); auto-packed into catch-all Work Package`,
-          );
-        }
-        if (normalized.omittedCount > 0) {
-          if (normalized.catchAllIncluded) {
-            ctx.logger.warn(
-              `Stage ${stage} remediation triage (${scopeLabel}, round ${globalRound}) omitted ${normalized.omittedCount} blocking finding(s); auto-packed catch-all Work Package`,
-            );
-          } else {
-            ctx.logger.warn(
-              `Stage ${stage} remediation triage (${scopeLabel}, round ${globalRound}) omitted ${normalized.omittedCount} blocking finding(s); overflow findings deferred to next round due to ${MAX_WORK_PACKAGES_PER_BATCH}-WP batch cap`,
-            );
-          }
-        }
-        ctx.logger.info(
-          `Stage ${stage} ${kind} remediation triage (${scopeLabel}, round ${globalRound}): planned ${normalized.packages.length} Work Package(s)${normalized.disputedFindings.length > 0 ? `, ${normalized.disputedFindings.length} disputed finding(s)` : ''} (${normalized.duplicates.length} duplicate(s) collapsed)`,
-        );
-
-        return {
-          batch: {
-            batchId,
-            sourceRound: globalRound,
-            preBatchCommit: commitOid,
-            preBatchTree: treeOid,
-            lastPromotedCommit: commitOid,
-            lastPromotedTree: treeOid,
-            packages: normalized.packages,
-            ...(normalized.duplicates.length > 0 ? { duplicates: normalized.duplicates } : {}),
-            findings: persistedFindings,
-          },
-          disputedFindings: normalized.disputedFindings,
-          bypassed: false,
-          fellBackDeterministic: false,
-        };
-      } finally {
-        await lease.release();
-      }
-    },
+  const packages = groups.map((group, idx) =>
+    makeDeterministicPackage(`wp-${idx + 1}`, group, verificationHint, findingHistory),
   );
+
+  ctx.logger.info(
+    `Stage ${stage} ${kind} deterministic partitioning (${scopeLabel}, round ${globalRound}): grouped ${blockingFindings.length} blocking finding(s) into ${packages.length} connected-component Work Package(s) [${packages.map((p) => `${p.id}:${p.findingIds.length}`).join(', ')}]`,
+  );
+
+  return {
+    batchId,
+    sourceRound: globalRound,
+    preBatchCommit: commitOid,
+    preBatchTree: treeOid,
+    lastPromotedCommit: commitOid,
+    lastPromotedTree: treeOid,
+    packages,
+    findings: [...blockingFindings],
+  };
 }
 
 export function isEditableManifestPath(
@@ -1121,14 +682,59 @@ export function isEditableManifestPath(
   );
 }
 
+export function isAutoGeneratedLockfilePath(relPath: string): boolean {
+  const norm = relPath.replaceAll('\\', '/');
+  return LOCKFILE_NAMES_LOWER.has(posix.basename(norm).toLowerCase());
+}
+
+export interface SnapshotLockfileOptions {
+  /** Paths explicitly targeted by the current remediation item (e.g. `Cargo.lock`). */
+  readonly expectedPaths?: readonly string[];
+  /** Findings assigned to the current remediation item. */
+  readonly findings?: readonly GateFinding[];
+}
+
+function isLockfileExplicitlyTargeted(
+  lockfileRelPath: string,
+  options?: SnapshotLockfileOptions,
+): boolean {
+  if (!options) return false;
+  const normLock = lockfileRelPath.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
+  const baseLock = posix.basename(normLock);
+  const matchesToken = (raw: string | undefined): boolean => {
+    if (!raw) return false;
+    const lower = raw.replaceAll('\\', '/').toLowerCase();
+    return lower === normLock || lower.endsWith(`/${baseLock}`) || lower.includes(baseLock);
+  };
+  if (options.expectedPaths?.some((p) => matchesToken(p))) {
+    return true;
+  }
+  for (const f of options.findings ?? []) {
+    if (
+      matchesToken(f.filePath)
+      || f.repairPaths?.some((rp) => matchesToken(rp))
+      || matchesToken(f.id)
+      || matchesToken(f.message)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function snapshotWithManifestAwareLockfiles(
   ctx: PipelineContext,
   baseTreeOid: string,
   worktreePath: string,
-): Promise<{ readonly treeOid: string; readonly changedManifestPaths: readonly string[] }> {
+  options?: SnapshotLockfileOptions,
+): Promise<{
+  readonly treeOid: string;
+  readonly changedManifestPaths: readonly string[];
+  readonly revertedLockfiles: readonly string[];
+}> {
   const rawTree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
   if (rawTree === baseTreeOid) {
-    return { treeOid: rawTree, changedManifestPaths: [] };
+    return { treeOid: rawTree, changedManifestPaths: [], revertedLockfiles: [] };
   }
 
   const diffs = await ctx.gitRepo.diffTrees(baseTreeOid, rawTree);
@@ -1136,12 +742,27 @@ export async function snapshotWithManifestAwareLockfiles(
     .filter((d) => d.status !== 'D' && isEditableManifestPath(d.path, ctx.languagePack))
     .map((d) => d.path);
   if (changedManifestPaths.length > 0) {
-    return { treeOid: rawTree, changedManifestPaths };
+    return { treeOid: rawTree, changedManifestPaths, revertedLockfiles: [] };
+  }
+
+  const changedLockfiles = diffs
+    .filter((d) => isAutoGeneratedLockfilePath(d.path))
+    .map((d) => d.path);
+  if (
+    changedLockfiles.length > 0
+    && changedLockfiles.some((lf) => isLockfileExplicitlyTargeted(lf, options))
+  ) {
+    // Preserve intentional lockfile repairs (e.g. regenerating stale Cargo.lock offline).
+    return { treeOid: rawTree, changedManifestPaths: [], revertedLockfiles: [] };
   }
 
   await restoreAutoGeneratedLockfiles(ctx, baseTreeOid, worktreePath);
   const restoredTree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
-  return { treeOid: restoredTree, changedManifestPaths: [] };
+  return {
+    treeOid: restoredTree,
+    changedManifestPaths: [],
+    revertedLockfiles: restoredTree !== rawTree ? changedLockfiles : [],
+  };
 }
 
 export async function buildChangedManifestPolicySteps(
@@ -1192,6 +813,517 @@ export async function buildChangedManifestPolicySteps(
   ];
 }
 
+export interface CandidateVerificationResult {
+  readonly passed: boolean;
+  readonly results: readonly GateResult[];
+  readonly operatorOraclePassed?: boolean;
+  readonly synthesizedOracleVerified?: boolean;
+}
+
+export interface MergeCandidateWithResolutionInput {
+  readonly ctx: PipelineContext;
+  readonly stage: RemediationStage;
+  readonly kind: RemediationKind;
+  readonly label: string;
+  readonly candidateId: string;
+  readonly scopeLabel: string;
+  readonly round: number;
+  readonly baseTree: string;
+  readonly mergedCommit: string;
+  readonly mergedTree: string;
+  readonly candidateTree: string;
+  /**
+   * Optional verification result already obtained on `baseTree -> candidateTree`.
+   * Reused on the fast path (`mergedTree === baseTree`) to avoid redundant runs.
+   */
+  readonly preVerifiedCheck?: CandidateVerificationResult;
+  /** Lazily acquired warm check lease provider (reused across candidates). */
+  readonly getCheckLease: () => Promise<WorktreeLease>;
+  /** Full verification inside the check lease (manifest Tier 0 guards + build/lint/test/+oracle). */
+  readonly verifyInLease: (
+    lease: WorktreeLease,
+    treeOid: string,
+    changedManifestPaths: readonly string[],
+    suffix: string,
+  ) => Promise<CandidateVerificationResult>;
+  readonly lockfileOptions?: SnapshotLockfileOptions;
+  readonly assignedFindings?: readonly GateFinding[];
+  readonly targetUnitIds?: readonly string[];
+  readonly extraContextPaths?: readonly string[];
+  readonly diagDir?: string;
+  readonly extraReadOnlyDirs?: readonly string[];
+  readonly parentSpanId?: string;
+  readonly extraContractLines?: readonly string[];
+  /** Optional post-snapshot check (e.g. sibling-boundary guard); return error message to reject. */
+  readonly validateResolvedPaths?: (changedPaths: readonly string[]) => string | undefined;
+  readonly cancelMessage?: string;
+  readonly promoteSubject: string;
+  readonly onPromoted?: (
+    verify: CandidateVerificationResult,
+    promoted: { readonly commitOid: string; readonly treeOid: string },
+  ) => void;
+}
+
+export type MergeCandidateWithResolutionResult =
+  | {
+      readonly status: 'merged';
+      readonly commitOid: string;
+      readonly treeOid: string;
+      readonly modifiedFiles: readonly string[];
+      readonly resolvedByAgent: boolean;
+      readonly initialFailureWasLintOnly: boolean;
+      readonly verify: CandidateVerificationResult;
+      readonly durationMs: number;
+      readonly costUsd: number;
+    }
+  | {
+      readonly status: 'no-edits';
+      readonly durationMs: number;
+      readonly costUsd: number;
+    }
+  | {
+      readonly status: 'conflicted' | 'regressed';
+      readonly conflictedPaths?: readonly string[];
+      readonly failedGates?: readonly string[];
+      readonly verify?: CandidateVerificationResult;
+      readonly error: string;
+      readonly durationMs: number;
+      readonly costUsd: number;
+    };
+
+function isLintOnlyFailure(results: readonly GateResult[]): boolean {
+  const failed = results.filter((r) => !r.passed);
+  return (
+    failed.length > 0
+    && failed.every((r) => r.evidence?.['gateKind'] === 'lint' || /-lint$/.test(r.gateName))
+  );
+}
+
+async function listChangedManifestPaths(
+  ctx: PipelineContext,
+  fromTree: string,
+  toTree: string,
+): Promise<string[]> {
+  const diffs = await ctx.gitRepo.diffTrees(fromTree, toTree);
+  return diffs
+    .filter((d) => d.status !== 'D' && isEditableManifestPath(d.path, ctx.languagePack))
+    .map((d) => d.path);
+}
+
+/**
+ * Shared merge-and-reconcile helper used by BOTH Stage 4 parallel waves and
+ * Stage 4/5 parallel remediation batches:
+ *   1. Fast-path when `mergedTree === baseTree` (no 3-way merge needed).
+ *   2. `$0` `git merge-tree` when `mergedTree !== baseTree`, followed by full
+ *      in-lease verification before promotion.
+ *   3. On `git merge-tree` conflict OR post-merge verification failure, NEVER
+ *      silently discards the worker's work — launches a bounded Merge-Resolution
+ *      `resolver` agent (up to `MAX_MERGE_RESOLUTION_ATTEMPTS = 2`) with the
+ *      candidate diff patch, conflict/gate diagnostics, assigned findings, and
+ *      `Upstream Source Context`, verifies inside the lease, and promotes the
+ *      reconciled tree preserving BOTH workers' edits.
+ */
+export async function mergeCandidateWithResolution(
+  input: MergeCandidateWithResolutionInput,
+): Promise<MergeCandidateWithResolutionResult> {
+  const {
+    ctx,
+    stage,
+    kind,
+    label,
+    candidateId,
+    scopeLabel,
+    round,
+    baseTree,
+    mergedCommit,
+    mergedTree,
+    candidateTree,
+    preVerifiedCheck,
+    getCheckLease,
+    verifyInLease,
+    lockfileOptions,
+    assignedFindings = [],
+    targetUnitIds,
+    extraContextPaths,
+    diagDir,
+    extraReadOnlyDirs = [],
+    parentSpanId,
+    extraContractLines = [],
+    validateResolvedPaths,
+    cancelMessage,
+    promoteSubject,
+    onPromoted,
+  } = input;
+
+  const cancelledError = (detail?: string): Error =>
+    new Error(
+      cancelMessage
+        ?? `Stage ${stage} merge reconciliation (${label}) cancelled${detail ? `: ${detail}` : ''}`,
+    );
+
+  if (ctx.signal?.aborted) {
+    throw cancelledError();
+  }
+
+  const stageTag = `stage${stage}`;
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+
+  const promoteVerifiedTree = async (
+    resultTreeOid: string,
+    verify: CandidateVerificationResult,
+    resolvedByAgent: boolean,
+    initialFailureWasLintOnly: boolean,
+    durationMs: number,
+    costUsd: number,
+  ): Promise<MergeCandidateWithResolutionResult> => {
+    const diffs = await ctx.gitRepo.diffTrees(mergedTree, resultTreeOid);
+    const modifiedFiles = diffs.map((d) => d.path);
+    const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+      generation,
+      planHash: runPlanHash,
+      kind: 'repair',
+      expectedParentCommit: mergedCommit,
+      resultTreeOid,
+      authoredDelta: authoredDeltaFromDiffs(diffs),
+      subject: promoteSubject,
+    });
+    onPromoted?.(verify, promoted);
+    return {
+      status: 'merged',
+      commitOid: promoted.commitOid,
+      treeOid: promoted.treeOid,
+      modifiedFiles,
+      resolvedByAgent,
+      initialFailureWasLintOnly,
+      verify,
+      durationMs,
+      costUsd,
+    };
+  };
+
+  let trigger: 'merge-conflict' | 'post-merge-verification-failed' | undefined;
+  let conflictedPaths: readonly string[] = [];
+  let proposedTree: string | undefined;
+  let latestVerify: CandidateVerificationResult | undefined;
+  let initialFailureWasLintOnly = false;
+  let checkLease: WorktreeLease | undefined;
+
+  if (mergedTree === baseTree) {
+    if (candidateTree === mergedTree) {
+      return { status: 'no-edits', durationMs: 0, costUsd: 0 };
+    }
+    if (preVerifiedCheck?.passed) {
+      return promoteVerifiedTree(candidateTree, preVerifiedCheck, false, false, 0, 0);
+    }
+    proposedTree = candidateTree;
+    checkLease = await getCheckLease();
+    await ctx.gitRepo.materializeTreeToDir(proposedTree, checkLease.path);
+    const changedManifests = await listChangedManifestPaths(ctx, mergedTree, proposedTree);
+    latestVerify = await verifyInLease(checkLease, proposedTree, changedManifests, '');
+    if (ctx.signal?.aborted) {
+      throw cancelledError();
+    }
+    if (latestVerify.passed) {
+      return promoteVerifiedTree(proposedTree, latestVerify, false, false, 0, 0);
+    }
+    trigger = 'post-merge-verification-failed';
+    initialFailureWasLintOnly = isLintOnlyFailure(latestVerify.results);
+  } else {
+    const mergeRes = await ctx.gitRepo.mergeTrees(baseTree, mergedTree, candidateTree);
+    if (mergeRes.clean && mergeRes.treeOid) {
+      if (mergeRes.treeOid === mergedTree) {
+        return { status: 'no-edits', durationMs: 0, costUsd: 0 };
+      }
+      proposedTree = mergeRes.treeOid;
+      checkLease = await getCheckLease();
+      await ctx.gitRepo.materializeTreeToDir(proposedTree, checkLease.path);
+      const changedManifests = await listChangedManifestPaths(ctx, mergedTree, proposedTree);
+      latestVerify = await verifyInLease(checkLease, proposedTree, changedManifests, '');
+      if (ctx.signal?.aborted) {
+        throw cancelledError();
+      }
+      if (latestVerify.passed) {
+        return promoteVerifiedTree(proposedTree, latestVerify, false, false, 0, 0);
+      }
+      trigger = 'post-merge-verification-failed';
+      initialFailureWasLintOnly = isLintOnlyFailure(latestVerify.results);
+    } else {
+      trigger = 'merge-conflict';
+      conflictedPaths = mergeRes.conflictedPaths;
+      checkLease = await getCheckLease();
+      await ctx.gitRepo.materializeTreeToDir(mergedTree, checkLease.path);
+    }
+  }
+
+  // Merge conflict or post-merge verification failure -> launch bounded
+  // Merge-Resolution `resolver` agent instead of silently discarding work!
+  const candidateDiffFull = await ctx.gitRepo
+    .diffTreesPatch(baseTree, candidateTree, undefined, MAX_FULL_MERGE_PATCH_CHARS)
+    .catch(() => '');
+  const diffExceedsInline = candidateDiffFull.length > MAX_INLINE_MERGE_PATCH_CHARS;
+  const inlinePatch = diffExceedsInline
+    ? `${candidateDiffFull.slice(0, MAX_INLINE_MERGE_PATCH_CHARS)}\n... [truncated ${candidateDiffFull.length - MAX_INLINE_MERGE_PATCH_CHARS} chars; see full patch file]`
+    : candidateDiffFull;
+
+  let ephemeralPatchDir: string | undefined;
+  let fullPatchFilePath: string | undefined;
+  if (diffExceedsInline && candidateDiffFull.length > 0) {
+    const targetDir =
+      diagDir ?? join(ctx.stateDir, 'merge-diagnostics', `${stageTag}-${randomUUID().slice(0, 8)}`);
+    if (!diagDir) {
+      ephemeralPatchDir = targetDir;
+    }
+    await ensureDir(targetDir);
+    const safeId = candidateId.replace(/[^A-Za-z0-9._-]+/g, '_');
+    fullPatchFilePath = join(targetDir, `candidate-${safeId}-r${round}.patch`);
+    await writeFile(fullPatchFilePath, candidateDiffFull, 'utf-8');
+  }
+
+  const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+  const candidateAuthoredPaths = (await ctx.gitRepo.diffTrees(baseTree, candidateTree)).map(
+    (d) => d.path,
+  );
+  const sourceContextSection = buildRemediationSourceContext(ctx, kind, {
+    targetUnitIds,
+    findings: assignedFindings,
+    extraPaths: [...(extraContextPaths ?? []), ...candidateAuthoredPaths],
+  });
+  const mergeSpanKind = stage === 4 ? 'stage4-merge-resolve' : 'stage5-merge-resolve';
+
+  let totalDurationMs = 0;
+  let totalCostUsd = 0;
+  let lastError =
+    trigger === 'merge-conflict'
+      ? `3-way merge conflict${conflictedPaths.length > 0 ? `: ${conflictedPaths.slice(0, 4).join(', ')}` : ''}`
+      : `Post-merge verification failed (${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ') || 'unknown'})`;
+
+  ctx.logger.warn(
+    `Stage ${stage} (${scopeLabel}, round ${round}) candidate "${label}" hit ${trigger === 'merge-conflict' ? `3-way merge conflict (${conflictedPaths.join(', ') || 'unknown paths'})` : `post-merge verification failure [${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ')}]`}; launching bounded merge-resolution agent (up to ${MAX_MERGE_RESOLUTION_ATTEMPTS} attempt(s))`,
+  );
+
+  try {
+    for (
+      let mergeAttempt = 1;
+      mergeAttempt <= MAX_MERGE_RESOLUTION_ATTEMPTS && !ctx.signal?.aborted;
+      mergeAttempt++
+    ) {
+      const failedGatesNow = (latestVerify?.results ?? [])
+        .filter((r) => !r.passed)
+        .map((r) => r.gateName);
+      const gateDiagnostics = latestVerify
+        ? formatFullStage4Diagnostics(latestVerify.results, MAX_GATE_ERROR_CHARS)
+        : '';
+      const gatePack = latestVerify ? buildDiagnosticPack(latestVerify.results) : undefined;
+
+      const reasonSummary =
+        trigger === 'merge-conflict' && mergeAttempt === 1
+          ? `3-way git merge-tree conflicted on path(s): ${conflictedPaths.join(', ') || '(see candidate diff)'}. The worktree currently holds the clean already-landed \`mergedTree\` with zero conflict markers.`
+          : `Post-merge verification failed on gate(s): ${failedGatesNow.join(', ') || 'unknown'}. The worktree currently holds the merged candidate code.`;
+
+      const contractLines = [
+        `You are executing in **Stage ${stage} Merge-Resolution Mode** (attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) for candidate \`${label}\` (\`${candidateId}\`).`,
+        '**CRITICAL CONTRACT — PRESERVE ALREADY-LANDED CHANGES**: The current worktree contains already-verified changes from earlier parallel workers in `mergedTree`. You MUST **preserve ALL already-landed changes** while integrating this worker\'s verified fix from the Candidate Diff below.',
+        `Reason reconciliation is required: ${reasonSummary}`,
+        '**NEVER revert earlier sibling fixes, NEVER weaken assertions, and NEVER emit `apiChangeRequest`.**',
+        ...(fullPatchFilePath
+          ? [`Full untruncated candidate patch is available read-only at: \`${fullPatchFilePath}\``]
+          : []),
+        ...extraContractLines,
+        `Verify all workspace gates (${kind === 'audit' ? 'build, lint, test, and oracle' : 'build, lint, and test'}) pass cleanly before finishing.`,
+      ];
+
+      const extraSections: Record<string, string> = {
+        [`Stage ${stage} Merge-Resolution Mode`]: contractLines.join('\n'),
+      };
+      if (inlinePatch.trim().length > 0) {
+        extraSections['Verified Candidate Diff Patch (Integrate onto Current Worktree)'] =
+          `\`\`\`diff\n${inlinePatch.trimEnd()}\n\`\`\``;
+      }
+      if (assignedFindings.length > 0) {
+        extraSections['Assigned Findings for This Candidate'] = assignedFindings
+          .map(formatRawFindingBlock)
+          .join('\n');
+      }
+      if (sourceContextSection) {
+        extraSections['Upstream Source Context'] = sourceContextSection;
+      }
+
+      const diagFindings =
+        gatePack && gatePack.findings.length > 0
+          ? gatePack.findings.map((f) => ({
+              id: f.id,
+              severity: f.severity,
+              category: f.category,
+              message: f.message,
+              ...(f.filePath ? { filePath: f.filePath } : {}),
+              ...(f.line !== undefined ? { line: f.line } : {}),
+              ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
+            }))
+          : assignedFindings;
+
+      const prompt = await ctx.promptAssembler.assemble({
+        role: 'resolver',
+        ...(workspaceUnit ? { unit: workspaceUnit } : {}),
+        taskContext: { extraSections },
+        diagnosticPack: {
+          attempt: mergeAttempt,
+          reason:
+            trigger === 'merge-conflict' && mergeAttempt === 1
+              ? `Stage ${stage} merge conflict integrating candidate "${label}" (${conflictedPaths.join(', ') || 'shared files'})`
+              : `Stage ${stage} post-merge verification failure integrating candidate "${label}" (${failedGatesNow.join(', ') || 'verification failed'})`,
+          commandOutput:
+            gateDiagnostics
+            || gatePack?.commandOutput
+            || gatePack?.summary
+            || (conflictedPaths.length > 0
+              ? `Conflicted paths during 3-way merge: ${conflictedPaths.join(', ')}`
+              : '3-way merge conflict'),
+          findings: diagFindings,
+        },
+      });
+
+      const resolved = await runWithSpan(
+        ctx,
+        {
+          stage,
+          kind: mergeSpanKind,
+          ...(parentSpanId ? { parentSpanId } : {}),
+          label: `Stage ${stage} merge-resolve ${label} (${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS})`,
+          meta: {
+            round,
+            attempt: mergeAttempt,
+            scopeLabel,
+            candidateId,
+            label,
+            trigger,
+            ...(conflictedPaths.length > 0 ? { conflictedPaths: [...conflictedPaths] } : {}),
+          },
+        },
+        async () => {
+          ctx.progress.notify();
+          return ctx.launcher.launch({
+            role: 'resolver',
+            stage: stageTag,
+            generation,
+            taskId: `${stageTag}-merge-resolve-${candidateId}-r${round}-a${mergeAttempt}`,
+            prompt,
+            cwd: checkLease!.path,
+            writableDirs: [checkLease!.path, ...(checkLease!.cacheDir ? [checkLease!.cacheDir] : [])],
+            readOnlyDirs: [
+              ctx.spec.source.path,
+              ...extraReadOnlyDirs,
+              ...(diagDir ? [diagDir] : []),
+              ...(ephemeralPatchDir ? [ephemeralPatchDir] : []),
+            ],
+            attempt: mergeAttempt,
+            retryKind: 'localized-fix',
+            mcpServers: ctx.getMcpServers(),
+            signal: ctx.signal,
+            extraEnv: checkLease!.env,
+          });
+        },
+      );
+
+      totalDurationMs += resolved.invocation.durationMs;
+      totalCostUsd += resolved.invocation.costUsd;
+
+      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+        throw cancelledError(resolved.error);
+      }
+      const canPreservePartial =
+        !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
+      if (!resolved.ok && !canPreservePartial) {
+        lastError = `Merge-resolution agent failed: ${resolved.error}`;
+        ctx.logger.warn(
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) failed: ${resolved.error}`,
+        );
+        continue;
+      }
+
+      const snap = await snapshotWithManifestAwareLockfiles(
+        ctx,
+        mergedTree,
+        checkLease!.path,
+        lockfileOptions,
+      );
+      if (snap.treeOid === mergedTree) {
+        lastError = 'Merge-resolution agent produced zero promotable edits relative to mergedTree';
+        ctx.logger.warn(
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) made zero edits; aborting reconciliation without corrupting integration`,
+        );
+        break;
+      }
+
+      if (validateResolvedPaths) {
+        const deltaPaths = (await ctx.gitRepo.diffTrees(mergedTree, snap.treeOid)).map(
+          (d) => d.path,
+        );
+        const violation = validateResolvedPaths(deltaPaths);
+        if (violation) {
+          lastError = violation;
+          ctx.logger.warn(
+            `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) rejected: ${violation}`,
+          );
+          break;
+        }
+      }
+
+      const recheck = await verifyInLease(
+        checkLease!,
+        snap.treeOid,
+        snap.changedManifestPaths,
+        `-merge-resolve-a${mergeAttempt}`,
+      );
+      if (ctx.signal?.aborted) {
+        throw cancelledError();
+      }
+
+      latestVerify = recheck;
+      if (recheck.passed) {
+        ctx.logger.info(
+          `Stage ${stage} merge-resolution (${label}) succeeded on attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}; promoting reconciled tree`,
+        );
+        return promoteVerifiedTree(
+          snap.treeOid,
+          recheck,
+          true,
+          initialFailureWasLintOnly,
+          totalDurationMs,
+          totalCostUsd,
+        );
+      }
+
+      const failedNames = recheck.results
+        .filter((r) => !r.passed)
+        .map((r) => r.gateName)
+        .join(', ');
+      lastError = `Post-reconciliation verification failed [${failedNames || 'unknown'}]`;
+      ctx.logger.warn(
+        `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) still failed verification [${failedNames}]`,
+      );
+    }
+
+    const failedGates = (latestVerify?.results ?? [])
+      .filter((r) => !r.passed)
+      .map((r) => r.gateName);
+
+    return {
+      status: trigger === 'merge-conflict' ? 'conflicted' : 'regressed',
+      ...(conflictedPaths.length > 0 ? { conflictedPaths } : {}),
+      ...(failedGates.length > 0 ? { failedGates } : {}),
+      ...(latestVerify ? { verify: latestVerify } : {}),
+      error: lastError,
+      durationMs: totalDurationMs,
+      costUsd: totalCostUsd,
+    };
+  } finally {
+    if (ephemeralPatchDir) {
+      await rm(ephemeralPatchDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
 export interface ExecuteRemediationBatchInput {
   readonly ctx: PipelineContext;
   readonly stage: RemediationStage;
@@ -1203,11 +1335,9 @@ export interface ExecuteRemediationBatchInput {
   readonly blockingFindingsById: ReadonlyMap<string, GateFinding>;
   readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
   readonly cacheKey: string;
-  readonly allowDisputes?: boolean;
-  readonly disputeCounts?: Readonly<Record<string, number>>;
   readonly onPersist?: (batch: RemediationBatch) => void;
-  readonly pendingDiffAuditFindings?: readonly GateFinding[];
   readonly pendingOwnershipHandoffSection?: string;
+  readonly forceSerial?: boolean;
   readonly roundDiagDir?: string;
   readonly diagLogPath?: string;
   readonly failureSummaryPath?: string;
@@ -1222,15 +1352,69 @@ export interface ExecuteRemediationBatchResult {
   readonly treeOid: string;
   readonly promotedCount: number;
   readonly failedCount: number;
-  readonly skippedCount: number;
-  readonly disputedFindings: readonly DisputedFinding[];
+  readonly resolverFeedback: readonly Stage5ResolverFeedback[];
+  readonly verifiedOracleStatus?: {
+    readonly operatorOraclePassed: boolean;
+    readonly synthesizedOracleVerified: boolean;
+  };
 }
 
+type WorkPackageWorkerOutcome =
+  | {
+      readonly wpIdx: number;
+      readonly pkg: RemediationPackage;
+      readonly assignedFindings: readonly GateFinding[];
+      readonly status: 'candidate';
+      readonly candidateTreeOid: string;
+      readonly verifyCheck: CandidateVerificationResult;
+      readonly summary: string;
+      readonly notes?: string;
+      readonly unresolvedFindingIds: readonly string[];
+    }
+  | {
+      readonly wpIdx: number;
+      readonly pkg: RemediationPackage;
+      readonly assignedFindings: readonly GateFinding[];
+      readonly status: 'no-edits';
+      readonly reason: string;
+      readonly summary: string;
+      readonly notes?: string;
+      readonly unresolvedFindingIds: readonly string[];
+    }
+  | {
+      readonly wpIdx: number;
+      readonly pkg: RemediationPackage;
+      readonly assignedFindings: readonly GateFinding[];
+      readonly status: 'gate-failed';
+      readonly reason: string;
+      readonly summary: string;
+      readonly attemptedFiles: readonly string[];
+    }
+  | {
+      readonly wpIdx: number;
+      readonly pkg: RemediationPackage;
+      readonly assignedFindings: readonly GateFinding[];
+      readonly status: 'agent-failed';
+      readonly reason: string;
+    };
+
 /**
- * Execute all `pending` Work Packages in `batch` sequentially with full-
- * workspace write access, guarding every promotion with Tier 0 manifest policy
- * checks + warm deterministic gates (+ 1-shot in-lease repair retry) and
- * persisting progress after each Work Package via `onPersist`.
+ * Execute all `pending` Work Packages in `batch`:
+ *   - Concurrently in isolated warm CoW worktrees via Cadre `map` when `>= 2`
+ *     pending groups exist and `spec.agents.concurrency >= 2`, followed by
+ *     serialized merge-and-promote via `mergeCandidateWithResolution` (never
+ *     silently discarding valid work on merge conflict or post-merge regression).
+ *   - Sequentially when only 1 pending group exists or `concurrency === 1`.
+ *
+ * - Stage 4 (`kind: 'oracle'`): verifies Tier 0 manifest policy checks + warm
+ *   deterministic gates (`build`, `lint`, `test`) before promoting.
+ * - Stage 5 (`kind: 'audit'`): verifies full warm verification (`runVerificationInLease`
+ *   with `warmCache: true`: Tier 0 policy guards + `build`, `lint`, `test`, and `oracle`)
+ *   inside the worktree lease BEFORE promoting so `integration` never receives an
+ *   unverified tree, and records passing gates upon promotion.
+ *
+ * Captures lightweight resolver bailout rationale from `unresolvedFindingIds`
+ * so Stage 5 can forward it to the next regular audit sweep.
  */
 export async function executeRemediationBatch(
   input: ExecuteRemediationBatchInput,
@@ -1245,9 +1429,7 @@ export async function executeRemediationBatch(
     blockingFindingsById,
     findingHistory,
     cacheKey,
-    disputeCounts,
     onPersist,
-    pendingDiffAuditFindings,
     pendingOwnershipHandoffSection,
     roundDiagDir,
     diagLogPath,
@@ -1257,34 +1439,21 @@ export async function executeRemediationBatch(
     parentSpanId,
   } = input;
 
-  const allowDisputes = input.allowDisputes === true;
   const stageTag = `stage${stage}`;
   const resolverSpanKind = stage === 4 ? 'stage4-resolver' : 'stage5-resolver';
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
   const mutablePackages: RemediationPackage[] = [...input.batch.packages];
-  const collectedDisputesById = new Map<string, DisputedFinding>();
-  for (const existingPkg of mutablePackages) {
-    if (existingPkg.status !== 'pending' && existingPkg.disputedFindings) {
-      for (const d of existingPkg.disputedFindings) {
-        collectedDisputesById.set(d.findingId, d);
-      }
-    }
-  }
+  const collectedResolverFeedback: Stage5ResolverFeedback[] = [];
 
   let activeCommit = input.batch.lastPromotedCommit;
   let activeTree = input.batch.lastPromotedTree;
   let promotedCount = 0;
   let failedCount = 0;
-  let skippedCount = 0;
-
-  const duplicatesByCanonical = new Map<string, string[]>();
-  for (const dup of input.batch.duplicates ?? []) {
-    const list = duplicatesByCanonical.get(dup.canonicalId);
-    if (list) list.push(dup.duplicateId);
-    else duplicatesByCanonical.set(dup.canonicalId, [dup.duplicateId]);
-  }
+  let verifiedOracleStatus:
+    | { readonly operatorOraclePassed: boolean; readonly synthesizedOracleVerified: boolean }
+    | undefined;
 
   const snapshotBatch = (): RemediationBatch => ({
     ...input.batch,
@@ -1304,12 +1473,6 @@ export async function executeRemediationBatch(
     modifiedFiles: readonly string[],
     failureReason?: string,
   ): void => {
-    const affectedIds = new Set<string>(pkg.findingIds);
-    for (const fid of pkg.findingIds) {
-      for (const dupId of duplicatesByCanonical.get(fid) ?? []) {
-        affectedIds.add(dupId);
-      }
-    }
     const entry: RemediationFindingAttempt = {
       round: globalRound,
       workPackageId: pkg.id,
@@ -1318,75 +1481,83 @@ export async function executeRemediationBatch(
       modifiedFiles: [...modifiedFiles],
       ...(failureReason ? { failureReason } : {}),
     };
-    for (const fid of affectedIds) {
-      const prev = findingHistory[fid] ?? [];
-      findingHistory[fid] = [...prev, entry].slice(-MAX_FINDING_HISTORY_ENTRIES);
+    for (const key of pkg.findingIds) {
+      const prev = findingHistory[key] ?? [];
+      findingHistory[key] = [...prev, entry].slice(-MAX_FINDING_HISTORY_ENTRIES);
     }
   };
 
-  const collectWpDisputes = (
+  const captureResolverBailoutFeedback = (
     pkg: RemediationPackage,
-    rawDisputes: readonly DisputedFinding[] | undefined,
-  ): DisputedFinding[] => {
-    if (!allowDisputes || !rawDisputes || rawDisputes.length === 0) return [];
+    unresolvedFindingIds: readonly string[],
+    summary: string,
+    notes?: string,
+  ): void => {
+    if (kind !== 'audit' || unresolvedFindingIds.length === 0) return;
     const eligibleIds = new Set<string>(pkg.findingIds);
-    for (const fid of pkg.findingIds) {
-      for (const dupId of duplicatesByCanonical.get(fid) ?? []) {
-        eligibleIds.add(dupId);
-      }
-    }
-    const { accepted } = validateDisputedFindings(rawDisputes, {
-      allowDisputes,
-      activeFindingIds: eligibleIds,
-      disputeCounts,
+    const matched = [
+      ...new Set(
+        unresolvedFindingIds
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0 && eligibleIds.has(id)),
+      ),
+    ];
+    if (matched.length === 0) return;
+    const rationale = [summary.trim(), notes?.trim()].filter(Boolean).join(' — ');
+    if (!rationale) return;
+    collectedResolverFeedback.push({
+      findingIds: matched,
+      summary: rationale,
+      round: globalRound,
     });
-    // Propagate canonical dispute to its collapsed duplicates when eligible.
-    const expanded: DisputedFinding[] = [];
-    const expandedIds = new Set<string>();
-    for (const dispute of accepted) {
-      if (!expandedIds.has(dispute.findingId)) {
-        expandedIds.add(dispute.findingId);
-        expanded.push(dispute);
-      }
-      for (const dupId of duplicatesByCanonical.get(dispute.findingId) ?? []) {
-        if (!expandedIds.has(dupId) && (disputeCounts?.[dupId] ?? 0) < MAX_DISPUTES_PER_FINDING) {
-          expandedIds.add(dupId);
-          expanded.push({ ...dispute, findingId: dupId });
-        }
-      }
-    }
-    return expanded;
   };
 
-  const diffAuditSection = pendingDiffAuditFindings
-    ? formatDiffAuditFindingsSection(pendingDiffAuditFindings)
-    : undefined;
+  const verifyTreeInLease = async (
+    lease: WorktreeLease,
+    treeOid: string,
+    changedManifestPaths: readonly string[],
+    pkgId: string,
+    suffix: string,
+  ): Promise<CandidateVerificationResult> => {
+    const manifestSteps = await buildChangedManifestPolicySteps(
+      ctx,
+      lease.path,
+      treeOid,
+      changedManifestPaths,
+    );
+    if (kind === 'audit') {
+      return runVerificationInLease(ctx, lease, treeOid, scopeLabel, {
+        stage,
+        warmCache: true,
+        extraSteps: manifestSteps,
+        recordInLedger: false,
+        promoteCacheSeed: true,
+      });
+    }
+    return runWarmDeterministicGates(
+      ctx,
+      lease,
+      treeOid,
+      `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`,
+      manifestSteps,
+    );
+  };
 
   const totalPackages = mutablePackages.length;
-  for (let wpIdx = 0; wpIdx < totalPackages; wpIdx++) {
+
+  const runWorkerForPackage = async (
+    wpIdx: number,
+    baseCommit: string,
+    baseTree: string,
+  ): Promise<WorkPackageWorkerOutcome> => {
     const pkg = mutablePackages[wpIdx]!;
-    if (pkg.status !== 'pending') continue;
-
     if (ctx.signal?.aborted) {
-      throw new Error(`Stage ${stage} remediation batch (${scopeLabel}) cancelled before ${pkg.id}`);
-    }
-
-    const failedPrereq = pkg.dependsOn
-      .map((depId) => mutablePackages.find((p) => p.id === depId))
-      .find((dep) => dep && (dep.status === 'failed' || dep.status === 'skipped'));
-    if (failedPrereq) {
-      const reason = `Skipped because prerequisite work package ${failedPrereq.id} failed`;
-      mutablePackages[wpIdx] = { ...pkg, status: 'skipped', failureReason: reason };
-      skippedCount += 1;
-      recordAttemptHistory(pkg, 'skipped-dep', reason, [], reason);
-      persistProgress();
-      ctx.logger.warn(
-        `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}): ${reason}`,
+      throw new Error(
+        `Stage ${stage} remediation batch (${scopeLabel}) cancelled before ${pkg.id}`,
       );
-      continue;
     }
 
-    await runWithSpan(
+    return runWithSpan(
       ctx,
       {
         stage,
@@ -1405,8 +1576,8 @@ export async function executeRemediationBatch(
           findingIds: [...pkg.findingIds],
         },
       },
-      async () => {
-        const lease = await ctx.worktreePool.acquire(activeCommit, {
+      async (): Promise<WorkPackageWorkerOutcome> => {
+        const lease = await ctx.worktreePool.acquire(baseCommit, {
           leaseId: `${stageTag}-wp-${scopeLabel}-r${globalRound}-${pkg.id}-${randomUUID().slice(0, 6)}`,
           ...(ctx.languagePack.cacheSeed
             ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey }
@@ -1424,6 +1595,7 @@ export async function executeRemediationBatch(
             findings: assignedFindings,
             extraPaths: pkg.affectedPaths,
           });
+          const sourceRefSnippetsSection = await resolveSourceRefSnippetsSection(ctx, assignedFindings);
 
           const wpLines = [
             `**Work Package**: \`${pkg.id}\` — ${pkg.title}`,
@@ -1440,7 +1612,7 @@ export async function executeRemediationBatch(
             '#### Anti-Patterns to Avoid',
             ...pkg.antiPatterns.map((ap) => `- ${ap}`),
             '',
-            `#### Verification Hint`,
+            '#### Verification Hint',
             pkg.verificationHint,
           ];
 
@@ -1455,9 +1627,9 @@ export async function executeRemediationBatch(
               '**Cross-unit refactoring of internal traits, locking/ownership seams, and shared helpers is explicitly authorized.**',
               '**NEVER emit `apiChangeRequest`** — edit upstream and downstream units directly so the root cause is fixed cleanly across the shared seam.',
               'Do NOT bolt on per-callsite band-aid caches, snapshots, stubs, test-specific special cases, or suppressions when refactoring the shared internal seam solves the defect class cleanly.',
-              ...(allowDisputes
+              ...(kind === 'audit'
                 ? [
-                    'If an assigned audit finding is factually false, already fixed, verified against upstream source parity, or contradicts active policy, record it in `disputedFindings` (`{ findingId, reason, evidence, citedFiles }`) with concrete code/policy evidence (>= 20 chars) instead of making a harmful workaround.',
+                    'If an assigned audit finding is already fixed, factually false, out of scope, or contradicts active policy, do NOT apply a harmful workaround — leave it unedited (or fix other assigned findings), list its ID in `unresolvedFindingIds`, and explain your concrete rationale in `summary` / `notes` so the auditor re-evaluates it on the next sweep.',
                   ]
                 : []),
               'Ensure workspace build, lint, and tests pass cleanly before finishing.',
@@ -1469,6 +1641,9 @@ export async function executeRemediationBatch(
           if (sourceContextSection) {
             extraSections['Upstream Source Context'] = sourceContextSection;
           }
+          if (sourceRefSnippetsSection) {
+            extraSections['Upstream Source Reference Snippets'] = sourceRefSnippetsSection;
+          }
           if (kind === 'oracle' && diagLogPath && failureSummaryPath && failureManifestPath) {
             extraSections['Full Untruncated Verification Log & Failure Map'] = [
               `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`)`,
@@ -1478,9 +1653,6 @@ export async function executeRemediationBatch(
           if (pendingOwnershipHandoffSection) {
             extraSections['Ownership-Blocked Findings From Prior Parallel Wave'] =
               pendingOwnershipHandoffSection;
-          }
-          if (diffAuditSection) {
-            extraSections['Incremental Diff-Scoped Parity Audit Findings'] = diffAuditSection;
           }
           if (historySection) {
             extraSections['Prior Remediation Attempt History'] = historySection;
@@ -1525,63 +1697,52 @@ export async function executeRemediationBatch(
           const canPreservePartial =
             !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
           if (!resolved.ok && !canPreservePartial) {
-            const reason = resolved.error;
-            mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: reason };
-            failedCount += 1;
-            recordAttemptHistory(pkg, 'agent-failed', reason, [], reason);
-            persistProgress();
-            ctx.logger.warn(
-              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) agent failed: ${reason}`,
-            );
-            return;
+            return {
+              wpIdx,
+              pkg,
+              assignedFindings,
+              status: 'agent-failed',
+              reason: resolved.error,
+            };
           }
 
           const initialOutput = resolved.ok ? resolved.output : resolved.output!;
           let resolverSummary = initialOutput.summary;
-          let wpDisputes = collectWpDisputes(pkg, initialOutput.disputedFindings);
-          let snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, lease.path);
+          let resolverNotes = initialOutput.notes;
+          let resolverUnresolved = [...initialOutput.unresolvedFindingIds];
+          const lockfileOpts: SnapshotLockfileOptions = {
+            expectedPaths: pkg.affectedPaths,
+            findings: assignedFindings,
+          };
+          let snap = await snapshotWithManifestAwareLockfiles(ctx, baseTree, lease.path, lockfileOpts);
 
-          if (snap.treeOid === activeTree) {
-            if (wpDisputes.length > 0) {
-              for (const d of wpDisputes) {
-                collectedDisputesById.set(d.findingId, d);
-              }
-              mutablePackages[wpIdx] = {
-                ...pkg,
-                status: 'skipped',
-                failureReason: `Disputed ${wpDisputes.length} finding(s) for adjudication`,
-                disputedFindings: [...wpDisputes],
-              };
-              skippedCount += 1;
-              persistProgress();
-              ctx.logger.info(
-                `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) emitted ${wpDisputes.length} dispute(s) with zero edits; routing to adjudication`,
-              );
-              return;
-            }
-            const reason = 'Resolver produced zero file edits';
-            mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: reason };
-            failedCount += 1;
-            recordAttemptHistory(pkg, 'no-edits', resolverSummary || reason, [], reason);
-            persistProgress();
-            ctx.logger.warn(
-              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) produced zero edits; skipping promotion`,
-            );
-            return;
+          const makeNoEdit = (
+            baseNoEditReason: string,
+            revertedLockfiles: readonly string[],
+          ): WorkPackageWorkerOutcome => ({
+            wpIdx,
+            pkg,
+            assignedFindings,
+            status: 'no-edits',
+            reason:
+              revertedLockfiles.length > 0
+                ? `Only auto-generated lockfile(s) [${revertedLockfiles.join(', ')}] changed and were reverted because no manifest or lockfile finding targeted them`
+                : baseNoEditReason,
+            summary: resolverSummary,
+            ...(resolverNotes ? { notes: resolverNotes } : {}),
+            unresolvedFindingIds: resolverUnresolved,
+          });
+
+          if (snap.treeOid === baseTree) {
+            return makeNoEdit('Resolver produced zero file edits', snap.revertedLockfiles);
           }
 
-          let manifestSteps = await buildChangedManifestPolicySteps(
-            ctx,
-            lease.path,
-            snap.treeOid,
-            snap.changedManifestPaths,
-          );
-          let detCheck = await runWarmDeterministicGates(
-            ctx,
+          let verifyCheck = await verifyTreeInLease(
             lease,
             snap.treeOid,
-            `${stageTag}-wp-r${globalRound}-${pkg.id}`,
-            manifestSteps,
+            snap.changedManifestPaths,
+            pkg.id,
+            '',
           );
           if (ctx.signal?.aborted) {
             throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled during gate verification`);
@@ -1589,37 +1750,46 @@ export async function executeRemediationBatch(
 
           for (
             let retryIdx = 0;
-            !detCheck.passed && retryIdx < MAX_WP_GATE_RETRIES;
+            !verifyCheck.passed && retryIdx < MAX_WP_GATE_RETRIES;
             retryIdx++
           ) {
-            const failedNames = detCheck.results
+            const failedNames = verifyCheck.results
               .filter((r) => !r.passed)
               .map((r) => r.gateName)
               .join(', ');
             ctx.logger.warn(
-              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed deterministic gate(s) [${failedNames}]; running in-lease repair retry ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}`,
+              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed verification gate(s) [${failedNames}]; running in-lease repair retry ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}`,
             );
             const gateErrorOutput = formatFullStage4Diagnostics(
-              detCheck.results,
+              verifyCheck.results,
               MAX_GATE_ERROR_CHARS,
             );
-            const gatePack = buildDiagnosticPack(detCheck.results);
+            const gatePack = buildDiagnosticPack(verifyCheck.results);
+
+            const retryExtraSections: Record<string, string> = {
+              [`Stage ${stage} Work Package Gate Repair Retry`]: [
+                `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed verification gate(s): ${failedNames || 'unknown'} (retry ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}).`,
+                `Fix the policy, build, lint, test${kind === 'audit' ? ', or oracle' : ''} errors in-place **while preserving the full architectural remediation described below** — never revert the audit/oracle fix or weaken assertions just to make verification green.`,
+                '**Do NOT emit `apiChangeRequest`.**',
+              ].join('\n'),
+              [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n'),
+              [kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings']:
+                rawFindingLines.join('\n'),
+            };
+            if (sourceContextSection) {
+              retryExtraSections['Upstream Source Context'] = sourceContextSection;
+            }
+            if (sourceRefSnippetsSection) {
+              retryExtraSections['Upstream Source Reference Snippets'] = sourceRefSnippetsSection;
+            }
 
             const retryPrompt = await ctx.promptAssembler.assemble({
               role: 'resolver',
               ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-              taskContext: {
-                extraSections: {
-                  [`Stage ${stage} Work Package Gate Repair Retry`]: [
-                    `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed deterministic verification gate(s): ${failedNames || 'unknown'}.`,
-                    'Fix the policy, build, lint, or test errors in-place without reverting your architectural fix or weakening assertions.',
-                    '**Do NOT emit `apiChangeRequest`.**',
-                  ].join('\n'),
-                },
-              },
+              taskContext: { extraSections: retryExtraSections },
               diagnosticPack: {
                 attempt: retryIdx + 1,
-                reason: `Stage ${stage} WP ${pkg.id} deterministic gate failure (${failedNames})`,
+                reason: `Stage ${stage} WP ${pkg.id} verification failure (${failedNames})`,
                 commandOutput: gateErrorOutput || gatePack.summary,
                 findings: gatePack.findings.map((f) => ({
                   id: f.id,
@@ -1657,24 +1827,16 @@ export async function executeRemediationBatch(
             if (repaired.ok || (repaired.errorKind === 'semantic' && repaired.output)) {
               const repairOut = repaired.ok ? repaired.output : repaired.output!;
               resolverSummary = repairOut.summary;
-              const retryDisputes = collectWpDisputes(pkg, repairOut.disputedFindings);
-              if (retryDisputes.length > 0) {
-                wpDisputes = retryDisputes;
-              }
-              snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, lease.path);
-              if (snap.treeOid === activeTree) break;
-              manifestSteps = await buildChangedManifestPolicySteps(
-                ctx,
-                lease.path,
-                snap.treeOid,
-                snap.changedManifestPaths,
-              );
-              detCheck = await runWarmDeterministicGates(
-                ctx,
+              resolverNotes = repairOut.notes;
+              resolverUnresolved = [...repairOut.unresolvedFindingIds];
+              snap = await snapshotWithManifestAwareLockfiles(ctx, baseTree, lease.path, lockfileOpts);
+              if (snap.treeOid === baseTree) break;
+              verifyCheck = await verifyTreeInLease(
                 lease,
                 snap.treeOid,
-                `${stageTag}-wp-r${globalRound}-${pkg.id}-retry${retryIdx + 1}`,
-                manifestSteps,
+                snap.changedManifestPaths,
+                pkg.id,
+                `-retry${retryIdx + 1}`,
               );
               if (ctx.signal?.aborted) {
                 throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled during retry gate verification`);
@@ -1683,51 +1845,30 @@ export async function executeRemediationBatch(
           }
 
           const candidateTree = snap.treeOid;
-          if (candidateTree === activeTree) {
-            const reason = 'Resolver reverted all edits during gate repair retry';
-            mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: reason };
-            failedCount += 1;
-            recordAttemptHistory(pkg, 'no-edits', resolverSummary || reason, [], reason);
-            persistProgress();
-            return;
+          if (candidateTree === baseTree) {
+            return makeNoEdit('Resolver reverted all edits during gate repair retry', snap.revertedLockfiles);
           }
 
-          if (!detCheck.passed) {
-            const failedNames = detCheck.results
+          if (!verifyCheck.passed) {
+            const failedNames = verifyCheck.results
               .filter((r) => !r.passed)
               .map((r) => r.gateName)
               .join(', ');
-            const gatePack = buildDiagnosticPack(detCheck.results);
-            const reason = `Failed deterministic gate(s) [${failedNames}]: ${gatePack.summary}`;
-            const attemptedFiles = (await ctx.gitRepo.diffTrees(activeTree, candidateTree)).map(
+            const gatePack = buildDiagnosticPack(verifyCheck.results);
+            const reason = `Failed verification gate(s) [${failedNames}]: ${gatePack.summary}`;
+            const attemptedFiles = (await ctx.gitRepo.diffTrees(baseTree, candidateTree)).map(
               (d) => d.path,
             );
-            mutablePackages[wpIdx] = {
-              ...pkg,
-              status: 'failed',
-              modifiedFiles: attemptedFiles,
-              failureReason: reason,
+            return {
+              wpIdx,
+              pkg,
+              assignedFindings,
+              status: 'gate-failed',
+              reason,
+              summary: resolverSummary,
+              attemptedFiles,
             };
-            failedCount += 1;
-            recordAttemptHistory(pkg, 'gate-failed', resolverSummary, attemptedFiles, reason);
-            persistProgress();
-            ctx.logger.warn(
-              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) discarded without promotion: ${reason}`,
-            );
-            return;
           }
-
-          const diffs = await ctx.gitRepo.diffTrees(activeTree, candidateTree);
-          const modifiedFiles = diffs.map((d) => d.path);
-          const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-            generation,
-            planHash: runPlanHash,
-            kind: 'repair',
-            expectedParentCommit: activeCommit,
-            resultTreeOid: candidateTree,
-            authoredDelta: authoredDeltaFromDiffs(diffs),
-            subject: `aamf: ${stageTag} remediation ${pkg.id} (${pkg.title.slice(0, 60)})`,
-          });
 
           if (lease.cacheDir && ctx.languagePack.cacheSeed) {
             await ctx.worktreePool
@@ -1735,30 +1876,282 @@ export async function executeRemediationBatch(
               .catch(() => undefined);
           }
 
-          activeCommit = promoted.commitOid;
-          activeTree = promoted.treeOid;
-          promotedCount += 1;
-          for (const d of wpDisputes) {
-            collectedDisputesById.set(d.findingId, d);
-          }
-          mutablePackages[wpIdx] = {
-            ...pkg,
-            status: 'promoted',
-            commitOid: activeCommit,
-            modifiedFiles,
-            ...(wpDisputes.length > 0 ? { disputedFindings: [...wpDisputes] } : {}),
+          return {
+            wpIdx,
+            pkg,
+            assignedFindings,
+            status: 'candidate',
+            candidateTreeOid: candidateTree,
+            verifyCheck,
+            summary: resolverSummary,
+            ...(resolverNotes ? { notes: resolverNotes } : {}),
+            unresolvedFindingIds: resolverUnresolved,
           };
-          recordAttemptHistory(pkg, 'promoted', resolverSummary, modifiedFiles);
-          persistProgress();
-          ctx.logger.info(
-            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) promoted (${modifiedFiles.length} file(s), commit ${activeCommit.slice(0, 12)})`,
-          );
         } finally {
           await lease.release();
           await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
         }
       },
     );
+  };
+
+  const recordNonCandidateOutcome = (outcome: Exclude<WorkPackageWorkerOutcome, { status: 'candidate' }>): void => {
+    const { wpIdx, pkg } = outcome;
+    if (outcome.status === 'agent-failed') {
+      mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: outcome.reason };
+      failedCount += 1;
+      recordAttemptHistory(pkg, 'agent-failed', outcome.reason, [], outcome.reason);
+      persistProgress();
+      ctx.logger.warn(
+        `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) agent failed: ${outcome.reason}`,
+      );
+      return;
+    }
+    if (outcome.status === 'no-edits') {
+      captureResolverBailoutFeedback(pkg, outcome.unresolvedFindingIds, outcome.summary, outcome.notes);
+      mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: outcome.reason };
+      failedCount += 1;
+      recordAttemptHistory(pkg, 'no-edits', outcome.summary || outcome.reason, [], outcome.reason);
+      persistProgress();
+      ctx.logger.warn(
+        `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) produced no promotable edits (${outcome.reason}); continuing remaining items`,
+      );
+      return;
+    }
+    mutablePackages[wpIdx] = {
+      ...pkg,
+      status: 'failed',
+      modifiedFiles: [...outcome.attemptedFiles],
+      failureReason: outcome.reason,
+    };
+    failedCount += 1;
+    recordAttemptHistory(pkg, 'gate-failed', outcome.summary, outcome.attemptedFiles, outcome.reason);
+    persistProgress();
+    ctx.logger.warn(
+      `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) discarded without promotion: ${outcome.reason}`,
+    );
+  };
+
+  const pendingIndices = mutablePackages
+    .map((pkg, idx) => (pkg.status === 'pending' ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const runInParallel =
+    !input.forceSerial && pendingIndices.length >= 2 && ctx.spec.agents.concurrency >= 2;
+
+  if (runInParallel) {
+    const batchBaseCommit = activeCommit;
+    const batchBaseTree = activeTree;
+    const workerConcurrency = Math.min(ctx.spec.agents.concurrency, pendingIndices.length);
+    ctx.logger.info(
+      `Stage ${stage} ${kind} remediation batch ${input.batch.batchId}: executing ${pendingIndices.length} connected-component group(s) concurrently in isolated warm CoW worktrees (concurrency=${workerConcurrency})`,
+    );
+
+    const parallelFlow = defineFlow<PipelineContext>(
+      `${stageTag}-remediation-parallel-${input.batch.batchId}`,
+      [
+        map<PipelineContext, unknown, WorkPackageWorkerOutcome>({
+          id: 'remediation-parallel-workers',
+          items: pendingIndices,
+          concurrency: workerConcurrency,
+          do: async (_execCtx, idx) =>
+            runWorkerForPackage(idx as number, batchBaseCommit, batchBaseTree),
+        }),
+      ],
+      `Stage ${stage} parallel CoW remediation workers`,
+    );
+
+    const flowRes = await runCadreFlowUnwrapped(parallelFlow, ctx, {
+      concurrentNodes: true,
+      concurrency: workerConcurrency,
+      cancelMessage: `Stage ${stage} remediation batch (${scopeLabel}) cancelled`,
+    });
+
+    const workerOutcomes = (
+      (flowRes.outputs['remediation-parallel-workers'] as WorkPackageWorkerOutcome[] | undefined) ?? []
+    ).sort((a, b) => a.wpIdx - b.wpIdx);
+
+    let checkLease: WorktreeLease | undefined;
+    let lastCheckLeaseBuildPassed = false;
+    const getCheckLease = async (): Promise<WorktreeLease> => {
+      if (!checkLease) {
+        checkLease = await ctx.worktreePool.acquire(batchBaseCommit, {
+          leaseId: `${stageTag}-batch-merge-${scopeLabel}-r${globalRound}-${randomUUID().slice(0, 6)}`,
+          ...(ctx.languagePack.cacheSeed
+            ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey }
+            : {}),
+        });
+      }
+      return checkLease;
+    };
+
+    try {
+      for (const outcome of workerOutcomes) {
+        if (outcome.status !== 'candidate') {
+          recordNonCandidateOutcome(outcome);
+          continue;
+        }
+        const { wpIdx, pkg, assignedFindings } = outcome;
+        const mergeOutcome = await mergeCandidateWithResolution({
+          ctx,
+          stage,
+          kind,
+          label: pkg.title,
+          candidateId: pkg.id,
+          scopeLabel,
+          round: globalRound,
+          baseTree: batchBaseTree,
+          mergedCommit: activeCommit,
+          mergedTree: activeTree,
+          candidateTree: outcome.candidateTreeOid,
+          preVerifiedCheck: outcome.verifyCheck,
+          getCheckLease,
+          verifyInLease: (lease, treeOid, changedManifestPaths, suffix) =>
+            verifyTreeInLease(lease, treeOid, changedManifestPaths, pkg.id, suffix),
+          lockfileOptions: {
+            expectedPaths: pkg.affectedPaths,
+            findings: assignedFindings,
+          },
+          assignedFindings,
+          targetUnitIds: pkg.targetUnits,
+          extraContextPaths: pkg.affectedPaths,
+          ...(roundDiagDir ? { diagDir: roundDiagDir, extraReadOnlyDirs: [roundDiagDir] } : {}),
+          ...(parentSpanId ? { parentSpanId } : {}),
+          promoteSubject: `aamf: ${stageTag} remediation ${pkg.id} (${pkg.title.slice(0, 60)})`,
+          onPromoted: (verify) => {
+            if (kind === 'audit') {
+              recordStageGates(ctx, stage, generation, scopeLabel, verify.results);
+              verifiedOracleStatus = {
+                operatorOraclePassed: verify.operatorOraclePassed ?? false,
+                synthesizedOracleVerified: verify.synthesizedOracleVerified ?? false,
+              };
+            }
+          },
+        });
+
+        if (mergeOutcome.status === 'merged') {
+          activeCommit = mergeOutcome.commitOid;
+          activeTree = mergeOutcome.treeOid;
+          promotedCount += 1;
+          captureResolverBailoutFeedback(pkg, outcome.unresolvedFindingIds, outcome.summary, outcome.notes);
+          mutablePackages[wpIdx] = {
+            ...pkg,
+            status: 'promoted',
+            commitOid: activeCommit,
+            modifiedFiles: [...mergeOutcome.modifiedFiles],
+          };
+          recordAttemptHistory(pkg, 'promoted', outcome.summary, mergeOutcome.modifiedFiles);
+          persistProgress();
+          const buildGate = mergeOutcome.verify.results.find((r) => r.evidence?.['gateKind'] === 'build');
+          lastCheckLeaseBuildPassed = !buildGate || buildGate.passed;
+          ctx.logger.info(
+            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) promoted${mergeOutcome.resolvedByAgent ? ' via merge-resolution' : ''} (${mergeOutcome.modifiedFiles.length} file(s), commit ${activeCommit.slice(0, 12)})`,
+          );
+        } else if (mergeOutcome.status === 'no-edits') {
+          recordNonCandidateOutcome({
+            wpIdx,
+            pkg,
+            assignedFindings,
+            status: 'no-edits',
+            reason: 'Candidate edits already subsumed by mergedTree',
+            summary: outcome.summary,
+            ...(outcome.notes ? { notes: outcome.notes } : {}),
+            unresolvedFindingIds: outcome.unresolvedFindingIds,
+          });
+        } else {
+          const attemptedFiles = (
+            await ctx.gitRepo.diffTrees(batchBaseTree, outcome.candidateTreeOid)
+          ).map((d) => d.path);
+          mutablePackages[wpIdx] = {
+            ...pkg,
+            status: 'failed',
+            modifiedFiles: attemptedFiles,
+            failureReason: mergeOutcome.error,
+          };
+          failedCount += 1;
+          recordAttemptHistory(pkg, 'gate-failed', outcome.summary, attemptedFiles, mergeOutcome.error);
+          persistProgress();
+          ctx.logger.warn(
+            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed merge reconciliation: ${mergeOutcome.error}`,
+          );
+        }
+      }
+
+      if (lastCheckLeaseBuildPassed && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
+        await ctx.worktreePool
+          .promoteSeed(checkLease.cacheDir, cacheKey, ctx.languagePack.cacheSeed)
+          .catch(() => undefined);
+      }
+    } finally {
+      if (checkLease) {
+        await checkLease.release();
+      }
+      await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+    }
+  } else if (pendingIndices.length > 0) {
+    const wpNodes = pendingIndices.map((wpIdx) => {
+      const initialPkg = mutablePackages[wpIdx]!;
+      return step<PipelineContext>({
+        id: initialPkg.id,
+        name: `Stage ${stage} WP ${wpIdx + 1}/${totalPackages}: ${initialPkg.title}`,
+        run: async () => {
+          const outcome = await runWorkerForPackage(wpIdx, activeCommit, activeTree);
+          if (outcome.status !== 'candidate') {
+            recordNonCandidateOutcome(outcome);
+            return 'failed';
+          }
+          const { pkg } = outcome;
+          const diffs = await ctx.gitRepo.diffTrees(activeTree, outcome.candidateTreeOid);
+          const modifiedFiles = diffs.map((d) => d.path);
+          const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+            generation,
+            planHash: runPlanHash,
+            kind: 'repair',
+            expectedParentCommit: activeCommit,
+            resultTreeOid: outcome.candidateTreeOid,
+            authoredDelta: authoredDeltaFromDiffs(diffs),
+            subject: `aamf: ${stageTag} remediation ${pkg.id} (${pkg.title.slice(0, 60)})`,
+          });
+
+          if (kind === 'audit') {
+            recordStageGates(ctx, stage, generation, scopeLabel, outcome.verifyCheck.results);
+            verifiedOracleStatus = {
+              operatorOraclePassed: outcome.verifyCheck.operatorOraclePassed ?? false,
+              synthesizedOracleVerified: outcome.verifyCheck.synthesizedOracleVerified ?? false,
+            };
+          }
+
+          activeCommit = promoted.commitOid;
+          activeTree = promoted.treeOid;
+          promotedCount += 1;
+          captureResolverBailoutFeedback(pkg, outcome.unresolvedFindingIds, outcome.summary, outcome.notes);
+          mutablePackages[wpIdx] = {
+            ...pkg,
+            status: 'promoted',
+            commitOid: activeCommit,
+            modifiedFiles,
+          };
+          recordAttemptHistory(pkg, 'promoted', outcome.summary, modifiedFiles);
+          persistProgress();
+          ctx.logger.info(
+            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) promoted (${modifiedFiles.length} file(s), commit ${activeCommit.slice(0, 12)})`,
+          );
+          return 'promoted';
+        },
+      });
+    });
+
+    const wpFlow = defineFlow<PipelineContext>(
+      `${stageTag}-remediation-batch-${input.batch.batchId}`,
+      wpNodes,
+      `Stage ${stage} sequential remediation queue`,
+    );
+    await runCadreFlowUnwrapped(wpFlow, ctx, {
+      concurrentNodes: false,
+      concurrency: 1,
+      continueOnError: false,
+      cancelMessage: `Stage ${stage} remediation batch (${scopeLabel}) cancelled`,
+    });
   }
 
   return {
@@ -1767,35 +2160,7 @@ export async function executeRemediationBatch(
     treeOid: activeTree,
     promotedCount,
     failedCount,
-    skippedCount,
-    disputedFindings: [...collectedDisputesById.values()],
+    resolverFeedback: collectedResolverFeedback,
+    ...(verifiedOracleStatus ? { verifiedOracleStatus } : {}),
   };
-}
-
-/**
- * Format a concise oracle attribution section listing every Work Package
- * promoted in `completedBatch` when the post-batch oracle regression guard fails.
- */
-export function formatRemediationOracleAttributionSection(
-  completedBatch: RemediationBatch | undefined,
-): string | undefined {
-  if (!completedBatch) return undefined;
-  const promoted = completedBatch.packages.filter((p) => p.status === 'promoted');
-  if (promoted.length === 0) return undefined;
-
-  const lines: string[] = [
-    `The cross-unit audit remediation batch (\`${completedBatch.batchId}\`, round ${completedBatch.sourceRound}) promoted ${promoted.length} Work Package(s) immediately before this verification/oracle failure.`,
-    'Inspect these promoted commits and modified files first if a behavioral regression was introduced; preserve the audit fixes while restoring full verification/oracle parity:',
-  ];
-  for (const wp of promoted) {
-    const commitTag = wp.commitOid ? `\`${wp.commitOid.slice(0, 12)}\`` : 'unknown';
-    const files =
-      wp.modifiedFiles && wp.modifiedFiles.length > 0
-        ? wp.modifiedFiles.map((f) => `\`${f}\``).join(', ')
-        : 'none';
-    lines.push(
-      `- \`${wp.id}\` (**${wp.title}**, commit ${commitTag}): findings [${wp.findingIds.map((id) => `\`${id}\``).join(', ')}]; modified files: ${files}`,
-    );
-  }
-  return lines.join('\n');
 }

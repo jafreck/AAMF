@@ -23,15 +23,14 @@ import type {
 } from '../../src/agents/index.js';
 import {
   AamfRuntime,
-  applyStage5ShardCausalFilter,
   buildStage5AuditShardPromptSections,
   buildStage5CrossUnitAuditShards,
   buildStage4WorkspaceUnitPrefix,
+  collectStage4DiffHotspotFiles,
+  collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   partitionStage4FailureClusters,
-  resolveStage5AuditFreezeAfterSweeps,
-  resolveStrictFrozenRegressionBudget,
   runShardedCrossUnitAudit,
   selectStage5AuditShardObligations,
   type PipelineContext,
@@ -41,7 +40,6 @@ import {
   type AgentRole,
   type CompilationUnitSpec,
   type FrozenPlan,
-  type GateFinding,
   type GateResult,
   type MigrationSpec,
   type ObligationRecord,
@@ -49,7 +47,7 @@ import {
   type SandboxExecResult,
   type SandboxExecutor,
 } from '../../src/spec/index.js';
-import { extractChangedDiffInfo } from '../../src/verification/index.js';
+import type { AuditFileInfo } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
@@ -81,7 +79,6 @@ afterAll(async () => {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function makeMinimalSpec(overrides?: Partial<{
-  readonly auditFreezeAfterSweeps?: number;
   readonly assets?: MigrationSpec['source']['assets'];
   readonly buildProfiles?: MigrationSpec['source']['buildProfiles'];
   readonly waivers?: MigrationSpec['policy']['waivers'];
@@ -95,11 +92,7 @@ function makeMinimalSpec(overrides?: Partial<{
       ...(overrides?.buildProfiles ? { buildProfiles: overrides.buildProfiles } : {}),
     },
     target: { outputPath: '/target', language: 'rust' },
-    verification: {
-      ...(overrides?.auditFreezeAfterSweeps !== undefined
-        ? { auditFreezeAfterSweeps: overrides.auditFreezeAfterSweeps }
-        : {}),
-    },
+    verification: {},
     ...(overrides?.waivers ? { policy: { waivers: [...overrides.waivers] } } : {}),
   });
 }
@@ -390,29 +383,148 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(didChangesInvalidateShard(shards[0]!, new Set(['crates/u1/src/lib.rs']), ['crates/u1', 'crates/u2'])).toBe(true);
   });
 
-  it('resolves auditFreezeAfterSweeps automatically (<10 units -> 1, >=10 units -> 2) and respects explicit config', () => {
-    const autoSpec = makeMinimalSpec();
-    const nineUnits = Array.from({ length: 9 }, (_, i) => ({
-      id: `u${i}`,
-      name: `U${i}`,
-      targetPath: `crates/u${i}`,
-      sourceFiles: [`f${i}.c`],
-      dependsOn: [],
-    }));
-    const tenUnits = [
-      ...nineUnits,
-      { id: 'u9', name: 'U9', targetPath: 'crates/u9', sourceFiles: ['f9.c'], dependsOn: [] },
+  it('sub-shards oversized public-boundary and integrator seam units via buildUnitAuditShards with tight watchedPaths, upstream provenance, and Stage 4 diff hotspots', () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['src/leaf_a.c'], dependsOn: [] },
+      { id: 'leaf-b', name: 'Leaf B', targetPath: 'crates/leaf-b', sourceFiles: ['src/leaf_b.c'], dependsOn: [] },
+      { id: 'small-api', name: 'Small API', targetPath: 'crates/small-api', sourceFiles: ['src/small.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
+      { id: 'big-engine', name: 'Big Engine', targetPath: 'crates/big-engine', sourceFiles: ['src/vm.c', 'src/exec.c'], dependsOn: ['leaf-a', 'leaf-b'] },
     ];
+    const plan: FrozenPlan = {
+      ...makePlan(units),
+      tasks: [
+        {
+          id: 't-vm',
+          unitId: 'big-engine',
+          name: 'VM core',
+          description: 'vm',
+          sourceFiles: ['src/vm.c'],
+          sourceRanges: [{ filePath: 'src/vm.c', startLine: 1, endLine: 3000 }],
+          symbolNames: ['vm_step'],
+          ownedPaths: ['crates/big-engine/src/vm/part1.rs', 'crates/big-engine/src/vm/part2.rs'],
+          dependsOn: [],
+          difficulty: 'high',
+          estimatedLines: 3000,
+          acceptanceCriteria: [],
+        },
+        {
+          id: 't-exec',
+          unitId: 'big-engine',
+          name: 'Exec engine',
+          description: 'exec',
+          sourceFiles: ['src/exec.c'],
+          sourceRanges: [{ filePath: 'src/exec.c', startLine: 100, endLine: 2800 }],
+          symbolNames: ['exec_run'],
+          ownedPaths: ['crates/big-engine/src/exec/run.rs'],
+          dependsOn: [],
+          difficulty: 'high',
+          estimatedLines: 2700,
+          acceptanceCriteria: [],
+        },
+      ],
+      boundaryContracts: [{ unitId: 'big-engine', contract: 'Host VFS contract', sharedTypes: ['VfsHost'] }],
+      cycleBreaks: [{ fromUnit: 'big-engine', toUnit: 'small-api', contract: 'Callback bridge' }],
+    };
 
-    expect(resolveStage5AuditFreezeAfterSweeps(autoSpec, undefined)).toBe(1);
-    expect(resolveStage5AuditFreezeAfterSweeps(autoSpec, makePlan(nineUnits))).toBe(1);
-    expect(resolveStage5AuditFreezeAfterSweeps(autoSpec, makePlan(tenUnits))).toBe(2);
+    const unitAuditFiles = new Map<string, AuditFileInfo[]>([
+      ['small-api', [{ path: 'crates/small-api/src/lib.rs', estimatedLines: 400 }]],
+      [
+        'big-engine',
+        [
+          { path: 'crates/big-engine/src/exec/run.rs', estimatedLines: 3200 },
+          { path: 'crates/big-engine/src/vm/part1.rs', estimatedLines: 2800 },
+          { path: 'crates/big-engine/src/vm/part2.rs', estimatedLines: 2600 },
+        ],
+      ],
+    ]);
+    const stage4Hotspots = new Set(['crates/big-engine/src/vm/part2.rs']);
 
-    const explicitSpec = makeMinimalSpec({ auditFreezeAfterSweeps: 3 });
-    expect(resolveStage5AuditFreezeAfterSweeps(explicitSpec, makePlan(nineUnits))).toBe(3);
+    const shards = buildStage5CrossUnitAuditShards(plan, spec, [], {
+      unitAuditFiles,
+      stage4HotspotFiles: stage4Hotspots,
+    });
 
-    expect(() => makeMinimalSpec({ auditFreezeAfterSweeps: 0 })).toThrow();
-    expect(() => makeMinimalSpec({ auditFreezeAfterSweeps: 6 })).toThrow();
+    // Small unit stays a single clean shard without :s<N> suffix
+    expect(shards.some((s) => s.id === 'public-boundary:small-api')).toBe(true);
+    // Oversized integrator unit splits into :s1 and :s2 (total 8,600 LOC > 5,000 trigger)
+    const engineSubs = shards.filter((s) => s.id.startsWith('integrator:big-engine:s'));
+    expect(engineSubs.length).toBeGreaterThanOrEqual(2);
+    expect(engineSubs.map((s) => s.id)).toEqual(engineSubs.map((_, i) => `integrator:big-engine:s${i + 1}`));
+
+    const execSub = engineSubs.find((s) => s.assignedFiles?.includes('crates/big-engine/src/exec/run.rs'))!;
+    const vmSub = engineSubs.find((s) => s.assignedFiles?.includes('crates/big-engine/src/vm/part2.rs'))!;
+    expect(execSub).toBeDefined();
+    expect(vmSub).toBeDefined();
+
+    // Tight watchedPaths: only assigned files + direct upstream dependency target paths (NOT sibling sub-shard files!)
+    expect(execSub.watchedPaths).toEqual([
+      'crates/big-engine/src/exec/run.rs',
+      'crates/leaf-a',
+      'crates/leaf-b',
+    ]);
+    expect(execSub.watchedPaths).not.toContain('crates/big-engine/src/vm/part2.rs');
+    expect(execSub.scopeInstructions).toContain('src/exec.c:100-2800');
+    expect(execSub.scopeInstructions).toContain('Host VFS contract (shared types: VfsHost)');
+    expect(execSub.scopeInstructions).toContain('Callback bridge');
+    expect(execSub.stage4HotspotFiles).toBeUndefined();
+
+    // VM sub-shard sees its mapped sourceRanges AND Stage 4 diff hotspot!
+    expect(vmSub.scopeInstructions).toContain('src/vm.c:1-3000');
+    expect(vmSub.stage4HotspotFiles).toEqual(['crates/big-engine/src/vm/part2.rs']);
+    expect(vmSub.scopeInstructions).toContain('Stage 4 diff hotspots');
+    expect(vmSub.scopeInstructions).toContain('crates/big-engine/src/vm/part2.rs');
+  });
+
+  it('collects live production files (excluding tests/manifests/lockfiles) and Stage 4 diff hotspots between latest cut-* and safe/oracle', async () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: ['leaf.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf'], isPublicBoundary: true },
+    ];
+    const blobs = new Map<string, string>([
+      ['b-prod', 'pub fn a() {}\npub fn b() {}\npub fn c() {}\n'],
+      ['b-test', 'fn test_it() {}\n'],
+      ['b-manifest', '[package]\nname = "api"\n'],
+      ['b-bin', 'abc\0def'],
+    ]);
+    const fakeCtx = {
+      languagePack: { manifestNames: ['Cargo.toml'], manifestExtensions: [] },
+      getGeneration: () => 0,
+      gitRepo: {
+        readTreeEntries: async () =>
+          new Map([
+            ['crates/api/src/lib.rs', { oid: 'b-prod', mode: '100644' }],
+            ['crates/api/tests/it.rs', { oid: 'b-test', mode: '100644' }],
+            ['crates/api/Cargo.toml', { oid: 'b-manifest', mode: '100644' }],
+            ['crates/api/src/data.bin', { oid: 'b-bin', mode: '100644' }],
+            ['crates/leaf/src/lib.rs', { oid: 'b-prod', mode: '100644' }],
+          ]),
+        readBlob: async (oid: string) => blobs.get(oid) ?? '',
+        diffTrees: async (from: string, to: string) =>
+          from === 'cut2-tree' && to === 'oracle-tree'
+            ? [
+                { path: 'crates/api/src/lib.rs', status: 'M' as const },
+                { path: 'crates/api/tests/it.rs', status: 'M' as const },
+                { path: 'crates/api/src/deleted.rs', status: 'D' as const },
+              ]
+            : [],
+      },
+      ledger: {
+        getSafePoint: (name: string) =>
+          name === 'oracle' ? { name: 'oracle', kind: 'stage', generation: 0, treeOid: 'oracle-tree', commitOid: 'c', unitCerts: [], createdAt: '' } : undefined,
+        listSafePoints: () => [
+          { name: 'cut-1', kind: 'cut', generation: 0, treeOid: 'cut1-tree', commitOid: 'c1', unitCerts: [], createdAt: '' },
+          { name: 'cut-2', kind: 'cut', generation: 0, treeOid: 'cut2-tree', commitOid: 'c2', unitCerts: [], createdAt: '' },
+        ],
+      },
+    } as unknown as PipelineContext;
+
+    const unitFiles = await collectStage5UnitAuditFiles(fakeCtx, 'tree-1', units);
+    expect(unitFiles.has('leaf')).toBe(false);
+    expect(unitFiles.get('api')).toEqual([{ path: 'crates/api/src/lib.rs', estimatedLines: 4 }]);
+
+    const hotspots = await collectStage4DiffHotspotFiles(fakeCtx);
+    expect([...hotspots]).toEqual(['crates/api/src/lib.rs']);
   });
 
   it('invalidates only shards whose watched paths or workspace-root scope changed', () => {
@@ -458,116 +570,29 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const fooExtEdit = new Set(['crates/foo-ext/src/lib.rs']);
     expect(didChangesInvalidateShard(fooShard!, fooExtEdit, ['crates/foo', 'crates/foo-ext'])).toBe(false);
     expect(didChangesInvalidateShard(fooWsShard!, fooExtEdit, ['crates/foo', 'crates/foo-ext'])).toBe(false);
+
+    // Linear-chain intermediate unit (`dependsOn.length === 1`) not covered by any dedicated shard
+    // MUST be watched by `workspace-seam` so seam edits cannot silently evade Stage 5 auditing.
+    const chainUnits: CompilationUnitSpec[] = [
+      { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: ['leaf.c'], dependsOn: [] },
+      { id: 'mid', name: 'Mid', targetPath: 'crates/mid', sourceFiles: ['mid.c'], dependsOn: ['leaf'] },
+      { id: 'upper', name: 'Upper', targetPath: 'crates/upper', sourceFiles: ['upper.c'], dependsOn: ['mid'] },
+      { id: 'pub', name: 'Pub', targetPath: 'crates/pub', sourceFiles: ['pub.c'], dependsOn: ['upper'], isPublicBoundary: true },
+    ];
+    const chainShards = buildStage5CrossUnitAuditShards(makePlan(chainUnits), makeMinimalSpec(), []);
+    const chainWs = chainShards.find((s) => s.id === 'workspace-seam');
+    expect(chainWs?.watchedPaths).toContain('crates/mid');
+    expect(chainWs?.watchedPaths).not.toContain('crates/leaf');
+    expect(
+      didChangesInvalidateShard(
+        chainWs!,
+        new Set(['crates/mid/src/seam.rs']),
+        ['crates/leaf', 'crates/mid', 'crates/upper', 'crates/pub'],
+      ),
+    ).toBe(true);
   });
 
-  it('enforces relaxed causal filtering on Sweep 2..freezeAfterSweeps and strict frozen causal filtering on Sweep > freezeAfterSweeps', () => {
-    const patch = [
-      'diff --git a/crates/engine/src/wire.rs b/crates/engine/src/wire.rs',
-      '--- a/crates/engine/src/wire.rs',
-      '+++ b/crates/engine/src/wire.rs',
-      '@@ -10,4 +10,5 @@ pub fn wire_host()',
-      ' pub fn wire_host() -> i32 {',
-      '-  1',
-      '+  compute_bridge()',
-      ' }',
-    ].join('\n');
-    const diffInfo = extractChangedDiffInfo(patch);
-    const changedFiles = new Set(['crates/engine/src/wire.rs']);
-    const frozenIds = new Set(['f0-existing']);
-
-    const f0: GateFinding = {
-      id: 'f0-existing',
-      severity: 'major',
-      category: 'parity',
-      filePath: 'crates/engine/src/wire.rs',
-      message: 'Unresolved Sweep 1 finding',
-    };
-    const causalRegression: GateFinding = {
-      id: 'reg-wire-host',
-      severity: 'critical',
-      category: 'correctness',
-      filePath: 'crates/engine/src/wire.rs',
-      line: 12,
-      causedByChange: 'crates/engine/src/wire.rs::wire_host',
-      message: 'Regression introduced in wire_host',
-    };
-    const newStructural: GateFinding = {
-      id: 'new-missing-export',
-      severity: 'major',
-      category: 'missing-export',
-      filePath: 'crates/engine/src/lib.rs',
-      message: 'Missing public re-export',
-    };
-    const newUnwired: GateFinding = {
-      id: 'new-unwired-integration',
-      severity: 'critical',
-      category: 'unwired-integration',
-      filePath: 'crates/engine/src/host.rs',
-      message: 'Host callback still stubbed',
-    };
-    const newNitTests: GateFinding = {
-      id: 'new-nit-tests',
-      severity: 'major',
-      category: 'tests',
-      filePath: 'crates/engine/src/lib.rs',
-      message: 'Please add more unit tests for internal helper',
-    };
-    const newNitStyle: GateFinding = {
-      id: 'new-nit-style',
-      severity: 'minor',
-      category: 'style',
-      filePath: 'crates/engine/src/lib.rs',
-      message: 'Rename local variable',
-    };
-
-    const allFindings = [f0, causalRegression, newStructural, newUnwired, newNitTests, newNitStyle];
-
-    // Sweep 2 with freezeAfterSweeps = 2 -> relaxed-causal
-    const relaxed = applyStage5ShardCausalFilter({
-      sweepNumber: 2,
-      freezeAfterSweeps: 2,
-      findings: allFindings,
-      frozenQueueIds: frozenIds,
-      changedFiles,
-      changedDiffInfo: diffInfo,
-    });
-    expect(relaxed.phase).toBe('relaxed-causal');
-    expect(relaxed.retainedFindings.map((f) => f.id)).toEqual([
-      'f0-existing',
-      'reg-wire-host',
-      'new-missing-export',
-      'new-unwired-integration',
-    ]);
-    expect(relaxed.droppedFindings.map((f) => f.id)).toEqual(['new-nit-tests', 'new-nit-style']);
-    expect(relaxed.addedToFrozenQueue.map((f) => f.id)).toEqual([
-      'reg-wire-host',
-      'new-missing-export',
-      'new-unwired-integration',
-    ]);
-
-    // Sweep 3 with freezeAfterSweeps = 2 -> strict-frozen (drops ALL unlinked new findings, even missing-export,
-    // and tracks diff-proven regressions in activeRegressions rather than expanding F_0!)
-    const strict = applyStage5ShardCausalFilter({
-      sweepNumber: 3,
-      freezeAfterSweeps: 2,
-      findings: allFindings,
-      frozenQueueIds: frozenIds,
-      changedFiles,
-      changedDiffInfo: diffInfo,
-    });
-    expect(strict.phase).toBe('strict-frozen');
-    expect(strict.retainedFindings.map((f) => f.id)).toEqual(['f0-existing', 'reg-wire-host']);
-    expect(strict.droppedFindings.map((f) => f.id)).toEqual([
-      'new-missing-export',
-      'new-unwired-integration',
-      'new-nit-tests',
-      'new-nit-style',
-    ]);
-    expect(strict.addedToFrozenQueue).toEqual([]);
-    expect(strict.addedToActiveRegressions.map((f) => f.id)).toEqual(['reg-wire-host']);
-  });
-
-  it('injects the oracle-aware note into shard prompts when operatorOraclePassed is true and clusters aggregated shard findings into disjoint wave workers', () => {
+  it('injects the oracle-aware note and Previously Closed as Invalid section into discovery shard prompts', () => {
     const spec = makeMinimalSpec();
     const units: CompilationUnitSpec[] = [
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
@@ -581,26 +606,28 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const withOracle = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
-      sweepNumber: 1,
-      freezeAfterSweeps: 1,
+      discoveryPass: 1,
       operatorOraclePassed: true,
-      unresolvedFrozenFindings: [],
-      changedFiles: new Set(),
     });
     expect(withOracle['Cross-Unit Final Audit Scope']).toContain('public-boundary:api');
+    expect(withOracle['Cross-Unit Final Audit Scope']).toContain('one atomic, concrete finding per distinct defect');
+    expect(withOracle['Cross-Unit Final Audit Scope']).toContain('sourceRef');
     expect(withOracle['External Oracle Status']).toContain('0123456789ab');
     expect(withOracle['External Oracle Status']).toContain('Do NOT duplicate external oracle checks');
+    expect(withOracle['Previously Closed as Invalid']).toBeUndefined();
 
-    const withoutOracle = buildStage5AuditShardPromptSections({
+    const pass2WithInvalid = buildStage5AuditShardPromptSections({
       shard: apiShard!,
       treeOid,
-      sweepNumber: 1,
-      freezeAfterSweeps: 1,
+      discoveryPass: 2,
       operatorOraclePassed: false,
-      unresolvedFrozenFindings: [],
-      changedFiles: new Set(),
+      invalidFindings: [
+        { findingId: 'parity:api:false-pos', evidence: 'Verified crates/api/src/lib.rs::public_entry' },
+      ],
     });
-    expect(withoutOracle['External Oracle Status']).toBeUndefined();
+    expect(pass2WithInvalid['External Oracle Status']).toBeUndefined();
+    expect(pass2WithInvalid['Previously Closed as Invalid']).toContain('parity:api:false-pos');
+    expect(pass2WithInvalid['Previously Closed as Invalid']).toContain('crates/api/src/lib.rs::public_entry');
 
     // Aggregated audit GateResult findings naturally partition 1-to-1 into disjoint wave clusters
     const aggregatedAuditGate: GateResult = {
@@ -727,6 +754,38 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             };
           }
 
+          if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+            // Diff-anchored confirmation: confirm f0-engine-wire fixed and try an out-of-diff pre-existing finding -> MUST be dropped!
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Confirmed f0-engine-wire fixed',
+                passed: false,
+                coverage: {
+                  checkedFiles: ['crates/engine/src/impl_engine.rs'],
+                  checkedSymbols: ['run_engine'],
+                },
+                verdicts: [
+                  {
+                    findingId: 'f0-engine-wire',
+                    status: 'confirmed-fixed',
+                    evidence: 'Engine host wired in crates/engine/src/impl_engine.rs',
+                  },
+                ],
+                findings: [
+                  {
+                    id: 'out-of-diff-preexisting',
+                    severity: 'major',
+                    category: 'tests',
+                    filePath: 'crates/public-api/src/lib.rs',
+                    repairPaths: ['crates/public-api/src/lib.rs'],
+                    message: 'Out-of-diff nit that confirmation must drop',
+                  },
+                ],
+              },
+            };
+          }
+
           const shardMatch = /Shard `([^`]+)`/.exec(req.prompt);
           const shardLabel = shardMatch?.[1] ?? 'unknown';
           const count = (shardAuditCalls.get(shardLabel) ?? 0) + 1;
@@ -738,7 +797,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
           if (shardLabel === 'integrator:engine') {
             if (count === 1) {
-              // Sweep 1 (discovery): report 1 real F_0 seam finding
+              // Pass 1 discovery: report 1 real seam finding
               return {
                 json: {
                   status: 'completed',
@@ -754,39 +813,24 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                       severity: 'major',
                       category: 'unwired-integration',
                       filePath: 'crates/engine/src/impl_engine.rs',
+                      repairPaths: ['crates/engine/src/impl_engine.rs'],
                       message: 'Engine must call leaf_a and leaf_b hosts',
                     },
                   ],
                 },
               };
             }
-            // Sweep 2 (strict-frozen since freezeAfterSweeps === 1):
-            // f0-engine-wire is fixed, but auditor tries to move the goalposts with TWO unlinked new findings!
+            // Pass 2 discovery on invalidated engine shard: clean
             return {
               json: {
                 status: 'completed',
-                summary: 'Moving goalpost findings',
-                passed: false,
+                summary: 'Engine seam clean on pass 2',
+                passed: true,
                 coverage: {
                   checkedFiles: ['crates/engine/src/impl_engine.rs'],
                   checkedSymbols: ['run_engine'],
                 },
-                findings: [
-                  {
-                    id: 'goalpost-nit-tests',
-                    severity: 'major',
-                    category: 'tests',
-                    filePath: 'crates/engine/src/impl_engine.rs',
-                    message: 'Add exhaustive property tests',
-                  },
-                  {
-                    id: 'goalpost-unlinked-export',
-                    severity: 'major',
-                    category: 'missing-export',
-                    filePath: 'crates/engine/src/lib.rs',
-                    message: 'Unlinked missing export invented after freeze',
-                  },
-                ],
+                findings: [],
               },
             };
           }
@@ -856,7 +900,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(shardAuditCalls.has('leaf-b')).toBe(false);
     // workspace-seam ran on Round 1 and was SKIPPED on Round 2 (clean & untouched)!
     expect(shardAuditCalls.get('workspace-seam')).toBe(1);
-    // integrator:engine ran on Round 1 (discovered f0) + Round 2 (strict-frozen dropped moving-goalpost findings -> passed!)
+    // integrator:engine ran on Pass 1 (discovered f0) + Pass 2 (after confirmation dropped out-of-diff nit -> passed!)
     expect(shardAuditCalls.get('integrator:engine')).toBe(2);
     // public-boundary:public-api ran on Round 1 (clean) AND re-ran on Round 2 because its direct dependency `crates/engine` changed!
     expect(shardAuditCalls.get('public-boundary:public-api')).toBe(2);
@@ -864,7 +908,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     // Every executed shard prompt received the oracle-aware note
     expect(shardPromptsWithOracleNote).toHaveLength(5);
 
-    // Ledger recorded aggregated `verified-cross-unit-audit` gate results with `evidence.shards` AND `stage5-audit-shard` spans
+    // Ledger recorded aggregated `verified-cross-unit-audit` gate results (Pass 1 failed + synthesized final passing) AND `stage5-audit-shard` spans
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
       const generation = ledger.getRunMeta()?.generation ?? 0;
@@ -874,14 +918,13 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       expect(auditGates).toHaveLength(2);
       expect(auditGates[0]!.passed).toBe(false);
       expect(auditGates[1]!.passed).toBe(true);
-      expect(auditGates[1]!.evidence?.['skippedShardCount']).toBe(1);
-      expect(auditGates[1]!.evidence?.['droppedUnlinkedCount']).toBe(2);
+      expect(auditGates[1]!.treeOid).toBe(res.stage5?.verifiedTree);
 
-      const round2Shards = auditGates[1]!.evidence?.['shards'] as Array<Record<string, unknown>>;
-      expect(round2Shards.map((s) => `${String(s['id'])}:${String(s['phase'])}`)).toEqual([
-        'public-boundary:public-api:strict-frozen',
-        'integrator:engine:strict-frozen',
-        'workspace-seam:skipped-clean',
+      const finalShards = auditGates[1]!.evidence?.['shards'] as Array<Record<string, unknown>>;
+      expect(finalShards.map((s) => `${String(s['id'])}:${String(s['passed'])}`)).toEqual([
+        'public-boundary:public-api:true',
+        'integrator:engine:true',
+        'workspace-seam:true',
       ]);
 
       const shardSpans = ledger
@@ -893,8 +936,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     }
   });
 
-  it('recovers from a single transient shard error, retains structural missing-export during relaxed Sweep 2 while dropping nits, and freezes strictly on Sweep 3', async () => {
-    const root = await makeTempDir('e2e-relaxed-then-strict');
+  it('recovers from a single transient shard error during Pass 1 discovery and burns down Pass 2 findings cleanly', async () => {
+    const root = await makeTempDir('e2e-transient-and-pass2');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -916,7 +959,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     ];
 
     const spec = parseMigrationSpec({
-      projectName: 'stage4-relaxed-then-strict',
+      projectName: 'stage4-transient-and-pass2',
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
@@ -928,7 +971,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
         sampleRate: 0,
         maxConvergenceRounds: 5,
         stage4ParallelWidth: 1,
-        auditFreezeAfterSweeps: 2,
       },
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: { stateDir, confinement: { enabled: false } },
@@ -936,6 +978,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     let engineAuditorInvocations = 0;
     let workspaceAuditorInvocations = 0;
+    let confirmInvocations = 0;
     const resolverPrompts: string[] = [];
 
     const sandbox = createMockSandbox(async (req) => {
@@ -980,6 +1023,21 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           };
         }
 
+        if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+          confirmInvocations += 1;
+          const findingId = confirmInvocations === 1 ? 'f0-wire' : 'f2-structural-export';
+          return {
+            json: {
+              status: 'completed',
+              summary: `Confirmed ${findingId}`,
+              passed: true,
+              coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs'], checkedSymbols: ['run_engine'] },
+              findings: [],
+              verdicts: [{ findingId, status: 'confirmed-fixed', evidence: 'Verified in live tree' }],
+            },
+          };
+        }
+
         if (req.prompt.includes('Shard `workspace-seam`')) {
           workspaceAuditorInvocations += 1;
           return {
@@ -996,11 +1054,10 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
         // `integrator:engine` shard
         engineAuditorInvocations += 1;
         if (engineAuditorInvocations === 1) {
-          // Transient CLI error on first try -> MUST be retried once without aborting Stage 4!
+          // Transient CLI error on first try -> MUST be retried once without aborting Stage 5!
           return { failExit: 1, stderr: 'transient provider timeout' };
         }
         if (engineAuditorInvocations === 2) {
-          // Retry of Sweep 1 succeeds with F_0 finding `f0-wire`
           return {
             json: {
               status: 'completed',
@@ -1013,53 +1070,28 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                   severity: 'major',
                   category: 'unwired-integration',
                   filePath: 'crates/engine/src/impl_engine.rs',
+                  repairPaths: ['crates/engine/src/impl_engine.rs'],
                   message: 'Missing host integration',
                 },
               ],
             },
           };
         }
-        if (engineAuditorInvocations === 3) {
-          // Sweep 2 (relaxed-causal): f0-wire fixed; auditor emits 1 structural missing-export (RETAIN) + 1 tests nit (DROP)
-          return {
-            json: {
-              status: 'completed',
-              summary: 'Relaxed sweep findings',
-              passed: false,
-              coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs'], checkedSymbols: ['run_engine'] },
-              findings: [
-                {
-                  id: 'f2-structural-export',
-                  severity: 'major',
-                  category: 'missing-export',
-                  filePath: 'crates/engine/src/impl_engine.rs',
-                  message: 'Missing public re-export for engine API',
-                },
-                {
-                  id: 'f2-dropped-nit',
-                  severity: 'major',
-                  category: 'tests',
-                  filePath: 'crates/engine/src/impl_engine.rs',
-                  message: 'Non-structural test-harness nit that must be dropped',
-                },
-              ],
-            },
-          };
-        }
-        // Sweep 3 (strict-frozen): f2-structural-export fixed; auditor tries unlinked missing-export -> MUST BE DROPPED!
+        // Pass 2 discovery finds 1 exposed structural export defect
         return {
           json: {
             status: 'completed',
-            summary: 'Post-freeze unlinked finding',
+            summary: 'Pass 2 finding',
             passed: false,
             coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs'], checkedSymbols: ['run_engine'] },
             findings: [
               {
-                id: 'f3-unlinked-export',
+                id: 'f2-structural-export',
                 severity: 'major',
                 category: 'missing-export',
-                filePath: 'crates/engine/src/lib.rs',
-                message: 'Unlinked finding after freeze',
+                filePath: 'crates/engine/src/impl_engine.rs',
+                repairPaths: ['crates/engine/src/impl_engine.rs'],
+                message: 'Missing public re-export for engine API',
               },
             ],
           },
@@ -1090,7 +1122,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
-      runId: 'run-relaxed-then-strict',
+      runId: 'run-transient-and-pass2',
       sandbox,
       backend: new MockBackendAdapter(),
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
@@ -1103,12 +1135,11 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('completed');
     expect(workspaceAuditorInvocations).toBe(1);
-    // 1 transient failure + 1 retry (Sweep 1) + Sweep 2 (relaxed) + Sweep 3 (strict) = 4
-    expect(engineAuditorInvocations).toBe(4);
+    // 1 transient failure + 1 retry (Pass 1) + Pass 2 = 3 discovery launches; 2 confirmations
+    expect(engineAuditorInvocations).toBe(3);
+    expect(confirmInvocations).toBe(2);
     expect(resolverPrompts).toHaveLength(2);
-    // Round 2 resolver MUST see structural `missing-export` finding and NEVER see dropped `tests` nit
     expect(resolverPrompts[1]).toContain('Missing public re-export for engine API');
-    expect(resolverPrompts[1]).not.toContain('Non-structural test-harness nit');
   });
 
   // ─── 3. Direct Unit/Integration Regression Tests for Edge Cases ───────────
@@ -1197,17 +1228,11 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
     ];
     const auditState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
-    // Pre-seed api shard as previously clean with an existing frozen finding to prove error resets lastPassed without mutating sweepsRun/F_0
+    // Pre-seed api shard as previously clean to prove error resets lastPassed without mutating discoveryPassesRun
     const apiState = auditState.shardStates.get('public-boundary:api')!;
     apiState.lastPassed = true;
-    apiState.sweepsRun = 1;
+    apiState.discoveryPassesRun = 1;
     apiState.lastAuditedTree = '1'.repeat(40);
-    apiState.frozenQueue.set('existing-f0', {
-      id: 'existing-f0',
-      severity: 'major',
-      category: 'parity',
-      message: 'Keep intact on crash',
-    });
 
     const apiAttempts: number[] = [];
     let wsCalls = 0;
@@ -1247,10 +1272,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(result.evidence?.['auditorInvocationFailed']).toBe(true);
     expect(apiAttempts).toEqual([1, 2]); // initial + 1 retry
     expect(wsCalls).toBe(1);
-    // Api shard reset lastPassed to false while preserving sweepsRun & F_0
+    // Api shard reset lastPassed to false while preserving discoveryPassesRun
     expect(apiState.lastPassed).toBe(false);
-    expect(apiState.sweepsRun).toBe(1);
-    expect(apiState.frozenQueue.has('existing-f0')).toBe(true);
+    expect(apiState.discoveryPassesRun).toBe(1);
     // Sibling workspace-seam shard succeeded cleanly
     expect(auditState.shardStates.get('workspace-seam')!.lastPassed).toBe(true);
     expect(result.findings.some((f) => f.category === 'audit-error')).toBe(true);
@@ -1423,12 +1447,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(result.findings.find((f) => f.id === 'F1')?.filePath).toBe('crates/api/src/lib.rs');
     expect(result.findings.find((f) => f.id === 'integrator:engine:F1')?.filePath).toBe('crates/engine/src/wire.rs');
     expect(result.findings.find((f) => f.id === 'SHARED')?.severity).toBe('critical');
-    // Per-shard frozenQueues still track local IDs cleanly
-    expect(auditState.shardStates.get('public-boundary:api')!.frozenQueue.has('F1')).toBe(true);
-    expect(auditState.shardStates.get('integrator:engine')!.frozenQueue.has('F1')).toBe(true);
   });
 
-  it('excludes policy-waived findings from F_0 without tripping empty-coverage, passes minor-only Sweep 1, and prunes findings downgraded to minor from F_0', async () => {
+  it('excludes policy-waived findings without tripping empty-coverage and passes minor-only discovery sweeps', async () => {
     const spec = makeMinimalSpec({
       waivers: [
         { id: 'w-api-1', scope: 'audit-debt:api:waived-f1', reason: 'Accepted ABI variance' },
@@ -1504,11 +1525,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
     expect(round1.passed).toBe(false);
     expect(auditState.shardStates.get('public-boundary:api')!.lastPassed).toBe(true);
-    expect(auditState.shardStates.get('public-boundary:api')!.frozenQueue.size).toBe(0);
     expect(round1.findings.map((f) => f.id)).toEqual(['f0-downgraded']);
-    expect(auditState.shardStates.get('workspace-seam')!.frozenQueue.has('f0-downgraded')).toBe(true);
 
-    // Round 2: api skipped clean, ws downgrades f0-downgraded to minor -> passes and prunes F_0!
+    // Round 2: api skipped clean, ws downgrades f0-downgraded to minor -> passes!
     const round2 = await runShardedCrossUnitAudit({
       ctx,
       commitOid: 'd'.repeat(40),
@@ -1519,9 +1538,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       attempt: 2,
     });
     expect(round2.passed).toBe(true);
-    expect(auditState.shardStates.get('workspace-seam')!.frozenQueue.size).toBe(0);
 
-    // Unified Sweep 1 minor-only pass + fail-closed on passed:false with 0 findings
+    // Unified Pass 1 minor-only pass + fail-closed on passed:false with 0 findings
     const singleSpec = makeMinimalSpec();
     const minorState = createStage5CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
     const minorCtx = makeDirectAuditContext({
@@ -1547,7 +1565,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       attempt: 1,
     });
     expect(minorRes.passed).toBe(true);
-    expect(minorState.shardStates.get('workspace')!.frozenQueue.size).toBe(0);
 
     const zeroFindingFailState = createStage5CrossUnitAuditState({ plan: undefined, spec: singleSpec, routedAuditObs: [] });
     const zeroFailCtx = makeDirectAuditContext({
@@ -1704,6 +1721,25 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               },
             };
           }
+          if (req.prompt.includes('Open Blocking Findings Requiring Verdict')) {
+            return {
+              json: {
+                status: 'completed',
+                summary: 'confirmed api export fixed',
+                outputFiles: [],
+                passed: true,
+                coverage: { checkedFiles: ['crates/public-api/src/impl_public_api.rs'], checkedSymbols: ['run_public_api'] },
+                findings: [],
+                verdicts: [
+                  {
+                    findingId: 'missing-export:api',
+                    status: 'confirmed-fixed',
+                    evidence: 'Confirmed API_EXPORT_FIXED in crates/public-api/src/impl_public_api.rs',
+                  },
+                ],
+              },
+            };
+          }
           if (req.prompt.includes('public-boundary:public-api')) {
             apiAuditLaunches += 1;
             const content = await readFile(join(req.cwd, 'crates/public-api/src/impl_public_api.rs'), 'utf-8').catch(() => '');
@@ -1721,6 +1757,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                       severity: 'critical',
                       category: 'missing-export',
                       filePath: 'crates/public-api/src/impl_public_api.rs',
+                      repairPaths: ['crates/public-api/src/impl_public_api.rs'],
                       line: 1,
                       message: 'Missing C export public_entry',
                     },
@@ -1932,854 +1969,4 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(wsPrefix?.patternsMd).toContain('Use DbResult<T>.');
   });
 
-  // ─── 4. F_0 Immutability, Umbrella Drift Guard & Bounded Strict-Frozen Regressions ──
-
-  it('enforces atomic-finding (Sweep 1), no-ID-reuse (Sweep 2+), and regression-only + budget-exhausted (strict-frozen) prompt contracts', () => {
-    const spec = makeMinimalSpec();
-    const units: CompilationUnitSpec[] = [
-      { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
-      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf-a'], isPublicBoundary: true },
-    ];
-    const [apiShard] = buildStage5CrossUnitAuditShards(makePlan(units), spec, []);
-    const treeOid = 'a'.repeat(40);
-    const f0Finding: GateFinding = {
-      id: 'missing-export:crates/api/src/ext.rs:fn_a',
-      severity: 'major',
-      category: 'missing-export',
-      filePath: 'crates/api/src/ext.rs',
-      line: 12,
-      message: 'Original F_0 defect: fn_a export missing',
-    };
-    const activeReg: GateFinding = {
-      id: 'parity:crates/api/src/ext.rs:reg_1',
-      severity: 'critical',
-      category: 'parity',
-      filePath: 'crates/api/src/ext.rs',
-      line: 45,
-      causedByChange: 'crates/api/src/ext.rs::wire_fn_a',
-      message: 'Regression in wire_fn_a null check',
-    };
-
-    // Sweep 1 (discovery): atomic-finding guidance, no Re-Audit Causal Scope
-    const sweep1 = buildStage5AuditShardPromptSections({
-      shard: apiShard!,
-      treeOid,
-      sweepNumber: 1,
-      freezeAfterSweeps: 2,
-      operatorOraclePassed: false,
-      unresolvedFrozenFindings: [],
-      changedFiles: new Set(),
-    });
-    expect(sweep1['Cross-Unit Final Audit Scope']).toContain('one atomic, concrete finding per distinct defect');
-    expect(sweep1['Cross-Unit Final Audit Scope']).toContain('catch-all umbrella finding');
-    expect(sweep1['Re-Audit Causal Scope']).toBeUndefined();
-
-    // Sweep 2 (relaxed-causal): no-ID-reuse guidance + verbatim original F_0
-    const sweep2 = buildStage5AuditShardPromptSections({
-      shard: apiShard!,
-      treeOid,
-      sweepNumber: 2,
-      freezeAfterSweeps: 2,
-      operatorOraclePassed: false,
-      unresolvedFrozenFindings: [f0Finding],
-      changedFiles: new Set(['crates/api/src/ext.rs']),
-    });
-    expect(sweep2['Re-Audit Causal Scope']).toContain('verify ONLY the specific defect originally stated');
-    expect(sweep2['Re-Audit Causal Scope']).toContain('NEVER reuse an existing queued/`F_0` ID');
-    expect(sweep2['Re-Audit Causal Scope']).toContain('Original F_0 defect: fn_a export missing');
-
-    // Sweep 2 with zero unresolved queued findings omits the queued-finding verification rule
-    const sweep2Empty = buildStage5AuditShardPromptSections({
-      shard: apiShard!,
-      treeOid,
-      sweepNumber: 2,
-      freezeAfterSweeps: 2,
-      operatorOraclePassed: false,
-      unresolvedFrozenFindings: [],
-      changedFiles: new Set(['crates/api/src/ext.rs']),
-    });
-    expect(sweep2Empty['Re-Audit Causal Scope']).not.toContain('verify ONLY the specific defect originally stated');
-
-    // Sweep 3 with only active regressions (no unresolved F_0) still emits the queued-finding verification rule
-    const sweep3ActiveRegOnly = buildStage5AuditShardPromptSections({
-      shard: apiShard!,
-      treeOid,
-      sweepNumber: 3,
-      freezeAfterSweeps: 2,
-      operatorOraclePassed: false,
-      unresolvedFrozenFindings: [],
-      unresolvedActiveRegressions: [activeReg],
-      changedFiles: new Set(['crates/api/src/ext.rs']),
-    });
-    expect(sweep3ActiveRegOnly['Re-Audit Causal Scope']).toContain('verify ONLY the specific defect originally stated');
-
-    // Sweep 3 (strict-frozen with budget exhausted): regression-only rule + active regressions + budget-exhausted notice
-    const sweep3 = buildStage5AuditShardPromptSections({
-      shard: apiShard!,
-      treeOid,
-      sweepNumber: 3,
-      freezeAfterSweeps: 2,
-      operatorOraclePassed: false,
-      unresolvedFrozenFindings: [f0Finding],
-      unresolvedActiveRegressions: [activeReg],
-      strictFrozenRegressionBudgetRemaining: 0,
-      changedFiles: new Set(['crates/api/src/ext.rs']),
-    });
-    expect(sweep3['Re-Audit Causal Scope']).toContain('directly BROKE existing behavior');
-    expect(sweep3['Re-Audit Causal Scope']).toContain('NEVER report pre-existing unimplemented features or edge cases');
-    expect(sweep3['Re-Audit Causal Scope']).toContain('NEVER reuse an existing queued/`F_0` ID');
-    expect(sweep3['Re-Audit Causal Scope']).toContain('Unresolved diff-proven regressions still pending fix:');
-    expect(sweep3['Re-Audit Causal Scope']).toContain('Regression in wire_fn_a null check');
-    expect(sweep3['Re-Audit Causal Scope']).toContain('Strict-frozen new-regression budget for this shard is exhausted');
-  });
-
-  it('drops umbrella-drifted F_0 IDs jumping files without diff proof, enforces strict diff-hunk proof, and prioritizes critical regressions within budget', () => {
-    const patch = [
-      'diff --git a/crates/api/src/ext.rs b/crates/api/src/ext.rs',
-      '--- a/crates/api/src/ext.rs',
-      '+++ b/crates/api/src/ext.rs',
-      '@@ -20,4 +20,5 @@ pub fn export_alpha()',
-      ' pub fn export_alpha() -> i32 {',
-      '-  0',
-      '+  1',
-      ' }',
-    ].join('\n');
-    const diffInfo = extractChangedDiffInfo(patch);
-    const changedFiles = new Set(['crates/api/src/ext.rs']);
-
-    const f0SameFile: GateFinding = {
-      id: 'f0-alpha',
-      severity: 'major',
-      category: 'missing-export',
-      filePath: 'crates/api/src/ext.rs',
-      line: 20,
-      message: 'Original: export_alpha missing',
-    };
-    const f0Drifted: GateFinding = {
-      id: 'f0-umbrella',
-      severity: 'major',
-      category: 'missing-export',
-      filePath: 'crates/api/src/ext.rs',
-      line: 50,
-      message: 'Original: fn_a and fn_b missing',
-    };
-    const f0DiffProvenJump: GateFinding = {
-      id: 'f0-jump-proven',
-      severity: 'major',
-      category: 'parity',
-      filePath: 'crates/api/src/old.rs',
-      line: 10,
-      message: 'Original in old.rs',
-    };
-    const frozenQueue = new Map<string, GateFinding>([
-      [f0SameFile.id, f0SameFile],
-      [f0Drifted.id, f0Drifted],
-      [f0DiffProvenJump.id, f0DiffProvenJump],
-    ]);
-
-    const res = applyStage5ShardCausalFilter({
-      sweepNumber: 2,
-      freezeAfterSweeps: 1,
-      frozenQueue,
-      strictFrozenRegressionBudgetRemaining: 1,
-      changedFiles,
-      changedDiffInfo: diffInfo,
-      findings: [
-        // Normalized same file (`./` prefix) -> retained
-        { ...f0SameFile, filePath: './crates/api/src/ext.rs', message: 'Still missing export_alpha' },
-        // Jumped to different file without diff proof -> dropped as umbrella drift!
-        {
-          id: 'f0-umbrella',
-          severity: 'major',
-          category: 'missing-export',
-          filePath: 'crates/api/src/legacy.rs',
-          message: 'Previous examples fixed, but deprecated_fn_x in legacy.rs remains',
-        },
-        // Jumped file WITH valid strict diff-proven causedByChange -> retained
-        {
-          id: 'f0-jump-proven',
-          severity: 'major',
-          category: 'parity',
-          filePath: 'crates/api/src/ext.rs',
-          line: 22,
-          causedByChange: 'crates/api/src/ext.rs::export_alpha',
-          message: 'Broken by export_alpha edit',
-        },
-        // Unverified symbol qualifier on modified file with omitted line -> dropped by strict diff-hunk proof!
-        {
-          id: 'fake-causal-no-line',
-          severity: 'major',
-          category: 'parity',
-          filePath: 'crates/api/src/ext.rs',
-          causedByChange: 'crates/api/src/ext.rs::untouched_distant_fn',
-          message: 'Pre-existing edge case 800 lines away',
-        },
-        // Two genuine diff-proven regressions competing for 1 budget slot -> critical wins, major dropped!
-        {
-          id: 'reg-major-1',
-          severity: 'major',
-          category: 'parity',
-          filePath: 'crates/api/src/ext.rs',
-          line: 21,
-          causedByChange: 'crates/api/src/ext.rs::export_alpha',
-          message: 'Major regression in export_alpha',
-        },
-        {
-          id: 'reg-critical-1',
-          severity: 'critical',
-          category: 'correctness',
-          filePath: 'crates/api/src/ext.rs',
-          line: 22,
-          causedByChange: 'crates/api/src/ext.rs::export_alpha',
-          message: 'Critical regression in export_alpha',
-        },
-      ],
-    });
-
-    expect(res.phase).toBe('strict-frozen');
-    expect(res.retainedFindings.map((f) => f.id)).toEqual(['f0-alpha', 'f0-jump-proven', 'reg-critical-1']);
-    expect(res.droppedUmbrellaDriftFindings.map((f) => f.id)).toEqual(['f0-umbrella']);
-    expect(res.droppedBudgetExceededFindings.map((f) => f.id)).toEqual(['reg-major-1']);
-    expect(res.droppedFindings.map((f) => f.id)).toEqual(['f0-umbrella', 'fake-causal-no-line', 'reg-major-1']);
-    expect(res.addedToFrozenQueue).toEqual([]);
-    expect(res.addedToActiveRegressions.map((f) => f.id)).toEqual(['reg-critical-1']);
-    expect(res.relocatedQueuePaths.get('f0-jump-proven')).toBe('crates/api/src/ext.rs');
-    expect(res.relocatedQueuePaths.size).toBe(1);
-  });
-
-  it('preserves immutable original F_0 text across sweeps and logs + drops umbrella-drifted F_0 IDs in strict-frozen', async () => {
-    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
-    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
-    const prompts: string[] = [];
-    const infoLogs: string[] = [];
-    let call = 0;
-
-    const ctx = makeDirectAuditContext({
-      spec,
-      onLogInfo: (msg) => infoLogs.push(msg),
-      diffTrees: async () => [{ path: 'crates/api/src/ext.rs' }],
-      onLaunch: async (req) => {
-        prompts.push(req.prompt);
-        call += 1;
-        if (call === 1) {
-          // Sweep 1 (discovery): establish original F_0 entry
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 1',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['fn_a'] },
-              findings: [
-                {
-                  id: 'missing-export:api:public',
-                  severity: 'major',
-                  category: 'missing-export',
-                  filePath: 'crates/api/src/ext.rs',
-                  line: 15,
-                  message: 'ORIGINAL_F0: missing fn_a and fn_b',
-                },
-              ],
-            },
-          };
-        }
-        if (call === 2) {
-          // Sweep 2 (strict-frozen): auditor re-emits same file with MUTATED wording -> F_0 text must stay immutable!
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 2 mutated wording',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['fn_a'] },
-              findings: [
-                {
-                  id: 'missing-export:api:public',
-                  severity: 'major',
-                  category: 'missing-export',
-                  filePath: 'crates/api/src/ext.rs',
-                  line: 99,
-                  message: 'MUTATED_SWEEP2: fn_a/fn_b fixed, now check niche_fn_y',
-                },
-              ],
-            },
-          };
-        }
-        // Sweep 3 (strict-frozen): auditor drifts F_0 ID to a different file without diff proof -> dropped & shard passes!
-        return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: 'sweep 3 umbrella drift',
-            passed: false,
-            coverage: { checkedFiles: ['crates/api/src/other.rs'], checkedSymbols: ['niche_fn_y'] },
-            findings: [
-              {
-                id: 'missing-export:api:public',
-                severity: 'major',
-                category: 'missing-export',
-                filePath: 'crates/api/src/other.rs',
-                line: 40,
-                message: 'DRIFTED_SWEEP3: niche_fn_y in other.rs',
-              },
-            ],
-          },
-        };
-      },
-    });
-
-    const r1 = await runShardedCrossUnitAudit({
-      ctx,
-      commitOid: 'c'.repeat(40),
-      treeOid: '1'.repeat(40),
-      scopeLabel: 'verified',
-      auditState,
-      operatorOraclePassed: false,
-      attempt: 1,
-    });
-    expect(r1.passed).toBe(false);
-
-    const r2 = await runShardedCrossUnitAudit({
-      ctx,
-      commitOid: 'c'.repeat(40),
-      treeOid: '2'.repeat(40),
-      scopeLabel: 'verified',
-      auditState,
-      operatorOraclePassed: false,
-      attempt: 2,
-    });
-    expect(r2.passed).toBe(false);
-    // Stored F_0 entry kept its original immutable message/line
-    const st = auditState.shardStates.get('workspace')!;
-    expect(st.frozenQueue.get('missing-export:api:public')?.message).toBe('ORIGINAL_F0: missing fn_a and fn_b');
-    expect(st.frozenQueue.get('missing-export:api:public')?.line).toBe(15);
-
-    const r3 = await runShardedCrossUnitAudit({
-      ctx,
-      commitOid: 'c'.repeat(40),
-      treeOid: '3'.repeat(40),
-      scopeLabel: 'verified',
-      auditState,
-      operatorOraclePassed: false,
-      attempt: 3,
-    });
-    // Sweep 3 prompt MUST still show the original immutable F_0 text, never the mutated Sweep 2 wording!
-    expect(prompts[2]).toContain('ORIGINAL_F0: missing fn_a and fn_b');
-    expect(prompts[2]).not.toContain('MUTATED_SWEEP2');
-    // Umbrella-drifted finding was mechanically dropped, logged at INFO, pruned from F_0, and shard converged to pass!
-    expect(r3.passed).toBe(true);
-    expect(r3.evidence?.['droppedUmbrellaDriftCount']).toBe(1);
-    expect(st.frozenQueue.size).toBe(0);
-    expect(
-      infoLogs.some(
-        (m) =>
-          m.includes('umbrella-drifted queued finding(s)')
-          && m.includes('missing-export:api:public')
-          && m.includes('crates/api/src/ext.rs -> crates/api/src/other.rs'),
-      ),
-    ).toBe(true);
-  });
-
-  it('retains genuine strict-frozen regressions across rounds that edit unrelated files without expanding F_0, until verified fixed', async () => {
-    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
-    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
-    const prompts: string[] = [];
-    let round = 0;
-
-    const extPatch = [
-      'diff --git a/crates/api/src/ext.rs b/crates/api/src/ext.rs',
-      '--- a/crates/api/src/ext.rs',
-      '+++ b/crates/api/src/ext.rs',
-      '@@ -10,3 +10,4 @@ pub fn fix_f0()',
-      '-  0',
-      '+  1',
-    ].join('\n');
-    const unrelatedPatch = [
-      'diff --git a/crates/api/src/unrelated.rs b/crates/api/src/unrelated.rs',
-      '--- a/crates/api/src/unrelated.rs',
-      '+++ b/crates/api/src/unrelated.rs',
-      '@@ -1,2 +1,3 @@ pub fn touch_other()',
-      '+  let _ = 1;',
-    ].join('\n');
-
-    const ctx = makeDirectAuditContext({
-      spec,
-      diffTrees: async (_from, to) =>
-        to.startsWith('2') ? [{ path: 'crates/api/src/ext.rs' }] : [{ path: 'crates/api/src/unrelated.rs' }],
-      diffTreesPatch: async (_from, to) => (to.startsWith('2') ? extPatch : unrelatedPatch),
-      onLaunch: async (req) => {
-        prompts.push(req.prompt);
-        round += 1;
-        if (round === 1) {
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 1',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['fix_f0'] },
-              findings: [
-                { id: 'f0-init', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 10, message: 'Initial F_0 bug' },
-              ],
-            },
-          };
-        }
-        if (round === 2) {
-          // Strict-frozen: f0-init fixed, but resolver diff introduced real regression R1
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 2 real regression',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['fix_f0'] },
-              findings: [
-                {
-                  id: 'reg-r1',
-                  severity: 'critical',
-                  category: 'correctness',
-                  filePath: 'crates/api/src/ext.rs',
-                  line: 11,
-                  causedByChange: 'crates/api/src/ext.rs::fix_f0',
-                  message: 'Real regression R1 introduced by fix_f0',
-                },
-              ],
-            },
-          };
-        }
-        if (round === 3) {
-          // Next round edited unrelated.rs (did NOT fix R1). Auditor re-reports R1 with no diff on ext.rs -> MUST remain active!
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 3 R1 still unresolved',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['fix_f0'] },
-              findings: [
-                {
-                  id: 'reg-r1',
-                  severity: 'critical',
-                  category: 'correctness',
-                  filePath: 'crates/api/src/ext.rs',
-                  line: 11,
-                  message: 'R1 still broken',
-                },
-              ],
-            },
-          };
-        }
-        // Round 4: R1 fixed -> shard passes cleanly!
-        return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: 'sweep 4 clean',
-            passed: true,
-            coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['fix_f0'] },
-            findings: [],
-          },
-        };
-      },
-    });
-
-    const st = auditState.shardStates.get('workspace')!;
-    await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '1'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 1 });
-    expect(st.frozenQueue.size).toBe(1);
-
-    const r2 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '2'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 2 });
-    expect(r2.passed).toBe(false);
-    expect(r2.findings.map((f) => f.id)).toEqual(['reg-r1']);
-    // F_0 did NOT expand — f0-init was resolved and reg-r1 lives in activeRegressions!
-    expect(st.frozenQueue.size).toBe(0);
-    expect(st.activeRegressions.has('reg-r1')).toBe(true);
-    expect(st.strictFrozenRegressionsAdded).toBe(1);
-
-    const r3 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '3'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 3 });
-    expect(prompts[2]).toContain('Unresolved diff-proven regressions still pending fix:');
-    expect(prompts[2]).toContain('Real regression R1 introduced by fix_f0');
-    expect(r3.passed).toBe(false);
-    expect(r3.findings.map((f) => f.id)).toEqual(['reg-r1']);
-    expect(st.activeRegressions.has('reg-r1')).toBe(true);
-    // Re-reporting an already-active regression does NOT double-count budget
-    expect(st.strictFrozenRegressionsAdded).toBe(1);
-
-    const r4 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '4'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 4 });
-    expect(r4.passed).toBe(true);
-    expect(st.frozenQueue.size).toBe(0);
-    expect(st.activeRegressions.size).toBe(0);
-  });
-
-  it('bounds strict-frozen new-regression admissions per shard so repeated edge-case spawning converges finitely to passed: true', async () => {
-    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
-    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
-    const prompts: string[] = [];
-    const infoLogs: string[] = [];
-    const expectedBudget = resolveStrictFrozenRegressionBudget(1);
-    expect(expectedBudget).toBe(4);
-
-    let sweep = 0;
-    const patch = [
-      'diff --git a/crates/api/src/ext.rs b/crates/api/src/ext.rs',
-      '--- a/crates/api/src/ext.rs',
-      '+++ b/crates/api/src/ext.rs',
-      '@@ -10,3 +10,4 @@ pub fn handler()',
-      '-  old()',
-      '+  new()',
-    ].join('\n');
-
-    const ctx = makeDirectAuditContext({
-      spec,
-      onLogInfo: (msg) => infoLogs.push(msg),
-      diffTrees: async () => [{ path: 'crates/api/src/ext.rs' }],
-      diffTreesPatch: async () => patch,
-      onLaunch: async (req) => {
-        prompts.push(req.prompt);
-        sweep += 1;
-        if (sweep === 1) {
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 1',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['handler'] },
-              findings: [
-                { id: 'f0-1', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 10, message: 'Initial F_0' },
-              ],
-            },
-          };
-        }
-        // Every strict-frozen sweep resolves the previous finding and spawns 2 new diff-proven edge-case findings!
-        const firstIdx = (sweep - 2) * 2 + 1;
-        return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: `sweep ${sweep} spawns new edge cases`,
-            passed: false,
-            coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['handler'] },
-            findings: [
-              {
-                id: `spawn-${firstIdx}`,
-                severity: 'major',
-                category: 'parity',
-                filePath: 'crates/api/src/ext.rs',
-                line: 11,
-                causedByChange: 'crates/api/src/ext.rs::handler',
-                message: `Spawned edge case ${firstIdx}`,
-              },
-              {
-                id: `spawn-${firstIdx + 1}`,
-                severity: 'major',
-                category: 'parity',
-                filePath: 'crates/api/src/ext.rs',
-                line: 12,
-                causedByChange: 'crates/api/src/ext.rs::handler',
-                message: `Spawned edge case ${firstIdx + 1}`,
-              },
-            ],
-          },
-        };
-      },
-    });
-
-    const st = auditState.shardStates.get('workspace')!;
-    // Sweep 1: establishes F_0 = {f0-1}
-    const r1 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '1'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 1 });
-    expect(r1.passed).toBe(false);
-    expect(st.frozenQueue.size).toBe(1);
-
-    // Sweep 2 (strict-frozen): f0-1 fixed, admits spawn-1 & spawn-2 (budget 2/4), F_0 = 0
-    const r2 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '2'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 2 });
-    expect(r2.passed).toBe(false);
-    expect(r2.findings.map((f) => f.id)).toEqual(['spawn-1', 'spawn-2']);
-    expect(st.frozenQueue.size).toBe(0);
-    expect(st.strictFrozenRegressionsAdded).toBe(2);
-
-    // Sweep 3 (strict-frozen): spawn-1/2 fixed, admits spawn-3 & spawn-4 (budget 4/4 exhausted!)
-    const r3 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '3'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 3 });
-    expect(r3.passed).toBe(false);
-    expect(r3.findings.map((f) => f.id)).toEqual(['spawn-3', 'spawn-4']);
-    expect(st.frozenQueue.size).toBe(0);
-    expect(st.strictFrozenRegressionsAdded).toBe(4);
-
-    // Sweep 4 (strict-frozen): spawn-3/4 fixed, auditor tries to spawn-5 & spawn-6 -> BOTH dropped by budget -> converges to passed: true!
-    const r4 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '4'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 4 });
-    expect(prompts[3]).toContain('Strict-frozen new-regression budget for this shard is exhausted');
-    expect(r4.passed).toBe(true);
-    expect(r4.findings).toEqual([]);
-    expect(r4.evidence?.['droppedBudgetExceededCount']).toBe(2);
-    expect(st.frozenQueue.size).toBe(0);
-    expect(st.activeRegressions.size).toBe(0);
-    expect(st.strictFrozenRegressionsAdded).toBe(4);
-    expect(infoLogs.some((m) => m.includes('strict-frozen regression budget (4/4)'))).toBe(true);
-  });
-
-  it('tracks diff-proven relocated filePath (a.rs -> b.rs) while keeping message immutable so a subsequent unrelated c.rs edit does not falsely drop it as umbrella drift', async () => {
-    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
-    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
-    const prompts: string[] = [];
-    let round = 0;
-
-    const patchB = [
-      'diff --git a/crates/api/src/b.rs b/crates/api/src/b.rs',
-      '--- a/crates/api/src/b.rs',
-      '+++ b/crates/api/src/b.rs',
-      '@@ -10,3 +10,4 @@ pub fn moved_fn()',
-      '-  0',
-      '+  1',
-    ].join('\n');
-    const patchC = [
-      'diff --git a/crates/api/src/c.rs b/crates/api/src/c.rs',
-      '--- a/crates/api/src/c.rs',
-      '+++ b/crates/api/src/c.rs',
-      '@@ -1,2 +1,3 @@ pub fn unrelated_fn()',
-      '+  let _ = 1;',
-    ].join('\n');
-
-    const ctx = makeDirectAuditContext({
-      spec,
-      diffTrees: async (_from, to) =>
-        to.startsWith('2') ? [{ path: 'crates/api/src/b.rs' }] : [{ path: 'crates/api/src/c.rs' }],
-      diffTreesPatch: async (_from, to) => (to.startsWith('2') ? patchB : patchC),
-      onLaunch: async (req) => {
-        prompts.push(req.prompt);
-        round += 1;
-        if (round === 1) {
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 1',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/a.rs'], checkedSymbols: ['moved_fn'] },
-              findings: [
-                {
-                  id: 'f0-reloc',
-                  severity: 'major',
-                  category: 'parity',
-                  filePath: 'crates/api/src/a.rs',
-                  line: 10,
-                  message: 'ORIGINAL_RELOC_F0: moved_fn returns wrong code',
-                },
-              ],
-            },
-          };
-        }
-        if (round === 2) {
-          // Strict-frozen: resolver moved code from a.rs -> b.rs with strict diff-hunk proof.
-          // Auditor also mutates wording; filePath MUST update to b.rs while message stays immutable!
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 2 relocated',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/b.rs'], checkedSymbols: ['moved_fn'] },
-              findings: [
-                {
-                  id: 'f0-reloc',
-                  severity: 'major',
-                  category: 'parity',
-                  filePath: 'crates/api/src/b.rs',
-                  line: 11,
-                  causedByChange: 'crates/api/src/b.rs::moved_fn',
-                  message: 'MUTATED_RELOC_MSG: moved_fn in b.rs still wrong',
-                },
-                {
-                  id: 'reg-reloc',
-                  severity: 'critical',
-                  category: 'correctness',
-                  filePath: 'crates/api/src/b.rs',
-                  line: 12,
-                  causedByChange: 'crates/api/src/b.rs::moved_fn',
-                  message: 'MUTATED_REG_MSG: reg_reloc in b.rs',
-                },
-              ],
-            },
-          };
-        }
-        // Round 3: unrelated c.rs edit; auditor re-reports both at b.rs with NO diff on b.rs -> MUST be retained!
-        return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: 'sweep 3 still at b.rs',
-            passed: false,
-            coverage: { checkedFiles: ['crates/api/src/b.rs'], checkedSymbols: ['moved_fn'] },
-            findings: [
-              {
-                id: 'f0-reloc',
-                severity: 'major',
-                category: 'parity',
-                filePath: 'crates/api/src/b.rs',
-                line: 11,
-                message: 'Still failing in b.rs',
-              },
-              {
-                id: 'reg-reloc',
-                severity: 'critical',
-                category: 'correctness',
-                filePath: 'crates/api/src/b.rs',
-                line: 12,
-                message: 'Reg still failing in b.rs',
-              },
-            ],
-          },
-        };
-      },
-    });
-
-    const st = auditState.shardStates.get('workspace')!;
-    await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '1'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 1 });
-    // Seed an existing active regression at a.rs to verify both F_0 and activeRegressions relocate cleanly.
-    st.activeRegressions.set('reg-reloc', {
-      id: 'reg-reloc',
-      severity: 'critical',
-      category: 'correctness',
-      filePath: 'crates/api/src/a.rs',
-      line: 12,
-      message: 'ORIGINAL_RELOC_REG: reg_reloc original message',
-    });
-    expect(st.frozenQueue.get('f0-reloc')?.filePath).toBe('crates/api/src/a.rs');
-
-    const r2 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '2'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 2 });
-    expect(r2.passed).toBe(false);
-    expect(r2.findings.map((f) => f.id)).toEqual(['f0-reloc', 'reg-reloc']);
-    expect(r2.evidence?.['droppedUmbrellaDriftCount']).toBeUndefined();
-    expect(st.frozenQueue.get('f0-reloc')?.filePath).toBe('crates/api/src/b.rs');
-    expect(st.frozenQueue.get('f0-reloc')?.message).toBe('ORIGINAL_RELOC_F0: moved_fn returns wrong code');
-    expect(st.activeRegressions.get('reg-reloc')?.filePath).toBe('crates/api/src/b.rs');
-    expect(st.activeRegressions.get('reg-reloc')?.message).toBe('ORIGINAL_RELOC_REG: reg_reloc original message');
-
-    const r3 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '3'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 3 });
-    expect(r3.passed).toBe(false);
-    expect(r3.findings.map((f) => f.id)).toEqual(['f0-reloc', 'reg-reloc']);
-    expect(r3.evidence?.['droppedUmbrellaDriftCount']).toBeUndefined();
-    expect(prompts[2]).toContain('ORIGINAL_RELOC_F0: moved_fn returns wrong code');
-    expect(prompts[2]).toContain('ORIGINAL_RELOC_REG: reg_reloc original message');
-    expect(prompts[2]).toContain('crates/api/src/b.rs');
-    expect(prompts[2]).not.toContain('MUTATED_RELOC_MSG');
-    expect(prompts[2]).not.toContain('MUTATED_REG_MSG');
-  });
-
-  it('snapshots strictFrozenBaselineSize above floor of 4 (F_0.size = 6 shrinking to 1) so budget remains 6 on subsequent sweeps', async () => {
-    const spec = makeMinimalSpec({ auditFreezeAfterSweeps: 1 });
-    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
-    const infoLogs: string[] = [];
-    let sweep = 0;
-
-    const patch = [
-      'diff --git a/crates/api/src/ext.rs b/crates/api/src/ext.rs',
-      '--- a/crates/api/src/ext.rs',
-      '+++ b/crates/api/src/ext.rs',
-      '@@ -10,3 +10,4 @@ pub fn handler()',
-      '-  old()',
-      '+  new()',
-    ].join('\n');
-
-    const ctx = makeDirectAuditContext({
-      spec,
-      onLogInfo: (msg) => infoLogs.push(msg),
-      diffTrees: async () => [{ path: 'crates/api/src/ext.rs' }],
-      diffTreesPatch: async () => patch,
-      onLaunch: async () => {
-        sweep += 1;
-        if (sweep === 1) {
-          // Discovery sweep establishes F_0 with 6 blocking findings (above the floor of 4).
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 1 six F_0 findings',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['handler'] },
-              findings: Array.from({ length: 6 }, (_, i) => ({
-                id: `f0-${i + 1}`,
-                severity: 'major',
-                category: 'parity',
-                filePath: 'crates/api/src/ext.rs',
-                line: 10 + i,
-                message: `Initial F_0 #${i + 1}`,
-              })),
-            },
-          };
-        }
-        if (sweep === 2) {
-          // First strict-frozen sweep: 5 of 6 F_0 findings fixed (F_0 shrinks 6 -> 1), plus 2 new regressions admitted (2/6).
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 2 shrinks F_0 to 1',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['handler'] },
-              findings: [
-                { id: 'f0-1', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 10, message: 'Initial F_0 #1' },
-                { id: 'reg-1', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 11, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 1' },
-                { id: 'reg-2', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 12, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 2' },
-              ],
-            },
-          };
-        }
-        if (sweep === 3) {
-          // Second strict-frozen sweep: admits 3 more regressions (total 5/6 — would have been capped at 4 if budget had shrunk!).
-          return {
-            ok: true,
-            output: {
-              status: 'completed',
-              summary: 'sweep 3 admits 3 more regressions',
-              passed: false,
-              coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['handler'] },
-              findings: [
-                { id: 'reg-3', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 11, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 3' },
-                { id: 'reg-4', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 11, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 4' },
-                { id: 'reg-5', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 12, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 5' },
-              ],
-            },
-          };
-        }
-        // Third strict-frozen sweep: 2 more proposed -> admits reg-6 (6/6) and drops reg-7!
-        return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: 'sweep 4 hits budget 6/6',
-            passed: false,
-            coverage: { checkedFiles: ['crates/api/src/ext.rs'], checkedSymbols: ['handler'] },
-            findings: [
-              { id: 'reg-6', severity: 'critical', category: 'correctness', filePath: 'crates/api/src/ext.rs', line: 11, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 6' },
-              { id: 'reg-7', severity: 'major', category: 'parity', filePath: 'crates/api/src/ext.rs', line: 12, causedByChange: 'crates/api/src/ext.rs::handler', message: 'Reg 7' },
-            ],
-          },
-        };
-      },
-    });
-
-    const st = auditState.shardStates.get('workspace')!;
-    await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '1'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 1 });
-    expect(st.frozenQueue.size).toBe(6);
-    expect(st.strictFrozenBaselineSize).toBeUndefined();
-
-    const r2 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '2'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 2 });
-    expect(r2.passed).toBe(false);
-    expect(st.strictFrozenBaselineSize).toBe(6);
-    expect(st.frozenQueue.size).toBe(1);
-    expect(st.strictFrozenRegressionsAdded).toBe(2);
-
-    const r3 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '3'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 3 });
-    expect(r3.passed).toBe(false);
-    expect(r3.findings.map((f) => f.id)).toEqual(['reg-3', 'reg-4', 'reg-5']);
-    expect(r3.evidence?.['droppedBudgetExceededCount']).toBeUndefined();
-    expect(st.strictFrozenBaselineSize).toBe(6);
-    expect(st.strictFrozenRegressionsAdded).toBe(5);
-
-    const r4 = await runShardedCrossUnitAudit({ ctx, commitOid: 'c'.repeat(40), treeOid: '4'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: false, attempt: 4 });
-    expect(r4.passed).toBe(false);
-    expect(r4.findings.map((f) => f.id)).toEqual(['reg-6']);
-    expect(r4.evidence?.['droppedBudgetExceededCount']).toBe(1);
-    expect(st.strictFrozenRegressionsAdded).toBe(6);
-    expect(infoLogs.some((m) => m.includes('strict-frozen regression budget (6/6)'))).toBe(true);
-  });
 });

@@ -10,7 +10,6 @@ import { extractCadreJsonWithError } from '@cadre-dev/framework/runtime';
 import {
   CompilationUnitSpecSchema,
   DeclarativeWiringDeltaSchema,
-  DisputedFindingSchema,
   GateFindingSchema,
   type AgentRole,
 } from '../spec/contracts.js';
@@ -69,83 +68,6 @@ export const ArchitectOutputSchema = z.object({
 
 export type ArchitectOutput = z.infer<typeof ArchitectOutputSchema>;
 
-export const RemediationDuplicateSchema = z.object({
-  duplicateId: z.string().min(1),
-  canonicalId: z.string().min(1),
-  reason: z.string().min(1),
-}).strict();
-
-export type RemediationDuplicate = z.infer<typeof RemediationDuplicateSchema>;
-
-export const RemediationPlanPackageSchema = z.object({
-  id: z.string().min(1),
-  title: z.string().min(1),
-  findingIds: z.array(z.string().min(1)).min(1),
-  targetUnits: z.array(z.string().min(1)),
-  affectedPaths: z.array(z.string().min(1)),
-  dependsOn: z.array(z.string().min(1)),
-  designBrief: z.string().min(1),
-  antiPatterns: z.array(z.string().min(1)),
-  verificationHint: z.string(),
-}).strict();
-
-export type RemediationPlanPackage = z.infer<typeof RemediationPlanPackageSchema>;
-
-export const RemediationPlanSchema = z.object({
-  status: z.enum(['completed', 'ok', 'needs-review', 'failed']),
-  summary: z.string().min(1),
-  outputFiles: z.array(z.string().min(1)).max(0).default([]),
-  notes: z.string().optional(),
-  duplicates: z.array(RemediationDuplicateSchema).default([]),
-  packages: z.array(RemediationPlanPackageSchema).default([]),
-  disputedFindings: z.array(DisputedFindingSchema).default([]),
-}).strict().superRefine((data, ctx) => {
-  if (data.packages.length === 0 && data.disputedFindings.length === 0) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['packages'],
-      message: 'Remediation plan must contain at least one work package or one disputed finding',
-    });
-  }
-});
-
-export type RemediationPlan = z.infer<typeof RemediationPlanSchema>;
-
-export const Stage5DisputeVerdictSchema = z.object({
-  findingId: z.string().min(1),
-  decision: z.enum(['dismissed', 'upheld']),
-  rationale: z.string().min(1),
-}).strict();
-
-export type Stage5DisputeVerdict = z.infer<typeof Stage5DisputeVerdictSchema>;
-
-export const Stage5DisputeAdjudicationSchema = z.object({
-  status: z.enum(['completed', 'ok', 'needs-review', 'failed']),
-  summary: z.string().min(1),
-  outputFiles: z.array(z.string().min(1)).max(0).default([]),
-  notes: z.string().optional(),
-  coverage: z.object({
-    checkedFiles: z.array(z.string().min(1)),
-    checkedSymbols: z.array(z.string().min(1)),
-  }).strict(),
-  verdicts: z.array(Stage5DisputeVerdictSchema).min(1),
-}).strict().superRefine((data, ctx) => {
-  if (data.coverage.checkedFiles.length === 0 && data.coverage.checkedSymbols.length === 0) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['coverage'],
-      message: 'Dispute adjudication requires non-empty coverage (checkedFiles or checkedSymbols)',
-    });
-  }
-});
-
-export type Stage5DisputeAdjudication = z.infer<typeof Stage5DisputeAdjudicationSchema>;
-
-export interface OutputSchemaOverride<TOutput = unknown> {
-  readonly key: string;
-  readonly schema: z.ZodType<TOutput>;
-}
-
 export const ApiChangeRequestSchema = z.object({
   targetUnit: z.string().min(1),
   kind: z.enum(['additive', 'breaking']),
@@ -174,12 +96,21 @@ export const AuditorCoverageSchema = z.object({
 
 export type AuditorCoverage = z.infer<typeof AuditorCoverageSchema>;
 
+export const AuditorFindingVerdictSchema = z.object({
+  findingId: z.string().min(1),
+  status: z.enum(['confirmed-fixed', 'incomplete', 'invalid']),
+  evidence: z.string().min(1),
+}).strict();
+
+export type AuditorFindingVerdict = z.infer<typeof AuditorFindingVerdictSchema>;
+
 const AuditorBaseObjectSchema = z.object({
   ...BaseRoleOutputFields,
   outputFiles: z.array(z.string().min(1)).max(0).default([]),
   passed: z.boolean(),
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
+  verdicts: z.array(AuditorFindingVerdictSchema).optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
@@ -204,6 +135,29 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
       path: ['passed'],
       message: 'Auditor cannot pass when critical or major findings are present',
     });
+  }
+  if (
+    data.passed
+    && data.verdicts?.some((v) => v.status === 'incomplete')
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['passed'],
+      message: 'Auditor cannot pass when any verdict has status "incomplete"',
+    });
+  }
+  for (let i = 0; i < data.findings.length; i++) {
+    const finding = data.findings[i]!;
+    if (
+      (finding.severity === 'critical' || finding.severity === 'major')
+      && (!finding.repairPaths || finding.repairPaths.length === 0)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['findings', i, 'repairPaths'],
+        message: `Auditor ${finding.severity} finding "${finding.id}" must include a non-empty repairPaths array pointing to the root-cause file(s) requiring edits`,
+      });
+    }
   }
 });
 
@@ -231,7 +185,6 @@ export const ResolverOutputSchema = z.object({
   resolvedFindingIds: z.array(z.string().min(1)).default([]),
   unresolvedFindingIds: z.array(z.string().min(1)).default([]),
   blockedFindings: z.array(ResolverBlockedFindingSchema).default([]),
-  disputedFindings: z.array(DisputedFindingSchema).default([]),
   modifiedFiles: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
@@ -318,24 +271,6 @@ function canonicalizeJson(value: unknown): unknown {
 }
 
 const schemaSummaryCache = new Map<AgentRole, string>();
-const customSchemaSummaryCache = new WeakMap<z.ZodType, string>();
-
-function formatRenderedSchemaSummary(schema: z.ZodType): string {
-  const rawJsonSchema = z.toJSONSchema(schema, {
-    io: 'input',
-    unrepresentable: 'any',
-  });
-  const canonical = canonicalizeJson(rawJsonSchema);
-  return [
-    '## Output Schema (Required)',
-    '',
-    'End your final response with a single fenced `aamf-json` block matching this JSON Schema:',
-    '',
-    '```json',
-    JSON.stringify(canonical),
-    '```',
-  ].join('\n');
-}
 
 /**
  * Render a deterministic JSON Schema summary for `role` to be injected into
@@ -347,23 +282,21 @@ export function renderSchemaSummary(role: AgentRole): string {
     return cached;
   }
 
-  const rendered = formatRenderedSchemaSummary(ROLE_OUTPUT_SCHEMAS[role]);
+  const rawJsonSchema = z.toJSONSchema(ROLE_OUTPUT_SCHEMAS[role], {
+    io: 'input',
+    unrepresentable: 'any',
+  });
+  const canonical = canonicalizeJson(rawJsonSchema);
+  const rendered = [
+    '## Output Schema (Required)',
+    '',
+    'End your final response with a single fenced `aamf-json` block matching this JSON Schema:',
+    '',
+    '```json',
+    JSON.stringify(canonical),
+    '```',
+  ].join('\n');
   schemaSummaryCache.set(role, rendered);
-  return rendered;
-}
-
-/**
- * Render (and cache by schema identity) a deterministic JSON Schema summary
- * for an explicit override Zod schema (for example Stage 4 architect triage).
- */
-export function renderSchemaSummaryForZod(schema: z.ZodType): string {
-  const cached = customSchemaSummaryCache.get(schema);
-  if (cached !== undefined) {
-    return cached;
-  }
-
-  const rendered = formatRenderedSchemaSummary(schema);
-  customSchemaSummaryCache.set(schema, rendered);
   return rendered;
 }
 
@@ -411,41 +344,9 @@ export function hasCompleteAamfJsonBlock(content: string): boolean {
   return isolateLastCompleteFencedBlock(content, 'aamf-json') !== null;
 }
 
-export type ParseOutputResult<T> =
-  | { readonly ok: true; readonly data: T }
+export type ParseRoleOutputResult<R extends AgentRole> =
+  | { readonly ok: true; readonly data: RoleOutputMap[R] }
   | { readonly ok: false; readonly error: string };
-
-export type ParseRoleOutputResult<R extends AgentRole> = ParseOutputResult<RoleOutputMap[R]>;
-
-/**
- * Extract the final fenced `aamf-json` block from `rawText` and validate it
- * against the explicit `schemaOverride`.
- */
-export function parseOutputWithSchema<T>(
-  role: AgentRole,
-  rawText: string,
-  schemaOverride: z.ZodType<T>,
-): ParseOutputResult<T> {
-  const isolated = isolateLastCompleteFencedBlock(rawText, 'aamf-json');
-  const extracted = extractCadreJsonWithError(isolated ?? rawText, 'aamf-json', { select: 'last' });
-
-  if (extracted.parseError !== null) {
-    if (extracted.parseError === 'No aamf-json block found') {
-      return { ok: false, error: MISSING_BLOCK_ERROR };
-    }
-    return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
-  }
-
-  const validated = schemaOverride.safeParse(extracted.parsed);
-  if (!validated.success) {
-    const issues = validated.error.issues
-      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
-      .join('; ');
-    return { ok: false, error: `schema validation failed for ${role}: ${issues}` };
-  }
-
-  return { ok: true, data: validated.data };
-}
 
 /**
  * Extract the final fenced `aamf-json` block from `rawText` via Cadre's
@@ -456,5 +357,23 @@ export function parseRoleOutput<R extends AgentRole>(
   role: R,
   rawText: string,
 ): ParseRoleOutputResult<R> {
-  return parseOutputWithSchema<RoleOutputMap[R]>(role, rawText, ROLE_OUTPUT_SCHEMAS[role]);
+  const isolated = isolateLastCompleteFencedBlock(rawText, 'aamf-json');
+  const extracted = extractCadreJsonWithError(isolated ?? rawText, 'aamf-json', { select: 'last' });
+
+  if (extracted.parseError !== null) {
+    if (extracted.parseError === 'No aamf-json block found') {
+      return { ok: false, error: MISSING_BLOCK_ERROR };
+    }
+    return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
+  }
+
+  const validated = ROLE_OUTPUT_SCHEMAS[role].safeParse(extracted.parsed);
+  if (!validated.success) {
+    const issues = validated.error.issues
+      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    return { ok: false, error: `schema validation failed for ${role}: ${issues}` };
+  }
+
+  return { ok: true, data: validated.data };
 }

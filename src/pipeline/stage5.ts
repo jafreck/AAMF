@@ -2,77 +2,95 @@
  * Stage 5: Cross-Unit Parity Audit, Certification & Finalization
  * (`safe/verified` → `safe/final`).
  *
- * Hydrates everything durably from SQLite (`safe_points`, `gate_results`,
- * `stage5_remediation_state`, and Stage 4's `handoffFindings` from
- * `stage4_oracle_state`) + Git `integration` tip — never reads `ctx.stage4`.
+ * Hydrates durably from SQLite (`safe_points`, `gate_results`, and Cadre
+ * `flow_snapshots`) + Git `integration` tip — never reads `ctx.stage4`.
  *
- * Implements:
- *   1. Mid-batch resume & crash-safe Oracle Regression Guard with bounded
- *      in-lease parity-preserving repair (`MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS = 2`)
- *      and append-only rollback to `preBatchTree` on unrestorable regression.
- *   2. Sharded cross-unit parity audit + architect-triaged Work Packages +
- *      targeted zero-edit Dispute Adjudication (`stage5-dispute`) with
- *      anti-ping-pong cap (`= 1`) and synthesized passing audit gate evidence.
- *   3. Mandatory cold-cache verification check (`hasColdCertificationOnTree`)
- *      at current `generation`, Obligation Ledger closure, provisional
- *      audit-debt assurance gate, and `safe/verified` recording.
- *   4. Post-`safe/verified` finalization (`e2e-tester` → `doc-writer` →
- *      optional `refactorer` → final audit + cold verification), rolling back
- *      all the way to `verifiedTree` (`safe/verified`) on any failure or
- *      cancellation, followed by `safe/final`, `ReportGenerator`, and
- *      `updateRunStatus(generation, 'completed')`.
+ * Decomposed into real checkpointed Cadre flows with explicit serializable
+ * `Stage5FlowState` stored in Cadre checkpoint metadata:
+ *   - `aamf-migration/stage5/<scope>` (`verified` / `final`):
+ *       1. `stage5-resume-active-batch`
+ *       2. `stage5-discovery-loop-<scope>` (outer bounded discovery, max 2
+ *          passes in `verified`, 1 in `final`):
+ *          - `stage5-discover` (sharded discovery via Cadre `map`)
+ *          - `stage5-burndown-loop-<scope>` (inner fast burn-down):
+ *              - `stage5-remediate` (`$0` connected-component partitioning +
+ *                parallel CoW worktrees + verify-before-promote)
+ *              - `stage5-confirm` (live read-only diff-anchored confirmation
+ *                with per-ID `verdicts` & net burn-down stall tracking)
+ *       3. `stage5-cold-certify` (synthesizes ONE passing aggregated audit
+ *          `GateResult` + atomic cold verification with bounded in-lease repair)
+ *   - `aamf-migration/stage5`:
+ *       1. `stage5-verified-certification` (`safe/verified`)
+ *       2. `stage5-finalization` (`e2e-tester` → `doc-writer` → optional
+ *          `refactorer` → `final` audit, guarded by Cadre `catchError` rollback
+ *          to `safe/verified`)
+ *       3. `stage5-write-reports` (`safe/final` + `ReportGenerator`)
  *
  * @module pipeline/stage5
  */
 
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { countConvergenceRounds } from '../observability/convergence-progress.js';
+import {
+  FlowExecutionError,
+  FlowRunner,
+  catchError,
+  defineFlow,
+  loop,
+  step,
+  type FlowExecutionContext,
+} from '@cadre-dev/framework/flow';
 import { ReportGenerator } from '../observability/report.js';
-import type {
-  DisputedFinding,
-  GateFinding,
-  GateResult,
-  RemediationBatch,
-  RemediationFindingAttempt,
-  Stage5PendingOracleGuard,
-  UnitCertificate,
+import {
+  Stage5FlowStateSchema,
+  type GateFinding,
+  type GateResult,
+  type RemediationBatch,
+  type RemediationFindingAttempt,
+  type Stage5AuditShardSnapshot,
+  type Stage5FlowState,
+  type Stage5InvalidFinding,
+  type Stage5ResolverFeedback,
+  type UnitCertificate,
 } from '../spec/contracts.js';
 import {
   buildDiagnosticPack,
   explainAssuranceLevel,
   findMatchingObligationWaiver,
 } from '../verification/index.js';
+import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import {
-  MAX_FINDING_HISTORY_ENTRIES,
-  buildChangedManifestPolicySteps,
-  buildSourceContextSection,
-  executeRemediationBatch,
-  formatRemediationOracleAttributionSection,
-  runRemediationTriage,
-  snapshotWithManifestAwareLockfiles,
-} from './remediation-batch.js';
-import {
-  areDeterministicGatesPassing,
-  formatFullStage4Diagnostics,
-} from './stage4-waves.js';
-import {
-  computeStage4FailureSignature,
+  countPriorStageRounds,
+  detectOracleStatusFromLedger,
+  flushStageCheckpointMetadata,
   hasColdCertificationOnTree,
+  prepareStageCheckpointForResume,
   recordStageGates,
   resolveConvergenceCacheKey,
   rollbackIntegrationToTree,
+  runCadreFlowUnwrapped,
   runFullVerification,
   runVerificationInLease,
   type FullVerifyOutcome,
-  type Stage4FailureSignature,
-} from './stage4.js';
+} from './convergence-helpers.js';
 import {
+  buildChangedManifestPolicySteps,
+  buildDeterministicRemediationBatch,
+  buildSourceContextSection,
+  executeRemediationBatch,
+  snapshotWithManifestAwareLockfiles,
+} from './remediation-batch.js';
+import { formatFullStage4Diagnostics } from './stage4-waves.js';
+import {
+  collectStage4DiffHotspotFiles,
+  collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
+  didChangesInvalidateShard,
   hydrateStage5AuditState,
   runShardedCrossUnitAudit,
-  runStage5DisputeAdjudication,
+  runStage5DiffConfirmation,
   serializeStage5AuditState,
+  synthesizeStage5PassingAuditGateResult,
   type Stage5CrossUnitAuditState,
 } from './stage5-audit.js';
 import {
@@ -85,63 +103,106 @@ import {
   type Stage5Output,
 } from './types.js';
 
-const MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS = 2;
-const MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS = 2;
-const MAX_STAGE5_SAME_FAILURE_WITH_EDITS = 4;
-const MAX_ORACLE_GUARD_DIAG_CHARS = 16_000;
+export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
+export const STAGE5_STATE_METADATA_KEY = 'stage5State';
+export const MAX_STAGE5_ZERO_BURNDOWN_ROUNDS = 3;
 
-function dedupDisputes(disputes: readonly DisputedFinding[]): DisputedFinding[] {
-  const byId = new Map<string, DisputedFinding>();
-  for (const d of disputes) {
-    if (!byId.has(d.findingId)) byId.set(d.findingId, d);
-  }
-  return [...byId.values()];
+export function stage5ScopeFlowId(scopeLabel: string): string {
+  return `aamf-migration/stage5/${scopeLabel}`;
 }
 
-function collectAuditStateFindings(
-  auditState: Stage5CrossUnitAuditState,
+const MAX_STAGE5_COLD_REPAIR_ATTEMPTS = 2;
+const MAX_STAGE5_REPAIR_DIAG_CHARS = 16_000;
+const STAGE5_ACTION_SPAN_KINDS = new Set(['stage5-resolver', 'stage5-merge-resolve']);
+
+function isBlockingFinding(f: GateFinding): boolean {
+  return f.severity === 'critical' || f.severity === 'major';
+}
+
+function hasOpenBlockingFindings(findings: readonly GateFinding[]): boolean {
+  return findings.some(isBlockingFinding);
+}
+
+function countCriticalFindings(findings: readonly GateFinding[]): number {
+  return findings.filter((f) => f.severity === 'critical').length;
+}
+
+function allShardsPassed(auditState: Stage5CrossUnitAuditState): boolean {
+  for (const st of auditState.shardStates.values()) {
+    if (!st.lastPassed) return false;
+  }
+  return true;
+}
+
+function indexFindingsById(
+  openFindings: readonly GateFinding[],
   extraFindings?: readonly GateFinding[],
 ): Map<string, GateFinding> {
   const byId = new Map<string, GateFinding>();
-  for (const st of auditState.shardStates.values()) {
-    for (const [id, f] of st.frozenQueue.entries()) byId.set(id, f);
-    for (const [id, f] of st.activeRegressions.entries()) byId.set(id, f);
-  }
-  for (const f of extraFindings ?? []) {
-    byId.set(f.id, f);
-  }
+  for (const f of openFindings) byId.set(f.id, f);
+  for (const f of extraFindings ?? []) byId.set(f.id, f);
   return byId;
 }
 
-function isOracleGateRow(row: {
-  readonly gateName: string;
-  readonly evidence?: Record<string, unknown>;
-}): boolean {
-  if (row.evidence?.['gateKind'] === 'oracle') return true;
-  if (row.evidence?.['gateKind'] !== undefined) return false;
-  return (
-    row.gateName === 'oracle-verify'
-    || row.gateName === 'oracle'
-    || row.gateName.endsWith('-oracle')
-    || row.gateName.endsWith('-synthesized-oracle')
-  );
+export interface EvaluateStage5BurndownInput {
+  readonly openFindings: readonly GateFinding[];
+  readonly previousOpenBlockingCount?: number;
+  readonly previousOpenCriticalCount?: number;
+  readonly consecutiveZeroBurndownRounds: number;
+  readonly maxZeroBurndownRounds?: number;
 }
 
-function detectOracleStatusFromLedger(
-  ctx: PipelineContext,
-  generation: number,
+export interface EvaluateStage5BurndownResult {
+  readonly openBlockingCount: number;
+  readonly openCriticalCount: number;
+  readonly burnedDown: boolean;
+  readonly consecutiveZeroBurndownRounds: number;
+  readonly stalled: boolean;
+}
+
+/**
+ * Net blocking burn-down tracker over `(openBlockingCount, openCriticalCount)`.
+ * Progress occurs whenever `openBlockingCount` strictly decreases OR
+ * `openCriticalCount` strictly decreases; otherwise `consecutiveZeroBurndownRounds`
+ * increments and stalls once it reaches `MAX_STAGE5_ZERO_BURNDOWN_ROUNDS` (3).
+ */
+export function evaluateStage5BurndownProgress(
+  input: EvaluateStage5BurndownInput,
+): EvaluateStage5BurndownResult {
+  const openBlockingCount = input.openFindings.filter(isBlockingFinding).length;
+  const openCriticalCount = countCriticalFindings(input.openFindings);
+  const threshold = input.maxZeroBurndownRounds ?? MAX_STAGE5_ZERO_BURNDOWN_ROUNDS;
+
+  const burnedDown =
+    input.previousOpenBlockingCount === undefined
+    || openBlockingCount < input.previousOpenBlockingCount
+    || (input.previousOpenCriticalCount !== undefined
+      && openCriticalCount < input.previousOpenCriticalCount);
+
+  const consecutiveZeroBurndownRounds = burnedDown ? 0 : input.consecutiveZeroBurndownRounds + 1;
+  return {
+    openBlockingCount,
+    openCriticalCount,
+    burnedDown,
+    consecutiveZeroBurndownRounds,
+    stalled: openBlockingCount > 0 && consecutiveZeroBurndownRounds >= threshold,
+  };
+}
+
+function makeOpenFindingsDiagnosticGate(
+  scopeLabel: string,
   treeOid: string,
-): { readonly operatorOraclePassed: boolean; readonly synthesizedOracleVerified: boolean } {
-  const rows = ctx.ledger
-    .listGateResults({ generation })
-    .filter((row) => row.treeOid === treeOid && row.passed);
-  const operatorOraclePassed = rows.some(
-    (r) => isOracleGateRow(r) && r.evidence?.['oracleSource'] !== 'synthesized',
-  );
-  const synthesizedOracleVerified =
-    !operatorOraclePassed
-    && rows.some((r) => isOracleGateRow(r) && r.evidence?.['oracleSource'] === 'synthesized');
-  return { operatorOraclePassed, synthesizedOracleVerified };
+  findings: readonly GateFinding[],
+): GateResult {
+  return {
+    gateName: `${scopeLabel}-cross-unit-audit`,
+    tier: 3,
+    passed: false,
+    treeOid,
+    durationMs: 0,
+    findings: [...findings],
+    evidence: { gateKind: 'semantic-audit', status: 'failed' },
+  };
 }
 
 function settleRemainingObligations(
@@ -210,7 +271,9 @@ interface Stage5AuditConvergenceOptions {
   readonly priorRounds?: number;
   readonly parentSpanId?: string;
   readonly emitRoundSpans?: boolean;
-  readonly consumeStage4Handoff?: boolean;
+  readonly initialAuditShards?: readonly Stage5AuditShardSnapshot[];
+  /** When carrying shard state from `verified` into `final`, reset every invalidated shard to Sweep 1 discovery regardless of `lastAuditedTree`. */
+  readonly resetInvalidatedShardsFromTree?: string;
   readonly auditFailurePrefix: string;
   readonly verifyFailurePrefix: string;
   readonly stallPrefix: string;
@@ -222,17 +285,187 @@ interface Stage5AuditConvergenceResult {
   readonly operatorOraclePassed: boolean;
   readonly synthesizedOracleVerified: boolean;
   readonly auditResult: GateResult;
+  readonly auditShards: readonly Stage5AuditShardSnapshot[];
+}
+
+function createDefaultStage5FlowState(): Stage5FlowState {
+  return Stage5FlowStateSchema.parse({});
 }
 
 /**
- * Execute Stage 5 audit convergence:
- *   - Mid-batch resume + Crash-safe Oracle Regression Guard (warm verify + up to 2
- *     bounded in-lease repairs + append-only rollback to `preBatchTree`).
- *   - Targeted zero-edit Dispute Adjudication (`stage5-dispute`).
- *   - Sharded Cross-Unit Parity Audit (`stage5-audit` / `stage5-audit-shard`).
- *   - Architect-Triaged Work Packages (`stage5-triage` / `stage5-resolver`).
- *   - Mandatory cold-cache verification check (`hasColdCertificationOnTree`) at
- *     current `generation` before certifying.
+ * Bounded in-lease cold-cache verification repair when cold certification fails
+ * after a warm pass. Verifies cold inside the worktree lease BEFORE promoting so
+ * `integration` never receives an unverified commit.
+ */
+async function runInLeaseColdRepair(input: {
+  readonly ctx: PipelineContext;
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly scopeLabel: string;
+  readonly round: number;
+  readonly initialVerify: FullVerifyOutcome;
+  readonly parentSpanId?: string;
+}): Promise<
+  | {
+      readonly repaired: true;
+      readonly commitOid: string;
+      readonly treeOid: string;
+      readonly operatorOraclePassed: boolean;
+      readonly synthesizedOracleVerified: boolean;
+    }
+  | { readonly repaired: false }
+> {
+  const { ctx, commitOid, treeOid, scopeLabel, round, initialVerify, parentSpanId } = input;
+  const generation = ctx.getGeneration();
+  const runPlanHash = ctx.getRunPlanHash();
+  const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+
+  const lease = await ctx.worktreePool.acquire(commitOid, {
+    leaseId: `stage5-cold-repair-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
+  });
+
+  let currentVerify = initialVerify;
+  let lastTree = treeOid;
+
+  try {
+    for (
+      let attempt = 1;
+      attempt <= MAX_STAGE5_COLD_REPAIR_ATTEMPTS && !ctx.signal?.aborted;
+      attempt++
+    ) {
+      const pack = buildDiagnosticPack(currentVerify.results);
+      const fullDiag = formatFullStage4Diagnostics(
+        currentVerify.results,
+        MAX_STAGE5_REPAIR_DIAG_CHARS,
+      );
+      const sourceContext = buildSourceContextSection(ctx, {
+        findings: currentVerify.results.flatMap((r) => r.findings),
+      });
+      const extraSections: Record<string, string> = {
+        'Stage 5 Cold-Cache Certification Repair': [
+          `Mandatory cold-cache verification (${scopeLabel}) failed after a warm-cache pass (attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS}).`,
+          'Fix the cold-build, lint, test, or oracle failure cleanly in-place while preserving all cross-unit audit fixes and behavioral parity. **Do NOT emit `apiChangeRequest`.**',
+        ].join('\n'),
+      };
+      if (sourceContext) {
+        extraSections['Upstream Source Context'] = sourceContext;
+      }
+
+      const prompt = await ctx.promptAssembler.assemble({
+        role: 'resolver',
+        ...(workspaceUnit ? { unit: workspaceUnit } : {}),
+        taskContext: { extraSections },
+        diagnosticPack: {
+          attempt,
+          reason: `Stage 5 cold-cache verification (${scopeLabel}) failed (attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS})`,
+          commandOutput: fullDiag || pack.commandOutput || pack.summary,
+          findings: pack.findings,
+        },
+      });
+
+      const resolved = await runWithSpan(
+        ctx,
+        {
+          stage: 5,
+          kind: 'stage5-resolver',
+          ...(parentSpanId ? { parentSpanId } : {}),
+          label: `Stage 5 cold repair ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS}`,
+          meta: { scopeLabel, round, attempt, coldRepair: true },
+        },
+        async () => {
+          ctx.progress.notify();
+          return ctx.launcher.launch({
+            role: 'resolver',
+            stage: 'stage5',
+            generation,
+            taskId: `stage5-cold-repair-${scopeLabel}-r${round}-a${attempt}`,
+            prompt,
+            cwd: lease.path,
+            writableDirs: [lease.path],
+            readOnlyDirs: [ctx.spec.source.path],
+            attempt,
+            retryKind: 'localized-fix',
+            mcpServers: ctx.getMcpServers(),
+            signal: ctx.signal,
+            extraEnv: lease.env,
+          });
+        },
+      );
+
+      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+        throw new Error(`Stage 5 cold-cache repair (${scopeLabel}) cancelled: ${resolved.error}`);
+      }
+      if (!resolved.ok && !(resolved.errorKind === 'semantic' && resolved.output)) {
+        ctx.logger.warn(
+          `Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} failed: ${resolved.error}`,
+        );
+        continue;
+      }
+
+      const snap = await snapshotWithManifestAwareLockfiles(ctx, treeOid, lease.path);
+      if (snap.treeOid === treeOid || snap.treeOid === lastTree) {
+        ctx.logger.warn(
+          `Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} produced zero new edits`,
+        );
+        break;
+      }
+      lastTree = snap.treeOid;
+
+      const manifestSteps = await buildChangedManifestPolicySteps(
+        ctx,
+        lease.path,
+        snap.treeOid,
+        snap.changedManifestPaths,
+      );
+      const coldRecheck = await runVerificationInLease(ctx, lease, snap.treeOid, scopeLabel, {
+        stage: 5,
+        warmCache: false,
+        extraSteps: manifestSteps,
+        recordInLedger: false,
+        promoteCacheSeed: false,
+      });
+
+      if (ctx.signal?.aborted) {
+        throw new Error(`Stage 5 cold-cache repair (${scopeLabel}) cancelled during verification`);
+      }
+
+      if (coldRecheck.passed) {
+        const diffs = await ctx.gitRepo.diffTrees(treeOid, snap.treeOid);
+        const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+          generation,
+          planHash: runPlanHash,
+          kind: 'repair',
+          expectedParentCommit: commitOid,
+          resultTreeOid: snap.treeOid,
+          authoredDelta: authoredDeltaFromDiffs(diffs),
+          subject: `aamf: stage5 cold-certify repair attempt ${attempt}`,
+        });
+        recordStageGates(ctx, 5, generation, scopeLabel, coldRecheck.results);
+        ctx.logger.info(
+          `Stage 5 cold-cache repair (${scopeLabel}) passed cold verification and promoted commit ${promoted.commitOid.slice(0, 12)}`,
+        );
+        return {
+          repaired: true,
+          commitOid: promoted.commitOid,
+          treeOid: promoted.treeOid,
+          operatorOraclePassed: coldRecheck.operatorOraclePassed,
+          synthesizedOracleVerified: coldRecheck.synthesizedOracleVerified,
+        };
+      }
+
+      currentVerify = coldRecheck;
+    }
+
+    return { repaired: false };
+  } finally {
+    await lease.release();
+  }
+}
+
+/**
+ * Execute Stage 5 audit convergence as a real checkpointed Cadre flow
+ * (`aamf-migration/stage5/<scopeLabel>`) with explicit serializable
+ * `Stage5FlowState` persisted in Cadre checkpoint metadata.
  */
 async function runStage5AuditConvergenceLoop(
   options: Stage5AuditConvergenceOptions,
@@ -243,7 +476,6 @@ async function runStage5AuditConvergenceLoop(
     maxAttempts,
     parentSpanId,
     emitRoundSpans = false,
-    consumeStage4Handoff = false,
     auditFailurePrefix,
     verifyFailurePrefix,
     stallPrefix,
@@ -251,12 +483,17 @@ async function runStage5AuditConvergenceLoop(
 
   const priorRounds = options.priorRounds ?? 0;
   const generation = ctx.getGeneration();
-  const runPlanHash = ctx.getRunPlanHash();
   const cacheKey = resolveConvergenceCacheKey(ctx);
-  const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
+  const flowId = stage5ScopeFlowId(scopeLabel);
+  const maxDiscoveryPasses = scopeLabel === 'verified' ? 2 : 1;
 
   let activeCommit = options.initialCommit;
   let activeTree = options.initialTree;
+
+  const [unitAuditFiles, stage4HotspotFiles] = await Promise.all([
+    collectStage5UnitAuditFiles(ctx, activeTree, ctx.frozenPlan?.units),
+    collectStage4DiffHotspotFiles(ctx),
+  ]);
 
   const auditState = createStage5CrossUnitAuditState({
     plan: ctx.frozenPlan,
@@ -264,868 +501,777 @@ async function runStage5AuditConvergenceLoop(
     routedAuditObs: ctx.obligationLedger
       .list({ kind: 'audit-debt', status: 'open' })
       .filter((o) => o.id.startsWith('routed-audit:')),
+    unitAuditFiles,
+    stage4HotspotFiles,
   });
 
+  if (options.initialAuditShards && options.initialAuditShards.length > 0) {
+    hydrateStage5AuditState(auditState, options.initialAuditShards);
+  }
+
+  let flowState = prepareStageCheckpointForResume({
+    ctx,
+    generation,
+    flowId,
+    metadataKey: STAGE5_STATE_METADATA_KEY,
+    schema: Stage5FlowStateSchema,
+    createDefault: createDefaultStage5FlowState,
+    stageLabel: 'Stage 5',
+  });
+  if (flowState.auditShards.length > 0) {
+    hydrateStage5AuditState(auditState, flowState.auditShards);
+  }
+
   const findingHistory: Record<string, RemediationFindingAttempt[]> = {};
-  let activeBatch: RemediationBatch | undefined;
-  let lastKnownOracleGreenTree = activeTree;
-  let pendingOracleGuard: Stage5PendingOracleGuard | undefined;
-  const dismissedFindingIds = new Set<string>();
-  const disputeCounts: Record<string, number> = {};
-  let pendingDisputes: DisputedFinding[] = [];
-  let stage4HandoffConsumed = !consumeStage4Handoff;
+  for (const [fid, attempts] of Object.entries(flowState.findingHistory)) {
+    findingHistory[fid] = [...attempts];
+  }
+  let openFindings: GateFinding[] = [...flowState.openFindings];
+  let invalidFindings: Stage5InvalidFinding[] = [...flowState.invalidFindings];
+  let discoveryPass = flowState.discoveryPass;
+  let discoveryDone = flowState.discoveryDone;
+  let pass1StartTree: string | undefined = flowState.pass1StartTree;
+  let pass1PromotedEdits = flowState.pass1PromotedEdits;
+  let preRoundTree: string | undefined = flowState.preRoundTree;
+  let needsConfirmation = flowState.needsConfirmation;
+  const confirmationCheckedFiles = new Set<string>(flowState.confirmationCheckedFiles);
+  const confirmationCheckedSymbols = new Set<string>(flowState.confirmationCheckedSymbols);
+  let activeBatch: RemediationBatch | undefined = flowState.activeBatch;
+  let resolverFeedback: Stage5ResolverFeedback[] = [...flowState.resolverFeedback];
+  let lastAuditedTree: string | undefined = flowState.lastAuditedTree;
+  let auditResult: GateResult | undefined =
+    flowState.lastAuditedTree === activeTree ? flowState.lastAuditResult : undefined;
+  let consecutiveZeroBurndownRounds = flowState.consecutiveZeroBurndownRounds;
+  let previousOpenBlockingCount = flowState.previousOpenBlockingCount;
+  let previousOpenCriticalCount = flowState.previousOpenCriticalCount;
+  let oracleStatus = detectOracleStatusFromLedger(ctx, generation, activeTree);
 
-  const savedState = ctx.ledger.loadStage5RemediationState(generation, scopeLabel);
-  if (savedState) {
-    hydrateStage5AuditState(auditState, savedState.auditShards);
-    for (const [fid, attempts] of Object.entries(savedState.findingHistory)) {
-      findingHistory[fid] = [...attempts];
-    }
-    activeBatch = savedState.activeBatch;
-    if (savedState.lastKnownOracleGreenTree) {
-      lastKnownOracleGreenTree = savedState.lastKnownOracleGreenTree;
-    }
-    pendingOracleGuard = savedState.pendingOracleGuard;
-    for (const id of savedState.dismissedFindingIds) {
-      dismissedFindingIds.add(id);
-    }
-    for (const [id, count] of Object.entries(savedState.disputeCounts)) {
-      disputeCounts[id] = count;
-    }
-    pendingDisputes = [...savedState.pendingDisputes];
-    if (savedState.stage4HandoffConsumed !== undefined) {
-      stage4HandoffConsumed = savedState.stage4HandoffConsumed;
-    }
-    ctx.logger.info(
-      `Stage 5 (${scopeLabel}): hydrated remediation state (${savedState.auditShards.length} shard(s), ${Object.keys(findingHistory).length} tracked finding(s), ${dismissedFindingIds.size} dismissed${activeBatch ? `, active batch ${activeBatch.batchId}` : ''}${pendingOracleGuard ? ', pending oracle guard' : ''}${pendingDisputes.length > 0 ? `, ${pendingDisputes.length} pending dispute(s)` : ''})`,
+  // When entering `final` audit with carried-over `verified` shard snapshots,
+  // reset ONLY shards invalidated by `verifiedTree -> activeTree` so Pass 1
+  // runs strictly on invalidated shards while untouched shards stay skipped-clean.
+  if (
+    options.resetInvalidatedShardsFromTree
+    && options.resetInvalidatedShardsFromTree !== activeTree
+    && discoveryPass === 0
+  ) {
+    const finalDiffs = await ctx.gitRepo.diffTrees(
+      options.resetInvalidatedShardsFromTree,
+      activeTree,
     );
-  }
-
-  let stage4HandoffFindings: readonly GateFinding[] = [];
-  if (!stage4HandoffConsumed) {
-    const savedOracle = ctx.ledger.loadStage4OracleState(generation, 'oracle');
-    stage4HandoffFindings = savedOracle?.handoffFindings ?? [];
-    if (stage4HandoffFindings.length > 0) {
-      ctx.logger.info(
-        `Stage 5 (${scopeLabel}): loaded ${stage4HandoffFindings.length} Stage 4 diff-audit handoff finding(s) for Sweep 1`,
-      );
+    const finalChangedFiles = new Set(
+      finalDiffs.map((d) => d.path.replaceAll('\\', '/').replace(/^\.\//, '')),
+    );
+    for (const shard of auditState.shards) {
+      const st = auditState.shardStates.get(shard.id);
+      if (!st) continue;
+      if (
+        st.lastPassed
+        && didChangesInvalidateShard(shard, finalChangedFiles, auditState.allUnitTargetPaths)
+      ) {
+        st.discoveryPassesRun = 0;
+        st.lastAuditedTree = undefined;
+        st.lastPassed = false;
+      }
     }
   }
 
-  const persistState = (batchOverride?: RemediationBatch): void => {
+  const buildFlowStateSnapshot = (batchOverride?: RemediationBatch): Stage5FlowState => {
     const batchToSave = batchOverride ?? activeBatch;
-    ctx.ledger.saveStage5RemediationState(generation, {
-      scopeLabel,
+    return Stage5FlowStateSchema.parse({
       auditShards: serializeStage5AuditState(auditState),
+      openFindings,
+      invalidFindings,
+      discoveryPass,
+      discoveryDone,
+      ...(pass1StartTree ? { pass1StartTree } : {}),
+      pass1PromotedEdits,
+      ...(preRoundTree ? { preRoundTree } : {}),
+      needsConfirmation,
+      confirmationCheckedFiles: [...confirmationCheckedFiles],
+      confirmationCheckedSymbols: [...confirmationCheckedSymbols],
       findingHistory,
       ...(batchToSave ? { activeBatch: batchToSave } : {}),
-      lastKnownOracleGreenTree,
-      ...(pendingOracleGuard ? { pendingOracleGuard } : {}),
-      dismissedFindingIds: [...dismissedFindingIds].sort(),
-      disputeCounts,
-      pendingDisputes,
-      stage4HandoffConsumed,
+      resolverFeedback,
+      ...(lastAuditedTree ? { lastAuditedTree } : {}),
+      ...(auditResult && lastAuditedTree === activeTree ? { lastAuditResult: auditResult } : {}),
+      consecutiveZeroBurndownRounds,
+      ...(previousOpenBlockingCount !== undefined ? { previousOpenBlockingCount } : {}),
+      ...(previousOpenCriticalCount !== undefined ? { previousOpenCriticalCount } : {}),
+      operatorOraclePassed: oracleStatus.operatorOraclePassed,
+      synthesizedOracleVerified: oracleStatus.synthesizedOracleVerified,
+      converged: flowState.converged,
     });
   };
 
-  let oracleStatus = detectOracleStatusFromLedger(ctx, generation, activeTree);
-  let auditResult: GateResult | undefined;
-  let lastAuditedTree: string | undefined;
-  let previousFailureSig: Stage4FailureSignature | undefined;
-  let consecutiveNoProgressRounds = 0;
-  let consecutiveSameFailureWithEdits = 0;
-  let pendingAdjudicationWasZeroEdit = false;
+  let currentExecCtx: FlowExecutionContext<PipelineContext> | undefined;
 
-  const recordRolledBackBatchHistory = (guard: Stage5PendingOracleGuard): void => {
-    const duplicatesByCanonical = new Map<string, string[]>();
-    for (const dup of guard.batch.duplicates ?? []) {
-      const list = duplicatesByCanonical.get(dup.canonicalId);
-      if (list) list.push(dup.duplicateId);
-      else duplicatesByCanonical.set(dup.canonicalId, [dup.duplicateId]);
-    }
-    const promotedPackages = guard.batch.packages.filter((p) => p.status === 'promoted');
-    for (const pkg of promotedPackages) {
-      const affectedIds = new Set<string>(pkg.findingIds);
-      for (const fid of pkg.findingIds) {
-        for (const dupId of duplicatesByCanonical.get(fid) ?? []) {
-          affectedIds.add(dupId);
-        }
-      }
-      const entry: RemediationFindingAttempt = {
-        round: guard.round,
-        workPackageId: pkg.id,
-        outcome: 'oracle-regressed-rolled-back',
-        summary: `Promoted edits for ${pkg.id} regressed oracle/verification and were rolled back to ${guard.preBatchTree.slice(0, 12)} after ${MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS} bounded repair attempt(s)`,
-        modifiedFiles: [...(pkg.modifiedFiles ?? [])],
-        failureReason: 'Post-batch oracle regression could not be restored within bounded repair budget',
-      };
-      for (const fid of affectedIds) {
-        const prev = findingHistory[fid] ?? [];
-        findingHistory[fid] = [...prev, entry].slice(-MAX_FINDING_HISTORY_ENTRIES);
-      }
-    }
-  };
-
-  const runOracleRegressionGuard = async (
-    guardParentSpanId: string | undefined,
-    guardOpts?: {
-      readonly initialVerify?: FullVerifyOutcome;
-      readonly warmCache?: boolean;
-    },
-  ): Promise<'passed' | 'rolled-back' | 'no-progress'> => {
-    const verifyWarmCache = guardOpts?.warmCache ?? true;
-    return runWithSpan(
+  const persistState = (batchOverride?: RemediationBatch, flushToLedger = true): void => {
+    flowState = buildFlowStateSnapshot(batchOverride);
+    flushStageCheckpointMetadata({
       ctx,
-      {
-        stage: 5,
-        kind: 'stage5-oracle-guard',
-        ...(guardParentSpanId ? { parentSpanId: guardParentSpanId } : {}),
-        label: `Stage 5 oracle regression guard (${scopeLabel})`,
-        meta: {
-          scopeLabel,
-          round: pendingOracleGuard?.round ?? priorRounds + 1,
-          preBatchTree: pendingOracleGuard?.preBatchTree ?? lastKnownOracleGreenTree,
-          warmCache: verifyWarmCache,
-        },
-      },
-      async (guardSpanId) => {
-        activeCommit = await ctx.gitRepo.getTipCommit();
-        activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
-
-        const guardVerify =
-          guardOpts?.initialVerify
-          ?? (await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
-            stage: 5,
-            warmCache: verifyWarmCache,
-            parentSpanId: guardSpanId,
-          }));
-        if (!guardOpts?.initialVerify) {
-          await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-        }
-
-        if (guardVerify.passed && !ctx.signal?.aborted) {
-          lastKnownOracleGreenTree = activeTree;
-          oracleStatus = {
-            operatorOraclePassed: guardVerify.operatorOraclePassed,
-            synthesizedOracleVerified: guardVerify.synthesizedOracleVerified,
-          };
-          if (pendingOracleGuard) {
-            pendingDisputes = dedupDisputes([
-              ...pendingDisputes,
-              ...pendingOracleGuard.triageDisputes,
-              ...pendingOracleGuard.resolverDisputes,
-            ]);
-            pendingOracleGuard = undefined;
-          }
-          persistState();
-          return 'passed';
-        }
-
-        // Bounded parity-preserving in-lease repair (up to 2 attempts) before rolling back
-        const postBatchCommit = pendingOracleGuard?.postBatchCommit ?? activeCommit;
-        const postBatchTree = pendingOracleGuard?.postBatchTree ?? activeTree;
-        const attributionSection = formatRemediationOracleAttributionSection(pendingOracleGuard?.batch);
-        const promotedPaths = (pendingOracleGuard?.batch.packages ?? [])
-          .filter((p) => p.status === 'promoted')
-          .flatMap((p) => p.modifiedFiles ?? []);
-        const sourceContext = buildSourceContextSection(ctx, {
-          extraPaths: promotedPaths,
-          findings: guardVerify.results.flatMap((r) => r.findings),
-        });
-        const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
-
-        let currentVerify: FullVerifyOutcome = guardVerify;
-        let carryForwardLease:
-          | { readonly lease: Awaited<ReturnType<typeof ctx.worktreePool.acquire>>; readonly baseTree: string }
-          | undefined;
-
-        try {
-          for (
-            let repairAttempt = 1;
-            repairAttempt <= MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS && !ctx.signal?.aborted;
-            repairAttempt++
-          ) {
-            const repairRound = pendingOracleGuard?.round ?? priorRounds + 1;
-            const usingCarryForward = carryForwardLease !== undefined;
-            const lease = usingCarryForward
-              ? carryForwardLease!.lease
-              : await ctx.worktreePool.acquire(postBatchCommit, {
-                  leaseId: `stage5-oracle-repair-${scopeLabel}-a${repairAttempt}-${randomUUID().slice(0, 6)}`,
-                  ...(verifyWarmCache && hasCacheSeed
-                    ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey }
-                    : {}),
-                });
-            const attemptBaseTree = usingCarryForward ? carryForwardLease!.baseTree : postBatchTree;
-            carryForwardLease = undefined;
-
-            let keepLeaseForNextAttempt = false;
-            try {
-              const pack = buildDiagnosticPack(currentVerify.results);
-              const fullDiag = formatFullStage4Diagnostics(
-                currentVerify.results,
-                MAX_ORACLE_GUARD_DIAG_CHARS,
-              );
-              const extraSections: Record<string, string> = {
-                'Stage 5 Oracle Regression Repair Contract': [
-                  `Your recent Stage 5 cross-unit audit remediation regressed workspace verification/oracle (${scopeLabel}).`,
-                  `This is bounded parity-preserving repair attempt ${repairAttempt}/${MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS} — if oracle parity is not restored, the promoted audit batch will be rolled back.`,
-                  'Preserve the cross-unit audit fixes while restoring full build, lint, test, and oracle parity cleanly. **Do NOT emit `apiChangeRequest`.**',
-                ].join('\n'),
-              };
-              if (attributionSection) {
-                extraSections['Recently Promoted Audit Work Packages (Regression Attribution)'] =
-                  attributionSection;
-              }
-              if (sourceContext) {
-                extraSections['Upstream Source Context'] = sourceContext;
-              }
-
-              const prompt = await ctx.promptAssembler.assemble({
-                role: 'resolver',
-                ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-                taskContext: { extraSections },
-                diagnosticPack: {
-                  attempt: repairAttempt,
-                  reason: `Stage 5 oracle regression guard (${scopeLabel}) failed (repair attempt ${repairAttempt}/${MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS})`,
-                  commandOutput: fullDiag || pack.commandOutput || pack.summary,
-                  findings: pack.findings.map((f) => ({
-                    id: f.id,
-                    severity: f.severity,
-                    category: f.category,
-                    message: f.message,
-                    ...(f.filePath ? { filePath: f.filePath } : {}),
-                    ...(f.line !== undefined ? { line: f.line } : {}),
-                    ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
-                  })),
-                },
-              });
-
-              const resolved = await runWithSpan(
-                ctx,
-                {
-                  stage: 5,
-                  kind: 'stage5-resolver',
-                  parentSpanId: guardSpanId,
-                  label: `Stage 5 oracle-guard repair ${repairAttempt}/${MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS}`,
-                  meta: {
-                    scopeLabel,
-                    round: repairRound,
-                    attempt: repairAttempt,
-                    oracleGuardRepair: true,
-                  },
-                },
-                async () => {
-                  ctx.progress.notify();
-                  return ctx.launcher.launch({
-                    role: 'resolver',
-                    stage: 'stage5',
-                    generation,
-                    taskId: `stage5-oracle-repair-${scopeLabel}-r${repairRound}-a${repairAttempt}`,
-                    prompt,
-                    cwd: lease.path,
-                    writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-                    readOnlyDirs: [ctx.spec.source.path],
-                    attempt: repairAttempt,
-                    retryKind: 'localized-fix',
-                    mcpServers: ctx.getMcpServers(),
-                    signal: ctx.signal,
-                    extraEnv: lease.env,
-                  });
-                },
-              );
-
-              if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-                break;
-              }
-              const canPreservePartial =
-                !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-              if (!resolved.ok && !canPreservePartial) {
-                ctx.logger.warn(
-                  `Stage 5 oracle-guard repair attempt ${repairAttempt}/${MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS} failed: ${resolved.error}`,
-                );
-                continue;
-              }
-
-              const snap = await snapshotWithManifestAwareLockfiles(ctx, postBatchTree, lease.path);
-              if (snap.treeOid === attemptBaseTree || snap.treeOid === postBatchTree) {
-                ctx.logger.warn(
-                  `Stage 5 oracle-guard repair attempt ${repairAttempt}/${MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS} produced zero edits; aborting repair`,
-                );
-                break;
-              }
-
-              const manifestSteps = await buildChangedManifestPolicySteps(
-                ctx,
-                lease.path,
-                snap.treeOid,
-                snap.changedManifestPaths,
-              );
-              const inLeaseVerify = await runVerificationInLease(
-                ctx,
-                lease,
-                snap.treeOid,
-                scopeLabel,
-                {
-                  stage: 5,
-                  warmCache: verifyWarmCache,
-                  extraSteps: manifestSteps,
-                  recordInLedger: true,
-                  promoteCacheSeed: verifyWarmCache,
-                },
-              );
-
-              if (inLeaseVerify.passed && !ctx.signal?.aborted) {
-                const diffs = await ctx.gitRepo.diffTrees(activeTree, snap.treeOid);
-                const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-                  generation,
-                  planHash: runPlanHash,
-                  kind: 'repair',
-                  expectedParentCommit: activeCommit,
-                  resultTreeOid: snap.treeOid,
-                  authoredDelta: authoredDeltaFromDiffs(diffs),
-                  subject: `aamf: stage5 oracle-guard repair attempt ${repairAttempt}`,
-                });
-                activeCommit = promoted.commitOid;
-                activeTree = promoted.treeOid;
-                lastKnownOracleGreenTree = activeTree;
-                oracleStatus = {
-                  operatorOraclePassed: inLeaseVerify.operatorOraclePassed,
-                  synthesizedOracleVerified: inLeaseVerify.synthesizedOracleVerified,
-                };
-                if (pendingOracleGuard) {
-                  pendingDisputes = dedupDisputes([
-                    ...pendingDisputes,
-                    ...pendingOracleGuard.triageDisputes,
-                    ...pendingOracleGuard.resolverDisputes,
-                  ]);
-                  pendingOracleGuard = undefined;
-                }
-                persistState();
-                ctx.logger.info(
-                  `Stage 5 oracle regression guard (${scopeLabel}): restored oracle parity on repair attempt ${repairAttempt} (commit ${activeCommit.slice(0, 12)})`,
-                );
-                return 'passed';
-              }
-
-              // Attempt 1 edited files and deterministic gates passed (only oracle still failed)
-              // -> feed updated oracle diagnostics into attempt 2 on the edited lease.
-              if (
-                repairAttempt < MAX_STAGE5_ORACLE_REPAIR_ATTEMPTS
-                && !ctx.signal?.aborted
-                && areDeterministicGatesPassing(inLeaseVerify.results)
-              ) {
-                currentVerify = inLeaseVerify;
-                carryForwardLease = { lease, baseTree: snap.treeOid };
-                keepLeaseForNextAttempt = true;
-              } else {
-                currentVerify = guardVerify;
-              }
-            } finally {
-              if (!keepLeaseForNextAttempt) {
-                await lease.release();
-              }
-            }
-          }
-        } finally {
-          if (carryForwardLease) {
-            await carryForwardLease.lease.release();
-          }
-        }
-
-        // Unrestorable regression or cancellation -> append-only rollback to preBatchTree
-        const rollbackTargetTree = pendingOracleGuard?.preBatchTree ?? lastKnownOracleGreenTree;
-        const canRollback = rollbackTargetTree !== activeTree;
-        if (canRollback) {
-          const rolled = await rollbackIntegrationToTree(ctx, rollbackTargetTree, scopeLabel, {
-            stage: 5,
-            clearScopeState: false,
-          });
-          if (rolled) {
-            activeCommit = rolled.commitOid;
-            activeTree = rolled.treeOid;
-          } else {
-            activeCommit = await ctx.gitRepo.getTipCommit();
-            activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
-          }
-          lastKnownOracleGreenTree = activeTree;
-        }
-
-        if (pendingOracleGuard) {
-          recordRolledBackBatchHistory(pendingOracleGuard);
-          // Discard resolver-emitted disputes from rolled-back WPs; keep read-only architect triage disputes.
-          pendingDisputes = dedupDisputes([
-            ...pendingDisputes,
-            ...pendingOracleGuard.triageDisputes,
-          ]);
-          pendingOracleGuard = undefined;
-        }
-        persistState();
-
-        if (ctx.signal?.aborted) {
-          throw new Error(
-            canRollback
-              ? `Stage 5 oracle regression guard (${scopeLabel}) cancelled; rolled back to ${rollbackTargetTree.slice(0, 12)}`
-              : `Stage 5 oracle regression guard (${scopeLabel}) cancelled`,
-          );
-        }
-
-        if (!canRollback) {
-          ctx.logger.warn(
-            `Stage 5 oracle regression guard (${scopeLabel}): repair failed and tree ${activeTree.slice(0, 12)} cannot be rolled back (already at rollback target)`,
-          );
-          return 'no-progress';
-        }
-
-        return 'rolled-back';
-      },
-    );
+      generation,
+      flowId,
+      metadataKey: STAGE5_STATE_METADATA_KEY,
+      state: flowState,
+      execCtx: currentExecCtx,
+      flushToLedger,
+    });
   };
 
-  // 1. Mid-batch resume: drain pending WPs (or finalize an already-drained batch) matching activeCommit && activeTree
-  if (activeBatch) {
-    activeCommit = await ctx.gitRepo.getTipCommit();
-    activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
-    if (
-      activeBatch.lastPromotedCommit === activeCommit
-      && activeBatch.lastPromotedTree === activeTree
-    ) {
-      const pendingCount = activeBatch.packages.filter((p) => p.status === 'pending').length;
-      const resumedTriageDisputes = activeBatch.triageDisputes ?? [];
-      ctx.logger.info(
-        `Stage 5 (${scopeLabel}): resuming active audit remediation batch ${activeBatch.batchId} (${pendingCount} pending Work Package(s) on tree ${activeTree.slice(0, 12)})`,
-      );
-      const resumed = await executeRemediationBatch({
-        ctx,
-        stage: 5,
-        kind: 'audit',
-        scopeLabel,
-        globalRound: activeBatch.sourceRound,
-        batch: activeBatch,
-        blockingFindingsById: collectAuditStateFindings(auditState, activeBatch.findings),
-        findingHistory,
-        cacheKey,
-        allowDisputes: true,
-        disputeCounts,
-        onPersist: (updatedBatch) => persistState(updatedBatch),
-        ...(parentSpanId ? { parentSpanId } : {}),
-      });
-      activeCommit = resumed.commitOid;
-      activeTree = resumed.treeOid;
-      activeBatch = undefined;
+  let sessionAttemptsUsed = 0;
+  let activeGlobalRound = priorRounds;
+  let activeRoundLabel = `round ${priorRounds}/${maxAttempts}`;
+  let activeRoundSpanId: string | undefined;
 
-      const allTriageDisputes = dedupDisputes([...pendingDisputes, ...resumedTriageDisputes]);
-      if (resumed.batch.packages.some((p) => p.status === 'promoted')) {
-        pendingOracleGuard = {
-          batch: resumed.batch,
-          preBatchTree: resumed.batch.preBatchTree,
-          postBatchCommit: activeCommit,
-          postBatchTree: activeTree,
-          round: resumed.batch.sourceRound,
-          resolverDisputes: [...resumed.disputedFindings],
-          triageDisputes: allTriageDisputes,
-        };
-        pendingDisputes = [];
-      } else {
-        const combinedDisputes = dedupDisputes([
-          ...allTriageDisputes,
-          ...resumed.disputedFindings,
-        ]);
-        if (combinedDisputes.length > 0) {
-          pendingDisputes = combinedDisputes;
-          pendingAdjudicationWasZeroEdit = true;
-        }
-      }
-      persistState();
-    } else {
-      ctx.logger.warn(
-        `Stage 5 (${scopeLabel}): discarding stale active audit batch ${activeBatch.batchId} (expected ${activeBatch.lastPromotedCommit.slice(0, 12)}/${activeBatch.lastPromotedTree.slice(0, 12)}, current tip is ${activeCommit.slice(0, 12)}/${activeTree.slice(0, 12)})`,
-      );
-      activeBatch = undefined;
-      persistState();
+  const formatRoundLabel = (sessionAttempt: number, globalRound: number): string =>
+    priorRounds > 0
+      ? `round ${globalRound} (session ${sessionAttempt}/${maxAttempts})`
+      : `round ${globalRound}/${maxAttempts}`;
+
+  const endActiveRoundSpan = (status: 'ok' | 'failed' | 'cancelled', error?: string): void => {
+    if (emitRoundSpans && activeRoundSpanId) {
+      ctx.endSpan?.(activeRoundSpanId, status, error ? { error } : undefined);
+      activeRoundSpanId = undefined;
     }
-  }
+  };
 
-  // 2. Crash-safe Oracle Regression Guard before audit when resuming a dirty/unguarded tree
-  if (pendingOracleGuard !== undefined || activeTree !== lastKnownOracleGreenTree) {
-    const initialGuardOutcome = await runOracleRegressionGuard(parentSpanId);
-    if (initialGuardOutcome !== 'passed') {
-      consecutiveNoProgressRounds += 1;
-    }
-  }
-
-  // 3. Main Stage 5 Audit Convergence Loop
-  for (let sessionAttempt = 1; sessionAttempt <= maxAttempts; sessionAttempt++) {
-    const globalRound = priorRounds + sessionAttempt;
-    const roundLabel =
-      priorRounds > 0
-        ? `round ${globalRound} (session ${sessionAttempt}/${maxAttempts})`
-        : `round ${globalRound}/${maxAttempts}`;
-
-    const executeRound = async (roundSpanId: string | undefined): Promise<'passed' | 'continue'> => {
-      activeCommit = await ctx.gitRepo.getTipCommit();
-      activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
-
-      // Step 1: Targeted zero-edit Dispute Adjudication when disputes are queued
-      if (pendingDisputes.length > 0) {
-        const disputesToRun = [...pendingDisputes];
-        const wasZeroEditRound = pendingAdjudicationWasZeroEdit;
-        pendingAdjudicationWasZeroEdit = false;
-
-        const adjRes = await runStage5DisputeAdjudication({
-          ctx,
-          commitOid: activeCommit,
-          treeOid: activeTree,
-          scopeLabel,
-          round: globalRound,
-          auditState,
-          disputes: disputesToRun,
-          dismissedFindingIds,
-          disputeCounts,
-          findingHistory,
-          ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-        });
-        pendingDisputes = [];
-
-        if (adjRes.synthesizedPassingAuditGate) {
-          recordStageGates(ctx, 5, generation, scopeLabel, [adjRes.synthesizedPassingAuditGate]);
-          auditResult = adjRes.synthesizedPassingAuditGate;
-          lastAuditedTree = activeTree;
-        } else if (adjRes.dismissedCount > 0) {
-          // Force fresh audit/re-aggregation on remaining open findings
-          auditResult = undefined;
-          lastAuditedTree = undefined;
-        }
-
-        if (adjRes.dismissedCount > 0) {
-          consecutiveNoProgressRounds = 0;
-          consecutiveSameFailureWithEdits = 0;
-        } else if (wasZeroEditRound) {
-          consecutiveNoProgressRounds += 1;
-          persistState();
-          if (consecutiveNoProgressRounds >= MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS) {
-            const openFindings = [...collectAuditStateFindings(auditState).values()];
-            const summary =
-              openFindings.length > 0
-                ? openFindings.map((f) => `${f.id}: ${f.message}`).slice(0, 5).join('; ')
-                : 'disputed findings upheld without code edits';
-            throw new Error(
-              `${stallPrefix} after ${consecutiveNoProgressRounds} consecutive no-progress round(s) (${roundLabel}): ${summary}`,
-            );
+  const stage5ConvergenceFlow = defineFlow<PipelineContext>(
+    flowId,
+    [
+      // Step 1: Mid-batch resume (drain interrupted remediation batch matching tip)
+      step<PipelineContext>({
+        id: 'stage5-resume-active-batch',
+        name: `Stage 5 (${scopeLabel}): Resume Active Remediation Batch`,
+        run: async (execCtx) => {
+          currentExecCtx = execCtx;
+          if (!activeBatch) {
+            persistState(undefined, false);
+            return { resumed: false };
           }
-        }
-        persistState();
-        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-
-        if (ctx.signal?.aborted) {
-          throw new Error(`Stage 5 dispute adjudication (${scopeLabel}) cancelled (${roundLabel})`);
-        }
-      }
-
-      // Step 2: Run sharded cross-unit audit
-      let auditedThisRound = false;
-      if (!auditResult || lastAuditedTree !== activeTree) {
-        auditedThisRound = true;
-        auditResult = await runWithSpan(
-          ctx,
-          {
-            stage: 5,
-            kind: 'stage5-audit',
-            ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-            label: `Cross-unit audit (${scopeLabel})`,
-            meta: {
-              scopeLabel,
-              attempt: globalRound,
-              shardCount: auditState.shards.length,
-              freezeAfterSweeps: auditState.freezeAfterSweeps,
-            },
-          },
-          async (auditSpanId) => {
-            const res = await runShardedCrossUnitAudit({
+          activeCommit = await ctx.gitRepo.getTipCommit();
+          activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+          if (
+            activeBatch.lastPromotedCommit === activeCommit
+            && activeBatch.lastPromotedTree === activeTree
+          ) {
+            const pendingCount = activeBatch.packages.filter((p) => p.status === 'pending').length;
+            ctx.logger.info(
+              `Stage 5 (${scopeLabel}): resuming active audit remediation batch ${activeBatch.batchId} (${pendingCount} pending item(s) on tree ${activeTree.slice(0, 12)})`,
+            );
+            const batchPreTree = preRoundTree ?? activeBatch.preBatchTree;
+            preRoundTree = batchPreTree;
+            const resumed = await executeRemediationBatch({
               ctx,
-              commitOid: activeCommit,
-              treeOid: activeTree,
+              stage: 5,
+              kind: 'audit',
               scopeLabel,
-              auditState,
-              operatorOraclePassed: oracleStatus.operatorOraclePassed,
-              attempt: globalRound,
-              dismissedFindingIds,
-              ...(!stage4HandoffConsumed && stage4HandoffFindings.length > 0
-                ? { handoffFindings: stage4HandoffFindings }
-                : {}),
-              ...(auditSpanId ? { auditSpanId } : {}),
+              globalRound: activeBatch.sourceRound,
+              batch: activeBatch,
+              blockingFindingsById: indexFindingsById(openFindings, activeBatch.findings),
+              findingHistory,
+              cacheKey,
+              onPersist: (updatedBatch) => {
+                if (discoveryPass === 1 && updatedBatch.lastPromotedTree !== updatedBatch.preBatchTree) {
+                  pass1PromotedEdits = true;
+                }
+                persistState(updatedBatch);
+              },
+              ...(parentSpanId ? { parentSpanId } : {}),
             });
-            recordStageGates(ctx, 5, generation, scopeLabel, [res]);
-            return res;
-          },
-        );
-        lastAuditedTree = activeTree;
-
-        if (
-          !stage4HandoffConsumed
-          && auditState.shardStates.size > 0
-          && [...auditState.shardStates.values()].every((st) => st.sweepsRun >= 1)
-        ) {
-          stage4HandoffConsumed = true;
-          stage4HandoffFindings = [];
-          ctx.ledger.clearStage4OracleState(generation, 'oracle');
-        }
-
-        persistState();
-        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-
-        if (ctx.signal?.aborted) {
-          throw new Error(`Stage 5 cross-unit audit (${scopeLabel}) cancelled (${roundLabel})`);
-        }
-      }
-
-      if (auditResult.evidence?.['auditorInvocationFailed'] === true) {
-        const actionable = auditResult.findings.filter((f) => f.category !== 'audit-error');
-        if (actionable.length === 0) {
-          const auditErrPack = buildDiagnosticPack([auditResult]);
-          throw new Error(`${auditFailurePrefix}: ${auditErrPack.summary}`);
-        }
-        const erroredShardCount = auditResult.findings.length - actionable.length;
-        ctx.logger.warn(
-          `Stage 5 cross-unit audit (${scopeLabel}) had ${erroredShardCount} failed shard(s) alongside ${actionable.length} actionable finding(s); repairing healthy findings now and re-running failed shard(s) next round`,
-        );
-      }
-
-      // Step 3: If audit passed, ensure current-generation cold-cache certification on activeTree
-      if (auditResult.passed) {
-        if (!hasColdCertificationOnTree(ctx, generation, activeTree)) {
-          ctx.logger.info(
-            `Stage 5 ${roundLabel} cross-unit audit (${scopeLabel}) passed; running mandatory cold-cache verification on tree ${activeTree.slice(0, 12)}`,
+            activeCommit = resumed.commitOid;
+            activeTree = resumed.treeOid;
+            activeBatch = undefined;
+            if (resumed.verifiedOracleStatus) {
+              oracleStatus = resumed.verifiedOracleStatus;
+            }
+            if (resumed.resolverFeedback.length > 0) {
+              resolverFeedback = [...resolverFeedback, ...resumed.resolverFeedback];
+            }
+            const promotedSinceBatchStart = resumed.promotedCount > 0 || activeTree !== batchPreTree;
+            if (promotedSinceBatchStart) {
+              if (discoveryPass === 1) pass1PromotedEdits = true;
+              needsConfirmation = true;
+            } else if (resumed.resolverFeedback.length > 0) {
+              needsConfirmation = true;
+            }
+            persistState(undefined, false);
+            return { resumed: true };
+          }
+          ctx.logger.warn(
+            `Stage 5 (${scopeLabel}): discarding stale active audit batch ${activeBatch.batchId} (expected ${activeBatch.lastPromotedCommit.slice(0, 12)}/${activeBatch.lastPromotedTree.slice(0, 12)}, current tip is ${activeCommit.slice(0, 12)}/${activeTree.slice(0, 12)})`,
           );
-          const coldVerify = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
-            stage: 5,
-            warmCache: false,
-            ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-          });
-          await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+          activeBatch = undefined;
+          persistState(undefined, false);
+          return { resumed: false };
+        },
+      }),
 
-          if (ctx.signal?.aborted) {
-            throw new Error(`Stage 5 cold-cache verification (${scopeLabel}) cancelled (${roundLabel})`);
+      // Step 2: Outer Bounded Discovery Loop (max 2 passes in verified, 1 in final)
+      loop<PipelineContext>({
+        id: `stage5-discovery-loop-${scopeLabel}`,
+        name: `Stage 5 (${scopeLabel}): Outer Discovery Loop`,
+        dependsOn: ['stage5-resume-active-batch'],
+        maxIterations: maxDiscoveryPasses,
+        until: () => discoveryDone,
+        do: [
+          // 2a: Sharded discovery pass (Pass 1 across active shards; Pass 2 only on Pass-1-invalidated shards)
+          step<PipelineContext>({
+            id: 'stage5-discover',
+            name: `Stage 5 (${scopeLabel}): Sharded Seam Discovery`,
+            run: async (execCtx) => {
+              currentExecCtx = execCtx;
+              activeCommit = await ctx.gitRepo.getTipCommit();
+              activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+
+              // Resumed session with open findings already discovered: skip redundant discovery
+              if (discoveryPass >= 1 && hasOpenBlockingFindings(openFindings)) {
+                return { skipped: true, discoveryPass, openFindings: openFindings.length };
+              }
+
+              const targetPass = discoveryPass === 0 ? 1 : 2;
+              if (
+                targetPass > maxDiscoveryPasses
+                || (targetPass === 2 && !pass1PromotedEdits && allShardsPassed(auditState))
+              ) {
+                discoveryDone = true;
+                persistState(undefined, false);
+                return { skipped: true, discoveryDone: true };
+              }
+
+              if (targetPass === 1) {
+                pass1StartTree = activeTree;
+                sessionAttemptsUsed += 1;
+                activeGlobalRound = priorRounds + sessionAttemptsUsed;
+                activeRoundLabel = formatRoundLabel(sessionAttemptsUsed, activeGlobalRound);
+              }
+
+              const discoverRoundSpanId = emitRoundSpans
+                ? ctx.startSpan?.({
+                    stage: 5,
+                    kind: 'stage5-round',
+                    ...(parentSpanId ? { parentSpanId } : {}),
+                    label: `Stage 5 discovery pass ${targetPass} (${activeRoundLabel})`,
+                    meta: {
+                      round: activeGlobalRound,
+                      attempt: activeGlobalRound,
+                      discoveryPass: targetPass,
+                      maxAttempts,
+                    },
+                  })
+                : parentSpanId;
+
+              try {
+                const res = await runWithSpan(
+                  ctx,
+                  {
+                    stage: 5,
+                    kind: 'stage5-audit',
+                    ...(discoverRoundSpanId ? { parentSpanId: discoverRoundSpanId } : {}),
+                    label: `Cross-unit discovery pass ${targetPass} (${scopeLabel})`,
+                    meta: {
+                      scopeLabel,
+                      attempt: activeGlobalRound,
+                      discoveryPass: targetPass,
+                      shardCount: auditState.shards.length,
+                    },
+                  },
+                  async (auditSpanId) => {
+                    const out = await runShardedCrossUnitAudit({
+                      ctx,
+                      commitOid: activeCommit,
+                      treeOid: activeTree,
+                      scopeLabel,
+                      auditState,
+                      operatorOraclePassed: oracleStatus.operatorOraclePassed,
+                      attempt: Math.max(1, activeGlobalRound),
+                      discoveryPass: targetPass,
+                      ...(targetPass === 2 && invalidFindings.length > 0 ? { invalidFindings } : {}),
+                      ...(targetPass === 2
+                        ? { onlyInvalidatedSinceTree: pass1StartTree ?? options.initialTree }
+                        : {}),
+                      ...(auditSpanId ? { auditSpanId } : {}),
+                    });
+                    if (!out.passed) {
+                      recordStageGates(ctx, 5, generation, scopeLabel, [out]);
+                    }
+                    return out;
+                  },
+                );
+
+                if (ctx.signal?.aborted) {
+                  throw new Error(
+                    `Stage 5 cross-unit discovery (${scopeLabel}) cancelled (${activeRoundLabel})`,
+                  );
+                }
+
+                const actionableBlocking = res.findings.filter(
+                  (f) => f.category !== 'audit-error' && isBlockingFinding(f),
+                );
+                if (res.evidence?.['auditorInvocationFailed'] === true) {
+                  if (actionableBlocking.length === 0) {
+                    const auditErrPack = buildDiagnosticPack([res]);
+                    throw new Error(`${auditFailurePrefix}: ${auditErrPack.summary}`);
+                  }
+                  const erroredShardCount = res.findings.filter((f) => f.category === 'audit-error').length;
+                  ctx.logger.warn(
+                    `Stage 5 discovery pass ${targetPass} (${scopeLabel}) had ${erroredShardCount} failed shard(s) alongside ${actionableBlocking.length} actionable blocking finding(s); remediating healthy findings now`,
+                  );
+                }
+
+                discoveryPass = targetPass;
+                lastAuditedTree = activeTree;
+                auditResult = res;
+                openFindings = actionableBlocking;
+                needsConfirmation = false;
+                preRoundTree = activeTree;
+                previousOpenBlockingCount = openFindings.length;
+                previousOpenCriticalCount = countCriticalFindings(openFindings);
+                consecutiveZeroBurndownRounds = 0;
+
+                if (openFindings.length === 0) {
+                  if (discoveryPass >= maxDiscoveryPasses || (!pass1PromotedEdits && allShardsPassed(auditState))) {
+                    discoveryDone = true;
+                  }
+                } else {
+                  discoveryDone = false;
+                }
+
+                persistState(undefined, false);
+                await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+
+                if (emitRoundSpans && discoverRoundSpanId) {
+                  ctx.endSpan?.(discoverRoundSpanId, 'ok');
+                }
+                return {
+                  discoveryPass,
+                  passed: openFindings.length === 0,
+                  findingCount: openFindings.length,
+                };
+              } catch (err) {
+                if (emitRoundSpans && discoverRoundSpanId) {
+                  ctx.endSpan?.(discoverRoundSpanId, ctx.signal?.aborted ? 'cancelled' : 'failed', {
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                }
+                throw err;
+              }
+            },
+          }),
+
+          // 2b: Inner Fast Burn-Down + Diff-Anchored Confirmation Loop
+          loop<PipelineContext>({
+            id: `stage5-burndown-loop-${scopeLabel}`,
+            name: `Stage 5 (${scopeLabel}): Inner Burn-Down Loop`,
+            dependsOn: ['stage5-discover'],
+            maxIterations: maxAttempts,
+            while: () => hasOpenBlockingFindings(openFindings) && sessionAttemptsUsed < maxAttempts,
+            do: [
+              // 2b-i: $0 deterministic connected-component partitioning + parallel CoW remediation
+              step<PipelineContext>({
+                id: 'stage5-remediate',
+                name: `Stage 5 (${scopeLabel}): Deterministic Partition & Verify-Before-Promote Remediation`,
+                run: async (execCtx) => {
+                  currentExecCtx = execCtx;
+                  activeCommit = await ctx.gitRepo.getTipCommit();
+                  activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+
+                  if (!hasOpenBlockingFindings(openFindings)) {
+                    return { skipped: true };
+                  }
+
+                  // Resumed right after stage5-resume-active-batch drained edits/feedback -> confirm first
+                  if (needsConfirmation) {
+                    sessionAttemptsUsed += 1;
+                    activeGlobalRound = priorRounds + sessionAttemptsUsed;
+                    activeRoundLabel = formatRoundLabel(sessionAttemptsUsed, activeGlobalRound);
+                    activeRoundSpanId = emitRoundSpans
+                      ? ctx.startSpan?.({
+                          stage: 5,
+                          kind: 'stage5-round',
+                          ...(parentSpanId ? { parentSpanId } : {}),
+                          label: `Stage 5 ${activeRoundLabel}`,
+                          meta: { round: activeGlobalRound, attempt: activeGlobalRound, sessionAttempt: sessionAttemptsUsed, maxAttempts },
+                        })
+                      : parentSpanId;
+                    return { skippedForConfirmation: true };
+                  }
+
+                  sessionAttemptsUsed += 1;
+                  activeGlobalRound = priorRounds + sessionAttemptsUsed;
+                  activeRoundLabel = formatRoundLabel(sessionAttemptsUsed, activeGlobalRound);
+                  activeRoundSpanId = emitRoundSpans
+                    ? ctx.startSpan?.({
+                        stage: 5,
+                        kind: 'stage5-round',
+                        ...(parentSpanId ? { parentSpanId } : {}),
+                        label: `Stage 5 ${activeRoundLabel}`,
+                        meta: { round: activeGlobalRound, attempt: activeGlobalRound, sessionAttempt: sessionAttemptsUsed, maxAttempts },
+                      })
+                    : parentSpanId;
+
+                  const blockingFindings = openFindings.filter(isBlockingFinding);
+                  preRoundTree = activeTree;
+
+                  activeBatch = buildDeterministicRemediationBatch({
+                    ctx,
+                    stage: 5,
+                    kind: 'audit',
+                    commitOid: activeCommit,
+                    treeOid: activeTree,
+                    scopeLabel,
+                    globalRound: activeGlobalRound,
+                    blockingFindings,
+                    findingHistory,
+                  });
+                  persistState();
+
+                  const batchRes = await executeRemediationBatch({
+                    ctx,
+                    stage: 5,
+                    kind: 'audit',
+                    scopeLabel,
+                    globalRound: activeGlobalRound,
+                    batch: activeBatch,
+                    blockingFindingsById: indexFindingsById(blockingFindings),
+                    findingHistory,
+                    cacheKey,
+                    onPersist: (updatedBatch) => {
+                      if (discoveryPass === 1 && updatedBatch.lastPromotedTree !== updatedBatch.preBatchTree) {
+                        pass1PromotedEdits = true;
+                      }
+                      persistState(updatedBatch);
+                    },
+                    ...(activeRoundSpanId ? { parentSpanId: activeRoundSpanId } : {}),
+                  });
+
+                  activeCommit = batchRes.commitOid;
+                  activeTree = batchRes.treeOid;
+                  activeBatch = undefined;
+                  if (batchRes.verifiedOracleStatus) {
+                    oracleStatus = batchRes.verifiedOracleStatus;
+                  }
+
+                  if (batchRes.promotedCount > 0) {
+                    if (discoveryPass === 1) pass1PromotedEdits = true;
+                    resolverFeedback = [...batchRes.resolverFeedback];
+                    needsConfirmation = true;
+                    persistState(undefined, false);
+                    return { promotedCount: batchRes.promotedCount };
+                  }
+
+                  if (batchRes.resolverFeedback.length > 0) {
+                    // Do NOT increment stall counter yet — force diff-anchored confirmation
+                    // on the unchanged tree so the auditor re-evaluates contested findings.
+                    resolverFeedback = [...batchRes.resolverFeedback];
+                    needsConfirmation = true;
+                    persistState(undefined, false);
+                    ctx.logger.info(
+                      `Stage 5 remediation batch ${batchRes.batch.batchId} (${activeRoundLabel}) promoted 0 edits with resolver feedback for ${batchRes.resolverFeedback.reduce((n, f) => n + f.findingIds.length, 0)} contested finding(s); forcing diff-anchored confirmation`,
+                    );
+                    return { promotedCount: 0, forcedConfirmation: true };
+                  }
+
+                  // 0 edits promoted WITHOUT resolverFeedback -> increment stall counter immediately
+                  needsConfirmation = false;
+                  consecutiveZeroBurndownRounds += 1;
+                  persistState();
+                  ctx.logger.warn(
+                    `Stage 5 remediation batch ${batchRes.batch.batchId} (${activeRoundLabel}) promoted 0 items without resolver feedback — zero-burn-down ${consecutiveZeroBurndownRounds}/${MAX_STAGE5_ZERO_BURNDOWN_ROUNDS}`,
+                  );
+                  if (consecutiveZeroBurndownRounds >= MAX_STAGE5_ZERO_BURNDOWN_ROUNDS) {
+                    const pack = buildDiagnosticPack([
+                      makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
+                    ]);
+                    endActiveRoundSpan('failed', 'zero-burn-down stall');
+                    throw new Error(
+                      `${stallPrefix} after ${consecutiveZeroBurndownRounds} consecutive zero-burn-down round(s) (${activeRoundLabel}): ${pack.summary}`,
+                    );
+                  }
+                  endActiveRoundSpan('ok');
+                  return { promotedCount: 0 };
+                },
+              }),
+
+              // 2b-ii: Live read-only diff-anchored confirmation with per-ID verdicts & net burn-down check
+              step<PipelineContext>({
+                id: 'stage5-confirm',
+                name: `Stage 5 (${scopeLabel}): Diff-Anchored Confirmation`,
+                dependsOn: ['stage5-remediate'],
+                run: async (execCtx) => {
+                  currentExecCtx = execCtx;
+                  try {
+                    if (!needsConfirmation || !hasOpenBlockingFindings(openFindings)) {
+                      return { skipped: true };
+                    }
+
+                    activeCommit = await ctx.gitRepo.getTipCommit();
+                    activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+                    const effectivePreRoundTree = preRoundTree ?? activeTree;
+                    const feedbackForConfirm = [...resolverFeedback];
+
+                    const confirmRes = await runStage5DiffConfirmation({
+                      ctx,
+                      commitOid: activeCommit,
+                      treeOid: activeTree,
+                      preRoundTree: effectivePreRoundTree,
+                      scopeLabel,
+                      round: Math.max(1, activeGlobalRound),
+                      openFindings,
+                      operatorOraclePassed: oracleStatus.operatorOraclePassed,
+                      ...(feedbackForConfirm.length > 0 ? { resolverFeedback: feedbackForConfirm } : {}),
+                      ...(activeRoundSpanId ? { parentSpanId: activeRoundSpanId } : {}),
+                    });
+
+                    // Clear resolverFeedback after confirmation runs
+                    resolverFeedback = [];
+                    needsConfirmation = false;
+                    preRoundTree = activeTree;
+                    lastAuditedTree = activeTree;
+
+                    if (ctx.signal?.aborted) {
+                      throw new Error(
+                        `Stage 5 diff-anchored confirmation (${scopeLabel}) cancelled (${activeRoundLabel})`,
+                      );
+                    }
+                    if (!confirmRes.ok) {
+                      throw new Error(
+                        `${auditFailurePrefix}: ${confirmRes.errorMessage ?? 'Diff-anchored confirmation failed'}`,
+                      );
+                    }
+
+                    for (const cf of confirmRes.checkedFiles) confirmationCheckedFiles.add(cf);
+                    for (const cs of confirmRes.checkedSymbols) confirmationCheckedSymbols.add(cs);
+
+                    if (confirmRes.newlyInvalidFindings.length > 0) {
+                      const existingInvalidIds = new Set(invalidFindings.map((i) => i.findingId));
+                      for (const inv of confirmRes.newlyInvalidFindings) {
+                        if (!existingInvalidIds.has(inv.findingId)) {
+                          existingInvalidIds.add(inv.findingId);
+                          invalidFindings.push(inv);
+                        }
+                      }
+                    }
+
+                    openFindings = [...confirmRes.remainingOpenFindings];
+
+                    const burndown = evaluateStage5BurndownProgress({
+                      openFindings,
+                      ...(previousOpenBlockingCount !== undefined
+                        ? { previousOpenBlockingCount }
+                        : {}),
+                      ...(previousOpenCriticalCount !== undefined
+                        ? { previousOpenCriticalCount }
+                        : {}),
+                      consecutiveZeroBurndownRounds,
+                    });
+                    previousOpenBlockingCount = burndown.openBlockingCount;
+                    previousOpenCriticalCount = burndown.openCriticalCount;
+                    consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
+
+                    if (openFindings.length > 0) {
+                      const failedGate = makeOpenFindingsDiagnosticGate(
+                        scopeLabel,
+                        activeTree,
+                        openFindings,
+                      );
+                      auditResult = failedGate;
+                      recordStageGates(ctx, 5, generation, scopeLabel, [failedGate]);
+                    } else {
+                      // Mark any shards that had Pass 1 findings clean once openFindings burned down to 0
+                      for (const st of auditState.shardStates.values()) {
+                        if (st.discoveryPassesRun > 0 && !st.lastPassed) {
+                          st.lastPassed = true;
+                        }
+                      }
+                      discoveryDone =
+                        discoveryPass >= maxDiscoveryPasses
+                        || (!pass1PromotedEdits && allShardsPassed(auditState));
+                    }
+
+                    persistState(undefined, false);
+                    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+
+                    if (burndown.stalled) {
+                      persistState();
+                      const pack = buildDiagnosticPack([
+                        makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
+                      ]);
+                      throw new Error(
+                        `${stallPrefix} after ${consecutiveZeroBurndownRounds} consecutive zero-burn-down round(s) (${activeRoundLabel}): ${pack.summary}`,
+                      );
+                    }
+
+                    return {
+                      remainingOpen: openFindings.length,
+                      confirmedFixed: confirmRes.confirmedFixedIds.length,
+                      invalidClosed: confirmRes.newlyInvalidFindings.length,
+                      regressionsAdded: confirmRes.newlyAddedRegressions.length,
+                    };
+                  } finally {
+                    endActiveRoundSpan(ctx.signal?.aborted ? 'cancelled' : 'ok');
+                  }
+                },
+              }),
+            ],
+          }),
+        ],
+      }),
+
+      // Step 3: Single end-of-convergence Cold Certification + Synthesized Passing Audit GateResult
+      step<PipelineContext>({
+        id: 'stage5-cold-certify',
+        name: `Stage 5 (${scopeLabel}): Cold Certification & Positive Evidence Synthesis`,
+        dependsOn: [`stage5-discovery-loop-${scopeLabel}`],
+        run: async (execCtx) => {
+          currentExecCtx = execCtx;
+          activeCommit = await ctx.gitRepo.getTipCommit();
+          activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+
+          if (hasOpenBlockingFindings(openFindings)) {
+            const pack = buildDiagnosticPack([
+              makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
+            ]);
+            throw new Error(
+              priorRounds > 0
+                ? `${auditFailurePrefix} after ${maxAttempts} attempt(s) (${activeRoundLabel}): ${pack.summary}`
+                : `${auditFailurePrefix} after ${maxAttempts} attempt(s): ${pack.summary}`,
+            );
+          }
+          if (!allShardsPassed(auditState)) {
+            throw new Error(
+              `${auditFailurePrefix}: one or more cross-unit audit shards did not complete cleanly`,
+            );
           }
 
-          if (!coldVerify.passed) {
-            const coldPack = buildDiagnosticPack(coldVerify.results);
-            if (sessionAttempt >= maxAttempts) {
-              throw new Error(
-                `${verifyFailurePrefix} after ${maxAttempts} attempt(s) (${roundLabel}): ${coldPack.summary}`,
-              );
-            }
-            ctx.logger.warn(
-              `Stage 5 cold-cache verification (${scopeLabel}) failed (${roundLabel}); invoking oracle regression guard`,
+          if (!hasColdCertificationOnTree(ctx, generation, activeTree)) {
+            ctx.logger.info(
+              `Stage 5 (${scopeLabel}) all discovery passes and burn-down converged with 0 open blocking findings; running mandatory cold-cache verification on tree ${activeTree.slice(0, 12)}`,
             );
-            const guardRes = await runOracleRegressionGuard(roundSpanId, {
-              initialVerify: coldVerify,
+            const coldVerify = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
+              stage: 5,
               warmCache: false,
+              ...(parentSpanId ? { parentSpanId } : {}),
             });
-            auditResult = undefined;
-            lastAuditedTree = undefined;
-            if (guardRes === 'no-progress') {
+            await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+
+            if (ctx.signal?.aborted) {
               throw new Error(
-                `${verifyFailurePrefix} (${roundLabel}): cold-cache verification could not be repaired and tree ${activeTree.slice(0, 12)} cannot be rolled back: ${coldPack.summary}`,
+                `Stage 5 cold-cache verification (${scopeLabel}) cancelled (${activeRoundLabel})`,
               );
             }
-            if (guardRes === 'rolled-back') {
-              consecutiveNoProgressRounds += 1;
-              if (consecutiveNoProgressRounds >= MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS) {
+
+            if (!coldVerify.passed) {
+              const coldPack = buildDiagnosticPack(coldVerify.results);
+              if (sessionAttemptsUsed >= maxAttempts) {
                 throw new Error(
-                  `${stallPrefix} after ${consecutiveNoProgressRounds} consecutive no-progress round(s) (${roundLabel}): ${coldPack.summary}`,
+                  `${verifyFailurePrefix} after ${maxAttempts} attempt(s) (${activeRoundLabel}): ${coldPack.summary}`,
                 );
               }
-            }
-            return 'continue';
-          }
-
-          lastKnownOracleGreenTree = activeTree;
-          oracleStatus = {
-            operatorOraclePassed: coldVerify.operatorOraclePassed,
-            synthesizedOracleVerified: coldVerify.synthesizedOracleVerified,
-          };
-        }
-
-        return 'passed';
-      }
-
-      // Step 4: Audit failed -> failure signature check, triage (allowDisputes: true), execute WPs, oracle guard
-      const actionableAuditResult: GateResult =
-        auditResult.evidence?.['auditorInvocationFailed'] === true
-          ? {
-              ...auditResult,
-              findings: auditResult.findings.filter((f) => f.category !== 'audit-error'),
-            }
-          : auditResult;
-
-      if (auditedThisRound) {
-        const currentSig = computeStage4FailureSignature([actionableAuditResult]);
-        if (previousFailureSig) {
-          if (currentSig.signature === previousFailureSig.signature) {
-            consecutiveSameFailureWithEdits += 1;
-            ctx.logger.warn(
-              `Stage 5 ${roundLabel} (${scopeLabel}) produced identical audit failure signature (${currentSig.signature}; ${currentSig.totalUniqueFindings} finding(s)) — unchanged-failure ${consecutiveSameFailureWithEdits}/${MAX_STAGE5_SAME_FAILURE_WITH_EDITS}`,
-            );
-            if (consecutiveSameFailureWithEdits >= MAX_STAGE5_SAME_FAILURE_WITH_EDITS) {
-              const stallPack = buildDiagnosticPack([actionableAuditResult]);
-              throw new Error(
-                `${stallPrefix} after ${consecutiveSameFailureWithEdits} consecutive edit round(s) with identical failure signature (${roundLabel}): ${stallPack.summary}`,
+              ctx.logger.warn(
+                `Stage 5 cold-cache verification (${scopeLabel}) failed (${activeRoundLabel}); running bounded in-lease cold repair`,
               );
+              const preRepairTree = activeTree;
+              const repairRes = await runInLeaseColdRepair({
+                ctx,
+                commitOid: activeCommit,
+                treeOid: activeTree,
+                scopeLabel,
+                round: Math.max(1, activeGlobalRound),
+                initialVerify: coldVerify,
+                ...(parentSpanId ? { parentSpanId } : {}),
+              });
+              if (!repairRes.repaired) {
+                throw new Error(
+                  `${verifyFailurePrefix} (${activeRoundLabel}): cold-cache verification failed and could not be repaired in-lease: ${coldPack.summary}`,
+                );
+              }
+              activeCommit = repairRes.commitOid;
+              activeTree = repairRes.treeOid;
+              oracleStatus = {
+                operatorOraclePassed: repairRes.operatorOraclePassed,
+                synthesizedOracleVerified: repairRes.synthesizedOracleVerified,
+              };
+
+              // Re-audit ONLY shards invalidated by cold repair so the repaired tree is audited
+              const postRepairAudit = await runShardedCrossUnitAudit({
+                ctx,
+                commitOid: activeCommit,
+                treeOid: activeTree,
+                scopeLabel,
+                auditState,
+                operatorOraclePassed: oracleStatus.operatorOraclePassed,
+                attempt: Math.max(1, activeGlobalRound + 1),
+                discoveryPass: Math.min(maxDiscoveryPasses, Math.max(1, discoveryPass)),
+                ...(invalidFindings.length > 0 ? { invalidFindings } : {}),
+                onlyInvalidatedSinceTree: preRepairTree,
+                ...(parentSpanId ? { auditSpanId: parentSpanId } : {}),
+              });
+              if (!postRepairAudit.passed) {
+                recordStageGates(ctx, 5, generation, scopeLabel, [postRepairAudit]);
+                const postPack = buildDiagnosticPack([postRepairAudit]);
+                throw new Error(`${auditFailurePrefix}: ${postPack.summary}`);
+              }
+            } else {
+              oracleStatus = {
+                operatorOraclePassed: coldVerify.operatorOraclePassed,
+                synthesizedOracleVerified: coldVerify.synthesizedOracleVerified,
+              };
             }
-          } else {
-            ctx.logger.info(
-              `Stage 5 ${roundLabel} (${scopeLabel}) progressed: ${previousFailureSig.totalUniqueFindings} -> ${currentSig.totalUniqueFindings} finding(s)`,
-            );
-            consecutiveSameFailureWithEdits = 0;
           }
-        }
-        previousFailureSig = currentSig;
-      }
 
-      const pack = buildDiagnosticPack([actionableAuditResult]);
-      if (sessionAttempt >= maxAttempts) {
-        throw new Error(
-          priorRounds > 0
-            ? `${auditFailurePrefix} after ${maxAttempts} attempt(s) (${roundLabel}): ${pack.summary}`
-            : `${auditFailurePrefix} after ${maxAttempts} attempt(s): ${pack.summary}`,
-        );
-      }
-
-      const rawBlocking = actionableAuditResult.findings.filter(
-        (f) => f.severity === 'critical' || f.severity === 'major',
-      );
-      const blockingFindings =
-        rawBlocking.length > 0 ? rawBlocking : actionableAuditResult.findings;
-
-      const triageRes = await runRemediationTriage({
-        ctx,
-        stage: 5,
-        kind: 'audit',
-        commitOid: activeCommit,
-        treeOid: activeTree,
-        scopeLabel,
-        globalRound,
-        blockingFindings,
-        findingHistory,
-        allowDisputes: true,
-        disputeCounts,
-        ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-      });
-
-      const triageDisputes = triageRes.disputedFindings;
-      let promotedCount = 0;
-      let resolverDisputes: readonly DisputedFinding[] = [];
-      let completedBatch: RemediationBatch =
-        triageDisputes.length > 0
-          ? { ...triageRes.batch, triageDisputes: [...triageDisputes] }
-          : triageRes.batch;
-
-      if (triageRes.batch.packages.length > 0) {
-        activeBatch = completedBatch;
-        persistState();
-
-        const batchRes = await executeRemediationBatch({
-          ctx,
-          stage: 5,
-          kind: 'audit',
-          scopeLabel,
-          globalRound,
-          batch: activeBatch,
-          blockingFindingsById: collectAuditStateFindings(auditState, blockingFindings),
-          findingHistory,
-          cacheKey,
-          allowDisputes: true,
-          disputeCounts,
-          onPersist: (updatedBatch) => persistState(updatedBatch),
-          ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-        });
-
-        activeCommit = batchRes.commitOid;
-        activeTree = batchRes.treeOid;
-        activeBatch = undefined;
-        promotedCount = batchRes.promotedCount;
-        resolverDisputes = batchRes.disputedFindings;
-        completedBatch = batchRes.batch;
-      }
-
-      if (promotedCount > 0) {
-        consecutiveNoProgressRounds = 0;
-        pendingOracleGuard = {
-          batch: completedBatch,
-          preBatchTree: completedBatch.preBatchTree,
-          postBatchCommit: activeCommit,
-          postBatchTree: activeTree,
-          round: globalRound,
-          resolverDisputes: [...resolverDisputes],
-          triageDisputes: [...triageDisputes],
-        };
-        persistState();
-
-        const guardOutcome = await runOracleRegressionGuard(roundSpanId);
-        auditResult = undefined;
-        lastAuditedTree = undefined;
-        if (guardOutcome !== 'passed') {
-          consecutiveNoProgressRounds += 1;
-          ctx.logger.warn(
-            `Stage 5 (${scopeLabel}, ${roundLabel}) ${guardOutcome === 'rolled-back' ? 'rolled back' : 'failed to restore'} oracle-regressing audit batch — no-progress ${consecutiveNoProgressRounds}/${MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS}`,
-          );
-          if (consecutiveNoProgressRounds >= MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS) {
-            throw new Error(
-              `${stallPrefix} after ${consecutiveNoProgressRounds} consecutive no-progress round(s) (${roundLabel}): ${pack.summary}`,
-            );
+          const synthesizedAuditGate = synthesizeStage5PassingAuditGateResult({
+            scopeLabel,
+            treeOid: activeTree,
+            auditState,
+            discoveryPass: Math.max(1, discoveryPass),
+            confirmationCheckedFiles: [...confirmationCheckedFiles],
+            confirmationCheckedSymbols: [...confirmationCheckedSymbols],
+            waivers: ctx.spec.policy.waivers,
+          });
+          if (!synthesizedAuditGate.passed) {
+            const synthPack = buildDiagnosticPack([synthesizedAuditGate]);
+            throw new Error(`${auditFailurePrefix}: ${synthPack.summary}`);
           }
-        }
-        return 'continue';
-      }
+          recordStageGates(ctx, 5, generation, scopeLabel, [synthesizedAuditGate]);
 
-      const combinedDisputes = dedupDisputes([...triageDisputes, ...resolverDisputes]);
-      if (combinedDisputes.length > 0) {
-        pendingDisputes = dedupDisputes([...pendingDisputes, ...combinedDisputes]);
-        pendingAdjudicationWasZeroEdit = true;
-        persistState();
-        ctx.logger.info(
-          `Stage 5 (${scopeLabel}, ${roundLabel}): queued ${combinedDisputes.length} disputed finding(s) for targeted zero-edit adjudication`,
-        );
-        return 'continue';
-      }
+          auditResult = synthesizedAuditGate;
+          lastAuditedTree = activeTree;
+          flowState = { ...flowState, converged: true };
+          persistState(undefined, false);
+          return { converged: true };
+        },
+      }),
+    ],
+    `Stage 5 nested Cadre discovery & burn-down audit convergence flow (${scopeLabel})`,
+  );
 
-      consecutiveNoProgressRounds += 1;
-      persistState();
-      ctx.logger.warn(
-        `Stage 5 remediation batch ${completedBatch.batchId} (${roundLabel}) promoted 0 Work Packages and emitted 0 disputes — stall ${consecutiveNoProgressRounds}/${MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS}`,
-      );
-      if (consecutiveNoProgressRounds >= MAX_STAGE5_CONSECUTIVE_NO_PROGRESS_ROUNDS) {
-        throw new Error(
-          `${stallPrefix} after ${consecutiveNoProgressRounds} consecutive no-progress round(s) (${roundLabel}): ${pack.summary}`,
-        );
-      }
+  const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+    ledger: ctx.ledger,
+    gitRepo: ctx.gitRepo,
+    getExpectedGeneration: () => ctx.getGeneration(),
+  });
+  try {
+    await runCadreFlowUnwrapped(stage5ConvergenceFlow, ctx, {
+      checkpoint,
+      cancelMessage: `Stage 5 cross-unit audit (${scopeLabel}) cancelled`,
+    });
+  } catch (err) {
+    endActiveRoundSpan(
+      ctx.signal?.aborted ? 'cancelled' : 'failed',
+      err instanceof Error ? err.message : String(err),
+    );
+    throw err;
+  }
 
-      return 'continue';
+  if (flowState.converged && auditResult) {
+    return {
+      commitOid: activeCommit,
+      treeOid: activeTree,
+      operatorOraclePassed: oracleStatus.operatorOraclePassed,
+      synthesizedOracleVerified: oracleStatus.synthesizedOracleVerified,
+      auditResult,
+      auditShards: serializeStage5AuditState(auditState),
     };
-
-    const roundStatus = emitRoundSpans
-      ? await runWithSpan(
-          ctx,
-          {
-            stage: 5,
-            kind: 'stage5-round',
-            ...(parentSpanId ? { parentSpanId } : {}),
-            label: `Stage 5 ${roundLabel}`,
-            meta: { round: globalRound, attempt: globalRound, sessionAttempt, maxAttempts },
-          },
-          (roundSpanId) => executeRound(roundSpanId),
-        )
-      : await executeRound(parentSpanId);
-
-    if (roundStatus === 'passed') {
-      return {
-        commitOid: activeCommit,
-        treeOid: activeTree,
-        operatorOraclePassed: oracleStatus.operatorOraclePassed,
-        synthesizedOracleVerified: oracleStatus.synthesizedOracleVerified,
-        auditResult: auditResult!,
-      };
-    }
   }
 
   throw new Error(`${auditFailurePrefix} after ${maxAttempts} attempt(s)`);
@@ -1174,6 +1320,8 @@ async function runFinalizationRoleImpl(
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const maxRoleAttempts = Math.max(1, 1 + ctx.spec.verification.maxFinalRetries);
+  const cacheKey = resolveConvergenceCacheKey(ctx);
+  const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
   const baseCommit = await ctx.gitRepo.getTipCommit();
   const baseTree = await ctx.gitRepo.getCommitTree(baseCommit);
 
@@ -1184,6 +1332,7 @@ async function runFinalizationRoleImpl(
   for (let roleAttempt = 1; roleAttempt <= maxRoleAttempts; roleAttempt++) {
     const lease = await ctx.worktreePool.acquire(baseCommit, {
       leaseId: `stage5-${role}-a${roleAttempt}-${randomUUID().slice(0, 8)}`,
+      ...(hasCacheSeed ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey } : {}),
     });
 
     try {
@@ -1208,11 +1357,12 @@ async function runFinalizationRoleImpl(
         generation,
         prompt,
         cwd: lease.path,
-        writableDirs: [lease.path],
+        writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
         readOnlyDirs: [ctx.spec.source.path],
         attempt: roleAttempt,
         mcpServers: ctx.getMcpServers(),
         signal: ctx.signal,
+        extraEnv: lease.env,
       });
 
       if (!launched.ok) {
@@ -1267,8 +1417,6 @@ async function runFinalizationRoleImpl(
   }
 
   const scopeLabel = `final-${role}`;
-  const cacheKey = resolveConvergenceCacheKey(ctx);
-  const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
 
   for (let attempt = 1; attempt <= maxRoleAttempts; attempt++) {
     let verifyRes = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
@@ -1339,7 +1487,7 @@ async function runFinalizationRoleImpl(
         diagnosticPack: {
           attempt,
           reason: `Stage 5 post-${role} verification failed (attempt ${attempt}/${maxRoleAttempts})`,
-          commandOutput: formatFullStage4Diagnostics(verifyRes.results, MAX_ORACLE_GUARD_DIAG_CHARS) || pack.summary,
+          commandOutput: formatFullStage4Diagnostics(verifyRes.results, MAX_STAGE5_REPAIR_DIAG_CHARS) || pack.summary,
           findings: pack.findings,
         },
       });
@@ -1425,288 +1573,446 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
   let verifiedTree = await ctx.gitRepo.getCommitTree(verifiedCommit);
 
   const existingVerifiedSp = ctx.ledger.getSafePoint('verified');
+  const rewoundToVerified =
+    ctx.fromSafePoint === 'verified'
+    && existingVerifiedSp !== undefined
+    && existingVerifiedSp.treeOid === verifiedTree;
   const alreadyAtCurrentGenVerified =
     existingVerifiedSp !== undefined
-    && existingVerifiedSp.generation === generation
-    && existingVerifiedSp.treeOid === verifiedTree;
+    && existingVerifiedSp.treeOid === verifiedTree
+    && (existingVerifiedSp.generation === generation || rewoundToVerified);
 
   let operatorOraclePassed = false;
   let synthesizedOracleVerified = false;
   let openAuditDebtUnits: string[] = [];
+  let verifiedAuditShards: readonly Stage5AuditShardSnapshot[] = [];
   let unitCerts: UnitCertificate[] = ctx.ledger
     .listUnits()
     .map((u) => u.cert)
     .filter((c): c is UnitCertificate => c !== undefined);
-
-  if (alreadyAtCurrentGenVerified) {
-    const detected = detectOracleStatusFromLedger(ctx, generation, verifiedTree);
-    operatorOraclePassed = detected.operatorOraclePassed;
-    synthesizedOracleVerified = detected.synthesizedOracleVerified;
-    ctx.logger.info(
-      `Stage 5 resuming directly after already-certified safe/verified on tree ${verifiedTree.slice(0, 12)}`,
-    );
-  } else {
-    // 1. Count prior Stage 5 rounds for resume continuity
-    const priorGateRounds = countConvergenceRounds(
-      ctx.ledger.listGateResults({ generation, scopeId: 'verified' }),
-      'verified',
-    );
-    const priorStage5Spans = ctx.ledger
-      .listSpans({ generation, stage: 5 })
-      .filter((span) => span.spanId !== stageSpanId);
-    let maxPriorRoundSpan = 0;
-    let maxPriorActionSpan = 0;
-    for (const span of priorStage5Spans) {
-      if (span.kind === 'stage5-round') {
-        const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
-        if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorRoundSpan) {
-          maxPriorRoundSpan = Math.floor(rawRound);
-        }
-      } else if (
-        (span.kind === 'stage5-resolver' || span.kind === 'stage5-triage' || span.kind === 'stage5-dispute')
-        && (span.meta?.['scopeLabel'] === undefined || span.meta?.['scopeLabel'] === 'verified')
-      ) {
-        const rawAttempt = span.meta?.['round'] ?? span.meta?.['attempt'];
-        if (typeof rawAttempt === 'number' && Number.isFinite(rawAttempt) && rawAttempt > maxPriorActionSpan) {
-          maxPriorActionSpan = Math.floor(rawAttempt);
-        }
-      }
-    }
-    const priorVerifiedRounds = Math.max(priorGateRounds, maxPriorRoundSpan, maxPriorActionSpan);
-    if (priorVerifiedRounds > 0) {
-      ctx.logger.info(
-        `Stage 5 resuming after ${priorVerifiedRounds} prior round(s); per-invocation budget is ${maxAttempts} round(s)`,
-      );
-    }
-
-    const verifiedConvergence = await runStage5AuditConvergenceLoop({
-      ctx,
-      scopeLabel: 'verified',
-      initialCommit: verifiedCommit,
-      initialTree: verifiedTree,
-      maxAttempts,
-      priorRounds: priorVerifiedRounds,
-      parentSpanId: stageSpanId,
-      emitRoundSpans: true,
-      consumeStage4Handoff: true,
-      auditFailurePrefix: 'Stage 5 cross-unit audit failed before safe/verified',
-      verifyFailurePrefix: 'Stage 5 cold-cache verification failed before safe/verified',
-      stallPrefix: 'Stage 5 convergence stalled',
-    });
-
-    verifiedCommit = verifiedConvergence.commitOid;
-    verifiedTree = verifiedConvergence.treeOid;
-    operatorOraclePassed = verifiedConvergence.operatorOraclePassed;
-    synthesizedOracleVerified = verifiedConvergence.synthesizedOracleVerified;
-
-    ctx.ledger.clearStage5RemediationState(generation, 'verified');
-
-    // 2. Obligation Ledger closure -> safe/verified
-    for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })) {
-      if (!ob.id.startsWith('routed-audit:')) continue;
-      const updated = ctx.obligationLedger.discharge(
-        ob.id,
-        verifiedTree,
-        'Verified and resolved during Stage 5 cross-unit audit',
-      );
-      ctx.ledger.upsertObligation(generation, updated);
-    }
-
-    settleRemainingObligations(ctx, verifiedTree, operatorOraclePassed);
-    const closure = ctx.obligationLedger.assertClosed();
-    if (!closure.closed) {
-      throw new Error(
-        `Stage 5 Obligation Ledger not closed before safe/verified: ${closure.open} open (${closure.openIds.join(', ')})`,
-      );
-    }
-
-    unitCerts = ctx.ledger
-      .listUnits()
-      .map((u) => u.cert)
-      .filter((c): c is UnitCertificate => c !== undefined);
-
-    const auditDebtObligations = ctx.obligationLedger.list({ kind: 'audit-debt' });
-    const settledDebtUnits = new Set(
-      unitCerts
-        .filter((c) => {
-          const unitObs = auditDebtObligations.filter((o) => o.unitId === c.unitId);
-          return unitObs.length > 0 && unitObs.every((o) => o.status === 'waived' || o.status === 'discharged');
-        })
-        .map((c) => c.unitId),
-    );
-    openAuditDebtUnits = [
-      ...new Set([
-        ...unitCerts
-          .filter(
-            (c) =>
-              c.status === 'provisional'
-              && (c.openAuditDebt?.length ?? 0) > 0
-              && !settledDebtUnits.has(c.unitId),
-          )
-          .map((c) => c.unitId),
-        ...auditDebtObligations
-          .filter((o) => o.status === 'open' && o.unitId)
-          .map((o) => o.unitId!),
-      ]),
-    ].sort();
-
-    if (openAuditDebtUnits.length > 0 && !operatorOraclePassed) {
-      throw new Error(
-        `Stage 5 cannot certify safe/verified while provisional unit(s) carry unwaived open audit debt without a passing differential oracle: ${openAuditDebtUnits.join(', ')}`,
-      );
-    }
-
-    const verifiedSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
-      generation,
-      name: 'verified',
-      kind: 'stage',
-      commitOid: verifiedCommit,
-      treeOid: verifiedTree,
-      unitCerts,
-    });
-    ctx.progress.onSafePointRecorded(verifiedSp.name, verifiedSp.kind);
-    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-  }
 
   let finalCommit = verifiedCommit;
   let finalTree = verifiedTree;
   let finalOperatorOraclePassed = operatorOraclePassed;
   let finalSynthesizedOracleVerified = synthesizedOracleVerified;
   const stoppedAtVerified = boundary.kind === 'verified';
+  let stage5Output: Stage5Output | undefined;
 
-  // 3. Post-safe/verified Finalization: e2e-tester -> doc-writer -> optional refactorer -> final audit & cold verify -> safe/final
-  if (!stoppedAtVerified) {
-    try {
-      const e2eRes = await runFinalizationRole(
-        ctx,
-        'e2e-tester',
-        'Author and execute cross-unit end-to-end integration tests.',
-        stageSpanId,
-      );
-      finalCommit = e2eRes.commitOid;
-      finalTree = e2eRes.treeOid;
-      finalOperatorOraclePassed = e2eRes.operatorOraclePassed;
-      finalSynthesizedOracleVerified = e2eRes.synthesizedOracleVerified;
+  const topStage5Flow = defineFlow<PipelineContext>(
+    STAGE5_TOP_FLOW_ID,
+    [
+      // Step 1: Certified cross-unit parity audit -> safe/verified
+      step<PipelineContext>({
+        id: 'stage5-verified-certification',
+        name: 'Stage 5: Cross-Unit Parity Audit & safe/verified',
+        run: async () => {
+          if (alreadyAtCurrentGenVerified) {
+            const sourceGen = existingVerifiedSp.generation;
+            if (rewoundToVerified && sourceGen !== generation) {
+              const priorPassingGates = ctx.ledger
+                .listGateResults({ generation: sourceGen, treeOid: verifiedTree })
+                .filter((row) => row.passed);
+              if (priorPassingGates.length > 0) {
+                recordStageGates(
+                  ctx,
+                  5,
+                  generation,
+                  'verified',
+                  priorPassingGates.map((row) => ({
+                    gateName: row.gateName,
+                    tier: 3 as const,
+                    passed: true,
+                    treeOid: row.treeOid,
+                    durationMs: 0,
+                    findings: [],
+                    evidence: {
+                      ...(row.evidence ?? {}),
+                      carriedFromGeneration: sourceGen,
+                    },
+                  })),
+                );
+              }
+              const refreshedSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+                generation,
+                name: 'verified',
+                kind: 'stage',
+                commitOid: verifiedCommit,
+                treeOid: verifiedTree,
+                unitCerts,
+              });
+              ctx.progress.onSafePointRecorded(refreshedSp.name, refreshedSp.kind);
+              await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+            }
+            const detected = detectOracleStatusFromLedger(ctx, generation, verifiedTree);
+            operatorOraclePassed = detected.operatorOraclePassed;
+            synthesizedOracleVerified = detected.synthesizedOracleVerified;
+            finalCommit = verifiedCommit;
+            finalTree = verifiedTree;
+            finalOperatorOraclePassed = operatorOraclePassed;
+            finalSynthesizedOracleVerified = synthesizedOracleVerified;
+            ctx.logger.info(
+              `Stage 5 resuming directly after already-certified safe/verified on tree ${verifiedTree.slice(0, 12)}`,
+            );
+            return { verifiedCommit, verifiedTree, skipped: true };
+          }
 
-      const docRes = await runFinalizationRole(
-        ctx,
-        'doc-writer',
-        'Generate migration documentation, architecture overview, and usage notes.',
-        stageSpanId,
-      );
-      finalCommit = docRes.commitOid;
-      finalTree = docRes.treeOid;
-      finalOperatorOraclePassed = docRes.operatorOraclePassed;
-      finalSynthesizedOracleVerified = docRes.synthesizedOracleVerified;
+          const priorVerifiedRounds = countPriorStageRounds({
+            ctx,
+            stage: 5,
+            generation,
+            scopeLabel: 'verified',
+            excludeSpanId: stageSpanId,
+            roundSpanKind: 'stage5-round',
+            actionSpanKinds: STAGE5_ACTION_SPAN_KINDS,
+            filterActionScope: true,
+          });
+          if (priorVerifiedRounds > 0) {
+            ctx.logger.info(
+              `Stage 5 resuming after ${priorVerifiedRounds} prior round(s); per-invocation budget is ${maxAttempts} round(s)`,
+            );
+          }
 
-      if (ctx.spec.pipeline.polish.enabled) {
-        const polishRes = await runFinalizationRole(
-          ctx,
-          'refactorer',
-          'Perform idiomatic refactoring pass preserving all tests and oracle behavior.',
-          stageSpanId,
-        );
-        finalCommit = polishRes.commitOid;
-        finalTree = polishRes.treeOid;
-        finalOperatorOraclePassed = polishRes.operatorOraclePassed;
-        finalSynthesizedOracleVerified = polishRes.synthesizedOracleVerified;
-      }
+          const verifiedConvergence = await runStage5AuditConvergenceLoop({
+            ctx,
+            scopeLabel: 'verified',
+            initialCommit: verifiedCommit,
+            initialTree: verifiedTree,
+            maxAttempts,
+            priorRounds: priorVerifiedRounds,
+            parentSpanId: stageSpanId,
+            emitRoundSpans: true,
+            auditFailurePrefix: 'Stage 5 cross-unit audit failed before safe/verified',
+            verifyFailurePrefix: 'Stage 5 cold-cache verification failed before safe/verified',
+            stallPrefix: 'Stage 5 convergence stalled',
+          });
 
-      if (finalTree !== verifiedTree) {
-        const finalConvergence = await runStage5AuditConvergenceLoop({
-          ctx,
-          scopeLabel: 'final',
-          initialCommit: finalCommit,
-          initialTree: finalTree,
-          maxAttempts: Math.max(1, 1 + ctx.spec.verification.maxFinalRetries),
-          parentSpanId: stageSpanId,
-          emitRoundSpans: false,
-          consumeStage4Handoff: false,
-          auditFailurePrefix: 'Stage 5 final cross-unit audit failed',
-          verifyFailurePrefix: 'Stage 5 final verification failed',
-          stallPrefix: 'Stage 5 final cross-unit audit failed (convergence stalled)',
-        });
-        finalCommit = finalConvergence.commitOid;
-        finalTree = finalConvergence.treeOid;
-        finalOperatorOraclePassed = finalConvergence.operatorOraclePassed;
-        finalSynthesizedOracleVerified = finalConvergence.synthesizedOracleVerified;
-        ctx.ledger.clearStage5RemediationState(generation, 'final');
-      }
-    } catch (err) {
-      await rollbackIntegrationToTree(ctx, verifiedTree, 'final', {
-        stage: 5,
-        clearScopeState: true,
-      });
-      throw err;
-    }
+          verifiedCommit = verifiedConvergence.commitOid;
+          verifiedTree = verifiedConvergence.treeOid;
+          operatorOraclePassed = verifiedConvergence.operatorOraclePassed;
+          synthesizedOracleVerified = verifiedConvergence.synthesizedOracleVerified;
+          verifiedAuditShards = verifiedConvergence.auditShards;
 
-    const finalSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
-      generation,
-      name: 'final',
-      kind: 'stage',
-      commitOid: finalCommit,
-      treeOid: finalTree,
-      unitCerts,
-    });
-    ctx.progress.onSafePointRecorded(finalSp.name, finalSp.kind);
-  }
+          ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('verified'));
+          // Seed `final` Cadre checkpoint state with `verified`'s shard snapshots
+          // so both same-session finalization and `--until verified` + `resume` carry them cleanly.
+          if (verifiedAuditShards.length > 0) {
+            flushStageCheckpointMetadata({
+              ctx,
+              generation,
+              flowId: stage5ScopeFlowId('final'),
+              metadataKey: STAGE5_STATE_METADATA_KEY,
+              state: Stage5FlowStateSchema.parse({ auditShards: [...verifiedAuditShards] }),
+            });
+          }
 
-  // 4. Compute AssuranceLevel & write ReportGenerator reports
-  const reportGenerator = new ReportGenerator();
-  const reportsDir = join(ctx.stateDir, 'reports');
-  const mergeMetrics = ctx.mergeQueue.getMetrics();
-  const progressSnap = ctx.progress.getSnapshot();
+          // Obligation Ledger closure -> safe/verified
+          for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })) {
+            if (!ob.id.startsWith('routed-audit:')) continue;
+            const updated = ctx.obligationLedger.discharge(
+              ob.id,
+              verifiedTree,
+              'Verified and resolved during Stage 5 cross-unit audit',
+            );
+            ctx.ledger.upsertObligation(generation, updated);
+          }
 
-  const written = await reportGenerator.writeReports(reportsDir, {
-    projectName: ctx.spec.projectName,
-    ledger: ctx.ledger,
-    obligationLedger: ctx.obligationLedger,
-    gitRepo: ctx.gitRepo,
-    finalTreeOid: finalTree,
-    wallTimeMs: progressSnap.wallTimeMs,
-    mergeQueueMetrics: mergeMetrics,
-    effectiveParallelWidth: ctx.frozenPlan?.effectiveParallelWidth ?? 0,
-    serializationRatio: ctx.frozenPlan?.serializationRatio ?? 0,
-    operatorOraclePassed: finalOperatorOraclePassed,
-    synthesizedOracleVerified: finalSynthesizedOracleVerified,
+          settleRemainingObligations(ctx, verifiedTree, operatorOraclePassed);
+          const closure = ctx.obligationLedger.assertClosed();
+          if (!closure.closed) {
+            throw new Error(
+              `Stage 5 Obligation Ledger not closed before safe/verified: ${closure.open} open (${closure.openIds.join(', ')})`,
+            );
+          }
+
+          unitCerts = ctx.ledger
+            .listUnits()
+            .map((u) => u.cert)
+            .filter((c): c is UnitCertificate => c !== undefined);
+
+          const auditDebtObligations = ctx.obligationLedger.list({ kind: 'audit-debt' });
+          const settledDebtUnits = new Set(
+            unitCerts
+              .filter((c) => {
+                const unitObs = auditDebtObligations.filter((o) => o.unitId === c.unitId);
+                return unitObs.length > 0 && unitObs.every((o) => o.status === 'waived' || o.status === 'discharged');
+              })
+              .map((c) => c.unitId),
+          );
+          openAuditDebtUnits = [
+            ...new Set([
+              ...unitCerts
+                .filter(
+                  (c) =>
+                    c.status === 'provisional'
+                    && (c.openAuditDebt?.length ?? 0) > 0
+                    && !settledDebtUnits.has(c.unitId),
+                )
+                .map((c) => c.unitId),
+              ...auditDebtObligations
+                .filter((o) => o.status === 'open' && o.unitId)
+                .map((o) => o.unitId!),
+            ]),
+          ].sort();
+
+          if (openAuditDebtUnits.length > 0 && !operatorOraclePassed) {
+            throw new Error(
+              `Stage 5 cannot certify safe/verified while provisional unit(s) carry unwaived open audit debt without a passing differential oracle: ${openAuditDebtUnits.join(', ')}`,
+            );
+          }
+
+          const verifiedSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+            generation,
+            name: 'verified',
+            kind: 'stage',
+            commitOid: verifiedCommit,
+            treeOid: verifiedTree,
+            unitCerts,
+          });
+          ctx.progress.onSafePointRecorded(verifiedSp.name, verifiedSp.kind);
+          await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+
+          finalCommit = verifiedCommit;
+          finalTree = verifiedTree;
+          finalOperatorOraclePassed = operatorOraclePassed;
+          finalSynthesizedOracleVerified = synthesizedOracleVerified;
+          return { verifiedCommit, verifiedTree };
+        },
+      }),
+
+      // Step 2: Post-safe/verified Finalization guarded by Cadre catchError rollback
+      ...(!stoppedAtVerified
+        ? [
+            step<PipelineContext>({
+              id: 'stage5-finalization',
+              name: 'Stage 5: Finalization & safe/final',
+              dependsOn: ['stage5-verified-certification'],
+              run: async () => {
+                let finalizationSucceeded = false;
+                let finalizationError: Error | undefined;
+
+                const finalizationNodes = [
+                  step<PipelineContext>({
+                    id: 'stage5-final-e2e-tester',
+                    name: 'Stage 5: e2e-tester',
+                    run: async () => {
+                      const e2eRes = await runFinalizationRole(
+                        ctx,
+                        'e2e-tester',
+                        'Author and execute cross-unit end-to-end integration tests.',
+                        stageSpanId,
+                      );
+                      finalCommit = e2eRes.commitOid;
+                      finalTree = e2eRes.treeOid;
+                      finalOperatorOraclePassed = e2eRes.operatorOraclePassed;
+                      finalSynthesizedOracleVerified = e2eRes.synthesizedOracleVerified;
+                      return e2eRes;
+                    },
+                  }),
+                  step<PipelineContext>({
+                    id: 'stage5-final-doc-writer',
+                    name: 'Stage 5: doc-writer',
+                    dependsOn: ['stage5-final-e2e-tester'],
+                    run: async () => {
+                      const docRes = await runFinalizationRole(
+                        ctx,
+                        'doc-writer',
+                        'Generate migration documentation, architecture overview, and usage notes.',
+                        stageSpanId,
+                      );
+                      finalCommit = docRes.commitOid;
+                      finalTree = docRes.treeOid;
+                      finalOperatorOraclePassed = docRes.operatorOraclePassed;
+                      finalSynthesizedOracleVerified = docRes.synthesizedOracleVerified;
+                      return docRes;
+                    },
+                  }),
+                  ...(ctx.spec.pipeline.polish.enabled
+                    ? [
+                        step<PipelineContext>({
+                          id: 'stage5-final-refactorer',
+                          name: 'Stage 5: refactorer',
+                          dependsOn: ['stage5-final-doc-writer'],
+                          run: async () => {
+                            const polishRes = await runFinalizationRole(
+                              ctx,
+                              'refactorer',
+                              'Perform idiomatic refactoring pass preserving all tests and oracle behavior.',
+                              stageSpanId,
+                            );
+                            finalCommit = polishRes.commitOid;
+                            finalTree = polishRes.treeOid;
+                            finalOperatorOraclePassed = polishRes.operatorOraclePassed;
+                            finalSynthesizedOracleVerified = polishRes.synthesizedOracleVerified;
+                            return polishRes;
+                          },
+                        }),
+                      ]
+                    : []),
+                  step<PipelineContext>({
+                    id: 'stage5-final-audit',
+                    name: 'Stage 5: Final Cross-Unit Audit',
+                    dependsOn: [
+                      ctx.spec.pipeline.polish.enabled
+                        ? 'stage5-final-refactorer'
+                        : 'stage5-final-doc-writer',
+                    ],
+                    run: async () => {
+                      if (finalTree !== verifiedTree) {
+                        const finalConvergence = await runStage5AuditConvergenceLoop({
+                          ctx,
+                          scopeLabel: 'final',
+                          initialCommit: finalCommit,
+                          initialTree: finalTree,
+                          maxAttempts: Math.max(1, 1 + ctx.spec.verification.maxFinalRetries),
+                          parentSpanId: stageSpanId,
+                          emitRoundSpans: false,
+                          ...(verifiedAuditShards.length > 0
+                            ? { initialAuditShards: verifiedAuditShards }
+                            : {}),
+                          resetInvalidatedShardsFromTree: verifiedTree,
+                          auditFailurePrefix: 'Stage 5 final cross-unit audit failed',
+                          verifyFailurePrefix: 'Stage 5 final verification failed',
+                          stallPrefix: 'Stage 5 final cross-unit audit failed (convergence stalled)',
+                        });
+                        finalCommit = finalConvergence.commitOid;
+                        finalTree = finalConvergence.treeOid;
+                        finalOperatorOraclePassed = finalConvergence.operatorOraclePassed;
+                        finalSynthesizedOracleVerified = finalConvergence.synthesizedOracleVerified;
+                      }
+                      ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('final'));
+                      finalizationSucceeded = true;
+                      return { finalCommit, finalTree };
+                    },
+                  }),
+                ];
+
+                const finalizationFlow = defineFlow<PipelineContext>('stage5-finalization', [
+                  catchError<PipelineContext>({
+                    id: 'stage5-finalization-guard',
+                    try: finalizationNodes,
+                    catch: (_execCtx, err) => {
+                      finalizationError =
+                        err instanceof FlowExecutionError && err.cause instanceof Error ? err.cause : err;
+                      return { failed: true };
+                    },
+                    finally: [
+                      step<PipelineContext>({
+                        id: 'stage5-finalization-rollback-if-needed',
+                        run: async () => {
+                          if (!finalizationSucceeded) {
+                            await rollbackIntegrationToTree(ctx, verifiedTree, 'final', {
+                              stage: 5,
+                              clearScopeState: true,
+                              throwOnFailure: false,
+                            });
+                          }
+                        },
+                      }),
+                    ],
+                  }),
+                ]);
+
+                const finalRunner = new FlowRunner<PipelineContext>();
+                const finalFlowRes = await finalRunner.run(finalizationFlow, ctx, { signal: ctx.signal });
+                if (finalizationError) {
+                  throw finalizationError;
+                }
+                if (!finalizationSucceeded || finalFlowRes.status === 'cancelled' || ctx.signal?.aborted) {
+                  if (finalFlowRes.error) {
+                    throw finalFlowRes.error.cause instanceof Error
+                      ? finalFlowRes.error.cause
+                      : finalFlowRes.error;
+                  }
+                  throw new Error('Stage 5 finalization cancelled');
+                }
+
+                const finalSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+                  generation,
+                  name: 'final',
+                  kind: 'stage',
+                  commitOid: finalCommit,
+                  treeOid: finalTree,
+                  unitCerts,
+                });
+                ctx.progress.onSafePointRecorded(finalSp.name, finalSp.kind);
+                return { finalCommit, finalTree };
+              },
+            }),
+          ]
+        : []),
+
+      // Step 3: Compute AssuranceLevel & write ReportGenerator reports
+      step<PipelineContext>({
+        id: 'stage5-write-reports',
+        name: 'Stage 5: Compute Assurance & Write Reports',
+        dependsOn: [stoppedAtVerified ? 'stage5-verified-certification' : 'stage5-finalization'],
+        run: async () => {
+          const reportGenerator = new ReportGenerator();
+          const reportsDir = join(ctx.stateDir, 'reports');
+          const mergeMetrics = ctx.mergeQueue.getMetrics();
+          const progressSnap = ctx.progress.getSnapshot();
+
+          const written = await reportGenerator.writeReports(reportsDir, {
+            projectName: ctx.spec.projectName,
+            ledger: ctx.ledger,
+            obligationLedger: ctx.obligationLedger,
+            gitRepo: ctx.gitRepo,
+            finalTreeOid: finalTree,
+            wallTimeMs: progressSnap.wallTimeMs,
+            mergeQueueMetrics: mergeMetrics,
+            effectiveParallelWidth: ctx.frozenPlan?.effectiveParallelWidth ?? 0,
+            serializationRatio: ctx.frozenPlan?.serializationRatio ?? 0,
+            operatorOraclePassed: finalOperatorOraclePassed,
+            synthesizedOracleVerified: finalSynthesizedOracleVerified,
+          });
+
+          const gateRows = ctx.ledger.listGateResults({ generation, treeOid: finalTree });
+          const assurance = explainAssuranceLevel({
+            finalTreeOid: finalTree,
+            gateResults: gateRows.map((row) => ({
+              gateName: row.gateName,
+              tier: 3,
+              passed: row.passed,
+              treeOid: row.treeOid,
+              durationMs: row.durationMs,
+              findings: row.findings,
+              ...(row.evidence !== undefined ? { evidence: row.evidence } : {}),
+              ...(row.deferred ? { deferred: true } : {}),
+            })),
+            obligationClosure: ctx.obligationLedger.assertClosed(),
+            operatorOraclePassed: finalOperatorOraclePassed,
+            synthesizedOracleVerified: finalSynthesizedOracleVerified,
+            openAuditDebtUnits,
+          });
+
+          if (!stoppedAtVerified) {
+            ctx.ledger.updateRunStatus(generation, 'completed');
+          }
+          await ctx.progress.writeSnapshot(ctx.stateDir);
+
+          stage5Output = {
+            verifiedCommit,
+            verifiedTree,
+            finalCommit,
+            finalTree,
+            assuranceLevel: assurance.level,
+            assuranceReasons: assurance.reasons,
+            report: written.report,
+            reportJsonPath: written.jsonPath,
+            reportMarkdownPath: written.markdownPath,
+            stoppedAtVerified,
+          };
+          return stage5Output;
+        },
+      }),
+    ],
+    'Stage 5 top-level Cadre certification, finalization, and reporting flow',
+  );
+
+  await runCadreFlowUnwrapped(topStage5Flow, ctx, {
+    cancelMessage: 'Stage 5 cancelled',
   });
 
-  const gateRows = ctx.ledger.listGateResults({ generation });
-  const assurance = explainAssuranceLevel({
-    finalTreeOid: finalTree,
-    gateResults: gateRows.map((row) => ({
-      gateName: row.gateName,
-      tier: 3,
-      passed: row.passed,
-      treeOid: row.treeOid,
-      durationMs: row.durationMs,
-      findings: row.findings,
-      ...(row.evidence !== undefined ? { evidence: row.evidence } : {}),
-      ...(row.deferred ? { deferred: true } : {}),
-    })),
-    obligationClosure: ctx.obligationLedger.assertClosed(),
-    operatorOraclePassed: finalOperatorOraclePassed,
-    synthesizedOracleVerified: finalSynthesizedOracleVerified,
-    openAuditDebtUnits,
-  });
-
-  if (!stoppedAtVerified) {
-    ctx.ledger.updateRunStatus(generation, 'completed');
-  }
-  await ctx.progress.writeSnapshot(ctx.stateDir);
-
-  const output: Stage5Output = {
-    verifiedCommit,
-    verifiedTree,
-    finalCommit,
-    finalTree,
-    assuranceLevel: assurance.level,
-    assuranceReasons: assurance.reasons,
-    report: written.report,
-    reportJsonPath: written.jsonPath,
-    reportMarkdownPath: written.markdownPath,
-    stoppedAtVerified,
-  };
-  ctx.stage5 = output;
-  return output;
+  ctx.stage5 = stage5Output!;
+  return stage5Output!;
 }

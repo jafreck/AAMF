@@ -276,37 +276,6 @@ export function makeStandardAgentHandler(
     if (custom) return custom(req);
 
     if (req.role === 'architect') {
-      if (req.taskId?.startsWith('stage4-triage') || req.taskId?.startsWith('stage5-triage')) {
-        const findingIds = [
-          ...new Set(
-            [...req.prompt.matchAll(/^- `([^`]+)` \*\*(?:CRITICAL|MAJOR|MINOR)\*\*/gm)].map(
-              (m) => m[1]!,
-            ),
-          ),
-        ];
-        const ids = findingIds.length > 0 ? findingIds : ['audit:fallback:1'];
-        return {
-          json: {
-            status: 'completed',
-            summary: `Triaged ${ids.length} blocking audit finding(s) into 1 work package`,
-            outputFiles: [],
-            duplicates: [],
-            packages: [
-              {
-                id: 'wp-1',
-                title: 'Remediate cross-unit audit findings',
-                findingIds: ids,
-                targetUnits: units.map((u) => u.id),
-                affectedPaths: units.map((u) => u.targetPath),
-                dependsOn: [],
-                designBrief: 'Resolve all assigned cross-unit audit findings at their root cause across units.',
-                antiPatterns: ['Avoid local per-callsite workarounds'],
-                verificationHint: 'Run workspace build, lint, and tests.',
-              },
-            ],
-          },
-        };
-      }
       return {
         json: {
           status: 'completed',

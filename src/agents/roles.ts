@@ -49,8 +49,8 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
   architect: defineRole({
     role: 'architect',
     stage: 1,
-    stages: [1, 4, 5],
-    capabilities: ['read', 'search', 'source-kb', 'target-kb'],
+    stages: [1],
+    capabilities: ['read', 'search', 'source-kb'],
     defaultTier: 'frontier',
     templateFile: 'architect.md',
     readOnly: true,

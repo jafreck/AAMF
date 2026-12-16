@@ -1580,8 +1580,8 @@ export async function loadConvergenceProgress(
         : 'NULL AS session_id';
     const spanKinds =
       stage === 4
-        ? `'stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-triage', 'stage4-resolver', 'stage4-diff-audit'`
-        : `'stage5-round', 'stage5-triage', 'stage5-resolver', 'stage5-audit', 'stage5-audit-shard', 'stage5-dispute', 'stage5-oracle-guard', 'stage5-e2e', 'stage5-docs', 'stage5-polish'`;
+        ? `'stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver', 'stage4-merge-resolve', 'stage4-diff-audit'`
+        : `'stage5-round', 'stage5-resolver', 'stage5-merge-resolve', 'stage5-audit', 'stage5-audit-shard', 'stage5-e2e', 'stage5-docs', 'stage5-polish'`;
     const spanRows = hasTable(db, 'activity_spans')
       ? (db
           .prepare(

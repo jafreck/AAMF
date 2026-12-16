@@ -1696,8 +1696,8 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
-                  { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', line: 1 },
-                  { id: 'doc:LICENSE.md:missing', severity: 'major', category: 'doc', message: 'out-of-unit license note', filePath: 'LICENSE.md' },
+                  { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
+                  { id: 'doc:LICENSE.md:missing', severity: 'major', category: 'doc', message: 'out-of-unit license note', filePath: 'LICENSE.md', repairPaths: ['LICENSE.md'] },
                 ],
               },
             };
@@ -1711,9 +1711,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [
-                { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', line: 1 },
+                { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
                 // Unlinked new finding WITHOUT causedByChange -> host MUST drop!
-                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'major', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', line: 1 },
+                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'major', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
               ],
             },
           };
@@ -2157,6 +2157,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                     category: 'parity',
                     message: 'missing edge case',
                     filePath: 'crates/core/src/core.rs',
+                    repairPaths: ['crates/core/src/core.rs'],
                     line: 1,
                   },
                 ],

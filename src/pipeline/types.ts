@@ -220,6 +220,8 @@ export interface PipelineContext {
     readonly capturedFromCommitOid: string;
   };
   readonly sessionId?: string;
+  /** Set when resuming via `--from-safe-point <name>`. */
+  readonly fromSafePoint?: string;
   readonly startSpan?: (
     input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
       readonly generation?: number;

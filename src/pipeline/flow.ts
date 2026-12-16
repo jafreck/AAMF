@@ -99,7 +99,7 @@ export function createDefaultMigrationFlow(
       step<PipelineContext>({
         id: STAGE_NODE_IDS.stage5,
         name: 'Stage 5: Parity Audit & Finalization',
-        description: 'Cross-unit parity audit, dispute adjudication, oracle regression guard, E2E tests, docs, and final report',
+        description: 'Cross-unit parity audit, verify-before-promote remediation, E2E tests, docs, and final report',
         dependsOn: [STAGE_NODE_IDS.stage4],
         run: async (execCtx) => runStage5(execCtx.context),
       }),

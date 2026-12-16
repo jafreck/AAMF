@@ -1,1365 +1,575 @@
 /**
- * Focused tests for Stage 4 Phase 4B Architect-Triaged Cross-Unit Audit Remediation.
+ * Focused tests for Stage 4 & Stage 5 Deterministic Connected-Component
+ * Cross-Unit Remediation & Merge-Resolution Reconciliation:
+ *   - `$0` union-find connected-component splitting (`partitionFindingsDeterministically`)
+ *   - Source context mapping, production diff hard-risk detection, shard serde
+ *   - Parallel CoW execution with ZERO `architect` calls in Stages 4 & 5
+ *   - In-lease gate retries, targeted `Cargo.lock` repair preservation, Tier 0
+ *     prohibited-dep guard, `findingHistory` escalation, mid-batch resume
+ *   - Merge-Resolution `resolver` agent on BOTH 3-way `git merge-tree` conflicts
+ *     AND post-merge semantic/verification conflicts (preserving both workers'
+ *     changes and verifying in-lease before promoting)
  */
 
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import type { RemediationPlan } from '../../src/agents/index.js';
 import {
-  AamfRuntime,
   MAX_WORK_PACKAGES_PER_BATCH,
+  STAGE4_FLOW_ID,
+  STAGE4_STATE_METADATA_KEY,
   buildSourceContextSection,
   createStage5CrossUnitAuditState,
-  evaluateStage4DiffAuditTrigger,
-  formatDiffAuditFindingsSection,
-  formatRemediationOracleAttributionSection,
   hydrateStage5AuditState,
-  normalizeRemediationPlan,
+  partitionFindingsDeterministically,
   serializeStage5AuditState,
-  shouldBypassRemediationTriage,
 } from '../../src/pipeline/index.js';
 import {
+  Stage4FlowStateSchema,
   parseMigrationSpec,
-  type AgentRole,
   type CompilationUnitSpec,
   type GateFinding,
-  type SandboxExecRequest,
-  type SandboxExecResult,
-  type RemediationFindingAttempt,
-  type RemediationBatch,
 } from '../../src/spec/index.js';
 import { detectProductionDiffHardRisk, isTestFilePath } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
 import {
-  MockBackendAdapter,
-  createFakeSourceIndexService,
-  createMockSandbox,
-  makeStandardAgentHandler,
+  SIMPLE_TWO_UNITS,
+  createStage45Harness,
+  isStage5AuditRequest,
+  makePassingAudit,
+  makeResolverOk,
+  makeStage5AuditResponse,
   writeTargetFile,
-  type AgentHandlerContext,
-  type AgentHandlerResponse,
-} from '../helpers/chaos-pipeline-harness.js';
-import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
+} from '../helpers/stage4-5-harness.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'stage4-remediation-tests');
-const createdDirs: string[] = [];
-const fakeWs = createKeyedFakeWorkspace();
-
-async function makeTestDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const harness = createStage45Harness('stage4-remediation-tests');
 
 afterAll(async () => {
-  for (const dir of createdDirs) {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
-  await rm(SCRATCH_ROOT, { recursive: true, force: true }).catch(() => undefined);
+  await harness.cleanup();
 });
 
-const TWO_UNITS: CompilationUnitSpec[] = [
-  { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/alpha.c'], dependsOn: [] },
-  { id: 'u2', name: 'Engine', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: ['u1'] },
-];
-
-async function setupTwoUnitSource(root: string): Promise<{ sourceDir: string; targetDir: string; stateDir: string }> {
-  const sourceDir = join(root, 'source');
-  const targetDir = join(root, 'target');
-  const stateDir = join(root, 'state');
-  await mkdir(join(sourceDir, 'src'), { recursive: true });
-  await writeFile(join(sourceDir, 'src/alpha.c'), 'int alpha(int x) { return x; }\n');
-  await writeFile(join(sourceDir, 'src/beta.c'), 'int beta(int x) { return x; }\n');
-  return { sourceDir, targetDir, stateDir };
-}
-
-async function runTwoUnitScenario(options: {
-  readonly label: string;
-  readonly maxConvergenceRounds?: number;
-  readonly stage4ParallelWidth?: number;
-  readonly concurrency?: number;
-  readonly auditFreezeAfterSweeps?: number;
-  readonly policy?: Record<string, unknown>;
-  readonly overrides: Partial<Record<AgentRole, (ctx: AgentHandlerContext) => Promise<AgentHandlerResponse>>>;
-  readonly onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>;
-  readonly signal?: AbortSignal;
-}) {
-  const root = await makeTestDir(options.label);
-  const { sourceDir, targetDir, stateDir } = await setupTwoUnitSource(root);
-  const makeSpec = () =>
-    parseMigrationSpec({
-      projectName: `stage4-${options.label}`,
-      source: { path: sourceDir, language: 'c' },
-      target: {
-        outputPath: targetDir,
-        language: 'rust',
-        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
-      },
-      oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: {
-        auditMode: 'risk-gated',
-        sampleRate: 0,
-        maxConvergenceRounds: options.maxConvergenceRounds ?? 4,
-        stage4ParallelWidth: options.stage4ParallelWidth ?? 2,
-        ...(options.auditFreezeAfterSweeps !== undefined
-          ? { auditFreezeAfterSweeps: options.auditFreezeAfterSweeps }
-          : {}),
-      },
-      ...(options.policy ? { policy: options.policy } : {}),
-      agents: { runtime: 'replay', concurrency: options.concurrency ?? options.stage4ParallelWidth ?? 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-    });
-
-  const makeRuntime = (
-    overrides = options.overrides,
-    onOfflineExec = options.onOfflineExec,
-  ) =>
-    new AamfRuntime(makeSpec(), {
-      ...fakeWs.runtimeOptions,
-      runId: `run-${options.label}`,
-      sandbox: createMockSandbox(makeStandardAgentHandler(TWO_UNITS, overrides), onOfflineExec),
-      backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
-        { path: 'src/alpha.c', symbolName: 'alpha' },
-        { path: 'src/beta.c', symbolName: 'beta' },
-      ]),
-    });
-
-  const runtime = makeRuntime();
-  return { root, sourceDir, targetDir, stateDir, makeSpec, makeRuntime, runtime };
-}
-
-describe('Stage 4 Phase 4B remediation unit invariants', () => {
-  it('bypasses triage only for <=2 findings in <=1 unit with zero prior attempt history', () => {
-    const f1: GateFinding = {
-      id: 'parity:u1:1',
-      severity: 'critical',
-      category: 'parity',
-      filePath: 'crates/u1/src/a.rs',
-      message: 'u1 bug 1',
-    };
-    const f2: GateFinding = {
-      id: 'parity:u1:2',
-      severity: 'major',
-      category: 'parity',
-      filePath: 'crates/u1/src/b.rs',
-      message: 'u1 bug 2',
-    };
-    const f3: GateFinding = {
-      id: 'parity:u1:3',
-      severity: 'major',
-      category: 'parity',
-      filePath: 'crates/u1/src/c.rs',
-      message: 'u1 bug 3',
-    };
-    const fU2: GateFinding = {
-      id: 'parity:u2:1',
-      severity: 'critical',
-      category: 'parity',
-      filePath: 'crates/u2/src/x.rs',
-      message: 'u2 bug 1',
-    };
-    const fCrossRepair: GateFinding = {
-      id: 'unwired:u2:seam',
-      severity: 'critical',
-      category: 'unwired-integration',
-      filePath: 'crates/u2/src/x.rs',
-      repairPaths: ['crates/u1/src/a.rs', 'crates/u2/src/x.rs'],
-      message: 'cross-unit seam',
-    };
-    const priorAttempt: RemediationFindingAttempt = {
-      round: 1,
-      workPackageId: 'wp-1',
-      outcome: 'promoted',
-      summary: 'Attempted local fix',
-      modifiedFiles: ['crates/u1/src/a.rs'],
-    };
-
-    // <=2 findings in 1 unit with no prior history -> bypass
-    expect(shouldBypassRemediationTriage([f1], TWO_UNITS, {})).toBe(true);
-    expect(shouldBypassRemediationTriage([f1, f2], TWO_UNITS, {})).toBe(true);
-
-    // >=3 findings -> run architect triage
-    expect(shouldBypassRemediationTriage([f1, f2, f3], TWO_UNITS, {})).toBe(false);
-    // Cross-unit findings (or cross-unit repairPaths) -> run architect triage
-    expect(shouldBypassRemediationTriage([f1, fU2], TWO_UNITS, {})).toBe(false);
-    expect(shouldBypassRemediationTriage([fCrossRepair], TWO_UNITS, {})).toBe(false);
-    // Prior attempt in findingHistory -> run architect triage
-    expect(shouldBypassRemediationTriage([f1], TWO_UNITS, { [f1.id]: [priorAttempt] })).toBe(false);
-  });
-
-  it('collapses cross-shard duplicates, auto-packs omitted findings, filters unknown IDs, topologically sorts, and caps at 5 WPs', () => {
-    const blocking: GateFinding[] = [
-      { id: 'f-canon', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/a.rs', message: 'canonical defect' },
-      { id: 'f-dup', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/a.rs', message: 'duplicate from second shard' },
-      { id: 'f-dep', severity: 'major', category: 'parity', filePath: 'crates/u2/src/b.rs', message: 'downstream consumer defect' },
-      { id: 'f-omitted', severity: 'critical', category: 'missing-export', filePath: 'crates/u2/src/c.rs', message: 'omitted by architect' },
-      { id: 'f-4', severity: 'minor', category: 'parity', filePath: 'crates/u1/src/d.rs', message: 'extra 4' },
-      { id: 'f-5', severity: 'minor', category: 'parity', filePath: 'crates/u1/src/e.rs', message: 'extra 5' },
-      { id: 'f-6', severity: 'minor', category: 'parity', filePath: 'crates/u1/src/f.rs', message: 'extra 6' },
-    ];
-
-    const plan: RemediationPlan = {
-      status: 'completed',
-      summary: 'Plan with duplicate, unknown ID, reversed dependency order, and omitted finding',
-      outputFiles: [],
-      disputedFindings: [],
-      duplicates: [
-        { duplicateId: 'f-dup', canonicalId: 'f-canon', reason: 'Same lock bug seen in 2 shards' },
-        { duplicateId: 'f-unknown', canonicalId: 'f-canon', reason: 'Hallucinated ID' },
-      ],
-      packages: [
-        {
-          id: 'wp-consumer',
-          title: 'Update downstream consumer',
-          findingIds: ['f-dep', 'f-nonexistent'],
-          targetUnits: ['u2'],
-          affectedPaths: ['crates/u2/src/b.rs'],
-          dependsOn: ['wp-core'],
-          designBrief: 'Wire consumer to new core seam.',
-          antiPatterns: ['No local snapshot'],
-          verificationHint: 'Run tests',
-        },
-        {
-          id: 'wp-core',
-          title: 'Refactor core lock seam',
-          findingIds: ['f-canon'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/a.rs'],
-          dependsOn: [],
-          designBrief: 'Fix core lock seam.',
-          antiPatterns: ['No unsafe workaround'],
-          verificationHint: 'Run tests',
-        },
-        {
-          id: 'wp-extra-4',
-          title: 'Extra 4',
-          findingIds: ['f-4'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/d.rs'],
-          dependsOn: [],
-          designBrief: 'Fix 4',
-          antiPatterns: ['None'],
-          verificationHint: 'Run tests',
-        },
-        {
-          id: 'wp-extra-5',
-          title: 'Extra 5',
-          findingIds: ['f-5'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/e.rs'],
-          dependsOn: [],
-          designBrief: 'Fix 5',
-          antiPatterns: ['None'],
-          verificationHint: 'Run tests',
-        },
-        {
-          id: 'wp-extra-6',
-          title: 'Extra 6',
-          findingIds: ['f-6'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/f.rs'],
-          dependsOn: [],
-          designBrief: 'Fix 6',
-          antiPatterns: ['None'],
-          verificationHint: 'Run tests',
-        },
-      ],
-    };
-
-    const normalized = normalizeRemediationPlan(plan, blocking, TWO_UNITS, 'Run mock-test');
-    expect(normalized.omittedCount).toBe(1);
-    expect(normalized.catchAllIncluded).toBe(true);
-    expect(normalized.packages.length).toBe(MAX_WORK_PACKAGES_PER_BATCH);
-
-    // wp-core MUST precede wp-consumer, and catch-all critical finding MUST be prioritized into top 5
-    const ids = normalized.packages.map((p) => p.id);
-    expect(ids.indexOf('wp-core')).toBeLessThan(ids.indexOf('wp-consumer'));
-    expect(ids).toContain('wp-catchall');
-    const catchAll = normalized.packages.find((p) => p.id === 'wp-catchall')!;
-    expect(catchAll.findingIds).toEqual(['f-omitted']);
-
-    // Unknown ID filtered out of wp-consumer and duplicates
-    const consumer = normalized.packages.find((p) => p.id === 'wp-consumer')!;
-    expect(consumer.findingIds).toEqual(['f-dep']);
-    expect(normalized.duplicates).toEqual([
-      { duplicateId: 'f-dup', canonicalId: 'f-canon', reason: 'Same lock bug seen in 2 shards' },
-    ]);
-  });
-
-  it('normalizes whitespace fallbacks, transitive duplicate chains, duplicate cycles, and cyclic topological sort preserving downstream order', () => {
-    const blocking: GateFinding[] = [
-      { id: 'f-a', severity: 'major', category: 'parity', filePath: 'crates/u1/src/a.rs', message: 'root bug a' },
-      { id: 'f-b', severity: 'major', category: 'parity', filePath: 'crates/u1/src/b.rs', message: 'cycle bug b' },
-      { id: 'f-d', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/d.rs', message: 'downstream critical d' },
-      { id: 'f-dup-mid', severity: 'major', category: 'parity', filePath: 'crates/u1/src/a.rs', message: 'mid dup' },
-      { id: 'f-dup-leaf', severity: 'major', category: 'parity', filePath: 'crates/u1/src/a.rs', message: 'leaf dup' },
-      { id: 'f-cyc-1', severity: 'minor', category: 'parity', filePath: 'crates/u2/src/c1.rs', message: 'dup cycle 1' },
-      { id: 'f-cyc-2', severity: 'minor', category: 'parity', filePath: 'crates/u2/src/c2.rs', message: 'dup cycle 2' },
-    ];
-
-    const plan: RemediationPlan = {
-      status: 'completed',
-      summary: 'Transitive duplicates, cyclic deps with high-priority downstream, and whitespace-only fields',
-      outputFiles: [],
-      disputedFindings: [],
-      duplicates: [
-        { duplicateId: 'f-dup-leaf', canonicalId: 'f-dup-mid', reason: 'chain C -> B' },
-        { duplicateId: 'f-dup-mid', canonicalId: 'f-a', reason: 'chain B -> A' },
-        { duplicateId: 'f-cyc-1', canonicalId: 'f-cyc-2', reason: 'cycle 1 -> 2' },
-        { duplicateId: 'f-cyc-2', canonicalId: 'f-cyc-1', reason: 'cycle 2 -> 1' },
-      ],
-      packages: [
-        {
-          id: 'wp-d',
-          title: '   ',
-          findingIds: ['f-d'],
-          targetUnits: [' u2 ', ''],
-          affectedPaths: ['crates/u2/src/d.rs'],
-          dependsOn: [' wp-b '],
-          designBrief: '   ',
-          antiPatterns: ['  '],
-          verificationHint: '  ',
-        },
-        {
-          id: 'wp-a',
-          title: 'Cycle A',
-          findingIds: ['f-a'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/a.rs'],
-          dependsOn: ['wp-b'],
-          designBrief: 'Break lock cycle A',
-          antiPatterns: ['No hack'],
-          verificationHint: 'test',
-        },
-        {
-          id: 'wp-b',
-          title: 'Cycle B',
-          findingIds: ['f-b'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/b.rs'],
-          dependsOn: ['wp-a'],
-          designBrief: 'Break lock cycle B',
-          antiPatterns: ['No hack'],
-          verificationHint: 'test',
-        },
-      ],
-    };
-
-    const normalized = normalizeRemediationPlan(plan, blocking, TWO_UNITS, 'Run fallback-test');
-    const ids = normalized.packages.map((p) => p.id);
-    // wp-d is critical, NOT in the wp-a <-> wp-b cycle, and depends on wp-b -> MUST come AFTER wp-b!
-    expect(ids.indexOf('wp-b')).toBeLessThan(ids.indexOf('wp-d'));
-    const wpD = normalized.packages.find((p) => p.id === 'wp-d')!;
-    expect(wpD.title).toBe('Remediate wp-d');
-    expect(wpD.designBrief).toContain('f-d');
-    expect(wpD.targetUnits).toEqual(['u2']);
-    expect(wpD.dependsOn).toEqual(['wp-b']);
-    expect(wpD.verificationHint).toBe('Run fallback-test');
-
-    // Transitive duplicates resolved to canonical 'f-a'; cyclic duplicates were NOT accepted and landed in wp-catchall
-    expect(normalized.duplicates).toEqual([
-      { duplicateId: 'f-dup-leaf', canonicalId: 'f-a', reason: 'chain C -> B' },
-      { duplicateId: 'f-dup-mid', canonicalId: 'f-a', reason: 'chain B -> A' },
-    ]);
-    const catchAll = normalized.packages.find((p) => p.id === 'wp-catchall')!;
-    expect(catchAll.findingIds).toEqual(['f-cyc-1', 'f-cyc-2']);
-  });
-
-  it('builds bounded source-context sections and evaluates deterministic diff-audit triggers without duplicate regexes', () => {
+describe('Stage 4 & Stage 5 deterministic connected-component partitioning & invariants', () => {
+  it('merges findings sharing a repairPath or unit, keeps disjoint groups separate, routes pathless findings to <workspace>, and caps at MAX_WORK_PACKAGES_PER_BATCH', () => {
     const units: CompilationUnitSpec[] = [
-      {
-        id: 'api',
-        name: 'API',
-        targetPath: 'crates/api',
-        sourceFiles: Array.from({ length: 25 }, (_, i) => `src/api_${i}.c`),
-        dependsOn: ['core'],
-        isPublicBoundary: true,
-      },
-      {
-        id: 'core',
-        name: 'Core',
-        targetPath: 'crates/core',
-        sourceFiles: ['src/core.c'],
-        dependsOn: [],
-      },
+      { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },
+      { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/u2.c'], dependsOn: ['u1'] },
+      { id: 'u3', name: 'U3', targetPath: 'crates/u3', sourceFiles: ['src/u3.c'], dependsOn: [] },
     ];
-    const plan = {
-      units,
-      boundaryContracts: [
-        { unitId: 'api', contract: 'Preserve C ABI return codes', sharedTypes: ['ApiStatus'] },
-        { unitId: 'core', contract: 'Lock-free page cache', sharedTypes: [] },
-      ],
-    };
 
-    expect(buildSourceContextSection({ frozenPlan: plan }, { extraPaths: ['README.md'] })).toBeUndefined();
-    const section = buildSourceContextSection(
-      { frozenPlan: plan },
-      {
-        targetUnitIds: ['api'],
-        findings: [{ id: 'f1', severity: 'critical', category: 'parity', filePath: 'crates/core/src/p.rs', message: 'bug' }],
-      },
-    )!;
-    expect(section).toContain('src/api_0.c');
-    expect(section).toContain('(+5 more; use Lore MCP to inspect)');
-    expect(section).toContain('src/core.c');
-    expect(section).toContain('Preserve C ABI return codes (shared types: ApiStatus)');
-    expect(section).toContain('never introduce stubs, test-specific special cases');
+    // f1 & f2 have different symptom filePaths, but f2's repairPaths points into u1 -> merged into u1 group!
+    // f3 & f4 are in u2 & u3 respectively -> disjoint groups!
+    // f5 & f6 share non-unit repairPath Cargo.toml -> merged into 1 Cargo.toml group!
+    // f7 & f8 have no paths -> merged into <workspace> group!
+    const findings: GateFinding[] = [
+      { id: 'f1', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/a.rs', repairPaths: ['crates/u1/src/a.rs'], message: 'u1 bug' },
+      { id: 'f2', severity: 'major', category: 'parity', filePath: 'crates/u2/src/symptom.rs', repairPaths: ['crates/u1/src/b.rs'], message: 'u2 symptom caused by u1' },
+      { id: 'f3', severity: 'major', category: 'parity', filePath: 'crates/u2/src/c.rs', repairPaths: ['crates/u2/src/c.rs'], message: 'u2 own bug' },
+      { id: 'f4', severity: 'minor', category: 'style', filePath: 'crates/u3/src/d.rs', message: 'u3 fallback to filePath' },
+      { id: 'f5', severity: 'major', category: 'build', repairPaths: ['./Cargo.toml'], message: 'manifest 1' },
+      { id: 'f6', severity: 'minor', category: 'build', repairPaths: ['Cargo.toml'], message: 'manifest 2' },
+      { id: 'f7', severity: 'minor', category: 'misc', message: 'pathless 1' },
+      { id: 'f8', severity: 'minor', category: 'misc', message: 'pathless 2' },
+    ];
 
-    expect(isTestFilePath('crates/core/tests/unit.rs')).toBe(true);
-    expect(isTestFilePath('crates/core/src/page.rs')).toBe(false);
+    const groups = partitionFindingsDeterministically(findings, units);
+    expect(groups).toHaveLength(5);
+    // Highest severity first: u1 (critical, 2 findings), then Cargo.toml (major, 2 findings), u2 (major, 1 finding), <workspace> (minor, 2 findings), u3 (minor, 1 finding)
+    expect(groups[0]!.key).toBe('u1');
+    expect(groups[0]!.findings.map((f) => f.id)).toEqual(['f1', 'f2']);
+    expect(groups[0]!.targetUnits).toEqual(['u1']);
+    expect(groups[1]!.key).toBe('Cargo.toml');
+    expect(groups[1]!.findings.map((f) => f.id)).toEqual(['f5', 'f6']);
+    expect(groups[2]!.key).toBe('u2');
+    expect(groups[2]!.findings.map((f) => f.id)).toEqual(['f3']);
+    expect(groups[3]!.key).toBe('<workspace>');
+    expect(groups[3]!.findings.map((f) => f.id)).toEqual(['f7', 'f8']);
+    expect(groups[4]!.key).toBe('u3');
+    expect(groups[4]!.findings.map((f) => f.id)).toEqual(['f4']);
 
-    // Test-only & deleted production files do NOT trigger diff audit
-    expect(
-      evaluateStage4DiffAuditTrigger(
-        [
-          { path: 'crates/core/tests/t.rs', status: 'A' },
-          { path: 'crates/core/src/old.rs', status: 'D' },
-        ],
-        '',
-        units,
-      ).shouldAudit,
-    ).toBe(false);
-
-    // Structural & hard-risk triggers all fire deterministically
-    const riskDiff = [
-      'diff --git a/crates/core/src/page.rs b/crates/core/src/page.rs',
-      '+++ b/crates/core/src/page.rs',
-      '@@ -1 +1,3 @@',
-      '+#[repr(C)]',
-      '+pub unsafe fn read_hdr() {}',
-    ].join('\n');
-    expect(detectProductionDiffHardRisk(riskDiff)).toMatchObject({
-      hasWireOrAbi: true,
-      hasConcurrencyUnsafeOrPlatform: true,
-    });
-
-    const trig = evaluateStage4DiffAuditTrigger(
+    // Transitive bridge finding connecting u1 and u2 collapses all u1+u2 findings into 1 component
+    const bridged = partitionFindingsDeterministically(
       [
-        { path: 'crates/core/src/new_mod.rs', status: 'A' },
-        { path: 'crates/api/src/lib.rs', status: 'M' },
+        { id: 'a', severity: 'critical', category: 'parity', repairPaths: ['crates/u1/src/a.rs'], message: 'a' },
+        { id: 'b', severity: 'major', category: 'parity', repairPaths: ['crates/u1/src/a.rs', 'crates/u2/src/b.rs'], message: 'bridge' },
+        { id: 'c', severity: 'major', category: 'parity', repairPaths: ['crates/u2/src/c.rs'], message: 'c' },
+        { id: 'd', severity: 'major', category: 'parity', repairPaths: ['crates/u3/src/d.rs'], message: 'd' },
       ],
-      riskDiff,
       units,
     );
-    expect(trig.shouldAudit).toBe(true);
-    expect(trig.reasons).toEqual([
-      'new-production-file',
-      'cross-unit-seam-edit',
-      'public-boundary-edit',
-      'wire-format-or-external-abi',
-      'concurrency-unsafe-or-platform',
-    ]);
-    expect(formatDiffAuditFindingsSection([])).toBeUndefined();
-    expect(
-      formatDiffAuditFindingsSection([
-        { id: 'da:1', severity: 'critical', category: 'parity', filePath: 'crates/api/src/lib.rs', line: 9, message: 'divergent error code' },
-      ]),
-    ).toContain('da:1');
+    expect(bridged).toHaveLength(2);
+    expect(bridged[0]!.targetUnits).toEqual(['u1', 'u2']);
+    expect(bridged[0]!.findings.map((f) => f.id)).toEqual(['a', 'b', 'c']);
+    expect(bridged[1]!.targetUnits).toEqual(['u3']);
+
+    // Capping > MAX_WORK_PACKAGES_PER_BATCH merges overflow cleanly into the last group
+    const manyDisjoint: GateFinding[] = Array.from({ length: 7 }, (_, i) => ({
+      id: `f-${i + 1}`,
+      severity: i === 0 ? 'critical' : 'major',
+      category: 'build',
+      repairPaths: [`scripts/tool-${i + 1}.sh`],
+      message: `msg ${i + 1}`,
+    }));
+    let overflowReported: { groups: number; findings: number } | undefined;
+    const capped = partitionFindingsDeterministically(manyDisjoint, units, {
+      onOverflow: (overflowGroups, overflowFindings) => {
+        overflowReported = { groups: overflowGroups, findings: overflowFindings };
+      },
+    });
+    expect(capped).toHaveLength(MAX_WORK_PACKAGES_PER_BATCH);
+    expect(overflowReported).toEqual({ groups: 2, findings: 2 });
+    expect(capped[MAX_WORK_PACKAGES_PER_BATCH - 1]!.findings).toHaveLength(3);
   });
 
-  it('serializes and hydrates audit shard state cleanly and clears remediation state on bumpGeneration', async () => {
-    const root = await makeTestDir('ledger-and-audit-hydration');
-    const spec = parseMigrationSpec({
-      projectName: 'hydration-test',
-      source: { path: join(root, 'src'), language: 'c' },
-      target: { outputPath: join(root, 'out'), language: 'rust' },
-      pipeline: { stateDir: join(root, 'state') },
-    });
-
-    const plan = { units: TWO_UNITS, boundaryContracts: [], cycleBreaks: [] };
-    const state1 = createStage5CrossUnitAuditState({ plan, spec, routedAuditObs: [] });
-    const wsShard = state1.shardStates.get('workspace-seam')!;
-    wsShard.sweepsRun = 2;
-    wsShard.lastAuditedTree = 'a'.repeat(40);
-    wsShard.frozenQueue.set('f-1', {
-      id: 'f-1',
-      severity: 'critical',
-      category: 'parity',
-      filePath: 'crates/u1/src/a.rs',
-      message: 'frozen bug',
-    });
-    wsShard.activeRegressions.set('r-1', {
-      id: 'r-1',
-      severity: 'major',
-      category: 'parity',
-      filePath: 'crates/u2/src/b.rs',
-      message: 'regression bug',
-      causedByChange: 'crates/u2/src/b.rs::run',
-    });
-    wsShard.strictFrozenRegressionsAdded = 1;
-    wsShard.strictFrozenBaselineSize = 1;
-    wsShard.lastPassed = false;
-    wsShard.lastCheckedFiles = ['crates/u1/src/a.rs'];
-    wsShard.lastCheckedSymbols = ['run_u1'];
-
-    const snapshots = serializeStage5AuditState(state1);
-    const state2 = createStage5CrossUnitAuditState({ plan, spec, routedAuditObs: [] });
-    hydrateStage5AuditState(state2, [
-      ...snapshots,
+  it('builds bounded source-context sections, detects production diff hard risk, and serializes/hydrates shard state', async () => {
+    const sourceSection = buildSourceContextSection(
       {
-        shardId: 'removed-shard-id',
-        sweepsRun: 9,
-        frozenQueue: [],
-        activeRegressions: [],
-        strictFrozenRegressionsAdded: 0,
-        lastPassed: true,
-        lastCheckedFiles: [],
-        lastCheckedSymbols: [],
+        frozenPlan: {
+          units: SIMPLE_TWO_UNITS as never,
+          boundaryContracts: [{ unitId: 'u1', contract: 'u1 exports alpha', sharedTypes: ['Alpha'] }],
+        },
       },
-    ]);
+      { targetUnitIds: ['u1'], extraPaths: ['crates/u2/src/lib.rs'] },
+    );
+    expect(sourceSection).toContain('`src/alpha.c`');
+    expect(sourceSection).toContain('`src/beta.c`');
+    expect(sourceSection).toContain('u1 exports alpha');
 
-    const hydrated = state2.shardStates.get('workspace-seam')!;
-    expect(hydrated.sweepsRun).toBe(2);
-    expect(hydrated.lastAuditedTree).toBe('a'.repeat(40));
-    expect([...hydrated.frozenQueue.keys()]).toEqual(['f-1']);
-    expect([...hydrated.activeRegressions.keys()]).toEqual(['r-1']);
-    expect(hydrated.strictFrozenRegressionsAdded).toBe(1);
-    expect(hydrated.strictFrozenBaselineSize).toBe(1);
-    expect(hydrated.lastCheckedFiles).toEqual(['crates/u1/src/a.rs']);
-    expect(state2.shardStates.has('removed-shard-id')).toBe(false);
+    expect(isTestFilePath('crates/u1/tests/integration.rs')).toBe(true);
+    expect(isTestFilePath('crates/u1/src/core.rs')).toBe(false);
+    const risk = detectProductionDiffHardRisk(
+      [
+        'diff --git a/crates/u1/src/core.rs b/crates/u1/src/core.rs',
+        '+pub unsafe fn bad() { todo!() }',
+        'diff --git a/crates/u1/tests/t.rs b/crates/u1/tests/t.rs',
+        '+fn helper() { todo!() }',
+      ].join('\n'),
+    );
+    expect(risk.hasConcurrencyUnsafeOrPlatform).toBe(true);
+    expect(risk.productionAddedLineCount).toBe(1);
 
-    // Ledger persistence + generation fencing + bumpGeneration clearing
-    const ledger = new RunLedger(join(root, 'state', 'run.db'));
-    try {
-      ledger.initRun({
-        runId: 'run-remediation-ledger',
-        planHash: 'hash-1',
-        activeCommit: '1'.repeat(40),
-      });
-      ledger.saveStage5RemediationState(0, {
-        scopeLabel: 'verified',
-        auditShards: snapshots,
-        findingHistory: {
-          'f-1': [{ round: 1, workPackageId: 'wp-1', outcome: 'promoted', summary: 'fix', modifiedFiles: ['crates/u1/src/a.rs'] }],
-        },
-        dismissedFindingIds: [],
-        disputeCounts: {},
-        pendingDisputes: [],
-      });
-      const loaded = ledger.loadStage5RemediationState(0, 'verified');
-      expect(loaded?.auditShards).toHaveLength(1);
-      expect(loaded?.findingHistory['f-1']).toHaveLength(1);
+    const spec = parseMigrationSpec({
+      projectName: 'shard-serde',
+      source: { path: '/src', language: 'c' },
+      target: { outputPath: '/out', language: 'rust' },
+    });
+    const st1 = createStage5CrossUnitAuditState({
+      plan: { units: [...SIMPLE_TWO_UNITS] },
+      spec,
+      routedAuditObs: [],
+    });
+    const shard = st1.shards[0]!;
+    const ss = st1.shardStates.get(shard.id)!;
+    ss.discoveryPassesRun = 2;
+    ss.lastAuditedTree = 'a'.repeat(40);
+    ss.lastPassed = true;
+    ss.lastCheckedFiles = ['crates/u1/src/a.rs'];
+    const serialized = serializeStage5AuditState(st1);
 
-      const nextGen = ledger.bumpGeneration('2'.repeat(40), 'rewind');
-      expect(nextGen).toBe(1);
-      expect(ledger.loadStage5RemediationState(0, 'verified')).toBeUndefined();
-      expect(ledger.loadStage5RemediationState(1, 'verified')).toBeUndefined();
-    } finally {
-      ledger.close();
-    }
+    const st2 = createStage5CrossUnitAuditState({
+      plan: { units: [...SIMPLE_TWO_UNITS] },
+      spec,
+      routedAuditObs: [],
+    });
+    hydrateStage5AuditState(st2, serialized);
+    expect(st2.shardStates.get(shard.id)!.discoveryPassesRun).toBe(2);
+    expect(st2.shardStates.get(shard.id)!.lastPassed).toBe(true);
+    expect(st2.shardStates.get(shard.id)!.lastCheckedFiles).toEqual(['crates/u1/src/a.rs']);
 
-    // Attribution formatting helper
-    const batch: RemediationBatch = {
-      batchId: 'stage5-batch-verified-r1',
-      sourceRound: 1,
-      preBatchCommit: '1'.repeat(40),
-      preBatchTree: 'a'.repeat(40),
-      lastPromotedCommit: '2'.repeat(40),
-      lastPromotedTree: 'b'.repeat(40),
-      packages: [
-        {
-          id: 'wp-1',
-          title: 'Unify seam',
-          findingIds: ['f-1'],
-          targetUnits: ['u1'],
-          affectedPaths: ['crates/u1/src/a.rs'],
-          dependsOn: [],
-          designBrief: 'Unify',
-          antiPatterns: ['None'],
-          verificationHint: 'test',
-          status: 'promoted',
-          commitOid: '2'.repeat(40),
-          modifiedFiles: ['crates/u1/src/a.rs'],
-        },
-      ],
-    };
-    const attr = formatRemediationOracleAttributionSection(batch);
-    expect(attr).toContain('wp-1');
-    expect(attr).toContain('Unify seam');
-    expect(attr).toContain('crates/u1/src/a.rs');
+    const dir = await harness.makeTestDir('ledger-rewind');
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    ledger.initRun({ runId: 'run-serde', planHash: 'ph', activeCommit: 'c'.repeat(40) });
+    ledger.saveFlowSnapshot(0, STAGE4_FLOW_ID, { flowId: STAGE4_FLOW_ID, status: 'running' });
+    ledger.bumpGeneration('d'.repeat(40), 'rewind');
+    expect(ledger.getFlowSnapshot(STAGE4_FLOW_ID)?.generation).not.toBe(1);
+    ledger.close();
   });
 });
 
-describe('Stage 4 Phase 4B end-to-end runtime behavior', () => {
-  it('executes sequential full-workspace WPs with 1-shot in-lease gate retry, discards failing WP without promoting, skips dependent WP, and keeps independent WP', async () => {
-    let triageCalls = 0;
-    let wp1Calls = 0;
-    let wp2Calls = 0;
-    let wp3Calls = 0;
-    let wp4Calls = 0;
-
-    const { runtime, stateDir } = await runTwoUnitScenario({
-      label: 'wp-retry-discard-skip',
+describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resolution runtime behavior', () => {
+  it('executes connected-component WPs concurrently in warm CoW worktrees with zero architect calls, discards failing WP after retries, and preserves targeted Cargo.lock repairs', async () => {
+    const ws = await harness.setupWorkspace({
+      label: 'parallel-cow-and-cargo-lock',
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 3,
       maxConvergenceRounds: 4,
-      stage4ParallelWidth: 2,
-      overrides: {
-        architect: async (req) => {
-          if (!req.taskId?.startsWith('stage5-triage')) {
+    });
+    let architectCalls = 0;
+    let wpU1Attempts = 0;
+    let wpU2Attempts = 0;
+    let wpLockRan = false;
+    let sawLockfileRevertHistory = false;
+    const workerCacheDirs = new Set<string>();
+
+    const result = await ws
+      .makeRuntime(
+        {
+          architect: async () => {
+            architectCalls += 1;
             return {
               json: {
                 status: 'completed',
-                summary: 'Stage 1 arch',
+                summary: '2-unit plan',
                 outputFiles: [],
-                units: TWO_UNITS,
+                units: [...SIMPLE_TWO_UNITS],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
+                ownershipSketch: { u1: ['crates/u1/src'], u2: ['crates/u2/src'] },
                 risks: [],
               },
             };
-          }
-          triageCalls += 1;
-          expect(req.prompt).toContain('Upstream Source Context');
-          if (triageCalls === 1) {
-            return {
-              json: {
-                status: 'completed',
-                summary: 'Planned 4 WPs with dependency wp-3 -> wp-2',
-                outputFiles: [],
-                duplicates: [],
-                packages: [
-                  {
-                    id: 'wp-1',
-                    title: 'Fix u1 with in-lease gate retry',
-                    findingIds: ['audit:u1:retry'],
-                    targetUnits: ['u1'],
-                    affectedPaths: ['crates/u1/src/impl_u1.rs'],
-                    dependsOn: [],
-                    designBrief: 'Refactor u1 cleanly.',
-                    antiPatterns: ['No local hack'],
-                    verificationHint: 'Run mock-build and mock-test',
-                  },
-                  {
-                    id: 'wp-2',
-                    title: 'Always-failing gate WP',
-                    findingIds: ['audit:u2:gatefail'],
-                    targetUnits: ['u2'],
-                    affectedPaths: ['crates/u2/src/impl_u2.rs'],
-                    dependsOn: [],
-                    designBrief: 'Try fixing u2.',
-                    antiPatterns: ['No local hack'],
-                    verificationHint: 'Run mock-build',
-                  },
-                  {
-                    id: 'wp-3',
-                    title: 'Dependent WP skipped when wp-2 fails',
-                    findingIds: ['audit:u2:dep'],
-                    targetUnits: ['u2'],
-                    affectedPaths: ['crates/u2/src/impl_u2.rs'],
-                    dependsOn: ['wp-2'],
-                    designBrief: 'Build on wp-2.',
-                    antiPatterns: ['No local hack'],
-                    verificationHint: 'Run mock-build',
-                  },
-                  {
-                    id: 'wp-4',
-                    title: 'Independent WP still runs after wp-2 fails',
-                    findingIds: ['audit:u1:indep'],
-                    targetUnits: ['u1'],
-                    affectedPaths: ['crates/u1/src/extra.rs'],
-                    dependsOn: [],
-                    designBrief: 'Fix independent seam.',
-                    antiPatterns: ['No local hack'],
-                    verificationHint: 'Run mock-build',
-                  },
-                ],
-              },
-            };
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: 'Round 2 cleanup WP',
-              outputFiles: [],
-              duplicates: [],
-              packages: [
-                {
-                  id: 'wp-final',
-                  title: 'Cleanly resolve remaining u2 findings',
-                  findingIds: ['audit:u2:gatefail', 'audit:u2:dep'],
-                  targetUnits: ['u2'],
-                  affectedPaths: ['crates/u2/src/impl_u2.rs'],
-                  dependsOn: [],
-                  designBrief: 'Fix u2 without breaking build.',
-                  antiPatterns: ['Do not break build'],
-                  verificationHint: 'Run mock-build',
-                },
-              ],
-            },
-          };
-        },
-        auditor: async (req) => {
-          if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-            return {
-              json: {
-                status: 'completed',
-                summary: 'stage3 ok',
-                outputFiles: [],
-                passed: true,
-                coverage: { checkedFiles: ['crates/u1/src/lib.rs'], checkedSymbols: ['run'] },
-                findings: [],
-              },
-            };
-          }
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          const extra = await readFile(join(req.cwd, 'crates/u1/src/extra.rs'), 'utf-8').catch(() => '');
-          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-          expect(u2).not.toContain('BROKEN_BUILD_WP2');
-
-          const findings: GateFinding[] = [];
-          if (!u1.includes('WP1_FIXED')) {
-            findings.push({ id: 'audit:u1:retry', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', message: 'u1 retry defect' });
-          }
-          if (!u2.includes('WP2_FIXED')) {
-            findings.push({ id: 'audit:u2:gatefail', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', message: 'u2 gatefail defect' });
-            findings.push({ id: 'audit:u2:dep', severity: 'major', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', message: 'u2 dep defect' });
-          }
-          if (!extra.includes('WP4_FIXED')) {
-            findings.push({ id: 'audit:u1:indep', severity: 'major', category: 'parity', filePath: 'crates/u1/src/extra.rs', message: 'u1 indep defect' });
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: findings.length === 0 ? 'audit clean' : `${findings.length} open`,
-              outputFiles: [],
-              passed: findings.length === 0,
-              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'], checkedSymbols: ['run'] },
-              findings,
-            },
-          };
-        },
-        resolver: async (req) => {
-          if (req.taskId?.startsWith('stage5-wp-wp-1')) {
-            wp1Calls += 1;
-            if (!req.taskId.includes('-retry')) {
-              expect(req.prompt).toContain('Upstream Source Context');
-              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// BROKEN_BUILD_WP1\npub fn run() {}\n');
-              return { json: { status: 'completed', summary: 'First edit (breaks build)', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
-            }
-            expect(req.prompt).toContain('Stage 5 Work Package Gate Repair Retry');
-            expect(req.prompt).toContain('MOCK_BUILD_FAILED_WP1');
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// WP1_FIXED\npub fn run() {}\n');
-            return { json: { status: 'completed', summary: 'Repaired build error in-lease', resolvedFindingIds: ['audit:u1:retry'], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
-          }
-          if (req.taskId?.startsWith('stage5-wp-wp-2')) {
-            wp2Calls += 1;
-            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// BROKEN_BUILD_WP2\npub fn run() {}\n');
-            return { json: { status: 'completed', summary: 'Broken edit', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u2/src/impl_u2.rs'] } };
-          }
-          if (req.taskId?.startsWith('stage5-wp-wp-3')) {
-            wp3Calls += 1;
-            return { json: { status: 'completed', summary: 'Should have been skipped', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
-          }
-          if (req.taskId?.startsWith('stage5-wp-wp-4')) {
-            wp4Calls += 1;
-            await writeTargetFile(req.cwd, 'crates/u1/src/extra.rs', '// WP4_FIXED\npub fn extra() {}\n');
-            return { json: { status: 'completed', summary: 'Fixed independent wp-4', resolvedFindingIds: ['audit:u1:indep'], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/extra.rs'] } };
-          }
-          expect(req.prompt).toContain('Prior Remediation Attempt History');
-          expect(req.prompt).toContain('gate-failed');
-          expect(req.prompt).toContain('skipped-dep');
-          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// WP2_FIXED\npub fn run() {}\n');
-          return { json: { status: 'completed', summary: 'Fixed u2 cleanly', resolvedFindingIds: ['audit:u2:gatefail', 'audit:u2:dep'], unresolvedFindingIds: [], modifiedFiles: ['crates/u2/src/impl_u2.rs'] } };
-        },
-      },
-      onOfflineExec: async (req) => {
-        if (req.command.includes('mock-build')) {
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-          if (u1.includes('BROKEN_BUILD_WP1')) {
-            return { exitCode: 1, stdout: '', stderr: 'error[E0001]: MOCK_BUILD_FAILED_WP1', durationMs: 1, timedOut: false };
-          }
-          if (u2.includes('BROKEN_BUILD_WP2')) {
-            return { exitCode: 1, stdout: '', stderr: 'error[E0002]: MOCK_BUILD_FAILED_WP2', durationMs: 1, timedOut: false };
-          }
-        }
-        return undefined;
-      },
-    });
-
-    const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
-    expect(triageCalls).toBe(2);
-    expect(wp1Calls).toBe(2);
-    expect(wp2Calls).toBe(2);
-    expect(wp3Calls).toBe(0);
-    expect(wp4Calls).toBe(1);
-
-    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
-    try {
-      expect(ledger.loadStage5RemediationState(0, 'verified')).toBeUndefined();
-      const triageSpans = ledger.listSpans({ stage: 5 }).filter((s) => s.kind === 'stage5-triage');
-      expect(triageSpans.length).toBe(2);
-    } finally {
-      ledger.close();
-    }
-  });
-
-  it('falls back gracefully to deterministic remediation packages when architect triage fails', async () => {
-    let triageFailedOnce = false;
-    let resolverCalls = 0;
-
-    const { runtime } = await runTwoUnitScenario({
-      label: 'triage-fallback',
-      maxConvergenceRounds: 3,
-      stage4ParallelWidth: 2,
-      overrides: {
-        architect: async (req) => {
-          if (req.taskId?.startsWith('stage5-triage')) {
-            triageFailedOnce = true;
-            return { json: { status: 'failed', summary: 'Simulated triage failure', outputFiles: [], duplicates: [], packages: [] } };
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: 'Stage 1 arch',
-              outputFiles: [],
-              units: TWO_UNITS,
-              patterns: '# Patterns',
-              boundaryContracts: [],
-              ownershipSketch: {},
-              risks: [],
-            },
-          };
-        },
-        auditor: async (req) => {
-          if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['fn'] }, findings: [] } };
-          }
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-          const findings: GateFinding[] = [];
-          if (!u1.includes('FALLBACK_U1')) {
-            findings.push(
-              { id: 'audit:u1:1', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', message: 'u1 bug 1' },
-              { id: 'audit:u1:2', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', message: 'u1 bug 2' },
-            );
-          }
-          if (!u2.includes('FALLBACK_U2')) {
-            findings.push({ id: 'audit:u2:1', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', message: 'u2 bug 1' });
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: findings.length === 0 ? 'clean' : 'open',
-              outputFiles: [],
-              passed: findings.length === 0,
-              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'], checkedSymbols: ['run'] },
-              findings,
-            },
-          };
-        },
-        resolver: async (req) => {
-          resolverCalls += 1;
-          if (req.prompt.includes('audit:u1:1')) {
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// FALLBACK_U1\npub fn run() {}\n');
-          }
-          if (req.prompt.includes('audit:u2:1')) {
-            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// FALLBACK_U2\npub fn run() {}\n');
-          }
-          return { json: { status: 'completed', summary: 'Fixed via fallback WP', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
-        },
-      },
-    });
-
-    const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
-    expect(triageFailedOnce).toBe(true);
-    expect(resolverCalls).toBe(2);
-  });
-
-  it('supports durable mid-batch resume without redundant pre-drain verify/audit and preserves persisted batch findings & frozen audit shard state across resume', async () => {
-    const abortCtrl = new AbortController();
-
-    const makeAuditor = (onCrossUnitPrompt?: (prompt: string) => void) =>
-      async (req: { cwd: string; prompt: string }) => {
-        if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['fn'] }, findings: [] } };
-        }
-        onCrossUnitPrompt?.(req.prompt);
-        const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-        const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const findings: GateFinding[] = [];
-        if (!u1.includes('WP1_RESUMED_DONE')) {
-          findings.push({ id: 'audit:u1:1', severity: 'critical', category: 'parity', filePath: 'crates/u1/src/impl_u1.rs', message: 'u1 bug' });
-        }
-        if (!u2.includes('WP2_RESUMED_DONE')) {
-          findings.push(
-            { id: 'audit:u2:1', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', message: 'u2 bug 1 detailed message' },
-            { id: 'audit:u2:2', severity: 'critical', category: 'parity', filePath: 'crates/u2/src/impl_u2.rs', message: 'u2 bug 2' },
-          );
-        }
-        return {
-          json: {
-            status: 'completed',
-            summary: findings.length === 0 ? 'clean' : 'open',
-            outputFiles: [],
-            passed: findings.length === 0,
-            coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'], checkedSymbols: ['run'] },
-            findings,
           },
-        };
-      };
-
-    const scenario = await runTwoUnitScenario({
-      label: 'mid-batch-resume',
-      maxConvergenceRounds: 4,
-      stage4ParallelWidth: 2,
-      auditFreezeAfterSweeps: 1,
-      overrides: {
-        architect: async (req) => {
-          if (req.taskId?.startsWith('stage5-triage')) {
-            return {
-              json: {
-                status: 'completed',
-                summary: '2 WPs',
-                outputFiles: [],
-                duplicates: [],
-                packages: [
-                  {
-                    id: 'wp-1',
-                    title: 'Fix u1',
-                    findingIds: ['audit:u1:1'],
-                    targetUnits: ['u1'],
-                    affectedPaths: ['crates/u1/src/impl_u1.rs'],
-                    dependsOn: [],
-                    designBrief: 'Fix u1',
-                    antiPatterns: ['None'],
-                    verificationHint: 'test',
-                  },
-                  {
-                    id: 'wp-2',
-                    title: 'Fix u2',
-                    findingIds: ['audit:u2:1', 'audit:u2:2'],
-                    targetUnits: ['u2'],
-                    affectedPaths: ['crates/u2/src/impl_u2.rs'],
-                    dependsOn: ['wp-1'],
-                    designBrief: 'Fix u2',
-                    antiPatterns: ['None'],
-                    verificationHint: 'test',
-                  },
-                ],
-              },
-            };
+          auditor: async (req) => {
+            if (!isStage5AuditRequest(req)) return makePassingAudit();
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8');
+            const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf-8').catch(() => '');
+            const findings: GateFinding[] = [];
+            if (!u1.includes('U1_OK')) {
+              findings.push({
+                id: 'parity:u1:fail',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u1/src/impl_u1.rs',
+                repairPaths: ['crates/u1/src/impl_u1.rs'],
+                message: 'u1 needs fix',
+              });
+            }
+            if (!u2.includes('U2_OK')) {
+              findings.push({
+                id: 'parity:u2:untargeted',
+                severity: 'major',
+                category: 'parity',
+                filePath: 'crates/u2/src/impl_u2.rs',
+                repairPaths: ['crates/u2/src/impl_u2.rs'],
+                message: 'u2 needs fix',
+              });
+            }
+            if (!lock.includes('LOCK_REFRESHED')) {
+              findings.push({
+                id: 'lock:Cargo.lock:stale',
+                severity: 'major',
+                category: 'build',
+                filePath: 'Cargo.lock',
+                repairPaths: ['Cargo.lock'],
+                message: 'Regenerate stale Cargo.lock',
+              });
+            }
+            return makeStage5AuditResponse(req, findings);
+          },
+          resolver: async (req) => {
+            if (req.env?.['CARGO_TARGET_DIR']) {
+              workerCacheDirs.add(req.env['CARGO_TARGET_DIR']);
+            }
+            if (req.prompt.includes('auto-generated lockfile')) {
+              sawLockfileRevertHistory = true;
+            }
+            // Round 1: 3 disjoint connected-component WPs (u1, Cargo.lock, u2) run concurrently!
+            if (req.prompt.includes('`parity:u1:fail`') && wpU1Attempts < 3) {
+              wpU1Attempts += 1;
+              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `pub fn run_u1() -> i32 { /* BUILD_FAIL_${wpU1Attempts} */ 0 }\n`);
+              return makeResolverOk('Attempted u1 edit');
+            }
+            if (req.prompt.includes('`parity:u2:untargeted`') && wpU2Attempts === 0) {
+              wpU2Attempts += 1;
+              await writeTargetFile(req.cwd, 'Cargo.lock', '# incidental lockfile edit\n');
+              return makeResolverOk('Touched lockfile only');
+            }
+            if (req.prompt.includes('`lock:Cargo.lock:stale`')) {
+              wpLockRan = true;
+              await writeTargetFile(req.cwd, 'Cargo.lock', '# LOCK_REFRESHED\n');
+              return makeResolverOk('Regenerated Cargo.lock', { resolvedFindingIds: ['lock:Cargo.lock:stale'], modifiedFiles: ['Cargo.lock'] });
+            }
+            if (req.prompt.includes('`parity:u1:fail`')) {
+              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_OK */ 1 }\n');
+              return makeResolverOk('Fixed u1 cleanly', { resolvedFindingIds: ['parity:u1:fail'], modifiedFiles: ['crates/u1/src/impl_u1.rs'] });
+            }
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_OK */ 1 }\n');
+            return makeResolverOk('Fixed u2 cleanly', { resolvedFindingIds: ['parity:u2:untargeted'], modifiedFiles: ['crates/u2/src/impl_u2.rs'] });
+          },
+        },
+        async (req) => {
+          if (req.command === 'mock-build') {
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+            if (u1.includes('BUILD_FAIL')) {
+              return { exitCode: 1, stdout: '', stderr: 'compile error in impl_u1.rs\n', durationMs: 2, timedOut: false };
+            }
           }
-          return { json: { status: 'completed', summary: 'arch', outputFiles: [], units: TWO_UNITS, patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [] } };
+          return undefined;
         },
-        auditor: makeAuditor(),
-        resolver: async (req) => {
-          if (req.taskId?.startsWith('stage5-wp-wp-1')) {
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// WP1_RESUMED_DONE\npub fn run() {}\n');
-            return { json: { status: 'completed', summary: 'wp-1 done', resolvedFindingIds: ['audit:u1:1'], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
-          }
-          abortCtrl.abort();
-          return { json: { status: 'failed', summary: 'interrupted during wp-2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
-        },
-      },
-    });
+      )
+      .run();
 
-    await expect(scenario.runtime.run({ until: 'verified', signal: abortCtrl.signal })).rejects.toThrow(/cancelled/i);
-
-    const ledgerMid = new RunLedger(join(scenario.stateDir, 'run.db'), { readOnly: true });
-    try {
-      const saved = ledgerMid.loadStage5RemediationState(0, 'verified');
-      expect(saved).toBeDefined();
-      expect(saved!.auditShards[0]?.sweepsRun).toBe(1);
-      expect(saved!.activeBatch?.findings?.map((f) => f.id)).toEqual(['audit:u1:1', 'audit:u2:1', 'audit:u2:2']);
-      expect(saved!.activeBatch?.packages.map((p) => [p.id, p.status])).toEqual([
-        ['wp-1', 'promoted'],
-        ['wp-2', 'pending'],
-      ]);
-    } finally {
-      ledgerMid.close();
-    }
-
-    const eventOrder: string[] = [];
-    let session2SawStrictFrozen = false;
-    let session2TriageCalls = 0;
-
-    const runtime2 = scenario.makeRuntime(
-      {
-        architect: async (req) => {
-          if (req.taskId?.startsWith('stage5-triage')) session2TriageCalls += 1;
-          return { json: { status: 'completed', summary: 'unexpected', outputFiles: [], units: TWO_UNITS, patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [] } };
-        },
-        auditor: makeAuditor((prompt) => {
-          eventOrder.push('audit');
-          if (prompt.includes('Sweep 2 (strict frozen causal mode)')) {
-            session2SawStrictFrozen = true;
-          }
-        }),
-        resolver: async (req) => {
-          eventOrder.push(`resolver:${req.taskId}`);
-          expect(req.taskId).toContain('wp-2');
-          expect(req.prompt).toContain('u2 bug 1 detailed message');
-          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// WP2_RESUMED_DONE\npub fn run() {}\n');
-          return { json: { status: 'completed', summary: 'wp-2 done on resume', resolvedFindingIds: ['audit:u2:1', 'audit:u2:2'], unresolvedFindingIds: [], modifiedFiles: ['crates/u2/src/impl_u2.rs'] } };
-        },
-      },
-      async (req) => {
-        if (req.command === 'verify-oracle') {
-          eventOrder.push('oracle');
-          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
-        }
-        return undefined;
-      },
-    );
-
-    const res2 = await runtime2.resume({ until: 'verified' });
-    expect(res2.status).toBe('completed');
-    expect(session2TriageCalls).toBe(0);
-    expect(eventOrder.slice(0, 3)).toEqual(['resolver:stage5-wp-wp-2-r1', 'oracle', 'audit']);
-    expect(session2SawStrictFrozen).toBe(true);
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+    // Architect ran ONLY in Stage 1 (zero architect triage calls in Stages 4 & 5!)
+    expect(architectCalls).toBe(1);
+    expect(wpU1Attempts).toBe(3);
+    expect(wpU2Attempts).toBe(1);
+    expect(wpLockRan).toBe(true);
+    expect(sawLockfileRevertHistory).toBe(true);
+    expect(workerCacheDirs.size).toBeGreaterThanOrEqual(3);
   });
 
-  it('escalates persistent findings, enforces Tier 0 prohibited-dep manifest guard with in-lease retry, preserves lockfiles only on manifest edit, and routes post-batch oracle regression through unified oracle triage', async () => {
-    let auditTriageCalls = 0;
-    let oracleTriageCalls = 0;
-    let sawEscalationInTriage = false;
-    let sawEscalationInResolver = false;
-    let sawOracleAttributionInTriage = false;
-    let sawOracleAttributionInWp = false;
-    let sawAttributionInAuditWp = false;
-    let sawProhibitedDepRetry = false;
-    let auditCallCount = 0;
-    let oracleRegressedOnce = false;
+  it('reconciles BOTH a 3-way git merge-tree conflict and a post-merge semantic/verification conflict via the merge-resolution resolver agent, preserving both workers edits', async () => {
+    // Part A: True 3-way git merge-tree conflict between two parallel CoW workers -> resolved by Merge-Resolution agent!
+    const wsConflict = await harness.setupWorkspace({
+      label: 'parallel-merge-conflict-resolve',
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 2,
+      maxConvergenceRounds: 4,
+    });
+    let conflictMergeResolveCalls = 0;
 
-    const { runtime } = await runTwoUnitScenario({
-      label: 'escalation-manifest-oracle-triage',
-      maxConvergenceRounds: 7,
+    const conflictRes = await wsConflict
+      .makeRuntime({
+        auditor: async (req) => {
+          if (!isStage5AuditRequest(req)) return makePassingAudit();
+          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+          const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8');
+          const shared = await readFile(join(req.cwd, 'shared_registry.txt'), 'utf-8').catch(() => '');
+          const findings: GateFinding[] = [];
+          if (!u1.includes('U1_DONE') || !shared.includes('U1_ENTRY')) {
+            findings.push({
+              id: 'parity:u1:reg',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/u1/src/impl_u1.rs',
+              repairPaths: ['crates/u1/src/impl_u1.rs'],
+              message: 'u1 missing registration',
+            });
+          }
+          if (!u2.includes('U2_DONE') || !shared.includes('U2_ENTRY')) {
+            findings.push({
+              id: 'parity:u2:reg',
+              severity: 'critical',
+              category: 'parity',
+              filePath: 'crates/u2/src/impl_u2.rs',
+              repairPaths: ['crates/u2/src/impl_u2.rs'],
+              message: 'u2 missing registration',
+            });
+          }
+          return makeStage5AuditResponse(req, findings);
+        },
+        resolver: async (req) => {
+          if (req.prompt.includes('Stage 5 Merge-Resolution Mode')) {
+            conflictMergeResolveCalls += 1;
+            expect(req.prompt).toContain('preserve ALL already-landed changes');
+            expect(req.prompt).toContain('shared_registry.txt');
+            expect(req.prompt).toContain('Verified Candidate Diff Patch');
+            expect(req.prompt).toContain('Upstream Source Context');
+            // Worktree holds already-landed worker 1 changes cleanly (zero conflict markers)
+            const curShared = await readFile(join(req.cwd, 'shared_registry.txt'), 'utf-8');
+            expect(curShared).toContain('U1_ENTRY');
+            expect(curShared).not.toContain('<<<<<<<');
+            // Reconcile BOTH workers' edits!
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_DONE */ 2 }\n');
+            await writeTargetFile(req.cwd, 'shared_registry.txt', 'U1_ENTRY\nU2_ENTRY\n');
+            return makeResolverOk('Reconciled u2 onto u1 preserving both registrations', {
+              resolvedFindingIds: ['parity:u2:reg'],
+              modifiedFiles: ['crates/u2/src/impl_u2.rs', 'shared_registry.txt'],
+            });
+          }
+          if (req.prompt.includes('`parity:u1:reg`')) {
+            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_DONE */ 1 }\n');
+            await writeTargetFile(req.cwd, 'shared_registry.txt', 'U1_ENTRY\n');
+            return makeResolverOk('Added u1 registration');
+          }
+          // Worker 2 modifies the exact same line 1 of shared_registry.txt -> guaranteed 3-way merge conflict!
+          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_DONE */ 2 }\n');
+          await writeTargetFile(req.cwd, 'shared_registry.txt', 'U2_ENTRY\n');
+          return makeResolverOk('Added u2 registration');
+        },
+      })
+      .run();
+
+    expect(conflictRes.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(conflictMergeResolveCalls).toBe(1);
+    const conflictLedger = new RunLedger(join(wsConflict.stateDir, 'run.db'), { readOnly: true });
+    expect(
+      conflictLedger.listSpans({ stage: 5 }).some((s) => s.kind === 'stage5-merge-resolve' && s.status === 'ok'),
+    ).toBe(true);
+    conflictLedger.close();
+
+    // Part B: Clean textual 3-way merge that fails post-merge verification (semantic conflict) -> reconciled by Merge-Resolution agent!
+    const wsSemantic = await harness.setupWorkspace({
+      label: 'parallel-semantic-conflict-resolve',
+      units: SIMPLE_TWO_UNITS,
+      concurrency: 2,
+      maxConvergenceRounds: 4,
+    });
+    let semanticMergeResolveCalls = 0;
+
+    const semanticRes = await wsSemantic
+      .makeRuntime(
+        {
+          auditor: async (req) => {
+            if (!isStage5AuditRequest(req)) return makePassingAudit();
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8');
+            const findings: GateFinding[] = [];
+            if (!u1.includes('U1_V2')) {
+              findings.push({
+                id: 'parity:u1:api',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u1/src/impl_u1.rs',
+                repairPaths: ['crates/u1/src/impl_u1.rs'],
+                message: 'u1 needs V2 signature',
+              });
+            }
+            if (!u2.includes('U2_UPDATED')) {
+              findings.push({
+                id: 'parity:u2:call',
+                severity: 'critical',
+                category: 'parity',
+                filePath: 'crates/u2/src/impl_u2.rs',
+                repairPaths: ['crates/u2/src/impl_u2.rs'],
+                message: 'u2 needs update',
+              });
+            }
+            return makeStage5AuditResponse(req, findings);
+          },
+          resolver: async (req) => {
+            if (req.prompt.includes('Stage 5 Merge-Resolution Mode')) {
+              semanticMergeResolveCalls += 1;
+              expect(req.prompt).toContain('Post-merge verification failed');
+              expect(req.prompt).toContain('semantic mismatch: u2 still expects U1_V1');
+              // Both disjoint files are already merged in worktree; adapt u2 to U1_V2 while keeping BOTH fixes!
+              const u1Now = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8');
+              expect(u1Now).toContain('U1_V2');
+              await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_UPDATED USES_U1_V2 */ 2 }\n');
+              return makeResolverOk('Adapted u2 to U1_V2 preserving both workers changes');
+            }
+            if (req.prompt.includes('`parity:u1:api`')) {
+              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_V2 */ 1 }\n');
+              return makeResolverOk('Updated u1 to V2');
+            }
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_UPDATED USES_U1_V1 */ 2 }\n');
+            return makeResolverOk('Updated u2 against V1');
+          },
+        },
+        async (req) => {
+          if (req.command === 'mock-build') {
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+            // Each worker builds cleanly on baseTree, but combining U1_V2 + USES_U1_V1 fails post-merge build!
+            if (u1.includes('U1_V2') && u2.includes('USES_U1_V1')) {
+              return { exitCode: 1, stdout: '', stderr: 'semantic mismatch: u2 still expects U1_V1\n', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      )
+      .run();
+
+    expect(semanticRes.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(semanticMergeResolveCalls).toBe(1);
+  });
+
+  it('enforces Tier 0 prohibited-dep guard, uses zero architect calls in Stage 4 oracle remediation, and supports sequential mid-batch resume', async () => {
+    const ws = await harness.setupWorkspace({
+      label: 'oracle-det-policy-resume',
+      units: SIMPLE_TWO_UNITS,
       stage4ParallelWidth: 1,
       concurrency: 1,
-      policy: {
-        prohibitedDependencies: ['forbidden-crate'],
-        allowExternalDependencies: true,
-      },
-      overrides: {
-        architect: async (req) => {
-          if (!req.taskId?.startsWith('stage5-triage')) {
-            return { json: { status: 'completed', summary: 'arch', outputFiles: [], units: TWO_UNITS, patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [] } };
-          }
-          expect(req.prompt).toContain('Upstream Source Context');
-          auditTriageCalls += 1;
-          if (req.prompt.includes('ESCALATED: Architectural Redesign Mandatory')) {
-            sawEscalationInTriage = true;
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: `Triage round ${auditTriageCalls}`,
-              outputFiles: [],
-              duplicates: [],
-              packages: [
-                {
-                  id: `wp-r${auditTriageCalls}`,
-                  title: `Architectural fix pass ${auditTriageCalls}`,
-                  findingIds: ['audit:u1:persistent'],
-                  targetUnits: ['u1'],
-                  affectedPaths: ['crates/u1/src/impl_u1.rs'],
-                  dependsOn: [],
-                  designBrief: `Fix persistent finding (pass ${auditTriageCalls}).`,
-                  antiPatterns: ['No band-aid'],
-                  verificationHint: 'Run mock-test',
-                },
-              ],
-            },
-          };
-        },
-        auditor: async (req) => {
-          if (req.taskId?.startsWith('stage4-diff-audit')) {
-            return { json: { status: 'completed', summary: 'diff audit ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run'] }, findings: [] } };
-          }
-          if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['fn'] }, findings: [] } };
-          }
-          auditCallCount += 1;
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          const lockContent = await readFile(join(req.cwd, 'Cargo.lock'), 'utf-8').catch(() => '');
-          const cargoContent = await readFile(join(req.cwd, 'Cargo.toml'), 'utf-8').catch(() => '');
-
-          if (u1.includes('PASS_1_EDIT')) {
-            expect(lockContent).not.toContain('DIRTY_LOCK_NO_MANIFEST');
-          }
-          if (u1.includes('PASS_2_EDIT')) {
-            expect(lockContent).toContain('VALID_LOCK_WITH_MANIFEST');
-            expect(cargoContent).not.toContain('forbidden-crate');
-          }
-          if (u1.includes('PASS_3_REDESIGN')) {
-            return { json: { status: 'completed', summary: 'clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run'] }, findings: [] } };
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: 'persistent finding still open',
-              outputFiles: [],
-              passed: false,
-              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run'] },
-              findings: [
-                {
-                  id: 'audit:u1:persistent',
-                  severity: 'critical',
-                  category: 'parity',
-                  filePath: 'crates/u1/src/impl_u1.rs',
-                  line: 1,
-                  message: `Persistent seam issue (sweep ${auditCallCount})`,
-                },
-              ],
-            },
-          };
-        },
-        resolver: async (req) => {
-          // Stage 5 Oracle Regression Guard repair triggered after pass 1 broke the oracle!
-          if (req.taskId?.startsWith('stage5-oracle-repair')) {
-            oracleTriageCalls += 1;
-            if (
-              req.prompt.includes('Recently Promoted Audit Work Packages (Regression Attribution)')
-              && req.prompt.includes('crates/u1/src/impl_u1.rs')
-            ) {
-              sawOracleAttributionInTriage = true;
-              sawOracleAttributionInWp = true;
-            }
-            expect(req.prompt).toContain('Upstream Source Context');
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// PASS_1_EDIT ORACLE_RESTORED\npub fn run() {}\n');
-            return { json: { status: 'completed', summary: 'Restored oracle parity', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
-          }
-
-          // Audit WP passes
-          if (req.prompt.includes('Recently Promoted Audit Work Packages')) {
-            sawAttributionInAuditWp = true;
-          }
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          if (!u1.includes('PASS_1_EDIT')) {
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// PASS_1_EDIT BREAK_ORACLE_ONCE\npub fn run() {}\n');
-            await writeTargetFile(req.cwd, 'Cargo.lock', '# DIRTY_LOCK_NO_MANIFEST\n');
-            return { json: { status: 'completed', summary: 'Pass 1 local fix', resolvedFindingIds: ['audit:u1:persistent'], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
-          }
-          if (!u1.includes('PASS_2_EDIT') || req.taskId?.includes('-retry')) {
-            const curManifest = await readFile(join(req.cwd, 'Cargo.toml'), 'utf-8').catch(() => '[workspace]\n');
-            if (!req.taskId?.includes('-retry')) {
-              // First attempt adds prohibited dependency -> Tier 0 prohibitedDepsGate MUST fail closed and trigger 1-shot retry!
-              await writeTargetFile(req.cwd, 'Cargo.toml', `${curManifest}\n[dependencies]\nforbidden-crate = "1.0"\n`);
-              await writeTargetFile(req.cwd, 'Cargo.lock', '# VALID_LOCK_WITH_MANIFEST\n');
-              await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// PASS_1_EDIT PASS_2_EDIT ORACLE_RESTORED\npub fn run() {}\n');
-              return { json: { status: 'completed', summary: 'Pass 2 with prohibited dep', resolvedFindingIds: ['audit:u1:persistent'], unresolvedFindingIds: [], modifiedFiles: ['Cargo.toml', 'Cargo.lock', 'crates/u1/src/impl_u1.rs'] } };
-            }
-            // In-lease retry receives prohibited-deps gate failure and removes forbidden-crate!
-            expect(req.prompt).toContain('prohibited-deps');
-            expect(req.prompt).toContain('forbidden-crate');
-            sawProhibitedDepRetry = true;
-            await writeTargetFile(req.cwd, 'Cargo.toml', `${curManifest.replace(/\[dependencies\]\nforbidden-crate = "1\.0"\n?/, '')}# manifest-updated\n`);
-            await writeTargetFile(req.cwd, 'Cargo.lock', '# VALID_LOCK_WITH_MANIFEST\n');
-            return { json: { status: 'completed', summary: 'Removed prohibited dependency', resolvedFindingIds: ['audit:u1:persistent'], unresolvedFindingIds: [], modifiedFiles: ['Cargo.toml', 'Cargo.lock'] } };
-          }
-          if (req.prompt.includes('ESCALATED: Architectural Redesign Mandatory')) {
-            sawEscalationInResolver = true;
-          }
-          await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// PASS_1_EDIT PASS_2_EDIT PASS_3_REDESIGN ORACLE_RESTORED\npub fn run() {}\n');
-          return { json: { status: 'completed', summary: 'Pass 3 architectural redesign', resolvedFindingIds: ['audit:u1:persistent'], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
-        },
-      },
-      onOfflineExec: async (req) => {
-        if (req.command === 'verify-oracle') {
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          if (u1.includes('BREAK_ORACLE_ONCE')) {
-            oracleRegressedOnce = true;
-            return { exitCode: 1, stdout: '', stderr: '  [ORACLE FAIL] parity.test: regressed after WP', durationMs: 1, timedOut: false };
-          }
-          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
-        }
-        return undefined;
-      },
-    });
-
-    const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
-    expect(auditTriageCalls).toBe(2);
-    expect(oracleTriageCalls).toBe(1);
-    expect(oracleRegressedOnce).toBe(true);
-    expect(sawOracleAttributionInTriage).toBe(true);
-    expect(sawOracleAttributionInWp).toBe(true);
-    expect(sawAttributionInAuditWp).toBe(false);
-    expect(sawProhibitedDepRetry).toBe(true);
-    expect(sawEscalationInTriage).toBe(true);
-    expect(sawEscalationInResolver).toBe(true);
-  });
-
-  it('routes non-disjoint multi-failure oracle regressions through unified oracle triage and feeds incremental diff-audit parity findings into the next round even after oracle turns green', async () => {
-    let oracleTriageCalls = 0;
-    let diffAuditCalls = 0;
-    let sawDiffAuditFindingInNextRound = false;
-
-    const { runtime, stateDir } = await runTwoUnitScenario({
-      label: 'oracle-triage-and-diff-audit',
       maxConvergenceRounds: 5,
-      stage4ParallelWidth: 2,
-      overrides: {
-        architect: async (req) => {
-          if (!req.taskId?.startsWith('stage4-triage')) {
-            return { json: { status: 'completed', summary: 'arch', outputFiles: [], units: TWO_UNITS, patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [] } };
-          }
-          expect(req.prompt).toContain('Upstream Source Context');
-          if (req.prompt.includes('Stage 4 Oracle Root-Cause & Parity Remediation Triage')) {
-            oracleTriageCalls += 1;
-            const ids = [
-              ...new Set(
-                [...req.prompt.matchAll(/^- `([^`]+)` \*\*(?:CRITICAL|MAJOR|MINOR)\*\*/gm)].map((m) => m[1]!),
-              ),
-            ];
-            return {
-              json: {
-                status: 'completed',
-                summary: 'Root-cause oracle parity fix across u1 and u2',
-                outputFiles: [],
-                duplicates: [],
-                packages: [
-                  {
-                    id: 'wp-oracle-cross',
-                    title: 'Fix cross-unit oracle parity defect',
-                    findingIds: ids,
-                    targetUnits: ['u1', 'u2'],
-                    affectedPaths: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'],
-                    dependsOn: [],
-                    designBrief: 'Fix shared seam across u1 and u2 against src/alpha.c and src/beta.c.',
-                    antiPatterns: ['Do not introduce stubs'],
-                    verificationHint: 'Run mock-test',
-                  },
-                ],
-              },
-            };
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: 'Address diff-audit parity finding',
-              outputFiles: [],
-              duplicates: [],
-              packages: [
-                {
-                  id: 'wp-diff-fix',
-                  title: 'Fix diff-audit parity regression',
-                  findingIds: ['diff-audit:u2:parity'],
-                  targetUnits: ['u2'],
-                  affectedPaths: ['crates/u2/src/impl_u2.rs'],
-                  dependsOn: [],
-                  designBrief: 'Eliminate fallback default in u2.',
-                  antiPatterns: ['No silent fallback'],
-                  verificationHint: 'Run mock-test',
-                },
-              ],
-            },
-          };
-        },
-        auditor: async (req) => {
-          if (req.taskId?.startsWith('stage4-diff-audit')) {
-            diffAuditCalls += 1;
-            expect(req.prompt).toContain('Diff-Scoped Stage 4 Parity Audit Scope');
-            expect(req.prompt).toContain('Upstream Source Context');
-            return {
-              json: {
-                status: 'completed',
-                summary: 'Found parity regression in cross-unit oracle edit',
-                outputFiles: [],
-                passed: false,
-                coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'], checkedSymbols: ['run'] },
-                findings: [
-                  {
-                    id: 'diff-audit:u2:parity',
-                    severity: 'critical',
-                    category: 'parity',
-                    filePath: 'crates/u2/src/impl_u2.rs',
-                    line: 1,
-                    message: 'Silent fallback default diverges from src/beta.c',
-                  },
-                ],
-              },
-            };
-          }
-          // Stage 5 Sweep 1 cross-unit audit receives Stage 4's diff-audit handoff findings!
-          if (req.prompt.includes('Stage 4 Diff-Audit Handoff Findings') && req.prompt.includes('diff-audit:u2:parity')) {
-            sawDiffAuditFindingInNextRound = true;
-            return {
-              json: {
-                status: 'completed',
-                summary: 'Confirmed diff-audit handoff finding still open',
-                outputFiles: [],
-                passed: false,
-                coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs'], checkedSymbols: ['run'] },
-                findings: [
-                  {
-                    id: 'diff-audit:u2:parity',
-                    severity: 'critical',
-                    category: 'parity',
-                    filePath: 'crates/u2/src/impl_u2.rs',
-                    line: 1,
-                    message: 'Silent fallback default diverges from src/beta.c',
-                  },
-                ],
-              },
-            };
-          }
-          return {
-            json: {
-              status: 'completed',
-              summary: 'clean',
-              outputFiles: [],
-              passed: true,
-              coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'], checkedSymbols: ['run'] },
-              findings: [],
-            },
-          };
-        },
-        resolver: async (req) => {
-          if (req.taskId?.startsWith('stage4-wp-wp-oracle-cross')) {
-            // Cross-unit edit touching u1 and u2 -> triggers cross-unit-seam-edit diff audit!
-            await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ORACLE_OK_U1\npub fn run() {}\n');
-            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// ORACLE_OK_U2_WITH_FALLBACK\npub fn run() {}\n');
-            return { json: { status: 'completed', summary: 'Fixed oracle across u1 and u2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs'] } };
-          }
-          await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// ORACLE_OK_U2_CLEAN\npub fn run() {}\n');
-          return { json: { status: 'completed', summary: 'Fixed diff-audit parity bug', resolvedFindingIds: ['diff-audit:u2:parity'], unresolvedFindingIds: [], modifiedFiles: ['crates/u2/src/impl_u2.rs'] } };
-        },
-      },
-      onOfflineExec: async (req) => {
-        if (req.command === 'verify-oracle') {
-          const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-          if (!u1.includes('ORACLE_OK_U1')) {
-            // 4 failures sharing dominant global blocker -> parallel wave falls back -> unified oracle triage runs!
-            return {
-              exitCode: 1,
-              stdout: '',
-              stderr: [
-                '  [TCL FAIL] a1.test: shared ABI error code mismatch',
-                '  [TCL FAIL] a2.test: shared ABI error code mismatch',
-                '  [TCL FAIL] b1.test: shared ABI error code mismatch',
-                '  [TCL FAIL] b2.test: shared ABI error code mismatch',
-              ].join('\n'),
-              durationMs: 1,
-              timedOut: false,
-            };
-          }
-          return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
-        }
-        return undefined;
-      },
+      policy: { prohibitedDependencies: ['banned_crate'] },
     });
 
-    const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
-    expect(oracleTriageCalls).toBe(1);
-    expect(diffAuditCalls).toBe(1);
-    expect(sawDiffAuditFindingInNextRound).toBe(true);
+    let architectCalls = 0;
+    let resolverAttempts = 0;
+    let sawProhibitedDepRetry = false;
+    const ac = new AbortController();
 
-    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
-    try {
-      const diffAuditSpans = ledger.listSpans({ stage: 4 }).filter((s) => s.kind === 'stage4-diff-audit');
-      expect(diffAuditSpans.length).toBe(1);
-      expect(ledger.loadStage5RemediationState(0, 'verified')).toBeUndefined();
-    } finally {
-      ledger.close();
-    }
+    await expect(
+      ws
+        .makeRuntime(
+          {
+            architect: async () => {
+              architectCalls += 1;
+              return {
+                json: {
+                  status: 'completed',
+                  summary: '2-unit plan',
+                  outputFiles: [],
+                  units: [...SIMPLE_TWO_UNITS],
+                  patterns: '# Patterns',
+                  boundaryContracts: [],
+                  ownershipSketch: { u1: ['crates/u1/src'], u2: ['crates/u2/src'] },
+                  risks: [],
+                },
+              };
+            },
+            resolver: async (req) => {
+              resolverAttempts += 1;
+              if (resolverAttempts === 1) {
+                await writeTargetFile(req.cwd, 'crates/u1/Cargo.toml', '[package]\nname = "u1"\n[dependencies]\nbanned_crate = "1.0"\n');
+                await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* PARTIAL */ 1 }\n');
+                return makeResolverOk('Added banned_crate');
+              }
+              if (resolverAttempts === 2) {
+                expect(req.prompt).toContain('prohibited');
+                sawProhibitedDepRetry = true;
+                await writeTargetFile(req.cwd, 'crates/u1/Cargo.toml', '[package]\nname = "u1"\n[dependencies]\n');
+                await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_ORACLE_OK */ 42 }\n');
+                return makeResolverOk('Removed banned_crate and fixed u1');
+              }
+              // Second connected-component WP (u2) aborts mid-batch to test durable resume!
+              ac.abort();
+              throw new Error('simulated crash mid Stage 4 batch');
+            },
+          },
+          async (req) => {
+            if (req.command === 'verify-oracle') {
+              const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+              const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+              const errs: string[] = [];
+              if (!u1.includes('U1_ORACLE_OK')) errs.push('test crates/u1/src/impl_u1.rs ... FAILED');
+              if (!u2.includes('U2_ORACLE_OK')) errs.push('test crates/u2/src/impl_u2.rs ... FAILED');
+              if (errs.length > 0) {
+                return { exitCode: 1, stdout: `${errs.join('\n')}\n`, stderr: '', durationMs: 2, timedOut: false };
+              }
+            }
+            return undefined;
+          },
+        )
+        .run({ until: 'oracle', signal: ac.signal }),
+    ).rejects.toThrow();
+
+    // Zero architect calls in Stage 4 (only Stage 1 called architect once)!
+    expect(architectCalls).toBe(1);
+    expect(sawProhibitedDepRetry).toBe(true);
+
+    const ledgerCheck = new RunLedger(join(ws.stateDir, 'run.db'));
+    const snap = ledgerCheck.getFlowSnapshot(STAGE4_FLOW_ID);
+    const s4State = Stage4FlowStateSchema.parse(
+      (snap?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE4_STATE_METADATA_KEY],
+    );
+    expect(s4State.activeBatch?.packages.some((p) => p.status === 'promoted')).toBe(true);
+    expect(s4State.activeBatch?.packages.some((p) => p.status === 'pending')).toBe(true);
+    ledgerCheck.close();
+
+    const resumed = await ws
+      .makeRuntime(
+        {
+          resolver: async (req) => {
+            await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_ORACLE_OK */ 42 }\n');
+            return makeResolverOk('Fixed u2 on Stage 4 resume');
+          },
+        },
+        async (req) => {
+          if (req.command === 'verify-oracle') {
+            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
+            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
+            if (!u1.includes('U1_ORACLE_OK') || !u2.includes('U2_ORACLE_OK')) {
+              return { exitCode: 1, stdout: 'oracle mismatch\n', stderr: '', durationMs: 2, timedOut: false };
+            }
+          }
+          return undefined;
+        },
+      )
+      .resume({ until: 'oracle' });
+
+    expect(resumed.stage4?.operatorOraclePassed).toBe(true);
+    expect(resumed.stage5).toBeUndefined();
   });
 });
