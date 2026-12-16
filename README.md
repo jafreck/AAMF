@@ -20,7 +20,7 @@ AAMF is a TypeScript runtime that orchestrates AI agents to migrate large legacy
   </a>
   <br>
   <sub>
-    Live walkthrough across <strong>CoreCLR (C++ → Rust, 36 units / 496 tasks)</strong> and <strong>SQLite (C → Rust, 13 units / 114 tasks)</strong>: structural decomposition, frozen dependency DAG, isolated unit/task branches &amp; wide-unit fans, parallel Ready-DAG telemetry, and Stage 4 differential oracle convergence.
+    Live walkthrough across <strong>CoreCLR (C++ → Rust, 36 units / 496 tasks)</strong> and <strong><a href="https://github.com/jafreck/sqlite-rs">SQLite</a> (C → Rust, 13 units / 114 tasks)</strong>: structural decomposition, frozen dependency DAG, isolated unit/task branches &amp; wide-unit fans, parallel Ready-DAG telemetry, and Stage 4 differential oracle convergence.
     <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">Download full-resolution MP4 (1536×864)</a>.
   </sub>
 </p>
@@ -46,6 +46,7 @@ Run `npm run demo:generate -- --help` for all options (`--webp-width`, `--webp-f
 
 | Project | Source | Target | Highlights | Repository |
 |---------|--------|--------|------------|------------|
+| [SQLite](https://www.sqlite.org/) 3.55.0 embedded SQL database engine | C | Pure Rust (13 crates, 259 `.rs` files, ~348k LOC) | Zero external dependencies, `#![forbid(unsafe_code)]` across all 12 core/engine/storage/compiler/VM/extension crates (`unsafe` isolated to `capi`), 343 exported `sqlite3_*` C API symbols, bidirectional on-disk binary compatibility with upstream SQLite (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`), FTS3/4/5, R-tree, JSON/JSONB, session, 2,070 tests · [Architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md) | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
 | [zstd](https://github.com/facebook/zstd) 1.5.7 compression library & CLI | C (114 files) | Pure safe Rust (5 crates, 91 `.rs` files, 75.5k LOC) | Zero `unsafe` code, bit-for-bit identical compressed output (`-1`..`-19`, `-T4`, `--long`, `--train`/`-D`), 734 tests · [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
 | lz4 compression library | C | Rust | Bit-for-bit identical compressed output across block, HC, and frame modes | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
 
