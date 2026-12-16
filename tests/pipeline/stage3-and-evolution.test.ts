@@ -550,8 +550,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     }
   });
 
-  it.concurrent('discharges provisional unit audit-debt in Stage 4 when operator differential oracle passes (and via operator waiver)', async () => {
-    const runWithOracleOrWaiver = async (mode: 'oracle' | 'waiver') => {
+  it.concurrent('requires individual Stage 5 verdicts as well as a differential oracle for provisional debt, or an operator waiver', async () => {
+    const runWithOracleOrWaiver = async (mode: 'oracle' | 'waiver' | 'omitted') => {
       const root = await makeTempDir(`stage4-provisional-${mode}`);
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -567,7 +567,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           language: 'rust',
           commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
         },
-        ...(mode === 'oracle'
+        ...(mode !== 'waiver'
           ? { oracle: { differentialCommand: 'mock-diff-oracle' } }
           : {
               policy: {
@@ -579,6 +579,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
       });
 
+      let reviewedDebt = 0;
       const rt = new AamfRuntime(spec, {
         ...fakeWs.runtimeOptions,
         runId: `run-prov-${mode}`,
@@ -613,12 +614,18 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 findings: [{ id: 'parity:crates/core/src/core.rs:contested', severity: 'major', category: 'parity', message: 'contested style/parity', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'] }],
               };
             }
+            if (req.prompt.includes('`audit-debt:core:parity:crates/core/src/core.rs:contested`')) reviewedDebt++;
             return {
               status: 'completed',
               summary: 'stage4 cross-unit audit ok',
               outputFiles: [],
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+              verdicts: mode === 'oracle' ? [{
+                findingId: 'audit-debt:core:parity:crates/core/src/core.rs:contested',
+                status: 'confirmed-fixed',
+                evidence: 'Verified crates/core/src/core.rs::core_fn against src/core.c',
+              }] : [],
               findings: [],
             };
           }
@@ -630,9 +637,15 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         }),
       });
 
-      return rt.run({ until: 'verified' });
+      const result = await rt.run({ until: 'verified' });
+      if (mode === 'oracle') {
+        await rt.resume({ fromSafePoint: 'oracle', until: 'verified' });
+        expect(reviewedDebt).toBe(2);
+      }
+      return result;
     };
 
+    await expect(runWithOracleOrWaiver('omitted')).rejects.toThrow(/Missing or inconsistent obligation verdict/);
     const withOracle = await runWithOracleOrWaiver('oracle');
     expect(withOracle.status).toBe('completed');
     expect(withOracle.stage3?.certifiedUnits[0]?.status).toBe('provisional');
@@ -8236,7 +8249,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               summary: 'ok',
               outputFiles: [],
               passed: true,
-              coverage: { checkedFiles: [`crates/${req.unitId ?? 'wide'}/src/lib.rs`], checkedSymbols: [] },
+              coverage: {
+                checkedFiles: req.unitId === 'wide'
+                  ? ['lib', 'w1', 'w2', 'w3'].map((name) => `crates/wide/src/${name}.rs`)
+                  : [`crates/${req.unitId ?? 'wide'}/src/lib.rs`],
+                checkedSymbols: [],
+              },
               findings: [],
             };
           }

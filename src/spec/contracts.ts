@@ -339,9 +339,12 @@ export type Stage4FlowState = z.infer<typeof Stage4FlowStateSchema>;
 
 export const Stage5AuditShardSnapshotSchema = z.object({
   shardId: z.string().min(1),
+  assignedFiles: z.array(z.string()).optional(),
   discoveryPassesRun: z.number().int().nonnegative().default(0),
   lastAuditedTree: z.string().min(1).optional(),
   lastPassed: z.boolean(),
+  pendingConfirmation: z.boolean().optional(),
+  debtEvidence: z.record(z.string(), z.string().min(1)).optional(),
   lastCheckedFiles: z.array(z.string()),
   lastCheckedSymbols: z.array(z.string()),
 }).strict();
@@ -367,6 +370,7 @@ export type Stage5ResolverFeedback = z.infer<typeof Stage5ResolverFeedbackSchema
 
 /** Explicit serializable Cadre checkpoint state for Stage 5 (`aamf-migration/stage5/<scope>`). */
 export const Stage5FlowStateSchema = z.object({
+  checkpointTree: z.string().min(1).optional(),
   auditShards: z.array(Stage5AuditShardSnapshotSchema).default([]),
   openFindings: z.array(GateFindingSchema).default([]),
   invalidFindings: z.array(Stage5InvalidFindingSchema).default([]),

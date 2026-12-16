@@ -2025,7 +2025,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
-                findings: [{ id: 'parity:crates/u1/src/u1.rs:u1_fn', severity: 'critical', category: 'parity', message: 'fatal u1 defect' }],
+                findings: [{ id: 'parity:crates/u1/src/u1.rs:u1_fn', severity: 'critical', category: 'parity', message: 'fatal u1 defect', filePath: 'crates/u1/src/u1.rs', repairPaths: ['crates/u1/src/u1.rs'] }],
               },
             };
           }
@@ -2035,7 +2035,12 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               summary: 'ok',
               outputFiles: [],
               passed: true,
-              coverage: { checkedFiles: [`crates/${req.unitId}/src/${req.unitId}.rs`], checkedSymbols: [`${req.unitId}_fn`] },
+              coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
+              verdicts: [{
+                findingId: 'audit-debt:u1:parity:crates/u1/src/u1.rs:u1_fn',
+                status: 'confirmed-fixed',
+                evidence: 'Reviewed crates/u1/src/u1.rs::u1_fn',
+              }],
               findings: [],
             },
           };
@@ -2044,9 +2049,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       }),
     });
 
-    // In v3.1, when u1 exhausts audit rounds with passing deterministic gates, u1 becomes `provisional`
-    // (allowing u3 to proceed without deadlocking), and Stage 4 blocks `safe/verified` until differential
-    // oracle passes or open audit debt is waived!
+    // Provisional u1 lets u3 proceed; the individual verdict still needs behavioral verification.
     await expect(rt.run({ until: 'verified' })).rejects.toThrow(/Obligation Ledger not closed|open audit debt/);
     expect(u3ImplInvoked).toBe(true);
   }, 15_000);

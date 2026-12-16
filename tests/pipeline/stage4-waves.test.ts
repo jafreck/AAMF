@@ -2891,7 +2891,12 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             summary: 'stage4 cross-unit audit clean',
             outputFiles: [],
             passed: true,
-            coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: [] },
+            coverage: { checkedFiles: units.map((u) => `crates/${u.id}/src/impl_${u.id}.rs`), checkedSymbols: [] },
+            verdicts: units.flatMap(({ id }) => [1, 2, 3].map((i) => ({
+              findingId: `audit-debt:${id}:parity:${id}:debt-${i}`,
+              status: 'confirmed-fixed',
+              evidence: `Verified edge ${i} in crates/${id}/src/impl_${id}.rs`,
+            }))),
             findings: [],
           },
         };
@@ -3339,7 +3344,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       auditor: async (req) => {
         if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
           return {
-            json: { status: 'completed', summary: 'stage3 ok', outputFiles: [], passed: true, coverage: { checkedFiles: [], checkedSymbols: [] }, findings: [] },
+            json: { status: 'completed', summary: 'stage3 ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] }, findings: [] },
           };
         }
         const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
@@ -3715,7 +3720,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
           };
         }
         return {
-          json: { status: 'completed', summary: 'u2 clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs'], checkedSymbols: ['run_u2'] }, findings: [] },
+          json: { status: 'completed', summary: 'u2 clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs', 'crates/u2/src/lib.rs'], checkedSymbols: ['run_u2'] }, findings: [] },
         };
       },
       resolver: async (req) => {

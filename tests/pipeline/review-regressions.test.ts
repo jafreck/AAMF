@@ -504,6 +504,11 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
               outputFiles: [],
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs', 'LICENSE.md'], checkedSymbols: ['core_fn'] },
+              verdicts: [{
+                findingId: /`(routed-audit:[^`]+)`/.exec(req.prompt)?.[1],
+                status: 'confirmed-fixed',
+                evidence: 'Verified upstream license in LICENSE.md',
+              }],
               findings: [],
             },
           };

@@ -130,6 +130,14 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
+### Convergence and certification
+
+- `maxConvergenceRounds` is a per-stage, per-invocation limit for Stage 4 and the Stage 5 verification loop. A plain resume preserves committed repairs and pending work. Stage 4 starts a fresh stall window; `stage4ParallelWidth: 1` serializes both waves and repair batches.
+- Stage 5 runs at most two discovery passes before `safe/verified`. A split unit has one reviewer for dependency-wide changes; other shards also watch files they inspected. New files and manifests cannot fall between shards. Failed invocations remain unresolved even if another shard's repairs pass confirmation.
+- Within a discovery pass, progress means a new low for the number of blockers, or fewer critical findings at the same best blocker count. Three rounds without improvement stop the loop. A failed audit after cold repair must be resolved on that tree before certification. Rewinding to `oracle` reopens provisional and routed debt for review.
+- A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without an operator oracle.
+- Verification must leave the deliverable tree unchanged. Commit required lockfile updates as part of the repair. For Rust workspaces with a committed lockfile, `--locked` on Cargo verification commands catches drift early; `offlineVerify` alone does not prevent lockfile updates.
+
 ### Token budget and USD estimates
 
 `agents.tokenBudget` is an optional positive integer. Before admitting each new agent call or retry, AAMF checks tokens already consumed across attempts. Once consumption **reaches or exceeds** the limit, no new attempt starts. This is not a reservation or cancellation mechanism: calls already in flight may finish and take consumption above the limit.

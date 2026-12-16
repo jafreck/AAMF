@@ -474,6 +474,13 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(vmSub.stage4HotspotFiles).toEqual(['crates/big-engine/src/vm/part2.rs']);
     expect(vmSub.scopeInstructions).toContain('Stage 4 diff hotspots');
     expect(vmSub.scopeInstructions).toContain('crates/big-engine/src/vm/part2.rs');
+    const unitPaths = units.map((u) => u.targetPath);
+    for (const path of ['crates/big-engine/Cargo.toml', 'crates/big-engine/src/new.rs']) {
+      expect(engineSubs.some((s) => didChangesInvalidateShard(s, new Set([path]), unitPaths))).toBe(true);
+    }
+    const dep = 'crates/leaf-a/src/wire.rs';
+    expect(engineSubs.filter((s) => didChangesInvalidateShard(s, new Set([dep]), unitPaths))).toHaveLength(1);
+    expect(didChangesInvalidateShard(vmSub, new Set([dep]), unitPaths, [dep])).toBe(true);
   });
 
   it('collects live production files (excluding tests/manifests/lockfiles) and Stage 4 diff hotspots between latest cut-* and safe/oracle', async () => {
@@ -804,7 +811,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                   summary: 'Engine host seam incomplete',
                   passed: false,
                   coverage: {
-                    checkedFiles: ['crates/engine/src/impl_engine.rs'],
+                    checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'],
                     checkedSymbols: ['run_engine'],
                   },
                   findings: [
@@ -827,7 +834,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                 summary: 'Engine seam clean on pass 2',
                 passed: true,
                 coverage: {
-                  checkedFiles: ['crates/engine/src/impl_engine.rs'],
+                  checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'],
                   checkedSymbols: ['run_engine'],
                 },
                 findings: [],
@@ -841,7 +848,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               summary: `Shard ${shardLabel} passed`,
               passed: true,
               coverage: {
-                checkedFiles: [`crates/${req.unitId ?? 'public-api'}/src/lib.rs`],
+                checkedFiles: req.unitId ? ['crates/public-api/src/impl_public_api.rs', 'crates/public-api/src/lib.rs'] : ['Cargo.toml'],
                 checkedSymbols: ['check'],
               },
               findings: [],
@@ -1063,7 +1070,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               status: 'completed',
               summary: 'Found f0-wire',
               passed: false,
-              coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs'], checkedSymbols: ['run_engine'] },
+              coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'], checkedSymbols: ['run_engine'] },
               findings: [
                 {
                   id: 'f0-wire',
@@ -1083,7 +1090,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             status: 'completed',
             summary: 'Pass 2 finding',
             passed: false,
-            coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs'], checkedSymbols: ['run_engine'] },
+            coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'], checkedSymbols: ['run_engine'] },
             findings: [
               {
                 id: 'f2-structural-export',
@@ -1220,6 +1227,33 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       },
     } as unknown as PipelineContext;
   }
+
+  it('retries and then rejects manifest-only coverage of explicitly assigned production files', async () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'leaf', name: 'Leaf', targetPath: 'leaf', sourceFiles: ['leaf.c'], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'api', sourceFiles: ['api.c'], dependsOn: ['leaf'], isPublicBoundary: true },
+    ];
+    const auditState = createStage5CrossUnitAuditState({
+      plan: makePlan(units), spec, routedAuditObs: [],
+      unitAuditFiles: new Map([['api', ['one', 'two'].map((name) => ({ path: `api/${name}.rs`, estimatedLines: 4000 }))]]),
+    });
+    const ctx = makeDirectAuditContext({
+      spec,
+      onLaunch: async () => ({ ok: true, output: {
+        status: 'completed', summary: 'Manifest only', passed: true,
+        coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: [] }, findings: [],
+      } }),
+    });
+    const result = await runShardedCrossUnitAudit({
+      ctx, commitOid: 'a'.repeat(40), treeOid: 'b'.repeat(40), scopeLabel: 'verified',
+      auditState, operatorOraclePassed: true, attempt: 1,
+    });
+    expect(result.passed).toBe(false);
+    expect(result.findings.map((f) => f.message)).toEqual([
+      expect.stringContaining('api/one.rs'), expect.stringContaining('api/two.rs'),
+    ]);
+  });
 
   it('fails closed on unrecovered single-shard crash after retry (auditorInvocationFailed + resets lastPassed) while sibling shards succeed', async () => {
     const spec = makeMinimalSpec();
@@ -1449,7 +1483,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(result.findings.find((f) => f.id === 'SHARED')?.severity).toBe('critical');
   });
 
-  it('excludes policy-waived findings without tripping empty-coverage and passes minor-only discovery sweeps', async () => {
+  it('excludes policy-waived findings with evidence and passes minor-only discovery sweeps', async () => {
     const spec = makeMinimalSpec({
       waivers: [
         { id: 'w-api-1', scope: 'audit-debt:api:waived-f1', reason: 'Accepted ABI variance' },
@@ -1467,14 +1501,13 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       diffTrees: async () => [{ path: 'Cargo.toml' }],
       onLaunch: async (req) => {
         if (req.unitId === 'api') {
-          // Only finding is waived AND auditor omitted checkedFiles/checkedSymbols -> must pass cleanly without semantic-audit-empty-coverage!
           return {
             ok: true,
             output: {
               status: 'completed',
               summary: 'Only waived finding',
               passed: false,
-              coverage: { checkedFiles: [], checkedSymbols: [] },
+              coverage: { checkedFiles: ['crates/api/src/ffi.rs'], checkedSymbols: [] },
               findings: [
                 { id: 'waived-f1', severity: 'critical', category: 'abi', filePath: 'crates/api/src/ffi.rs', message: 'Waived ABI difference' },
               ],
@@ -1750,7 +1783,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                   summary: 'missing export in public-api',
                   outputFiles: [],
                   passed: false,
-                  coverage: { checkedFiles: ['crates/public-api/src/impl_public_api.rs'], checkedSymbols: ['run_public_api'] },
+                  coverage: { checkedFiles: ['crates/public-api/src/impl_public_api.rs', 'crates/public-api/src/lib.rs'], checkedSymbols: ['run_public_api'] },
                   findings: [
                     {
                       id: 'missing-export:api',
@@ -1767,7 +1800,16 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             }
           }
           return {
-            json: { status: 'completed', summary: 'shard clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: [] }, findings: [] },
+            json: {
+              status: 'completed', summary: 'shard clean', outputFiles: [], passed: true,
+              coverage: {
+                checkedFiles: req.unitId
+                  ? [`crates/${req.unitId}/src/impl_${req.unitId.replace('-', '_')}.rs`, `crates/${req.unitId}/src/lib.rs`]
+                  : ['Cargo.toml'],
+                checkedSymbols: [],
+              },
+              findings: [],
+            },
           };
         }
         if (req.role === 'resolver') {
@@ -1844,7 +1886,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(apiAuditLaunches).toBe(2);
   });
 
-  it('filters discharged and oracle-superseded obligations per audit shard and caps count so Layer 3 never truncates audit scope', () => {
+  it('routes provisional and out-of-unit debt to its owning shard and bounds the inventory', () => {
     const spec = makeMinimalSpec();
     const units: CompilationUnitSpec[] = [
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['src/leaf_a.c'], dependsOn: [] },
@@ -1866,15 +1908,11 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       subject: 'routed api obligation',
       status: 'open',
     };
-    const shards = buildStage5CrossUnitAuditShards(makePlan(units), spec, [routedLeafOb, routedApiOb]);
-    const apiShard = shards.find((s) => s.id === 'public-boundary:api')!;
-    const workspaceSeamShard = shards.find((s) => s.id === 'workspace-seam')!;
-
     const allObs: ObligationRecord[] = [
       // Already discharged obligations MUST NEVER be included
       { id: 'source-file:src/api.c', kind: 'source-file', unitId: 'api', subject: 'src/api.c', status: 'discharged' },
       { id: 'skeleton:api:1', kind: 'skeleton-placeholder', unitId: 'api', subject: 'stub', status: 'discharged' },
-      // Historical Stage 3 audit-debt (excluded when operator oracle passed, kept when false)
+      // Historical Stage 3 debt still requires individual review.
       { id: 'audit-debt:api:historical', kind: 'audit-debt', unitId: 'api', subject: 'stage3 debt', status: 'open' },
       { id: 'audit-debt:engine:historical', kind: 'audit-debt', unitId: 'engine', subject: 'engine debt', status: 'open' },
       // Routed audit debt (always kept for owning shard)
@@ -1886,19 +1924,17 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'entry-point:src/main.c', kind: 'entry-point', subject: 'src/main.c', status: 'open' },
     ];
 
-    // With operatorOraclePassed=true: apiShard sees routed obligation first, then build-profile
-    expect(selectStage5AuditShardObligations(allObs, apiShard, true).map((o) => o.id)).toEqual([
-      'routed-audit:api:abi',
-      'build-profile:default',
-    ]);
-    // With operatorOraclePassed=false: apiShard keeps routed + build-profile ahead of historical audit-debt (still never discharged or engine's debt)
-    expect(selectStage5AuditShardObligations(allObs, apiShard, false).map((o) => o.id)).toEqual([
+    const debt = allObs.filter((ob) => ob.kind === 'audit-debt');
+    const shards = buildStage5CrossUnitAuditShards(makePlan(units), spec, debt);
+    const apiShard = shards.find((s) => s.id === 'public-boundary:api')!;
+    const workspaceSeamShard = shards.find((s) => s.id === 'workspace-seam')!;
+    expect(selectStage5AuditShardObligations(allObs, apiShard).map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
       'build-profile:default',
       'audit-debt:api:historical',
     ]);
     // workspace-seam sees routed leaf-a + workspace-level open obligations in priority order (never api's or discharged)
-    expect(selectStage5AuditShardObligations(allObs, workspaceSeamShard, true).map((o) => o.id)).toEqual([
+    expect(selectStage5AuditShardObligations(allObs, workspaceSeamShard).map((o) => o.id)).toEqual([
       'routed-audit:leaf-a:edge',
       'build-profile:default',
       'entry-point:src/main.c',
@@ -1910,11 +1946,11 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },
       { id: 'u2', name: 'U2', targetPath: 'crates/u2', sourceFiles: ['src/u2.c'], dependsOn: ['u1'] },
     ];
-    const [fallbackWsShard] = buildStage5CrossUnitAuditShards(makePlan(linearUnits), spec, []);
+    const [fallbackWsShard] = buildStage5CrossUnitAuditShards(makePlan(linearUnits), spec, debt);
     expect(fallbackWsShard?.kind).toBe('workspace-seam');
     expect(fallbackWsShard?.watchedPaths).toEqual(['*']);
     expect(
-      selectStage5AuditShardObligations(allObs, fallbackWsShard!, false).map((o) => o.id),
+      selectStage5AuditShardObligations(allObs, fallbackWsShard!).map((o) => o.id),
     ).toContain('audit-debt:engine:historical');
 
     // Priority cap check: >60 bulk audit-debt + non-code-asset items MUST NOT crowd out routed-audit or build-profile
@@ -1937,14 +1973,15 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       { id: 'build-profile:default', kind: 'build-profile', subject: 'default', status: 'open' },
       { id: 'boundary-contract:api', kind: 'boundary-contract', unitId: 'api', subject: 'C ABI', status: 'open' },
     ];
-    const cappedApi = selectStage5AuditShardObligations(mixedManyObs, apiShard, false);
+    const bulkShards = buildStage5CrossUnitAuditShards(makePlan(units), spec, mixedManyObs.filter((ob) => ob.kind === 'audit-debt'));
+    const cappedApi = selectStage5AuditShardObligations(mixedManyObs, bulkShards.find((s) => s.unitId === 'api')!);
     expect(cappedApi).toHaveLength(60);
     expect(cappedApi.slice(0, 3).map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
       'boundary-contract:api',
       'build-profile:default',
     ]);
-    const cappedWs = selectStage5AuditShardObligations(mixedManyObs, workspaceSeamShard, true);
+    const cappedWs = selectStage5AuditShardObligations(mixedManyObs, workspaceSeamShard);
     expect(cappedWs).toHaveLength(60);
     expect(cappedWs.slice(0, 2).map((o) => o.id)).toEqual([
       'routed-audit:leaf-a:edge',

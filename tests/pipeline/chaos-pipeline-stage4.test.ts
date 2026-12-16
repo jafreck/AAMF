@@ -391,6 +391,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
                     category: 'parity',
                     message: 'edge case parity debt for stage4',
                     filePath: 'crates/u1/src/core.rs',
+                    repairPaths: ['crates/u1/src/core.rs'],
                   },
                 ],
               },
@@ -403,6 +404,11 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
               outputFiles: [],
               passed: true,
               coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
+              verdicts: [{
+                findingId: 'audit-debt:u1:parity:crates/u1/src/core.rs:edge_case',
+                status: 'confirmed-fixed',
+                evidence: 'Verified edge case in crates/u1/src/core.rs::core_fn',
+              }],
               findings: [],
             },
           };

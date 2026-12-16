@@ -221,6 +221,27 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     expect(section).toContain('`f-escape` -> `../etc/passwd`');
   });
 
+  it('keeps colliding regressions and rejects contradictory or zero-edit fixed verdicts', () => {
+    const original: GateFinding = {
+      id: 'F1', filePath: 'core.rs', severity: 'critical', category: 'parity', message: 'wrong result',
+    };
+    const fixed = { findingId: 'F1', status: 'confirmed-fixed' as const, evidence: 'Fixed in core.rs' };
+    const check = (changedFiles: string[], findings: GateFinding[], conflicting = false) =>
+      applyStage5DiffConfirmationGuardrails({
+        openFindings: [original],
+        auditorOutput: {
+          findings,
+          verdicts: conflicting ? [fixed, { ...fixed, status: 'invalid' }] : [fixed],
+        },
+        changedFiles: new Set(changedFiles),
+      });
+    expect(check([], []).remainingOpenFindings).toEqual([original]);
+    expect(check(['core.rs'], [], true).remainingOpenFindings).toEqual([original]);
+    const regression = { ...original, filePath: 'app.rs', message: 'new defect' };
+    const result = check(['core.rs', 'app.rs'], [regression]);
+    expect(result.remainingOpenFindings).toEqual([{ ...regression, id: 'regression:F1' }]);
+  });
+
   it('tracks net burn-down over (openBlockingCount, openCriticalCount) and catches 5->5->5 churn after 3 consecutive zero-burn-down rounds', () => {
     expect(MAX_STAGE5_ZERO_BURNDOWN_ROUNDS).toBe(3);
     const makeFindings = (crit: number, maj: number): GateFinding[] => [
@@ -271,6 +292,14 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
       consecutiveZeroBurndownRounds: 2,
     });
     expect(sevProgress).toMatchObject({ burnedDown: true, consecutiveZeroBurndownRounds: 0, stalled: false });
+
+    const oscillating = evaluateStage5BurndownProgress({
+      openFindings: makeFindings(0, 5),
+      previousOpenBlockingCount: 4,
+      previousOpenCriticalCount: 1,
+      consecutiveZeroBurndownRounds: 2,
+    });
+    expect(oscillating).toMatchObject({ burnedDown: false, stalled: true });
   });
 
   it('rejects fabricated cold certification across two failed runs and requires atomic verificationRunId + runPassed', async () => {
@@ -314,6 +343,126 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
 });
 
 describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailout, cold certification & finalization', () => {
+  it('cannot certify a failed confirmation, even with a fixed verdict on a contested ID', async () => {
+    const ws = await harness.setupWorkspace({ label: 'failed-confirmation' });
+    const finding: GateFinding = {
+      id: 'missing-export:core', severity: 'critical', category: 'missing-export',
+      filePath: 'crates/core/src/lib.rs', message: 'Missing export',
+    };
+    const run = ws.makeRuntime({
+      auditor: async (req) => {
+        if (isStage5ConfirmationRequest(req)) {
+          const report = makeConfirmAudit([
+            { findingId: finding.id, status: 'confirmed-fixed', evidence: 'Unable to inspect code' },
+          ], { files: [], symbols: [] });
+          return { json: { ...report.json, status: 'failed', passed: false, summary: 'Audit interrupted' } };
+        }
+        return isStage5AuditRequest(req) && req.unitId === 'core' ? makeFailingAudit([finding]) : makePassingAudit();
+      },
+      resolver: async () => makeResolverOk('Cannot verify', { unresolvedFindingIds: [finding.id] }),
+    }).run({ until: 'verified' });
+    await expect(run).rejects.toThrow('Audit interrupted');
+  });
+
+  it('does not clear an unavailable Pass 2 shard when another shard burns down', async () => {
+    const ws = await harness.setupWorkspace({ label: 'failed-second-pass' });
+    let failures = 0;
+    const run = ws.makeRuntime({
+      auditor: async (req) => {
+        if (!isStage5AuditRequest(req)) return makePassingAudit();
+        if (isStage5ConfirmationRequest(req)) return makeStage5AuditResponse(req, []);
+        const second = req.prompt.includes('discovery pass 2');
+        if (second && req.unitId === 'core') {
+          failures++;
+          return { json: { ...makePassingAudit().json, status: 'failed', passed: false, summary: 'Unavailable' } };
+        }
+        const id = second ? 'app' : 'core';
+        return req.unitId === id ? makeFailingAudit([{
+          id: `parity:${id}`, severity: 'critical', category: 'parity',
+          filePath: `crates/${id}/src/impl_${id}.rs`, message: 'Incorrect result',
+        }]) : makePassingAudit();
+      },
+      resolver: async (req) => {
+        const id = req.prompt.includes('`parity:app`') ? 'app' : 'core';
+        await writeTargetFile(req.cwd, `crates/${id}/src/impl_${id}.rs`, `pub fn run_${id}() -> i32 { 2 }\n`);
+        return makeResolverOk('Repaired result');
+      },
+    }).run({ until: 'verified' });
+    await expect(run).rejects.toThrow('one or more cross-unit audit shards did not complete cleanly');
+    expect(failures).toBe(2);
+  });
+
+  it('cold-verifies a repair without resolver artifacts and resumes a failed post-repair audit on its own tree', async () => {
+    const ws = await harness.setupWorkspace({ label: 'resume-cold-rejection' });
+    const file = 'crates/core/src/impl_core.rs';
+    await ws.makeRuntime().run({ until: 'oracle' });
+    let followupRepairs = 0;
+    const runtime = () => ws.makeRuntime({
+      auditor: async (req) => {
+        if (!isStage5AuditRequest(req)) return makePassingAudit();
+        const text = await readFile(join(req.cwd, file), 'utf8');
+        return makeStage5AuditResponse(req, req.unitId === 'core' && text.includes('COLD_REGRESSION') ? [{
+          id: 'parity:after-cold', filePath: file, category: 'parity', severity: 'critical', message: 'Regression in cold repair',
+        }] : []);
+      },
+      resolver: async (req) => {
+        if (req.taskId?.includes('cold-repair')) {
+          await writeTargetFile(req.cwd, file, 'pub fn run_core() -> i32 { /* COLD_REGRESSION */ 0 }\n');
+          await writeTargetFile(req.cwd, 'target/resolver-only', 'dirty cache');
+        } else {
+          expect(req.prompt).toContain('parity:after-cold');
+          followupRepairs++;
+          await writeTargetFile(req.cwd, file, 'pub fn run_core() -> i32 { 2 }\n');
+        }
+        return makeResolverOk('Updated core');
+      },
+    }, async (req) => {
+      if (req.command !== 'mock-build') return undefined;
+      const text = await readFile(join(req.cwd, file), 'utf8');
+      if (text.includes('COLD_REGRESSION')) {
+        await expect(readFile(join(req.cwd, 'target/resolver-only'))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      if (text.includes('{ 1 }')) {
+        return { exitCode: 1, stdout: '', stderr: 'cold failure', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+    await expect(runtime().resume({ fromSafePoint: 'oracle', until: 'verified' })).rejects.toThrow('cross-unit audit failed');
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    const rejectedTree = ledger.listGateResults({ generation: 1 }).find((g) => !g.passed && g.gateName === 'verified-cross-unit-audit')?.treeOid;
+    expect(rejectedTree).toBeDefined();
+    expect(ledger.getSafePoint('verified')).toBeUndefined();
+    ledger.close();
+    const resumed = await runtime().resume({ until: 'verified' });
+    expect(followupRepairs).toBe(1);
+    expect(resumed.stage5?.verifiedTree).not.toBe(rejectedTree);
+    expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
+  });
+
+  it('keeps lockfile-only fixes in both cold and post-finalization repairs', async () => {
+    const ws = await harness.setupWorkspace({ label: 'targeted-lockfile' });
+    await ws.makeRuntime().run({ until: 'oracle' });
+    const fixes: string[] = [];
+    const result = await ws.makeRuntime({
+      resolver: async (req) => {
+        const version = req.taskId?.includes('cold-repair') ? 'cold' : 'docs';
+        fixes.push(version);
+        await writeTargetFile(req.cwd, 'Cargo.lock', version);
+        return makeResolverOk('Reconciled Cargo.lock');
+      },
+    }, async (req) => {
+      if (req.command !== 'mock-build') return undefined;
+      const version = req.cwd.includes('final-doc-writer') ? 'docs' : 'cold';
+      const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
+      if (!lock || (version === 'docs' && lock !== 'docs')) {
+        return { exitCode: 1, stdout: '', stderr: 'Cargo.lock needs updating', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    }).resume({ fromSafePoint: 'oracle' });
+    expect(fixes).toEqual(['cold', 'docs']);
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+  });
+
   it('supports --until oracle, resume into Stage 5, --from-safe-point oracle (G+1 cold re-cert + plain resume), --from-safe-point verified, and no-oracle projects', async () => {
     const ws = await harness.setupWorkspace({ label: 'six-stage-split', withOracle: true });
     let stage5AuditCalls = 0;
@@ -720,7 +869,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
             if (req.prompt.includes('discovery pass 2')) {
               if (req.unitId === 'core') pass2CorePrompts.push(req.prompt);
               if (req.unitId === 'app') pass2AppPrompts.push(req.prompt);
-              return makePassingAudit(['crates/core/src/impl_core.rs'], ['run_core']);
+              return makePassingAudit();
             }
 
             // Pass 1 discovery: emit 1 real defect (with sourceRef) + 1 contested invalid finding ONLY in core
@@ -745,11 +894,11 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
                     message: 'False positive contested by resolver',
                   },
                 ],
-                ['crates/core/src/impl_core.rs'],
+                ['crates/core/src/impl_core.rs', 'crates/core/src/lib.rs'],
                 ['run_core'],
               );
             }
-            return makePassingAudit(['crates/app/src/impl_app.rs'], ['run_app']);
+            return makePassingAudit(['crates/app/src/impl_app.rs', 'crates/app/src/lib.rs'], ['run_app']);
           },
           resolver: async (req) => {
             sawSourceRefInResolver = req.prompt.slice(
@@ -1146,7 +1295,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
           if (!isStage5AuditRequest(req)) return makePassingAudit();
           if (req.unitId === 'core') {
             coreStage5AuditCount += 1;
-            return makePassingAudit(['crates/core/src/impl_core.rs'], ['run_core']);
+            return makePassingAudit(['crates/core/src/impl_core.rs', 'crates/core/src/lib.rs'], ['run_core']);
           }
           if (req.unitId === 'app') {
             const content = await readFile(join(req.cwd, 'crates/app/src/impl_app.rs'), 'utf-8');

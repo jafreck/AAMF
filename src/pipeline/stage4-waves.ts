@@ -20,7 +20,6 @@ import type {
   Stage4OwnershipBlockedFinding,
 } from '../spec/contracts.js';
 import {
-  GateRunner,
   bindGate,
   computeFindingId,
   createCommandGate,
@@ -31,11 +30,10 @@ import {
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import type { SpanStatus } from '../workspace/run-ledger.js';
+import { runConvergenceGates, snapshotWithManifestAwareLockfiles } from './convergence-policy.js';
 import {
-  buildChangedManifestPolicySteps,
   buildSourceContextSection,
   mergeCandidateWithResolution,
-  snapshotWithManifestAwareLockfiles,
 } from './remediation-batch.js';
 import {
   buildStage4WorkspaceUnitPrefix,
@@ -270,7 +268,8 @@ export function areDeterministicGatesPassing(results: readonly GateResult[]): bo
   for (const r of results) {
     const gateKind = r.evidence?.['gateKind'];
     const isDeterministic =
-      gateKind === 'build'
+      gateKind === 'static'
+      || gateKind === 'build'
       || gateKind === 'lint'
       || gateKind === 'test'
       || /-(?:build|lint|test)$/.test(r.gateName);
@@ -1168,24 +1167,11 @@ export async function runWarmDeterministicGates(
   lease: WorktreeLease,
   treeOid: string,
   scopeLabel: string,
-  extraLeadingSteps?: readonly BoundGateStep[],
+  changedManifestPaths?: readonly string[],
 ): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
-  const steps: BoundGateStep[] = [
-    ...(extraLeadingSteps ?? []),
-    ...buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv),
-  ];
-
-  if (steps.length === 0) {
-    return { passed: true, results: [] };
-  }
-
-  const runner = new GateRunner({
-    failFast: true,
-    waivers: ctx.spec.policy.waivers,
-  });
-  const summary = await runner.runAll(treeOid, steps);
-  return { passed: summary.passed, results: summary.results };
+  const steps = buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv);
+  return runConvergenceGates(ctx, lease, treeOid, steps, { changedManifestPaths, failFast: true });
 }
 
 type WaveWorkerOutcome =
@@ -1806,18 +1792,12 @@ export async function runStage4ParallelWave(
       candidateTree: candidate.candidateTreeOid,
       getCheckLease,
       verifyInLease: async (lease, treeOid, changedManifestPaths, suffix) => {
-        const manifestSteps = await buildChangedManifestPolicySteps(
-          ctx,
-          lease.path,
-          treeOid,
-          changedManifestPaths,
-        );
         return runWarmDeterministicGates(
           ctx,
           lease,
           treeOid,
           `wave-r${attempt}-${candidate.cluster.clusterId}${suffix}`,
-          manifestSteps,
+          changedManifestPaths,
         );
       },
       lockfileOptions: {

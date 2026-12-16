@@ -4,7 +4,7 @@
  * @module verification/obligation-ledger
  */
 
-import type { ObligationKind, ObligationRecord, ObligationStatus } from '../spec/contracts.js';
+import type { ObligationKind, ObligationRecord, ObligationStatus, UnitCertificate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
 
 export interface SeedObligationInput {
@@ -136,6 +136,27 @@ export function findMatchingObligationWaiver(
   target: ObligationWaiverTarget,
 ): OperatorWaiver | undefined {
   return waivers?.find((w) => matchesObligationWaiverScope(w, target));
+}
+
+/** A retired task-level obligation cannot stand in for a missing unit-level verdict. */
+export function openAuditDebtUnits(
+  certificates: readonly UnitCertificate[],
+  records: readonly ObligationRecord[],
+): string[] {
+  const settled = new Set<string>();
+  const pending = new Set<string>();
+  for (const ob of records) {
+    if (ob.kind !== 'audit-debt') continue;
+    if (ob.status === 'waived' || ob.status === 'discharged') settled.add(ob.id);
+    else if (ob.unitId) pending.add(ob.unitId);
+  }
+  for (const cert of certificates) {
+    if (cert.status === 'provisional'
+      && cert.openAuditDebt?.some((f) => !settled.has(`audit-debt:${cert.unitId}:${f.id}`))) {
+      pending.add(cert.unitId);
+    }
+  }
+  return [...pending].sort();
 }
 
 /** Authoritative lifecycle manager for `ObligationRecord` entries. */

@@ -255,7 +255,7 @@ describe('computeAssuranceLevel', () => {
     treeOid: FINAL_TREE,
     durationMs: 200,
     findings: [],
-    evidence: { gateKind: 'oracle', oracleSource: 'operator' },
+    evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['differential'] },
   };
 
   it('classifies differentially-verified, synthesized-oracle-verified, built-and-audited, and unverified accurately', () => {
@@ -264,6 +264,24 @@ describe('computeAssuranceLevel', () => {
       gateResults: [testGate, auditGate, operatorOracleGate],
       obligationClosure: CLOSED_LEDGER,
     })).toBe('differentially-verified');
+
+    expect(computeAssuranceLevel({
+      finalTreeOid: FINAL_TREE,
+      gateResults: [testGate, operatorOracleGate, auditGate, { ...auditGate, passed: false }],
+      obligationClosure: CLOSED_LEDGER,
+    })).toBe('unverified');
+
+    for (const commandsRun of [['policy'], ['slice'], ['unit']]) {
+      expect(computeAssuranceLevel({
+        finalTreeOid: FINAL_TREE,
+        gateResults: [testGate, auditGate, {
+          ...operatorOracleGate,
+          evidence: { ...operatorOracleGate.evidence, commandsRun },
+        }],
+        operatorOraclePassed: true,
+        obligationClosure: CLOSED_LEDGER,
+      })).toBe('built-and-audited');
+    }
 
     expect(computeAssuranceLevel({
       finalTreeOid: FINAL_TREE,

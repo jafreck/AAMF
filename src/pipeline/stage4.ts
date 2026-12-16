@@ -56,11 +56,11 @@ import {
   runFullVerification,
   type FullVerifyOutcome,
 } from './convergence-helpers.js';
+import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from './convergence-policy.js';
 import {
   buildDeterministicRemediationBatch,
   buildSourceContextSection,
   executeRemediationBatch,
-  snapshotWithManifestAwareLockfiles,
 } from './remediation-batch.js';
 import {
   areDeterministicGatesPassing,
@@ -327,8 +327,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
     schema: Stage4FlowStateSchema,
     createDefault: createDefaultStage4FlowState,
     stageLabel: 'Stage 4',
-    keepCompletedId: (id) =>
-      !id.includes('/stage4-convergence-loop') && !id.endsWith('/stage4-resume-active-batch'),
+    keepCompletedId: (id) => id.endsWith('/stage4-materialize-assets'),
   });
   let lastVerifyOutcome: FullVerifyOutcome | undefined;
   let sessionAttempt = 0;
@@ -440,6 +439,15 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
           flowState = hydrateState(
             execCtx.getCheckpointMetadata(STAGE4_STATE_METADATA_KEY) ?? flowState,
           );
+          if (sessionAttempt === 0) {
+            flowState = {
+              ...flowState,
+              previousFailureSig: undefined,
+              consecutiveSameFailureWithEdits: 0,
+              consecutiveZeroEditRounds: 0,
+              converged: false,
+            };
+          }
           const activeBatch = flowState.activeBatch;
           if (!activeBatch || !activeBatch.packages.some((p) => p.status === 'pending')) {
             if (activeBatch) {
@@ -520,7 +528,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
               const useWarmVerify = sessionAttempt > 1 && hasCacheSeed;
 
-              if (!lastVerifyOutcome || flowState.lastVerifiedTree !== activeTree) {
+              const treeChanged = flowState.lastVerifiedTree !== activeTree;
+              if (!lastVerifyOutcome || treeChanged) {
                 lastVerifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
                   stage: 4,
                   warmCache: useWarmVerify,
@@ -543,7 +552,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                 }
               }
 
-              if (!lastVerifyOutcome.passed) {
+              if (!lastVerifyOutcome.passed && (treeChanged || !flowState.previousFailureSig)) {
                 const sigEval = evaluateFailureSignatureProgress({
                   results: lastVerifyOutcome.results,
                   previousFailureSig: flowState.previousFailureSig,
@@ -919,8 +928,22 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                           ctx,
                           activeTree,
                           repairLease.path,
-                          { findings: serialFindings },
+                          { findings: roundResults.flatMap((g) => g.findings) },
                         );
+                        const rejected = await checkManifestPolicy(ctx, snap.treeOid, snap.changedManifestPaths);
+                        if (rejected.length > 0) {
+                          const message = rejected.flatMap((g) => g.findings.map((f) => f.message)).join('; ');
+                          ctx.logger.warn(`Stage 4 rejected serial repair before promotion: ${message}`);
+                          flowState = {
+                            ...flowState,
+                            previousStallReminder: `The previous repair was rejected by manifest policy: ${message}`,
+                            consecutiveZeroEditRounds: flowState.consecutiveZeroEditRounds + 1,
+                          };
+                          if (flowState.consecutiveZeroEditRounds >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
+                            throw new Error(`Stage 4 serial repair repeatedly violated manifest policy: ${message}`);
+                          }
+                          return;
+                        }
                         if (snap.treeOid !== activeTree) {
                           flowState = { ...flowState, consecutiveZeroEditRounds: 0 };
                           const diffs = await ctx.gitRepo.diffTrees(activeTree, snap.treeOid);
@@ -1097,7 +1120,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
 
                 // Branch C: Deterministic gates passed, oracle failed (non-disjoint or ownership handoff)
                 // -> $0 deterministic connected-component partitioning + parallel CoW / sequential execution.
-                const wasForcedSerial = flowState.forceSerialNextRound || hasActiveOwnershipHandoff;
+                const wasForcedSerial = flowState.forceSerialNextRound || hasActiveOwnershipHandoff
+                  || failurePartition.fallbackReason === 'dominant-global-blocker';
                 flowState = { ...flowState, forceSerialNextRound: false };
                 const rawOracleFindings = collectOracleRemediationFindings(
                   failedOracleGates.length > 0 ? failedOracleGates : roundResults.filter((r) => !r.passed),
@@ -1212,6 +1236,9 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
           }
           const activeCommit = await ctx.gitRepo.getTipCommit();
           const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+          if (activeTree !== flowState.lastColdCertifiedTree) {
+            throw new Error('Stage 4 integration changed after cold certification; resume to verify the new tree');
+          }
           const unitCerts: UnitCertificate[] = ctx.ledger
             .listUnits()
             .map((u) => u.cert)

@@ -184,6 +184,90 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
 });
 
 describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resolution runtime behavior', () => {
+  it('rejects a build-mutated tree and blocks a prohibited serial repair before it reaches integration', async () => {
+    const label = 'guard-serial-manifest';
+    const ws = await harness.setupWorkspace({
+      label, policy: { prohibitedDependencies: ['banned_crate'], allowExternalDependencies: false },
+    });
+    const manifest = 'crates/core/Cargo.toml';
+    let attempts = 0;
+    const rejectedBuilds: string[] = [];
+    const result = await ws.makeRuntime({
+      resolver: async (req) => {
+        attempts++;
+        expect(req.prompt).toContain('Cargo.lock');
+        if (attempts === 1) {
+          await writeTargetFile(req.cwd, manifest, '[dependencies]\nbanned_crate = "1.0"\n');
+        } else {
+          expect(req.prompt).toContain('banned_crate');
+        }
+        await writeTargetFile(req.cwd, 'Cargo.lock', 'reconciled');
+        return makeResolverOk('Updated lock');
+      },
+    }, async (req) => {
+      if (req.command === 'mock-build' && req.cwd.includes('stage4-oracle-')) {
+        const text = await readFile(join(req.cwd, manifest), 'utf8');
+        if (text.includes('banned_crate')) rejectedBuilds.push(req.cwd);
+        await writeTargetFile(req.cwd, 'Cargo.lock', 'reconciled');
+      }
+      return undefined;
+    }).run({ until: 'oracle' });
+    expect(attempts).toBe(2);
+    expect(rejectedBuilds).toEqual([]);
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
+    const entries = await repo.readTreeEntries(result.stage4!.oracleTree);
+    expect(await repo.readBlob(entries.get('Cargo.lock')!.oid)).toBe('reconciled');
+    expect(await repo.readBlob(entries.get(manifest)!.oid)).not.toContain('banned_crate');
+  });
+
+  it('stops Stage 5 at Tier 0 before building a rejected candidate', async () => {
+    const ws = await harness.setupWorkspace({
+      label: 'wp-prebuild', policy: { allowExternalDependencies: false },
+    });
+    const manifest = 'crates/core/Cargo.toml';
+    let attempts = 0;
+    const rejectedCommands: string[] = [];
+    const result = await ws.makeRuntime({
+      auditor: async (req) => makeStage5AuditResponse(req, isStage5AuditRequest(req) && req.unitId === 'core' && !attempts
+        ? [{ id: 'manifest', category: 'build-profile', severity: 'major', filePath: manifest, message: 'Update feature' }]
+        : [], [manifest, 'crates/core/src/lib.rs', 'crates/core/src/impl_core.rs', 'crates/app/src/lib.rs', 'crates/app/src/impl_app.rs']),
+      resolver: async (req) => {
+        attempts++;
+        if (attempts === 2) expect(req.prompt).toContain('external-deps-guard');
+        await writeTargetFile(req.cwd, manifest, attempts === 1
+          ? '[dependencies]\nthird_party = "1.0"\n'
+          : '[dependencies]\n# workspace only\n');
+        return makeResolverOk('Updated features');
+      },
+    }, async (req) => {
+      if (attempts === 1) rejectedCommands.push(req.command);
+      return undefined;
+    }).run({ until: 'verified' });
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(attempts).toBe(2);
+    expect(rejectedCommands).toEqual([]);
+  });
+
+  it('gives a new Stage 4 session a chance to recover from an identical-signature stall', async () => {
+    const ws = await harness.setupWorkspace({ label: 'resume-signature-stall', maxConvergenceRounds: 7 });
+    const file = 'crates/core/src/impl_core.rs';
+    let edits = 0;
+    const runtime = (recover: boolean) => ws.makeRuntime({
+      resolver: async (req) => {
+        await writeTargetFile(req.cwd, file, recover ? 'pub fn recovered() {}\n' : `// partial ${++edits}\n`);
+        return makeResolverOk('Tried repair');
+      },
+    }, async (req) => {
+      if (req.command === 'verify-oracle' && !(await readFile(join(req.cwd, file), 'utf8')).includes('recovered')) {
+        return { exitCode: 1, stdout: '', stderr: 'same mismatch', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    });
+    await expect(runtime(false).run({ until: 'oracle' })).rejects.toThrow('identical failure signature');
+    const resumed = await runtime(true).resume({ until: 'oracle' });
+    expect(resumed.stage4?.operatorOraclePassed).toBe(true);
+  });
+
   it('executes connected-component WPs concurrently in warm CoW worktrees with zero architect calls, discards failing WP after retries, and preserves targeted Cargo.lock repairs', async () => {
     const ws = await harness.setupWorkspace({
       label: 'parallel-cow-and-cargo-lock',
@@ -345,7 +429,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
               message: 'u2 missing registration',
             });
           }
-          return makeStage5AuditResponse(req, findings);
+          return makeStage5AuditResponse(req, findings, ['shared_registry.txt', 'crates/u1/src/impl_u1.rs', 'crates/u2/src/impl_u2.rs']);
         },
         resolver: async (req) => {
           if (req.prompt.includes('Stage 5 Merge-Resolution Mode')) {
@@ -468,7 +552,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       label: 'oracle-det-policy-resume',
       units: SIMPLE_TWO_UNITS,
       stage4ParallelWidth: 1,
-      concurrency: 1,
+      concurrency: 3,
       maxConvergenceRounds: 5,
       policy: { prohibitedDependencies: ['banned_crate'] },
     });

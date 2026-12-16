@@ -27,12 +27,13 @@ import {
 import { countConvergenceRounds } from '../observability/convergence-progress.js';
 import type { ConvergenceFailureSignature, GateResult } from '../spec/contracts.js';
 import {
-  GateRunner,
   buildDiagnosticPack,
+  isPassingBehavioralOracle,
   validateSynthesizedOracle,
   type BoundGateStep,
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
+import { runConvergenceGates } from './convergence-policy.js';
 import {
   buildStage4DeterministicGateSteps,
   extractGateRawStreams,
@@ -80,9 +81,7 @@ export function detectOracleStatusFromLedger(
   const rows = ctx.ledger
     .listGateResults({ generation, treeOid })
     .filter((row) => row.passed);
-  const operatorOraclePassed = rows.some(
-    (r) => isOracleGateRow(r) && r.evidence?.['oracleSource'] !== 'synthesized',
-  );
+  const operatorOraclePassed = rows.some(isPassingBehavioralOracle);
   const synthesizedOracleVerified =
     !operatorOraclePassed
     && rows.some((r) => isOracleGateRow(r) && r.evidence?.['oracleSource'] === 'synthesized');
@@ -221,10 +220,8 @@ export function prepareStageCheckpointForResume<T>(input: {
     stageLabel,
     (m) => ctx.logger.warn(m),
   );
-  if (snap.status !== 'running') {
-    const keptIds = keepCompletedId
-      ? snap.completedExecutionIds.filter(keepCompletedId)
-      : [];
+  const keptIds = keepCompletedId ? snap.completedExecutionIds.filter(keepCompletedId) : [];
+  if (snap.status !== 'running' || keptIds.length !== snap.completedExecutionIds.length) {
     const { error: _staleError, ...rest } = snap as FlowCheckpointSnapshot<PipelineContext> & {
       error?: unknown;
     };
@@ -456,7 +453,7 @@ export function recordStageGates(
 /**
  * Execute ALL workspace verification gates (optional extra static policy steps,
  * build, strict lint, full tests, and oracle) inside an already-acquired worktree
- * lease, stamping `coldCertified: !warmCache`, `verificationRunId`, and
+ * lease, stamping `coldCertified` only on a fresh unseeded checkout, `verificationRunId`, and
  * `runPassed` into every gate's `evidence`.
  */
 export async function runVerificationInLease(
@@ -467,7 +464,8 @@ export async function runVerificationInLease(
   options?: {
     readonly stage?: 4 | 5;
     readonly warmCache?: boolean;
-    readonly extraSteps?: readonly BoundGateStep[];
+    readonly changedManifestPaths?: readonly string[];
+    readonly freshCheckout?: boolean;
     readonly recordInLedger?: boolean;
     readonly promoteCacheSeed?: boolean;
   },
@@ -478,10 +476,7 @@ export async function runVerificationInLease(
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
 
-  const steps: BoundGateStep[] = [
-    ...(options?.extraSteps ?? []),
-    ...buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv),
-  ];
+  const steps: BoundGateStep[] = buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv);
 
   const hasOperatorOracle = hasConfiguredOperatorOracle(ctx);
   const hasSynthesizedOracle = hasConfiguredSynthesizedOracle(ctx);
@@ -610,12 +605,11 @@ export async function runVerificationInLease(
     });
   }
 
-  const runner = new GateRunner({
+  const summary = await runConvergenceGates(ctx, lease, treeOid, steps, {
     failFast: false,
-    waivers: ctx.spec.policy.waivers,
+    changedManifestPaths: options?.changedManifestPaths,
   });
-  const summary = await runner.runAll(treeOid, steps);
-  const coldCertified = !warmCache;
+  const coldCertified = options?.freshCheckout === true && !warmCache && summary.passed;
   const verificationRunId = randomUUID();
   const stampedResults: GateResult[] = summary.results.map((r) => ({
     ...r,
@@ -647,12 +641,7 @@ export async function runVerificationInLease(
 
   if (summary.passed) {
     if (hasOperatorOracle) {
-      operatorOraclePassed = stampedResults.some(
-        (r) =>
-          r.passed
-          && r.evidence?.['gateKind'] === 'oracle'
-          && r.evidence?.['oracleSource'] !== 'synthesized',
-      );
+      operatorOraclePassed = stampedResults.some(isPassingBehavioralOracle);
     } else if (hasSynthesizedOracle) {
       synthesizedOracleVerified = stampedResults.some(
         (r) =>
@@ -684,6 +673,7 @@ export async function runFullVerification(
     readonly stage?: 4 | 5;
     readonly warmCache?: boolean;
     readonly parentSpanId?: string;
+    readonly recordInLedger?: boolean;
   },
 ): Promise<FullVerifyOutcome> {
   const stage = options?.stage ?? 4;
@@ -707,7 +697,8 @@ export async function runFullVerification(
         return await runVerificationInLease(ctx, lease, treeOid, scopeLabel, {
           stage,
           warmCache,
-          recordInLedger: true,
+          freshCheckout: !warmCache,
+          recordInLedger: options?.recordInLedger,
           promoteCacheSeed: true,
         });
       } finally {
@@ -766,9 +757,6 @@ export function hasColdCertificationOnTree(
 
   const kindsByRunId = new Map<string, Set<string>>();
   const failedRunIds = new Set<string>();
-  const legacyPassedRows: typeof allColdRows = [];
-  let hasLegacyFailure = false;
-
   for (const row of allColdRows) {
     const runId =
       typeof row.evidence?.['verificationRunId'] === 'string'
@@ -786,22 +774,12 @@ export function hasColdCertificationOnTree(
         kindsByRunId.set(runId, kinds);
       }
       collectRowKinds(row, kinds);
-    } else if (!row.passed || row.evidence?.['runPassed'] === false) {
-      hasLegacyFailure = true;
-    } else {
-      legacyPassedRows.push(row);
     }
   }
 
   for (const [runId, kinds] of kindsByRunId.entries()) {
     if (failedRunIds.has(runId)) continue;
     if (requiredKinds.every((k) => kinds.has(k))) return true;
-  }
-
-  if (!hasLegacyFailure && legacyPassedRows.length > 0) {
-    const legacyKinds = new Set<string>();
-    for (const row of legacyPassedRows) collectRowKinds(row, legacyKinds);
-    return requiredKinds.every((k) => legacyKinds.has(k));
   }
 
   return false;

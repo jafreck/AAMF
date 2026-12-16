@@ -55,8 +55,12 @@ export const SIMPLE_TWO_UNITS: readonly CompilationUnitSpec[] = [
   { id: 'u2', name: 'Engine', targetPath: 'crates/u2', sourceFiles: ['src/beta.c'], dependsOn: ['u1'] },
 ];
 
+const DEFAULT_AUDIT_FILES = PUBLIC_BOUNDARY_TWO_UNITS.flatMap((u) =>
+  [`${u.targetPath}/src/impl_${u.id}.rs`, `${u.targetPath}/src/lib.rs`],
+);
+
 export function makePassingAudit(
-  files: readonly string[] = ['crates/core/src/impl_core.rs'],
+  files: readonly string[] = DEFAULT_AUDIT_FILES,
   symbols: readonly string[] = ['run_core'],
   summary = 'Audit passed',
 ): AgentHandlerResponse {
@@ -74,7 +78,7 @@ export function makePassingAudit(
 
 export function makeFailingAudit(
   findings: readonly GateFinding[],
-  files: readonly string[] = ['crates/core/src/impl_core.rs'],
+  files: readonly string[] = DEFAULT_AUDIT_FILES,
   symbols: readonly string[] = ['run_core'],
   summary = 'Audit found blocking defects',
 ): AgentHandlerResponse {
@@ -183,7 +187,7 @@ export function makeConfirmAudit(
 export function makeStage5AuditResponse(
   req: AgentHandlerContext,
   remainingFindings: readonly GateFinding[],
-  files: readonly string[] = ['crates/core/src/impl_core.rs'],
+  files: readonly string[] = DEFAULT_AUDIT_FILES,
   symbols: readonly string[] = ['run_core'],
 ): AgentHandlerResponse {
   if (isStage5ConfirmationRequest(req)) {
@@ -299,6 +303,9 @@ export function createStage45Harness(scratchSubdir: string) {
       extraOpts?: { readonly logger?: ConstructorParameters<typeof AamfRuntime>[1] extends infer O ? O extends { readonly logger?: infer L } ? L : never : never },
     ) => {
       const handler = makeStandardAgentHandler([...units], {
+        auditor: async (req) => makePassingAudit(req.unitId
+          ? [`crates/${req.unitId}/src/impl_${req.unitId}.rs`, `crates/${req.unitId}/src/lib.rs`]
+          : ['Cargo.toml']),
         implementer: async (req) => {
           const unitId = req.unitId!;
           const file = `crates/${unitId}/src/impl_${unitId}.rs`;
