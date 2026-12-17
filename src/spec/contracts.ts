@@ -498,6 +498,7 @@ export const ReceiptUnitMetadataSchema = z.object({
   openAuditDebt: z.array(GateFindingSchema).optional(),
   prerequisiteContracts: z.record(z.string().min(1), z.string().min(1)).default({}),
   upgradedDependents: z.array(ReceiptUpgradedDependentSchema).optional(),
+  apiRequestId: z.string().min(1).optional(),
 }).strict();
 
 export type ReceiptUnitMetadata = z.infer<typeof ReceiptUnitMetadataSchema>;
@@ -543,6 +544,14 @@ export const UnitWipWiringEntrySchema = z.object({
 
 export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
 
+export const ApiChangeRequestSchema = z.object({
+  targetUnit: z.string().min(1),
+  kind: z.enum(['additive', 'breaking']),
+  reason: z.string().min(1),
+  proposedApi: z.string().min(1),
+}).strict();
+export type ApiChangeRequest = z.infer<typeof ApiChangeRequestSchema>;
+
 export const UnitAuditWipSchema = z.object({
   checkpointTree: z.string().min(1),
   round: z.number().int().nonnegative(),
@@ -550,6 +559,7 @@ export const UnitAuditWipSchema = z.object({
   remainingFindings: z.array(GateFindingSchema),
   waveBaseTree: z.string().min(1),
   shardReceipts: z.array(GateResultSchema),
+  pendingApiChangeRequests: z.array(ApiChangeRequestSchema).optional(),
   shardAssignments: z.array(z.object({
     shardIndex: z.number().int().nonnegative(),
     totalShards: z.number().int().positive(),

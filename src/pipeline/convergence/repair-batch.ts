@@ -11,7 +11,7 @@ import { formatFullStage4Diagnostics } from '../../verification/workspace/diagno
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
 import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
-import { repairCandidatePolicy, runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
+import { runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
 
 export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
   const batch = buildDeterministicRemediationBatch(input);
@@ -239,13 +239,17 @@ async function executeRemediationBatch(
     .map((pkg, idx) => (pkg.status === 'pending' ? idx : -1))
     .filter((idx) => idx >= 0);
 
-  const policy = repairCandidatePolicy(input, pendingIndices.length);
-  const workerConcurrency = policy.concurrency;
-  const runInParallel = policy.parallel;
+  const workerConcurrency = Math.min(
+    pendingIndices.length,
+    ctx.spec.agents.concurrency,
+    stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency,
+  );
+  const runInParallel = !input.forceSerial && workerConcurrency >= 2;
   // Parallel Stage 5 waves run deterministic gates (build/lint/test) in workers
   // and during staged merges, then run a single uncontended oracle once at wave
   // end before promoting so parallel workers never oversubscribe CPU on oracle runs.
-  const deferOracleToWaveEnd = runInParallel && (input.policy?.oracle ?? (stage === 5 ? 'wave-end' : 'none')) === 'wave-end';
+  const deferOracleToWaveEnd = runInParallel && stage === 5;
+  const verifyCandidateOracle = stage === 5 && !deferOracleToWaveEnd;
 
   const verifyTreeInLease = (
     lease: WorktreeLease,
@@ -255,7 +259,7 @@ async function executeRemediationBatch(
     suffix: string,
   ): Promise<CandidateVerificationResult> => verifyRepairCandidate(
     ctx, stage, scopeLabel, lease, treeOid, changedManifestPaths,
-    `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`, policy.oracle,
+    `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`, verifyCandidateOracle,
   );
 
   const totalPackages = mutablePackages.length;
@@ -435,7 +439,7 @@ async function executeRemediationBatch(
           extraContextPaths: pkg.affectedPaths,
           ...(roundDiagDir ? { diagDir: roundDiagDir, extraReadOnlyDirs: [roundDiagDir] } : {}),
           ...(parentSpanId ? { parentSpanId } : {}),
-          oracleInVerification: policy.oracle,
+          oracleInVerification: verifyCandidateOracle,
         });
 
         if (mergeOutcome.status === 'merged') {

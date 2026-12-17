@@ -16,17 +16,6 @@ export interface RepairWorkerInput extends RemediationContext {
   readonly verifyTreeInLease: (lease: WorktreeLease, treeOid: string, changedManifestPaths: readonly string[], pkgId: string, suffix: string) => Promise<CandidateVerificationResult>;
 }
 
-export function repairCandidatePolicy(input: RemediationContext, pendingCount: number): { parallel: boolean; concurrency: number; oracle: boolean } {
-  const policy = input.policy ?? {
-    parallelism: input.stage === 4 ? input.ctx.spec.verification.stage4ParallelWidth : input.ctx.spec.agents.concurrency,
-    verification: input.stage === 4 ? 'deterministic' : 'full',
-    oracle: input.stage === 4 ? 'none' : 'wave-end',
-  };
-  const concurrency = Math.min(input.ctx.spec.agents.concurrency, policy.parallelism, pendingCount);
-  const parallel = !input.forceSerial && concurrency >= 2;
-  return { parallel, concurrency, oracle: policy.verification === 'full' && (policy.oracle === 'per-candidate' || (policy.oracle === 'wave-end' && !parallel)) };
-}
-
 export type WorkPackageWorkerOutcome =
   | {
       readonly wpIdx: number;

@@ -51,7 +51,7 @@ export function repairFindingsForHandoff(
   });
 }
 
-export function shouldPreservePartialRepair(result: {
+function shouldPreservePartialRepair(result: {
   readonly ok: boolean;
   readonly errorKind?: string;
   readonly output?: { readonly resolvedFindingIds?: readonly string[]; readonly apiChangeRequest?: unknown };
@@ -108,7 +108,6 @@ export const repairPolicy = {
   selectWorkspace: selectWorkspaceRepair,
   selectAudit: selectAuditRepair,
   mergeHandoff: repairFindingsForHandoff,
-  preservePartial: shouldPreservePartialRepair,
   hasBlocking: hasBlockingFindings,
   failedOracleGates,
   disposition: resolverDisposition,

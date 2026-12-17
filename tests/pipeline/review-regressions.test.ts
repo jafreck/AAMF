@@ -255,6 +255,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
         }
         if (req.role === 'auditor') {
+          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
           auditCalls += 1;
           if (auditCalls === 1) {
             return {

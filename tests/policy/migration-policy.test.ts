@@ -49,6 +49,11 @@ describe('migration policy', () => {
     expect(migrationPolicy.unit.skipWideIntegration({ zeroSpine: true, raceNotes: [], hasModuleSync: true, languageId: 'typescript' })).toBe(false);
   });
 
+  it('keeps root-unit audit repairs scoped to valid finding paths', () => {
+    expect(migrationPolicy.unit.repairPaths({ targetPath: '.' }, ['./src/a.rs', 'src/a.rs'])).toEqual(['src/a.rs']);
+    expect(migrationPolicy.unit.repairPaths({ targetPath: 'crates/a' }, ['crates/b/src/b.rs'])).toEqual(['crates/a']);
+  });
+
   it('invalidates semantic dependents and later writers but preserves unrelated units', () => {
     const receipts = [
       { commitOid: 'a', receipt: receipt('a', { taskId: 'a', unitId: 'a', authoredDelta: { added: [], modified: ['shared'], deleted: [] } }) },

@@ -36,6 +36,26 @@ describe('analysis/migration-scheduling', () => {
     expect(priorities[0]!.criticalPathWeight).toBeGreaterThan(priorities[1]!.criticalPathWeight);
   });
 
+  it('keeps the longest serial-step tail separate from the heaviest unit path', () => {
+    const plan = makePlan(
+      [
+        { id: 'root', name: 'Root', targetPath: 'root', sourceFiles: [], dependsOn: [] },
+        { id: 'heavy', name: 'Heavy', targetPath: 'heavy', sourceFiles: [], dependsOn: ['root'] },
+        { id: 'mid', name: 'Mid', targetPath: 'mid', sourceFiles: [], dependsOn: ['root'] },
+        { id: 'tip', name: 'Tip', targetPath: 'tip', sourceFiles: [], dependsOn: ['mid'] },
+      ],
+      [
+        makeTask({ id: 'heavy-task', unitId: 'heavy', estimatedLines: 5_000 }),
+        makeTask({ id: 'mid-task', unitId: 'mid', estimatedLines: 1 }),
+        makeTask({ id: 'tip-task', unitId: 'tip', estimatedLines: 1 }),
+      ],
+    );
+    const schedule = computeStage3SchedulePriorities(plan);
+    const root = schedule.getUnitGatePriority('root');
+    expect(root.remainingSerialSteps).toBe(5);
+    expect(root.criticalPathTail).toBe(root.selfWeight + schedule.unitsById.get('heavy')!.unitCriticalPathTail);
+  });
+
   it('computes effective parallel width and rejects cyclic DAGs upfront', () => {
     const parallelTasks = [
       makeTask({ id: 't1', unitId: 'u' }),
@@ -132,6 +152,35 @@ describe('analysis/migration-scheduling', () => {
         'Unit DAG',
       ),
     ).toThrow(FlowCycleError);
+  });
+
+  it('uses the lexically first ready node and deduplicates dependencies', () => {
+    const tasks = [
+      makeTask({ id: 'a', unitId: 'u', dependsOn: ['b', 'b'] }),
+      makeTask({ id: 'z', unitId: 'u' }),
+      makeTask({ id: 'b', unitId: 'u' }),
+      makeTask({ id: 'c', unitId: 'u', dependsOn: ['a', 'z'] }),
+    ];
+    const deps = new Map(tasks.map((task) => [task.id, task.dependsOn]));
+    expect(topologicalOrderOrThrow(tasks.map((task) => task.id), deps, 'Test DAG')).toEqual(['b', 'a', 'z', 'c']);
+    expect(computeEffectiveParallelWidth(tasks)).toEqual({
+      totalTasks: 4, maxConcurrentTasks: 2, criticalPathLength: 3, effectiveParallelWidth: 1.333, serializationRatio: 0.667,
+    });
+    expect(() => topologicalOrderOrThrow(['a', 'a'], new Map(), 'Test DAG')).toThrow('Test DAG: duplicate node "a"');
+    expect(() => computeEffectiveParallelWidth(tasks.slice(0, 1))).toThrow('Task DAG: node "a" depends on unknown node "b"');
+  });
+
+  it('computes topology and width for a 10,000-task chain', () => {
+    const tasks = Array.from({ length: 10_000 }, (_, i) =>
+      makeTask({ id: `t${i}`, unitId: 'u', dependsOn: i === 0 ? [] : [`t${i - 1}`] }),
+    );
+    const ids = tasks.map((task) => task.id);
+    const deps = new Map(tasks.map((task) => [task.id, task.dependsOn]));
+    expect(topologicalOrderOrThrow(ids.toReversed(), deps, 'Chain')).toEqual(ids);
+    expect(computeEffectiveParallelWidth(tasks)).toEqual({
+      totalTasks: 10_000, maxConcurrentTasks: 1, criticalPathLength: 10_000, effectiveParallelWidth: 1, serializationRatio: 1,
+    });
+    expect(classifyUnitExecutionMode(tasks).mode).toBe('stateful-unit-branch');
   });
 
   it('classifies stateful-unit-branch vs wide-unit execution modes', () => {

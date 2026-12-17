@@ -14,6 +14,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { RepairPromotionCoordinator } from '../../../src/pipeline/convergence/repair-merge.js';
 import {
   MAX_WORK_PACKAGES_PER_BATCH,
   STAGE4_FLOW_ID,
@@ -54,6 +55,28 @@ afterAll(async () => {
 });
 
 describe('Stage 4 & Stage 5 deterministic connected-component partitioning & invariants', () => {
+  it('does not publish unverified repairs or reuse evidence from another tree', async () => {
+    const ledger = new RunLedger(':memory:');
+    const promote = vi.fn();
+    try {
+      const coordinator = new RepairPromotionCoordinator({
+        ledger, gitRepo: { diffTrees: vi.fn(), promote }, progress: { notify: vi.fn() },
+        getGeneration: () => 0, getRunPlanHash: () => 'plan',
+      });
+      const input = {
+        operationKey: 'repair:test', baseCommit: 'commit', baseTree: 'base',
+        resultTree: 'candidate', subject: 'repair',
+      };
+      await expect(coordinator.promote({ ...input, verification: { treeOid: 'other', passed: true, results: [] } }))
+        .rejects.toThrow('verification did not pass on tree candidate');
+      await expect(coordinator.promote({ ...input, verification: { treeOid: 'candidate', passed: false, results: [] } }))
+        .rejects.toThrow('verification did not pass on tree candidate');
+      expect(promote).not.toHaveBeenCalled();
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('unions findings strictly by shared repairPath without hub-unit collapse, routes pathless findings to <workspace>, and bin-packs overflow evenly by locality', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },

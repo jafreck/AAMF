@@ -114,6 +114,11 @@ interface MockReq {
   readonly prompt: string;
 }
 
+const passingTaskAudit = {
+  status: 'completed', summary: 'task audit passed', outputFiles: [],
+  passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] }, findings: [],
+};
+
 function createMockSandbox(
   onAgent: (req: MockReq) => Promise<Record<string, unknown>>,
   onExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
@@ -225,6 +230,126 @@ afterAll(async () => {
 });
 
 describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
+  it.each([
+    [1, false],
+    [2, false],
+    [2, true],
+  ])('replays a checkpointed auditor API request (sweep=%i, promoted=%s)', async (requestSweep, afterPromotion) => {
+    const root = await makeTempDir('audit-api-replay');
+    const sourceDir = join(root, 'source');
+    const targetRoot = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const runId = `audit-api-replay-${requestSweep}`;
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    await writeTargetFile(sourceDir, 'src/app.c', 'int app_fn(void) { return 1; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'audit-api-replay',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: targetRoot, language: 'rust',
+        commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const request = { targetUnit: 'core', kind: 'additive', reason: 'needs a shared helper', proposedApi: 'pub fn helper() -> i32' } as const;
+    const appFile = 'crates/app/src/app.rs';
+    const sweeps: number[] = [];
+    let interrupted = false;
+    let evolutionCalls = 0;
+    let repairCalls = 0;
+    let checkpointPlanHash: string | undefined;
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId,
+      createGitRepo(options) {
+        const repo = fakeWs.createGitRepo(options);
+        const saveUnitWip = repo.saveUnitWip.bind(repo);
+        repo.saveUnitWip = async (input) => {
+          if (!interrupted && afterPromotion && input.state.unitId === 'app' && input.subject?.endsWith('rebase on api evolution')) {
+            interrupted = true;
+            throw new Error('interrupted after audit checkpoint');
+          }
+          const saved = await saveUnitWip(input);
+          if (!interrupted && saved.state.auditWip?.pendingApiChangeRequests?.length) {
+            checkpointPlanHash = saved.state.planHash;
+            if (!afterPromotion) {
+              interrupted = true;
+              throw new Error('interrupted after audit checkpoint');
+            }
+          }
+          return saved;
+        };
+        return repo;
+      },
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/core.c', symbol: 'core_fn' },
+        { path: 'src/app.c', symbol: 'app_fn' },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') return {
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          units: [
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+            { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
+          ],
+        };
+        const file = `crates/${req.unitId}/src/${req.unitId}.rs`;
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, file, `pub fn ${req.unitId}_fn() -> i32 { 0 }\n`);
+          return implDone(req.taskId, [file]);
+        }
+        if (req.role === 'resolver') {
+          if (req.unitId === 'core') {
+            expect(req.prompt).toContain(request.proposedApi);
+            evolutionCalls++;
+            await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 0 }\npub fn helper() -> i32 { 1 }\n');
+            return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [file] };
+          }
+          repairCalls++;
+          await writeTargetFile(req.cwd, appFile, 'pub fn app_fn() -> i32 { 1 }\n');
+          return { status: 'completed', summary: 'repaired app', resolvedFindingIds: ['app-parity'], unresolvedFindingIds: [], modifiedFiles: [appFile] };
+        }
+        const coverage = { checkedFiles: [file], checkedSymbols: [`${req.unitId}_fn`] };
+        if (req.unitId === 'app' && !req.taskId) {
+          sweeps.push(req.attempt);
+          if (req.attempt === 1 && requestSweep === 2 && (await readFile(join(req.cwd, appFile), 'utf8')).includes('{ 0 }')) {
+            return {
+              status: 'completed', summary: 'app needs repair', passed: false, coverage,
+              findings: [{ id: 'app-parity', severity: 'major', category: 'parity', message: 'return one', filePath: appFile, repairPaths: [appFile] }],
+            };
+          }
+          return {
+            status: 'completed', summary: 'requests helper', passed: true, coverage, findings: [],
+            apiChangeRequest: request,
+            ...(requestSweep === 2 ? { verdicts: [{ findingId: 'app-parity', status: 'confirmed-fixed', evidence: `${appFile} returns one` }] } : {}),
+          };
+        }
+        return { status: 'completed', summary: 'clean', passed: true, coverage, findings: [] };
+      }),
+    });
+
+    await expect(runtime().run({ until: 'unit:app' })).rejects.toThrow('interrupted after audit checkpoint');
+    expect(evolutionCalls).toBe(afterPromotion ? 1 : 0);
+    const repo = fakeWs.createGitRepo({ targetRoot, stateDir, runId });
+    const saved = await repo.loadUnitWip('app', { generation: 0, planHash: checkpointPlanHash! });
+    expect(saved?.state.auditWip?.pendingApiChangeRequests).toEqual(requestSweep === 1 ? [request, request] : [request]);
+    expect(saved?.state.auditWip?.remainingFindings).toEqual([]);
+    const emittedSweeps = [...sweeps];
+    const result = await runtime().resume({ until: 'unit:app' });
+    expect(result.stage3?.certifiedUnits.find((certificate) => certificate.unitId === 'app')?.status).toBe('certified');
+    expect(evolutionCalls).toBe(1);
+    expect(repairCalls).toBe(requestSweep - 1);
+    if (!afterPromotion) expect(sweeps).toEqual(emittedSweeps);
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      expect(ledger.getCommittedReceipts(0).filter(({ receipt }) => receipt.kind === 'api-evolution')).toHaveLength(1);
+      expect(ledger.getUnit('core')?.unitVersion).toBe(2);
+    } finally {
+      ledger.close();
+    }
+  });
+
   it.each([1, 2])('verifies the combined repair tree and retains causal evidence across interruption (workers=%i)', async concurrency => {
     const root = await makeTempDir('audit-repair-replay');
     const sourceDir = join(root, 'source');
@@ -891,6 +1016,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// attempted lint fix\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
             return { status: 'completed', summary: 'attempted lint fix', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
           }
+          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {
@@ -989,6 +1115,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           };
         }
         if (req.role === 'auditor') {
+          if (req.taskId) return passingTaskAudit;
           const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
           const shardNum = match ? Number(match[1]) : 1;
 
@@ -1177,6 +1304,9 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             }
 
             if (role === 'auditor') {
+              if (taskId) {
+                return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(passingTaskAudit)}\n\`\`\``, stderr: '', durationMs: 5, timedOut: false };
+              }
               const match = prompt.match(/\((\d+)\/(\d+)\)/);
               const shardNum = match ? Number(match[1]) : 1;
 
@@ -2614,6 +2744,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               ...(stem === 'a' ? { wiringDelta: { manifestDeps: { 'poisoned-dep': '0.1' } } } : {}),
             };
           }
+          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {
@@ -3796,6 +3927,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 modifiedFiles: ['crates/wide/src/spine.rs'],
               };
             }
+            if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
             return { status: 'completed', summary: 'ok', outputFiles: [] };
           },
           async (req) => {
@@ -4082,6 +4214,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             };
           }
           if (req.role === 'auditor') {
+            if (req.taskId) return passingTaskAudit;
             auditCalls += 1;
             if (auditCalls === 1) {
               const findings = Array.from({ length: 10 }, (_, i) => ({
@@ -4756,6 +4889,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               modifiedFiles: ['crates/core/src/core.rs'],
             };
           }
+          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {
@@ -4909,6 +5043,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           };
         }
         if (req.role === 'auditor') {
+          if (req.taskId) return passingTaskAudit;
           const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
           const shardNum = match ? Number(match[1]) : 1;
           const list = shardsByAttempt.get(req.attempt) ?? [];
@@ -5067,6 +5202,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         };
       }
       if (req.role === 'auditor') {
+        if (req.taskId) return passingTaskAudit;
         const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
         const shardNum = match ? Number(match[1]) : 1;
         const list = shardsByAttempt.get(req.attempt) ?? [];
@@ -5264,6 +5400,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         };
       }
       if (req.role === 'auditor') {
+        if (req.taskId) return passingTaskAudit;
         const shardNum = req.prompt.includes('(1/3)') ? 1 : req.prompt.includes('(2/3)') ? 2 : 3;
         const list = sweepCallsByShard.get(shardNum) ?? [];
         list.push(req.attempt);
@@ -6345,7 +6482,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
           }
           if (req.role === 'auditor') {
-            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')) {
+            if (!req.taskId && req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')
+              && !req.prompt.includes('Cross-Task Integration & Seam Audit')) {
               appAuditSweeps += 1;
               if (appAuditSweeps === 1) {
                 return {
@@ -6481,7 +6619,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
           }
           if (req.role === 'auditor') {
-            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')) {
+            if (!req.taskId && req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')
+              && !req.prompt.includes('Cross-Task Integration & Seam Audit')) {
               appAuditSweeps += 1;
               if (appAuditSweeps === 1) {
                 return {
