@@ -8,7 +8,7 @@ import { verificationService } from '../../verification/workspace/gates.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
-import { applyDeclarativeWiring, isPathInsidePrefix, resolveUnitPackageName, type DeclarativeWiringOptions } from '../types.js';
+import { applyDeclarativeWiring, isPathInsidePrefix, type DeclarativeWiringOptions } from '../types.js';
 
 export async function finalizeScopedUnitEdit(input: {
   readonly ctx: PipelineContext;
@@ -227,13 +227,12 @@ export async function runBoundedUnitResolver(input: {
     }
 
     const evolvedPureTreeOid = await candidate.overlayOnto(wiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
-    const packageName = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit, (path) => candidate.readUnitFile(unit.targetPath, path));
     const gates = await verificationService(ctx).unit({
       ctx,
       unit,
       worktreePath,
       treeOid: evolvedPureTreeOid,
-      packageName,
+      readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path),
       env,
       cacheDir,
       namePrefix: gatePrefix,

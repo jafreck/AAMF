@@ -1,6 +1,6 @@
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
 import { randomUUID } from 'node:crypto';
 import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
@@ -9,22 +9,21 @@ import { normalizeSourcePath, sliceTaskContext } from '../../../analysis/index.j
 import {
   STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
 import {
-  normalizeRustTopLevelModuleIdent, scopeUnitLintCommand, type LanguagePack, } from '../../../languages/index.js';
+  normalizeRustTopLevelModuleIdent, type LanguagePack, } from '../../../languages/index.js';
 import { type Logger } from '../../../logging/logger.js';
 import {
   resolvePolicySpec, type AuthoredDelta, type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type GateFinding, type GateResult, type TaskSpec, } from '../../../spec/index.js';
 import {
-  GateRunner, bindGate, buildDiagnosticPack, createCommandGate, evaluateTaskRisk, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, formatDiagnosticExcerpt, isBlockingFinding, prohibitedDepsGate, recordGateResultsToLedger, resolveUnitPublicBoundaryPaths, stubAndFfiPolicyGate, symbolCoverageGate, withVerificationTree, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
+  GateRunner, bindGate, buildDiagnosticPack, evaluateTaskRisk, extractChangedDiffInfo, filterCausalReauditFindings, formatDiagnosticExcerpt, isBlockingFinding, recordGateResultsToLedger, resolveUnitPublicBoundaryPaths, stubAndFfiPolicyGate, symbolCoverageGate, withVerificationTree, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { CandidateWorkspace, StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
 import {
-  authoredDeltaFromDiffs, applyDeclarativeWiring, applyTemporaryUnitWiring, auditorOutputToGateResult, buildUnitWiringDepConstraints, expandUnitCommand, isPathInsidePrefix, overlayScopedDelta, resolveUnitPackageName } from '../../types.js';
+  authoredDeltaFromDiffs, applyDeclarativeWiring, applyTemporaryUnitWiring, auditorOutputToGateResult, buildUnitWiringDepConstraints, isPathInsidePrefix, overlayScopedDelta } from '../../types.js';
 import {
   buildUnitStructuralGuidance,
   normPath,
   GENERIC_INDEX_BASENAMES,
   readTargetApiSignaturesForPrefixes,
-  applyOffline,
   candidateTextReadOptions,
   withCandidateVerificationTree,
 } from './shared.js';
@@ -833,8 +832,8 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         });
     let manifests = await candidate.readManifests(ctx.languagePack);
     const unifiedDiff = await candidate.diffPatch(checkpointTreeOid, allowedWritePaths, Number.MAX_SAFE_INTEGER);
-    const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit, (p) => candidate.readUnitFile(unit.targetPath, p));
-    const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
+    const verification = verificationService(ctx);
+    const unitPkg = await verification.resolvePackageName(unit, worktreePath, (p) => candidate.readUnitFile(unit.targetPath, p));
     const hasDeferredCycle = Boolean(task.deferredCycleDeps && task.deferredCycleDeps.length > 0);
 
     // In Wide-Unit Step B leaf mode (!ownsFullUnit), temporarily wire the unit's merged
@@ -873,29 +872,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       }
 
     const steps: BoundGateStep[] = [
-      bindGate(
-        prohibitedDepsGate,
-        {
-          treeOid: candidateTreeOid,
-          manifests,
-          prohibitedDependencies: policy.prohibitedDependencies,
-          languagePack: ctx.languagePack,
-          waivers: policy.waivers,
-        },
-        { gateKind: 'static' },
-      ),
-      bindGate(
-        externalDepsGuardGate,
-        {
-          treeOid: candidateTreeOid,
-          manifests,
-          allowExternalDependencies: policy.allowExternalDependencies,
-          allowedDependencies: policy.allowedDependencies,
-          workspacePackageNames: input.workspacePackageNames,
-          waivers: policy.waivers,
-        },
-        { gateKind: 'static' },
-      ),
+      ...manifestPolicyGates(ctx, candidateTreeOid, manifests, input.workspacePackageNames),
       bindGate(
         stubAndFfiPolicyGate,
         {
@@ -921,75 +898,21 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       ),
     ];
 
-    const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
-    if (buildTpl) {
-      const build = verificationService(ctx).command({
-        scope: { kind: 'task', unit, taskId: task.id }, kind: 'build', name: `task-build:${task.id}`,
-        tier: 1, treeOid: candidateTreeOid, worktreePath, env, cacheDir, command: buildTpl, packageName: unitPkg,
-      });
-      if (build) steps.push(build);
-    }
-
-    const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
-    const expandedTestCmd = testTpl ? applyOffline(ctx, expandUnitCommand(testTpl, unitPkg)) : undefined;
-    const createTaskTestGate = (name: string, command: string) =>
-      createCommandGate({
-        name,
-        tier: 1,
-        kind: 'test',
-        command,
-        cwd: worktreePath,
-        sandbox: ctx.sandbox,
-        env,
-        writableRoots,
-        timeoutMs: ctx.spec.verification.commandTimeoutMs,
-        signal: ctx.signal,
-        targetLanguage: ctx.spec.target.language,
-        customPacks: ctx.spec.languages,
-      });
-    if (expandedTestCmd) {
-      const test = verificationService(ctx).command({
-        scope: { kind: 'task', unit, taskId: task.id }, kind: 'test', name: `task-test:${task.id}`,
-        tier: 1, treeOid: candidateTreeOid, worktreePath, env, cacheDir, command: expandedTestCmd, packageName: unitPkg,
-      });
-      if (test) steps.push(test);
-    }
+    const scope = { kind: 'task', unit, taskId: task.id } as const;
+    const common = { scope, tier: 1, treeOid: candidateTreeOid, worktreePath, env, cacheDir, packageName: unitPkg } as const;
+    const build = verification.command({ ...common, kind: 'build', name: `task-build:${task.id}` });
+    if (build) steps.push(build);
+    const test = verification.command({ ...common, kind: 'test', name: `task-test:${task.id}` });
+    if (test) steps.push(test);
 
     // Run scoped unit lint at task time when the language pack supports unit-scoped linting
     // (e.g. `cargo clippy -p <unit>`), catching clippy debt per task instead of piling up at Unit Gate.
     // Always relax `dead_code` on non-integration tasks; strict `dead_code` runs at Unit Gate.
-    const hasScopedTaskLint =
-      Boolean(ctx.spec.target.commands.lint)
-      && scopeUnitLintCommand(ctx.spec.target.language, ctx.spec.target.commands.lint!, unitPkg, ctx.spec.languages) !== undefined;
-    const createScopedTaskLintGate = (name: string, relaxDeadCode: boolean) =>
-      createCommandGate({
-        name,
-        tier: 1,
-        kind: 'lint',
-        command: applyOffline(ctx, ctx.spec.target.commands.lint!),
-        cwd: worktreePath,
-        sandbox: ctx.sandbox,
-        env,
-        writableRoots,
-        timeoutMs: ctx.spec.verification.commandTimeoutMs,
-        signal: ctx.signal,
-        targetLanguage: ctx.spec.target.language,
-        customPacks: ctx.spec.languages,
-        unitPackageName: unitPkg,
-        relaxDeadCode,
-      });
-    if (hasScopedTaskLint) {
-      steps.push(
-        bindGate(
-          createScopedTaskLintGate(
-            `task-lint:${task.id}`,
-            task.id !== `integrate:${unit.id}` || !policy.strictDeadCodeLint,
-          ),
-          { treeOid: candidateTreeOid },
-          { gateKind: 'lint' },
-        ),
-      );
-    }
+    const scopedTaskLint = (name: string, strictDeadCode: boolean, treeOid = candidateTreeOid) => verification.command({
+      ...common, kind: 'lint', name, requireUnitScope: true, strictDeadCode, treeOid,
+    });
+    const taskLint = scopedTaskLint(`task-lint:${task.id}`, task.id === `integrate:${unit.id}` && policy.strictDeadCodeLint);
+    if (taskLint) steps.push(taskLint);
 
     const runner = new GateRunner({ waivers: policy.waivers });
     const summary = await runner.runAll(candidateTreeOid, steps.map((step) => withCandidateVerificationTree(step, verificationTreeOid)));
@@ -1000,14 +923,14 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       const isZeroTests =
         failedResult.evidence?.['exitCode'] === 0
         && failedResult.findings.some((f) => f.category === 'zero-tests-discovered' || f.category === 'zero-tests-passed');
-      const serialCmd =
-        expandedTestCmd && !isZeroTests && !ctx.signal?.aborted && !failedResult.evidence?.['timedOut']
-          ? ctx.languagePack.buildSerialTestCommand?.(expandedTestCmd)
-          : undefined;
-      if (!serialCmd) return failedResult;
+      const serial = !isZeroTests && !ctx.signal?.aborted && !failedResult.evidence?.['timedOut']
+        ? verification.command({ ...common, kind: 'test', name: `serial-test-probe:${task.id}`, testProbe: { kind: 'serial' } })
+        : undefined;
+      if (!serial) return failedResult;
+      const serialCmd = serial.command;
 
       const serialSummary = await runner.runAll(candidateTreeOid, [
-        withCandidateVerificationTree(bindGate(createTaskTestGate(`serial-test-probe:${task.id}`, serialCmd), { treeOid: candidateTreeOid }, { gateKind: 'test', waiverScope: task.id }), verificationTreeOid),
+        withCandidateVerificationTree(serial, verificationTreeOid),
       ]);
       const serialRes = serialSummary.results[0];
       if (!serialSummary.passed || ctx.signal?.aborted || serialRes?.evidence?.['timedOut']) {
@@ -1055,14 +978,18 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         return failedResult;
       }
 
-      const scopedCmd = ctx.languagePack.buildScopedTestCommand?.(expandedTestCmd!, allowedWritePaths, unit.targetPath);
-      if (!scopedCmd) {
+      const scoped = verification.command({
+        ...common, kind: 'test', name: `leaf-parallel-test-probe:${task.id}`,
+        testProbe: { kind: 'scoped', allowedWritePaths },
+      });
+      if (!scoped) {
         return annotateRace(
           `Parallel test-isolation race: \`task-test\` failed under parallel execution while serial execution (\`${serialCmd}\`) passed, and leaf-scoped test filtering was unavailable for \`${allowedWritePaths.join(', ')}\`. Serialize shared process-global test state (e.g. via a \`Mutex\` guard) so parallel tests pass deterministically.`,
         );
       }
+      const scopedCmd = scoped.command;
 
-      const leafRes = withVerificationTree(await createTaskTestGate(`leaf-parallel-test-probe:${task.id}`, scopedCmd).run({ treeOid: candidateTreeOid }), verificationTreeOid);
+      const leafRes = withVerificationTree(await scoped.run(), verificationTreeOid);
       const leafFailed = typeof leafRes.evidence?.['testsFailed'] === 'number' ? (leafRes.evidence['testsFailed'] as number) : 0;
       if (!leafRes.passed || leafFailed !== 0 || ctx.signal?.aborted || leafRes.evidence?.['timedOut']) {
         const leafOut = extractGateCommandOutput(leafRes);
@@ -1092,15 +1019,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       };
     };
 
-    if (failedTestIdx >= 0 && expandedTestCmd) {
+    if (failedTestIdx >= 0 && test) {
       allResults[failedTestIdx] = await probeFailedTest(allResults[failedTestIdx]!);
-      if (deferredParallelTestRaceNote && hasScopedTaskLint && !allResults.some((r) => r.gateName === `task-lint:${task.id}`)) {
+      if (deferredParallelTestRaceNote && taskLint && !allResults.some((r) => r.gateName === `task-lint:${task.id}`)) {
         const lintSummary = await runner.runAll(candidateTreeOid, [
-          withCandidateVerificationTree(bindGate(
-            createScopedTaskLintGate(`task-lint:${task.id}`, task.id !== `integrate:${unit.id}` || !policy.strictDeadCodeLint),
-            { treeOid: candidateTreeOid },
-            { gateKind: 'lint' },
-          ), verificationTreeOid),
+          withCandidateVerificationTree(taskLint, verificationTreeOid),
         ]);
         allResults.push(...lintSummary.results);
       }
@@ -1114,7 +1037,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     const onlyFailedTaskLint =
       !effectiveSummaryPassed
       && !ownsFullUnit
-      && hasScopedTaskLint
+      && taskLint
       && !ctx.signal?.aborted
       && remainingFailedResults.length === 1
       && remainingFailedResults[0]!.gateName === `task-lint:${task.id}`
@@ -1127,7 +1050,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
       }))).treeOid;
       const lintProbe = await probeUnitBaseline(ctx, lintKey, async () => withVerificationTree(
-        await createScopedTaskLintGate(`base-lint-probe:${task.id}`, true).run({ treeOid: checkpointTreeOid }),
+        await scopedTaskLint(`base-lint-probe:${task.id}`, false, checkpointTreeOid)!.run(),
         baselineWired,
       ));
       await candidate.restore();
@@ -1170,32 +1093,21 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         !ownsFullUnit
         && attempt === 1
         && buildFailed
-        && buildTpl
+        && build
         && !authoredFailure
         && (livePriorLeafWiringDeltas.length > 0 || tempLeafWiringApplied || unownedFailure)
       ) {
-        const probeGate = createCommandGate({
-          name: `base-wiring-probe:${task.id}`,
-          tier: 1,
-          kind: 'build',
-          command: applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg)),
-          cwd: worktreePath,
-          sandbox: ctx.sandbox,
-          env,
-          writableRoots,
-          timeoutMs: ctx.spec.verification.commandTimeoutMs,
-          signal: ctx.signal,
-          targetLanguage: ctx.spec.target.language,
-          customPacks: ctx.spec.languages,
-        });
-        const key = `${unit.id}:build:${checkpointTreeOid}:${JSON.stringify(livePriorLeafWiringDeltas)}:${applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg))}:${ctx.cacheKey ?? ''}`;
+        const probeGate = verification.command({
+          ...common, kind: 'build', name: `base-wiring-probe:${task.id}`, treeOid: checkpointTreeOid,
+        })!;
+        const key = `${unit.id}:build:${checkpointTreeOid}:${JSON.stringify(livePriorLeafWiringDeltas)}:${probeGate.command}:${ctx.cacheKey ?? ''}`;
         const baseline = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, checkpointTreeOid);
         const baselineWired = (await baseline.snapshotVerificationView(() => applyTemporaryUnitWiring({
           ctx, worktreePath, unitTargetPath: unit.targetPath, treeOid: checkpointTreeOid,
           wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
         }))).treeOid;
         const probeResult = await probeUnitBaseline(ctx, key, async () => withVerificationTree(
-          await probeGate.run({ treeOid: checkpointTreeOid }),
+          await probeGate.run(),
           baselineWired,
         ));
         const probePaths = diagnosticPaths(probeResult);
@@ -1828,7 +1740,7 @@ export async function runAndMergeStepBLeaf(input: {
           unit,
           worktreePath: leafLease.path,
           treeOid: rebasedLeafTreeOid,
-          packageName: await resolveUnitPackageName(ctx.languagePack, leafLease.path, unit, (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired')),
+          readUnitFile: (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired'),
           env: leafLease.env,
           cacheDir: leafLease.cacheDir,
           namePrefix: 'wip-health',

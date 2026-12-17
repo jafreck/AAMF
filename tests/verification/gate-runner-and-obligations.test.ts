@@ -192,7 +192,7 @@ describe('parseTestCounts & createCommandGate', () => {
     expect(hangRes.findings[0]?.message).toContain('timed out');
   });
 
-  it('executes commands via SandboxExecutor with profile=offline-verify and applies language lint policy', async () => {
+  it('executes constructed commands verbatim via SandboxExecutor with profile=offline-verify', async () => {
     const { sandbox, requests } = makeMockSandbox(() => ({
       exitCode: 0,
       stdout: 'test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
@@ -202,12 +202,9 @@ describe('parseTestCounts & createCommandGate', () => {
       name: 'unit-lint',
       tier: 2,
       kind: 'lint',
-      command: 'cargo clippy --workspace --all-targets -- -D warnings',
+      command: 'cargo clippy -p core-crate --all-targets -- -D warnings -A dead_code',
       cwd: '/workspace/target',
       sandbox,
-      targetLanguage: 'rust',
-      unitPackageName: 'core-crate',
-      relaxDeadCode: true,
     });
 
     const testGate = createCommandGate({
@@ -236,6 +233,7 @@ describe('parseTestCounts & createCommandGate', () => {
     expect(requests.every((r) => r.profile === 'offline-verify')).toBe(true);
     expect(requests[1]?.command).toBe('cargo clippy -p core-crate --all-targets -- -D warnings -A dead_code');
     expect(summary.results[0]?.evidence?.['testsPassed']).toBe(6);
+    expect(summary.results[1]?.evidence?.['effectiveCommand']).toBe(requests[1]?.command);
   });
 
   it('runs gates ordered by tier and catches gate exceptions fail-closed', async () => {
