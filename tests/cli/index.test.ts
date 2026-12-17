@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   VALID_INSPECT_VIEWS,
   createCli,
@@ -13,10 +13,10 @@ import {
   waitForProcessSignal,
   type CliRuntimeHandle,
   type CliVisualizerHandle,
+  type InspectResultByView,
 } from '../../src/index.js';
 import type {
   AdoptResult,
-  InspectResult,
   InspectView,
   OverviewInspectResult,
   PreflightReport,
@@ -24,6 +24,7 @@ import type {
   RuntimeRunResult,
 } from '../../src/pipeline/index.js';
 import { parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
+import type { CostSummary } from '../../src/workspace/index.js';
 
 function makeSpec(): MigrationSpec {
   return parseMigrationSpec({
@@ -432,7 +433,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
   });
 
   it('dispatches inspect for all 7 views (formatted and --json) and defaults to overview', async () => {
-    const viewFixtures: Record<InspectView, InspectResult> = {
+    const viewFixtures: InspectResultByView = {
       overview: {
         meta: {
           runId: 'run-1',
@@ -562,6 +563,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(formatInspectResult('units', [])).toContain('No compilation units');
     expect(formatInspectResult('tasks', [])).toContain('No tasks');
     expect(formatInspectResult('obligations', [])).toContain('No obligations');
+    expectTypeOf<Parameters<typeof formatInspectResult<'cost'>>[1]>().toEqualTypeOf<CostSummary>();
   });
 
   it('exits non-zero on invalid inspect view, invalid --until, invalid --log-level, and missing config', async () => {
