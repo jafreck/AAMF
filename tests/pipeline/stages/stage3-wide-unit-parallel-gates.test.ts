@@ -670,7 +670,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     expect(wipLibStayedCleanAfterLeafMerge).toBe(true);
   });
 
-  it.concurrent('probes serial and leaf-scoped parallel task-test execution to defer Step B cross-module races to Step C while rejecting intra-leaf, Step C, and deterministic failures', async () => {
+  it.concurrent.each([false, true])('probes Step B test races without accepting drift from a leaf-scoped probe (%s)', async mutateScopedProbe => {
     let leafACalls = 0;
     let leafBCalls = 0;
     let leafCCalls = 0;
@@ -681,14 +681,15 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     let integrateAttempt2SawOwnParallelRaceDiag = false;
     const seenTestCommands: string[] = [];
 
-    const res = await runWideUnitScenario({
-      label: 'parallel-test-race',
+    const run = runWideUnitScenario({
+      label: mutateScopedProbe ? 'mutating-scoped-probe' : 'parallel-test-race',
       offlineVerify: false,
       commands: {
         build: 'cargo build --workspace',
         test: 'cargo test --workspace',
         unitBuild: 'cargo build -p {unit}',
         unitTest: 'cargo test -p {unit}',
+        ...(mutateScopedProbe ? { lint: 'true' } : {}),
       },
       async onImplementer(req) {
         if (req.taskId === 'spine:gc') {
@@ -743,6 +744,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         const isScoped = req.command.includes('--lib -- ');
         const readSrc = (f: string) => readFile(join(req.cwd, `crates/gc/src/${f}`), 'utf-8').catch(() => '');
         const [libRs, aRs, bRs, cRs] = await Promise.all([readSrc('lib.rs'), readSrc('a.rs'), readSrc('b.rs'), readSrc('c.rs')]);
+        if (mutateScopedProbe && aRs.includes('CROSS_MODULE_RACE_A') && req.command.includes('--lib -- a::')) {
+          await writeTargetFile(req.cwd, 'crates/gc/src/a.rs', aRs.replace('{ x }', '{ 0 }'));
+        }
         if (cRs.includes('DET_FAIL_C')) {
           return isSerial
             ? { exitCode: 101, stdout: "thread 'c::tc' panicked at SERIAL_ASSERTION_LEFT_EQ_RIGHT\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n", stderr: '', durationMs: 2, timedOut: false }
@@ -759,7 +763,11 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
       },
     });
 
-    expect(res.status).toBe('stopped');
+    if (mutateScopedProbe) {
+      await expect(run).rejects.toThrow(/after gate 'leaf-parallel-test-probe:[^']+'.*crates\/gc\/src\/a\.rs/);
+      return;
+    }
+    await expect(run).resolves.toMatchObject({ status: 'stopped' });
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawIntraLeafRaceDiag).toBe(true);

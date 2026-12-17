@@ -14,8 +14,8 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservation', () => {
-  it('rejects a unit build that changes the candidate before its test can observe that change', async () => {
-    const root = await makeTempDir('unit-verification-tree-drift');
+  it.each(['prepare-lockfile', 'scaffold-source-drift', 'unit-source-drift'] as const)('binds Stage 2 and Stage 3 to the verified tree (%s)', async (mode) => {
+    const root = await makeTempDir(mode);
     const sourceDir = join(root, 'source');
     const stateDir = join(root, 'state');
     await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 7; }\n');
@@ -37,7 +37,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     let testsOnMutatedFile = 0;
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
-      runId: 'run-unit-verification-tree-drift',
+      runId: `run-${mode}`,
       backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn', lines: 1 }]),
       sandbox: createMockSandbox(async (req) => {
@@ -55,9 +55,19 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         };
         throw new Error(`Unexpected role ${req.role}`);
       }, async (req) => {
+        const lock = join(req.cwd, 'Cargo.lock');
+        if (mode === 'prepare-lockfile' && (req.command === 'mock-build' || req.command === 'mock-unit-build')) {
+          // Cargo creates a missing lockfile but leaves a current one unchanged.
+          const exists = await readFile(lock, 'utf8').then(() => true, () => false);
+          if (!exists) await writeFile(lock, 'version = 4\n');
+        }
+        if (mode === 'scaffold-source-drift' && req.command === 'mock-build') {
+          await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn changed() {}\n');
+        }
         if (!req.command.includes('mock-unit-')) return undefined;
         const content = await readFile(join(req.cwd, file), 'utf8');
-        if (req.command.includes('mock-unit-build') && content === original && ++buildsOnAuthoredFile === 2) {
+        if (mode === 'unit-source-drift' && req.command.includes('mock-unit-build')
+          && content === original && ++buildsOnAuthoredFile === 2) {
           await writeTargetFile(req.cwd, file, changed);
         }
         if (req.command.includes('mock-unit-test') && content === changed) {
@@ -67,11 +77,30 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         return undefined;
       }),
     });
-    await expect(runtime.run({ until: 'unit:core' })).rejects.toThrow(/after gate 'unit-build:core'.*crates\/core\/src\/core\.rs/);
+    const run = runtime.run({ until: 'unit:core' });
+    if (mode === 'prepare-lockfile') {
+      await expect(run).resolves.toMatchObject({ status: 'stopped' });
+    } else {
+      await expect(run).rejects.toThrow(mode === 'scaffold-source-drift'
+        ? /Scaffold build changed the candidate tree: crates\/core\/src\/lib\.rs/
+        : /after gate 'unit-build:core'.*crates\/core\/src\/core\.rs/);
+    }
     expect(testsOnMutatedFile).toBe(0);
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
-      expect(ledger.getUnit('core')?.cert).toBeUndefined();
+      if (mode === 'prepare-lockfile') {
+        const treeOid = ledger.getSafePoint('skeleton')?.treeOid;
+        const gates = ledger.listGateResults({ scopeId: 'stage2' });
+        expect(gates).toMatchObject([
+          { passed: false, findings: [{ category: 'scaffold-lockfiles-prepared' }] },
+          { passed: true, treeOid },
+        ]);
+        expect(gates[0]?.treeOid).not.toBe(treeOid);
+        expect(ledger.getUnit('core')?.cert).toBeDefined();
+      } else {
+        expect(ledger.getUnit('core')?.cert).toBeUndefined();
+        if (mode === 'scaffold-source-drift') expect(ledger.getSafePoint('skeleton')).toBeUndefined();
+      }
     } finally {
       ledger.close();
     }

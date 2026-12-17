@@ -291,8 +291,8 @@ const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: strin
     let okPkgs = 0, failPkgs = 0, saw = false;
     for (const line of out.split(/\r?\n/)) {
       if (/^\?\s+\S+\s+\[no test files\]/.test(line)) saw = true;
-      else if (/^ok\s+\S+\s+/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
-      else if (/^FAIL\s+\S+/.test(line)) { saw = true; failPkgs++; }
+      else if (/^ok[ \t]*\t\S+\t/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
+      else if (/^FAIL[ \t]*\t\S+/.test(line)) { saw = true; failPkgs++; }
     }
     return saw ? makeCounts('go', okPkgs, failPkgs, 0) : undefined;
   },
@@ -301,7 +301,7 @@ const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: strin
 export function parseTestCounts(stdout: string, stderr: string, runner: TestRunnerKind = 'auto'): ParsedTestCounts {
   const combined = stripVTControlCharacters(`${stdout}\n${stderr}`);
   if (runner !== 'auto') return TEST_PARSERS[runner](combined) ?? makeCounts(runner, 0, 0, 0, 0);
-  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go', 'node'] as const) {
+  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'node', 'go'] as const) {
     const parsed = TEST_PARSERS[key](combined);
     if (parsed) return parsed;
   }

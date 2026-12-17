@@ -58,7 +58,9 @@ interface RustTestScope {
   itemStart: number;
 }
 
-function hasPassingRustDeclaration(content: string, module: string, added: ReadonlySet<number>, passing: ReadonlySet<string>): boolean {
+function collectPassingRustDeclarations(
+  content: string, module: string, added: ReadonlySet<number>, matches: Map<string, boolean>, passing: ReadonlySet<string>,
+): void {
   const source = stripRustCommentsAndLiterals(content);
   const scopes: RustTestScope[] = [{ module, itemStart: 0 }];
   let line = 1;
@@ -74,14 +76,18 @@ function hasPassingRustDeclaration(content: string, module: string, added: Reado
       const header = source.slice(scope.itemStart, end);
       const attributes = /^(?:\s*#\s*!?\s*\[[^[\]]*\])*\s*/.exec(header)![0];
       const item = header.slice(attributes.length);
-      const nested = /^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(item)?.[1];
-      const name = /^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(item)?.[1];
+      const decl = item.replace(/^pub(?:\s*\([^)]*\))?\s+/, '');
+      const nested = /^mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(decl)?.[1];
+      const name = /^fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(decl)?.[1];
       const test = /#\s*\[\s*test\s*\]/.exec(attributes);
-      if (name && test && passing.has(`${scope.module}::${name}`) && !/#\s*\[\s*ignore\b/.test(attributes)) {
+      const id = name && `${scope.module}::${name}`;
+      if (id && passing.has(id)) {
         const headerLine = line - (header.match(/\n/g)?.length ?? 0);
-        const attrLine = headerLine + (attributes.slice(0, test.index).match(/\n/g)?.length ?? 0);
         const fnLine = headerLine + (attributes.match(/\n/g)?.length ?? 0);
-        if (added.has(attrLine) && added.has(fnLine)) return true;
+        const attrLine = test && headerLine + (attributes.slice(0, test.index).match(/\n/g)?.length ?? 0);
+        // libtest reports the qualified name, not which cfg-selected declaration ran.
+        matches.set(id, !matches.has(id) && attrLine !== null && added.has(attrLine)
+          && added.has(fnLine) && !/#\s*\[\s*ignore\b/.test(attributes));
       }
       scopes.push({ close: '}', module: nested ? `${scope.module}::${nested}` : undefined, itemStart: end + 1 });
     } else if (mark === '{' || mark === '(' || mark === '[') {
@@ -93,7 +99,6 @@ function hasPassingRustDeclaration(content: string, module: string, added: Reado
       scope.itemStart = end + 1;
     }
   }
-  return false;
 }
 
 /** Attribute a passing result to the module scope and added declaration in the immutable candidate. */
@@ -101,11 +106,13 @@ export const hasPassingAuthoredRustTest: LanguageAuthoredTestAttributionFn = (di
   if (testFiles.length === 0 || passedTestNames.length === 0) return false;
   const passing = new Set(passedTestNames);
   const added = addedTestLines(diff, new Set(testFiles.map(({ path }) => path)));
-  return testFiles.some(({ path, content }) => {
+  const matches = new Map<string, boolean>();
+  const noAddedLines = new Set<number>();
+  for (const { path, content } of testFiles) {
     const module = rustModulePath(path, unitTargetPath);
-    const lines = added.get(path);
-    return module !== undefined && lines !== undefined && hasPassingRustDeclaration(content, module, lines, passing);
-  });
+    if (module !== undefined) collectPassingRustDeclarations(content, module, added.get(path) ?? noAddedLines, matches, passing);
+  }
+  return [...matches.values()].some(Boolean);
 };
 
 /**

@@ -1,8 +1,8 @@
 import { resolveModuleCandidatesForPack, type LanguagePack } from '../../../languages/index.js';
 import type { Logger } from '../../../logging/logger.js';
 import type { DeclarativeWiringDelta, GateResult } from '../../../spec/index.js';
-import { GateRunner, withVerificationTree } from '../../../verification/index.js';
-import { runRecordedGate, runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
+import type { GateRunner } from '../../../verification/index.js';
+import { runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import { normPath, withCandidateVerificationTree } from './shared.js';
@@ -245,8 +245,10 @@ export async function probeFailedTaskTest(params: {
     };
   }
   const scopedCmd = scoped.command;
-  const leafRes = await runRecordedGate(ctx, generation, recordedScope,
-    async () => withVerificationTree(await scoped.run(), verificationTreeOid));
+  const leafSummary = await runRecordedGateExecution(ctx, generation, recordedScope, () => runner.runAll(candidateTreeOid, [
+    withCandidateVerificationTree(scoped, verificationTreeOid),
+  ]));
+  const leafRes = leafSummary.results[0]!;
   const leafFailed = typeof leafRes.evidence?.['testsFailed'] === 'number' ? (leafRes.evidence['testsFailed'] as number) : 0;
   if (!leafRes.passed || leafFailed !== 0 || ctx.signal?.aborted || leafRes.evidence?.['timedOut']) {
     const leafOut = extractGateCommandOutput(leafRes);

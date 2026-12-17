@@ -72,6 +72,18 @@ describe('Language Pack test policy', () => {
     expect(hasPassingAuthoredRustTest(diff, [{ path, content }], '.', ['a::nested::added'])).toBe(true);
   });
 
+  it.each([false, true])('rejects cfg-alternate declarations with the same libtest ID (authored first: %s)', authoredFirst => {
+    const path = 'src/a.rs';
+    const existing = ['#[cfg(not(feature = "new"))]', '#[test]', 'pub(crate) fn same() {}'];
+    const authored = ['#[cfg(feature = "new")]', '#[test]', 'fn same() { panic!("did not run"); }'];
+    const content = (authoredFirst ? [...authored, ...existing] : [...existing, ...authored]).join('\n');
+    const oldLines = existing.map(line => ` ${line}`);
+    const newLines = authored.map(line => `+${line}`);
+    const diff = `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -1,3 +1,6 @@\n`
+      + (authoredFirst ? [...newLines, ...oldLines] : [...oldLines, ...newLines]).join('\n');
+    expect(hasPassingAuthoredRustTest(diff, [{ path, content }], '.', ['a::same'])).toBe(false);
+  });
+
   describe('buildRustScopedTestCommand', () => {
     it.each([
       [
