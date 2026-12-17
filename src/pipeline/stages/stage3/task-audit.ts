@@ -1,0 +1,510 @@
+import { randomUUID } from 'node:crypto';
+import { basename, extname } from 'node:path';
+import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
+import { getMigrationPolicy } from '../../../policy/index.js';
+import { resolvePolicySpec, type GateResult } from '../../../spec/index.js';
+import {
+  GateRunner,
+  buildDiagnosticPack,
+  evaluateTaskRisk,
+  extractChangedDiffInfo,
+  filterCausalReauditFindings,
+  isBlockingFinding,
+  recordGateResultsToLedger,
+  resolveUnitPublicBoundaryPaths,
+  withVerificationTree,
+  type ChangedDiffInfo,
+} from '../../../verification/index.js';
+import { overlayScopedDelta } from '../../../workspace/paths.js';
+import { bestEffortObservability, formatErrorMessage } from '../../../util/error-policy.js';
+import { buildUnitStructuralGuidance } from './shared.js';
+import {
+  StepBDrainStopError,
+  isUnmergedLeafSelfReference,
+  type RunTaskOnBranchInput,
+  type TaskAttemptState,
+  type TaskSourceContext,
+} from './task-context.js';
+import type { PreparedTaskCandidate } from './task-gates.js';
+
+export type AuditGateResultFormatter = (
+  gateName: string,
+  tier: 1 | 2 | 3,
+  treeOid: string,
+  durationMs: number,
+  output: AuditorOutput,
+) => GateResult;
+
+export interface ApiChangeDispatchResult {
+  readonly merged: boolean;
+  readonly nextCheckpointTreeOid: string;
+  readonly summaryNote: string;
+  readonly changelogDiff?: string;
+  readonly error?: string;
+}
+
+export async function dispatchTaskApiChangeRequest(
+  input: RunTaskOnBranchInput,
+  checkpointTreeOid: string,
+  req: ApiChangeRequest,
+  attempt: number,
+): Promise<ApiChangeDispatchResult> {
+  const { ctx, unit, task } = input;
+  if (input.shouldStop?.()) {
+    throw new StepBDrainStopError();
+  }
+  if (req.targetUnit === unit.id && input.onLocalSpineEvolution) {
+    const res = await input.onLocalSpineEvolution(req, attempt);
+    if (!res.merged) {
+      return {
+        merged: false,
+        nextCheckpointTreeOid: checkpointTreeOid,
+        summaryNote: '',
+        ...(res.error ? { error: res.error } : {}),
+      };
+    }
+    return {
+      merged: true,
+      nextCheckpointTreeOid: res.rebasedTreeOid ?? checkpointTreeOid,
+      summaryNote: `Local spine for wide unit "${unit.id}" evolved`,
+      ...(res.changelogDiff ? { changelogDiff: res.changelogDiff } : {}),
+    };
+  }
+  const evo = await runWithSpan(
+    ctx,
+    {
+      stage: 3,
+      kind: 'api-evolution',
+      unitId: unit.id,
+      taskId: task.id,
+      label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
+      meta: { targetUnit: req.targetUnit, attempt },
+    },
+    () => input.apiEvolution.evolve(unit.id, req, attempt),
+  );
+  if (!evo.merged) {
+    return {
+      merged: false,
+      nextCheckpointTreeOid: checkpointTreeOid,
+      summaryNote: '',
+      ...(evo.error ? { error: evo.error } : {}),
+    };
+  }
+  let nextCheckpointTreeOid = checkpointTreeOid;
+  if (input.onUnitRebased) {
+    const rebased = await input.onUnitRebased(checkpointTreeOid);
+    nextCheckpointTreeOid = rebased.rebasedTreeOid;
+  }
+  return {
+    merged: true,
+    nextCheckpointTreeOid,
+    summaryNote: `Upstream unit "${evo.targetUnit}" evolved to v${evo.newVersion} (${evo.path})`,
+    ...(evo.changelogDiff ? { changelogDiff: evo.changelogDiff } : {}),
+  };
+}
+
+export async function handleImplementerApiChangeRequest(
+  input: RunTaskOnBranchInput,
+  sourceCtx: TaskSourceContext,
+  state: TaskAttemptState,
+  req: ApiChangeRequest,
+  attempt: number,
+): Promise<void> {
+  const { ctx, unit, task, worktreePath, allowedWritePaths, apiBudget } = input;
+  const policyEngine = getMigrationPolicy(ctx);
+  const selfRefError =
+    !sourceCtx.ownsFullUnit && req.targetUnit === unit.id
+      ? isUnmergedLeafSelfReference(req, allowedWritePaths)
+      : undefined;
+  const budgetCheck = selfRefError
+    ? { allowed: false, reason: selfRefError }
+    : apiBudget.tryAcquire(req, task.id);
+  const decision = policyEngine.task.decideImplementerApiRequest({
+    request: req,
+    ...(selfRefError ? { selfRefError } : {}),
+    budgetAllowed: budgetCheck.allowed,
+    ...(budgetCheck.reason ? { budgetReason: budgetCheck.reason } : {}),
+    allowedWritePaths,
+  });
+
+  if (decision.kind !== 'evolve-api') {
+    const reason = decision.kind === 'retry' ? decision.reason : 'API change request rejected';
+    state.lastError = selfRefError ?? budgetCheck.reason ?? reason;
+    ctx.logger.warn(
+      selfRefError
+        ? `Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts}: host rejected invalid local spine request at $0: ${selfRefError}`
+        : `Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts}: ${state.lastError}`,
+    );
+    await ctx.gitRepo.materializeTreeToDir(state.lastValidAttemptTreeOid ?? state.checkpointTreeOid, worktreePath);
+    state.diagnosticPack = { attempt, reason };
+    return;
+  }
+
+  const oldCheckpointTreeOid = state.checkpointTreeOid;
+  const evo = await dispatchTaskApiChangeRequest(input, state.checkpointTreeOid, req, attempt);
+  apiBudget.recordOutcome(evo.merged, task.id);
+  if (evo.merged) {
+    state.checkpointTreeOid = evo.nextCheckpointTreeOid;
+    if (state.lastValidAttemptTreeOid) {
+      const rebasedPriorTree = await overlayScopedDelta(
+        ctx.gitRepo,
+        oldCheckpointTreeOid,
+        state.lastValidAttemptTreeOid,
+        state.checkpointTreeOid,
+        allowedWritePaths,
+      );
+      await ctx.gitRepo.materializeTreeToDir(rebasedPriorTree, worktreePath);
+      state.lastValidAttemptTreeOid = rebasedPriorTree;
+      if (state.lastAuditedTreeOid) {
+        state.lastAuditedTreeOid = rebasedPriorTree;
+      }
+    } else {
+      await ctx.gitRepo.materializeTreeToDir(state.checkpointTreeOid, worktreePath);
+      state.lastAuditedTreeOid = undefined;
+      state.frozenTaskAuditQueue = undefined;
+      state.priorAttemptFiles.length = 0;
+    }
+    state.effectiveMaxAttempts += 1;
+    state.diagnosticPack = {
+      attempt,
+      reason: `${evo.summaryNote}. Continue implementing "${task.id}" against the updated API.`,
+      ...(evo.changelogDiff ? { failedDiff: evo.changelogDiff } : {}),
+    };
+  } else {
+    await ctx.gitRepo.materializeTreeToDir(state.lastValidAttemptTreeOid ?? state.checkpointTreeOid, worktreePath);
+    state.lastError = `API change request for "${req.targetUnit}" rejected: ${evo.error ?? 'unknown error'}`;
+    ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts}: ${state.lastError}`);
+    state.diagnosticPack = { attempt, reason: state.lastError };
+  }
+}
+
+export type TaskAuditPhaseOutcome =
+  | {
+      readonly kind: 'accept';
+      readonly audited: boolean;
+      readonly taskAuditPassedCleanly: boolean;
+      readonly skipTempWiringRestore: false;
+    }
+  | {
+      readonly kind: 'retry';
+      readonly skipTempWiringRestore: boolean;
+    };
+
+export async function evaluateAndRunTaskAudit(params: {
+  readonly input: RunTaskOnBranchInput;
+  readonly sourceCtx: TaskSourceContext;
+  readonly state: TaskAttemptState;
+  readonly prepared: PreparedTaskCandidate;
+  readonly allResults: GateResult[];
+  readonly verificationTreeOid: string;
+  readonly launchedTestFiles: readonly string[];
+  readonly attempt: number;
+  readonly generation: number;
+  readonly formatAuditResult: AuditGateResultFormatter;
+}): Promise<TaskAuditPhaseOutcome> {
+  const {
+    input,
+    sourceCtx,
+    state,
+    prepared,
+    allResults,
+    verificationTreeOid,
+    launchedTestFiles,
+    attempt,
+    generation,
+    formatAuditResult,
+  } = params;
+  const { ctx, plan, unit, task, worktreePath, allowedWritePaths, apiBudget } = input;
+  const { candidateTreeOid, diffs, authoredDelta, manifests, unifiedDiff } = prepared;
+  const policy = resolvePolicySpec(ctx.spec.policy);
+  const policyEngine = getMigrationPolicy(ctx);
+
+  const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
+  let independentTestsPassed = (task.id.startsWith('spine:') || task.id.startsWith('integrate:'))
+    && typeof testResult?.evidence?.['testsPassed'] === 'number'
+    ? testResult.evidence['testsPassed'] as number
+    : 0;
+  if (testResult?.passed && launchedTestFiles.length > 0) {
+    const names = testResult.evidence?.['testNames'];
+    if (Array.isArray(names) && names.some((name) => typeof name === 'string' && launchedTestFiles.some((path) => name.includes(basename(path, extname(path)))))) {
+      independentTestsPassed = 1;
+    }
+  }
+  const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
+  const risk = evaluateTaskRisk({
+    planHash: plan.planHash,
+    treeOid: candidateTreeOid,
+    task,
+    auditMode: ctx.spec.verification.auditMode,
+    sampleRate: ctx.spec.verification.sampleRate,
+    authoredDelta,
+    unifiedDiff,
+    independentTestsPassed,
+    languagePack: ctx.languagePack,
+    publicBoundaryPaths,
+    preferLiveDiffForConcurrency: true,
+  });
+
+  if (!risk.requiresImmediateAudit) {
+    allResults.push(withVerificationTree({
+      gateName: `task-audit:${task.id}`,
+      tier: 1,
+      passed: true,
+      treeOid: candidateTreeOid,
+      durationMs: 0,
+      findings: [],
+      deferred: true,
+      ...(risk.deferralReason ? { deferralReason: risk.deferralReason } : {}),
+      evidence: {
+        gateKind: 'semantic-audit',
+        status: 'deferred',
+        riskScore: risk.riskScore,
+        sampleHashValue: risk.sampleHashValue,
+      },
+    }, verificationTreeOid));
+    recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+    return { kind: 'accept', audited: false, taskAuditPassedCleanly: false, skipTempWiringRestore: false };
+  }
+
+  state.totalTaskAudits += 1;
+  const auditStart = Date.now();
+  const isTaskReaudit = state.frozenTaskAuditQueue !== undefined && state.frozenTaskAuditQueue.length > 0;
+  const auditExtraSections: Record<string, string> = {
+    'Audit Risk Triggers': risk.reasons.join(', '),
+    'Tree OID': candidateTreeOid,
+    ...buildUnitStructuralGuidance(unit),
+  };
+  if (!sourceCtx.ownsFullUnit) {
+    auditExtraSections['Wide-Unit Leaf Wiring'] =
+      `This task is a parallel Wide-Unit Step B leaf restricted to its owned files (\`${allowedWritePaths.join('`, `')}\`). Crate-root module declarations have been temporarily wired in this worktree for leaf build/test verification and will be finalized in Step C. Do NOT fail this task for crate-root re-exports or barrel edits outside its owned paths.`;
+  }
+  if (isTaskReaudit) {
+    auditExtraSections['Task Re-Audit Scope'] =
+      'Re-audit ONLY the frozen finding queue F_0 below. Verify whether each finding in F_0 has been resolved. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified in the implementer retry diff — unlinked pre-existing findings are dropped by the host.';
+    auditExtraSections['Prior Task Audit Findings (Frozen Queue F_0)'] = state.frozenTaskAuditQueue!
+      .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+      .join('\n');
+  }
+  const auditPrompt = await ctx.promptAssembler.assemble({
+    role: 'auditor',
+    unitId: unit.id,
+    maxDynamicBytes: STAGE3_MAX_DYNAMIC_BYTES,
+    taskContext: {
+      task,
+      ...(sourceCtx.sourceFiles.length > 0 ? { sourceFiles: [...sourceCtx.sourceFiles] } : {}),
+      sourceCoverage: [...sourceCtx.sourceCoverage],
+      targetFiles: [...authoredDelta.added, ...authoredDelta.modified],
+      extraSections: auditExtraSections,
+    },
+  });
+  const auditRes = await launchStageAgent(ctx, {
+    role: 'auditor',
+    stage: 3,
+    generation,
+    prompt: auditPrompt,
+    workspace: worktreePath,
+    taskId: task.id,
+    unitId: unit.id,
+    attempt,
+  });
+
+  let rawAudit: GateResult = withVerificationTree(
+    auditRes.ok
+      ? formatAuditResult(`task-audit:${task.id}`, 1, candidateTreeOid, Date.now() - auditStart, auditRes.output)
+      : {
+          gateName: `task-audit:${task.id}`,
+          tier: 1,
+          passed: false,
+          treeOid: candidateTreeOid,
+          durationMs: Date.now() - auditStart,
+          findings: [{ id: `task-audit:${task.id}:error`, severity: 'critical', category: 'audit-error', message: auditRes.error }],
+          evidence: { gateKind: 'semantic-audit', status: 'failed' },
+        },
+    verificationTreeOid,
+  );
+
+  if (auditRes.ok && isTaskReaudit) {
+    const retryDiffs = state.lastAuditedTreeOid
+      ? await ctx.gitRepo.diffTrees(state.lastAuditedTreeOid, candidateTreeOid)
+      : diffs;
+    let retryPatch = '';
+    if (state.lastAuditedTreeOid) {
+      try {
+        retryPatch = await ctx.gitRepo.diffTreesPatch(state.lastAuditedTreeOid, candidateTreeOid);
+      } catch (patchErr) {
+        ctx.logger.warn(
+          `Task "${task.id}" causal re-audit diff patch failed between ${state.lastAuditedTreeOid.slice(0, 12)} and ${candidateTreeOid.slice(0, 12)}: ${formatErrorMessage(patchErr)}`,
+        );
+      }
+    }
+    const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
+    const retryChangedFiles = new Set<string>(
+      retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
+    );
+    const frozenIds = new Set(state.frozenTaskAuditQueue!.map((f) => f.id));
+    const causal = filterCausalReauditFindings(
+      rawAudit.findings,
+      frozenIds,
+      retryChangedFiles,
+      diffInfo?.changedSymbols ?? new Set<string>(),
+      diffInfo?.changedLinesByFile,
+    );
+    const blockingRetained = causal.retainedFindings.filter(isBlockingFinding);
+    rawAudit = {
+      ...rawAudit,
+      passed: blockingRetained.length === 0,
+      findings: [...causal.retainedFindings],
+    };
+  }
+
+  const auditRunner = new GateRunner({ waivers: policy.waivers });
+  const enforcedAudit = await auditRunner.runAll(candidateTreeOid, [
+    { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', run: async () => rawAudit },
+  ]);
+  allResults.push(...enforcedAudit.results);
+  recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+
+  if (enforcedAudit.passed) {
+    return { kind: 'accept', audited: true, taskAuditPassedCleanly: true, skipTempWiringRestore: false };
+  }
+
+  const auditorApiReq = auditRes.ok ? auditRes.output.apiChangeRequest : undefined;
+  const auditorSelfRefErr =
+    auditorApiReq && !sourceCtx.ownsFullUnit && auditorApiReq.targetUnit === unit.id
+      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths)
+      : undefined;
+  const auditorApiDecision = policyEngine.task.decideAuditorApiRequest({
+    ...(auditorApiReq ? { request: auditorApiReq } : {}),
+    ...(auditorSelfRefErr ? { selfRefError: auditorSelfRefErr } : {}),
+  });
+
+  let apiEvoNote = '';
+  let apiEvoChangelogDiff: string | undefined;
+  let rebasedOnAuditorRequest = false;
+  let effectiveCandidateTreeOid = candidateTreeOid;
+
+  if (auditorApiDecision.kind === 'reject-self-ref') {
+    ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts}: rejected invalid auditor local spine request at $0: ${auditorApiDecision.reason}`);
+    apiEvoNote = ` ${auditorApiDecision.reason}`;
+  } else if (auditorApiDecision.kind === 'evolve-api') {
+    const budgetCheck = apiBudget.tryAcquire(auditorApiDecision.request, task.id);
+    if (!budgetCheck.allowed) {
+      ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts}: auditor apiChangeRequest not dispatched: ${budgetCheck.reason}`);
+      apiEvoNote = ` ${budgetCheck.reason!}. Resolve the audit findings strictly within your owned files.`;
+    } else {
+      const oldCheckpointTreeOid = state.checkpointTreeOid;
+      const evo = await dispatchTaskApiChangeRequest(input, state.checkpointTreeOid, auditorApiDecision.request, attempt);
+      apiBudget.recordOutcome(evo.merged, task.id);
+      if (evo.merged) {
+        state.checkpointTreeOid = evo.nextCheckpointTreeOid;
+        const rebasedCandidateTreeOid = await overlayScopedDelta(
+          ctx.gitRepo,
+          oldCheckpointTreeOid,
+          candidateTreeOid,
+          state.checkpointTreeOid,
+          allowedWritePaths,
+        );
+        await ctx.gitRepo.materializeTreeToDir(rebasedCandidateTreeOid, worktreePath);
+        effectiveCandidateTreeOid = rebasedCandidateTreeOid;
+        rebasedOnAuditorRequest = true;
+        apiEvoChangelogDiff = evo.changelogDiff;
+        state.effectiveMaxAttempts += 1;
+        apiEvoNote = ` ${evo.summaryNote} per auditor request.`;
+      } else {
+        const rejectMsg = `Auditor API change request for "${auditorApiDecision.request.targetUnit}" rejected: ${evo.error ?? 'unknown error'}. Resolve the audit findings strictly within your owned files.`;
+        ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts}: ${rejectMsg}`);
+        apiEvoNote = ` ${rejectMsg}`;
+      }
+    }
+  }
+
+  const pack = buildDiagnosticPack(enforcedAudit.failedResults, { unifiedDiff });
+  state.lastError = pack.summary;
+  const findingCount = enforcedAudit.failedResults.reduce((s, r) => s + r.findings.length, 0);
+  const blocking = auditRes.ok
+    ? enforcedAudit.failedResults
+        .flatMap((r) => r.findings)
+        .filter((f) => isBlockingFinding(f) && f.category !== 'audit-error' && f.category !== 'empty-coverage')
+    : [];
+
+  const auditDecision = policyEngine.task.decideAuditOutcome({
+    enforcedPassed: false,
+    auditOk: auditRes.ok,
+    rebasedOnAuditorRequest,
+    blockingFindings: blocking,
+    findingCount,
+    taskAuditFailures: state.taskAuditFailures,
+    totalTaskAudits: state.totalTaskAudits,
+    maxTaskAuditRounds: ctx.spec.verification.maxAuditRounds,
+    attempt,
+    effectiveMaxAttempts: state.effectiveMaxAttempts,
+    hasFrozenQueue: state.frozenTaskAuditQueue !== undefined,
+    failureSummary: pack.summary,
+  });
+
+  if (auditDecision.kind !== 'accept') {
+    state.lastFailureWasLocalized = auditDecision.isLocalizedFailure;
+    state.taskAuditFailures = auditDecision.nextTaskAuditFailures;
+    if (auditDecision.shouldFreezeQueue) {
+      state.frozenTaskAuditQueue = [...blocking];
+    }
+    if (auditRes.ok) {
+      state.lastAuditedTreeOid = effectiveCandidateTreeOid;
+    }
+  }
+
+  if (auditDecision.kind === 'defer-audit') {
+    for (const f of auditDecision.blockingFindings) {
+      const obId = `audit-debt:${unit.id}:task:${task.id}:${f.id}`;
+      if (!ctx.obligationLedger.get(obId)) {
+        const seeded = ctx.obligationLedger.seed([
+          {
+            id: obId,
+            kind: 'audit-debt',
+            subject: `[${f.category}] ${f.filePath ?? unit.targetPath}: ${f.message}`,
+            ownerTaskId: task.id,
+            unitId: unit.id,
+          },
+        ]);
+        for (const rec of seeded) ctx.ledger.upsertObligation(generation, rec);
+      }
+    }
+    ctx.logger.warn(
+      `Task "${task.id}" deterministic gates passed; deferring ${auditDecision.blockingFindings.length} contested task-audit finding(s) to unit "${unit.id}" Unit Gate as tracked audit-debt after ${state.taskAuditFailures} audit sweep(s)`,
+    );
+    return { kind: 'accept', audited: true, taskAuditPassedCleanly: false, skipTempWiringRestore: false };
+  }
+
+  ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts} failed task-audit: ${pack.summary}`);
+  await bestEffortObservability(
+    `pin attempt tree for task ${task.id}`,
+    () => ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid),
+    ctx.logger,
+  );
+  ctx.ledger.recordAttempt(generation, {
+    attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
+    taskId: task.id,
+    baseCommit: state.checkpointTreeOid,
+    authoredTree: effectiveCandidateTreeOid,
+    status: 'failed',
+    diagnostic: {
+      reason: `${pack.summary}${apiEvoNote}`,
+      summary: pack.summary,
+      ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
+      ownedPaths: task.ownedPaths,
+      findings: pack.findings,
+      ...(state.frozenTaskAuditQueue ? { frozenTaskAuditQueue: state.frozenTaskAuditQueue } : {}),
+    },
+  });
+  state.lastValidAttemptTreeOid = effectiveCandidateTreeOid;
+  state.priorAttemptFiles.splice(0, state.priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
+  state.diagnosticPack = {
+    attempt,
+    reason: `${pack.summary}${apiEvoNote}`,
+    commandOutput: pack.commandOutput ?? pack.summary,
+    findings: pack.findings,
+    ...(apiEvoChangelogDiff ? { failedDiff: apiEvoChangelogDiff } : {}),
+  };
+  return { kind: 'retry', skipTempWiringRestore: rebasedOnAuditorRequest };
+}
