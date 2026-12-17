@@ -461,9 +461,7 @@ async function runStage5AuditConvergenceLoop(
       options.resetInvalidatedShardsFromTree,
       activeTree,
     );
-    const finalChangedFiles = new Set(
-      finalDiffs.map((d) => d.path.replaceAll('\\', '/').replace(/^\.\//, '')),
-    );
+    const finalChangedFiles = new Set(finalDiffs.map((d) => d.path));
     for (const shard of auditState.shards) {
       const st = auditState.shardStates.get(shard.id);
       if (!st) continue;
