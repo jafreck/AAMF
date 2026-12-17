@@ -84,7 +84,7 @@ export {
 } from './context-slicer.js';
 
 export {
-  PriorityWorkerPool,
+  createStage3WorkerPool,
   classifyUnitExecutionMode,
   compareWorkPriority,
   computeEffectiveParallelWidth,
@@ -99,6 +99,7 @@ export {
   type IntraUnitTaskPriority,
   type ParallelWidthReport,
   type PriorityWorkerLease,
+  type Stage3WorkerPool,
   type Stage3SchedulePriorities,
   type Stage3UnitScheduleInfo,
   type UnitDagCriticalPathReport,

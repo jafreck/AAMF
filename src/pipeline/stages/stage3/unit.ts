@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ensureDir } from '../../../util/fs.js';
 import {
-  type PriorityWorkerPool, buildScipSharedTypeInventory, normalizeSourcePath, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
+  type Stage3WorkerPool, buildScipSharedTypeInventory, normalizeSourcePath, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
 import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type TaskSpec, type UnitCertificate, type UnitAuditWip, type UnitWipState, type UnitWipWiringEntry, } from '../../../spec/index.js';
@@ -428,7 +428,7 @@ interface UnitExecutionInput {
   readonly safeCuts: string[];
   readonly cutCounter: { value: number };
   readonly workspacePackageNames: readonly string[];
-  readonly workerPool: PriorityWorkerPool;
+  readonly workerPool: Stage3WorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
   readonly loadedWip?: LoadedUnitWip;
 }

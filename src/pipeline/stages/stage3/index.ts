@@ -20,7 +20,7 @@
  */
 
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
-import { PriorityWorkerPool, computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, runUnitDagStage3, type UnitExecutionMode, } from '../../../analysis/index.js';
+import { createStage3WorkerPool, computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, runUnitDagStage3, type UnitExecutionMode, } from '../../../analysis/index.js';
 import { type FrozenPlan, type UnitCertificate } from '../../../spec/index.js';
 import { SandboxService } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
@@ -207,7 +207,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     ctx.spec.pipeline.wideUnit,
     unitModeOverrides.size > 0 ? unitModeOverrides : undefined,
   );
-  const workerPool = new PriorityWorkerPool(ctx.spec.agents.concurrency);
+  const workerPool = createStage3WorkerPool(ctx.spec.agents.concurrency);
 
   // Decouple ready-unit admission from worker capacity for multi-worker runs (`concurrency > 1`):
   // Stage 3 concurrency is globally bounded by `workerPool` and worktrees are acquired lazily upon

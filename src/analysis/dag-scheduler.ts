@@ -9,7 +9,11 @@
  */
 
 import { posix } from 'node:path';
-import { FlowCycleError } from '@cadre-dev/framework/flow';
+import {
+  FlowExecutionError, FlowRunner, PriorityWorkerPool as CadrePriorityWorkerPool, defineFlow, planDag, step,
+  type DagPlan,
+  type PriorityWorkerLease as CadrePriorityWorkerLease,
+} from '@cadre-dev/framework/flow';
 import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../spec/index.js';
 
 export interface ParallelWidthReport {
@@ -191,109 +195,28 @@ export function compareWorkPriority(a: WorkPriorityKey, b: WorkPriorityKey): num
   );
 }
 
-/**
- * Reverse-topological critical-path DP over a unit's intra-unit task DAG.
- */
-export function computeIntraUnitTaskPriorities(
-  unitTasks: readonly TaskSpec[],
-): Map<string, IntraUnitTaskPriority> {
-  const result = new Map<string, IntraUnitTaskPriority>();
-  if (unitTasks.length === 0) return result;
-
-  const byId = new Map(unitTasks.map((t) => [t.id, t]));
-  const deps = new Map<string, readonly string[]>();
-  const succs = new Map<string, string[]>(unitTasks.map((t) => [t.id, []]));
-
-  for (const t of unitTasks) {
-    const intraDeps = [...new Set(t.dependsOn)].filter((d) => byId.has(d)).sort(cmp);
-    deps.set(t.id, intraDeps);
-    for (const d of intraDeps) {
-      succs.get(d)!.push(t.id);
-    }
-  }
-
-  const topo = topologicalOrderOrThrow(unitTasks.map((t) => t.id), deps, 'Intra-unit task DAG');
-  const descendantsByTask = new Map<string, Set<string>>();
-
-  for (let i = topo.length - 1; i >= 0; i--) {
-    const id = topo[i]!;
-    const selfWeight = computeTaskDurationWeight(byId.get(id)!);
-    let maxSuccTail = 0;
-    let maxSuccSteps = 0;
-    const descendants = new Set<string>();
-
-    for (const succId of succs.get(id) ?? []) {
-      const sp = result.get(succId)!;
-      if (sp.intraCriticalPathTail > maxSuccTail) maxSuccTail = sp.intraCriticalPathTail;
-      if (sp.intraSerialSteps > maxSuccSteps) maxSuccSteps = sp.intraSerialSteps;
-      descendants.add(succId);
-      for (const d of descendantsByTask.get(succId) ?? []) {
-        descendants.add(d);
-      }
-    }
-
-    descendantsByTask.set(id, descendants);
-    result.set(id, {
-      taskId: id,
-      selfWeight,
-      intraCriticalPathTail: selfWeight + maxSuccTail,
-      intraSerialSteps: 1 + maxSuccSteps,
-      intraDownstreamCount: descendants.size,
-    });
-  }
-
-  return result;
+function planUnitTasks(unitTasks: readonly TaskSpec[]): DagPlan {
+  const ids = new Set(unitTasks.map((task) => task.id));
+  return planDag({
+    label: 'Intra-unit task DAG',
+    nodes: unitTasks.map((task) => ({
+      id: task.id,
+      dependsOn: task.dependsOn.filter((id) => ids.has(id)),
+      weight: computeTaskDurationWeight(task),
+    })),
+  });
 }
 
-function orderUnitTasksWithPriorities(
-  unitTasks: readonly TaskSpec[],
-  intra: ReadonlyMap<string, IntraUnitTaskPriority>,
-): TaskSpec[] {
-  if (unitTasks.length <= 1) return [...unitTasks];
+function toIntraUnitPriorities(plan: DagPlan): Map<string, IntraUnitTaskPriority> {
+  return new Map([...plan.nodes].map(([id, node]) => [id, {
+    taskId: id, selfWeight: node.weight, intraCriticalPathTail: node.criticalPathTail,
+    intraSerialSteps: node.remainingSerialSteps, intraDownstreamCount: node.downstreamCount,
+  }]));
+}
 
-  const byId = new Map(unitTasks.map((t) => [t.id, t]));
-  const inDegree = new Map<string, number>(unitTasks.map((t) => [t.id, 0]));
-  const succs = new Map<string, string[]>(unitTasks.map((t) => [t.id, []]));
-
-  for (const t of unitTasks) {
-    const intraDeps = [...new Set(t.dependsOn)].filter((d) => byId.has(d));
-    inDegree.set(t.id, intraDeps.length);
-    for (const d of intraDeps) {
-      succs.get(d)!.push(t.id);
-    }
-  }
-
-  const cmpTaskId = (aId: string, bId: string): number => {
-    const a = intra.get(aId)!;
-    const b = intra.get(bId)!;
-    return (
-      (b.intraCriticalPathTail - a.intraCriticalPathTail)
-      || (b.intraSerialSteps - a.intraSerialSteps)
-      || (b.intraDownstreamCount - a.intraDownstreamCount)
-      || (b.selfWeight - a.selfWeight)
-      || cmp(aId, bId)
-    );
-  };
-
-  const ready = unitTasks
-    .filter((t) => (inDegree.get(t.id) ?? 0) === 0)
-    .map((t) => t.id)
-    .sort(cmpTaskId);
-
-  const ordered: TaskSpec[] = [];
-  while (ready.length > 0) {
-    const cur = ready.shift()!;
-    ordered.push(byId.get(cur)!);
-    for (const next of succs.get(cur) ?? []) {
-      const deg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, deg);
-      if (deg === 0) {
-        ready.push(next);
-        ready.sort(cmpTaskId);
-      }
-    }
-  }
-  return ordered;
+/** Reverse-topological critical-path priorities over a unit's intra-unit task DAG. */
+export function computeIntraUnitTaskPriorities(unitTasks: readonly TaskSpec[]): Map<string, IntraUnitTaskPriority> {
+  return toIntraUnitPriorities(planUnitTasks(unitTasks));
 }
 
 /**
@@ -303,7 +226,8 @@ function orderUnitTasksWithPriorities(
  */
 export function orderUnitTasksByCriticalPath(unitTasks: readonly TaskSpec[]): TaskSpec[] {
   if (unitTasks.length <= 1) return [...unitTasks];
-  return orderUnitTasksWithPriorities(unitTasks, computeIntraUnitTaskPriorities(unitTasks));
+  const byId = new Map(unitTasks.map((task) => [task.id, task]));
+  return planUnitTasks(unitTasks).readyOrder.map((id) => byId.get(id)!);
 }
 
 /** Kahn's topological sort with upfront cycle & unknown-dependency validation. */
@@ -312,38 +236,7 @@ export function topologicalOrderOrThrow(
   depsByNode: ReadonlyMap<string, readonly string[]>,
   label: string,
 ): string[] {
-  const inDegree = new Map<string, number>(nodeIds.map((id) => [id, 0]));
-  const dependents = new Map<string, string[]>(nodeIds.map((id) => [id, []]));
-  const nodeSet = new Set(nodeIds);
-
-  for (const id of nodeIds) {
-    for (const dep of depsByNode.get(id) ?? []) {
-      if (!nodeSet.has(dep)) throw new Error(`${label}: node "${id}" depends on unknown node "${dep}"`);
-      inDegree.set(id, (inDegree.get(id) ?? 0) + 1);
-      dependents.get(dep)!.push(id);
-    }
-  }
-
-  const ready = nodeIds.filter((id) => inDegree.get(id) === 0).sort(cmp);
-  const order: string[] = [];
-  while (ready.length > 0) {
-    const cur = ready.shift()!;
-    order.push(cur);
-    for (const next of dependents.get(cur) ?? []) {
-      const deg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, deg);
-      if (deg === 0) {
-        ready.push(next);
-        ready.sort(cmp);
-      }
-    }
-  }
-
-  if (order.length !== nodeIds.length) {
-    const cycleNodes = nodeIds.filter((id) => (inDegree.get(id) ?? 0) > 0).sort(cmp);
-    throw new FlowCycleError(`${label} contains a dependency cycle involving: ${cycleNodes.join(', ')}`);
-  }
-  return order;
+  return [...planDag({ label, nodes: nodeIds.map((id) => ({ id, dependsOn: depsByNode.get(id) })) }).topologicalOrder];
 }
 
 /**
@@ -356,43 +249,14 @@ export function topologicalOrderOrThrow(
  *   (fully serial chain, `criticalPathLength === totalTasks`).
  */
 export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): ParallelWidthReport {
-  const totalTasks = tasks.length;
-  if (totalTasks === 0) {
-    return {
-      totalTasks: 0,
-      maxConcurrentTasks: 0,
-      criticalPathLength: 0,
-      effectiveParallelWidth: 0,
-      serializationRatio: 0,
-    };
-  }
-
-  const depsByTask = new Map<string, readonly string[]>();
-  for (const task of tasks) {
-    depsByTask.set(task.id, [...new Set(task.dependsOn)].sort(cmp));
-  }
-
-  const topo = topologicalOrderOrThrow(tasks.map((t) => t.id), depsByTask, 'Task DAG');
-  const levelByTask = new Map<string, number>();
-  const countByLevel = new Map<number, number>();
-  let maxLevel = 0;
-
-  for (const id of topo) {
-    let level = 0;
-    for (const dep of depsByTask.get(id) ?? []) level = Math.max(level, (levelByTask.get(dep) ?? 0) + 1);
-    levelByTask.set(id, level);
-    countByLevel.set(level, (countByLevel.get(level) ?? 0) + 1);
-    if (level > maxLevel) maxLevel = level;
-  }
-
-  const criticalPathLength = maxLevel + 1;
-  const maxConcurrentTasks = Math.max(...countByLevel.values());
-  const rawWidth = totalTasks / criticalPathLength;
-  const effectiveParallelWidth = Math.round(rawWidth * 1000) / 1000;
-  const rawSer = totalTasks <= 1 ? 0 : (criticalPathLength - 1) / (totalTasks - 1);
-  const serializationRatio = Math.min(1, Math.max(0, Math.round(rawSer * 1000) / 1000));
-
-  return { totalTasks, maxConcurrentTasks, criticalPathLength, effectiveParallelWidth, serializationRatio };
+  const plan = planDag({ label: 'Task DAG', nodes: tasks.map((task) => ({ id: task.id, dependsOn: task.dependsOn })) });
+  return {
+    totalTasks: tasks.length,
+    maxConcurrentTasks: plan.maxConcurrentNodes,
+    criticalPathLength: plan.criticalPathLength,
+    effectiveParallelWidth: plan.effectiveParallelWidth,
+    serializationRatio: plan.serializationRatio,
+  };
 }
 
 /**
@@ -526,22 +390,10 @@ export function estimateUnitDagCriticalPath(
   const unitDeps = new Map<string, readonly string[]>(
     plan.units.map((u) => [u.id, [...new Set(u.dependsOn)].sort(cmp)]),
   );
-  const topo = topologicalOrderOrThrow(unitIds, unitDeps, 'Unit DAG');
-
   const tasksByUnit = new Map<string, TaskSpec[]>(unitIds.map((id) => [id, []]));
   for (const task of plan.tasks) {
     const list = tasksByUnit.get(task.unitId);
     if (list) list.push(task);
-  }
-
-  const unitChildren = new Map<string, string[]>(unitIds.map((id) => [id, []]));
-  for (const id of topo) {
-    for (const dep of unitDeps.get(id) ?? []) {
-      unitChildren.get(dep)!.push(id);
-    }
-  }
-  for (const children of unitChildren.values()) {
-    children.sort(cmp);
   }
 
   interface UnitMetrics {
@@ -586,138 +438,13 @@ export function estimateUnitDagCriticalPath(
     totalTasks += unitTasks.length;
   }
 
-  // Forward topological DP: longest path ending at u (inclusive of cost(u))
-  const dIn = new Map<string, number>();
-  let totalEstimatedCost = 0;
-  for (const id of topo) {
-    const cost = metricsByUnit.get(id)!.estimatedCost;
-    let bestPred = 0;
-    for (const dep of unitDeps.get(id) ?? []) {
-      const cand = dIn.get(dep) ?? 0;
-      if (cand > bestPred) bestPred = cand;
-    }
-    const val = cost + bestPred;
-    dIn.set(id, val);
-    if (val > totalEstimatedCost) totalEstimatedCost = val;
-  }
-
-  // Backward topological DP: longest path starting at u (inclusive of cost(u))
-  const dOut = new Map<string, number>();
-  for (let i = topo.length - 1; i >= 0; i--) {
-    const id = topo[i]!;
-    const cost = metricsByUnit.get(id)!.estimatedCost;
-    let bestSucc = 0;
-    for (const child of unitChildren.get(id) ?? []) {
-      const cand = dOut.get(child) ?? 0;
-      if (cand > bestSucc) bestSucc = cand;
-    }
-    dOut.set(id, cost + bestSucc);
-  }
-
-  // Critical-path DAG: tight nodes and tight edges
-  const tightNodes = new Set<string>();
-  for (const id of topo) {
-    const cost = metricsByUnit.get(id)!.estimatedCost;
-    if ((dIn.get(id) ?? 0) + (dOut.get(id) ?? 0) - cost === totalEstimatedCost) {
-      tightNodes.add(id);
-    }
-  }
-
-  const tightPreds = new Map<string, string[]>(topo.map((id) => [id, []]));
-  const tightSuccs = new Map<string, string[]>(topo.map((id) => [id, []]));
-  for (const id of topo) {
-    if (!tightNodes.has(id)) continue;
-    for (const dep of unitDeps.get(id) ?? []) {
-      if (!tightNodes.has(dep)) continue;
-      if ((dIn.get(dep) ?? 0) + (dOut.get(id) ?? 0) === totalEstimatedCost) {
-        tightPreds.get(id)!.push(dep);
-        tightSuccs.get(dep)!.push(id);
-      }
-    }
-  }
-
-  // Exact BigInt path counting over the critical-path DAG (roots = DAG in-degree 0, leaves = DAG out-degree 0)
-  const waysFromSource = new Map<string, bigint>();
-  for (const id of topo) {
-    if (!tightNodes.has(id)) {
-      waysFromSource.set(id, 0n);
-      continue;
-    }
-    const deps = unitDeps.get(id) ?? [];
-    if (deps.length === 0) {
-      waysFromSource.set(id, 1n);
-    } else {
-      let sum = 0n;
-      for (const p of tightPreds.get(id) ?? []) {
-        sum += waysFromSource.get(p) ?? 0n;
-      }
-      waysFromSource.set(id, sum);
-    }
-  }
-
-  const waysToSink = new Map<string, bigint>();
-  for (let i = topo.length - 1; i >= 0; i--) {
-    const id = topo[i]!;
-    if (!tightNodes.has(id)) {
-      waysToSink.set(id, 0n);
-      continue;
-    }
-    const children = unitChildren.get(id) ?? [];
-    if (children.length === 0) {
-      waysToSink.set(id, 1n);
-    } else {
-      let sum = 0n;
-      for (const c of tightSuccs.get(id) ?? []) {
-        sum += waysToSink.get(c) ?? 0n;
-      }
-      waysToSink.set(id, sum);
-    }
-  }
-
-  let totalCriticalPathWays = 0n;
-  const tightRoots: string[] = [];
-  for (const id of topo) {
-    if ((unitDeps.get(id)?.length ?? 0) === 0 && tightNodes.has(id)) {
-      tightRoots.push(id);
-      totalCriticalPathWays += waysToSink.get(id) ?? 0n;
-    }
-  }
-  tightRoots.sort(cmp);
-
-  const onAllSet = new Set<string>();
-  if (totalCriticalPathWays > 0n) {
-    for (const id of tightNodes) {
-      const through = (waysFromSource.get(id) ?? 0n) * (waysToSink.get(id) ?? 0n);
-      if (through === totalCriticalPathWays) {
-        onAllSet.add(id);
-      }
-    }
-  }
-
-  // Deterministic capped enumeration of tied longest paths for diagnostics/inspection
-  const criticalPaths: string[][] = [];
-  const stack: string[] = [];
-  const dfsEnum = (nodeId: string): void => {
-    if (criticalPaths.length >= MAX_ENUMERATED_CRITICAL_PATHS) return;
-    stack.push(nodeId);
-    const children = unitChildren.get(nodeId) ?? [];
-    if (children.length === 0) {
-      criticalPaths.push([...stack]);
-    } else {
-      const nexts = [...(tightSuccs.get(nodeId) ?? [])].sort(cmp);
-      for (const nxt of nexts) {
-        dfsEnum(nxt);
-        if (criticalPaths.length >= MAX_ENUMERATED_CRITICAL_PATHS) break;
-      }
-    }
-    stack.pop();
-  };
-  for (const root of tightRoots) {
-    dfsEnum(root);
-    if (criticalPaths.length >= MAX_ENUMERATED_CRITICAL_PATHS) break;
-  }
-
-  const units: UnitDagCriticalPathUnitEstimate[] = topo
+  const dag = planDag({
+    label: 'Unit DAG',
+    nodes: unitIds.map((id) => ({ id, dependsOn: unitDeps.get(id), weight: metricsByUnit.get(id)!.estimatedCost })),
+    maxCriticalPaths: MAX_ENUMERATED_CRITICAL_PATHS,
+  });
+  const totalEstimatedCost = dag.criticalPathWeight;
+  const units: UnitDagCriticalPathUnitEstimate[] = dag.topologicalOrder
     .map((id) => {
       const m = metricsByUnit.get(id)!;
       return {
@@ -728,7 +455,7 @@ export function estimateUnitDagCriticalPath(
         taskCount: m.taskCount,
         intraUnitCriticalPathLength: m.intraUnitCriticalPathLength,
         maxParallelWidth: m.maxParallelWidth,
-        onAllCriticalPaths: onAllSet.has(id),
+        onAllCriticalPaths: dag.nodes.get(id)!.onAllCriticalPaths,
         cpShare: totalEstimatedCost > 0 ? m.estimatedCost / totalEstimatedCost : 0,
         lineShare: totalEstimatedLines > 0 ? m.estimatedLines / totalEstimatedLines : 0,
       };
@@ -739,8 +466,8 @@ export function estimateUnitDagCriticalPath(
     totalEstimatedCost,
     totalEstimatedLines,
     totalTasks,
-    unitsOnAllCriticalPaths: [...onAllSet].sort(cmp),
-    criticalPaths,
+    unitsOnAllCriticalPaths: dag.nodesOnAllCriticalPaths,
+    criticalPaths: dag.criticalPaths,
     units,
   };
 }
@@ -760,18 +487,9 @@ export function computeStage3SchedulePriorities(
   const unitDeps = new Map<string, readonly string[]>(
     plan.units.map((u) => [u.id, [...new Set(u.dependsOn)].sort(cmp)]),
   );
-  const unitTopo = topologicalOrderOrThrow(unitIds, unitDeps, 'Unit DAG');
-
   const tasksByUnit = new Map<string, TaskSpec[]>(unitIds.map((id) => [id, []]));
   for (const task of plan.tasks) {
     tasksByUnit.get(task.unitId)?.push(task);
-  }
-
-  const unitChildren = new Map<string, string[]>(unitIds.map((id) => [id, []]));
-  for (const id of unitTopo) {
-    for (const dep of unitDeps.get(id) ?? []) {
-      unitChildren.get(dep)!.push(id);
-    }
   }
 
   interface InternalUnitSchedule {
@@ -801,8 +519,10 @@ export function computeStage3SchedulePriorities(
   const internalByUnit = new Map<string, InternalUnitSchedule>();
   for (const unit of plan.units) {
     const rawTasks = tasksByUnit.get(unit.id) ?? [];
-    const intraTaskPriorities = computeIntraUnitTaskPriorities(rawTasks);
-    const orderedTasks = orderUnitTasksWithPriorities(rawTasks, intraTaskPriorities);
+    const intraPlan = planUnitTasks(rawTasks);
+    const intraTaskPriorities = toIntraUnitPriorities(intraPlan);
+    const byTask = new Map(rawTasks.map((task) => [task.id, task]));
+    const orderedTasks = intraPlan.readyOrder.map((id) => byTask.get(id)!);
     const rawModeDecision = classifyUnitExecutionMode(orderedTasks, wideUnitThresholds);
     const overrideMode = unitModeOverrides?.get(unit.id);
     const effectiveMode: UnitExecutionMode = overrideMode ?? rawModeDecision.mode;
@@ -871,46 +591,34 @@ export function computeStage3SchedulePriorities(
     });
   }
 
-  const downstreamUnitsByUnit = new Map<string, Set<string>>();
+  const unitDag = planDag({
+    label: 'Unit DAG',
+    nodes: plan.units.map((unit) => ({
+      id: unit.id, dependsOn: unitDeps.get(unit.id),
+      weight: internalByUnit.get(unit.id)!.unitSerializedCost,
+      steps: internalByUnit.get(unit.id)!.unitSerialSteps,
+    })),
+  });
   const unitsById = new Map<string, Stage3UnitScheduleInfo>();
 
-  for (let i = unitTopo.length - 1; i >= 0; i--) {
-    const id = unitTopo[i]!;
+  for (const id of unitDag.topologicalOrder) {
     const u = internalByUnit.get(id)!;
-    const reach = new Set<string>();
-    let downstreamUnitTail = 0;
-    let downstreamUnitSerialSteps = 0;
-
-    for (const childId of unitChildren.get(id) ?? []) {
-      const child = internalByUnit.get(childId)!;
-      reach.add(childId);
-      for (const desc of downstreamUnitsByUnit.get(childId) ?? []) {
-        reach.add(desc);
-      }
-      if (child.unitCriticalPathTail > downstreamUnitTail) {
-        downstreamUnitTail = child.unitCriticalPathTail;
-      }
-      if (child.unitSerialStepsTail > downstreamUnitSerialSteps) {
-        downstreamUnitSerialSteps = child.unitSerialStepsTail;
-      }
-    }
-
-    downstreamUnitsByUnit.set(id, reach);
+    const metrics = unitDag.nodes.get(id)!;
     let downstreamTransitiveTasks = 0;
     let downstreamTransitiveLines = 0;
-    for (const descId of reach) {
+    for (const descId of metrics.downstreamIds) {
       const desc = internalByUnit.get(descId)!;
       downstreamTransitiveTasks += desc.orderedTasks.length;
       downstreamTransitiveLines += desc.modeDecision.totalEstimatedLines;
     }
 
-    u.downstreamUnitTail = downstreamUnitTail;
-    u.downstreamUnitSerialSteps = downstreamUnitSerialSteps;
+    u.downstreamUnitTail = metrics.criticalPathTail - u.unitSerializedCost;
+    u.downstreamUnitSerialSteps = metrics.remainingSerialSteps - u.unitSerialSteps;
     u.downstreamTransitiveTasks = downstreamTransitiveTasks;
     u.downstreamTransitiveLines = downstreamTransitiveLines;
-    u.downstreamUnitCount = reach.size;
-    u.unitCriticalPathTail = u.unitSerializedCost + downstreamUnitTail;
-    u.unitSerialStepsTail = u.unitSerialSteps + downstreamUnitSerialSteps;
+    u.downstreamUnitCount = metrics.downstreamCount;
+    u.unitCriticalPathTail = metrics.criticalPathTail;
+    u.unitSerialStepsTail = metrics.remainingSerialSteps;
 
     unitsById.set(id, {
       unitId: id,
@@ -1063,356 +771,73 @@ export function computeUnitPriorities(
   return [...computeStage3SchedulePriorities(plan, wideUnitThresholds).unitPriorities];
 }
 
-function createPriorityPoolAbortError(signal?: AbortSignal): Error {
-  if (signal?.reason instanceof Error) {
-    return signal.reason;
-  }
-  const err = new Error('PriorityWorkerPool work item aborted');
-  err.name = 'AbortError';
-  return err;
-}
+export type Stage3WorkerPool = CadrePriorityWorkerPool<WorkPriorityKey>;
+export type PriorityWorkerLease = CadrePriorityWorkerLease<WorkPriorityKey>;
 
-interface PriorityWaiter {
-  readonly priority: WorkPriorityKey;
-  readonly grant: () => void;
-  readonly abort: () => void;
-  readonly signal?: AbortSignal;
-  readonly onAbort?: () => void;
-}
-
-export interface PriorityWorkerLease {
-  /**
-   * Transition an already-held slot to `nextPriority` with zero microtask gap
-   * when no strictly higher-priority non-aborted waiter is queued. If a
-   * strictly higher-priority waiter is waiting, awaits `onBeforeWait`, releases
-   * the slot to the highest-priority waiter, and re-enqueues at `nextPriority`.
-   */
-  yieldTo(
-    nextPriority: WorkPriorityKey,
-    signal?: AbortSignal,
-    onBeforeWait?: () => Promise<void> | void,
-  ): Promise<void>;
-  /** Idempotently release the held worker slot. */
-  release(): void;
+export function createStage3WorkerPool(capacity: number): Stage3WorkerPool {
+  return new CadrePriorityWorkerPool<WorkPriorityKey>({ capacity, compare: compareWorkPriority });
 }
 
 /**
- * Global priority-ordered work-slot scheduler replacing FIFO `p-limit`.
- *
- * Bounds concurrent Stage 3 work items to `capacity` while always admitting
- * the highest-priority queued item according to `compareWorkPriority`.
- * Aborted waiters are removed immediately without acquiring a slot.
- */
-export class PriorityWorkerPool {
-  private readonly capacity: number;
-  private active = 0;
-  private readonly queue: PriorityWaiter[] = [];
-
-  constructor(capacity: number) {
-    const normalized = Number.isFinite(capacity) ? Math.floor(capacity) : 1;
-    this.capacity = Math.max(1, normalized);
-  }
-
-  get activeCount(): number {
-    return this.active;
-  }
-
-  get capacityCount(): number {
-    return this.capacity;
-  }
-
-  get pendingCount(): number {
-    return this.queue.length;
-  }
-
-  async acquire(
-    priority: WorkPriorityKey,
-    signal?: AbortSignal,
-    onBeforeWait?: () => Promise<void> | void,
-  ): Promise<PriorityWorkerLease> {
-    if (signal?.aborted) {
-      throw createPriorityPoolAbortError(signal);
-    }
-    if (this.active >= this.capacity && onBeforeWait) {
-      await onBeforeWait();
-      if (signal?.aborted) {
-        throw createPriorityPoolAbortError(signal);
-      }
-    }
-    await this.waitForSlot(priority, signal);
-    if (signal?.aborted) {
-      this.releaseSlot();
-      throw createPriorityPoolAbortError(signal);
-    }
-
-    let released = false;
-    let held = true;
-    let yielding = false;
-
-    const release = (): void => {
-      released = true;
-      if (!held) return;
-      held = false;
-      this.releaseSlot();
-    };
-
-    const yieldTo = async (
-      nextPriority: WorkPriorityKey,
-      yieldSignal?: AbortSignal,
-      yieldOnBeforeWait?: () => Promise<void> | void,
-    ): Promise<void> => {
-      if (released) {
-        throw new Error('PriorityWorkerLease has already been released');
-      }
-      if (!held || yielding) {
-        throw new Error('PriorityWorkerLease cannot yield while already yielding or not holding a slot');
-      }
-      if (yieldSignal?.aborted) {
-        release();
-        throw createPriorityPoolAbortError(yieldSignal);
-      }
-
-      const topWaiter = this.peekBestWaiter();
-      if (!topWaiter || compareWorkPriority(nextPriority, topWaiter.priority) <= 0) {
-        return;
-      }
-
-      yielding = true;
-      try {
-        if (yieldOnBeforeWait) {
-          try {
-            await yieldOnBeforeWait();
-          } catch (err) {
-            release();
-            throw err;
-          }
-        }
-        if (released) {
-          throw new Error('PriorityWorkerLease has already been released');
-        }
-        if (yieldSignal?.aborted) {
-          release();
-          throw createPriorityPoolAbortError(yieldSignal);
-        }
-
-        const topAfter = this.peekBestWaiter();
-        if (!topAfter || compareWorkPriority(nextPriority, topAfter.priority) <= 0) {
-          return;
-        }
-
-        held = false;
-        this.releaseSlot();
-        await this.waitForSlot(nextPriority, yieldSignal);
-        if (released) {
-          this.releaseSlot();
-          throw new Error('PriorityWorkerLease has already been released');
-        }
-        if (yieldSignal?.aborted) {
-          released = true;
-          this.releaseSlot();
-          throw createPriorityPoolAbortError(yieldSignal);
-        }
-        held = true;
-      } finally {
-        yielding = false;
-      }
-    };
-
-    return { yieldTo, release };
-  }
-
-  async run<T>(
-    priority: WorkPriorityKey,
-    fn: () => Promise<T>,
-    signal?: AbortSignal,
-  ): Promise<T> {
-    const lease = await this.acquire(priority, signal);
-    try {
-      if (signal?.aborted) {
-        throw createPriorityPoolAbortError(signal);
-      }
-      return await fn();
-    } finally {
-      lease.release();
-    }
-  }
-
-  private async waitForSlot(
-    priority: WorkPriorityKey,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    if (signal?.aborted) {
-      throw createPriorityPoolAbortError(signal);
-    }
-
-    if (this.active >= this.capacity) {
-      await new Promise<void>((resolve, reject) => {
-        const waiter: PriorityWaiter = {
-          priority,
-          grant: () => {
-            if (signal && waiter.onAbort) {
-              signal.removeEventListener('abort', waiter.onAbort);
-            }
-            resolve();
-          },
-          abort: () => {
-            reject(createPriorityPoolAbortError(signal));
-          },
-          ...(signal ? { signal } : {}),
-          ...(signal
-            ? {
-                onAbort: () => {
-                  const idx = this.queue.indexOf(waiter);
-                  if (idx >= 0) {
-                    this.queue.splice(idx, 1);
-                  }
-                  waiter.abort();
-                },
-              }
-            : {}),
-        };
-        this.queue.push(waiter);
-        if (signal && waiter.onAbort) {
-          signal.addEventListener('abort', waiter.onAbort, { once: true });
-        }
-      });
-      if (signal?.aborted) {
-        this.releaseSlot();
-        throw createPriorityPoolAbortError(signal);
-      }
-    } else {
-      this.active += 1;
-    }
-  }
-
-  private peekBestWaiter(): PriorityWaiter | undefined {
-    let best: PriorityWaiter | undefined;
-    for (let i = this.queue.length - 1; i >= 0; i--) {
-      const w = this.queue[i]!;
-      if (w.signal?.aborted) {
-        this.queue.splice(i, 1);
-        if (w.onAbort) w.signal.removeEventListener('abort', w.onAbort);
-        w.abort();
-        continue;
-      }
-      if (!best || compareWorkPriority(w.priority, best.priority) < 0) {
-        best = w;
-      }
-    }
-    return best;
-  }
-
-  private releaseSlot(): void {
-    while (this.queue.length > 0) {
-      let bestIdx = 0;
-      for (let i = 1; i < this.queue.length; i++) {
-        if (compareWorkPriority(this.queue[i]!.priority, this.queue[bestIdx]!.priority) < 0) {
-          bestIdx = i;
-        }
-      }
-      const [next] = this.queue.splice(bestIdx, 1);
-      if (!next) break;
-      if (next.signal?.aborted) {
-        if (next.onAbort) next.signal.removeEventListener('abort', next.onAbort);
-        next.abort();
-        continue;
-      }
-      next.grant();
-      return;
-    }
-    this.active -= 1;
-  }
-}
-
-/**
- * Execute compilation units strictly bottom-up in priority-inversion-free
- * critical-path order up to `options.concurrency`.
- *
- * A unit becomes ready ONLY when every prerequisite in `unit.dependsOn` has
- * completed (certified or provisional), eliminating cross-unit speculation and
- * hub starvation.
+ * Adapt frozen migration units to Cadre's ready-DAG. AAMF owns weighted unit
+ * ordering and resume eligibility; Cadre owns admission and dependency completion.
  */
 export async function runUnitDagStage3<TUnitOut>(
   plan: FrozenPlan,
   runUnit: (unit: CompilationUnitSpec, priority: UnitPriorityInfo) => Promise<TUnitOut>,
   options: UnitDagSchedulerOptions,
 ): Promise<Map<string, TUnitOut>> {
-  const priorities =
-    options.schedulePriorities?.unitPriorities
+  const priorities = options.schedulePriorities?.unitPriorities
     ?? computeUnitPriorities(plan, options.wideUnitThresholds);
   const priorityById = new Map(priorities.map((p) => [p.unitId, p]));
-  const priorityRank = new Map(priorities.map((p, idx) => [p.unitId, idx]));
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-
-  const remainingDeps = new Map<string, Set<string>>();
-  const dependents = new Map<string, string[]>(plan.units.map((u) => [u.id, []]));
   const preCompleted = options.preCompletedUnitIds ?? new Set<string>();
-
-  for (const unit of plan.units) {
-    const pending = new Set<string>();
-    for (const dep of unit.dependsOn) {
-      if (!unitById.has(dep)) continue;
-      dependents.get(dep)!.push(unit.id);
-      if (!preCompleted.has(dep)) pending.add(dep);
-    }
-    remainingDeps.set(unit.id, pending);
-  }
-
-  const readyQueue: string[] = plan.units
-    .filter((u) => !preCompleted.has(u.id) && (remainingDeps.get(u.id)?.size ?? 0) === 0)
-    .map((u) => u.id)
-    .sort((a, b) => (priorityRank.get(a) ?? 0) - (priorityRank.get(b) ?? 0));
-
+  const eligibleIds = preCompleted.size > 0
+    ? new Set(planDag({
+        label: 'Unit DAG',
+        nodes: plan.units.map((unit) => ({ id: unit.id, dependsOn: unit.dependsOn })),
+        completed: preCompleted,
+        maxCriticalPaths: 0,
+      }).readyOrder)
+    : undefined;
+  const eligible = eligibleIds ? plan.units.filter((unit) => eligibleIds.has(unit.id)) : plan.units;
+  const nodeIds = new Map(eligible.map((u, idx) => [u.id, `unit-${idx}`]));
+  const ranks = new Map(priorities.map((p, idx) => [p.unitId, idx]));
+  const nodeUnits = new Map(eligible.map((u) => [nodeIds.get(u.id)!, u]));
   const results = new Map<string, TUnitOut>();
-  const maxConcurrency = Math.max(1, options.concurrency);
-  const active = new Set<Promise<void>>();
-  let fatalError: unknown;
+  const flow = defineFlow('aamf-stage3-unit-dag', eligible.map((unit) => step({
+    id: nodeIds.get(unit.id)!,
+    dependsOn: unit.dependsOn.flatMap((dep) => {
+      const id = nodeIds.get(dep);
+      return id ? [id] : [];
+    }),
+    run: async () => {
+      const info = priorityById.get(unit.id);
+      if (!info) throw new Error(`Missing Stage 3 schedule info for unit "${unit.id}"`);
+      results.set(unit.id, await runUnit(unit, info));
+    },
+  })));
 
-  const scheduleNext = (): void => {
-    while (!fatalError && !options.signal?.aborted && active.size < maxConcurrency && readyQueue.length > 0) {
-      const nextUnitId = readyQueue.shift()!;
-      const unit = unitById.get(nextUnitId)!;
-      const info = priorityById.get(nextUnitId)!;
-
-      const promise = (async () => {
-        try {
-          const out = await runUnit(unit, info);
-          results.set(unit.id, out);
-          for (const childId of dependents.get(unit.id) ?? []) {
-            if (preCompleted.has(childId)) continue;
-            const deps = remainingDeps.get(childId);
-            if (!deps) continue;
-            deps.delete(unit.id);
-            if (deps.size === 0) {
-              readyQueue.push(childId);
-              readyQueue.sort((a, b) => (priorityRank.get(a) ?? 0) - (priorityRank.get(b) ?? 0));
-            }
-          }
-        } catch (err) {
-          if (fatalError === undefined) fatalError = err;
-        }
-      })();
-
-      active.add(promise);
-      void promise.finally(() => {
-        active.delete(promise);
-      });
+  try {
+    const outcome = await new FlowRunner().run(flow, {}, {
+      concurrentNodes: true,
+      concurrency: options.concurrency,
+      signal: options.signal,
+      readyNodeComparator: (a, b) => {
+        const aUnit = nodeUnits.get(a.id)!;
+        const bUnit = nodeUnits.get(b.id)!;
+        const aRank = ranks.get(aUnit.id) ?? Number.POSITIVE_INFINITY;
+        const bRank = ranks.get(bUnit.id) ?? Number.POSITIVE_INFINITY;
+        return aRank === bRank ? 0 : aRank < bRank ? -1 : 1;
+      },
+    });
+    if (outcome.status === 'cancelled' || options.signal?.aborted) throw new Error('Stage 3 unit scheduler aborted');
+    if (outcome.status !== 'completed') {
+      throw outcome.error?.cause instanceof Error ? outcome.error.cause : (outcome.error ?? new Error(`Stage 3 unit scheduler ended with status "${outcome.status}"`));
     }
-  };
-
-  scheduleNext();
-  while (active.size > 0) {
-    await Promise.race(active);
-    if (!fatalError && !options.signal?.aborted) {
-      scheduleNext();
-    }
-  }
-
-  if (fatalError !== undefined) {
-    throw fatalError;
-  }
-  if (options.signal?.aborted) {
-    throw new Error('Stage 3 unit scheduler aborted');
+  } catch (error) {
+    if (options.signal?.aborted) throw new Error('Stage 3 unit scheduler aborted');
+    if (error instanceof FlowExecutionError && error.cause instanceof Error) throw error.cause;
+    throw error;
   }
   return results;
 }

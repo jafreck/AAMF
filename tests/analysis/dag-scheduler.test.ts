@@ -1,8 +1,8 @@
-import { describe, it, expect } from 'vitest';
-import { FlowCycleError } from '@cadre-dev/framework/flow';
+import { describe, it, expect, vi } from 'vitest';
+import { FlowCycleError, FlowRunner, PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import type { FrozenPlan, TaskSpec } from '../../src/spec/index.js';
 import {
-  PriorityWorkerPool,
+  createStage3WorkerPool,
   classifyUnitExecutionMode,
   compareWorkPriority,
   computeEffectiveParallelWidth,
@@ -218,6 +218,60 @@ describe('analysis/dag-scheduler', () => {
         makeTask({ id: 'w3', unitId: 'u', estimatedLines: 4000 }),
       ]).mode,
     ).toBe('wide-unit');
+  });
+
+  it('delegates weighted ready admission to Cadre and skips completed units without blocking their dependents', async () => {
+    const plan = makePlan(
+      [
+        { id: 'already-done', name: 'Done', targetPath: 'crates/done', sourceFiles: [], dependsOn: [] },
+        { id: 'low', name: 'Low', targetPath: 'crates/low', sourceFiles: [], dependsOn: [] },
+        { id: 'root', name: 'Root', targetPath: 'crates/root', sourceFiles: [], dependsOn: [] },
+        { id: 'newly-ready', name: 'New', targetPath: 'crates/new', sourceFiles: [], dependsOn: ['root', 'already-done'] },
+        { id: 'sink', name: 'Sink', targetPath: 'crates/sink', sourceFiles: [], dependsOn: ['newly-ready'] },
+      ],
+      [
+        makeTask({ id: 'low', unitId: 'low', estimatedLines: 100 }),
+        makeTask({ id: 'root', unitId: 'root', estimatedLines: 100 }),
+        makeTask({ id: 'new', unitId: 'newly-ready', estimatedLines: 4000 }),
+        makeTask({ id: 'sink', unitId: 'sink', estimatedLines: 4000 }),
+      ],
+    );
+    const runner = vi.spyOn(FlowRunner.prototype, 'run');
+    try {
+      const order: string[] = [];
+      const results = await runUnitDagStage3(plan, async (unit) => {
+        order.push(unit.id);
+        return unit.id;
+      }, { concurrency: 1, preCompletedUnitIds: new Set(['already-done']) });
+      expect(order).toEqual(['root', 'newly-ready', 'sink', 'low']);
+      expect([...results.keys()]).toEqual(order);
+      expect(runner).toHaveBeenCalledOnce();
+      expect(runner.mock.calls[0]?.[2]).toMatchObject({ concurrentNodes: true, concurrency: 1 });
+      expect(runner.mock.calls[0]?.[0].nodes).toHaveLength(4);
+      expect(createStage3WorkerPool(1)).toBeInstanceOf(PriorityWorkerPool);
+    } finally {
+      runner.mockRestore();
+    }
+  });
+
+  it('preserves domain failure and cancellation behavior when Cadre stops a unit DAG', async () => {
+    const plan = makePlan(
+      [
+        { id: 'root', name: 'Root', targetPath: 'crates/root', sourceFiles: [], dependsOn: [] },
+        { id: 'child', name: 'Child', targetPath: 'crates/child', sourceFiles: [], dependsOn: ['root'] },
+      ],
+      [],
+    );
+    const failed = new Error('migration unit failed');
+    await expect(runUnitDagStage3(plan, async () => { throw failed; }, { concurrency: 1 })).rejects.toBe(failed);
+
+    const controller = new AbortController();
+    const running = runUnitDagStage3(plan, async () => {
+      controller.abort();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      return 'late';
+    }, { concurrency: 1, signal: controller.signal });
+    await expect(running).rejects.toThrow('Stage 3 unit scheduler aborted');
   });
 
   it('estimates execution-aware unit-DAG critical path for stateful vs wide-unit modes and tied longest paths', () => {
@@ -516,7 +570,7 @@ describe('analysis/dag-scheduler', () => {
   });
 
   it('PriorityWorkerPool dispatches highest-priority waiters ahead of FIFO, enforces capacity, tie-breaks deterministically, and evicts aborted waiters immediately', async () => {
-    const pool = new PriorityWorkerPool(1);
+    const pool = createStage3WorkerPool(1);
     const makeKey = (
       workId: string,
       criticalPathTail: number,
@@ -691,7 +745,7 @@ describe('analysis/dag-scheduler', () => {
     });
 
     // 1. Exception safety: throwing fn releases the slot and dispatches highest-priority waiter next
-    const errPool = new PriorityWorkerPool(1);
+    const errPool = createStage3WorkerPool(1);
     let triggerFail!: () => void;
     const failGate = new Promise<void>((r) => {
       triggerFail = r;
@@ -720,7 +774,7 @@ describe('analysis/dag-scheduler', () => {
 
     // 2. Microtask abort race: aborting signal AFTER releaseSlot() calls grant() and BEFORE
     //    waiter's microtask executes fn() must skip fn() and release the transferred slot to the next waiter.
-    const racePool = new PriorityWorkerPool(1);
+    const racePool = createStage3WorkerPool(1);
     const raceAbort = new AbortController();
     let releaseBlocker!: () => void;
     const blockerGate = new Promise<void>((r) => {
@@ -809,7 +863,7 @@ describe('analysis/dag-scheduler', () => {
       workId,
     });
 
-    const pool = new PriorityWorkerPool(1);
+    const pool = createStage3WorkerPool(1);
     const events: string[] = [];
 
     const lease = await pool.acquire(makeKey('u1:t1', 3000));
@@ -890,7 +944,7 @@ describe('analysis/dag-scheduler', () => {
 
     // 1. release() while yieldTo() is parked in waitForSlot does not leak activeCount and rejects yieldTo()
     {
-      const pool = new PriorityWorkerPool(1);
+      const pool = createStage3WorkerPool(1);
       const lease = await pool.acquire(makeKey('holder', 2000));
 
       let markHighStarted!: () => void;
@@ -927,7 +981,7 @@ describe('analysis/dag-scheduler', () => {
 
     // 2. Concurrent yieldTo() during onBeforeWait throws without corrupting activeCount
     {
-      const pool = new PriorityWorkerPool(1);
+      const pool = createStage3WorkerPool(1);
       const lease = await pool.acquire(makeKey('holder', 2000));
       const events: string[] = [];
 
@@ -969,7 +1023,7 @@ describe('analysis/dag-scheduler', () => {
 
     // 3. acquire(..., onBeforeWait) runs onBeforeWait only when waiting (not when immediately available or pre-aborted)
     {
-      const pool = new PriorityWorkerPool(1);
+      const pool = createStage3WorkerPool(1);
       let immediateCalls = 0;
       const lease1 = await pool.acquire(makeKey('first', 2000), undefined, () => {
         immediateCalls += 1;
