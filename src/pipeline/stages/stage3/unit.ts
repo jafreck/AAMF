@@ -16,7 +16,7 @@ import {
 import {
   type ApiEvolutionCoordinator, computeUnitApiEvolutionCeiling, ApiEvolutionBudget, } from '../../units/api-evolution.js';
 import {
-  applyDeclarativeWiring, applyTemporaryUnitWiring, buildUnitWiringDepConstraints, overlayScopedDelta, registerUnitPrefixesForPlan, resolveUnitPackageName, type DeclarativeWiringOptions } from '../../types.js';
+  applyDeclarativeWiring, applyTemporaryUnitWiring, buildUnitWiringDepConstraints, overlayScopedDelta, registerUnitPrefixesForPlan, type DeclarativeWiringOptions } from '../../types.js';
 import {
   StepBDrainStopError,
   runTaskOnUnitBranch,
@@ -147,13 +147,12 @@ async function verifyAndRepairWipUnitImpl(input: WipHealthInput): Promise<{ read
     wiredTreeOid = wired.treeOid;
   }
 
-  const packageName = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit, (path) => candidate.readUnitFile(unit.targetPath, path, 'wired'));
   const initialHealth = await verificationService(ctx).unit({
     ctx,
     unit,
     worktreePath,
     treeOid: pureTreeOid,
-    packageName,
+    readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path, 'wired'),
     env,
     cacheDir,
     namePrefix: 'wip-health',

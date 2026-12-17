@@ -1,7 +1,6 @@
 import type { PipelineContext } from '../../runtime/context.js';
 import { basename, posix } from 'node:path';
 import { extractTargetApiSignatures } from '../../../analysis/index.js';
-import { applyOfflineVerifyFlag } from '../../../languages/index.js';
 import { type CompilationUnitSpec } from '../../../spec/index.js';
 import {
   type AuthoredFileContent, type BoundGateStep, withVerificationTree, } from '../../../verification/index.js';
@@ -100,15 +99,6 @@ export async function readTargetApiSignaturesForPrefixes(
     includePackageInternal: options.includePackageInternal,
   });
   return rendered.length > 0 ? rendered : undefined;
-}
-
-export function applyOffline(ctx: PipelineContext, command: string): string {
-  return applyOfflineVerifyFlag(
-    ctx.spec.target.language,
-    command,
-    ctx.spec.verification.offlineVerify,
-    ctx.spec.languages,
-  );
 }
 
 export function withCandidateVerificationTree(step: BoundGateStep, treeOid: string | undefined): BoundGateStep {
