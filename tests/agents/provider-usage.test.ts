@@ -196,5 +196,10 @@ describe('provider usage quality and attribution', () => {
     expect(replay.parseOutput('plain replay', '', 0, undefined, 'requested')).toMatchObject({
       model: 'requested', usageStatus: 'unavailable',
     });
+    // Schema-invalid JSON replay fixture falls through cleanly to raw text replay
+    const badFixture = JSON.stringify({ textContent: 123, usage: { inputTokens: 'bad' } });
+    expect(replay.parseOutput(badFixture, '', 0, undefined, 'requested')).toMatchObject({
+      success: true, textContent: badFixture, usageStatus: 'unavailable', model: 'requested',
+    });
   });
 });

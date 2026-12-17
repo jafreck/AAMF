@@ -1,6 +1,21 @@
-import type { ArchitectureProposal, ProposalBoundaryReview } from '../../analysis/index.js';
+import { z } from 'zod';
+import {
+  ArchitectureProposalSchema,
+  ProposalBoundaryReviewSchema,
+  type ArchitectureProposal,
+  type ProposalBoundaryReview,
+} from '../../analysis/index.js';
 import type { ObservabilityReport } from '../../observability/index.js';
-import type { AssuranceLevel, FrozenPlan, UnitCertificate } from '../../spec/index.js';
+import {
+  AssuranceLevelSchema,
+  FrozenPlanSchema,
+  ObligationRecordSchema,
+  SafePointRecordSchema,
+  UnitCertificateSchema,
+  type AssuranceLevel,
+  type FrozenPlan,
+  type UnitCertificate,
+} from '../../spec/index.js';
 import type { PreflightReport } from './preflight.js';
 
 export type StopBoundary =
@@ -48,6 +63,15 @@ export function parseStopBoundary(raw?: StopBoundary): ParsedStopBoundary {
   throw new Error(`Unsupported stop boundary: "${String(raw)}"`);
 }
 
+export const Stage0OutputSchema = z.object({
+  safePointCommit: z.string().min(1),
+  safePointTree: z.string().min(1),
+  fingerprint: z.string().min(1),
+  obligationsSeeded: z.number().int().nonnegative(),
+  oracleBaselineDir: z.string().min(1).optional(),
+  oracleBaselineRef: z.string().min(1).optional(),
+}).strict();
+
 export interface Stage0Output {
   readonly safePointCommit: string;
   readonly safePointTree: string;
@@ -56,6 +80,17 @@ export interface Stage0Output {
   readonly oracleBaselineDir?: string;
   readonly oracleBaselineRef?: string;
 }
+
+export const Stage1OutputSchema = z.object({
+  safePointCommit: z.string().min(1),
+  safePointTree: z.string().min(1),
+  proposal: ArchitectureProposalSchema,
+  patternsMd: z.string(),
+  charterMd: z.string(),
+  boundaryReview: ProposalBoundaryReviewSchema.optional(),
+  repairRounds: z.number().int().nonnegative(),
+  unitCount: z.number().int().nonnegative(),
+}).strict();
 
 export interface Stage1Output {
   readonly safePointCommit: string;
@@ -68,6 +103,14 @@ export interface Stage1Output {
   readonly unitCount: number;
 }
 
+export const Stage2OutputSchema = z.object({
+  safePointCommit: z.string().min(1),
+  safePointTree: z.string().min(1),
+  plan: FrozenPlanSchema,
+  cacheKey: z.string().min(1).optional(),
+  cacheSeedPromoted: z.boolean(),
+}).strict();
+
 export interface Stage2Output {
   readonly safePointCommit: string;
   readonly safePointTree: string;
@@ -76,6 +119,13 @@ export interface Stage2Output {
   readonly cacheSeedPromoted: boolean;
 }
 
+export const Stage3OutputSchema = z.object({
+  integratedTasks: z.array(z.string()),
+  certifiedUnits: z.array(UnitCertificateSchema),
+  safeCuts: z.array(z.string()),
+  stoppedAtUnit: z.string().min(1).optional(),
+}).strict();
+
 export interface Stage3Output {
   readonly integratedTasks: readonly string[];
   readonly certifiedUnits: readonly UnitCertificate[];
@@ -83,11 +133,110 @@ export interface Stage3Output {
   readonly stoppedAtUnit?: string;
 }
 
+export const Stage4OutputSchema = z.object({
+  oracleCommit: z.string().min(1),
+  oracleTree: z.string().min(1),
+  operatorOraclePassed: z.boolean(),
+}).strict();
+
 export interface Stage4Output {
   readonly oracleCommit: string;
   readonly oracleTree: string;
   readonly operatorOraclePassed: boolean;
 }
+
+const CostBreakdownSchema = z.object({
+  costUsd: z.number(),
+  inputTokens: z.number(),
+  cachedTokens: z.number(),
+  cacheWriteTokens: z.number(),
+  outputTokens: z.number(),
+  durationMs: z.number(),
+  invocations: z.number(),
+});
+
+const UsageCoverageSchema = z.object({
+  complete: z.number(),
+  partial: z.number(),
+  unavailable: z.number(),
+  unknown: z.number(),
+});
+
+const ClosureReportSchema = z.object({
+  total: z.number(),
+  discharged: z.number(),
+  waived: z.number(),
+  unverified: z.number(),
+  open: z.number(),
+  closed: z.boolean(),
+  openIds: z.array(z.string()),
+  unverifiedIds: z.array(z.string()),
+  mismatchedTreeIds: z.array(z.string()),
+});
+
+export const ObservabilityReportSchema: z.ZodType<ObservabilityReport> = z.object({
+  version: z.literal(2),
+  projectName: z.string(),
+  runId: z.string(),
+  generation: z.number().int().nonnegative(),
+  planHash: z.string(),
+  status: z.string(),
+  generatedAt: z.string(),
+  finalTreeOid: z.string(),
+  assuranceLevel: AssuranceLevelSchema,
+  assuranceReasons: z.array(z.string()),
+  obligations: z.object({
+    closure: ClosureReportSchema,
+    unverifiedBuildProfiles: z.array(ObligationRecordSchema),
+    unverifiedOther: z.array(ObligationRecordSchema),
+    openObligations: z.array(ObligationRecordSchema),
+    waivedObligations: z.array(ObligationRecordSchema),
+  }),
+  cost: z.object({
+    costBasis: z.literal('estimated'),
+    usageCoverage: UsageCoverageSchema,
+    costUsd: z.number(),
+    totalTokens: z.number(),
+    inputTokens: z.number(),
+    cachedTokens: z.number(),
+    cacheWriteTokens: z.number(),
+    outputTokens: z.number(),
+    cacheHitRate: z.number(),
+    totalInvocations: z.number(),
+    byRole: z.record(z.string(), CostBreakdownSchema),
+    byStage: z.record(z.string(), CostBreakdownSchema),
+    byModel: z.record(z.string(), CostBreakdownSchema),
+  }),
+  execution: z.object({
+    wallTimeMs: z.number(),
+    mergeQueueWaitMs: z.number(),
+    rebaseRetries: z.number(),
+    discardedCandidates: z.number(),
+    effectiveParallelWidth: z.number(),
+    serializationRatio: z.number(),
+    totalUnits: z.number(),
+    certifiedUnits: z.number(),
+    provisionalUnits: z.number(),
+    blockedUnits: z.number(),
+    totalTasks: z.number(),
+    integratedTasks: z.number(),
+  }),
+  safePoints: z.array(SafePointRecordSchema),
+  unitCertificates: z.array(UnitCertificateSchema),
+});
+
+export const Stage5OutputSchema = z.object({
+  verifiedCommit: z.string().min(1),
+  verifiedTree: z.string().min(1),
+  finalCommit: z.string().min(1),
+  finalTree: z.string().min(1),
+  assuranceLevel: AssuranceLevelSchema,
+  assuranceReasons: z.array(z.string()),
+  report: ObservabilityReportSchema,
+  reportJsonPath: z.string().min(1),
+  reportMarkdownPath: z.string().min(1),
+  stoppedAtVerified: z.boolean(),
+}).strict();
 
 export interface Stage5Output {
   readonly verifiedCommit: string;

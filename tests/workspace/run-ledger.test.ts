@@ -6,11 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ActiveRunLockError,
+  LedgerValidationError,
   RunLedger,
   RunLock,
   RunLockSet,
   StaleGenerationError,
   canonicalizeTargetPath,
+  inspectRunLock,
   resolveCanonicalTargetLockPath,
 } from '../../src/workspace/index.js';
 import type { PromotionReceipt, UnitCertificate } from '../../src/spec/contracts.js';
@@ -1303,5 +1305,123 @@ describe('RunLock & RunLockSet', () => {
     set2.releaseSync();
     expect(set2.stateLock.isAcquired()).toBe(false);
     expect(set2.targetLock.isAcquired()).toBe(false);
+
+    // Mistyped lock metadata (e.g., non-integer pid) is treated as corrupt by inspectRunLock
+    await writeFile(lockPath, JSON.stringify({ version: 1, pid: 'not-a-number', hostname: 'h' }));
+    expect(await inspectRunLock(lockPath)).toEqual({ state: 'corrupt' });
+  });
+});
+
+describe('RunLedger schema validation on durable JSON columns', () => {
+  it('rejects corrupt or schema-invalid JSON payloads with LedgerValidationError', async () => {
+    const dir = await makeTempDir('ledger-validation');
+    const dbPath = join(dir, 'run.db');
+    const warnings: string[] = [];
+    const ledger = new RunLedger(dbPath, { onWarn: (msg) => warnings.push(msg) });
+    const c0 = '1'.repeat(40);
+    const t0 = '2'.repeat(40);
+    const now = new Date().toISOString();
+
+    try {
+      ledger.initRun({ runId: 'run-val', planHash: 'plan-val', activeCommit: c0, generation: 0 });
+      const rawDb = new DatabaseSync(dbPath);
+      try {
+        // 1. recovery_intents.data_json
+        rawDb.prepare('INSERT INTO recovery_intents (id, data_json) VALUES (?, ?)').run('active', JSON.stringify({ id: 'bad' }));
+        expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
+        rawDb.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run('{broken', 'active');
+        expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM recovery_intents').run();
+
+        // 2. promotion_cuts.certs_json & state
+        rawDb.prepare('INSERT INTO promotion_cuts (op_id, generation, name, certs_json, state) VALUES (?, ?, ?, ?, ?)')
+          .run('cut-bad-certs', 0, 'cut-1', JSON.stringify([{ bad: true }]), 'pending');
+        expect(() => ledger.listPromotionCuts(0)).toThrow(LedgerValidationError);
+        rawDb.prepare('UPDATE promotion_cuts SET certs_json = ?, state = ? WHERE op_id = ?')
+          .run('[]', 'unknown-state', 'cut-bad-certs');
+        expect(() => ledger.listPromotionCuts(0)).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM promotion_cuts').run();
+
+        // 3. tasks.owned_paths_json & depends_on_json
+        rawDb.prepare(
+          `INSERT INTO tasks (task_id, unit_id, generation, owned_paths_json, depends_on_json, status)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run('task-bad', 'u1', 0, JSON.stringify([123]), '[]', 'pending');
+        expect(() => ledger.getTask('task-bad')).toThrow(LedgerValidationError);
+        rawDb.prepare('UPDATE tasks SET owned_paths_json = ?, depends_on_json = ? WHERE task_id = ?')
+          .run('[]', JSON.stringify({ not: 'array' }), 'task-bad');
+        expect(() => ledger.getTask('task-bad')).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM tasks').run();
+
+        // 4. gate_results.findings_json & evidence_json
+        rawDb.prepare(
+          `INSERT INTO gate_results (id, generation, scope_kind, scope_id, gate_name, tree_oid, passed, findings_json, evidence_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run('gate-bad', 0, 'unit', 'u1', 'build', t0, 0, JSON.stringify([{ id: 'f1' }]), null, now);
+        expect(() => ledger.listGateResults()).toThrow(LedgerValidationError);
+        rawDb.prepare('UPDATE gate_results SET findings_json = ?, evidence_json = ? WHERE id = ?')
+          .run('[]', JSON.stringify(['not-an-object']), 'gate-bad');
+        expect(() => ledger.listGateResults()).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM gate_results').run();
+
+        // 5. invocations.usage_by_model_json
+        rawDb.prepare(
+          `INSERT INTO invocations (id, generation, stage, role, model, attempt, input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms, transport_retries, status, created_at, usage_status, usage_by_model_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run('inv-bad', 0, 3, 'implementer', 'sonnet', 1, 10, 0, 5, 0.01, 100, 0, 'ok', now, 'complete', JSON.stringify({ sonnet: { input: -5 } }));
+        expect(() => ledger.listInvocations()).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM invocations').run();
+
+        // 6. safe_points.unit_certs_json
+        rawDb.prepare(
+          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run('sp-bad', 0, 'stage', c0, t0, JSON.stringify(['invalid']), now);
+        expect(() => ledger.getSafePoint('sp-bad')).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM safe_points').run();
+
+        // 7. attempts.diagnostic_json
+        rawDb.prepare(
+          `INSERT INTO attempts (attempt_id, task_id, generation, base_commit, status, diagnostic_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run('att-bad', 't1', 0, c0, 'failed', JSON.stringify('not-a-record'), now);
+        expect(() => ledger.listAttempts('t1')).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM attempts').run();
+
+        // 8. activity_spans.meta_json
+        rawDb.prepare(
+          `INSERT INTO activity_spans (span_id, generation, stage, kind, status, started_at, meta_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run('span-bad', 0, 3, 'task', 'running', now, JSON.stringify([1, 2, 3]));
+        expect(() => ledger.listSpans()).toThrow(LedgerValidationError);
+        expect(() => ledger.endSpan('span-bad', { status: 'ok', meta: { a: 1 } })).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM activity_spans').run();
+
+        // 9. obligations.evidence_json
+        rawDb.prepare(
+          `INSERT INTO obligations (obligation_id, kind, subject, status, evidence_json, generation)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run('ob-bad', 'source-file', 'src/a.c', 'discharged', JSON.stringify({ witness: { kind: 'unknown' } }), 0);
+        expect(() => ledger.listObligations()).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM obligations').run();
+
+        // 10. stage_outputs.output_json
+        rawDb.prepare('INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)')
+          .run('flow-1', 'stage0', 0, JSON.stringify('not-an-object'));
+        expect(() => ledger.getStageOutputs('flow-1', 0)).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM stage_outputs').run();
+
+        // 11. flow_snapshots.snapshot_json: listFlowSnapshots throws, getFlowSnapshot warns & returns undefined
+        rawDb.prepare('INSERT INTO flow_snapshots (flow_id, generation, snapshot_json, updated_at) VALUES (?, ?, ?, ?)')
+          .run('snap-bad', 0, JSON.stringify(['not-an-object']), now);
+        expect(() => ledger.listFlowSnapshots()).toThrow(LedgerValidationError);
+        expect(ledger.getFlowSnapshot('snap-bad')).toBeUndefined();
+        expect(warnings.some((w) => w.includes('snap-bad'))).toBe(true);
+      } finally {
+        rawDb.close();
+      }
+    } finally {
+      ledger.close();
+    }
   });
 });

@@ -8,6 +8,7 @@
  */
 
 export * from './run-lock.js';
+export * from './ledger-schemas.js';
 export * from './run-ledger.js';
 export * from './git-repo.js';
 export * from './sandbox.js';

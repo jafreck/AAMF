@@ -676,6 +676,23 @@ export const InvocationStatusSchema = z.enum(['ok', 'failed', 'cancelled']);
 
 export type InvocationStatus = z.infer<typeof InvocationStatusSchema>;
 
+export const InvocationUsageStatusSchema = z.enum(['complete', 'partial', 'unavailable']);
+
+export type InvocationUsageStatus = z.infer<typeof InvocationUsageStatusSchema>;
+
+export const InvocationUsageByModelEntrySchema = z.object({
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cachedInput: z.number().int().nonnegative().optional(),
+  cacheWriteInput: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative(),
+}).strict();
+
+export const InvocationUsageByModelSchema = z.record(
+  z.string().min(1),
+  InvocationUsageByModelEntrySchema,
+);
+
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
@@ -690,14 +707,8 @@ export const InvocationRecordSchema = z.object({
   cachedTokens: z.number().int().nonnegative(),
   cacheWriteTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative(),
-  usageStatus: z.enum(['complete', 'partial', 'unavailable']).optional(),
-  usageByModel: z.record(z.string().min(1), z.object({
-    input: z.number().int().nonnegative(),
-    output: z.number().int().nonnegative(),
-    cachedInput: z.number().int().nonnegative().optional(),
-    cacheWriteInput: z.number().int().nonnegative().optional(),
-    costUsd: z.number().nonnegative(),
-  }).strict()).optional(),
+  usageStatus: InvocationUsageStatusSchema.optional(),
+  usageByModel: InvocationUsageByModelSchema.optional(),
   costUsd: z.number().nonnegative(),
   durationMs: z.number().nonnegative(),
   transportRetries: z.number().int().nonnegative(),
