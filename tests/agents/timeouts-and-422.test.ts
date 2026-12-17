@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -12,7 +13,7 @@ import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult, ty
 import { ThreeAxisTimeoutController } from '../../src/util/process.js';
 import { SandboxService } from '../../src/workspace/sandbox.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'agent-tests', 'v31-timeouts-422');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'agent-tests', 'v31-timeouts-422');
 const createdDirs: string[] = [];
 
 afterEach(async () => {

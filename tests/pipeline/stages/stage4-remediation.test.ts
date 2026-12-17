@@ -11,7 +11,8 @@
  *     changes and verifying in-lease before promoting)
  */
 
-import { readFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
@@ -46,6 +47,32 @@ const harness = createStage45Harness('stage4-remediation-tests');
 
 afterAll(async () => {
   await harness.cleanup();
+});
+
+it('resumes with SQLite and atomically written state that never touch the host filesystem', async () => {
+  const ws = await harness.setupWorkspace({ label: 'virtual-state-resume' });
+  const dbPath = join(ws.stateDir, 'run.db');
+  await expect(ws.makeRuntime().inspect('overview')).rejects.toThrow('No AAMF run ledger');
+  expect((await ws.makeRuntime().run({ until: 'plan' })).status).toBe('completed');
+  expect((await ws.makeRuntime().resume({ until: 'skeleton' })).status).toBe('completed');
+  expect(await ws.makeRuntime().inspect('safe-points')).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'plan' }),
+    expect.objectContaining({ name: 'skeleton' }),
+  ]));
+
+  const ledger = new RunLedger(dbPath, { readOnly: true });
+  try {
+    expect(ledger.getPragma('journal_mode')).toBe('memory');
+  } finally {
+    ledger.close();
+  }
+  const planDir = join(ws.stateDir, 'plan');
+  expect(await readFile(join(planDir, 'frozen-plan.json'), 'utf8')).toContain('"planHash"');
+  expect((await readdir(planDir)).some((name) => name.startsWith('.tmp-'))).toBe(false);
+  expect(await readdir(join(ws.stateDir, 'logs', 'agents'))).toEqual(expect.arrayContaining([
+    expect.stringMatching(/\.meta\.json$/),
+  ]));
+  expect(lstatSync(ws.root, { throwIfNoEntry: false })).toBeUndefined();
 });
 
 describe('Stage 4 & Stage 5 deterministic connected-component partitioning & invariants', () => {

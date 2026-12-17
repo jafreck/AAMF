@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
@@ -15,7 +16,7 @@ import {
 } from '../../../src/pipeline/index.js';
 import type { UnitCertificate } from '../../../src/spec/contracts.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'checkpoint-adapter');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline-tests', 'checkpoint-adapter');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {

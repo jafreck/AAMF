@@ -26,10 +26,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -56,8 +55,9 @@ import { computeDeterministicSampleValue } from '../../src/verification/index.js
 import { RunLedger } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
+import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'benchmarks-escape-rate');
+const SCRATCH_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
@@ -99,7 +99,7 @@ function createFakeSourceIndexService(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb
           .prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)')
@@ -139,30 +139,27 @@ function createFakeSourceIndexService(
             }
           }
         }
+        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
+        const graph = extractSourceGraphSnapshot(wdb, {
+          branch: spec.source.branch,
+          rootDir: sourceRoot,
+        });
+
+        const obligations = buildInitialObligations(spec, graph);
+        return {
+          dbPath,
+          fingerprint: 'fp-bench-v3',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations,
+          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
       } finally {
         wdb.close();
       }
-
-      const rdb = openReadOnly(dbPath, { consumer: 'benchmark-test' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, {
-        branch: spec.source.branch,
-        rootDir: sourceRoot,
-      });
-      rdb.close();
-
-      const obligations = buildInitialObligations(spec, graph);
-      return {
-        dbPath,
-        fingerprint: 'fp-bench-v3',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations,
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }

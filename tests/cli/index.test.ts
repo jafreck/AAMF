@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -312,7 +313,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(vis.createRuntime).not.toHaveBeenCalled();
 
     // Standalone `aamf visualize --output <path>` static export
-    const exportDir = join(process.cwd(), 'tmp', 'cli-vis-tests', randomUUID().slice(0, 8));
+    const exportDir = join(tmpdir(), 'aamf-tests', 'cli-vis-tests', randomUUID().slice(0, 8));
     const exportFile = join(exportDir, 'dashboard.html');
     await mkdir(exportDir, { recursive: true });
     try {
