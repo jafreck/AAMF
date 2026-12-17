@@ -1,0 +1,156 @@
+import { execFile } from 'node:child_process';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import { GitWorkspaceRepo, ImmutableRefConflictError, MergeQueue, RunLedger, RunLockSet, WorktreePool } from '../../src/workspace/index.js';
+import type { UnitCertificate } from '../../src/spec/contracts.js';
+
+const exec = promisify(execFile);
+const dirs: string[] = [];
+let sequence = 0;
+
+async function stack(label: string) {
+  const root = join(process.cwd(), '.audit-state-tests', `${label}-${process.pid}-${sequence++}`);
+  dirs.push(root);
+  const target = join(root, 'target');
+  const state = join(root, 'state');
+  await mkdir(target, { recursive: true });
+  const repo = new GitWorkspaceRepo({ targetRoot: target, stateDir: state, runId: 'state-run' });
+  const init = await repo.initIntegration({ planHash: 'plan' });
+  const ledger = new RunLedger(join(state, 'run.db'));
+  ledger.initRun({ runId: 'state-run', planHash: 'plan', activeCommit: init.commitOid });
+  return { root, target, state, repo, ledger, init };
+}
+
+function cert(unitId: string, commitOid: string, treeOid: string): UnitCertificate {
+  return { unitId, generation: 0, planHash: 'plan', treeOid, commitOid, status: 'certified', unitVersion: 1,
+    dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {}, checks: [], certifiedAt: new Date().toISOString() };
+}
+
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+describe('durable state recovery', () => {
+  it('shares a canonical target lock across state roots and preserves an explicit override', async () => {
+    const h = await stack('locks');
+    const one = join(h.root, 'one');
+    const two = join(h.root, 'two');
+    const override = join(h.root, 'locks');
+    const first = await RunLockSet.acquire({ stateDir: one, targetPath: h.target, projectName: 'p', runId: 'one', targetLockDir: override });
+    try {
+      await expect(RunLockSet.acquire({ stateDir: two, targetPath: h.target, projectName: 'p', runId: 'two', targetLockDir: override })).rejects.toThrow(/already locked/);
+      const linked = join(h.root, 'linked');
+      const { symlink } = await import('node:fs/promises');
+      await symlink(h.target, linked);
+      await expect(RunLockSet.acquire({ stateDir: two, targetPath: linked, projectName: 'p', runId: 'two', targetLockDir: override })).rejects.toThrow(/already locked/);
+      const other = await RunLockSet.acquire({ stateDir: two, targetPath: h.target, projectName: 'p', runId: 'two', targetLockDir: join(h.root, 'other') });
+      await other.release();
+    } finally { await first.release(); h.ledger.close(); }
+  });
+
+  it('encodes colliding and invalid Git IDs and never overwrites an immutable version', async () => {
+    const h = await stack('refs');
+    try {
+      const ids = ['a/b', 'a_b', 'a', 'id-thing', 'bad name', 'a.lock', 'a..b', '@'];
+      expect(new Set(ids.map((id) => h.repo.unitRef(id))).size).toBe(ids.length);
+      expect(new Set(ids.map((id) => h.repo.unitCertRef(id))).size).toBe(ids.length);
+      for (const id of ids) await h.repo.updateUnitRef(id, h.init.commitOid, 1);
+      const second = await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage', expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid });
+      await expect(h.repo.updateUnitRef('a/b', second.commitOid, 1)).rejects.toBeInstanceOf(ImmutableRefConflictError);
+      await h.repo.updateUnitRef('a/b', h.init.commitOid, 1);
+      expect(await h.repo.getRef(h.repo.unitVersionRef('a/b', 1))).toBe(h.init.commitOid);
+      await expect(h.repo.getRef('refs/aamf/bad..ref')).rejects.toThrow();
+      await rm(join(h.target, '.git'), { recursive: true });
+      await expect(h.repo.getRef(h.repo.unitRef('a/b'))).rejects.toThrow();
+    } finally { h.ledger.close(); }
+  });
+
+  it('recovers a rewind after intent, fencing, Git CAS and projection without reporting clean on the old tip', async () => {
+    for (const phase of ['intent', 'fence', 'cas', 'projection'] as const) {
+      const h = await stack(phase);
+      try {
+        await h.repo.recordSafePoint(h.ledger, { generation: 0, name: 'init', kind: 'stage', commitOid: h.init.commitOid, treeOid: h.init.treeOid, unitCerts: [] });
+        const next = await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage', expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid });
+        h.repo.setFaultInjector({
+          afterRecoveryIntent: () => { if (phase === 'intent') throw new Error('crash'); },
+          afterFence: () => { if (phase === 'fence') throw new Error('crash'); },
+          afterGitCas: ({ kind }) => { if (phase === 'cas' && kind === 'rewind') throw new Error('crash'); },
+          afterProjection: ({ kind }) => { if (phase === 'projection' && kind === 'rewind') throw new Error('crash'); },
+        });
+        await expect(h.repo.rewindToSafePoint(h.ledger, 'init')).rejects.toThrow('crash');
+        expect(h.ledger.getRecovery()?.state).toBe(phase === 'intent' ? 'pending' : 'fenced');
+        h.repo.setFaultInjector();
+        const result = await h.repo.reconcile(h.ledger);
+        expect(result.status).toBe('replayed');
+        expect(result.tipCommit).not.toBe(next.commitOid);
+        expect(h.ledger.getRecovery()?.state).toBe('done');
+        expect((await h.repo.reconcile(h.ledger)).status).toBe('clean');
+      } finally { h.ledger.close(); }
+    }
+  });
+
+  it('repairs missing refs and durable cuts at equal Git/ledger tips and preserves immutable versions', async () => {
+    const h = await stack('promotion');
+    try {
+      const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
+      const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
+      const c = cert('u', h.init.commitOid, h.init.treeOid);
+      h.repo.setFaultInjector({ afterProjection: () => { throw new Error('crash'); } });
+      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {}, getCurrentUpstreamTips: async () => ({}),
+        buildUnitMeta: () => ({ status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} }),
+        onProject: ({ commitOid }) => h.ledger.recordUnitCertificate(0, { ...c, commitOid }),
+        recordSafeCut: { nextCutName: () => 'cut-1' },
+      })).rejects.toThrow('crash');
+      expect(h.ledger.getSafePoint('cut-1')).toBeUndefined();
+      h.repo.setFaultInjector();
+      expect((await h.repo.reconcile(h.ledger)).status).toBe('clean');
+      expect(h.ledger.getSafePoint('cut-1')).toBeDefined();
+      for (const ref of [h.repo.unitRef('u'), h.repo.unitCertRef('u'), h.repo.safePointRef('cut-1')]) {
+        await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', '-d', ref]);
+      }
+      await h.repo.reconcile(h.ledger);
+      expect(await h.repo.getUnitTip('u')).toBe(await h.repo.getTipCommit());
+      expect(await h.repo.getRef(h.repo.unitCertRef('u'))).toBe(await h.repo.getTipCommit());
+      expect(await h.repo.getRef(h.repo.safePointRef('cut-1'))).toBe(await h.repo.getTipCommit());
+    } finally { h.ledger.close(); }
+  });
+
+  it('rejects a disappearing dependency rather than treating it as unchanged', async () => {
+    const h = await stack('dependencies');
+    try {
+      await h.repo.updateUnitRef('dep', h.init.commitOid, 1);
+      const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
+      const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
+      await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', '-d', h.repo.unitRef('dep')]);
+      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'],
+        pinnedDependencyVersions: { dep: h.init.commitOid },
+        getCurrentUpstreamTips: async (): Promise<Record<string, string>> => { const tip = await h.repo.getUnitTip('dep'); return tip ? { dep: tip } : {}; },
+      })).rejects.toThrow(/missing \[dep\]/);
+    } finally { h.ledger.close(); }
+  });
+
+  it('replays authored task trees and retires task-deferred audit debt like normal projection', async () => {
+    const h = await stack('parity');
+    try {
+      h.ledger.upsertTask(0, { taskId: 't', unitId: 'u', ownedPaths: ['u'], dependsOn: [], status: 'pending' });
+      h.ledger.upsertObligation(0, { id: 'audit-debt:u:task:t:f', kind: 'audit-debt', subject: 'deferred', unitId: 'u', status: 'open' });
+      h.repo.setFaultInjector({ afterGitCas: () => { throw new Error('crash'); } });
+      const candidateDir = join(h.root, 'candidate');
+      await mkdir(candidateDir);
+      await writeFile(join(candidateDir, 'file'), 'candidate');
+      const candidate = await h.repo.writeTreeFromDir(candidateDir);
+      await expect(h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'unit-publish', unitId: 'u',
+        expectedParentCommit: h.init.commitOid, candidateTreeOid: candidate, resultTreeOid: h.init.treeOid,
+        unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
+      })).rejects.toThrow('crash');
+      h.repo.setFaultInjector();
+      await h.repo.reconcile(h.ledger);
+      expect(h.ledger.getTask('t')?.authoredTree).toBe(candidate);
+      expect(h.ledger.listObligations().find((ob) => ob.id === 'audit-debt:u:task:t:f')?.status).toBe('discharged');
+    } finally { h.ledger.close(); }
+  });
+});
