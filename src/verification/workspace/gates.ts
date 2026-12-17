@@ -3,7 +3,6 @@ import type { MigrationSpec } from '../../spec/schema.js';
 import type { LanguagePack, UnitManifestReader } from '../../languages/types.js';
 import type { ExcludeMatcher, GitTreeReader, WorkspaceGitRepo, WorktreeLease } from '../../workspace/index.js';
 import { isEditableManifestPath } from '../../workspace/manifests.js';
-import { applyOfflineVerifyFlag, relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../../languages/registry.js';
 import { ensureDir } from '../../util/fs.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
 import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, type BoundGateStep, type GateRunSummary } from '../gate-runner.js';
@@ -92,10 +91,10 @@ export class VerificationService {
   }
 
   private effectiveCommand(raw: string, packageName?: string): string {
-    return applyOfflineVerifyFlag(
-      this.ctx.spec.target.language, packageName === undefined ? raw : expandUnitCommand(raw, packageName),
-      this.ctx.spec.verification.offlineVerify, this.ctx.spec.languages,
-    );
+    const command = packageName === undefined ? raw : expandUnitCommand(raw, packageName);
+    return this.ctx.spec.verification.offlineVerify
+      ? this.ctx.languagePack.applyOfflineVerifyFlag?.(command) ?? command
+      : command;
   }
 
   command(input: VerificationCommand): BoundVerificationCommand | undefined {
@@ -110,13 +109,13 @@ export class VerificationService {
     let command = this.effectiveCommand(raw, packageName);
 
     if (kind === 'lint' && scope.kind !== 'workspace') {
-      const scoped = packageName ? scopeUnitLintCommand(this.ctx.spec.target.language, command, packageName, this.ctx.spec.languages) : undefined;
+      const scoped = packageName ? this.ctx.languagePack.scopeUnitLintCommand?.(command, packageName) : undefined;
       if (input.requireUnitScope && scoped === undefined) return undefined;
       if (scoped !== undefined) command = scoped;
     }
     if (kind === 'lint') {
       const strict = input.strictDeadCode ?? (scope.kind === 'workspace' || this.ctx.spec.policy.strictDeadCodeLint);
-      if (!strict) command = relaxDeadCodeLintCommand(this.ctx.spec.target.language, command, this.ctx.spec.languages) ?? command;
+      if (!strict) command = this.ctx.languagePack.relaxDeadCodeLintCommand?.(command) ?? command;
     }
     if (kind === 'test' && input.testProbe && scope.kind !== 'workspace') {
       const probe = input.testProbe;
@@ -129,6 +128,7 @@ export class VerificationService {
 
     const gate = createCommandGate({
       name: input.name, tier: input.tier, kind, command,
+      languagePack: this.ctx.languagePack,
       cwd: input.worktreePath, sandbox: this.ctx.sandbox,
       writableRoots: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
       ...(input.env ? { env: input.env } : {}),
@@ -314,7 +314,7 @@ export function manifestPolicyGates(
     }, { gateKind: 'static' }),
     bindGate(externalDepsGuardGate, {
       treeOid, manifests, allowExternalDependencies: policy.allowExternalDependencies,
-      allowedDependencies: policy.allowedDependencies, workspacePackageNames, waivers: policy.waivers,
+      allowedDependencies: policy.allowedDependencies, workspacePackageNames, languagePack: ctx.languagePack, waivers: policy.waivers,
     }, { gateKind: 'static' }),
   ];
 }

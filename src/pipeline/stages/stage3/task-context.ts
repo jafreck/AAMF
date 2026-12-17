@@ -11,6 +11,8 @@ import {
   type TaskContextPacket,
 } from '../../../agents/index.js';
 import { normalizeSourcePath, sliceTaskContext } from '../../../analysis/index.js';
+import { isModuleEntryFile } from '../../../languages/metadata.js';
+import type { LanguagePackMetadata } from '../../../languages/types.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import type {
   AuthoredDelta,
@@ -29,7 +31,6 @@ import { ensureDir } from '../../../util/fs.js';
 import { formatErrorMessage, requireWorkspaceRestore } from '../../../util/error-policy.js';
 import {
   buildUnitStructuralGuidance,
-  GENERIC_INDEX_BASENAMES,
   normPath,
   readTargetApiSignaturesForPrefixes,
 } from './shared.js';
@@ -125,6 +126,7 @@ export interface PreLaunchWiringHandle {
 export function isUnmergedLeafSelfReference(
   req: ApiChangeRequest,
   allowedWritePaths: readonly string[],
+  pack: LanguagePackMetadata,
 ): string | undefined {
   const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const rawPath of allowedWritePaths) {
@@ -144,11 +146,9 @@ export function isUnmergedLeafSelfReference(
     if (directionalWireFileRe.test(req.reason)) {
       return `Step B local spine request asked the spine to wire/import the requesting leaf's own unmerged file "${np}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
     }
-    if (!GENERIC_INDEX_BASENAMES.has(file) && stem.length >= 2) {
-      const codeImportRe = new RegExp(
-        `(?:\\bmod\\s+${esc(stem)}\\b|\\buse\\s+(?:crate|self|super)::${esc(stem)}(?:::|\\b)|\\bimport\\b[^\\n]{0,40}['"\`][^'"\`]*\\b${esc(stem)}(?:\\.[A-Za-z]+)?['"\`])`,
-      );
-      if (codeImportRe.test(req.proposedApi) || codeImportRe.test(req.reason)) {
+    if (!isModuleEntryFile(file, pack) && stem.length >= 2) {
+      const codeImportRe = pack.moduleReferencePattern?.(esc(stem));
+      if (codeImportRe && (codeImportRe.test(req.proposedApi) || codeImportRe.test(req.reason))) {
         return `Step B local spine request asked the spine to import/wire the requesting leaf's own unmerged module "${stem}" ("${np}"). Keep spine requests strictly limited to shared spine types, traits, helpers, or visibility.`;
       }
       if (file.includes('.')) {

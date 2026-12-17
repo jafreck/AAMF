@@ -209,6 +209,31 @@ describe('parseTestCounts & createCommandGate', () => {
     expect((await gate.run({ treeOid: TREE_OID })).evidence?.['passedTestNames']).toEqual(['codec::tests::ran']);
   });
 
+  it('uses a supplied test reporter and recognizes diagnostics in its source files', async () => {
+    const { sandbox } = makeMockSandbox(() => ({
+      exitCode: 1,
+      stdout: 'FAIL compilation\nTOY OK alpha',
+      stderr: ' --> src/example.toy:2:7',
+    }));
+    const gate = createCommandGate({
+      name: 'test', tier: 1, kind: 'test', command: 'toy test', cwd: '/w', sandbox,
+      languagePack: {
+        testOutputs: [{
+          id: 'toy',
+          parseCounts: (out) => out.includes('TOY OK') ? {
+            testsDiscovered: 1, testsPassed: 1, testsFailed: 0, testsSkipped: 0,
+          } : undefined,
+          passingNames: (stdout) => [...stdout.matchAll(/^TOY OK (\w+)$/gm)].map((match) => match[1]!),
+        }],
+      },
+    });
+    const result = await gate.run({ treeOid: TREE_OID });
+    expect(result.passed).toBe(false);
+    expect(result.findings[0]?.repairPaths).toEqual(['src/example.toy']);
+    expect(result.evidence).toMatchObject({ testRunner: 'toy', testsDiscovered: 1, passedTestNames: ['alpha'] });
+    expect(parseTestCounts('FAIL sample.test.js\nTests: 1 failed, 5 passed, 6 total\n', '').runner).toBe('jest');
+  });
+
   it('executes constructed commands verbatim via SandboxExecutor with profile=offline-verify', async () => {
     const { sandbox, requests } = makeMockSandbox(() => ({
       exitCode: 0,

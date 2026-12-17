@@ -3,7 +3,10 @@
  * @module verification/static-gates
  */
 
-import { basename, posix } from 'node:path';
+import { posix } from 'node:path';
+import { ambiguousMultilineSyntax, isLintSuppression, isTestFilePath, unambiguousLineComment, type DiffSyntaxPack } from '../languages/diff-syntax.js';
+import { resolveManifestFormat } from '../languages/metadata.js';
+import { findManifestDependencyLine } from '../languages/manifest-policy.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isProtectedManifest } from '../workspace/manifests.js';
 import type {
@@ -16,6 +19,7 @@ import type {
 import type { OperatorWaiver, ResolvedPolicySpec } from '../spec/schema.js';
 
 export { isProtectedManifest } from '../workspace/manifests.js';
+export { isTestFilePath } from '../languages/diff-syntax.js';
 
 // ─── Generic Semantic Diff Classifier (~90 LoC, fail-closed) ─────────────────
 
@@ -29,6 +33,7 @@ export type DiffClass =
 export interface ClassifyDiffOptions {
   readonly strictLintPolicy?: boolean;
   readonly testPathPatterns?: readonly RegExp[];
+  readonly languagePack?: DiffSyntaxPack;
 }
 
 export interface LintSuppressionHit {
@@ -61,19 +66,6 @@ export interface DiffClassificationResult {
   readonly hasTestChanges: boolean;
 }
 
-const DEFAULT_TEST_PATH_PATTERNS: readonly RegExp[] = [
-  /(?:^|\/)(?:tests?|__tests__|spec)\//i,
-  /\.(?:test|spec)\.[^/]+$/i,
-  /_test\.go$/i,
-  /(?:^|\/)test_[^/]+\.py$/i,
-  /Tests?\.(?:cs|java)$/,
-];
-
-const LINT_SUPPRESSION_RE =
-  /^\s*(?:#!?\[(?:cfg_attr\([^)]*,\s*)?(?:allow|expect)\s*\(|\/\/\s*(?:eslint-disable|@ts-ignore|@ts-expect-error|nolint\b|clippy::)|\/\*\s*eslint-disable|#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)|#pragma\s+warning\s+disable\b)/i;
-const SINGLE_LINE_COMMENT_RE =
-  /^\s*(?:\/\/(?!.*(?:\/\*|\*\/))|#(?![![])(?!(?:include|define|if|ifdef|ifndef|else|elif|endif|pragma|error|undef|line|warning)\b))/;
-const AMBIGUOUS_MULTILINE_RE = /\/\*|\*\/|"""|'''|`|r#*"|<!--|-->|\\$/;
 const CLASS_RANK: Readonly<Record<DiffClass, number>> = {
   'whitespace-only': 0,
   'comment-only': 1,
@@ -85,9 +77,6 @@ const CLASS_RANK: Readonly<Record<DiffClass, number>> = {
 const maxClass = (a: DiffClass, b: DiffClass): DiffClass => (CLASS_RANK[a] >= CLASS_RANK[b] ? a : b);
 const normalizeRepoPath = (raw: string): string =>
   posix.normalize(raw.replaceAll('\\', '/').replace(/^(?:a|b)\//, '').replace(/^\.\//, ''));
-export function isTestFilePath(p: string, extra?: readonly RegExp[]): boolean {
-  return Boolean(p) && p !== '/dev/null' && (DEFAULT_TEST_PATH_PATTERNS.some((r) => r.test(p)) || (extra?.some((r) => r.test(p)) ?? false));
-}
 
 function isWhitespaceOnly(removed: readonly string[], added: readonly string[]): boolean {
   const r = removed.filter((l) => l.trim().length > 0);
@@ -115,17 +104,18 @@ export function classifyUnifiedDiff(unifiedDiff: string, opts?: ClassifyDiffOpti
   const flushHunk = (): void => {
     if (!hunkHeader) return;
     const filePath = curPath ?? '';
-    const isTest = isTestFilePath(filePath, opts?.testPathPatterns);
+    const isTest = isTestFilePath(filePath, opts?.testPathPatterns, opts?.languagePack);
+    const isSuppression = (line: string) => isLintSuppression(line, opts?.languagePack);
     for (const line of added) {
-      if (LINT_SUPPRESSION_RE.test(line)) addedLintSuppressions.push({ filePath, line: line.trim(), isTestFile: isTest });
+      if (isSuppression(line)) addedLintSuppressions.push({ filePath, line: line.trim(), isTestFile: isTest });
     }
     const changed = [...removed, ...added];
-    const ambiguous = !filePath || filePath === '/dev/null' || [...changed, ...ctx].some((l) => AMBIGUOUS_MULTILINE_RE.test(l));
+    const ambiguous = !filePath || filePath === '/dev/null' || [...changed, ...ctx].some((l) => ambiguousMultilineSyntax.test(l));
     let cls: DiffClass = 'production-or-unknown';
     if (!ambiguous || isTest) {
       if (isWhitespaceOnly(removed, added)) cls = 'whitespace-only';
-      else if (changed.every((l) => !l.trim() || LINT_SUPPRESSION_RE.test(l))) cls = 'lint-attr-only';
-      else if (!ambiguous && changed.every((l) => !l.trim() || SINGLE_LINE_COMMENT_RE.test(l))) cls = 'comment-only';
+      else if (changed.every((l) => !l.trim() || isSuppression(l))) cls = 'lint-attr-only';
+      else if (!ambiguous && changed.every((l) => !l.trim() || unambiguousLineComment.test(l))) cls = 'comment-only';
       else if (isTest && filePath && filePath !== '/dev/null') cls = 'test-only';
     }
     curHunks.push({ header: hunkHeader, classification: cls, addedLines: added.length, removedLines: removed.length });
@@ -140,7 +130,7 @@ export function classifyUnifiedDiff(unifiedDiff: string, opts?: ClassifyDiffOpti
     flushHunk();
     if (curPath === undefined && curHunks.length === 0) return;
     const path = curPath ?? '<unknown>';
-    const isTest = isTestFilePath(path, opts?.testPathPatterns);
+    const isTest = isTestFilePath(path, opts?.testPathPatterns, opts?.languagePack);
     files.push({ path, isTestFile: isTest, classification: curAmbiguous || curHunks.length === 0 ? 'production-or-unknown' : curClass, hunks: curHunks });
     curPath = undefined;
     curHunks = [];
@@ -238,7 +228,7 @@ export interface OwnedPathGuardInput {
   readonly treeOid: string;
   readonly task: Pick<TaskSpec, 'id' | 'ownedPaths'>;
   readonly authoredDelta: AuthoredDelta;
-  readonly languagePack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions' | 'unitRootBarrels'>;
+  readonly languagePack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions' | 'unitRootBarrels'> & DiffSyntaxPack;
   readonly declaredRepairPaths?: readonly string[];
   readonly unifiedDiff?: string;
   readonly strictLintPolicy?: boolean;
@@ -269,7 +259,7 @@ export const ownedPathGuardGate: VerificationGate<OwnedPathGuardInput> = {
     }
 
     if (input.unifiedDiff && (input.strictLintPolicy ?? true)) {
-      for (const hit of classifyUnifiedDiff(input.unifiedDiff, { strictLintPolicy: true }).rejectedLintSuppressions) {
+      for (const hit of classifyUnifiedDiff(input.unifiedDiff, { strictLintPolicy: true, languagePack: input.languagePack }).rejectedLintSuppressions) {
         findings.push({ id: `owned-path:lint-suppress:${hit.filePath}:${hit.line}`, severity: 'critical', category: 'prohibited-lint-suppression', message: `Strict lint policy forbids adding lint suppression '${hit.line}' in production file '${hit.filePath}'`, filePath: hit.filePath });
       }
     }
@@ -289,42 +279,8 @@ export interface ProhibitedDepsInput {
   readonly treeOid: string;
   readonly manifests: readonly ManifestFileContent[];
   readonly prohibitedDependencies: readonly string[];
-  readonly languagePack?: Pick<LanguagePackMetadata, 'id' | 'policyPatterns'>;
+  readonly languagePack?: Pick<LanguagePackMetadata, 'id' | 'policyPatterns' | 'manifestFormats'>;
   readonly waivers?: readonly OperatorWaiver[];
-}
-
-const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-function findManifestDependencyLine(manifestPath: string, content: string, depName: string): number | undefined {
-  if (manifestPath.toLowerCase().endsWith('.json')) {
-    try {
-      const parsed = JSON.parse(content) as Record<string, unknown>;
-      const sections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
-      const hasKey = sections.some((s) => {
-        const m = parsed[s];
-        return Boolean(m && typeof m === 'object' && Object.keys(m as Record<string, unknown>).some((k) => k.toLowerCase() === depName.toLowerCase()));
-      });
-      if (!hasKey) return undefined;
-    } catch {
-      // Malformed JSON falls through to conservative text scan (fail closed).
-    }
-  }
-  const esc = escapeRegExp(depName);
-  const patterns = [
-    new RegExp(`^\\s*["']?${esc}["']?\\s*=`, 'i'),
-    new RegExp(`\\bpackage\\s*=\\s*["']${esc}["']`, 'i'),
-    new RegExp(`"${esc}"\\s*:`, 'i'),
-    new RegExp(`Include\\s*=\\s*["']${esc}["']`, 'i'),
-    new RegExp(`<artifactId>\\s*${esc}\\s*</artifactId>`, 'i'),
-    new RegExp(`(?:^|[\\s("',:])${esc}(?:[\\s)"',;=<>!~/@]|$)`, 'i'),
-  ];
-  const lines = content.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i]!.trim();
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
-    if (patterns.some((re) => re.test(lines[i]!))) return i + 1;
-  }
-  return undefined;
 }
 
 export const prohibitedDepsGate: VerificationGate<ProhibitedDepsInput> = {
@@ -336,7 +292,7 @@ export const prohibitedDepsGate: VerificationGate<ProhibitedDepsInput> = {
     for (const manifest of input.manifests) {
       const normPath = normalizeRepoPath(manifest.path);
       for (const dep of input.prohibitedDependencies) {
-        const line = findManifestDependencyLine(normPath, manifest.content, dep);
+        const line = findManifestDependencyLine(normPath, manifest.content, dep, input.languagePack);
         if (line === undefined || hasMatchingWaiver(input.waivers, [dep, `dep:${dep}`, `${normPath}:${dep}`])) continue;
         findings.push({
           id: `prohibited-dep:${normPath}:${dep}`,
@@ -485,222 +441,14 @@ export interface ExternalDepsGuardInput {
   readonly allowExternalDependencies: boolean;
   readonly allowedDependencies?: readonly string[];
   readonly workspacePackageNames?: readonly string[];
+  readonly languagePack?: Pick<LanguagePackMetadata, 'manifestFormats'>;
   readonly waivers?: readonly OperatorWaiver[];
-}
-
-interface DetectedExternalDep {
-  readonly name: string;
-  readonly line?: number;
-  readonly detail: string;
-}
-
-interface CargoDepAccumulator {
-  readonly name: string;
-  packageName?: string;
-  readonly firstLine: number;
-  hasPath: boolean;
-  hasWorkspaceRef: boolean;
-  readonly details: string[];
-}
-
-function unquoteTomlKey(raw: string): string {
-  return raw.trim().replace(/^["']|["']$/g, '');
-}
-
-/**
- * Parse Cargo.toml dependency declarations across standard tables
- * (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
- * `[workspace.dependencies]`, `[target.<cfg>.dependencies]`), sub-tables
- * (`[dependencies.<crate>]`, `[target.<cfg>.dependencies.<crate>]`), and
- * dotted keys (`my_crate.workspace = true`, `my_crate.path = "../my_crate"`).
- */
-function scanCargoExternalDeps(content: string): DetectedExternalDep[] {
-  const lines = content.split(/\r?\n/);
-  const accumulators = new Map<string, CargoDepAccumulator>();
-  let inDepSection = false;
-  let inWorkspaceDeps = false;
-  let activeSubtableDep: string | undefined;
-
-  const ensureAcc = (key: string, name: string, lineNum: number): CargoDepAccumulator => {
-    let acc = accumulators.get(key);
-    if (!acc) {
-      acc = { name, firstLine: lineNum, hasPath: false, hasWorkspaceRef: false, details: [] };
-      accumulators.set(key, acc);
-    }
-    return acc;
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i]!.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    const sectionMatch = /^\[([^\]]+)\]/.exec(trimmed);
-    if (sectionMatch) {
-      const sec = sectionMatch[1]!.trim();
-      activeSubtableDep = undefined;
-      inWorkspaceDeps = false;
-      inDepSection = false;
-
-      if (sec === 'workspace.dependencies') {
-        inWorkspaceDeps = true;
-        inDepSection = true;
-      } else if (/^workspace\.dependencies\.(.+)$/.test(sec)) {
-        const sub = unquoteTomlKey(sec.slice('workspace.dependencies.'.length).split('.')[0]!);
-        inWorkspaceDeps = true;
-        inDepSection = true;
-        activeSubtableDep = sub;
-        ensureAcc(`ws:${sub}`, sub, i + 1);
-      } else if (sec === 'dependencies' || sec === 'dev-dependencies' || sec === 'build-dependencies') {
-        inDepSection = true;
-      } else {
-        const subMatch = /^(?:dev-|build-)?dependencies\.(.+)$/.exec(sec);
-        const targetMatch = /^target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dev-|build-)?dependencies(?:\.(.+))?$/.exec(sec);
-        if (subMatch) {
-          const sub = unquoteTomlKey(subMatch[1]!.split('.')[0]!);
-          inDepSection = true;
-          activeSubtableDep = sub;
-          ensureAcc(`dep:${sub}`, sub, i + 1);
-        } else if (targetMatch) {
-          inDepSection = true;
-          if (targetMatch[1]) {
-            const sub = unquoteTomlKey(targetMatch[1].split('.')[0]!);
-            activeSubtableDep = sub;
-            ensureAcc(`dep:${sub}`, sub, i + 1);
-          }
-        }
-      }
-      continue;
-    }
-
-    if (!inDepSection) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const lhsRaw = trimmed.slice(0, eqIdx).trim();
-    const rhs = trimmed.slice(eqIdx + 1).trim();
-
-    if (activeSubtableDep) {
-      const fieldKey = unquoteTomlKey(lhsRaw);
-      const accKey = `${inWorkspaceDeps ? 'ws' : 'dep'}:${activeSubtableDep}`;
-      const acc = ensureAcc(accKey, activeSubtableDep, i + 1);
-      if (fieldKey === 'path' && /^["'][^"']+["']/.test(rhs)) {
-        acc.hasPath = true;
-      } else if (!inWorkspaceDeps && fieldKey === 'workspace' && /^true\b/.test(rhs)) {
-        acc.hasWorkspaceRef = true;
-      } else if (fieldKey === 'package') {
-        const pkgMatch = /^(?:"([^"]+)"|'([^']+)')/.exec(rhs);
-        const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
-        if (pkgName) acc.packageName = pkgName;
-      }
-      acc.details.push(`${fieldKey} = ${rhs}`);
-      continue;
-    }
-
-    // Handle both `crate = ...` and dotted keys `crate.workspace = true` / `crate.path = "..."`
-    const dotIdx = lhsRaw.indexOf('.');
-    const depName = unquoteTomlKey(dotIdx > 0 ? lhsRaw.slice(0, dotIdx) : lhsRaw);
-    const subField = dotIdx > 0 ? unquoteTomlKey(lhsRaw.slice(dotIdx + 1)) : undefined;
-    if (!depName) continue;
-
-    const accKey = `${inWorkspaceDeps ? 'ws' : 'dep'}:${depName}`;
-    const acc = ensureAcc(accKey, depName, i + 1);
-
-    if (subField !== undefined) {
-      if (subField === 'path' && /^["'][^"']+["']/.test(rhs)) {
-        acc.hasPath = true;
-      } else if (!inWorkspaceDeps && subField === 'workspace' && /^true\b/.test(rhs)) {
-        acc.hasWorkspaceRef = true;
-      } else if (subField === 'package') {
-        const pkgMatch = /^(?:"([^"]+)"|'([^']+)')/.exec(rhs);
-        const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
-        if (pkgName) acc.packageName = pkgName;
-      }
-      acc.details.push(`${subField} = ${rhs}`);
-    } else {
-      if (/\bpath\s*=\s*["'][^"']+["']/.test(rhs)) {
-        acc.hasPath = true;
-      }
-      if (!inWorkspaceDeps && /\bworkspace\s*=\s*true\b/.test(rhs)) {
-        acc.hasWorkspaceRef = true;
-      }
-      const pkgMatch = /(?:^|[\s,{])(?:"package"|'package'|package)\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(rhs);
-      const pkgName = pkgMatch?.[1] ?? pkgMatch?.[2];
-      if (pkgName) {
-        acc.packageName = pkgName;
-      }
-      acc.details.push(rhs);
-    }
-  }
-
-  const detected: DetectedExternalDep[] = [];
-  for (const acc of accumulators.values()) {
-    if (acc.hasPath || acc.hasWorkspaceRef) continue;
-    detected.push({
-      name: acc.packageName ?? acc.name,
-      line: acc.firstLine,
-      detail: acc.details.join(', ') || '(empty dependency table)',
-    });
-  }
-  return detected;
-}
-
-function scanPackageJsonExternalDeps(content: string): DetectedExternalDep[] {
-  const detected: DetectedExternalDep[] = [];
-  try {
-    const parsed = JSON.parse(content) as Record<string, unknown>;
-    for (const sec of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-      const block = parsed[sec];
-      if (!block || typeof block !== 'object') continue;
-      for (const [depName, rawSpec] of Object.entries(block as Record<string, unknown>)) {
-        const spec = typeof rawSpec === 'string' ? rawSpec : JSON.stringify(rawSpec ?? '');
-        if (spec.startsWith('workspace:') || spec.startsWith('file:') || spec.startsWith('link:')) {
-          continue;
-        }
-        detected.push({ name: depName, detail: `${sec}: "${spec}"` });
-      }
-    }
-  } catch {
-    // Ignore malformed JSON here; build gate will surface syntax error
-  }
-  return detected;
-}
-
-function scanGoModExternalDeps(content: string): DetectedExternalDep[] {
-  const detected: DetectedExternalDep[] = [];
-  const lines = content.split(/\r?\n/);
-  let inRequireBlock = false;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i]!.trim();
-    if (!trimmed || trimmed.startsWith('//')) continue;
-    if (/^require\s*\($/.test(trimmed)) {
-      inRequireBlock = true;
-      continue;
-    }
-    if (inRequireBlock && trimmed === ')') {
-      inRequireBlock = false;
-      continue;
-    }
-    const single = /^require\s+(\S+)\s+(\S+)/.exec(trimmed);
-    const blockEntry = inRequireBlock ? /^(\S+)\s+(\S+)/.exec(trimmed) : null;
-    const m = single ?? blockEntry;
-    if (m) {
-      detected.push({ name: m[1]!, line: i + 1, detail: m[2]! });
-    }
-  }
-  return detected;
-}
-
-function scanManifestExternalDeps(manifestPath: string, content: string): DetectedExternalDep[] {
-  const base = basename(manifestPath).toLowerCase();
-  if (base === 'cargo.toml') return scanCargoExternalDeps(content);
-  if (base === 'package.json') return scanPackageJsonExternalDeps(content);
-  if (base === 'go.mod') return scanGoModExternalDeps(content);
-  return [];
 }
 
 /**
  * Tier 0 pre-build manifest guard: when `policy.allowExternalDependencies` is
  * `false`, rejects any non-workspace external dependency in target manifests
- * BEFORE invoking build/test commands (preventing offline Cargo/npm failures).
+ * BEFORE invoking build/test commands.
  */
 export const externalDepsGuardGate: VerificationGate<ExternalDepsGuardInput> = {
   name: 'external-deps-guard',
@@ -723,7 +471,8 @@ export const externalDepsGuardGate: VerificationGate<ExternalDepsGuardInput> = {
 
     for (const manifest of input.manifests) {
       const normPath = normalizeRepoPath(manifest.path);
-      for (const dep of scanManifestExternalDeps(normPath, manifest.content)) {
+      const format = resolveManifestFormat(normPath, input.languagePack);
+      for (const dep of format?.externalDependencies?.(manifest.content) ?? []) {
         if (allowedSet.has(dep.name.toLowerCase())) continue;
         if (
           hasMatchingWaiver(input.waivers, [
@@ -742,7 +491,7 @@ export const externalDepsGuardGate: VerificationGate<ExternalDepsGuardInput> = {
           message: `External non-workspace dependency '${dep.name}' in '${normPath}' is forbidden by policy.allowExternalDependencies=false (${dep.detail})`,
           filePath: normPath,
           ...(dep.line !== undefined ? { line: dep.line } : {}),
-          suggestedFix: `Remove external dependency '${dep.name}' from '${normPath}' and use standard library or workspace-local path crates instead.`,
+          suggestedFix: `Remove external dependency '${dep.name}' from '${normPath}' and use the standard library or a workspace-local dependency instead.`,
         });
       }
     }

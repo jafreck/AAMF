@@ -1,3 +1,4 @@
+import { parse } from '@babel/parser';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -15,52 +16,20 @@ async function sourceFiles(directory: string): Promise<string[]> {
 }
 
 function stripComments(source: string): string {
-  let out = '';
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i]!;
-    const next = source[i + 1];
-    if (ch === '/' && next === '/') {
-      while (i < len && source[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') out += '\n';
-        i++;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < len && source[i] !== quote) {
-        if (source[i] === '\\' && i + 1 < len) {
-          out += source[i]! + source[i + 1]!;
-          i += 2;
-        } else {
-          out += source[i]!;
-          i++;
-        }
-      }
-      if (i < len) {
-        out += source[i]!;
-        i++;
-      }
-      continue;
-    }
-    out += ch;
-    i++;
+  const { comments } = parse(source, { sourceType: 'unambiguous', plugins: ['typescript'] });
+  let cursor = 0;
+  const parts: string[] = [];
+  for (const comment of comments ?? []) {
+    if (comment.start == null || comment.end == null) continue;
+    parts.push(source.slice(cursor, comment.start), source.slice(comment.start, comment.end).replace(/[^\n]/g, ' '));
+    cursor = comment.end;
   }
-  return out;
+  parts.push(source.slice(cursor));
+  return parts.join('');
 }
 
 describe('language pack isolation boundaries', () => {
-  it('keeps src/pipeline/ and src/policy/ free of hardcoded language-ID comparisons', async () => {
+  it('keeps migration consumers free of language-ID checks and toolchain conventions', async () => {
     // Include canonical built-in IDs longer than 1 char plus common aliases (single-char IDs like 'c'/'r' are matched only on pack/language identifiers below)
     const langNames = [
       ...listBuiltInLanguageIds().filter((id) => id.length > 1),
@@ -113,10 +82,19 @@ describe('language pack isolation boundaries', () => {
           'g',
         ),
       },
+      {
+        label: 'toolchain manifests, lockfiles, commands, or source syntax',
+        re: /\b(?:cargo(?:\\?\.toml|\\?\.lock|\s+(?:build|test|clippy|check))|package-lock\\?\.json|package\\?\.json|pnpm-lock\\?\.yaml|pyproject\\?\.toml|tsconfig\\?\.json|go\\?\.(?:mod|sum)|node_modules|__pycache__|pytest|dotnet\s+(?:build|test)|eslint-disable|cdylib)\b|\bpub\(crate\)|\b(?:lib|mod|main)\\?\.rs\b|\b__init__\\?\.py\b/gi,
+      },
+      {
+        label: 'direct import of a pack implementation',
+        re: /['"][^'"]*\/languages\/(?:packs\/|wiring\/|api-syntax\.js|manifest-formats\.js|test-reporters\.js|rust-module-sync\.js)/g,
+      },
     ];
 
     const files = (
-      await Promise.all(['pipeline', 'policy'].map((dir) => sourceFiles(join(src, dir))))
+      await Promise.all(['analysis', 'agents', 'pipeline', 'policy', 'spec', 'verification', 'workspace']
+        .map((dir) => sourceFiles(join(src, dir))))
     ).flat();
 
     const violations: string[] = [];

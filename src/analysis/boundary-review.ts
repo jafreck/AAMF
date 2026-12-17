@@ -9,13 +9,12 @@
  * @module analysis/boundary-review
  */
 
-import { extname } from 'node:path';
+import { isSharedDefinitionFile } from '../languages/metadata.js';
 import { z } from 'zod';
 import type { SourceGraphSnapshot } from './source-index.js';
 import { normalizeSourcePath } from './source-index.js';
 import type { ArchitectureProposal } from './task-decomposer.js';
 
-const HEADER_EXTENSIONS = new Set(['.h', '.hpp', '.hh', '.hxx', '.d.ts', '.inc']);
 const CONSTANT_KINDS = new Set(['constant', 'const', 'enum', 'enum_member', 'macro', 'type_alias', 'typedef', 'struct', 'interface', 'trait']);
 const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const MACRO_OR_CALLBACK_KINDS = new Set(['macro', 'preprocessor', 'callback', 'function_pointer', 'indirect']);
@@ -147,8 +146,7 @@ const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 function isHeaderOrSharedDefFile(filePath: string): boolean {
   const lower = filePath.toLowerCase();
-  const ext = extname(lower);
-  if (HEADER_EXTENSIONS.has(ext) || lower.endsWith('.d.ts')) return true;
+  if (isSharedDefinitionFile(lower)) return true;
   return /(?:^|\/)(?:constants|consts|types|errors|abi|defs)\.[^/]+$/.test(lower);
 }
 

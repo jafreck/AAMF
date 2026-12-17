@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { posix } from 'node:path';
+import { isRunnerSummary, parseRunnerFailure } from '../../languages/test-output.js';
 import type { CompilationUnitSpec, GateResult } from '../../spec/contracts.js';
 import { computeFindingId, normalizeDiagnosticMessage } from '../diagnostic-pack.js';
 import type { DiagnosticPack } from '../diagnostic-pack.js';
@@ -47,12 +48,10 @@ const GENERIC_PATH_PREFIXES = new Set([
 ]);
 
 const SKIP_SUMMARY_LINE_RE =
-  /^(?:\.{3}\s*\(\d+\s+more\b|test result:\s*(?:ok|FAILED)\b|failures:\s*$|\d+\s+errors?\s+out\s+of\b)/i;
+  /^(?:\.{3}\s*\(\d+\s+more\b|\d+\s+errors?\s+out\s+of\b)/i;
 
 const BRACKET_FAIL_RE =
   /^\[[^\]]*\bFAIL(?:ED)?\b[^\]]*\]\s+(\S+)(?:\s*\([^)]*\))?(?:\s*:\s*(.*)|\s+(.*))?$/i;
-const CARGO_TEST_FAIL_RE = /^test\s+(\S+)\s+\.\.\.\s+FAILED\b(.*)$/;
-const GO_TEST_FAIL_RE = /^---\s+FAIL:\s+(\S+)(.*)$/;
 const GENERIC_FAIL_RE = /^(?:FAILED|FAIL|✗|✕)\s+(\S+)(?:\s*[-:]\s*(.*)|\s+(.*))?$/;
 const COMPILER_ERROR_RE = /^error(?:\[([A-Z0-9]+)\])?:\s+(.+)$/;
 const GROUPED_OVERFLOW_RE = /^\s{2,}([A-Za-z0-9_.* -]+?)\s*\((\d+)\):\s*(.+)$/;
@@ -214,7 +213,7 @@ function parseDetailedFailureLine(
   line: string,
 ): { readonly subject: string; readonly reason: string } | undefined {
   const trimmed = line.trim();
-  if (!trimmed || SKIP_SUMMARY_LINE_RE.test(trimmed)) return undefined;
+  if (!trimmed || SKIP_SUMMARY_LINE_RE.test(trimmed) || isRunnerSummary(trimmed)) return undefined;
 
   const bracket = BRACKET_FAIL_RE.exec(trimmed);
   if (bracket?.[1]) {
@@ -224,21 +223,8 @@ function parseDetailedFailureLine(
     };
   }
 
-  const cargo = CARGO_TEST_FAIL_RE.exec(trimmed);
-  if (cargo?.[1]) {
-    return {
-      subject: cargo[1],
-      reason: (cargo[2] ?? '').trim() || 'test failed',
-    };
-  }
-
-  const goTest = GO_TEST_FAIL_RE.exec(trimmed);
-  if (goTest?.[1]) {
-    return {
-      subject: goTest[1],
-      reason: (goTest[2] ?? '').trim() || 'test failed',
-    };
-  }
+  const runnerFailure = parseRunnerFailure(trimmed);
+  if (runnerFailure) return runnerFailure;
 
   const generic = GENERIC_FAIL_RE.exec(trimmed);
   if (generic?.[1] && !generic[1].startsWith('(') && !/^\d+$/.test(generic[1])) {

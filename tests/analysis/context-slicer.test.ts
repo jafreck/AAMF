@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec, type TaskSpec } from '../../src/spec/index.js';
+import { resolveTargetLanguagePack } from '../../src/languages/index.js';
 import {
   extractSourceGraphSnapshot,
   extractTargetApiSignatures,
@@ -49,6 +50,18 @@ function seedContextDb(dbPath: string): void {
 }
 
 describe('analysis/context-slicer', () => {
+  it('uses the supplied pack syntax and does not infer a built-in syntax for unknown files', () => {
+    const pack = {
+      ...resolveTargetLanguagePack('toy', { toy: { sourceExtension: '.toy', sourceExtensions: ['toyinc'] } }),
+      apiSyntax: { declaration: /^\s*expose\s+/ },
+    };
+    const files = [
+      { path: 'src/thing.toyinc', content: 'expose count()\npub fn wrong() {}' },
+      { path: 'src/other.unknown', content: 'pub fn also_wrong() {}' },
+    ];
+    expect(extractTargetApiSignatures(files)).toBe('');
+    expect(extractTargetApiSignatures(files, { languagePack: pack })).toBe('### `src/thing.toyinc`\n- `expose count()`');
+  });
   let workDir: string;
   let graph: SourceGraphSnapshot;
 

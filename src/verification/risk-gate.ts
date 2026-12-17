@@ -6,6 +6,8 @@
 
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { isCommentOnlyLine, type DiffSyntaxPack } from '../languages/diff-syntax.js';
+import { BUILT_IN_LANGUAGE_METADATA, resolveManifestFormat } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import type {
   AuthoredDelta,
@@ -17,6 +19,8 @@ import type {
 } from '../spec/contracts.js';
 import type { AuditMode } from '../spec/schema.js';
 import { classifyUnifiedDiff, type ManifestFileContent } from './static-gates.js';
+
+type RiskPack = Pick<LanguagePackMetadata, 'apiSyntax' | 'riskSyntax' | 'policyPatterns' | 'pureModuleDeclaration'> & DiffSyntaxPack;
 
 export interface RiskEvaluationInput {
   readonly planHash: string;
@@ -44,7 +48,7 @@ export interface RiskEvaluationInput {
   readonly publicBoundaryPaths?: readonly string[];
   /** Passing tests attributable to this task, not the unit-wide test total. */
   readonly independentTestsPassed?: number;
-  readonly languagePack?: Pick<LanguagePackMetadata, 'unitRootBarrels' | 'policyPatterns'>;
+  readonly languagePack?: RiskPack;
   /**
    * When true and production added lines are present in `unifiedDiff`, evaluate
    * concurrency/unsafe risk from the actual landed target diff instead of stale
@@ -62,45 +66,19 @@ export interface RiskDecision {
   readonly sampleHashValue: number;
 }
 
-const CFG_TEST_LINE_RE = /^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
-const HARD_WIRE_OR_ABI_FORMAT_RE =
-  /#\[repr\s*\([^)]*\b(?:C|packed|align)\b|\bpub\s+extern\b|#\[(?:no_mangle|export_name)\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b|\b(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
-const PRIMITIVE_OR_TRANSPARENT_REPR_RE =
-  /#\[repr\s*\(\s*(?:u8|i8|u16|i16|u32|i32|u64|i64|usize|isize|transparent)\b/;
-const FFI_OR_EXTERN_CONTEXT_RE =
-  /(?:#\[(?:no_mangle|export_name)\b|\b(?:unsafe\b|extern\s+"[^"]+"|pub\s+extern\b|c_void\b|c_char\b|c_int\b|HRESULT\b|GUID\b|IUnknown\b))/;
-const CONCURRENCY_UNSAFE_PLATFORM_RE =
-  /#\[cfg\s*\(\s*(?:target_|unix\b|windows\b|macos\b|linux\b)|\b(?:unsafe\b|extern\s+"[^"]+"|std::sync::(?:Mutex|RwLock|Condvar|Barrier|atomic::|mpsc::)|Atomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)|Mutex\b|RwLock\b|std::thread|tokio::spawn|pthread_|libc::|syscall\b|sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b|DllImport\b|LibraryImport\b|Marshal\.|ctypes\b|cffi\b|process\.dlopen\b)/;
-const PURE_MODULE_DECL_LINE_RE =
-  /^\s*(?:(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;|export\s+\*\s+from\s+['"][^'"]+['"]\s*;?|from\s+\.[A-Za-z0-9_.]+\s+import\s+[A-Za-z0-9_,\s*]+)$/;
-
-export function isCommentOnlyLine(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed) return true;
-  if (trimmed.startsWith('//')) return true;
-  if (trimmed.startsWith('/*')) {
-    const closeIdx = trimmed.indexOf('*/', 2);
-    return closeIdx === -1 || trimmed.slice(closeIdx + 2).trim().length === 0;
-  }
-  if (trimmed === '*' || trimmed.startsWith('* ') || trimmed.startsWith('*\t')) return true;
-  if (trimmed === '*/') return true;
-  // Shell/Python/YAML comments (never Rust attributes `#[...]` or `#![...]` or C preprocessor `#define`)
-  if (trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed)) return true;
-  return false;
-}
-
-const EXTERNAL_BINARY_OR_FFI_MANIFEST_RE =
-  /\b(?:cdylib|staticlib)\b|\[\[\s*bin\s*\]\]|"bin"\s*:/;
+const wireFormat = /\b(?:proto[23]|wire_format|wireType|varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
+const concurrencyPrimitives = /\b(?:Mutex|RwLock)\b/;
 
 /**
  * Scope `publicBoundaryPaths` for task-level risk gating to genuine external
  * boundary units: L0 foundational hubs, leaf deliverables with no downstream
- * workspace dependents, or units whose manifest declares `cdylib`/`staticlib`/`bin`.
+ * workspace dependents, or units whose manifest declares an external target.
  */
 export function resolveUnitPublicBoundaryPaths(
   plan: Pick<FrozenPlan, 'units'>,
   unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'dependsOn' | 'isPublicBoundary'>,
   manifests: readonly ManifestFileContent[],
+  pack?: Pick<LanguagePackMetadata, 'manifestFormats'>,
 ): string[] {
   if (!unit.isPublicBoundary) return [];
   const isL0Foundation = unit.dependsOn.length === 0;
@@ -111,7 +89,7 @@ export function resolveUnitPublicBoundaryPaths(
   const unitManifestDeclaresExternalTarget = manifests.some((m) => {
     const nm = normalizePath(m.path);
     return (nm === normUnitTarget || nm.startsWith(`${normUnitTarget}/`))
-      && EXTERNAL_BINARY_OR_FFI_MANIFEST_RE.test(m.content);
+      && resolveManifestFormat(nm, pack)?.declaresExternalTarget?.(m.content);
   });
   return isL0Foundation || !hasDownstreamDependents || unitManifestDeclaresExternalTarget
     ? [unit.targetPath]
@@ -148,13 +126,14 @@ function extractProductionAddedLines(diff: string, testFilePaths: ReadonlySet<st
   return result;
 }
 
-function isPureModuleDeclDiff(wiringDiff: string): boolean {
+function isPureModuleDeclDiff(wiringDiff: string, pack?: RiskPack): boolean {
   const changed = wiringDiff
     .split(/\r?\n/)
     .filter((l) => (l.startsWith('+') && !l.startsWith('+++ ')) || (l.startsWith('-') && !l.startsWith('--- ')))
     .map((l) => l.slice(1).trim())
     .filter(Boolean);
-  return changed.length > 0 && changed.every((l) => PURE_MODULE_DECL_LINE_RE.test(l));
+  const packs = pack ? [pack] : BUILT_IN_LANGUAGE_METADATA;
+  return changed.length > 0 && changed.every((line) => packs.some((p) => p.pureModuleDeclaration?.test(line)));
 }
 
 function matchesAnyPath(changed: readonly string[], targets: readonly string[]): boolean {
@@ -181,19 +160,19 @@ export interface ProductionDiffHardRisk {
  */
 export function detectProductionDiffHardRisk(
   unifiedDiff: string,
-  languagePack?: Pick<LanguagePackMetadata, 'policyPatterns'>,
+  languagePack?: RiskPack,
   testFilePaths?: ReadonlySet<string>,
 ): ProductionDiffHardRisk {
   const effectiveTestPaths =
     testFilePaths
     ?? new Set(
-      classifyUnifiedDiff(unifiedDiff)
+      classifyUnifiedDiff(unifiedDiff, { languagePack })
         .files.filter((f) => f.isTestFile)
         .map((f) => normalizePath(f.path)),
     );
-  const prodAddedLines = extractProductionAddedLines(unifiedDiff, effectiveTestPaths).filter(
-    (l) => !isCommentOnlyLine(l) && !CFG_TEST_LINE_RE.test(l),
-  );
+  const packs = languagePack ? [languagePack] : BUILT_IN_LANGUAGE_METADATA;
+  const prodAddedLines = extractProductionAddedLines(unifiedDiff, effectiveTestPaths)
+    .filter((line) => !isCommentOnlyLine(line) && !packs.some((pack) => pack.apiSyntax?.testModule?.test(line)));
   if (prodAddedLines.length === 0) {
     return {
       hasWireOrAbi: false,
@@ -201,15 +180,17 @@ export function detectProductionDiffHardRisk(
       productionAddedLineCount: 0,
     };
   }
-  const hasFfiContext = prodAddedLines.some((l) => FFI_OR_EXTERN_CONTEXT_RE.test(l));
+  const risks = packs.flatMap((pack) => pack.riskSyntax ? [pack.riskSyntax] : []);
+  const hasFfiContext = prodAddedLines.some((line) => risks.some((risk) => risk.ffiContext?.test(line)));
   const hasWireOrAbi = prodAddedLines.some(
-    (l) => HARD_WIRE_OR_ABI_FORMAT_RE.test(l) || (hasFfiContext && PRIMITIVE_OR_TRANSPARENT_REPR_RE.test(l)),
+    (line) => wireFormat.test(line) || risks.some((risk) =>
+      risk.externalAbi?.test(line) || (hasFfiContext && risk.abiRepresentation?.test(line)),
+    ),
   );
-  const packFfiRegexes = (languagePack?.policyPatterns?.ffiPatterns ?? []).flatMap((raw) => {
-    try { return [new RegExp(raw)]; } catch { return []; }
-  });
+  const packFfiRegexes = (languagePack?.policyPatterns?.ffiPatterns ?? []).map((raw) => new RegExp(raw));
   const hasConcurrencyUnsafeOrPlatform = prodAddedLines.some(
-    (l) => CONCURRENCY_UNSAFE_PLATFORM_RE.test(l) || packFfiRegexes.some((re) => re.test(l)),
+    (line) => concurrencyPrimitives.test(line) || risks.some((risk) => risk.concurrencyUnsafeOrPlatform?.test(line))
+      || packFfiRegexes.some((re) => re.test(line)),
   );
   return {
     hasWireOrAbi,
@@ -234,7 +215,7 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   let hasHardTrigger = false;
 
   const changedPaths = [...input.authoredDelta.added, ...input.authoredDelta.modified, ...input.authoredDelta.deleted].map(normalizePath);
-  const diffClass = classifyUnifiedDiff(input.unifiedDiff);
+  const diffClass = classifyUnifiedDiff(input.unifiedDiff, { languagePack: input.languagePack });
   const testFilePaths = new Set(
     diffClass.files.filter((f) => f.isTestFile).map((f) => normalizePath(f.path)),
   );
@@ -272,7 +253,7 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const hasNonTrivialWiring =
     wiringPaths.length > 0
     && !input.isPureModuleDeclarationWiring
-    && !(input.wiringDiff !== undefined && isPureModuleDeclDiff(input.wiringDiff));
+    && !(input.wiringDiff !== undefined && isPureModuleDeclDiff(input.wiringDiff, input.languagePack));
   if (hasNonTrivialWiring) {
     reasons.push('non-declaration-wiring');
     riskScore += 15;

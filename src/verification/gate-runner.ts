@@ -6,7 +6,8 @@
 
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
+import { parseTestOutput } from '../languages/test-output.js';
+import type { LanguagePackMetadata } from '../languages/types.js';
 import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
 
@@ -197,102 +198,7 @@ export class GateRunner {
   }
 }
 
-// ─── Test Runner Output Parsing ──────────────────────────────────────────────
-
-export type TestRunnerKind = 'auto' | 'cargo' | 'vitest' | 'jest' | 'pytest' | 'go' | 'dotnet';
-
-export interface ParsedTestCounts {
-  readonly runner: Exclude<TestRunnerKind, 'auto'> | 'unknown';
-  readonly testsDiscovered: number;
-  readonly testsPassed: number;
-  readonly testsFailed: number;
-  readonly testsSkipped: number;
-}
-
-const makeCounts = (runner: ParsedTestCounts['runner'], passed: number, failed: number, skipped: number, discovered = passed + failed + skipped): ParsedTestCounts => ({
-  runner,
-  testsDiscovered: discovered,
-  testsPassed: passed,
-  testsFailed: failed,
-  testsSkipped: skipped,
-});
-
-const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: string) => ParsedTestCounts | undefined>> = {
-  cargo(out) {
-    let matched = false;
-    let passed = 0, failed = 0, skipped = 0;
-    for (const m of out.matchAll(/test result:\s*(?:ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored;/gi)) {
-      matched = true;
-      passed += Number(m[1]);
-      failed += Number(m[2]);
-      skipped += Number(m[3]);
-    }
-    return matched ? makeCounts('cargo', passed, failed, skipped) : undefined;
-  },
-  dotnet(out) {
-    let matched = false;
-    let passed = 0, failed = 0, skipped = 0, total = 0;
-    for (const m of out.matchAll(/(?:Passed!|Failed!)\s*-\s*Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+),\s*Total:\s*(\d+)/gi)) {
-      matched = true;
-      failed += Number(m[1]);
-      passed += Number(m[2]);
-      skipped += Number(m[3]);
-      total += Number(m[4]);
-    }
-    if (matched) return makeCounts('dotnet', passed, failed, skipped, total);
-    const totalMatch = /Total tests:\s*(\d+)/i.exec(out);
-    if (!totalMatch) return undefined;
-    return makeCounts('dotnet', Number(/^\s*Passed:\s*(\d+)/im.exec(out)?.[1] ?? 0), Number(/^\s*Failed:\s*(\d+)/im.exec(out)?.[1] ?? 0), Number(/^\s*Skipped:\s*(\d+)/im.exec(out)?.[1] ?? 0), Number(totalMatch[1]));
-  },
-  vitest(out) {
-    let last: string | undefined;
-    for (const m of out.matchAll(/^\s*Tests\s+(.+)$/gm)) {
-      if (/\(\d+\)/.test(m[1]!) && /(?:passed|failed|skipped|todo)/.test(m[1]!)) last = m[1];
-    }
-    if (!last) return undefined;
-    const passed = Number(/(\d+)\s+passed/.exec(last)?.[1] ?? 0);
-    const failed = Number(/(\d+)\s+failed/.exec(last)?.[1] ?? 0);
-    const skipped = Number(/(\d+)\s+(?:skipped|todo)/.exec(last)?.[1] ?? 0);
-    return makeCounts('vitest', passed, failed, skipped, Number(/\((\d+)\)/.exec(last)?.[1] ?? passed + failed + skipped));
-  },
-  jest(out) {
-    let last: RegExpExecArray | undefined;
-    for (const m of out.matchAll(/^\s*Tests:\s+(.+?,\s*(\d+)\s+total)\s*$/gm)) last = m;
-    if (!last) return undefined;
-    const s = last[1]!;
-    return makeCounts('jest', Number(/(\d+)\s+passed/.exec(s)?.[1] ?? 0), Number(/(\d+)\s+failed/.exec(s)?.[1] ?? 0), Number(/(\d+)\s+(?:skipped|pending|todo)/.exec(s)?.[1] ?? 0), Number(last[2]));
-  },
-  pytest(out) {
-    if (/\bno tests ran\b/i.test(out) || /\bcollected\s+0\s+items\b/i.test(out)) return makeCounts('pytest', 0, 0, 0, 0);
-    let last: string | undefined;
-    for (const m of out.matchAll(/=+\s*([^=\n]+?\b(?:passed|failed|error|skipped|xfailed|xpassed)\b[^=\n]*?)\s+in\s+[0-9.]+s\s*=+/gi)) last = m[1];
-    if (!last) return undefined;
-    return makeCounts('pytest', Number(/(\d+)\s+passed/.exec(last)?.[1] ?? 0), Number(/(\d+)\s+failed/.exec(last)?.[1] ?? 0) + Number(/(\d+)\s+errors?/.exec(last)?.[1] ?? 0), Number(/(\d+)\s+skipped/.exec(last)?.[1] ?? 0));
-  },
-  go(out) {
-    const pass = out.match(/^---\s+PASS:\s+/gm)?.length ?? 0;
-    const fail = out.match(/^---\s+FAIL:\s+/gm)?.length ?? 0;
-    const skip = out.match(/^---\s+SKIP:\s+/gm)?.length ?? 0;
-    if (pass + fail + skip > 0) return makeCounts('go', pass, fail, skip);
-    let okPkgs = 0, failPkgs = 0, saw = false;
-    for (const line of out.split(/\r?\n/)) {
-      if (/^\?\s+\S+\s+\[no test files\]/.test(line)) saw = true;
-      else if (/^ok\s+\S+\s+/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
-      else if (/^FAIL\s+\S+/.test(line)) { saw = true; failPkgs++; }
-    }
-    return saw ? makeCounts('go', okPkgs, failPkgs, 0) : undefined;
-  },
-};
-
-export function parseTestCounts(stdout: string, stderr: string, runner: TestRunnerKind = 'auto'): ParsedTestCounts {
-  const combined = stripVTControlCharacters(`${stdout}\n${stderr}`);
-  if (runner !== 'auto') return TEST_PARSERS[runner](combined) ?? makeCounts(runner, 0, 0, 0, 0);
-  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go'] as const) {
-    const parsed = TEST_PARSERS[key](combined);
-    if (parsed) return parsed;
-  }
-  return makeCounts('unknown', 0, 0, 0, 0);
-}
+export { parseTestCounts, type ParsedTestCounts } from '../languages/test-output.js';
 
 // ─── Command-Based Executable Gate & Contract Witness Gate ───────────────────
 
@@ -308,14 +214,15 @@ export interface CommandGateConfig {
   readonly readableRoots?: readonly string[];
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
-  readonly testRunner?: TestRunnerKind;
+  readonly testRunner?: string;
+  readonly languagePack?: Pick<LanguagePackMetadata, 'testOutputs'>;
 }
 
 export function extractDiagnosticPaths(stdout: string, stderr: string): string[] {
   const paths = new Set<string>();
   for (const text of [stderr, stdout]) {
     for (const line of text.split(/\r?\n/)) {
-      const match = /(?:-->\s*|(?:^|\s)(?:at\s+)?)([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|go|py|cs|java|c|h|cpp|hpp)):(\d+)(?::\d+)?/.exec(line);
+      const match = /(?:-->\s*|(?:^|\s)(?:at\s+)?)([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_+-]+):\d+(?::\d+)?/.exec(line);
       if (match?.[1]) paths.add(match[1]!.replaceAll('\\', '/').replace(/^\.\//, ''));
     }
   }
@@ -329,8 +236,7 @@ export interface CommandGateInput {
 function buildExcerpt(stdout: string, stderr: string, maxChars = 3000): string {
   const text = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n') || '(no output)';
   if (text.length <= maxChars) return text;
-  // Preserve both leading compiler context and trailing test failure / panic details
-  // (e.g. Cargo's `failures:` summary sits at the end of stdout after `test ... ok` lines).
+  // Preserve both leading compiler context and trailing test failure details.
   const headLen = Math.floor(maxChars * 0.25);
   const tailLen = maxChars - headLen;
   return `${text.slice(0, headLen)}\n... (truncated ${text.length - maxChars} chars) ...\n${text.slice(-tailLen)}`;
@@ -369,20 +275,8 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
         findings[0] = { ...findings[0], filePath: diagnosticPaths[0], repairPaths: diagnosticPaths };
       }
       if (config.kind === 'test') {
-        const counts = parseTestCounts(res.stdout, res.stderr, config.testRunner ?? 'auto');
-        Object.assign(evidence, { testRunner: counts.runner, testsDiscovered: counts.testsDiscovered, testsPassed: counts.testsPassed, testsFailed: counts.testsFailed, testsSkipped: counts.testsSkipped });
-        if (counts.runner === 'cargo') {
-          const outcomes = [...res.stdout.matchAll(/^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)(?=\s|$)/gm)];
-          const seen = new Set<string>();
-          const passing = new Set<string>();
-          for (const [, name, outcome] of outcomes) {
-            if (!name) continue;
-            if (seen.has(name)) passing.delete(name);
-            else if (outcome === 'ok') passing.add(name);
-            seen.add(name);
-          }
-          if (passing.size > 0) evidence['passedTestNames'] = [...passing];
-        }
+        const { runner, ...results } = parseTestOutput(res.stdout, res.stderr, config.testRunner, config.languagePack);
+        Object.assign(evidence, { testRunner: runner, ...results });
       }
       return { gateName: config.name, tier: config.tier, passed: ok, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence };
     },

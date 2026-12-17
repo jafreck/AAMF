@@ -6,7 +6,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { posix } from 'node:path';
+import { isModuleEntryFile } from '../../languages/metadata.js';
 import {
   FrozenPlanSchema,
   type BoundaryContract,
@@ -207,7 +207,6 @@ export function freezeExecutablePlan(
     pack,
     maxLines,
   } = built;
-  const barrels = new Set(pack.unitRootBarrels.map(norm));
 
   const postCoalesceById = new Map(working.map((w) => [w.id, w]));
   const addPostCoalesceAcyclicDep = (from: string, to: string): boolean => {
@@ -325,10 +324,7 @@ export function freezeExecutablePlan(
     const crossUnitFanOut = crossUnitFanOutByTask.get(w.id)!.size;
     const crossUnitExportedRefs = crossUnitExportedSymsByTask.get(w.id)!.size;
 
-    const isBarrel = w.chunk.ownedPaths.some((p) => {
-      const b = posix.basename(p);
-      return barrels.has(b) || barrels.has(`src/${b}`) || b === 'mod.rs' || b === 'index.ts' || b === '__init__.py';
-    });
+    const isBarrel = w.chunk.ownedPaths.some((p) => isModuleEntryFile(p, pack));
     const downstreamUnitCount = downstreamUnitCountById.get(w.unitId) ?? 0;
     const isTerminalPublic = unit.isPublicBoundary === true && downstreamUnitCount === 0;
     const touchesPublicApi =

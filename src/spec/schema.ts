@@ -11,6 +11,7 @@
 import { z } from 'zod';
 import { AgentRoleSchema, ModelTierSchema } from './contracts.js';
 import { normalizeSourceExcludePatterns } from './source-scope.js';
+import { getDefaultSourceExcludes } from '../languages/metadata.js';
 
 // ─── Source Section ──────────────────────────────────────────────────────────
 
@@ -59,9 +60,7 @@ export const SourceSpecSchema = z.object({
   /** Source branch identity recorded in Lore fingerprints. */
   branch: z.string().min(1).default('main'),
   /** Root-relative globs excluded from source scanning and SCIP indexing. */
-  exclude: z.array(z.string()).default([
-    'node_modules', '.git', 'dist', 'build', '__pycache__',
-  ]).transform(normalizeSourceExcludePatterns),
+  exclude: z.array(z.string()).default(getDefaultSourceExcludes).transform(normalizeSourceExcludePatterns),
   /** Root-relative globs included in source scanning and SCIP indexing. */
   include: z.array(z.string().min(1)).min(1).default(['**/*']),
   /** Optional explicit entry-point source paths. */
@@ -385,6 +384,8 @@ export const LanguagePromptHintsSchema = z.object({
   idiomsNote: z.string().min(1).optional(),
   moduleLayoutNote: z.string().min(1).optional(),
   stubSyntax: z.string().min(1).optional(),
+  spineVisibility: z.string().min(1).optional(),
+  testRaceRepair: z.string().min(1).optional(),
 }).strict();
 
 export const LanguageCacheSeedSchema = z.object({
@@ -407,11 +408,13 @@ export const LanguagePolicyPatternsSchema = z.object({
 export const LanguagePackOverrideSchema = z.object({
   aliases: z.array(z.string().min(1)).optional(),
   sourceExtension: z.string().min(1).optional(),
+  sourceExtensions: z.array(z.string().min(1)).optional(),
   usesSrcSubdir: z.boolean().optional(),
   estimatedLinesPerStub: z.number().int().min(1).optional(),
   manifestNames: z.array(z.string().min(1)).optional(),
   manifestExtensions: z.array(z.string().min(1)).optional(),
   unitRootBarrels: z.array(z.string().min(1)).optional(),
+  moduleEntryNames: z.array(z.string().min(1).regex(/^[^/\\]+$/)).optional(),
   excludedDirs: z.array(z.string().min(1)).optional(),
   buildOutputMarkers: z.array(LanguageBuildMarkerSchema).optional(),
   targetIndexExcludeGlobs: z.array(z.string().min(1)).optional(),
