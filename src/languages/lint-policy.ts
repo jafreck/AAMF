@@ -180,17 +180,15 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
         continue;
       }
       if (quote === '"') {
-        if (ch === '\\') {
-          const next = command[i + 1];
-          if (next !== undefined && /[$`"\\\n]/.test(next)) {
-            if (next === '\n') {
-              i += 2;
-              continue;
-            }
-            escaped = true;
-            i++;
-            continue;
-          }
+        const next = command[i + 1];
+        if (ch === '\\' && next === '\n') {
+          i += 2;
+          continue;
+        }
+        if (ch === '\\' && next !== undefined && /[$`"\\]/.test(next)) {
+          escaped = true;
+          i++;
+          continue;
         }
         if (ch === '"') {
           quote = null;

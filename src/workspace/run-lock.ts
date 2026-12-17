@@ -265,16 +265,14 @@ export class RunLock {
           if (error.code !== 'EEXIST') throw err;
 
           let inspected = await this.inspectLockFile();
-          if (inspected.kind === 'missing') continue;
-
           if (inspected.kind === 'corrupt') {
             const ageMs = inspected.mtimeMs !== undefined ? Date.now() - inspected.mtimeMs : Infinity;
             if (inspected.raw.trim().length === 0 || ageMs < CORRUPT_LOCK_GRACE_MS) {
               await sleep(CORRUPT_LOCK_GRACE_MS);
               inspected = await this.inspectLockFile();
-              if (inspected.kind === 'missing') continue;
             }
           }
+          if (inspected.kind === 'missing') continue;
 
           if (inspected.kind === 'valid' && this.isActiveLock(inspected.metadata)) {
             throw new ActiveRunLockError(this.lockPath, inspected.metadata);

@@ -117,6 +117,7 @@ describe('durable state recovery', () => {
           afterGitCas: ({ kind }) => { if (phase === 'cas' && kind === 'rewind') throw new Error('crash'); },
           afterProjection: ({ kind }) => { if (phase === 'projection' && kind === 'rewind') throw new Error('crash'); },
         });
+
         await expect(h.repo.rewindToSafePoint(h.ledger, 'init')).rejects.toThrow('crash');
         expect(h.ledger.getRecovery()?.state).toBe(phase === 'intent' ? 'pending' : 'fenced');
         h.repo.setFaultInjector();
@@ -127,6 +128,46 @@ describe('durable state recovery', () => {
         expect((await h.repo.reconcile(h.ledger)).status).toBe('clean');
       } finally { h.ledger.close(); }
     }
+  });
+
+  it('keeps version identities across rewinds and reconciles an interrupted restore of a retained cut', async () => {
+    const h = await stack('rewind-unit-versions');
+    const unit = 'path/to/unit';
+    try {
+      await h.repo.recordSafePoint(h.ledger, { generation: 0, name: 'init', kind: 'stage', commitOid: h.init.commitOid, treeOid: h.init.treeOid, unitCerts: [] });
+      const first = await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage', expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid });
+      const firstCert = cert(unit, first.commitOid, first.treeOid);
+      await h.repo.recordUnitCertificate(h.ledger, { generation: 0, cert: firstCert });
+      await h.repo.recordSafePoint(h.ledger, { generation: 0, name: 'cut-1', kind: 'cut', commitOid: first.commitOid, treeOid: first.treeOid, unitCerts: [firstCert] });
+      expect(h.ledger.getSafePoint('cut-1')?.unitCerts[0]?.commitOid).toBe(first.commitOid);
+      const reset = await h.repo.rewindToSafePoint(h.ledger, 'init');
+      const nextVersion = await h.repo.nextUnitVersion(unit, h.ledger.getUnit(unit)?.unitVersion);
+      expect(nextVersion).toBe(2);
+      const second = await h.repo.promote(h.ledger, { generation: reset.generation, planHash: 'plan', kind: 'stage', expectedParentCommit: reset.commitOid, resultTreeOid: reset.treeOid });
+      await h.repo.recordUnitCertificate(h.ledger, { generation: reset.generation, cert: {
+        ...cert(unit, second.commitOid, second.treeOid), generation: reset.generation, unitVersion: nextVersion,
+      } });
+      expect(h.ledger.getSafePoint('cut-1')?.unitCerts[0]?.commitOid).toBe(first.commitOid);
+      const oldVersionRef = h.repo.unitVersionRef(unit, 1);
+      const gitDir = `--git-dir=${await h.repo.getGitDir()}`;
+      await exec('git', [gitDir, 'update-ref', oldVersionRef, second.commitOid]);
+      const recoveryBeforeFailedPreflight = h.ledger.getRecovery();
+      await expect(h.repo.rewindToSafePoint(h.ledger, 'cut-1')).rejects.toBeInstanceOf(ImmutableRefConflictError);
+      expect(h.ledger.getRecovery()).toEqual(recoveryBeforeFailedPreflight);
+      expect(await h.repo.getTipCommit()).toBe(second.commitOid);
+      expect(h.ledger.getRunMeta()?.generation).toBe(reset.generation);
+      await exec('git', [gitDir, 'update-ref', oldVersionRef, first.commitOid]);
+      expect(await h.repo.getRef(oldVersionRef)).toBe(first.commitOid);
+      h.repo.setFaultInjector({ afterGitCas: ({ kind }) => { if (kind === 'rewind') throw new Error('crash'); } });
+      await expect(h.repo.rewindToSafePoint(h.ledger, 'cut-1')).rejects.toThrow('crash');
+      h.repo.setFaultInjector();
+      expect((await h.repo.reconcile(h.ledger)).status).toBe('replayed');
+      expect((await h.repo.reconcile(h.ledger)).status).toBe('clean');
+      expect(await h.repo.getUnitTip(unit)).toBe(first.commitOid);
+      expect(h.ledger.getUnit(unit)?.cert?.commitOid).toBe(first.commitOid);
+      expect(await h.repo.getRef(h.repo.unitVersionRef(unit, 2))).toBe(second.commitOid);
+      expect(await h.repo.nextUnitVersion(unit)).toBe(3);
+    } finally { h.ledger.close(); }
   });
 
   it('reuses an explicit rewind for the same target after fencing or Git CAS', async () => {

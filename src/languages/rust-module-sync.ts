@@ -280,14 +280,12 @@ export async function syncRustModuleTree(
           const parentExists = await pathExistsAsFile(parentFile);
           const parentAlreadyDeclares =
             parentExists && hasModuleDeclaration(await readFile(parentFile, 'utf-8'), childIdent);
-          if (!parentAlreadyDeclares) {
-            const ancestorDir = join(srcDir, ...moduleSegments.slice(0, depth + 1));
-            if (hasPreExistingRsInModuleSubtree(ancestorDir, resolvedRsFiles, onlyFilesSet, libRs, mainRs)) {
-              logger?.warn(
-                `Skipping Rust module declaration for "${rel}": ancestor module "${moduleSegments.slice(0, depth + 1).join('::')}" is undeclared in ${basename(parentFile)} and contains pre-existing files outside the active transaction`,
-              );
-              break;
-            }
+          const ancestorDir = join(srcDir, ...moduleSegments.slice(0, depth + 1));
+          if (!parentAlreadyDeclares && hasPreExistingRsInModuleSubtree(ancestorDir, resolvedRsFiles, onlyFilesSet, libRs, mainRs)) {
+            logger?.warn(
+              `Skipping Rust module declaration for "${rel}": ancestor module "${moduleSegments.slice(0, depth + 1).join('::')}" is undeclared in ${basename(parentFile)} and contains pre-existing files outside the active transaction`,
+            );
+            break;
           }
         }
         if (await ensureModuleDeclaration(root, parentFile, childIdent, updatedFiles, explicitPathAttr)) {
