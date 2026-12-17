@@ -640,11 +640,14 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       for (const obId of branch.dischargedObligations) {
         const ob = ctx.obligationLedger.get(obId);
         if (ob && ob.status === 'open') {
-          const updated = ctx.obligationLedger.discharge(
-            ob.id,
-            currentUnitTreeOid,
-            `Recovered from unit WIP checkpoint (${loadedWip.commitOid.slice(0, 12)})`,
-          );
+          const updated = ctx.obligationLedger.discharge(ob.id, {
+            kind: 'task-completion',
+            treeOid: currentUnitTreeOid,
+            taskId: ob.ownerTaskId ?? 'wip-recovery',
+            unitId: unit.id,
+            provenance: `unit-wip:${loadedWip.commitOid}`,
+            summary: `Recovered from unit WIP checkpoint (${loadedWip.commitOid.slice(0, 12)})`,
+          });
           ctx.ledger.upsertObligation(generation, updated);
         }
       }
@@ -1546,11 +1549,16 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
         const taskDebtPrefix = `audit-debt:${unit.id}:task:`;
         for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open', unitId: unit.id })) {
           if (ob.id.startsWith(taskDebtPrefix)) {
-            const updated = ctx.obligationLedger.discharge(
-              ob.id,
+            const updated = ctx.obligationLedger.discharge(ob.id, {
+              kind: 'unit-certificate',
               treeOid,
-              `Superseded by Unit Gate audit (${gateOutcome.certStatus}) for unit "${unit.id}"`,
-            );
+              unitId: unit.id,
+              unitVersion: cert.unitVersion,
+              certCommitOid: cert.commitOid,
+              evidenceClass: cert.evidenceClass,
+              status: cert.status,
+              summary: `Superseded by Unit Gate audit (${gateOutcome.certStatus}) for unit "${unit.id}"`,
+            });
             ctx.ledger.upsertObligation(generation, updated);
           }
         }
@@ -1603,18 +1611,45 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       await ctx.worktreePool.promoteSeed(unitLease.cacheDir, ctx.cacheKey, ctx.languagePack.cacheSeed);
     }
 
-    // Discharge unit source-file obligations
+    // Discharge unit source-file obligations and certify task-discharged placeholders at the published unit tree
     const unitSourceSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
-    for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
-      const belongs =
-        ob.kind === 'source-file'
+    for (const ob of ctx.obligationLedger.list()) {
+      const belongsSource =
+        ob.status === 'open'
+        && ob.kind === 'source-file'
         && (ob.unitId === unit.id || unitSourceSet.has(normalizeSourcePath(ob.subject)));
-      if (belongs) {
-        const updated = ctx.obligationLedger.discharge(
-          ob.id,
-          publish.treeOid,
-          `Unit "${unit.id}" reached ${cert.status} (${cert.evidenceClass})`,
-        );
+      if (belongsSource) {
+        const updated = ctx.obligationLedger.discharge(ob.id, {
+          kind: 'unit-certificate',
+          treeOid: publish.treeOid,
+          unitId: unit.id,
+          unitVersion: cert.unitVersion,
+          certCommitOid: cert.commitOid,
+          evidenceClass: cert.evidenceClass,
+          status: cert.status,
+          summary: `Unit "${unit.id}@v${cert.unitVersion}" reached ${cert.status} (${cert.evidenceClass})`,
+        });
+        ctx.ledger.upsertObligation(generation, updated);
+        continue;
+      }
+      if (
+        ob.kind === 'skeleton-placeholder'
+        && ob.unitId === unit.id
+        && ob.status === 'discharged'
+        && ob.evidenceTreeOid !== publish.treeOid
+      ) {
+        const originTask = ob.witness?.kind === 'task-completion' ? ob.witness.taskId : ob.ownerTaskId;
+        const updated = ctx.obligationLedger.discharge(ob.id, {
+          kind: 'unit-certificate',
+          treeOid: publish.treeOid,
+          unitId: unit.id,
+          unitVersion: cert.unitVersion,
+          certCommitOid: cert.commitOid,
+          evidenceClass: cert.evidenceClass,
+          status: cert.status,
+          ...(originTask ? { provenance: `task:${originTask}` } : {}),
+          summary: `Placeholder certified in unit "${unit.id}@v${cert.unitVersion}" (${cert.status})`,
+        });
         ctx.ledger.upsertObligation(generation, updated);
       }
     }

@@ -31,6 +31,7 @@ import {
   didChangesInvalidateShard,
   hydrateStage5AuditState,
   partitionStage4FailureClusters,
+  partitionStage5AuditShardObligations,
   runShardedCrossUnitAudit,
   selectStage5AuditShardObligations,
   serializeStage5AuditState,
@@ -2054,6 +2055,13 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       'routed-audit:leaf-a:edge',
       'build-profile:default',
     ]);
+
+    // Partitioning preserves ALL >60 obligations across consecutive batches with zero silent drops
+    const wsBatches = partitionStage5AuditShardObligations(mixedManyObs, workspaceSeamShard);
+    expect(wsBatches).toHaveLength(2);
+    expect(wsBatches[0]).toHaveLength(60);
+    expect(wsBatches[1]).toHaveLength(22);
+    expect(wsBatches.flat().map((o) => o.id)).toContain('non-code-asset:asset-079');
 
     // buildStage4WorkspaceUnitPrefix builds compact run-invariant Layer 2 without sourceFiles bloat
     const wsPrefix = buildStage4WorkspaceUnitPrefix({

@@ -513,6 +513,34 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
 
       expect(ledger.listObligations({ status: 'open' })).toHaveLength(1);
       expect(ledger.listObligations({ status: 'discharged' })[0]?.evidence).toBe('verified by test');
+
+      // Structured ObligationWitness persists cleanly inside evidence_json without bumping schema version
+      ledger.upsertObligation(0, {
+        id: 'ob-witness-1',
+        kind: 'non-code-asset',
+        subject: 'assets/logo.png',
+        status: 'discharged',
+        evidenceTreeOid: t1,
+        evidence: 'Verified asset in tree',
+        witness: {
+          kind: 'verified-artifact',
+          treeOid: t1,
+          paths: ['assets/logo.png'],
+          blobOids: { 'assets/logo.png': 'b'.repeat(40) },
+          summary: 'Verified asset in tree',
+        },
+      });
+      const persistedWitnessOb = ledger.listObligations({ status: 'discharged' }).find((o) => o.id === 'ob-witness-1');
+      expect(persistedWitnessOb?.witness).toEqual({
+        kind: 'verified-artifact',
+        treeOid: t1,
+        paths: ['assets/logo.png'],
+        blobOids: { 'assets/logo.png': 'b'.repeat(40) },
+        summary: 'Verified asset in tree',
+      });
+      expect(persistedWitnessOb?.evidence).toBe('Verified asset in tree');
+      ledger.deleteObligation(0, 'ob-witness-1');
+
       expect(ledger.listGateResults({ scopeKind: 'task', scopeId: 'T1' })).toHaveLength(1);
       expect(ledger.listUnits()).toHaveLength(1);
       expect(ledger.listTasks({ unitId: 'u1' })).toHaveLength(1);

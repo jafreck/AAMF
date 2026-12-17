@@ -215,6 +215,7 @@ export interface Stage45WorkspaceOptions {
   readonly stage4ParallelWidth?: number;
   readonly concurrency?: number;
   readonly policy?: Record<string, unknown>;
+  readonly sourceExtra?: Record<string, unknown>;
 }
 
 export function createStage45Harness(scratchSubdir: string) {
@@ -264,7 +265,7 @@ export function createStage45Harness(scratchSubdir: string) {
     const makeSpec = () =>
       parseMigrationSpec({
         projectName: options.label,
-        source: { path: sourceDir, language: 'c' },
+        source: { path: sourceDir, language: 'c', ...(options.sourceExtra ?? {}) },
         target: {
           outputPath: targetDir,
           language: 'rust',

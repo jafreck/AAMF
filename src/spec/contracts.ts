@@ -161,6 +161,84 @@ export const ObligationStatusSchema = z.enum([
 
 export type ObligationStatus = z.infer<typeof ObligationStatusSchema>;
 
+export const UnitCertStatusSchema = z.enum(['certified', 'provisional', 'blocked']);
+
+export type UnitCertStatus = z.infer<typeof UnitCertStatusSchema>;
+
+export const EvidenceClassSchema = z.enum([
+  'differential-oracle',
+  'unit-oracle',
+  'unit-tests-only',
+]);
+
+export type EvidenceClass = z.infer<typeof EvidenceClassSchema>;
+
+const ObligationWitnessBaseFields = {
+  treeOid: z.string().min(1),
+  summary: z.string().min(1),
+  verificationProfileId: z.string().min(1).optional(),
+  provenance: z.string().min(1).optional(),
+};
+
+export const CommandObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('command'),
+  gateName: z.string().min(1),
+  command: z.string().min(1).optional(),
+  exitCode: z.number().int().optional(),
+  passed: z.literal(true),
+}).strict();
+
+export const AuditorVerdictObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('auditor-verdict'),
+  shardId: z.string().min(1),
+  verdict: z.enum(['confirmed-fixed', 'invalid', 'verified']),
+  evidenceText: z.string().min(1),
+}).strict();
+
+export const VerifiedArtifactObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('verified-artifact'),
+  paths: z.array(z.string().min(1)).min(1),
+  blobOids: z.record(z.string().min(1), z.string().min(1)).optional(),
+}).strict();
+
+export const UnitCertificateObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('unit-certificate'),
+  unitId: z.string().min(1),
+  unitVersion: z.number().int().min(1),
+  certCommitOid: z.string().min(1).optional(),
+  evidenceClass: EvidenceClassSchema.optional(),
+  status: UnitCertStatusSchema.optional(),
+}).strict();
+
+export const BehavioralOracleObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('behavioral-oracle'),
+  gateName: z.string().min(1),
+  commandsRun: z.array(z.string().min(1)).min(1),
+}).strict();
+
+export const TaskCompletionObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('task-completion'),
+  taskId: z.string().min(1),
+  unitId: z.string().min(1).optional(),
+}).strict();
+
+export const ObligationWitnessSchema = z.discriminatedUnion('kind', [
+  CommandObligationWitnessSchema,
+  AuditorVerdictObligationWitnessSchema,
+  VerifiedArtifactObligationWitnessSchema,
+  UnitCertificateObligationWitnessSchema,
+  BehavioralOracleObligationWitnessSchema,
+  TaskCompletionObligationWitnessSchema,
+]);
+
+export type ObligationWitness = z.infer<typeof ObligationWitnessSchema>;
+
 export const ObligationRecordSchema = z.object({
   id: z.string().min(1),
   kind: ObligationKindSchema,
@@ -170,6 +248,7 @@ export const ObligationRecordSchema = z.object({
   status: ObligationStatusSchema,
   evidenceTreeOid: z.string().min(1).optional(),
   evidence: z.string().optional(),
+  witness: ObligationWitnessSchema.optional(),
   waiverReason: z.string().min(1).optional(),
 }).strict();
 
@@ -343,6 +422,7 @@ export const Stage5AuditShardSnapshotSchema = z.object({
   lastPassed: z.boolean(),
   pendingConfirmation: z.boolean().optional(),
   debtEvidence: z.record(z.string(), z.string().min(1)).optional(),
+  coveredObligationIds: z.array(z.string().min(1)).optional(),
   lastCheckedFiles: z.array(z.string()),
   lastCheckedSymbols: z.array(z.string()),
 }).strict();
@@ -405,18 +485,6 @@ export const UnitStatusSchema = z.enum([
 ]);
 
 export type UnitStatus = z.infer<typeof UnitStatusSchema>;
-
-export const UnitCertStatusSchema = z.enum(['certified', 'provisional', 'blocked']);
-
-export type UnitCertStatus = z.infer<typeof UnitCertStatusSchema>;
-
-export const EvidenceClassSchema = z.enum([
-  'differential-oracle',
-  'unit-oracle',
-  'unit-tests-only',
-]);
-
-export type EvidenceClass = z.infer<typeof EvidenceClassSchema>;
 
 export const UnitCertificateSchema = z.object({
   unitId: z.string().min(1),

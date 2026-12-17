@@ -166,11 +166,16 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
         const unitSources = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
         for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
           if (ob.kind === 'source-file' && (ob.unitId === unit.id || unitSources.has(normalizeSourcePath(ob.subject)))) {
-            const updated = ctx.obligationLedger.discharge(
-              ob.id,
-              row.cert.treeOid,
-              `Recovered unit "${unit.id}" (${row.cert.status}) from authoritative certificate`,
-            );
+            const updated = ctx.obligationLedger.discharge(ob.id, {
+              kind: 'unit-certificate',
+              treeOid: row.cert.treeOid,
+              unitId: unit.id,
+              unitVersion: row.cert.unitVersion,
+              certCommitOid: row.cert.commitOid,
+              evidenceClass: row.cert.evidenceClass,
+              status: row.cert.status,
+              summary: `Recovered unit "${unit.id}@v${row.cert.unitVersion}" (${row.cert.status}) from authoritative certificate`,
+            });
             ctx.ledger.upsertObligation(ctx.getGeneration(), updated);
           }
         }

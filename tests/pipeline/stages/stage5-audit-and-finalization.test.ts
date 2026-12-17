@@ -6,7 +6,7 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
@@ -22,6 +22,7 @@ import {
   verificationProfileId,
   parseSourceRef,
   resolveSourceRefSnippetsSection,
+  settleRemainingObligations,
   stage5ScopeFlowId,
 } from '../../../src/pipeline/index.js';
 import { convergenceWaiverOptions, runWarmDeterministicGates } from '../../../src/pipeline/convergence/policy.js';
@@ -1477,5 +1478,260 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     // Integration tip must be rolled back exactly to safe/verified tree!
     expect(tipTree).toBe(verifiedSp!.treeOid);
     ledger.close();
+  });
+
+  it('partitions >60 open obligations across auditor batches without silent drops and refuses rubber-stamp settlement without concrete evidence', async () => {
+    const manyAssets = Array.from({ length: 65 }, (_, i) => ({
+      path: `refs/doc-${String(i).padStart(3, '0')}.txt`,
+      kind: 'config' as const,
+    }));
+    const ws = await harness.setupWorkspace({
+      label: 'stage5-many-obligations',
+      sourceExtra: {
+        assets: manyAssets,
+        entryPoints: ['src/app.c'],
+        buildProfiles: [{ name: 'host-default', platform: process.platform }],
+      },
+    });
+
+    const workspaceSeamPrompts: string[] = [];
+    const res = await ws
+      .makeRuntime({
+        auditor: async (req) => {
+          if (isStage5AuditRequest(req) && !req.unitId) {
+            workspaceSeamPrompts.push(req.prompt);
+          }
+          return makePassingAudit();
+        },
+      })
+      .run();
+
+    expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
+    // 65 non-code-assets + 1 entry-point + 1 build-profile = 67 obligations -> 2 auditor prompt batches (60 + 7)
+    expect(workspaceSeamPrompts.length).toBeGreaterThanOrEqual(2);
+    expect(workspaceSeamPrompts.some((p) => p.includes('Obligation batch 1/2'))).toBe(true);
+    expect(workspaceSeamPrompts.some((p) => p.includes('Obligation batch 2/2'))).toBe(true);
+    expect(workspaceSeamPrompts.some((p) => p.includes('refs/doc-064.txt'))).toBe(true);
+
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    try {
+      const obligations = ledger.listObligations();
+      const lastAssetOb = obligations.find((o) => o.id === 'non-code-asset:refs/doc-064.txt');
+      expect(lastAssetOb?.status).toBe('discharged');
+      expect(lastAssetOb?.witness?.kind).toBe('auditor-verdict');
+      expect(obligations.every((o) => o.status !== 'discharged' || o.witness !== undefined)).toBe(true);
+    } finally {
+      ledger.close();
+    }
+
+    // Fail-closed check: settleRemainingObligations must NOT rubber-stamp uncovered/missing obligations
+    const wsUncovered = await harness.setupWorkspace({
+      label: 'stage5-no-rubber-stamp',
+      withOracle: false,
+      sourceExtra: {
+        assets: [{ path: 'assets/missing.bin', role: 'deliverable', targetPath: 'crates/app/assets/missing.bin' }],
+        entryPoints: ['src/app.c'],
+        buildProfiles: [{ name: 'host-default', platform: process.platform }],
+      },
+    });
+    const fakeTree = 'd'.repeat(40);
+    const ledger2 = new RunLedger(join(wsUncovered.stateDir, 'run.db'));
+    ledger2.initRun({
+      runId: 'run-no-rubber-stamp',
+      planHash: 'p'.repeat(64),
+      activeCommit: 'c'.repeat(40),
+      status: 'running',
+      generation: 0,
+    });
+    try {
+      const obLedger = new (await import('../../../src/verification/index.js')).ObligationLedger({
+        initialRecords: [
+          { id: 'non-code-asset:assets/missing.bin', kind: 'non-code-asset', subject: 'assets/missing.bin', status: 'open' },
+          { id: 'entry-point:src/app.c', kind: 'entry-point', subject: 'src/app.c', status: 'open' },
+          { id: 'boundary-contract:core', kind: 'boundary-contract', subject: 'core ABI', status: 'open' },
+          { id: 'build-profile:host-default', kind: 'build-profile', subject: 'host-default', status: 'open' },
+        ],
+      });
+      await settleRemainingObligations(
+        {
+          spec: wsUncovered.makeSpec(),
+          ledger: ledger2,
+          obligationLedger: obLedger,
+          getGeneration: () => ledger2.getRunMeta()!.generation,
+          gitRepo: { readTreeEntries: async () => new Map() },
+        } as unknown as PipelineContext,
+        fakeTree,
+        false,
+        [{ shardId: 'workspace-seam', discoveryPassesRun: 1, lastPassed: true, coveredObligationIds: [], lastCheckedFiles: [], lastCheckedSymbols: [] }],
+      );
+      expect(obLedger.get('non-code-asset:assets/missing.bin')?.status).toBe('open');
+      expect(obLedger.get('entry-point:src/app.c')?.status).toBe('open');
+      expect(obLedger.get('boundary-contract:core')?.status).toBe('open');
+      expect(obLedger.get('build-profile:host-default')?.status).toBe('open');
+    } finally {
+      ledger2.close();
+    }
+  });
+
+  it('re-verifies tree-bound Stage 5 obligations onto finalTree when finalization mutates the tree, and rolls back if a deliverable asset disappears', async () => {
+    // Part A: valid finalization advancing finalTree !== verifiedTree keeps differentially-verified with fresh finalTree witnesses
+    const deliverableTarget = 'crates/app/assets/manifest.dat';
+    const wsAdvance = await harness.setupWorkspace({
+      label: 'stage5-final-tree-rebind',
+      sourceExtra: {
+        assets: [
+          { path: 'assets/manifest.dat', role: 'deliverable', targetPath: deliverableTarget },
+          { path: 'assets/ref.ini', kind: 'config' },
+        ],
+        entryPoints: ['src/app.c'],
+        buildProfiles: [{ name: 'host-default', platform: process.platform }],
+      },
+    });
+
+    const auditWithDeliverable = async () =>
+      makePassingAudit([
+        'crates/core/src/impl_core.rs',
+        'crates/core/src/lib.rs',
+        'crates/app/src/impl_app.rs',
+        'crates/app/src/lib.rs',
+        deliverableTarget,
+      ]);
+
+    const advanceRes = await wsAdvance
+      .makeRuntime({
+        auditor: auditWithDeliverable,
+        implementer: async (req) => {
+          const unitId = req.unitId!;
+          const rel = `crates/${unitId}/src/impl_${unitId}.rs`;
+          await writeTargetFile(req.cwd, rel, `pub fn run_${unitId}() -> i32 { 1 }\n`);
+          await writeTargetFile(req.cwd, `crates/${unitId}/src/lib.rs`, `pub mod impl_${unitId};\n`);
+          if (unitId === 'app') {
+            await writeTargetFile(req.cwd, deliverableTarget, 'version=1\n');
+          }
+          return {
+            json: {
+              status: 'completed',
+              summary: `impl ${unitId}`,
+              taskId: req.taskId!,
+              implementedFiles: unitId === 'app' ? [rel, deliverableTarget] : [rel],
+              testFiles: [rel],
+              dischargedPlaceholders: [],
+            },
+          };
+        },
+        'e2e-tester': async (req) => {
+          await writeTargetFile(req.cwd, 'tests/e2e_final.rs', '#[test] fn e2e_ok() { assert!(true); }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Added e2e test',
+              outputFiles: ['tests/e2e_final.rs'],
+              suites: [{ name: 'e2e', filePath: 'tests/e2e_final.rs', coveredUnits: ['core', 'app'], scenarios: ['smoke'] }],
+            },
+          };
+        },
+        'doc-writer': async (req) => {
+          await writeTargetFile(req.cwd, 'README.md', '# Migrated Workspace\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Wrote README',
+              outputFiles: ['README.md'],
+              documents: [{ path: 'README.md', kind: 'readme', title: 'README' }],
+            },
+          };
+        },
+      })
+      .run();
+
+    expect(advanceRes.stage5?.verifiedTree).not.toBe(advanceRes.stage5?.finalTree);
+    expect(advanceRes.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(advanceRes.stage5?.report.obligations.closure.closed).toBe(true);
+    expect(advanceRes.stage5?.report.obligations.closure.mismatchedTreeIds).toEqual([]);
+
+    const ledgerA = new RunLedger(join(wsAdvance.stateDir, 'run.db'));
+    try {
+      const obs = ledgerA.listObligations();
+      const finalTree = advanceRes.stage5!.finalTree;
+      const deliverable = obs.find((o) => o.id === 'non-code-asset:assets/manifest.dat');
+      expect(deliverable?.evidenceTreeOid).toBe(finalTree);
+      expect(deliverable?.witness?.kind).toBe('verified-artifact');
+      if (deliverable?.witness?.kind === 'verified-artifact') {
+        expect(deliverable.witness.paths).toEqual([deliverableTarget]);
+        expect(deliverable.witness.blobOids?.[deliverableTarget]).toBeTruthy();
+      }
+      const entryPoint = obs.find((o) => o.id === 'entry-point:src/app.c');
+      expect(entryPoint?.evidenceTreeOid).toBe(finalTree);
+      expect(entryPoint?.witness?.kind).toBe('auditor-verdict');
+
+      const buildProfile = obs.find((o) => o.id === 'build-profile:host-default');
+      expect(buildProfile?.evidenceTreeOid).toBe(finalTree);
+      expect(buildProfile?.witness?.kind).toBe('command');
+
+      const refAsset = obs.find((o) => o.id === 'non-code-asset:assets/ref.ini');
+      expect(refAsset?.evidenceTreeOid).toBe(finalTree);
+      expect(refAsset?.witness?.kind).toBe('auditor-verdict');
+    } finally {
+      ledgerA.close();
+    }
+
+    // Part B: deleting a deliverable asset during finalization fails closure honestly & rolls back to safe/verified
+    const wsDelete = await harness.setupWorkspace({
+      label: 'stage5-final-missing-deliverable',
+      maxFinalRetries: 0,
+      sourceExtra: {
+        assets: [{ path: 'assets/manifest.dat', role: 'deliverable', targetPath: deliverableTarget }],
+      },
+    });
+    await expect(
+      wsDelete
+        .makeRuntime({
+          auditor: auditWithDeliverable,
+          implementer: async (req) => {
+            const unitId = req.unitId!;
+            const rel = `crates/${unitId}/src/impl_${unitId}.rs`;
+            await writeTargetFile(req.cwd, rel, `pub fn run_${unitId}() -> i32 { 1 }\n`);
+            await writeTargetFile(req.cwd, `crates/${unitId}/src/lib.rs`, `pub mod impl_${unitId};\n`);
+            if (unitId === 'app') {
+              await writeTargetFile(req.cwd, deliverableTarget, 'version=1\n');
+            }
+            return {
+              json: {
+                status: 'completed',
+                summary: `impl ${unitId}`,
+                taskId: req.taskId!,
+                implementedFiles: unitId === 'app' ? [rel, deliverableTarget] : [rel],
+                testFiles: [rel],
+                dischargedPlaceholders: [],
+              },
+            };
+          },
+          'e2e-tester': async (req) => {
+            await rm(join(req.cwd, deliverableTarget), { force: true });
+            return {
+              json: {
+                status: 'completed',
+                summary: 'Accidentally removed deliverable asset',
+                outputFiles: [],
+                suites: [],
+              },
+            };
+          },
+        })
+        .run(),
+    ).rejects.toThrow(/Obligation Ledger not closed before safe\/final.*non-code-asset:assets\/manifest\.dat/);
+
+    const ledgerB = new RunLedger(join(wsDelete.stateDir, 'run.db'));
+    try {
+      const verifiedSp = ledgerB.getSafePoint('verified');
+      expect(verifiedSp).toBeDefined();
+      expect(ledgerB.getSafePoint('final')).toBeUndefined();
+      // Obligation restored cleanly to safe/verified tree after rollback!
+      const restoredAsset = ledgerB.listObligations().find((o) => o.id === 'non-code-asset:assets/manifest.dat');
+      expect(restoredAsset?.status).toBe('discharged');
+      expect(restoredAsset?.evidenceTreeOid).toBe(verifiedSp!.treeOid);
+    } finally {
+      ledgerB.close();
+    }
   });
 });

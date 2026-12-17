@@ -35,12 +35,13 @@ import { getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/i
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
-  FlowExecutionError, FlowRunner, catchError, defineFlow, loop, step, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
+  FlowExecutionError, FlowRunner, catchError, defineFlow, loop, step, type FlowCheckpointSnapshot, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
 import { ReportGenerator } from '../../../observability/report.js';
 import {
-  Stage5FlowStateSchema, type GateFinding, type GateResult, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../../../spec/contracts.js';
+  Stage5FlowStateSchema, type GateFinding, type GateResult, type ObligationRecord, type ObligationWitness, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../../../spec/contracts.js';
+import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import {
-  buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, openAuditDebtUnits, } from '../../../verification/index.js';
+  buildDiagnosticPack, evaluateObligationClosure, findMatchingObligationWaiver, formatObligationClosureReason, isBlockingFinding, isPassingBehavioralOracle, openAuditDebtUnits, } from '../../../verification/index.js';
 import {
   ConvergenceRounds, readIntegrationTip, hasBehavioralOracleOnTree, flushStageCheckpointMetadata, hasColdCertificationOnTree, verificationProfileId, prepareStageCheckpointForResume, recordStageGates, resolveConvergenceCacheKey, rollbackIntegrationToTree, runCadreFlowUnwrapped, runFullVerification, type FullVerifyOutcome, } from '../../convergence/helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
@@ -49,7 +50,7 @@ import {
 import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
 import {
   collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
-import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { authoredDeltaFromDiffs, normalizeGitPath } from '../../../workspace/paths.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
@@ -121,26 +122,141 @@ function makeOpenFindingsDiagnosticGate(
   };
 }
 
-function settleRemainingObligations(
+function matchTreeArtifacts(
+  treeEntries: ReadonlyMap<string, { readonly oid: string }>,
+  rawPath: string,
+): { readonly paths: readonly string[]; readonly blobOids: Readonly<Record<string, string>> } | undefined {
+  const normalized = normalizeGitPath(rawPath);
+  if (!normalized) return undefined;
+  const exact = treeEntries.get(normalized);
+  if (exact) {
+    return { paths: [normalized], blobOids: { [normalized]: exact.oid } };
+  }
+  const prefix = `${normalized}/`;
+  const matchedPaths: string[] = [];
+  const blobOids: Record<string, string> = {};
+  for (const [entryPath, entry] of treeEntries) {
+    if (entryPath.startsWith(prefix)) {
+      matchedPaths.push(entryPath);
+      blobOids[entryPath] = entry.oid;
+    }
+  }
+  if (matchedPaths.length === 0) return undefined;
+  matchedPaths.sort((a, b) => a.localeCompare(b));
+  return { paths: matchedPaths, blobOids };
+}
+
+export async function settleRemainingObligations(
   ctx: PipelineContext,
-  verifiedTreeOid: string,
+  targetTreeOid: string,
   operatorOraclePassed: boolean,
   auditShards: readonly Stage5AuditShardSnapshot[],
-): void {
+  options?: { readonly reverifyIds?: ReadonlySet<string> },
+): Promise<void> {
   const generation = ctx.getGeneration();
+  const profileId = verificationProfileId(ctx.spec);
   const profileByName = new Map(ctx.spec.source.buildProfiles.map((p) => [p.name, p]));
-  const debtEvidence = new Map(auditShards.flatMap((s) => Object.entries(s.debtEvidence ?? {})));
+  const assetByPath = new Map(
+    ctx.spec.source.assets.map((asset) => [normalizeGitPath(asset.path) ?? asset.path.trim(), asset]),
+  );
 
-  for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
+  const passingGates = ctx.ledger
+    .listGateResults({ generation, treeOid: targetTreeOid })
+    .filter((row) => row.passed && !row.deferred);
+  const findLastGate = (pred: (row: (typeof passingGates)[number]) => boolean) => {
+    for (let i = passingGates.length - 1; i >= 0; i--) {
+      if (pred(passingGates[i]!)) return passingGates[i]!;
+    }
+    return undefined;
+  };
+  const passingBuildGate = findLastGate((g) => g.evidence?.['gateKind'] === 'build');
+  const passingTestGate = findLastGate((g) => g.evidence?.['gateKind'] === 'test');
+  const passingBoundaryGate = findLastGate(
+    (g) => g.evidence?.['gateKind'] === 'boundary-check' || g.gateName.includes('boundary'),
+  );
+  const passingOracleGate = findLastGate(
+    (g) => isPassingBehavioralOracle(g)
+      && (!g.evidence?.['verificationProfileId'] || g.evidence['verificationProfileId'] === profileId),
+  );
+  const executableGate = passingBuildGate ?? passingTestGate;
+
+  const passingShards = auditShards.filter((s) => s.lastPassed);
+  const coveredByShard = new Map<string, Stage5AuditShardSnapshot>();
+  const debtEvidenceByObId = new Map<string, { readonly shardId: string; readonly evidence: string }>();
+  for (const shard of passingShards) {
+    for (const obId of shard.coveredObligationIds ?? []) {
+      if (!coveredByShard.has(obId)) coveredByShard.set(obId, shard);
+    }
+    for (const [obId, ev] of Object.entries(shard.debtEvidence ?? {})) {
+      if (!debtEvidenceByObId.has(obId)) {
+        debtEvidenceByObId.set(obId, { shardId: shard.shardId, evidence: ev });
+      }
+    }
+  }
+
+  let treeEntriesCache: ReadonlyMap<string, { readonly oid: string }> | undefined;
+  const getTreeEntries = async (): Promise<ReadonlyMap<string, { readonly oid: string }>> => {
+    if (!treeEntriesCache) {
+      treeEntriesCache = await ctx.gitRepo.readTreeEntries(targetTreeOid);
+    }
+    return treeEntriesCache;
+  };
+
+  const reverifyIds = options?.reverifyIds;
+  const candidates = ctx.obligationLedger.list().filter(
+    (ob) => ob.status === 'open' || (reverifyIds?.has(ob.id) === true && ob.status === 'discharged'),
+  );
+
+  const dischargeWithWitness = (ob: ObligationRecord, witness: ObligationWitness): void => {
+    const updated = ctx.obligationLedger.discharge(ob.id, witness);
+    ctx.ledger.upsertObligation(generation, updated);
+  };
+
+  const failReverifyIfNeeded = (ob: ObligationRecord): void => {
+    if (ob.status === 'discharged' && reverifyIds?.has(ob.id)) {
+      const reopened = ctx.obligationLedger.reopen(ob.id);
+      ctx.ledger.upsertObligation(generation, reopened);
+    }
+  };
+
+  for (const ob of candidates) {
+    const matchingWaiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
+    if (matchingWaiver) {
+      const updated = ctx.obligationLedger.waive(ob.id, matchingWaiver);
+      ctx.ledger.upsertObligation(generation, updated);
+      continue;
+    }
+
     if (ob.kind === 'audit-debt') {
-      const matchingWaiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
-      const evidence = debtEvidence.get(ob.id);
-      if (matchingWaiver) {
-        const updated = ctx.obligationLedger.waive(ob.id, matchingWaiver);
-        ctx.ledger.upsertObligation(generation, updated);
-      } else if (evidence && (operatorOraclePassed || ob.id.startsWith('routed-audit:'))) {
-        const updated = ctx.obligationLedger.discharge(ob.id, verifiedTreeOid, evidence);
-        ctx.ledger.upsertObligation(generation, updated);
+      const debtEntry = debtEvidenceByObId.get(ob.id);
+      if (debtEntry && (operatorOraclePassed || ob.id.startsWith('routed-audit:'))) {
+        if (!ob.id.startsWith('routed-audit:') && operatorOraclePassed && passingOracleGate) {
+          const rawCmds = passingOracleGate.evidence?.['commandsRun'];
+          const commandsRun = Array.isArray(rawCmds)
+            ? rawCmds.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+            : [];
+          dischargeWithWitness(ob, {
+            kind: 'behavioral-oracle',
+            treeOid: targetTreeOid,
+            gateName: passingOracleGate.gateName,
+            commandsRun: commandsRun.length > 0 ? commandsRun : ['verify'],
+            verificationProfileId: profileId,
+            provenance: `auditor-shard:${debtEntry.shardId}`,
+            summary: `${debtEntry.evidence} (confirmed by oracle "${passingOracleGate.gateName}")`,
+          });
+        } else {
+          dischargeWithWitness(ob, {
+            kind: 'auditor-verdict',
+            treeOid: targetTreeOid,
+            shardId: debtEntry.shardId,
+            verdict: 'confirmed-fixed',
+            evidenceText: debtEntry.evidence,
+            verificationProfileId: profileId,
+            summary: debtEntry.evidence,
+          });
+        }
+      } else {
+        failReverifyIfNeeded(ob);
       }
       continue;
     }
@@ -155,22 +271,178 @@ function settleRemainingObligations(
         ctx.ledger.upsertObligation(generation, updated);
         continue;
       }
-      const updated = ctx.obligationLedger.discharge(
-        ob.id,
-        verifiedTreeOid,
-        `Verified on host platform "${process.platform}"`,
-      );
-      ctx.ledger.upsertObligation(generation, updated);
+      if (executableGate) {
+        const coveringShard = coveredByShard.get(ob.id);
+        const effectiveCommand = typeof executableGate.evidence?.['effectiveCommand'] === 'string'
+          ? executableGate.evidence['effectiveCommand']
+          : undefined;
+        const gateProfile = typeof executableGate.evidence?.['verificationProfileId'] === 'string'
+          ? executableGate.evidence['verificationProfileId']
+          : profileId;
+        dischargeWithWitness(ob, {
+          kind: 'command',
+          treeOid: targetTreeOid,
+          gateName: executableGate.gateName,
+          ...(effectiveCommand ? { command: effectiveCommand } : {}),
+          exitCode: 0,
+          passed: true,
+          verificationProfileId: gateProfile,
+          provenance: coveringShard ? `auditor-shard:${coveringShard.shardId}` : `host-platform:${process.platform}`,
+          summary: `Build profile "${ob.subject}" verified on host "${process.platform}" via passing gate "${executableGate.gateName}"`,
+        });
+      } else {
+        const debtEntry = debtEvidenceByObId.get(ob.id);
+        if (debtEntry) {
+          dischargeWithWitness(ob, {
+            kind: 'auditor-verdict',
+            treeOid: targetTreeOid,
+            shardId: debtEntry.shardId,
+            verdict: 'verified',
+            evidenceText: debtEntry.evidence,
+            verificationProfileId: profileId,
+            summary: debtEntry.evidence,
+          });
+        } else {
+          failReverifyIfNeeded(ob);
+        }
+      }
       continue;
     }
 
-    if (ob.kind === 'entry-point' || ob.kind === 'non-code-asset' || ob.kind === 'boundary-contract') {
-      const updated = ctx.obligationLedger.discharge(
-        ob.id,
-        verifiedTreeOid,
-        'Verified during Stage 5 certification',
-      );
-      ctx.ledger.upsertObligation(generation, updated);
+    if (ob.kind === 'non-code-asset') {
+      const assetKey = normalizeGitPath(ob.subject) ?? ob.subject.trim();
+      const asset = assetByPath.get(assetKey);
+      const role = asset ? resolveSourceAssetRole(asset) : 'deliverable';
+      const expectedTargetPath = asset?.targetPath ?? ob.subject;
+      const treeEntries = await getTreeEntries();
+      const matched = matchTreeArtifacts(treeEntries, expectedTargetPath);
+      if (matched) {
+        const preview = matched.paths.slice(0, 3).join(', ');
+        const suffix = matched.paths.length > 3 ? ` (+${matched.paths.length - 3} more)` : '';
+        dischargeWithWitness(ob, {
+          kind: 'verified-artifact',
+          treeOid: targetTreeOid,
+          paths: [...matched.paths],
+          blobOids: { ...matched.blobOids },
+          provenance: `git-tree:${targetTreeOid.slice(0, 12)}`,
+          summary: `Verified non-code asset "${ob.subject}" in candidate tree at ${preview}${suffix}`,
+        });
+        continue;
+      }
+      const debtEntry = debtEvidenceByObId.get(ob.id);
+      if (debtEntry) {
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: debtEntry.shardId,
+          verdict: 'verified',
+          evidenceText: debtEntry.evidence,
+          verificationProfileId: profileId,
+          summary: debtEntry.evidence,
+        });
+        continue;
+      }
+      const coveringShard = coveredByShard.get(ob.id);
+      if (role !== 'deliverable' && coveringShard) {
+        const checked = coveringShard.lastCheckedFiles.slice(0, 5).join(', ') || 'workspace';
+        const evidenceText = `Non-deliverable ${role} asset "${ob.subject}" audited by shard "${coveringShard.shardId}" (checked: ${checked})`;
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: coveringShard.shardId,
+          verdict: 'verified',
+          evidenceText,
+          verificationProfileId: profileId,
+          provenance: `asset-role:${role}`,
+          summary: evidenceText,
+        });
+        continue;
+      }
+      failReverifyIfNeeded(ob);
+      continue;
+    }
+
+    if (ob.kind === 'boundary-contract') {
+      if (passingBoundaryGate) {
+        const effectiveCommand = typeof passingBoundaryGate.evidence?.['effectiveCommand'] === 'string'
+          ? passingBoundaryGate.evidence['effectiveCommand']
+          : undefined;
+        dischargeWithWitness(ob, {
+          kind: 'command',
+          treeOid: targetTreeOid,
+          gateName: passingBoundaryGate.gateName,
+          ...(effectiveCommand ? { command: effectiveCommand } : {}),
+          exitCode: 0,
+          passed: true,
+          verificationProfileId: profileId,
+          summary: `Boundary contract "${ob.subject}" verified by passing gate "${passingBoundaryGate.gateName}"`,
+        });
+        continue;
+      }
+      const debtEntry = debtEvidenceByObId.get(ob.id);
+      if (debtEntry) {
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: debtEntry.shardId,
+          verdict: 'verified',
+          evidenceText: debtEntry.evidence,
+          verificationProfileId: profileId,
+          summary: debtEntry.evidence,
+        });
+        continue;
+      }
+      const coveringShard = coveredByShard.get(ob.id);
+      if (coveringShard && executableGate) {
+        const checked = coveringShard.lastCheckedFiles.slice(0, 5).join(', ') || 'workspace';
+        const evidenceText = `Boundary contract "${ob.subject}" verified by passing shard "${coveringShard.shardId}" and gate "${executableGate.gateName}" (checked: ${checked})`;
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: coveringShard.shardId,
+          verdict: 'verified',
+          evidenceText,
+          verificationProfileId: profileId,
+          provenance: `gate:${executableGate.gateName}`,
+          summary: evidenceText,
+        });
+        continue;
+      }
+      failReverifyIfNeeded(ob);
+      continue;
+    }
+
+    if (ob.kind === 'entry-point') {
+      const debtEntry = debtEvidenceByObId.get(ob.id);
+      if (debtEntry) {
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: debtEntry.shardId,
+          verdict: 'verified',
+          evidenceText: debtEntry.evidence,
+          verificationProfileId: profileId,
+          summary: debtEntry.evidence,
+        });
+        continue;
+      }
+      const coveringShard = coveredByShard.get(ob.id);
+      if (coveringShard && executableGate) {
+        const checked = coveringShard.lastCheckedFiles.slice(0, 5).join(', ') || 'workspace';
+        const evidenceText = `Entry point "${ob.subject}" verified by passing shard "${coveringShard.shardId}" and gate "${executableGate.gateName}" (checked: ${checked})`;
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: coveringShard.shardId,
+          verdict: 'verified',
+          evidenceText,
+          verificationProfileId: profileId,
+          provenance: `gate:${executableGate.gateName}`,
+          summary: evidenceText,
+        });
+        continue;
+      }
+      failReverifyIfNeeded(ob);
     }
   }
 }
@@ -387,8 +659,15 @@ async function runStage5AuditConvergenceLoop(
   const buildAuditState = async () => createStage5CrossUnitAuditState({
     plan: ctx.frozenPlan,
     spec: ctx.spec,
-    routedAuditObs: ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open' })
-      .filter((ob) => !findMatchingObligationWaiver(ctx.spec.policy.waivers, ob)),
+    routedAuditObs: ctx.obligationLedger.list({ kind: 'audit-debt' })
+      .filter((ob) => (
+        ob.status === 'open'
+        || (
+          options.resetInvalidatedShardsFromTree !== undefined
+          && ob.status === 'discharged'
+          && ob.evidenceTreeOid === options.resetInvalidatedShardsFromTree
+        )
+      ) && !findMatchingObligationWaiver(ctx.spec.policy.waivers, ob)),
     unitAuditFiles: await collectStage5UnitAuditFiles(ctx, activeTree, ctx.frozenPlan?.units),
     stage4HotspotFiles,
   });
@@ -817,9 +1096,16 @@ async function runStage5AuditConvergenceLoop(
                     lastAuditedTree = activeTree;
                     for (const shard of auditState.shards) {
                       const st = auditState.shardStates.get(shard.id)!;
+                      const covered = new Set<string>(st.coveredObligationIds ?? []);
                       for (const ob of shard.routedObligations) {
                         const evidence = confirmRes.resolvedEvidence?.get(ob.id);
-                        if (evidence) (st.debtEvidence ??= {})[ob.id] = evidence;
+                        if (evidence) {
+                          (st.debtEvidence ??= {})[ob.id] = evidence;
+                          covered.add(ob.id);
+                        }
+                      }
+                      if (covered.size > 0) {
+                        st.coveredObligationIds = [...covered].sort((a, b) => a.localeCompare(b));
                       }
                     }
                     for (const cf of confirmRes.checkedFiles) confirmationCheckedFiles.add(cf);
@@ -1369,6 +1655,15 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               ctx.progress.onSafePointRecorded(refreshedSp.name, refreshedSp.kind);
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
             }
+            const savedFinalFlow = ctx.ledger.getFlowSnapshot(stage5ScopeFlowId('final'));
+            const savedSnap = savedFinalFlow?.snapshot && typeof savedFinalFlow.snapshot === 'object'
+              ? (savedFinalFlow.snapshot as FlowCheckpointSnapshot<PipelineContext>)
+              : undefined;
+            const savedMeta = savedSnap?.metadata?.[STAGE5_STATE_METADATA_KEY];
+            const parsedSaved = savedMeta ? Stage5FlowStateSchema.safeParse(savedMeta) : undefined;
+            if (parsedSaved?.success && parsedSaved.data.auditShards.length > 0) {
+              verifiedAuditShards = parsedSaved.data.auditShards;
+            }
             finalCommit = verifiedCommit;
             finalTree = verifiedTree;
             ctx.logger.info(
@@ -1416,20 +1711,32 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             });
           }
 
-          settleRemainingObligations(ctx, verifiedTree, hasBehavioralOracleOnTree(ctx, generation, verifiedTree), verifiedAuditShards);
-          const closure = ctx.obligationLedger.assertClosed();
-          if (!closure.closed) {
-            throw new Error(
-              `Stage 5 Obligation Ledger not closed before safe/verified: ${closure.open} open (${closure.openIds.join(', ')})`,
-            );
-          }
+          await settleRemainingObligations(
+            ctx,
+            verifiedTree,
+            hasBehavioralOracleOnTree(ctx, generation, verifiedTree),
+            verifiedAuditShards,
+          );
 
           unitCerts = ctx.ledger
             .listUnits()
             .map((u) => u.cert)
             .filter((c): c is UnitCertificate => c !== undefined);
+          const safePointsBeforeVerified = ctx.ledger.listSafePoints();
+          const verifiedObligations = ctx.obligationLedger.list();
+          const closure = evaluateObligationClosure({
+            obligations: verifiedObligations,
+            expectedTreeOid: verifiedTree,
+            unitCertificates: unitCerts,
+            safePoints: safePointsBeforeVerified,
+          });
+          if (!closure.closed) {
+            throw new Error(
+              `Stage 5 Obligation Ledger not closed before safe/verified: ${formatObligationClosureReason(closure)}`,
+            );
+          }
 
-          const unsettledUnits = openAuditDebtUnits(unitCerts, ctx.obligationLedger.list());
+          const unsettledUnits = openAuditDebtUnits(unitCerts, verifiedObligations, verifiedTree);
           if (unsettledUnits.length > 0) {
             throw new Error(
               `Stage 5 cannot certify safe/verified while provisional unit(s) carry unwaived open audit debt: ${unsettledUnits.join(', ')}`,
@@ -1463,6 +1770,30 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               run: async () => {
                 let finalizationSucceeded = false;
                 let finalizationError: Error | undefined;
+                const preFinalObligations = ctx.obligationLedger.list();
+                let mutatedObligationsInFinal = false;
+
+                const restorePreFinalObligations = (): void => {
+                  if (!mutatedObligationsInFinal) return;
+                  for (const orig of preFinalObligations) {
+                    if (orig.status === 'open') {
+                      ctx.ledger.upsertObligation(generation, ctx.obligationLedger.reopen(orig.id));
+                    } else if (orig.status === 'discharged' && orig.evidenceTreeOid) {
+                      const restored = orig.witness
+                        ? ctx.obligationLedger.discharge(orig.id, orig.witness)
+                        : ctx.obligationLedger.discharge(orig.id, orig.evidenceTreeOid, orig.evidence);
+                      ctx.ledger.upsertObligation(generation, restored);
+                    } else if (orig.status === 'unverified' && orig.evidence) {
+                      ctx.ledger.upsertObligation(generation, ctx.obligationLedger.markUnverified(orig.id, orig.evidence));
+                    } else if (orig.status === 'waived') {
+                      const waiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, orig);
+                      if (waiver) {
+                        ctx.ledger.upsertObligation(generation, ctx.obligationLedger.waive(orig.id, waiver));
+                      }
+                    }
+                  }
+                  mutatedObligationsInFinal = false;
+                };
 
                 const roleStep = (role: FinalizationRole, description: string, dependsOn: string[]) =>
                   step<PipelineContext>({
@@ -1485,6 +1816,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                     name: 'Stage 5: Final Cross-Unit Audit',
                     dependsOn: ['stage5-final-doc-writer'],
                     run: async () => {
+                      let finalAuditShards = verifiedAuditShards;
                       if (finalTree !== verifiedTree) {
                         const finalConvergence = await runStage5AuditConvergenceLoop({
                           ctx,
@@ -1502,6 +1834,47 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         });
                         finalCommit = finalConvergence.commitOid;
                         finalTree = finalConvergence.treeOid;
+                        finalAuditShards = finalConvergence.auditShards;
+
+                        unitCerts = ctx.ledger
+                          .listUnits()
+                          .map((u) => u.cert)
+                          .filter((c): c is UnitCertificate => c !== undefined);
+                        const safePointsBeforeFinal = ctx.ledger.listSafePoints();
+                        const preFinalClosure = evaluateObligationClosure({
+                          obligations: ctx.obligationLedger.list(),
+                          expectedTreeOid: finalTree,
+                          unitCertificates: unitCerts,
+                          safePoints: safePointsBeforeFinal,
+                        });
+                        if (!preFinalClosure.closed) {
+                          mutatedObligationsInFinal = true;
+                          await settleRemainingObligations(
+                            ctx,
+                            finalTree,
+                            hasBehavioralOracleOnTree(ctx, generation, finalTree),
+                            finalAuditShards,
+                            { reverifyIds: new Set(preFinalClosure.mismatchedTreeIds) },
+                          );
+                        }
+                        const finalObligations = ctx.obligationLedger.list();
+                        const finalClosure = evaluateObligationClosure({
+                          obligations: finalObligations,
+                          expectedTreeOid: finalTree,
+                          unitCertificates: unitCerts,
+                          safePoints: safePointsBeforeFinal,
+                        });
+                        if (!finalClosure.closed) {
+                          throw new Error(
+                            `Stage 5 Obligation Ledger not closed before safe/final: ${formatObligationClosureReason(finalClosure)}`,
+                          );
+                        }
+                        const finalUnsettledUnits = openAuditDebtUnits(unitCerts, finalObligations, finalTree);
+                        if (finalUnsettledUnits.length > 0) {
+                          throw new Error(
+                            `Stage 5 cannot certify safe/final while provisional unit(s) carry unwaived open audit debt: ${finalUnsettledUnits.join(', ')}`,
+                          );
+                        }
                       }
                       ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('final'));
                       finalizationSucceeded = true;
@@ -1524,6 +1897,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         id: 'stage5-finalization-rollback-if-needed',
                         run: async () => {
                           if (!finalizationSucceeded) {
+                            restorePreFinalObligations();
                             await rollbackIntegrationToTree(ctx, verifiedTree, 'final', {
                               stage: 5,
                               clearScopeState: true,
