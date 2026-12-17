@@ -836,7 +836,12 @@ export class RunLedger {
   recordPendingIntent(expectedGeneration: number, input: PendingIntentInput): void {
     const receipt = PromotionReceiptSchema.parse(input.receipt);
     this.withImmediateTx(expectedGeneration, () => {
-      const createdAt = input.createdAt ?? new Date().toISOString();
+      const existing = this.getIntent(input.opId);
+      if (existing && (existing.state === 'committed' || existing.generation !== expectedGeneration || existing.kind !== input.kind
+        || existing.taskId !== input.taskId || existing.unitId !== input.unitId)) {
+        throw new Error(`Intent ${input.opId} already exists (${existing.state}) with a different identity`);
+      }
+      const createdAt = existing?.createdAt ?? input.createdAt ?? new Date().toISOString();
       const result = this.db
         .prepare(
           `INSERT INTO intents (
@@ -848,7 +853,7 @@ export class RunLedger {
             generation = excluded.generation, kind = excluded.kind, task_id = excluded.task_id, unit_id = excluded.unit_id,
             expected_parent = excluded.expected_parent, candidate_tree = excluded.candidate_tree, result_tree = excluded.result_tree,
             receipt_json = excluded.receipt_json, state = 'pending', commit_oid = NULL, created_at = excluded.created_at, committed_at = NULL
-          WHERE intents.state = 'aborted'`,
+          WHERE intents.state IN ('aborted', 'pending')`,
         )
         .run(
           input.opId,
@@ -862,7 +867,7 @@ export class RunLedger {
           JSON.stringify(receipt),
           createdAt,
         );
-      if (result.changes === 0) throw new Error(`Intent ${input.opId} already exists and is not aborted`);
+      if (result.changes === 0) throw new Error(`Intent ${input.opId} could not be reopened`);
     });
   }
 
