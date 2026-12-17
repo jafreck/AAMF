@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { gitignoreForLanguage } from '../../src/util/gitignore-templates.js';
+import { renderGitignoreForLanguage as gitignoreForLanguage } from '../../src/languages/metadata.js';
 
 /** Every template must include these OS / editor artifacts. */
 const COMMON_PATTERNS = ['.DS_Store', 'Thumbs.db', '.vscode/', '.idea/', '*.swp', '*~', '._*'];
@@ -10,7 +10,7 @@ function expectCommon(content: string) {
   }
 }
 
-describe('gitignoreForLanguage', () => {
+describe('authoritative language-pack gitignore rendering', () => {
   // ─── Core languages used in AAMF fixtures ────────────────────────
   it('rust', () => {
     const c = gitignoreForLanguage('rust');
