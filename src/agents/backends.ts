@@ -517,7 +517,7 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     ];
 
     if (req.model.effort !== undefined) {
-      args.push('--effort', req.model.effort === 'xhigh' ? 'max' : req.model.effort);
+      args.push('--effort', req.model.effort);
     }
 
     if (builtInTools.length > 0) {
