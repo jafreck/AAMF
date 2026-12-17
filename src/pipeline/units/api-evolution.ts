@@ -13,7 +13,7 @@
  * @module pipeline/units/api-evolution
  */
 
-import type { PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, type PipelineContext } from '../runtime/context.js';
 import { verificationService } from '../../verification/workspace/gates.js';
 import { randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
@@ -22,8 +22,9 @@ import type {
   CompilationUnitSpec, FrozenPlan, GateResult, UnitCertificate, UnitWipState, } from '../../spec/contracts.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { withVerificationTree } from '../../verification/index.js';
-import {
-  launchStageAgent, applyTemporaryUnitWiring, buildUnitWiringDepConstraints, overlayScopedDelta } from '../types.js';
+import { applyTemporaryUnitWiring } from './wiring.js';
+import { buildUnitWiringDepConstraints } from '../../languages/wiring.js';
+import { overlayScopedDelta } from '../../workspace/paths.js';
 
 const MAX_CONSECUTIVE_FAILED_EVOLUTIONS = 2;
 

@@ -29,7 +29,8 @@
  * @module pipeline/stages/stage5
  */
 
-import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { parseStopBoundary, type Stage5Output } from '../../runtime/contracts.js';
 import { getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -48,8 +49,8 @@ import {
 import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
 import {
   collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
-import {
-  launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, parseStopBoundary, type Stage5Output } from '../../types.js';
+import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';

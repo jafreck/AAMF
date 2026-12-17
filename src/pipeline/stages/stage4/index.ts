@@ -13,7 +13,8 @@
  * @module pipeline/stages/stage4
  */
 
-import { IntegrationCursor, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { IntegrationCursor, launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { Stage4Output } from '../../runtime/contracts.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
@@ -33,9 +34,11 @@ import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../c
 import {
   buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from '../../convergence/remediation.js';
 import {
-  areDeterministicGatesPassing, buildStage4FailureManifestJson, extractStage4FailureItems, formatFullStage4Diagnostics, formatStage4FailureSummaryMarkdown, mergeOwnershipBlockedFindings, partitionStage4FailureClusters, runStage4ParallelWave, } from './waves.js';
-import {
-  launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, materializeDeclaredAssets, type Stage4Output } from '../../types.js';
+  areDeterministicGatesPassing, buildStage4FailureManifestJson, formatStage4FailureSummaryMarkdown, mergeOwnershipBlockedFindings, partitionStage4FailureClusters, runStage4ParallelWave, } from './waves.js';
+import { extractStage4FailureItems, formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
+import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { materializeDeclaredAssets } from '../../../workspace/assets.js';
 
 export const STAGE4_FLOW_ID = 'aamf-migration/stage4';
 export const STAGE4_STATE_METADATA_KEY = 'stage4State';
