@@ -434,9 +434,46 @@ export interface RecordInvocationInput extends Omit<InvocationLedgerRow, 'create
 export interface BumpGenerationOptions {
   readonly preservedUnitCerts?: readonly UnitCertificate[];
   readonly preservedTaskIds?: ReadonlySet<string>;
+  readonly preservedStages?: readonly string[];
+}
+
+export interface RecoveryIntent {
+  readonly id: string;
+  readonly kind: 'rewind' | 'retry';
+  readonly target: string;
+  readonly reason: string;
+  readonly oldTip: string;
+  readonly oldGeneration: number;
+  readonly targetCommit: string;
+  readonly treeOid: string;
+  readonly preservedUnitCerts: readonly UnitCertificate[];
+  readonly preservedTasks: readonly { readonly taskId: string; readonly unitId: string; readonly ownedPaths: readonly string[]; readonly dependsOn: readonly string[] }[];
+  readonly invalidatedUnits?: readonly string[];
+  readonly state: 'pending' | 'fenced' | 'promoted' | 'done';
+  readonly generation?: number;
+  readonly commitOid?: string;
+}
+
+export interface PromotionCut {
+  readonly opId: string;
+  readonly generation: number;
+  readonly name: string;
+  readonly unitCerts: readonly UnitCertificate[];
+  readonly state: 'pending' | 'done';
 }
 
 const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS recovery_intents (
+  id TEXT PRIMARY KEY, data_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS promotion_cuts (
+  op_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, name TEXT NOT NULL UNIQUE,
+  certs_json TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stage_outputs (
+  flow_id TEXT NOT NULL, stage_id TEXT NOT NULL, generation INTEGER NOT NULL,
+  output_json TEXT NOT NULL, PRIMARY KEY(flow_id, stage_id)
+);
 CREATE TABLE IF NOT EXISTS run_meta (
   run_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
@@ -644,6 +681,9 @@ export function openLedgerDatabase(dbPath: string, readOnly: boolean): DatabaseS
     if (!readOnly) {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
       if (fresh) db.exec(`BEGIN IMMEDIATE; ${SCHEMA_SQL} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`);
+      else db.exec(`CREATE TABLE IF NOT EXISTS recovery_intents (id TEXT PRIMARY KEY, data_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS promotion_cuts (op_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, name TEXT NOT NULL UNIQUE, certs_json TEXT NOT NULL, state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS stage_outputs (flow_id TEXT NOT NULL, stage_id TEXT NOT NULL, generation INTEGER NOT NULL, output_json TEXT NOT NULL, PRIMARY KEY(flow_id, stage_id));`);
     }
     return db;
   } catch (error) {
@@ -796,14 +836,24 @@ export class RunLedger {
   recordPendingIntent(expectedGeneration: number, input: PendingIntentInput): void {
     const receipt = PromotionReceiptSchema.parse(input.receipt);
     this.withImmediateTx(expectedGeneration, () => {
-      const createdAt = input.createdAt ?? new Date().toISOString();
-      this.db
+      const existing = this.getIntent(input.opId);
+      if (existing && (existing.state === 'committed' || existing.generation !== expectedGeneration || existing.kind !== input.kind
+        || existing.taskId !== input.taskId || existing.unitId !== input.unitId)) {
+        throw new Error(`Intent ${input.opId} already exists (${existing.state}) with a different identity`);
+      }
+      const createdAt = existing?.createdAt ?? input.createdAt ?? new Date().toISOString();
+      const result = this.db
         .prepare(
           `INSERT INTO intents (
              op_id, generation, kind, task_id, unit_id, expected_parent,
              candidate_tree, result_tree, receipt_json, state, commit_oid,
              created_at, committed_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+          ON CONFLICT(op_id) DO UPDATE SET
+            generation = excluded.generation, kind = excluded.kind, task_id = excluded.task_id, unit_id = excluded.unit_id,
+            expected_parent = excluded.expected_parent, candidate_tree = excluded.candidate_tree, result_tree = excluded.result_tree,
+            receipt_json = excluded.receipt_json, state = 'pending', commit_oid = NULL, created_at = excluded.created_at, committed_at = NULL
+          WHERE intents.state IN ('aborted', 'pending')`,
         )
         .run(
           input.opId,
@@ -817,6 +867,7 @@ export class RunLedger {
           JSON.stringify(receipt),
           createdAt,
         );
+      if (result.changes === 0) throw new Error(`Intent ${input.opId} could not be reopened`);
     });
   }
 
@@ -889,6 +940,100 @@ export class RunLedger {
     });
   }
 
+  getIntent(opId: string): IntentRow | undefined {
+    const row = this.db.prepare(`SELECT op_id, generation, kind, task_id, unit_id, expected_parent,
+      candidate_tree, result_tree, receipt_json, state, commit_oid, created_at, committed_at FROM intents WHERE op_id = ?`).get(opId) as RawRow | undefined;
+    return row ? this.mapIntent(row) : undefined;
+  }
+
+  getRecovery(): RecoveryIntent | undefined {
+    const row = this.db.prepare('SELECT data_json FROM recovery_intents WHERE id = ?').get('active') as RawRow | undefined;
+    return row ? parseJson<RecoveryIntent>(str(row['data_json'])) : undefined;
+  }
+
+  beginRecovery(input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>): RecoveryIntent {
+    return this.withImmediateTx(undefined, () => {
+      const existing = this.getRecovery();
+      if (existing && existing.state !== 'done') {
+        if (existing.kind !== input.kind || existing.target !== input.target) throw new Error(`Another recovery is already pending: ${existing.id}`);
+        return existing;
+      }
+      if (existing?.id === input.id && existing.state === 'done') return existing;
+      const value: RecoveryIntent = { ...input, state: 'pending' };
+      this.db.prepare('INSERT OR REPLACE INTO recovery_intents (id, data_json) VALUES (?, ?)').run('active', JSON.stringify(value));
+      return value;
+    });
+  }
+
+  fenceRecovery(id: string): RecoveryIntent {
+    return this.withImmediateTx(undefined, () => {
+      const existing = this.getRecovery();
+      if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
+      if (existing.state !== 'pending') return existing;
+      const generation = this.bumpGeneration(existing.oldTip, existing.reason, {
+        preservedUnitCerts: existing.preservedUnitCerts,
+        preservedTaskIds: new Set(existing.preservedTasks.map((t) => t.taskId)),
+        preservedStages: existing.kind === 'retry' ? ['stage0', 'stage1', 'stage2']
+          : existing.target === 'init' ? ['stage0']
+          : existing.target === 'plan' ? ['stage0', 'stage1']
+          : existing.target === 'skeleton' || existing.target.startsWith('cut-') ? ['stage0', 'stage1', 'stage2']
+          : existing.target === 'oracle' || existing.target === 'verified' ? ['stage0', 'stage1', 'stage2', 'stage3', 'stage4']
+          : existing.target === 'final' ? ['stage0', 'stage1', 'stage2', 'stage3', 'stage4', 'stage5'] : ['stage0', 'stage1', 'stage2'],
+      });
+      const value: RecoveryIntent = { ...existing, state: 'fenced', generation };
+      this.db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(JSON.stringify(value), 'active');
+      return value;
+    });
+  }
+
+  updateRecovery(id: string, patch: Pick<Partial<RecoveryIntent>, 'state' | 'commitOid'>): RecoveryIntent {
+    return this.withImmediateTx(undefined, () => {
+      const existing = this.getRecovery();
+      if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
+      const value = { ...existing, ...patch };
+      this.db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(JSON.stringify(value), 'active');
+      return value;
+    });
+  }
+
+  reservePromotionCut(expectedGeneration: number, opId: string, name: string, unitCerts: readonly UnitCertificate[]): PromotionCut {
+    return this.withImmediateTx(expectedGeneration, () => {
+      const existing = this.db.prepare('SELECT op_id, generation, name, certs_json, state FROM promotion_cuts WHERE op_id = ?').get(opId) as RawRow | undefined;
+      if (existing) return this.mapPromotionCut(existing);
+      const reserved = this.db.prepare('SELECT name FROM promotion_cuts WHERE name = ? UNION SELECT name FROM safe_points WHERE name = ?').get(name, name);
+      if (reserved) throw new Error(`Safe cut is already reserved: ${name}`);
+      this.db.prepare(`INSERT INTO promotion_cuts (op_id, generation, name, certs_json, state) VALUES (?, ?, ?, ?, 'pending')`)
+        .run(opId, expectedGeneration, name, JSON.stringify(unitCerts));
+      return { opId, generation: expectedGeneration, name, unitCerts, state: 'pending' };
+    });
+  }
+
+  listPromotionCuts(generation: number): PromotionCut[] {
+    const rows = this.db.prepare('SELECT op_id, generation, name, certs_json, state FROM promotion_cuts WHERE generation = ? ORDER BY rowid').all(generation) as RawRow[];
+    return rows.map((row) => this.mapPromotionCut(row));
+  }
+
+  finishPromotionCut(expectedGeneration: number, opId: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db.prepare(`UPDATE promotion_cuts SET state = 'done' WHERE op_id = ?`).run(opId);
+    });
+  }
+
+  discardPromotionCut(expectedGeneration: number, opId: string): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.db.prepare(`DELETE FROM promotion_cuts WHERE op_id = ? AND state = 'pending'`).run(opId);
+    });
+  }
+
+  getStageOutputs(flowId: string, generation: number): Record<string, unknown> {
+    const rows = this.db.prepare('SELECT stage_id, output_json FROM stage_outputs WHERE flow_id = ? AND generation = ?').all(flowId, generation) as RawRow[];
+    return Object.fromEntries(rows.map((row) => [str(row['stage_id']), parseJson<unknown>(str(row['output_json']))]));
+  }
+
+  private mapPromotionCut(row: RawRow): PromotionCut {
+    return { opId: str(row['op_id']), generation: num(row['generation']), name: str(row['name']), unitCerts: parseJson<UnitCertificate[]>(str(row['certs_json'])), state: str(row['state']) as PromotionCut['state'] };
+  }
+
   /**
    * Idempotently replay a committed Git promotion receipt into SQLite during
    * crash reconciliation (Step 2 completed in Git before Step 3 finished).
@@ -937,18 +1082,20 @@ export class RunLedger {
         this.db
           .prepare(
             `UPDATE tasks
-             SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0
+             SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
+                 authored_tree = COALESCE(?, authored_tree)
              WHERE task_id = ?`,
           )
-          .run(commitOid, parsed.generation, parsed.taskId);
+          .run(commitOid, parsed.generation, this.getIntent(parsed.opId)?.candidateTree ?? null, parsed.taskId);
       } else if (parsed.kind === 'unit-publish' && parsed.unitId) {
         this.db
           .prepare(
             `UPDATE tasks
-             SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0
+             SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
+                 authored_tree = COALESCE(?, authored_tree)
              WHERE unit_id = ?`,
           )
-          .run(commitOid, parsed.generation, parsed.unitId);
+          .run(commitOid, parsed.generation, this.getIntent(parsed.opId)?.candidateTree ?? parsed.resultTreeOid, parsed.unitId);
 
         const metaInfo = parsed.unitMeta;
         if (metaInfo) {
@@ -1015,7 +1162,7 @@ export class RunLedger {
                  ) VALUES (?, 'audit-debt', ?, NULL, ?, 'open', NULL, NULL, NULL, ?, ?)
                  ON CONFLICT(obligation_id) DO NOTHING`,
               )
-              .run(obId, `${debt.filePath ?? parsed.unitId}: ${debt.message}`, parsed.unitId, parsed.generation, now);
+              .run(obId, `[${debt.category}] ${debt.filePath ?? parsed.unitId}: ${debt.message}`, parsed.unitId, parsed.generation, now);
           }
         } else {
           this.db
@@ -1026,6 +1173,9 @@ export class RunLedger {
             )
             .run(commitOid, parsed.generation, parsed.unitId);
         }
+        this.db.prepare(`UPDATE obligations SET status = 'discharged', evidence_tree = ?, evidence_json = ?, generation = ?, updated_at = ?
+          WHERE unit_id = ? AND kind = 'audit-debt' AND status = 'open' AND substr(obligation_id, 1, ?) = ?`)
+          .run(parsed.resultTreeOid, JSON.stringify(`Superseded by Unit Gate audit (${parsed.unitMeta?.status ?? 'certified'}) for unit "${parsed.unitId}"`), parsed.generation, now, parsed.unitId, `audit-debt:${parsed.unitId}:task:`.length, `audit-debt:${parsed.unitId}:task:`);
       } else if (parsed.kind === 'api-evolution' && parsed.unitId) {
         const metaInfo = parsed.unitMeta;
         const existingTargetRow = this.db
@@ -1434,6 +1584,20 @@ export class RunLedger {
 
   saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void {
     this.withImmediateTx(expectedGeneration, () => {
+      if (snapshot && typeof snapshot === 'object' && 'completedExecutionIds' in snapshot && Array.isArray(snapshot.completedExecutionIds)) {
+        const raw = snapshot as { completedExecutionIds: readonly unknown[]; outputs?: unknown; executionOutputs?: unknown };
+        const outputs = raw.outputs && typeof raw.outputs === 'object' ? raw.outputs as Record<string, unknown> : {};
+        const executionOutputs = raw.executionOutputs && typeof raw.executionOutputs === 'object' ? raw.executionOutputs as Record<string, unknown> : {};
+        for (const id of raw.completedExecutionIds) {
+          if (typeof id !== 'string' || !id.startsWith(`${flowId}/stage`)) continue;
+          const stage = id.slice(flowId.length + 1);
+          const value = outputs[stage] ?? executionOutputs[id] ?? outputs[id];
+          if (value === undefined) continue;
+          this.db.prepare(`INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)
+            ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json`)
+            .run(flowId, stage, expectedGeneration, JSON.stringify(value));
+        }
+      }
       this.db
         .prepare(
           `INSERT INTO flow_snapshots (flow_id, generation, snapshot_json, updated_at)
@@ -1897,6 +2061,13 @@ export class RunLedger {
       // Invalidate flow snapshots (including nested Stage 4/5 Cadre checkpoints) and pending Stage 4 handoffs so the pipeline resumes cleanly at the rewind target.
       this.db.prepare('DELETE FROM flow_snapshots').run();
       this.db.prepare('DELETE FROM stage4_pending_handoffs').run();
+      if (options?.preservedStages?.length) {
+        this.db.prepare('DELETE FROM stage_outputs WHERE NOT (' + options.preservedStages.map(() => 'stage_id LIKE ?').join(' OR ') + ')')
+          .run(...options.preservedStages.map((stage) => `${stage}-%`));
+        this.db.prepare('UPDATE stage_outputs SET generation = ?').run(nextGeneration);
+      } else {
+        this.db.prepare('DELETE FROM stage_outputs').run();
+      }
 
       const preservedUnits = new Map<string, UnitCertificate>();
       for (const cert of options?.preservedUnitCerts ?? []) {

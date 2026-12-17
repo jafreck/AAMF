@@ -408,7 +408,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       // Pin attempt tree with task ID containing characters requiring ref sanitization
       const taskId = 'unit/a:task..1';
       const pinnedCommit = await repo.pinAttemptTree(taskId, attemptTree);
-      expect(repo.attemptRef(taskId)).toMatch(/^refs\/aamf\/runs\/run-attempts\/attempts\/[A-Za-z0-9._-]+$/);
+      expect(repo.attemptRef(taskId)).toMatch(/^refs\/aamf\/runs\/run-attempts\/attempts-encoded\/[a-f0-9]{64}$/);
       expect(await repo.getRef(repo.attemptRef(taskId))).toBe(pinnedCommit);
       expect(await repo.getCommitTree(pinnedCommit)).toBe(attemptTree);
 
