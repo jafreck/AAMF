@@ -33,6 +33,7 @@ import {
   verifyWipDependents,
   type ApiEvolutionBudgetCheck,
   type ApiEvolutionResult,
+  type LoadedWipDependent,
 } from './api-evolution-budget.js';
 
 export {
@@ -149,6 +150,9 @@ export class ApiEvolutionCoordinator {
           generation,
           runPlanHash,
         );
+        const wipSignature = (wip: readonly LoadedWipDependent[]): string =>
+          JSON.stringify(wip.map(({ unit, wip: state }) => [unit.id, state.commitOid]).sort((a, b) => a[0]!.localeCompare(b[0]!)));
+        const verifiedWipSignature = wipSignature(wipDependents);
 
         const lease = await this.ctx.worktreePool.acquire(baseCommit, {
           leaseId: `api-evo-${targetUnit.id}-v${nextVersion}-${randomUUID().slice(0, 6)}`,
@@ -501,6 +505,12 @@ export class ApiEvolutionCoordinator {
               }
               return { passed: true, gateResults: results };
             },
+            validateBeforePublication: async () => {
+              const liveWip = await loadActiveWipDependents(this.ctx, this.plan, targetUnit.id, generation, runPlanHash);
+              return wipSignature(liveWip) === verifiedWipSignature
+                ? { ok: true }
+                : { ok: false, retryable: false, reason: `wip-dependents-changed:${targetUnit.id}` };
+            },
             validateUnderWriterLock: () => {
               const liveActive = getActiveDependentsNow();
               const newDependents = liveActive
@@ -536,7 +546,7 @@ export class ApiEvolutionCoordinator {
                   : {}),
               })),
             }),
-            onProject: ({ commitOid, treeOid, dependencyVersions }) => {
+            onProject: ({ commitOid, treeOid, receipt, dependencyVersions }) => {
               // Atomically upgrade targetUnit's certificate and all active dependents' dependencyVectors
               const upgradedTarget = this.ctx.ledger.upgradeUnitCertificate(
                 generation,
@@ -547,7 +557,7 @@ export class ApiEvolutionCoordinator {
                   commitOid,
                   treeOid,
                   dependencyVersions: { ...dependencyVersions },
-                  checks: [...existing.checks, ...maintainerResults],
+                  checks: [...existing.checks, ...receipt.gateEvidence],
                   certifiedAt: new Date().toISOString(),
                 }),
               );
@@ -595,11 +605,11 @@ export class ApiEvolutionCoordinator {
 
           if (publish.status !== 'merged') {
             if (
-              publish.reason.startsWith('active-dependents-changed:')
+              (publish.reason.startsWith('active-dependents-changed:') || publish.reason.startsWith('wip-dependents-changed:'))
               && outerAttempt < maxOuterCompatRetries
             ) {
               this.ctx.logger.info(
-                `ApiEvolutionCoordinator("${targetUnit.id}") detected newly active dependent(s) (${publish.reason}); retrying empirical compatibility check`,
+                `ApiEvolutionCoordinator("${targetUnit.id}") detected changed dependents (${publish.reason}); retrying compatibility checks`,
               );
               continue;
             }

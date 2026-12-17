@@ -91,6 +91,7 @@ AAMF is organized around five hardened architectural pillars:
    - `MergeQueue.writerLock` wraps ONLY `<50ms` Git CAS + SQLite ledger projection (never LLM calls, builds, or tests).
    - Cross-unit `apiChangeRequest`s serialize per target upstream unit (`unitLock(U)`), verified via a language-generic Empirical Compatibility Gate (zero-LLM Fast Path upgrading dependent `UnitCertificate` dependency vectors, or single scoped Breaking Co-Evolution Path).
    - Zero-TOCTOU in-flight rebase: units finishing after an upstream unit evolved automatically rebase onto the fresh tip and re-verify before CAS publication.
+   - Evolutions also verify in-flight WIP dependents. If that WIP set changes before publication, the evolution retries against the current set. Upgraded target certificates record the published receipt's gate evidence, including gates re-run after a rebase, which matches receipt replay.
 4. **Executable-First Verification Pyramid & Sharded Bounded Causal Auditing (Stages 3–5)**:
    - Records `evidenceClass` (`differential-oracle` | `unit-oracle` | `unit-tests-only`) and three-state certification (`certified` | `provisional` | `blocked`) on every `UnitCertificate`.
    - Recalibrated task risk gate triggers task-level audits only on genuine hard-risk signals (`unsafe`/FFI, wire/binary formats, explicit external ABI boundaries, `auditMode: "every-task"`, waivers, missing test evidence, or benchmark sampling).

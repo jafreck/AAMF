@@ -542,7 +542,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
 
     const runScenario = async (opts: {
       readonly label: string;
-      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip';
+      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip' | 'late-wip' | 'upstream-rebase';
     }) => {
       const sRoot = join(root, opts.label);
       const sTarget = join(sRoot, 'target');
@@ -584,6 +584,18 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           resultTreeOid: baseTree,
         });
         await gitRepo.updateUnitRef('core', coreBase.commitOid, 1);
+        if (opts.mode === 'upstream-rebase') await gitRepo.updateUnitRef('base', coreBase.commitOid, 1);
+        const evolveBaseUpstream = async (): Promise<void> => {
+          const tip = await gitRepo.getTipCommit();
+          const lease = await pool.acquire(tip);
+          await writeTargetFile(lease.path, 'crates/base/src/lib.rs', '// BASE_V2\n');
+          const tree = await gitRepo.writeTreeFromDir(lease.path, excludeMatcher);
+          await lease.release();
+          const published = await gitRepo.promote(ledger, {
+            generation: 0, planHash: 'plan-wip-evo', kind: 'unit-publish', unitId: 'base', expectedParentCommit: tip, resultTreeOid: tree,
+          });
+          await gitRepo.updateUnitRef('base', published.commitOid, 2);
+        };
         ledger.recordUnitCertificate(0, {
           unitId: 'core',
           generation: 0,
@@ -600,6 +612,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         });
 
         // Save active Wide-Unit Step B WIP for `fts5` (`integrateDone: false`, unwired lib.rs, wiringDeltas present!)
+        const saveFts5Wip = async (): Promise<void> => {
         const wipLease = await pool.acquire(coreBase.commitOid);
         await writeTargetFile(
           wipLease.path,
@@ -632,6 +645,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           expectedOldCommit: '',
           subject: 'aamf: fts5 step-b wip',
         });
+        };
+        if (opts.mode !== 'late-wip') await saveFts5Wip();
 
         let resolverCalls = 0;
         let sawWipGuidance = false;
@@ -639,16 +654,18 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         const sandbox = createMockSandbox(
           async (req) => {
             resolverCalls += 1;
+            if (opts.mode === 'late-wip' && resolverCalls === 1) await saveFts5Wip();
+            if (opts.mode === 'upstream-rebase') await evolveBaseUpstream();
             if (req.prompt.includes('Active In-Flight WIP Dependents') && req.prompt.includes('fts5')) {
               sawWipGuidance = true;
             }
-            if (opts.mode === 'preexisting-broken-wip') {
+            if (opts.mode === 'preexisting-broken-wip' || opts.mode === 'upstream-rebase') {
               await writeTargetFile(
                 req.cwd,
                 'crates/core/src/lib.rs',
                 '// CORE_ADDITIVE\npub trait Engine { fn query(&self) -> i32; fn extra(&self) -> i32 { 0 } }\n',
               );
-            } else if (opts.mode === 'refine-compat' && resolverCalls >= 2) {
+            } else if ((opts.mode === 'refine-compat' || opts.mode === 'late-wip') && resolverCalls >= 2) {
               // Round 2 refines to backwards-compatible default method!
               await writeTargetFile(
                 req.cwd,
@@ -696,7 +713,10 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         const plan = {
           planHash: 'plan-wip-evo',
           units: [
-            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+            ...(opts.mode === 'upstream-rebase'
+              ? [{ id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: ['src/core.c'], dependsOn: [] }]
+              : []),
+            { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: opts.mode === 'upstream-rebase' ? ['base'] : [] },
             { id: 'fts5', name: 'FTS5', targetPath: 'crates/fts5', sourceFiles: ['src/fts5.c'], dependsOn: ['core'] },
             { id: 'vtab', name: 'VTab', targetPath: 'crates/vtab', sourceFiles: ['src/vtab.c'], dependsOn: ['core'] },
           ],
@@ -745,8 +765,11 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
 
         const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
         const tipEntries = await gitRepo.readTreeEntries(tipTree);
+        const evolutionReceipt = ledger.getCommittedReceipts(0).find(({ receipt }) => receipt.kind === 'api-evolution')?.receipt;
         return {
           result,
+          coreCertChecks: ledger.getUnit('core')?.cert?.checks ?? [],
+          evolutionReceipt,
           resolverCalls,
           sawWipGuidance,
           scratchSawWiredFts5Lib,
@@ -783,5 +806,18 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
     expect(baselineBroken.resolverCalls).toBe(1);
     expect(baselineBroken.fts5LeakedToIntegration).toBe(false);
     expect(baselineBroken.coreLibInIntegration).toContain('CORE_ADDITIVE');
+
+    // Case D: fts5 becomes an in-flight WIP dependent while the maintainer runs -> publication revalidates and refines.
+    const lateWip = await runScenario({ label: 'late-wip', mode: 'late-wip' });
+    expect(lateWip.result.merged).toBe(true);
+    expect(lateWip.resolverCalls).toBe(2);
+    expect(lateWip.sawWipGuidance).toBe(true);
+    expect(lateWip.coreLibInIntegration).toContain('CORE_V2_COMPAT_DEFAULT');
+
+    // Case E: upstream `base` moves while `core` evolves -> the upgraded certificate records the rebased gates exactly as receipt replay does.
+    const rebased = await runScenario({ label: 'upstream-rebase', mode: 'upstream-rebase' });
+    expect(rebased.result.merged).toBe(true);
+    expect(rebased.evolutionReceipt?.gateEvidence.some((gate) => gate.treeOid === rebased.result.treeOid)).toBe(true);
+    expect(rebased.coreCertChecks).toEqual(rebased.evolutionReceipt?.gateEvidence);
   });
 });
