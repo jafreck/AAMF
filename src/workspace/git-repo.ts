@@ -305,15 +305,16 @@ function encodeRefSegment(raw: string): string {
   return `${prefix}-${digest}`;
 }
 
-function refSegment(raw: string): string {
-  // Keep legacy Git-safe names verbatim; reserve only the encoded namespace itself.
-  const encodedPrefix = 'id-enc-';
-  if (raw.length > 0 && !raw.startsWith('.') && !raw.endsWith('.')
+function isLegacySafeRefSegment(raw: string): boolean {
+  return raw.length > 0 && !raw.startsWith('.') && !raw.endsWith('.')
     && !raw.includes('..') && !raw.includes('@{') && !raw.endsWith('.lock')
     && !/[/~^:?*[\]\\]/.test(raw)
-    && !Array.from(raw).some((char) => char.charCodeAt(0) <= 0x20 || char.charCodeAt(0) === 0x7f)
-    && !raw.startsWith(encodedPrefix)) return raw;
-  return `${encodedPrefix}${createHash('sha256').update(raw).digest('hex')}`;
+    && !Array.from(raw).some((char) => char.charCodeAt(0) <= 0x20 || char.charCodeAt(0) === 0x7f);
+}
+
+function refPath(namespace: string, raw: string): string {
+  if (isLegacySafeRefSegment(raw)) return `${namespace}/${raw}`;
+  return `${namespace}-encoded/${createHash('sha256').update(raw).digest('hex')}`;
 }
 
 function canonicalJson(value: unknown): string {
@@ -476,40 +477,44 @@ export class GitWorkspaceRepo {
     this.faultInjector = injector;
   }
 
+  private get runRefPrefix(): string {
+    return refPath('refs/aamf/runs', this.runId);
+  }
+
   get integrationRef(): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/integration`;
+    return `${this.runRefPrefix}/integration`;
   }
 
   safePointRef(name: string): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/safe/${refSegment(name)}`;
+    return refPath(`${this.runRefPrefix}/safe`, name);
   }
 
   unitCertRef(unitId: string): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/certs/${refSegment(unitId)}`;
+    return refPath(`${this.runRefPrefix}/certs`, unitId);
   }
 
   /** Authoritative latest ref for compilation unit `unitId` (`refs/aamf/runs/<runId>/units/<unitId>`). */
   unitRef(unitId: string): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/units/${refSegment(unitId)}`;
+    return refPath(`${this.runRefPrefix}/units`, unitId);
   }
 
   /** Immutable versioned ref for compilation unit `unitId` (`U@v1`, `U@v2`, ...). */
   unitVersionRef(unitId: string, version: number): string {
     if (!Number.isInteger(version) || version < 1) throw new Error(`Invalid unit version: ${version}`);
-    return `refs/aamf/runs/${refSegment(this.runId)}/unit-versions/${refSegment(unitId)}/v${version}`;
+    return `${refPath(`${this.runRefPrefix}/unit-versions`, unitId)}/v${version}`;
   }
 
   baselineRef(name: string): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/baselines/${refSegment(name)}`;
+    return refPath(`${this.runRefPrefix}/baselines`, name);
   }
 
   attemptRef(taskId: string): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/attempts/${refSegment(taskId)}`;
+    return refPath(`${this.runRefPrefix}/attempts`, taskId);
   }
 
   /** Generation-scoped, collision-free GC-safe ref for an in-flight unit WIP branch. */
   unitWipRef(unitId: string, generation: number): string {
-    return `refs/aamf/runs/${refSegment(this.runId)}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
+    return `${this.runRefPrefix}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
   }
 
   /**
@@ -1130,7 +1135,7 @@ export class GitWorkspaceRepo {
 
   /**
    * Pin a failed task attempt's authored tree under a GC-safe run-scoped ref
-   * (`refs/aamf/runs/<runId>/attempts/<sanitizedTaskId>`) so it survives
+   * (`refs/aamf/runs/<runId>/attempts/<safeTaskId>` or `attempts-encoded/<hash>`) so it survives
    * crashes, resumes, and Git garbage collection.
    */
   async pinAttemptTree(taskId: string, treeOid: string): Promise<string> {
@@ -1157,13 +1162,13 @@ export class GitWorkspaceRepo {
   /** Delete all run-scoped pinned attempt refs (e.g., on safe-point rewind). */
   async clearAllAttemptRefs(): Promise<void> {
     await this.ensureRepository();
-    const prefix = `refs/aamf/runs/${refSegment(this.runId)}/attempts`;
-    const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
+    const prefixes = [`${this.runRefPrefix}/attempts`, `${this.runRefPrefix}/attempts-encoded`];
+    const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim();
     if (!raw) return;
-    const deletes = raw
+    const deletes = [...new Set(raw
       .split('\n')
       .map((r) => r.trim())
-      .filter((r) => r.length > 0)
+      .filter((r) => r.length > 0))]
       .map((r) => `delete ${r}`);
     await this.updateRefsBatch(deletes).catch(() => undefined);
   }
@@ -1260,7 +1265,7 @@ export class GitWorkspaceRepo {
   /** Delete all generation-scoped unit WIP refs for this run (e.g., on rewind). */
   async clearAllUnitWipRefs(): Promise<void> {
     await this.ensureRepository();
-    const prefix = `refs/aamf/runs/${refSegment(this.runId)}`;
+    const prefix = this.runRefPrefix;
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
     if (!raw) return;
     const deletes = raw
@@ -1400,9 +1405,12 @@ export class GitWorkspaceRepo {
     preservedUnitCerts: readonly UnitCertificate[],
   ): Promise<void> {
     const prefixes = [
-      `refs/aamf/runs/${refSegment(this.runId)}/units`,
-      `refs/aamf/runs/${refSegment(this.runId)}/unit-versions`,
-      `refs/aamf/runs/${refSegment(this.runId)}/certs`,
+      `${this.runRefPrefix}/units`,
+      `${this.runRefPrefix}/units-encoded`,
+      `${this.runRefPrefix}/unit-versions`,
+      `${this.runRefPrefix}/unit-versions-encoded`,
+      `${this.runRefPrefix}/certs`,
+      `${this.runRefPrefix}/certs-encoded`,
     ];
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim();
     const commands: string[] = [];
@@ -1413,14 +1421,14 @@ export class GitWorkspaceRepo {
       preserved.set(this.unitVersionRef(cert.unitId, cert.unitVersion), cert.commitOid);
     }
     if (raw) {
-      for (const ref of raw.split('\n')) {
+      for (const ref of new Set(raw.split('\n'))) {
         const trimmed = ref.trim();
         if (!trimmed || preserved.has(trimmed)) continue;
         commands.push(`delete ${trimmed}`);
       }
     }
     for (const [ref, oid] of preserved) {
-      if (ref.startsWith(`refs/aamf/runs/${refSegment(this.runId)}/unit-versions/`)) {
+      if (ref.startsWith(`${this.runRefPrefix}/unit-versions/`) || ref.startsWith(`${this.runRefPrefix}/unit-versions-encoded/`)) {
         const existing = await this.getRef(ref);
         if (existing && existing !== oid) throw new ImmutableRefConflictError(ref, oid, existing);
         if (!existing) commands.push(`create ${ref} ${oid}`);
