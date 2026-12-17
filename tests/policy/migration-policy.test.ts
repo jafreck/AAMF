@@ -45,8 +45,8 @@ describe('migration policy', () => {
     expect(migrationPolicy.unit.transitions({ mode: 'stateful-unit-branch', tasks: [task('a', 'a')], completedTasks: new Set(['a']), spineDone: false, integrateDone: false })).toEqual(['certify']);
     expect(migrationPolicy.unit.resume({ liveTip: 'new', forkCommit: 'old', completedTaskCount: 0, spineDone: false, integrateDone: false })).toBe('rebase-and-health');
     expect(migrationPolicy.unit.resume({ liveTip: 'same', forkCommit: 'same', completedTaskCount: 1, spineDone: false, integrateDone: false })).toBe('health');
-    expect(migrationPolicy.unit.skipWideIntegration({ zeroSpine: true, raceNotes: [], hasModuleSync: true, languageId: 'rust' })).toBe(true);
-    expect(migrationPolicy.unit.skipWideIntegration({ zeroSpine: true, raceNotes: [], hasModuleSync: true, languageId: 'typescript' })).toBe(false);
+    expect(migrationPolicy.unit.skipWideIntegration({ zeroSpine: true, raceNotes: [], hasModuleSync: true, requiresExplicitBarrelIntegration: false })).toBe(true);
+    expect(migrationPolicy.unit.skipWideIntegration({ zeroSpine: true, raceNotes: [], hasModuleSync: true, requiresExplicitBarrelIntegration: true })).toBe(false);
   });
 
   it('keeps root-unit audit repairs scoped to valid finding paths', () => {

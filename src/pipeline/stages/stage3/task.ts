@@ -31,7 +31,6 @@ import {
   type PreparedTaskCandidate,
 } from './task-gates.js';
 import {
-  GLOB_REEXPORT_MODULE_PACKS,
   sanitizeStepBLeafWiringDelta,
   type SanitizeStepBLeafWiringInput,
 } from './task-wiring.js';
@@ -45,7 +44,6 @@ import {
 } from './task-leaf.js';
 
 export {
-  GLOB_REEXPORT_MODULE_PACKS,
   StepBDrainStopError,
   sanitizeStepBLeafWiringDelta,
   type RunTaskOnBranchInput,

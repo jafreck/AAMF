@@ -223,6 +223,27 @@ export type LanguageBuildScopedTestFn = (
   unitTargetPath: string,
 ) => string | undefined;
 
+export interface ModulePathCandidates {
+  readonly exact: readonly string[];
+  readonly dirs: readonly string[];
+}
+
+/**
+ * Language-specific resolver that maps a raw module reference from a
+ * declarative `wiringDelta.modules` entry to candidate file/directory paths
+ * under `prefixBases`.
+ */
+export type LanguageModuleCandidatesFn = (
+  rawModule: string,
+  prefixBases: readonly string[],
+) => ModulePathCandidates | undefined;
+
+/**
+ * Language-specific hook that appends offline verification flags to a command
+ * when `verification.offlineVerify` is enabled.
+ */
+export type LanguageOfflineVerifyFlagFn = (command: string) => string;
+
 /**
  * Pure declarative metadata for a language pack (no runtime/core imports).
  */
@@ -249,6 +270,18 @@ export interface LanguagePackMetadata {
   readonly buildOutputMarkers: readonly LanguageBuildMarker[];
   /** Glob patterns excluded from incremental target KB indexing. */
   readonly targetIndexExcludeGlobs: readonly string[];
+  /**
+   * True when the language relies on explicit barrel curation / glob re-exports
+   * and cannot skip Wide-Unit Step C LLM integration via deterministic module sync alone.
+   */
+  readonly requiresExplicitBarrelIntegration?: boolean;
+  /**
+   * True when Step B leaf `wiringDelta.modules` entries should be dropped during
+   * leaf wiring sanitization (e.g. glob-reexport barrel languages).
+   */
+  readonly dropLeafWiringModules?: boolean;
+  /** Optional SCIP indexer executable names checked during `$0` preflight for this source language. */
+  readonly scipIndexers?: readonly string[];
   /** Language-specific `.gitignore` block (without the shared OS/editor footer). */
   readonly gitignoreSection?: string;
   /** Optional external scaffold command executed in `target.outputPath` instead of built-in scaffolding. */
@@ -278,6 +311,8 @@ export interface LanguagePack extends LanguagePackMetadata {
   readonly mergeManifestWiring?: LanguageManifestWiringFn;
   readonly buildSerialTestCommand?: LanguageBuildSerialTestFn;
   readonly buildScopedTestCommand?: LanguageBuildScopedTestFn;
+  readonly resolveModuleCandidates?: LanguageModuleCandidatesFn;
+  readonly applyOfflineVerifyFlag?: LanguageOfflineVerifyFlagFn;
 }
 
 /**
@@ -295,6 +330,9 @@ export interface LanguagePackOverride {
   readonly excludedDirs?: readonly string[];
   readonly buildOutputMarkers?: readonly LanguageBuildMarker[];
   readonly targetIndexExcludeGlobs?: readonly string[];
+  readonly requiresExplicitBarrelIntegration?: boolean;
+  readonly dropLeafWiringModules?: boolean;
+  readonly scipIndexers?: readonly string[];
   readonly gitignore?: string;
   readonly scaffoldCommand?: string;
   readonly promptHints?: LanguagePromptHints;
