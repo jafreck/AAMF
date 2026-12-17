@@ -20,6 +20,9 @@ import {
   formatDuration,
   truncateText,
 } from '../../src/observability/visualizer-ui/svg.js';
+import { inspectEntity } from '../../visualizer/src/inspector.js';
+import { createInitialState } from '../../visualizer/src/state.js';
+import type { VisualizerConfig } from '../../visualizer/src/types.js';
 
 function makeRichSnapshot(): ProgressSnapshot {
   return {
@@ -162,36 +165,61 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(html).not.toContain('broken <ledger>');
     const js = renderVisualizerClientScript();
     expect(() => new Script(js)).not.toThrow();
+    expect(js).not.toMatch(/<\/script/i);
     expect(js).toContain('res.status !== 503');
-    expect(js).toContain('renderLedgerDetailError(inspectorLedgerError)');
-    expect(js).toContain('renderLedgerDetailError(timelineLedgerError)');
-    expect(js).toContain('renderLedgerDetailError(historyLedgerError)');
-    expect(js).toContain('renderLedgerDetailError(stageEarlyLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(state.inspectorLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(state.timelineLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(state.historyLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(state.stageEarlyLedgerError)');
   });
 
   it('re-renders an open inspector when ledger recovery returns identical detail', async () => {
-    const js = renderVisualizerClientScript();
-    const inspect = js.slice(js.indexOf('async function inspectEntity('), js.indexOf('function renderInspector()'));
-    const detail = JSON.stringify({ kind: 'stage', id: '5', title: 'Stage 5' });
+    const snap = makeRichSnapshot();
+    const payload = createEmptyVisualizerPayload(snap);
+    const config: VisualizerConfig = {
+      ...payload,
+      liveEndpoint: '/api/events',
+      taskStyles: {},
+      unitStyles: {},
+      taskOrder: [],
+      unitOrder: [],
+      edgeColors: {},
+      defaultStages: [],
+    };
+    const state = createInitialState(config);
+    state.selectedEntity = { kind: 'stage', id: '5', title: 'Stage 5', crumbs: [] };
+
+    const detail = JSON.stringify({
+      kind: 'stage',
+      id: '5',
+      title: 'Stage 5',
+      invocations: [],
+      attempts: [],
+      gates: [],
+      spans: [],
+      trace: [],
+      logs: [],
+      outputFormatted: '',
+      outputRaw: '',
+      outputTruncated: false,
+    });
     const responses = [
       new Response(detail),
       new Response(JSON.stringify({ error: 'Unreadable ledger' }), { status: 503 }),
       new Response(detail),
     ];
     const rendered: string[] = [];
-    await new Script(`
-      (async () => {
-        let selectedEntity = { kind: 'stage', id: '5' };
-        let inspectReqSeq = 0, selectedInvocationId = null, includePriorGenerations = false;
-        let lastInspectedDetailJson = '', inspectedDetail = null, inspectorLedgerError = '', inspectorTab = 'overview';
-        const buildBreadcrumbs = () => [];
-        const isOnline = () => true;
-        const ledgerRequestError = async (res) => (await res.json()).error;
-        const renderInspector = () => rendered.push(inspectorLedgerError || inspectedDetail.title);
-        ${inspect}
-        for (let i = 0; i < 3; i++) await inspectEntity('stage', '5', { silent: true });
-      })()
-    `).runInNewContext({ URLSearchParams, rendered, fetch: () => Promise.resolve(responses.shift()) });
+    const mockFetch = (() => Promise.resolve(responses.shift()!)) as unknown as typeof fetch;
+    for (let i = 0; i < 3; i += 1) {
+      await inspectEntity(
+        state,
+        'stage',
+        '5',
+        { silent: true },
+        mockFetch,
+        (s) => rendered.push(s.inspectorLedgerError || s.inspectedDetail?.title || ''),
+      );
+    }
     expect(rendered).toEqual(['Stage 5', 'Unreadable ledger', 'Stage 5']);
   });
 
@@ -295,14 +323,15 @@ describe('observability/visualizer-ui modular renderer', () => {
     // Client script parses cleanly with zero syntax errors and exposes key capabilities
     const js = renderVisualizerClientScript();
     expect(() => new Script(js)).not.toThrow();
+    expect(js).not.toMatch(/<\/script/i);
     expect(js).toContain('patchGraphSvgInPlace');
-    expect(js).toContain('renderStage4ActiveBanner');
-    expect(js).toContain('renderStage4FanoutPanel');
-    expect(js).toContain('renderStage4WaveDetailsRow');
+    expect(js).toContain('renderStage4ActiveBannerHtml');
+    expect(js).toContain('renderStage4FanoutPanelHtml');
+    expect(js).toContain('renderStage4WaveDetailsRowHtml');
     expect(js).toContain('data-details-key="s4-wave:r');
     expect(js).not.toContain('data-collapse-key');
     expect(js).toContain('appendWithChildren');
-    expect(js).toContain('stage4WaveOutcomeMeta');
+    expect(js).toContain('STAGE4_WAVE_OUTCOME_META');
     expect(js).toContain('prevScrollTop');
     expect(js).toContain('trace-item-child');
     expect(js).toContain('/api/layout/unit/');
@@ -317,13 +346,13 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(js).toContain('restoreDetailsState');
     expect(js).toContain('startFallbackPolling');
     expect(js).toContain('stopFallbackPolling');
-    expect(js).toContain("['ok', 'failed', 'running', 'unsettled', 'cancelled']");
-    expect(js).toContain("esc(kindTag[it.kind] || it.kind)");
-    expect(js).toContain("? 'Collapse' : 'Expand'");
-    expect(js).toContain("sp.name === 'final' && sp.activeLine !== false");
+    expect(js).toContain('["ok", "failed", "running", "unsettled", "cancelled"]');
+    expect(js).toContain('esc(kindTag[it.kind] ?? it.kind)');
+    expect(js).toContain('? "Collapse" : "Expand"');
+    expect(js).toContain('sp.name === "final" && sp.activeLine !== false');
     // Bug #2: clickable taskId badge in trace cards
     expect(js).toContain('trace-task-chip');
-    expect(js).toContain("!(d.kind === 'task' && d.id === it.taskId)");
+    expect(js).toContain('!(d.kind === "task" && d.id === it.taskId)');
     // Bug #4 & #9: no leftover Hide Details toggle
     expect(js).not.toContain('stage4-toggle');
     expect(html).not.toContain('stage4-toggle');
@@ -345,8 +374,8 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(js).toContain('class="mono nowrap"');
     // Bug #10: natural-case artifact filenames + invocations above artifacts + omit empty substeps/gates
     expect(js).toContain('artifact-name');
-    expect(js.indexOf("Invocations</span></div>' + invsHtml")).toBeLessThan(
-      js.indexOf("Stage Artifacts</span></div>' + artifactsHtml"),
+    expect(js.indexOf('Invocations</span></div>${invsHtml}')).toBeLessThan(
+      js.indexOf('Stage Artifacts</span></div>${artifactsHtml}'),
     );
     expect(js).not.toContain('No recorded substeps yet for Stage');
     expect(js).not.toContain('No stage gates recorded yet for Stage');

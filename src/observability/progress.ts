@@ -11,6 +11,7 @@
 
 import { join } from 'node:path';
 import pLimit from 'p-limit';
+import type { WideUnitModeThresholds } from '../analysis/index.js';
 import type {
   CompilationUnitSpec,
   FrozenPlan,
@@ -18,410 +19,37 @@ import type {
   SafePointKind,
   TaskDifficulty,
 } from '../spec/contracts.js';
-import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
-import type { WideUnitModeThresholds } from '../analysis/index.js';
-import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
-import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
-import { formatCostUsd } from './node-inspector.js';
+import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
+import { emptyUsageCoverage } from '../workspace/run-ledger.js';
 import { reconcileConvergenceSnapshots } from './convergence/progress.js';
+import {
+  formatProgressSummary,
+  hydrateProgressFromLedger,
+  renderProgressMarkdown,
+  type InternalTaskState,
+  type InternalUnitMeta,
+  type ProgressLedgerSource,
+} from './progress-hydrate.js';
+import {
+  isSyntheticLifecycleTaskId,
+  normalizeSnapshotMetering,
+  roundProgressNumber as round,
+  type ProgressReporterOptions,
+  type ProgressSnapshot,
+  type ProgressSnapshotListener,
+  type RunProcessStatus,
+  type SafePointSummary,
+  type Stage4ProgressView,
+  type TaskProgressEntry,
+  type TaskProgressStatus,
+  type UnitProgressEntry,
+  type UnitProgressStatus,
+} from './progress-types.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
-import { formatUsageCoverage } from './usage.js';
 
-export type ProgressLedgerSource = Pick<
-  RunLedger,
-  'getRunMeta' | 'getCostSummary' | 'listSafePoints' | 'listUnits' | 'listTasks'
->;
-
-const STAGE_LABELS: Readonly<Record<number, string>> = {
-  0: 'Stage 0: Index & Baseline',
-  1: 'Stage 1: Architect & Propose',
-  2: 'Stage 2: Scaffold & Freeze DAG',
-  3: 'Stage 3: Unit-Scoped DAG Build & Certification',
-  4: 'Stage 4: Functional & Oracle Convergence',
-  5: 'Stage 5: Cross-Unit Parity Audit & Finalization',
-};
-
-export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
-export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'provisional' | 'failed';
-export type RunProcessStatus =
-  | 'waiting'
-  | 'plan-preview'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'stopped';
-
-export interface TaskProgressEntry {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly name: string;
-  readonly dependsOn: readonly string[];
-  readonly difficulty?: TaskDifficulty;
-  readonly estimatedLines?: number;
-  readonly ownedPaths?: readonly string[];
-  readonly status: TaskProgressStatus;
-  readonly wipCompleted?: boolean;
-  readonly lastError?: string;
-}
-
-export interface UnitProgressEntry {
-  readonly unitId: string;
-  readonly name: string;
-  readonly targetPath?: string;
-  readonly dependsOn: readonly string[];
-  readonly status: UnitProgressStatus;
-  readonly totalTasks: number;
-  readonly completedTasks: number;
-}
-
-export interface SafePointSummary {
-  readonly name: string;
-  readonly kind: SafePointKind;
-  readonly recordedAt: string;
-  readonly generation?: number;
-  readonly commitOid?: string;
-  readonly treeOid?: string;
-  readonly activeLine?: boolean;
-}
-
-export interface ActiveAgentSummary {
-  readonly id?: string;
-  readonly stage: number;
-  readonly role: string;
-  readonly unitId?: string;
-  readonly taskId?: string;
-  readonly attempt?: number;
-  readonly model?: string;
-  readonly startedAt: string;
-  readonly elapsedMs: number;
-  readonly label: string;
-  readonly hasLogFile: boolean;
-  readonly sessionId?: string;
-}
-
-export interface StageSubstepSummary {
-  readonly kind: string;
-  readonly label: string;
-  readonly status: string;
-  readonly durationMs: number;
-  readonly count: number;
-}
-
-export interface StageProgressSummary {
-  readonly stage: number;
-  readonly shortLabel: string;
-  readonly title: string;
-  readonly status: 'pending' | 'active' | 'done' | 'failed' | 'stopped';
-  readonly activeDurationMs: number;
-  readonly computeMs: number;
-  readonly gateMs: number;
-  readonly costUsd: number;
-  readonly invocations: number;
-  readonly startedAt?: string;
-  readonly endedAt?: string;
-  readonly substeps: readonly StageSubstepSummary[];
-}
-
-export interface SessionSummary {
-  readonly sessionId: string;
-  readonly index: number;
-  readonly generation: number;
-  readonly pid: number;
-  readonly hostname: string;
-  readonly command: string;
-  readonly fromSafePoint?: string;
-  readonly startedAt: string;
-  readonly lastHeartbeatAt: string;
-  readonly endedAt?: string;
-  readonly durationMs: number;
-  readonly exitStatus: 'running' | 'completed' | 'failed' | 'stopped' | 'crashed';
-  readonly exitReason?: string;
-  readonly pauseBeforeMs?: number;
-  readonly invocations: number;
-  readonly costUsd: number;
-}
-
-export type Stage4PhaseStatus =
-  | 'verifying'
-  | 'resolving'
-  | 'auditing'
-  | 'finalizing'
-  | 'passed'
-  | 'failed';
-
-export interface Stage4FindingExcerpt {
-  readonly id: string;
-  readonly severity: string;
-  readonly category: string;
-  readonly message: string;
-  readonly filePath?: string;
-  readonly line?: number;
-}
-
-export interface Stage4GateStatus {
-  readonly gateName: string;
-  readonly scopeId: string;
-  readonly passed: boolean;
-  readonly findingCount: number;
-  readonly findings: readonly Stage4FindingExcerpt[];
-  readonly treeOid: string;
-  readonly createdAt: string;
-}
-
-export interface Stage4InvocationSummary {
-  readonly id?: string;
-  readonly taskId?: string;
-  readonly sessionId?: string;
-  readonly role: string;
-  readonly contextLabel?: string;
-  readonly attempt: number;
-  readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
-  readonly model?: string;
-  readonly durationMs?: number;
-  readonly costUsd?: number;
-  readonly error?: string;
-  readonly startedAt?: string;
-  readonly createdAt: string;
-  readonly hasLogFile?: boolean;
-}
-
-export type Stage4WaveWorkerStatus =
-  | 'running'
-  | 'merged'
-  | 'conflicted'
-  | 'regressed'
-  | 'no-edits'
-  | 'failed'
-  | 'completed';
-
-export interface Stage4WaveWorkerSummary {
-  readonly clusterId: string;
-  readonly clusterIndex: number;
-  readonly label: string;
-  readonly families: readonly string[];
-  readonly itemCount: number;
-  readonly targetUnits: readonly string[];
-  readonly status: Stage4WaveWorkerStatus;
-  readonly invocationId?: string;
-  readonly durationMs?: number;
-  readonly costUsd?: number;
-  readonly model?: string;
-  readonly startedAt?: string;
-  readonly completedAt?: string;
-  readonly summary?: string;
-  readonly error?: string;
-}
-
-export interface Stage4WaveSummary {
-  readonly clusterCount: number;
-  readonly runningCount: number;
-  readonly promotedCount: number;
-  readonly skippedCount: number;
-  readonly mergeStatus: 'pending' | 'merging' | 'completed' | 'failed';
-  readonly workers: readonly Stage4WaveWorkerSummary[];
-}
-
-export interface Stage5WorkPackageSummary {
-  readonly workPackageId: string;
-  readonly index: number;
-  readonly total: number;
-  readonly title: string;
-  readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
-  readonly invocationId?: string;
-  readonly resolverStatus?: Stage4InvocationSummary['status'];
-  readonly model?: string;
-  readonly startedAt: string;
-  readonly durationMs?: number;
-  readonly costUsd?: number;
-  readonly error?: string;
-}
-
-export interface Stage5WorkPackageBatchSummary {
-  readonly attempt: number;
-  readonly workPackages: readonly Stage5WorkPackageSummary[];
-}
-
-export interface Stage4RoundView {
-  readonly round: number;
-  readonly scopeId: string;
-  readonly treeOid: string;
-  readonly startedAt: string;
-  readonly passed: boolean;
-  readonly findingCount: number;
-  readonly gates: readonly Stage4GateStatus[];
-  readonly resolver?: Stage4InvocationSummary;
-  readonly resolverAttempts?: number;
-  readonly wave?: Stage4WaveSummary;
-  readonly workPackageBatches?: readonly Stage5WorkPackageBatchSummary[];
-  readonly sessionId?: string;
-  readonly sessionIndex?: number;
-  readonly verifyDurationMs?: number;
-  readonly findingsDelta?: number;
-}
-
-export interface Stage4ObligationBucket {
-  readonly unitId: string;
-  readonly count: number;
-  readonly byKind: Readonly<Record<string, number>>;
-}
-
-export interface Stage4ObligationItem {
-  readonly id: string;
-  readonly kind: string;
-  readonly unitId: string;
-  readonly subject: string;
-}
-
-export interface Stage4OpenObligationsSummary {
-  readonly total: number;
-  readonly byUnit: readonly Stage4ObligationBucket[];
-  readonly byKind: Readonly<Record<string, number>>;
-  readonly items?: readonly Stage4ObligationItem[];
-}
-
-export interface Stage4SubstepSummary {
-  readonly key: string;
-  readonly label: string;
-  readonly status: 'pending' | 'active' | 'done' | 'failed';
-  readonly durationMs: number;
-}
-
-export interface Stage4ProgressView {
-  readonly status: Stage4PhaseStatus;
-  readonly currentRound: number;
-  readonly maxRounds?: number;
-  readonly totalCostUsd: number;
-  readonly totalDurationMs: number;
-  readonly elapsedMs: number;
-  readonly activeElapsedMs?: number;
-  readonly calendarElapsedMs?: number;
-  readonly currentSessionRound?: number;
-  readonly startedAt?: string;
-  readonly updatedAt?: string;
-  readonly latestGates: readonly Stage4GateStatus[];
-  readonly rounds: readonly Stage4RoundView[];
-  readonly activeInvocation?: Stage4InvocationSummary;
-  readonly activeInvocations: readonly Stage4InvocationSummary[];
-  readonly openObligations: Stage4OpenObligationsSummary;
-  readonly substeps?: readonly Stage4SubstepSummary[];
-  readonly finalizationInvocations?: readonly Stage4InvocationSummary[];
-}
-
-export interface LedgerDegradation {
-  readonly state: 'uninitialized' | 'unreadable' | 'unsupported';
-  readonly message: string;
-}
-
-export interface ProgressSnapshot {
-  readonly projectName: string;
-  readonly runId: string;
-  readonly generation?: number;
-  readonly runStatus?: RunProcessStatus;
-  readonly runStatusReason?: string;
-  readonly runPid?: number;
-  readonly ledgerDegradation?: LedgerDegradation;
-  readonly currentStage: number;
-  readonly stageLabel: string;
-  readonly startedAt: string;
-  readonly updatedAt: string;
-  readonly wallTimeMs: number;
-  readonly activeWallTimeMs?: number;
-  readonly calendarSpanMs?: number;
-  readonly pausedTimeMs?: number;
-  readonly totalComputeMs?: number;
-  readonly totalGateMs?: number;
-  readonly sessionCount?: number;
-  readonly sessions?: readonly SessionSummary[];
-  readonly activeAgents?: readonly ActiveAgentSummary[];
-  readonly stages?: readonly StageProgressSummary[];
-  readonly activeWorkers: number;
-  readonly maxWorkers?: number;
-  readonly tasksTotal: number;
-  readonly tasksCompleted: number;
-  readonly tasksPublished?: number;
-  readonly tasksWipCompleted?: number;
-  readonly tasksFailed: number;
-  readonly tasksRunning: number;
-  readonly unitsTotal: number;
-  readonly unitsCertified: number;
-  readonly unitsProvisional: number;
-  readonly effectiveParallelWidth: number;
-  readonly serializationRatio: number;
-  readonly invocations: number;
-  readonly inputTokens: number;
-  readonly cachedTokens: number;
-  readonly cacheWriteTokens: number;
-  readonly usageCoverage: UsageCoverage;
-  readonly costBasis: 'estimated';
-  readonly outputTokens: number;
-  readonly cacheHitRate: number;
-  readonly costUsd: number;
-  readonly mergeQueueWaitMs: number;
-  readonly rebaseRetries: number;
-  readonly discardedCandidates: number;
-  readonly safePoints: readonly SafePointSummary[];
-  readonly units: readonly UnitProgressEntry[];
-  readonly tasks: readonly TaskProgressEntry[];
-  readonly wideUnitThresholds?: WideUnitModeThresholds;
-  readonly wideUnit?: WideUnitModeThresholds;
-  /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
-  readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
-  readonly stage4?: Stage4ProgressView;
-  readonly stage5?: Stage4ProgressView;
-  readonly unitTelemetry?: Readonly<Record<string, UnitNodeTelemetry>>;
-  readonly taskTelemetry?: Readonly<Record<string, TaskNodeTelemetry>>;
-}
-
-export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;
-
-export interface ProgressReporterOptions {
-  readonly projectName: string;
-  readonly runId: string;
-  readonly maxWorkers?: number;
-  readonly maxConvergenceRounds?: number;
-  readonly wideUnitThresholds?: WideUnitModeThresholds;
-  readonly wideUnit?: WideUnitModeThresholds;
-  readonly now?: () => number;
-  readonly startedAt?: string | number;
-}
-
-interface InternalTaskState {
-  readonly unitId: string;
-  readonly name: string;
-  readonly dependsOn: readonly string[];
-  readonly difficulty?: TaskDifficulty;
-  readonly estimatedLines?: number;
-  readonly ownedPaths?: readonly string[];
-  readonly status: TaskProgressStatus;
-  readonly wipCompleted?: boolean;
-  readonly lastError?: string;
-}
-
-export function isSyntheticLifecycleTaskId(taskId: string): boolean {
-  return taskId.startsWith('spine:') || taskId.startsWith('integrate:');
-}
-
-interface InternalUnitMeta {
-  readonly name: string;
-  readonly targetPath?: string;
-  readonly dependsOn: readonly string[];
-}
-
-function round(value: number, decimals = 4): number {
-  const factor = Math.pow(10, decimals);
-  return Math.round(value * factor) / factor;
-}
-
-export function normalizeSnapshotMetering(
-  snapshot: Pick<ProgressSnapshot, 'invocations'> & Partial<Pick<ProgressSnapshot, 'cacheWriteTokens' | 'usageCoverage'>>,
-): Pick<ProgressSnapshot, 'costBasis' | 'cacheWriteTokens' | 'usageCoverage'> {
-  return {
-    costBasis: 'estimated',
-    cacheWriteTokens: snapshot.cacheWriteTokens ?? 0,
-    usageCoverage: snapshot.usageCoverage ?? { ...emptyUsageCoverage(), unknown: snapshot.invocations },
-  };
-}
+export * from './progress-types.js';
+export type { ProgressLedgerSource } from './progress-hydrate.js';
 
 export class ProgressReporter {
   private readonly projectName: string;
@@ -499,127 +127,35 @@ export class ProgressReporter {
     ledger: ProgressLedgerSource,
     options?: { readonly stage?: number },
   ): void {
-    const meta = ledger.getRunMeta();
-    this.generation = meta?.generation ?? 0;
-    if (meta?.createdAt) {
-      this.applyStartedAt(meta.createdAt);
-    }
-
-    const cost = ledger.getCostSummary();
-    this.invocations = cost.invocations;
-    this.inputTokens = cost.inputTokens;
-    this.cachedTokens = cost.cachedTokens;
-    this.cacheWriteTokens = cost.cacheWriteTokens;
-    this.usageCoverage = { ...cost.usageCoverage };
-    this.outputTokens = cost.outputTokens;
-    this.costUsd = cost.costUsd;
-
-    const ledgerUnits = ledger.listUnits();
-    const unitById = new Map<string, (typeof ledgerUnits)[number]>(ledgerUnits.map((u) => [u.unitId, u]));
-    const safePoints = ledger.listSafePoints();
-    this.safePoints.length = 0;
-    for (const sp of safePoints) {
-      let activeLine = false;
-      if (sp.generation === this.generation) {
-        activeLine = true;
-      } else if (sp.generation < this.generation) {
-        if (sp.name === 'final' || sp.name === 'verified' || sp.name === 'oracle') {
-          activeLine = false;
-        } else if (sp.kind === 'cut') {
-          activeLine =
-            sp.unitCerts.length > 0
-            && sp.unitCerts.every((cert) => {
-              const currentUnit = unitById.get(cert.unitId);
-              if (!currentUnit) return false;
-              return (
-                (currentUnit.cert?.commitOid !== undefined && currentUnit.cert.commitOid === cert.commitOid)
-                || (currentUnit.certTree !== undefined && currentUnit.certTree === cert.treeOid)
-              );
-            });
-        } else {
-          activeLine = true;
-        }
-      }
-      this.safePoints.push({
-        name: sp.name,
-        kind: sp.kind,
-        recordedAt: sp.createdAt,
-        generation: sp.generation,
-        commitOid: sp.commitOid,
-        treeOid: sp.treeOid,
-        activeLine,
-      });
-    }
-
-    this.activeWorkers = 0;
-    for (const unit of ledgerUnits) {
-      if (!this.unitMeta.has(unit.unitId)) {
-        this.unitMeta.set(unit.unitId, {
-          name: unit.packageName ?? unit.unitId,
-          targetPath: unit.targetPath,
-          dependsOn: [],
-        });
-      }
-      const status: UnitProgressStatus =
-        unit.status === 'provisional' || unit.cert?.status === 'provisional'
-          ? 'provisional'
-          : unit.status === 'certified' || unit.cert?.status === 'certified'
-            ? 'certified'
-            : unit.status === 'blocked' || unit.status === 'failed'
-              ? 'failed'
-              : unit.status === 'in-progress' || unit.status === 'running'
-                ? 'in-progress'
-                : 'pending';
-      this.unitStatuses.set(unit.unitId, status);
-    }
-
-    for (const task of ledger.listTasks()) {
-      if (isSyntheticLifecycleTaskId(task.taskId)) continue;
-      const prev = this.taskStatuses.get(task.taskId);
-      const isWipDone = Boolean(task.wipCompleted) && task.status !== 'integrated';
-      const status: TaskProgressStatus =
-        task.status === 'integrated' || isWipDone
-          ? 'integrated'
-          : task.status === 'failed'
-            ? 'failed'
-            : 'pending';
-      this.taskStatuses.set(task.taskId, {
-        unitId: task.unitId,
-        name: prev?.name ?? task.taskId,
-        dependsOn: prev?.dependsOn ?? [...task.dependsOn],
-        ...(prev?.difficulty !== undefined ? { difficulty: prev.difficulty } : {}),
-        ...(prev?.estimatedLines !== undefined ? { estimatedLines: prev.estimatedLines } : {}),
-        status,
-        ...(isWipDone ? { wipCompleted: true } : {}),
-        ...(prev?.lastError !== undefined && status === 'failed' ? { lastError: prev.lastError } : {}),
-      });
-      if (status === 'integrated' && this.unitStatuses.get(task.unitId) === 'pending') {
-        this.unitStatuses.set(task.unitId, 'in-progress');
-      }
-    }
-
-    if (options?.stage !== undefined) {
-      this.setStage(options.stage, STAGE_LABELS[options.stage] ?? this.stageLabel);
-      return;
-    }
-
-    const activeSafePoints = this.safePoints.filter((sp) => sp.activeLine !== false);
-    const spNames = new Set(activeSafePoints.map((sp) => sp.name));
-    const hasCut = activeSafePoints.some((sp) => sp.kind === 'cut');
-    const hasUnitProgress = [...this.unitStatuses.values()].some((s) => s !== 'pending')
-      || [...this.taskStatuses.values()].some((t) => t.status !== 'pending');
-    if (spNames.has('final') || spNames.has('verified')) {
-      this.setStage(5, STAGE_LABELS[5]!);
-    } else if (spNames.has('oracle')) {
-      this.setStage(4, STAGE_LABELS[4]!);
-    } else if (hasCut || hasUnitProgress) {
-      this.setStage(3, STAGE_LABELS[3]!);
-    } else if (spNames.has('skeleton')) {
-      this.setStage(2, STAGE_LABELS[2]!);
-    } else if (spNames.has('plan')) {
-      this.setStage(1, STAGE_LABELS[1]!);
-    } else if (spNames.has('init')) {
-      this.setStage(0, STAGE_LABELS[0]!);
+    const state = {
+      generation: this.generation,
+      invocations: this.invocations,
+      inputTokens: this.inputTokens,
+      cachedTokens: this.cachedTokens,
+      cacheWriteTokens: this.cacheWriteTokens,
+      usageCoverage: this.usageCoverage,
+      outputTokens: this.outputTokens,
+      costUsd: this.costUsd,
+      activeWorkers: this.activeWorkers,
+      stageLabel: this.stageLabel,
+      safePoints: this.safePoints,
+      unitMeta: this.unitMeta,
+      unitStatuses: this.unitStatuses,
+      taskStatuses: this.taskStatuses,
+      applyStartedAt: (value: string | number) => this.applyStartedAt(value),
+    };
+    const nextStage = hydrateProgressFromLedger(state, ledger, options);
+    this.generation = state.generation;
+    this.invocations = state.invocations;
+    this.inputTokens = state.inputTokens;
+    this.cachedTokens = state.cachedTokens;
+    this.cacheWriteTokens = state.cacheWriteTokens;
+    this.usageCoverage = state.usageCoverage;
+    this.outputTokens = state.outputTokens;
+    this.costUsd = state.costUsd;
+    this.activeWorkers = state.activeWorkers;
+    if (nextStage) {
+      this.setStage(nextStage.stage, nextStage.label);
     }
   }
 
@@ -880,8 +416,12 @@ export class ProgressReporter {
     this.emit();
   }
 
-  recordInvocation(record: Pick<InvocationRecord,
-    'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'costUsd' | 'usageStatus'>): void {
+  recordInvocation(
+    record: Pick<
+      InvocationRecord,
+      'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'costUsd' | 'usageStatus'
+    >,
+  ): void {
     this.invocations += 1;
     this.inputTokens += record.inputTokens;
     this.cachedTokens += record.cachedTokens;
@@ -892,7 +432,9 @@ export class ProgressReporter {
     this.emit();
   }
 
-  updateMergeMetrics(metrics: Pick<MergeQueueMetrics, 'mergeQueueWaitMs' | 'rebaseRetries' | 'discardedCandidates'>): void {
+  updateMergeMetrics(
+    metrics: Pick<MergeQueueMetrics, 'mergeQueueWaitMs' | 'rebaseRetries' | 'discardedCandidates'>,
+  ): void {
     this.mergeQueueWaitMs = metrics.mergeQueueWaitMs;
     this.rebaseRetries = metrics.rebaseRetries;
     this.discardedCandidates = metrics.discardedCandidates;
@@ -909,7 +451,9 @@ export class ProgressReporter {
     const unitTaskTotals = new Map<string, number>();
     const unitTaskDone = new Map<string, number>();
 
-    for (const [taskId, entry] of [...this.taskStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [taskId, entry] of [...this.taskStatuses.entries()].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
       tasks.push({
         taskId,
         unitId: entry.unitId,
@@ -936,7 +480,9 @@ export class ProgressReporter {
     const units: UnitProgressEntry[] = [];
     let unitsCertified = 0;
     let unitsProvisional = 0;
-    for (const [unitId, status] of [...this.unitStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [unitId, status] of [...this.unitStatuses.entries()].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
       if (status === 'certified') unitsCertified += 1;
       else if (status === 'provisional') unitsProvisional += 1;
       const meta = this.unitMeta.get(unitId);
@@ -966,7 +512,9 @@ export class ProgressReporter {
       wallTimeMs: Math.max(0, nowMs - this.startedAtMs),
       activeWorkers: this.activeWorkers,
       ...(this.maxWorkers !== undefined ? { maxWorkers: this.maxWorkers } : {}),
-      ...(this.wideUnitThresholds !== undefined ? { wideUnitThresholds: this.wideUnitThresholds } : {}),
+      ...(this.wideUnitThresholds !== undefined
+        ? { wideUnitThresholds: this.wideUnitThresholds }
+        : {}),
       ...(this.wideUnit !== undefined ? { wideUnit: this.wideUnit } : {}),
       tasksTotal: tasks.length,
       tasksCompleted,
@@ -993,86 +541,33 @@ export class ProgressReporter {
       units,
       tasks,
       ...(this.lifecycleStatuses.size > 0
-        ? { lifecycleTasks: Object.fromEntries([...this.lifecycleStatuses.entries()].sort(([a], [b]) => a.localeCompare(b))) }
+        ? {
+            lifecycleTasks: Object.fromEntries(
+              [...this.lifecycleStatuses.entries()].sort(([a], [b]) => a.localeCompare(b)),
+            ),
+          }
         : {}),
     };
   }
 
   formatSummary(): string {
-    const s = this.getSnapshot();
-    const pct = s.tasksTotal > 0 ? Math.round((s.tasksCompleted / s.tasksTotal) * 100) : 0;
-    const cachePct = (s.cacheHitRate * 100).toFixed(1);
-    const lines = [
-      `[${s.projectName}] ${s.stageLabel} | Units: ${s.unitsCertified}/${s.unitsTotal} | Tasks: ${s.tasksCompleted}/${s.tasksTotal} (${pct}%)`,
-      `Active workers: ${s.activeWorkers} | Estimated cost: ${formatCostUsd(s.costUsd)} | Cache hit: ${cachePct}% (${s.cacheWriteTokens} cache writes) | Merge wait: ${s.mergeQueueWaitMs}ms (rebases: ${s.rebaseRetries})`,
-      `Usage coverage: ${formatUsageCoverage(s.usageCoverage)}`,
-    ];
-    if (s.safePoints.length > 0) {
-      lines.push(`Safe points: ${s.safePoints.map((sp) => sp.name).join(', ')}`);
-    }
-    return lines.join('\n');
+    return formatProgressSummary(this.getSnapshot());
   }
 
   renderMarkdown(): string {
-    const s = this.getSnapshot();
-    const cachePct = (s.cacheHitRate * 100).toFixed(1);
-    const lines: string[] = [
-      `# Migration Progress — ${s.projectName}`,
-      '',
-      `- **Run ID**: \`${s.runId}\``,
-      ...(s.runStatus !== undefined
-        ? [`- **Run Status**: ${s.runStatus}${s.runStatusReason ? ` — ${s.runStatusReason}` : ''}`]
-        : []),
-      `- **Stage**: ${s.currentStage} (${s.stageLabel})`,
-      `- **Updated**: ${s.updatedAt}`,
-      `- **Wall Time**: ${(s.wallTimeMs / 1000).toFixed(1)}s`,
-      `- **Active Workers**: ${s.activeWorkers}`,
-      `- **Units Certified**: ${s.unitsCertified} / ${s.unitsTotal}`,
-      `- **Tasks Integrated**: ${s.tasksCompleted} / ${s.tasksTotal} (running: ${s.tasksRunning}, failed: ${s.tasksFailed})`,
-      `- **Effective Parallel Width**: ${s.effectiveParallelWidth} (serialization ratio: ${s.serializationRatio})`,
-      `- **Estimated Cost**: ${formatCostUsd(s.costUsd)} (${s.invocations} invocations)`,
-      `- **Recorded Tokens**: ${s.inputTokens} input (${s.cachedTokens} cache reads, ${s.cacheWriteTokens} cache writes, ${cachePct}% cache hit), ${s.outputTokens} output`,
-      `- **Usage Coverage**: ${formatUsageCoverage(s.usageCoverage)}`,
-      `- **Merge Queue**: wait ${s.mergeQueueWaitMs}ms, rebases ${s.rebaseRetries}, discarded ${s.discardedCandidates}`,
-      '',
-    ];
-
-    if (s.safePoints.length > 0) {
-      lines.push('## Safe Points', '');
-      for (const sp of s.safePoints) {
-        lines.push(`- \`${sp.name}\` (${sp.kind}) — ${sp.recordedAt}`);
-      }
-      lines.push('');
-    }
-
-    if (s.units.length > 0) {
-      lines.push('## Compilation Units', '', '| Unit | Status | Tasks |', '|------|--------|-------|');
-      for (const u of s.units) {
-        lines.push(`| \`${u.unitId}\` | ${u.status} | ${u.completedTasks}/${u.totalTasks} |`);
-      }
-      lines.push('');
-    }
-
-    if (s.tasks.length > 0) {
-      lines.push('## Tasks', '', '| Task | Unit | Status | Depends On |', '|------|------|--------|------------|');
-      for (const t of s.tasks) {
-        const deps = t.dependsOn.length > 0 ? t.dependsOn.map((d) => `\`${d}\``).join(', ') : '—';
-        lines.push(`| \`${t.taskId}\` | \`${t.unitId}\` | ${t.status} | ${deps} |`);
-      }
-      lines.push('');
-    }
-
-    lines.push('Interactive visualization: [`progress.html`](./progress.html)', '');
-
-    return lines.join('\n');
+    return renderProgressMarkdown(this.getSnapshot());
   }
 
   private buildPersistableSnapshot(): ProgressSnapshot {
     const snapshot = this.getSnapshot();
     return {
       ...snapshot,
-      ...(this.currentStage >= 4 && this.cachedStage4 !== undefined ? { stage4: this.cachedStage4 } : {}),
-      ...(this.currentStage >= 5 && this.cachedStage5 !== undefined ? { stage5: this.cachedStage5 } : {}),
+      ...(this.currentStage >= 4 && this.cachedStage4 !== undefined
+        ? { stage4: this.cachedStage4 }
+        : {}),
+      ...(this.currentStage >= 5 && this.cachedStage5 !== undefined
+        ? { stage5: this.cachedStage5 }
+        : {}),
     };
   }
 
@@ -1123,3 +618,5 @@ export class ProgressReporter {
     return { markdownPath, jsonPath, htmlPath };
   }
 }
+
+export { normalizeSnapshotMetering };

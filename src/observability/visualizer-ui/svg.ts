@@ -21,7 +21,15 @@ import {
   type UnitGraphNode,
   type UnitGroupBox,
 } from '../graph-layout.js';
-import { formatCostUsd } from '../node-inspector.js';
+import {
+  escapeHtml,
+  formatCompactDuration,
+  formatCostUsd,
+  formatDuration,
+  truncateText,
+} from './format.js';
+
+export { escapeHtml, formatCompactDuration, formatDuration, truncateText };
 
 export const EDGE_COLORS: Readonly<Record<EdgeVisualState, string>> = Object.freeze({
   satisfied: '#10b981',
@@ -29,42 +37,6 @@ export const EDGE_COLORS: Readonly<Record<EdgeVisualState, string>> = Object.fre
   blocked: '#a855f7',
   pending: '#475569',
 });
-
-export function escapeHtml(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-export function truncateText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(1, maxChars - 1))}…`;
-}
-
-export function formatDuration(ms: number): string {
-  const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
-  const totalSec = Math.floor(safe / 1000);
-  const hours = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${(safe / 1000).toFixed(1)}s`;
-}
-
-export function formatCompactDuration(ms: number): string {
-  const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
-  const totalSec = Math.floor(safe / 1000);
-  const hours = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-  if (mins > 0) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-  return `${secs}s`;
-}
 
 function renderSvgDefs(prefix: string): string {
   const markers = (Object.entries(EDGE_COLORS) as [EdgeVisualState, string][])

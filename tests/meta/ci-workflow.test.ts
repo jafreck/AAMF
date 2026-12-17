@@ -106,14 +106,11 @@ describe('Root package.json build script', () => {
     return pkg;
   };
 
-  it('should have a build script that runs tsc', async () => {
+  it('should have a build script that runs tsc and bundles the visualizer client', async () => {
     const p = await loadPkg();
     expect(p.scripts.build).toContain('tsc');
-  });
-
-  it('should not chain multiple package builds with &&', async () => {
-    const p = await loadPkg();
-    expect(p.scripts.build).not.toContain('&&');
+    expect(p.scripts.build).toContain('scripts/build-visualizer.mjs');
+    expect(p.scripts.build).not.toContain('packages/');
   });
 });
 
