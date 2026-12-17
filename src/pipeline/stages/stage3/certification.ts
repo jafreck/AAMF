@@ -1,5 +1,6 @@
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
+import { getMigrationPolicy } from '../../../policy/index.js';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -876,6 +877,7 @@ export async function runUnitGateOnBranch(input: {
     schedulePriorities,
   } = input;
   const generation = ctx.getGeneration();
+  const policyEngine = getMigrationPolicy(ctx);
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
   const maxAuditRounds = ctx.spec.verification.maxAuditRounds;
@@ -994,12 +996,13 @@ export async function runUnitGateOnBranch(input: {
         meta: { attempt, phase: 'deterministic' },
       });
 
-      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-        throw new Error(`Unit "${unit.id}" resolver cancelled: ${resolved.error}`);
+      const disposition = policyEngine.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'unit' });
+      if (disposition === 'cancelled') {
+        throw new Error(`Unit "${unit.id}" resolver cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
       }
       const canPreservePartial = new UnitRepairEngine(ctx).preservable(resolved);
-      if (!resolved.ok && !canPreservePartial) {
-        lastDetError = resolved.error;
+      if (disposition === 'skip') {
+        lastDetError = resolved.ok ? 'Resolver skipped' : resolved.error;
         await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resolverLease.path);
         break;
       }
@@ -1016,7 +1019,7 @@ export async function runUnitGateOnBranch(input: {
       const hasValidScopedEdits =
         finalized.violation === undefined && finalized.treeOid !== activeTreeOid;
 
-      if (resolverOut.apiChangeRequest) {
+      if (disposition === 'dispatch-api' && resolverOut.apiChangeRequest) {
         const evo = await dispatchUnitGateApiEvolution(
           resolverOut.apiChangeRequest,
           attempt,
@@ -1197,7 +1200,7 @@ export async function runUnitGateOnBranch(input: {
     const chunkLease = await getLease(baseTreeOid);
     await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
     const paths = [...new Set(chunkFindings.flatMap((finding) => finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : []))];
-    const allowedPaths = paths.length > 0 && paths.every((path) => isPathInsidePrefix(path, unit.targetPath)) ? paths : [unit.targetPath];
+    const allowedPaths = policyEngine.unit.repairPaths(unit, paths);
     const resolverPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
@@ -1224,19 +1227,16 @@ export async function runUnitGateOnBranch(input: {
       ...(isolated ? { writablePaths: allowedPaths.map((path) => join(chunkLease.path, path)) } : {}),
     });
 
-    if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-      throw new Error(`Unit "${unit.id}" audit resolver cancelled: ${resolved.error}`);
+    const disposition = policyEngine.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'audit', isolated });
+    if (disposition === 'cancelled') {
+      throw new Error(`Unit "${unit.id}" audit resolver cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
     }
-    const hasApiChangeRequest =
-      !resolved.ok
-      && resolved.errorKind === 'semantic'
-      && resolved.output?.apiChangeRequest !== undefined;
     const isPartial =
       !resolved.ok
       && resolved.errorKind === 'semantic'
       && resolved.output !== undefined
       && resolved.output.resolvedFindingIds.length > 0;
-    if (!resolved.ok && !isPartial && !hasApiChangeRequest) {
+    if (disposition === 'skip') {
       await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
       return { status: 'skipped' };
     }
@@ -1252,7 +1252,7 @@ export async function runUnitGateOnBranch(input: {
     });
 
     if (resolverOut.apiChangeRequest) {
-      if (isolated) {
+      if (disposition === 'defer-api') {
         await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
         return { status: 'api-pending', request: resolverOut.apiChangeRequest, paths: allowedPaths, ...(finalized.violation === undefined && finalized.treeOid !== baseTreeOid ? { candidateTree: finalized.treeOid } : {}) };
       }

@@ -9,6 +9,7 @@
  */
 
 import type { PipelineContext } from './context.js';
+import { getMigrationPolicy, migrationPolicy, type MigrationPolicy } from '../../policy/index.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
@@ -64,6 +65,7 @@ export interface AamfRuntimeOptions {
   readonly runId?: string;
   readonly logger?: Logger;
   readonly recipe?: PipelineRecipe;
+  readonly migrationPolicy?: MigrationPolicy;
   readonly sandbox?: SandboxExecutor;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
   readonly backend?: AgentBackendAdapter;
@@ -559,154 +561,17 @@ export class AamfRuntime {
       }
 
       const taskById = new Map(plan.tasks.map((t) => [t.id, t]));
-      const unitById = new Map(plan.units.map((u) => [u.id, u]));
 
-      // 1. Seed invalidated tasks from targetId (task or unit)
-      const invalidatedTasks = new Set<string>();
-      if (taskById.has(targetId)) {
-        invalidatedTasks.add(targetId);
-      } else if (unitById.has(targetId)) {
-        for (const t of plan.tasks) {
-          if (t.unitId === targetId) invalidatedTasks.add(t.id);
-        }
-      } else {
-        throw new Error(`Retry target "${targetId}" matches neither a task nor a unit in frozen plan`);
-      }
-
-      // 2. Compute active-line committed receipts and expand transitive invalidation:
-      //    (a) semantic dependents (task + unit DAG), (b) later same-file writers (task/unit-publish/api-evolution),
-      //    (c) repair/api-evolution consumers touching invalidated units or paths
       const { receipts } = await collectActiveLineReceipts(resources.gitRepo);
-      const touchedPathsByInvalidated = new Set<string>();
-      const invalidatedUnits = new Set<string>(
-        [...invalidatedTasks]
-          .map((id) => taskById.get(id)?.unitId)
-          .filter((u): u is string => Boolean(u)),
-      );
-      if (unitById.has(targetId)) {
-        invalidatedUnits.add(targetId);
-      }
-
-      const normTargetPath = (p: string): string =>
-        p.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-      const pathInsideUnit = (filePath: string, unitTargetPath: string): boolean => {
-        const nf = normTargetPath(filePath);
-        const nu = normTargetPath(unitTargetPath);
-        if (!nu || nu === '.') return true;
-        return nf === nu || nf.startsWith(`${nu}/`);
-      };
-      const isStage3Receipt = (kind: string): boolean =>
-        kind === 'task' || kind === 'repair' || kind === 'unit-publish' || kind === 'api-evolution';
-
-      const receiptTouchesInvalidated = (r: (typeof receipts)[number]['receipt']): boolean => {
-        if (!isStage3Receipt(r.kind)) return false;
-        if (r.taskId && invalidatedTasks.has(r.taskId)) return true;
-        if (r.unitId && invalidatedUnits.has(r.unitId)) return true;
-        const rPaths = [
-          ...r.authoredDelta.added,
-          ...r.authoredDelta.modified,
-          ...r.authoredDelta.deleted,
-          ...r.wiringPaths,
-        ];
-        if (rPaths.some((p) => touchedPathsByInvalidated.has(p))) return true;
-        for (const uid of invalidatedUnits) {
-          const uSpec = unitById.get(uid);
-          if (uSpec && rPaths.some((p) => pathInsideUnit(p, uSpec.targetPath))) {
-            return true;
-          }
-        }
-        return false;
-      };
-
-      let expanded = true;
-      while (expanded) {
-        expanded = false;
-
-        // (a) Transitive semantic dependents (task dependsOn + unit dependsOn)
-        for (const t of plan.tasks) {
-          if (invalidatedTasks.has(t.id)) continue;
-          if (t.dependsOn.some((d) => invalidatedTasks.has(d)) || invalidatedUnits.has(t.unitId)) {
-            invalidatedTasks.add(t.id);
-            invalidatedUnits.add(t.unitId);
-            expanded = true;
-          }
-        }
-        for (const u of plan.units) {
-          if (invalidatedUnits.has(u.id)) continue;
-          if (u.dependsOn.some((dep) => invalidatedUnits.has(dep))) {
-            invalidatedUnits.add(u.id);
-            for (const t of plan.tasks) {
-              if (t.unitId === u.id) invalidatedTasks.add(t.id);
-            }
-            expanded = true;
-          }
-        }
-
-        // Collect all files touched by invalidated tasks/units
-        for (const entry of receipts) {
-          const r = entry.receipt;
-          const belongs =
-            (r.taskId !== undefined && invalidatedTasks.has(r.taskId))
-            || (r.unitId !== undefined && invalidatedUnits.has(r.unitId));
-          if (!belongs) continue;
-          for (const p of [
-            ...r.authoredDelta.added,
-            ...r.authoredDelta.modified,
-            ...r.authoredDelta.deleted,
-            ...r.wiringPaths,
-          ]) {
-            if (!touchedPathsByInvalidated.has(p)) {
-              touchedPathsByInvalidated.add(p);
-              expanded = true;
-            }
-          }
-        }
-
-        // (b) Later same-file writers & (c) api-evolution / repair consumers
-        let sawInvalidated = false;
-        for (const entry of receipts) {
-          const r = entry.receipt;
-          if (receiptTouchesInvalidated(r)) {
-            sawInvalidated = true;
-            if (r.taskId && taskById.has(r.taskId) && !invalidatedTasks.has(r.taskId)) {
-              invalidatedTasks.add(r.taskId);
-              expanded = true;
-            }
-            if (r.unitId && unitById.has(r.unitId) && !invalidatedUnits.has(r.unitId)) {
-              invalidatedUnits.add(r.unitId);
-              expanded = true;
-            }
-            continue;
-          }
-          if (!sawInvalidated) continue;
-          const entryPaths = [
-            ...r.authoredDelta.added,
-            ...r.authoredDelta.modified,
-            ...r.authoredDelta.deleted,
-            ...r.wiringPaths,
-          ];
-          const overlapsFile = entryPaths.some((p) => touchedPathsByInvalidated.has(p));
-          if (overlapsFile) {
-            if (r.taskId && taskById.has(r.taskId) && !invalidatedTasks.has(r.taskId)) {
-              invalidatedTasks.add(r.taskId);
-              expanded = true;
-            }
-            if (r.unitId && unitById.has(r.unitId) && !invalidatedUnits.has(r.unitId)) {
-              invalidatedUnits.add(r.unitId);
-              expanded = true;
-            }
-          }
-        }
-      }
-
-      const firstBadIdx = receipts.findIndex((e) => receiptTouchesInvalidated(e.receipt));
+      const policy = getMigrationPolicy(resources.ctx);
+      const invalidation = policy.retry.invalidation(plan, targetId, receipts);
+      const invalidatedTasks = invalidation.tasks;
+      const invalidatedUnits = invalidation.units;
+      const receiptTouchesInvalidated = invalidation.touches;
+      const firstBadIdx = invalidation.firstBadIndex;
 
       const safePoints = resources.ledger.listSafePoints();
-      const nearestSafePoint =
-        [...safePoints]
-          .reverse()
-          .find((sp) => sp.kind === 'cut' || sp.name === 'skeleton' || sp.name === 'init')
-          ?.name ?? 'skeleton';
+      const nearestSafePoint = policy.retry.nearestSafePoint(safePoints);
 
       if (firstBadIdx < 0) {
         // Target was never integrated; clear any unpublished WIP refs & reopen
@@ -763,20 +628,13 @@ export class AamfRuntime {
       );
       const preservedTasks = new Set<string>();
       for (const entry of receipts.slice(0, firstBadIdx)) {
-        if (entry.receipt.kind === 'task' && entry.receipt.taskId) {
-          preservedTasks.add(entry.receipt.taskId);
-        } else if (entry.receipt.kind === 'unit-publish' && entry.receipt.unitId) {
-          for (const t of plan.tasks) {
-            if (t.unitId === entry.receipt.unitId) preservedTasks.add(t.id);
-          }
-        }
+        for (const taskId of policy.retry.preservedTasks(plan, entry.receipt)) preservedTasks.add(taskId);
       }
 
-      const reusablePostReceipts: typeof receipts = [];
       for (const entry of receipts.slice(firstBadIdx + 1)) {
         const r = entry.receipt;
         if (receiptTouchesInvalidated(r)) continue;
-        if (r.kind !== 'task' && r.kind !== 'repair' && r.kind !== 'unit-publish' && r.kind !== 'api-evolution') {
+        if (!policy.retry.replayableReceipt(r)) {
           continue;
         }
 
@@ -787,46 +645,16 @@ export class AamfRuntime {
         const cTree = await resources.gitRepo.getCommitTree(entry.commitOid);
         const diffs = await resources.gitRepo.diffTrees(pTree, cTree);
 
-        // Strict preimage check
-        for (const d of diffs) {
-          const cur = entries.get(d.path);
-          if (d.status === 'A' && cur) {
-            const reason = `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage conflict at ${d.path}`;
-            session.end('stopped', reason);
-            return {
-              status: 'requires-rewind',
-              targetId,
-              invalidatedTaskIds: [...invalidatedTasks].sort(),
-              invalidatedUnitIds: [...invalidatedUnits].sort(),
-              nearestSafePoint,
-              reason,
-            };
-          }
-          if ((d.status === 'M' || d.status === 'T' || d.status === 'D') && (!cur || cur.oid !== d.oldOid)) {
-            const reason = `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage mismatch at ${d.path}`;
-            session.end('stopped', reason);
-            return {
-              status: 'requires-rewind',
-              targetId,
-              invalidatedTaskIds: [...invalidatedTasks].sort(),
-              invalidatedUnitIds: [...invalidatedUnits].sort(),
-              nearestSafePoint,
-              reason,
-            };
-          }
+        const conflict = policy.retry.preimageConflict(entries, diffs);
+        if (conflict) {
+          const reason = conflict.kind === 'conflict'
+            ? `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage conflict at ${conflict.path}`
+            : `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage mismatch at ${conflict.path}`;
+          session.end('stopped', reason);
+          return { status: 'requires-rewind', targetId, invalidatedTaskIds: [...invalidatedTasks].sort(), invalidatedUnitIds: [...invalidatedUnits].sort(), nearestSafePoint, reason };
         }
-        for (const d of diffs) {
-          if (d.status === 'D') entries.delete(d.path);
-          else entries.set(d.path, { mode: d.newMode, oid: d.newOid });
-        }
-        reusablePostReceipts.push(entry);
-        if (r.kind === 'task' && r.taskId) {
-          preservedTasks.add(r.taskId);
-        } else if (r.kind === 'unit-publish' && r.unitId) {
-          for (const t of plan.tasks) {
-            if (t.unitId === r.unitId) preservedTasks.add(t.id);
-          }
-        }
+        policy.retry.applyDiffs(entries, diffs);
+        for (const taskId of policy.retry.preservedTasks(plan, r)) preservedTasks.add(taskId);
       }
 
       const reconstructedTree = await resources.gitRepo.buildTreeFromEntries(entries);
@@ -843,22 +671,13 @@ export class AamfRuntime {
       await resources.gitRepo.clearAllUnitWipRefs().catch(() => undefined);
 
       // Reopen source-file obligations and retire stale audit-debt obligations for invalidated units (Issue 12)
-      const invalidatedSourceFiles = new Set<string>();
-      for (const uid of invalidatedUnits) {
-        const uSpec = unitById.get(uid);
-        for (const sf of uSpec?.sourceFiles ?? []) {
-          invalidatedSourceFiles.add(normTargetPath(sf));
-        }
-      }
+      const invalidatedSourceFiles = policy.retry.sourceFiles(plan, invalidatedUnits);
       for (const ob of resources.ctx.obligationLedger.list()) {
-        const belongsToInvalidated =
-          (ob.unitId !== undefined && invalidatedUnits.has(ob.unitId))
-          || (ob.kind === 'source-file' && invalidatedSourceFiles.has(normTargetPath(ob.subject)));
-        if (!belongsToInvalidated) continue;
-        if (ob.kind === 'audit-debt') {
+        const action = policy.retry.obligationAction(ob, invalidatedUnits, invalidatedSourceFiles);
+        if (action === 'retire') {
           resources.ctx.obligationLedger.remove(ob.id);
           resources.ledger.deleteObligation(nextGen, ob.id);
-        } else if (ob.kind === 'source-file' || ob.kind === 'skeleton-placeholder') {
+        } else if (action === 'reopen') {
           const reopened = resources.ctx.obligationLedger.reopen(ob.id);
           resources.ledger.upsertObligation(nextGen, reopened);
         }
@@ -1514,6 +1333,7 @@ export class AamfRuntime {
       launcher,
       languagePack,
       verification: new VerificationService({ spec, sandbox, languagePack, signal: runOpts.signal }),
+      migrationPolicy: this.options.migrationPolicy ?? migrationPolicy,
       oracleRunner,
       obligationLedger,
       progress,

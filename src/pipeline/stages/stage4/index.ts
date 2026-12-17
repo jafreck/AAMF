@@ -14,6 +14,7 @@
  */
 
 import { IntegrationCursor, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { getMigrationPolicy } from '../../../policy/index.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -526,7 +527,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   ctx.spec.agents.concurrency,
                 );
                 const deterministicGatesPassed = areDeterministicGatesPassing(roundResults);
-                const failedOracleGates = roundResults.filter((r) => !r.passed && isOracleGateRow(r));
+                const failedOracleGates = getMigrationPolicy(ctx).repair.failedOracleGates(roundResults, isOracleGateRow);
                 const failurePartition = partitionStage4FailureClusters({
                   results: roundResults,
                   maxClusters: effectiveWaveWidth,
@@ -581,6 +582,14 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                 }
 
                 const hasActiveOwnershipHandoff = activeBlockedFindings.length > 0;
+                const repairDecision = getMigrationPolicy(ctx).repair.selectWorkspace({
+                  deterministicGatesPassing: deterministicGatesPassed,
+                  forceSerial: flowState.forceSerialNextRound,
+                  ownershipHandoff: hasActiveOwnershipHandoff,
+                  waveWidth: effectiveWaveWidth,
+                  clusterCount: failurePartition.clusters.length,
+                  dominantGlobalBlocker: failurePartition.fallbackReason === 'dominant-global-blocker',
+                });
                 const ownershipHandoffSection = hasActiveOwnershipHandoff
                   ? formatPendingOwnershipHandoffSection(
                       pendingHandoffSourceRound ?? globalRound,
@@ -589,7 +598,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   : undefined;
 
                 // Branch A: Deterministic gates (build/lint/test) failed -> direct full-workspace serial resolver
-                if (!deterministicGatesPassed) {
+                if (repairDecision.strategy === 'serial') {
                   flowState = { ...flowState, forceSerialNextRound: false };
                   ctx.logger.warn(
                     `Stage 4 deterministic gates (${scopeLabel}) failed (${roundLabel}); invoking full-workspace serial resolver`,
@@ -810,13 +819,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                 }
 
                 // Branch B: Deterministic gates passed, oracle failed -> parallel wave when cleanly disjoint
-                const canRunParallelWave =
-                  !flowState.forceSerialNextRound
-                  && !hasActiveOwnershipHandoff
-                  && effectiveWaveWidth >= 2
-                  && failurePartition.clusters.length >= 2;
-
-                if (canRunParallelWave) {
+                if (repairDecision.strategy === 'wave') {
                   const wavePack =
                     pack.truncatedFindings > 0
                       ? buildDiagnosticPack(roundResults, {
@@ -923,8 +926,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
 
                 // Branch C: Deterministic gates passed, oracle failed (non-disjoint or ownership handoff)
                 // -> $0 deterministic connected-component partitioning + parallel CoW / sequential execution.
-                const wasForcedSerial = flowState.forceSerialNextRound || hasActiveOwnershipHandoff
-                  || failurePartition.fallbackReason === 'dominant-global-blocker';
+                const wasForcedSerial = repairDecision.forceSerial;
                 flowState = { ...flowState, forceSerialNextRound: false };
                 const rawOracleFindings = collectOracleRemediationFindings(
                   failedOracleGates.length > 0 ? failedOracleGates : roundResults.filter((r) => !r.passed),
@@ -932,25 +934,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                 );
                 // Merge ownership-blocked `requiredPaths` from prior parallel wave into matching
                 // findings so connected-component union-find groups cross-boundary repairs together.
-                const oracleFindings =
-                  activeBlockedFindings.length > 0
-                    ? rawOracleFindings.map((f) => {
-                        const matchedBlocks = activeBlockedFindings.filter(
-                          (b) =>
-                            b.findingId === f.id
-                            || b.rawFindingId === f.id
-                            || (b.subject !== undefined && f.id === `oracle:${b.subject}`),
-                        );
-                        if (matchedBlocks.length === 0) return f;
-                        const mergedPaths = [
-                          ...new Set([
-                            ...(f.repairPaths ?? []),
-                            ...matchedBlocks.flatMap((b) => b.requiredPaths),
-                          ]),
-                        ].sort();
-                        return { ...f, repairPaths: mergedPaths };
-                      })
-                    : rawOracleFindings;
+                const oracleFindings = getMigrationPolicy(ctx).repair.mergeHandoff(rawOracleFindings, activeBlockedFindings);
                 const batchRes = await startRemediationBatch({
                   ctx,
                   stage: 4,

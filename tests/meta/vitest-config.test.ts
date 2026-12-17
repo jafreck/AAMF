@@ -85,6 +85,12 @@ describe('vitest.config.ts', () => {
       functions: 82,
       statements: 86,
     });
+    expect(thresholds['src/policy/**/*.ts']).toEqual({
+      lines: 90,
+      branches: 80,
+      functions: 90,
+      statements: 88,
+    });
   });
 
   it('should have exactly two reporters', () => {

@@ -68,6 +68,12 @@ export default defineConfig({
           functions: 82,
           statements: 86,
         },
+        'src/policy/**/*.ts': {
+          lines: 90,
+          branches: 80,
+          functions: 90,
+          statements: 88,
+        },
       },
     },
   },

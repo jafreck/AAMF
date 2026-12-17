@@ -20,6 +20,7 @@ import type { ObligationLedger, OracleRunner } from '../../verification/index.js
 import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
 import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../../verification/workspace/gates.js';
+import type { MigrationPolicy } from '../../policy/index.js';
 
 export interface Stage1Input { readonly sourceIndex: SourceIndexResult }
 export interface Stage2Input extends Stage1Input { readonly proposal: ArchitectureProposal }
@@ -77,6 +78,7 @@ export interface RunServices {
   readonly progress: ProgressReporter;
   readonly logger: Logger;
   readonly verification?: VerificationService;
+  readonly migrationPolicy?: MigrationPolicy;
   readonly targetIndex?: TargetIndexService;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
   readonly excludeMatcher: ExcludeMatcher;

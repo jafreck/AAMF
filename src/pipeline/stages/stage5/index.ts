@@ -30,6 +30,7 @@
  */
 
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
@@ -52,7 +53,7 @@ import {
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
-export const MAX_STAGE5_ZERO_BURNDOWN_ROUNDS = 3;
+export const MAX_STAGE5_ZERO_BURNDOWN_ROUNDS = MAX_AUDIT_BURNDOWN_ROUNDS;
 
 export function stage5ScopeFlowId(scopeLabel: string): string {
   return `aamf-migration/stage5/${scopeLabel}`;
@@ -66,7 +67,7 @@ function hasOpenBlockingFindings(findings: readonly GateFinding[]): boolean {
 }
 
 function countCriticalFindings(findings: readonly GateFinding[]): number {
-  return findings.filter((f) => f.severity === 'critical').length;
+  return findings.filter((finding) => finding.severity === 'critical').length;
 }
 
 function allShardsPassed(auditState: Stage5CrossUnitAuditState): boolean {
@@ -100,25 +101,7 @@ export interface EvaluateStage5BurndownResult {
 export function evaluateStage5BurndownProgress(
   input: EvaluateStage5BurndownInput,
 ): EvaluateStage5BurndownResult {
-  const openBlockingCount = input.openFindings.filter(isBlockingFinding).length;
-  const openCriticalCount = countCriticalFindings(input.openFindings);
-  const threshold = input.maxZeroBurndownRounds ?? MAX_STAGE5_ZERO_BURNDOWN_ROUNDS;
-
-  const burnedDown =
-    input.previousOpenBlockingCount === undefined
-    || openBlockingCount < input.previousOpenBlockingCount
-    || (openBlockingCount === input.previousOpenBlockingCount
-      && input.previousOpenCriticalCount !== undefined
-      && openCriticalCount < input.previousOpenCriticalCount);
-
-  const consecutiveZeroBurndownRounds = burnedDown ? 0 : input.consecutiveZeroBurndownRounds + 1;
-  return {
-    openBlockingCount,
-    openCriticalCount,
-    burnedDown,
-    consecutiveZeroBurndownRounds,
-    stalled: openBlockingCount > 0 && consecutiveZeroBurndownRounds >= threshold,
-  };
+  return getMigrationPolicy({}).repair.auditBurndown(input);
 }
 
 function makeOpenFindingsDiagnosticGate(
@@ -721,12 +704,16 @@ async function runStage5AuditConvergenceLoop(
                   currentExecCtx = execCtx;
                   ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
-                  if (!hasOpenBlockingFindings(openFindings)) {
+                  const action = getMigrationPolicy(ctx).repair.selectAudit({
+                    openBlockingFindings: hasOpenBlockingFindings(openFindings),
+                    needsConfirmation,
+                  });
+                  if (action === 'skip') {
                     return { skipped: true };
                   }
 
                   rounds.begin();
-                  if (needsConfirmation) return { skippedForConfirmation: true };
+                  if (action === 'confirm') return { skippedForConfirmation: true };
 
                   preRoundTree = activeTree;
                   const batchRes = await startRemediationBatch({
@@ -850,7 +837,7 @@ async function runStage5AuditConvergenceLoop(
 
                     openFindings = [...confirmRes.remainingOpenFindings];
 
-                    const burndown = evaluateStage5BurndownProgress({
+                    const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
                       openFindings,
                       ...(previousOpenBlockingCount !== undefined
                         ? { previousOpenBlockingCount }
