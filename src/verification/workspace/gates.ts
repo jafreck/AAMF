@@ -8,7 +8,7 @@ import { ensureDir } from '../../util/fs.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
 import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, type BoundGateStep } from '../gate-runner.js';
 import { buildDiagnosticPack } from '../diagnostic-pack.js';
-import { externalDepsGuardGate, prohibitedDepsGate } from '../static-gates.js';
+import { externalDepsGuardGate, prohibitedDepsGate, type ManifestFileContent } from '../static-gates.js';
 import { resolveUnitPackageName, expandUnitCommand } from '../../languages/unit-manifest.js';
 
 export interface VerificationContext {
@@ -21,7 +21,7 @@ export interface VerificationContext {
 export type VerificationScope =
   | { readonly kind: 'task'; readonly unit: CompilationUnitSpec; readonly taskId: string }
   | { readonly kind: 'unit'; readonly unit: CompilationUnitSpec }
-  | { readonly kind: 'workspace'; readonly operation: 'convergence' | 'adopt' };
+  | { readonly kind: 'workspace'; readonly operation: 'scaffold' | 'convergence' | 'adopt' };
 
 export interface VerificationCommand {
   readonly scope: VerificationScope;
@@ -57,10 +57,11 @@ export interface UnitCommandInput {
   readonly tier: 1 | 2;
   readonly includeLint?: boolean;
   readonly packageName?: string;
+  readonly readUnitFile?: UnitManifestReader['readUnitFile'];
 }
 
 export interface WorkspaceGateOptions {
-  readonly operation?: 'convergence' | 'adopt';
+  readonly operation?: 'scaffold' | 'convergence' | 'adopt';
   readonly waiverScope?: string;
   readonly waiverScopes?: readonly string[];
   readonly tiers?: Partial<Record<'build' | 'lint' | 'test', GateTier>>;
@@ -130,7 +131,6 @@ export class VerificationService {
       writableRoots: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
       ...(input.env ? { env: input.env } : {}),
       timeoutMs: this.ctx.spec.verification.commandTimeoutMs, signal: this.ctx.signal,
-      targetLanguage: this.ctx.spec.target.language, customPacks: this.ctx.spec.languages,
     });
     return {
       ...bindGate(gate, { treeOid: input.treeOid }, {
@@ -173,9 +173,9 @@ export class VerificationService {
   }): { readonly build?: BoundGateStep; readonly boundaryCheck?: BoundGateStep; readonly witness?: BoundGateStep } {
     const { unit, treeOid, build, boundaryCheck } = input;
     if (!unit.externalContract && !unit.isPublicBoundary) return { build, boundaryCheck };
-    if (!build && !boundaryCheck) return {};
-    let buildPassed = false;
-    let boundaryCheckPassed = true;
+    const configured = Boolean(this.ctx.spec.target.commands.unitBoundaryCheck);
+    let buildPassed: boolean | undefined;
+    let boundaryCheckPassed: boolean | undefined;
     const track = (step: BoundVerificationCommand | undefined, update: (passed: boolean) => void): BoundGateStep | undefined =>
       step && { ...step, run: async () => { const res = await step.run(); update(res.passed); return res; } };
     const tier = input.tier ?? 2;
@@ -185,18 +185,26 @@ export class VerificationService {
       witness: {
         name: `contract-witness:${unit.id}`, tier, gateKind: 'contract-witness',
         run: async (): Promise<GateResult> => {
-          const passed = (!build || buildPassed) && boundaryCheckPassed;
+          const passed = boundaryCheck
+            ? boundaryCheckPassed === true && (!build || buildPassed === true)
+            : !configured && build ? buildPassed === true : false;
+          const reason = configured && !boundaryCheck
+            ? 'configured unit-boundary-check was not supplied'
+            : !build && !boundaryCheck
+              ? 'no unit-build or unit-boundary-check was configured'
+              : build && buildPassed !== true
+                ? 'unit-build did not pass'
+                : 'unit-boundary-check did not pass';
           return {
             gateName: `contract-witness:${unit.id}`, tier, passed, treeOid, durationMs: 0,
             findings: passed ? [] : [{
               id: `contract-witness:${unit.id}:witness-failed`, severity: 'critical', category: 'contract-witness-failure',
-              message: !buildPassed && build
-                ? `Public boundary witness '${unit.id}' failed because unit-build did not pass`
-                : `Public boundary witness '${unit.id}' failed because unit-boundary-check did not pass`,
+              message: `Public boundary witness '${unit.id}' failed because ${reason}`,
             }],
             evidence: {
-              gateKind: 'contract-witness', boundaryId: unit.id, witnessCommand: boundaryCheck?.command ?? build?.command,
-              ...(boundaryCheck ? { boundaryGate: boundaryCheck.name } : build ? { reusedGate: build.name } : {}),
+              gateKind: 'contract-witness', boundaryId: unit.id,
+              ...(boundaryCheck || (!configured && build) ? { witnessCommand: boundaryCheck?.command ?? build?.command } : {}),
+              ...(boundaryCheck ? { boundaryGate: boundaryCheck.name } : !configured && build ? { reusedGate: build.name } : {}),
               exitCode: passed ? 0 : 1,
             },
           };
@@ -239,7 +247,7 @@ export async function runUnitCommandGates(input: UnitCommandInput & { readonly c
   const { ctx, unit, worktreePath, treeOid, env, cacheDir, namePrefix, tier, includeLint = false } = input;
   if (cacheDir) await ensureDir(cacheDir);
   const service = verificationService(ctx);
-  const packageName = input.packageName ?? await service.resolvePackageName(unit, worktreePath);
+  const packageName = input.packageName ?? await service.resolvePackageName(unit, worktreePath, input.readUnitFile);
   const steps: BoundGateStep[] = [];
   for (const kind of ['build', 'test', 'lint'] as const) {
     if (kind === 'lint' && !includeLint) continue;
@@ -278,6 +286,21 @@ export interface ManifestPolicyContext extends VerificationContext {
   readonly frozenPlan?: Pick<FrozenPlan, 'units'>;
 }
 
+export function manifestPolicyGates(
+  ctx: VerificationContext, treeOid: string, manifests: readonly ManifestFileContent[], workspacePackageNames?: readonly string[],
+): BoundGateStep[] {
+  const policy = resolvePolicySpec(ctx.spec.policy);
+  return [
+    bindGate(prohibitedDepsGate, {
+      treeOid, manifests, prohibitedDependencies: policy.prohibitedDependencies, languagePack: ctx.languagePack, waivers: policy.waivers,
+    }, { gateKind: 'static' }),
+    bindGate(externalDepsGuardGate, {
+      treeOid, manifests, allowExternalDependencies: policy.allowExternalDependencies,
+      allowedDependencies: policy.allowedDependencies, workspacePackageNames, waivers: policy.waivers,
+    }, { gateKind: 'static' }),
+  ];
+}
+
 /** Read manifest policy from the immutable candidate, not a possibly build-modified working copy. */
 export async function checkManifestPolicy(ctx: ManifestPolicyContext, treeOid: string, changedPaths?: readonly string[]): Promise<readonly GateResult[]> {
   if (changedPaths?.length === 0) return [];
@@ -290,18 +313,9 @@ export async function checkManifestPolicy(ctx: ManifestPolicyContext, treeOid: s
     if (!entry) throw new Error(`Missing candidate manifest ${path} in tree ${treeOid}`);
     manifests.push({ path, content: await ctx.gitRepo.readBlob(entry.oid) });
   }
-  const policy = resolvePolicySpec(ctx.spec.policy);
   const workspacePackageNames = (ctx.frozenPlan?.units ?? []).map((u) => u.packageName ?? u.id);
-  const runner = new GateRunner({ waivers: policy.waivers });
-  const summary = await runner.runAll(treeOid, [
-    bindGate(prohibitedDepsGate, {
-      treeOid, manifests, prohibitedDependencies: policy.prohibitedDependencies, languagePack: ctx.languagePack, waivers: policy.waivers,
-    }, { gateKind: 'static' }),
-    bindGate(externalDepsGuardGate, {
-      treeOid, manifests, allowExternalDependencies: policy.allowExternalDependencies,
-      allowedDependencies: policy.allowedDependencies, workspacePackageNames, waivers: policy.waivers,
-    }, { gateKind: 'static' }),
-  ]);
+  const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+  const summary = await runner.runAll(treeOid, manifestPolicyGates(ctx, treeOid, manifests, workspacePackageNames));
   return summary.failedResults;
 }
 

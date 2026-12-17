@@ -8,9 +8,9 @@ import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../../../spec/index.js';
 import {
-  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
+  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, determineUnitCertificationStatus, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
 import {
   launchStageAgent, auditorOutputToGateResult, buildUnitWiringDepConstraints, isPathInsidePrefix, overlayScopedDelta } from '../../types.js';
@@ -134,29 +134,7 @@ async function runUnitDeterministicGatesImpl(
         };
       },
     },
-    bindGate(
-      prohibitedDepsGate,
-      {
-        treeOid,
-        manifests,
-        prohibitedDependencies: policy.prohibitedDependencies,
-        languagePack: ctx.languagePack,
-        waivers: policy.waivers,
-      },
-      { gateKind: 'static' },
-    ),
-    bindGate(
-      externalDepsGuardGate,
-      {
-        treeOid,
-        manifests,
-        allowExternalDependencies: policy.allowExternalDependencies,
-        allowedDependencies: policy.allowedDependencies,
-        workspacePackageNames,
-        waivers: policy.waivers,
-      },
-      { gateKind: 'static' },
-    ),
+    ...manifestPolicyGates(ctx, treeOid, manifests, workspacePackageNames),
     bindGate(
       stubAndFfiPolicyGate,
       {
@@ -175,6 +153,7 @@ async function runUnitDeterministicGatesImpl(
   const witness = verification.publicBoundaryWitness({ unit, treeOid, build, boundaryCheck });
   if (witness.build) steps.push(witness.build);
   if (witness.boundaryCheck) steps.push(witness.boundaryCheck);
+  if (witness.witness) steps.push(witness.witness);
   const test = verification.command({ ...common, kind: 'test', name: `unit-test:${unit.id}` });
   if (test) steps.push(test);
   const lint = verification.command({ ...common, kind: 'lint', name: `unit-lint:${unit.id}` });
@@ -221,8 +200,6 @@ async function runUnitDeterministicGatesImpl(
         }),
     });
   }
-
-  if (witness.witness) steps.push(witness.witness);
 
   const runner = new GateRunner({ waivers: policy.waivers });
   const summary = await runner.runAll(treeOid, steps);

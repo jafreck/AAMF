@@ -1,6 +1,6 @@
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
 import { randomUUID } from 'node:crypto';
 import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
@@ -14,7 +14,7 @@ import { type Logger } from '../../../logging/logger.js';
 import {
   resolvePolicySpec, type AuthoredDelta, type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type GateFinding, type GateResult, type TaskSpec, } from '../../../spec/index.js';
 import {
-  GateRunner, bindGate, buildDiagnosticPack, evaluateTaskRisk, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, formatDiagnosticExcerpt, isBlockingFinding, prohibitedDepsGate, recordGateResultsToLedger, resolveUnitPublicBoundaryPaths, stubAndFfiPolicyGate, symbolCoverageGate, withVerificationTree, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
+  GateRunner, bindGate, buildDiagnosticPack, evaluateTaskRisk, extractChangedDiffInfo, filterCausalReauditFindings, formatDiagnosticExcerpt, isBlockingFinding, recordGateResultsToLedger, resolveUnitPublicBoundaryPaths, stubAndFfiPolicyGate, symbolCoverageGate, withVerificationTree, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { CandidateWorkspace, StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
 import {
@@ -872,29 +872,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       }
 
     const steps: BoundGateStep[] = [
-      bindGate(
-        prohibitedDepsGate,
-        {
-          treeOid: candidateTreeOid,
-          manifests,
-          prohibitedDependencies: policy.prohibitedDependencies,
-          languagePack: ctx.languagePack,
-          waivers: policy.waivers,
-        },
-        { gateKind: 'static' },
-      ),
-      bindGate(
-        externalDepsGuardGate,
-        {
-          treeOid: candidateTreeOid,
-          manifests,
-          allowExternalDependencies: policy.allowExternalDependencies,
-          allowedDependencies: policy.allowedDependencies,
-          workspacePackageNames: input.workspacePackageNames,
-          waivers: policy.waivers,
-        },
-        { gateKind: 'static' },
-      ),
+      ...manifestPolicyGates(ctx, candidateTreeOid, manifests, input.workspacePackageNames),
       bindGate(
         stubAndFfiPolicyGate,
         {
@@ -1762,7 +1740,7 @@ export async function runAndMergeStepBLeaf(input: {
           unit,
           worktreePath: leafLease.path,
           treeOid: rebasedLeafTreeOid,
-          packageName: await verificationService(ctx).resolvePackageName(unit, leafLease.path, (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired')),
+          readUnitFile: (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired'),
           env: leafLease.env,
           cacheDir: leafLease.cacheDir,
           namePrefix: 'wip-health',

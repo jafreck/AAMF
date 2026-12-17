@@ -23,7 +23,7 @@ import type {
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { withVerificationTree } from '../../verification/index.js';
 import {
-  launchStageAgent, applyTemporaryUnitWiring, buildUnitWiringDepConstraints, overlayScopedDelta, resolveUnitPackageName } from '../types.js';
+  launchStageAgent, applyTemporaryUnitWiring, buildUnitWiringDepConstraints, overlayScopedDelta } from '../types.js';
 
 const MAX_CONSECUTIVE_FAILED_EVOLUTIONS = 2;
 
@@ -285,7 +285,7 @@ export class ApiEvolutionCoordinator {
             unit: depUnit,
             worktreePath: scratchLease.path,
             treeOid: overlaidTreeOid,
-            packageName: await resolveUnitPackageName(this.ctx.languagePack, scratchLease.path, depUnit, (path) => candidate.readUnitFile(depUnit.targetPath, path, 'wired')),
+            readUnitFile: (path) => candidate.readUnitFile(depUnit.targetPath, path, 'wired'),
             env: scratchLease.env,
             cacheDir: scratchLease.cacheDir,
             namePrefix: 'api-evo',
@@ -453,7 +453,7 @@ export class ApiEvolutionCoordinator {
               unit: targetUnit,
               worktreePath: lease.path,
               treeOid: candidateTreeOid,
-              packageName: await resolveUnitPackageName(this.ctx.languagePack, lease.path, targetUnit, (path) => candidate.readUnitFile(targetUnit.targetPath, path)),
+              readUnitFile: (path) => candidate.readUnitFile(targetUnit.targetPath, path),
               env: lease.env,
               cacheDir: lease.cacheDir,
               namePrefix: 'api-evo',
@@ -528,7 +528,7 @@ export class ApiEvolutionCoordinator {
               unit: depUnit,
               worktreePath: lease.path,
               treeOid: candidateTreeOid,
-              packageName: await resolveUnitPackageName(this.ctx.languagePack, lease.path, depUnit, (path) => candidate.readUnitFile(depUnit.targetPath, path)),
+              readUnitFile: (path) => candidate.readUnitFile(depUnit.targetPath, path),
               env: lease.env,
               cacheDir: lease.cacheDir,
               namePrefix: 'api-evo',
@@ -616,7 +616,7 @@ export class ApiEvolutionCoordinator {
                   unit: checkUnit,
                   worktreePath: lease.path,
                   treeOid: candidateTreeOid,
-                  packageName: await resolveUnitPackageName(this.ctx.languagePack, lease.path, checkUnit, (path) => candidate.readUnitFile(checkUnit.targetPath, path)),
+                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
                   env: lease.env,
                   cacheDir: lease.cacheDir,
                   namePrefix: 'api-evo',
@@ -706,7 +706,7 @@ export class ApiEvolutionCoordinator {
                   unit: checkUnit,
                   worktreePath: rebaseCtx.worktreePath,
                   treeOid: rebaseCtx.treeOid,
-                  packageName: await resolveUnitPackageName(this.ctx.languagePack, rebaseCtx.worktreePath, checkUnit, (path) => candidate.readUnitFile(checkUnit.targetPath, path)),
+                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
                   env: rebaseCtx.env,
                   cacheDir: rebaseCtx.cacheDir,
                   namePrefix: 'api-evo',

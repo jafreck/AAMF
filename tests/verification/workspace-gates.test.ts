@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
 import type { CompilationUnitSpec, SandboxExecRequest } from '../../src/spec/contracts.js';
-import { GateRunner } from '../../src/verification/gate-runner.js';
+import { GateRunner, withVerificationTree } from '../../src/verification/gate-runner.js';
 import { runConvergenceGates, runWarmDeterministicGates, VerificationService } from '../../src/verification/workspace/gates.js';
 import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
 
@@ -74,6 +74,9 @@ describe('verification command service', () => {
     expect(service.command({ ...common, scope, kind: 'lint', name: 'strict', packageName: 'actual', strictDeadCode: true })?.command)
       .toBe('cargo clippy -p actual --offline -- -D warnings');
     expect(service.command({ ...common, scope, kind: 'lint', name: 'unsupported', command: 'echo lint', requireUnitScope: true })).toBeUndefined();
+    expect(service.command({ ...common, scope, kind: 'lint', name: 'explicit-scope', command: 'cargo clippy -p {unit} -- -D warnings', packageName: 'actual', requireUnitScope: true })?.command)
+      .toBe('cargo clippy -p actual --offline -- -D warnings -A dead_code');
+    expect(service.command({ ...common, scope, kind: 'lint', name: 'other-scope', command: 'cargo clippy -p other', packageName: 'actual', requireUnitScope: true })).toBeUndefined();
     expect(service.command({ ...common, scope, kind: 'lint', name: 'fallback', command: 'echo lint' })?.command).toBe('echo lint');
     expect(service.command({ ...common, scope: { kind: 'workspace', operation: 'convergence' }, kind: 'lint', name: 'workspace' })?.command)
       .toBe('cargo clippy --workspace --offline -- -D warnings');
@@ -87,6 +90,17 @@ describe('verification command service', () => {
     await serial.run();
     await leaf.run();
     expect(sandbox.exec.mock.calls.map(([request]) => request.command)).toEqual([serial.command, leaf.command]);
+  });
+
+  it('resolves a supplied candidate manifest exactly once for a batch of unit commands', async () => {
+    const { service, sandbox } = setup();
+    const readUnitFile = vi.fn(async (path: string) => path === 'Cargo.toml' ? '[package]\nname = "actual"\n' : undefined);
+    const result = await service.unit({ unit, worktreePath: '/target', treeOid: 'candidate', env: {}, namePrefix: 'wip', tier: 1, includeLint: true, readUnitFile });
+    expect(result.passed).toBe(true);
+    expect(readUnitFile.mock.calls).toEqual([['Cargo.toml']]);
+    expect(sandbox.exec.mock.calls.map(([request]) => request.command)).toEqual([
+      'cargo check -p actual', 'cargo test -p actual', 'cargo clippy -p actual -- -D warnings',
+    ]);
   });
 
   it('distinguishes explicit boundary checks from builds and records their witness without reusing an ordinary build', async () => {
@@ -123,6 +137,7 @@ describe('verification command service', () => {
     sandbox.exec.mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: 'boundary failed', durationMs: 3, timedOut: false });
     const failedSummary = await new GateRunner({ failFast: false }).runAll('candidate', [failed.boundaryCheck!, failed.witness!]);
     expect(failedSummary.results[1]?.findings[0]?.message).toContain('unit-boundary-check did not pass');
+    expect(failedSummary.results[0]?.evidence?.['gateKind']).toBe('contract-witness');
   });
 
   it('preserves the legacy build-backed witness when no boundary command is configured', async () => {
@@ -134,6 +149,38 @@ describe('verification command service', () => {
     const summary = await new GateRunner().runAll('candidate', [witness.build!, witness.witness!]);
     expect(summary.passed).toBe(true);
     expect(summary.results[1]?.evidence).toMatchObject({ reusedGate: 'unit-build:unit-id', witnessCommand: build.command });
+    const missing = service.publicBoundaryWitness({ unit: publicUnit, treeOid: 'candidate' });
+    expect((await new GateRunner().runAll('candidate', [missing.witness!])).failedResults[0]?.findings[0]?.message)
+      .toContain('no unit-build or unit-boundary-check was configured');
+    expect(service.publicBoundaryWitness({ unit, treeOid: 'candidate' })).toEqual({ build: undefined, boundaryCheck: undefined });
+  });
+
+  it('never attributes a configured boundary to an ordinary build and preserves compiler diagnostics', async () => {
+    const { service, sandbox } = setup({ commands: { unitBuild: 'cargo check -p {unit}', unitBoundaryCheck: 'cargo check --unit {unit}' } });
+    const publicUnit = { ...unit, isPublicBoundary: true };
+    const build = service.command({ ...common, scope: { kind: 'unit', unit: publicUnit }, kind: 'build', name: 'unit-build:unit-id' })!;
+    const missing = service.publicBoundaryWitness({ unit: publicUnit, treeOid: 'candidate', build });
+    const missingSummary = await new GateRunner().runAll('candidate', [missing.build!, missing.witness!]);
+    expect(missingSummary.passed).toBe(false);
+    expect(missingSummary.results[1]?.findings[0]?.message).toContain('configured unit-boundary-check was not supplied');
+    expect(missingSummary.results[1]?.evidence).not.toHaveProperty('witnessCommand');
+    expect(missingSummary.results[1]?.evidence).not.toHaveProperty('reusedGate');
+    sandbox.exec.mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: ' --> crates/unit/src/lib.rs:12:3\n  --> crates/unit/src/other.rs:4:2', durationMs: 3, timedOut: false });
+    const boundary = service.boundaryCheck({ ...common, unit: publicUnit })!;
+    const failed = await boundary.run();
+    expect(failed.findings[0]).toMatchObject({ filePath: 'crates/unit/src/lib.rs', repairPaths: ['crates/unit/src/lib.rs', 'crates/unit/src/other.rs'] });
+    expect(failed.evidence?.['diagnosticPaths']).toEqual(['crates/unit/src/lib.rs', 'crates/unit/src/other.rs']);
+  });
+
+  it('keeps a candidate subject separate from wired provenance and rejects mismatched subjects', async () => {
+    const { service } = setup();
+    const build = service.command({ ...common, scope: { kind: 'unit', unit }, kind: 'build', name: 'build' })!;
+    const wired = { ...build, run: async () => withVerificationTree(await build.run(), 'wired') };
+    const summary = await new GateRunner().runAll('candidate', [wired]);
+    expect(summary.results[0]).toMatchObject({ treeOid: 'candidate', evidence: { verificationTreeOid: 'wired' } });
+    const mismatch = await new GateRunner().runAll('other', [wired]);
+    expect(mismatch.passed).toBe(false);
+    expect(mismatch.results[0]?.findings[0]?.category).toBe('tree-oid-mismatch');
   });
 
   it('runs convergence manifest policy before building and keeps waiver aliases scoped to Stage 5', async () => {
