@@ -484,7 +484,6 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
     ctx,
     { stage: 1, kind: 'stage', label: 'Stage 1: Architect & Propose' },
     async (stageSpanId) => {
-      ctx.progress.setStage(1, 'Stage 1: Architect & Propose');
       ctx.logger.info('Starting Stage 1: Architecture proposal and deterministic validation');
 
       const generation = ctx.getGeneration();
@@ -623,14 +622,13 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
         treeOid: tipTreeOid,
         unitCerts: [],
       });
+      ctx.ledger.recordProposedUnits(generation, validatedProposal.units);
 
       ctx.proposal = validatedProposal;
       ctx.architectOutput = finalArchitectOutput;
       ctx.patternsMd = patternsMd;
       ctx.charterMd = charterMd;
       ctx.boundaryReview = finalBoundaryReview;
-      ctx.progress.setProposalPreview(validatedProposal.units);
-      ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
 
       const output: Stage1Output = {
         safePointCommit: safePoint.commitOid,
@@ -643,7 +641,6 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
         unitCount: validatedProposal.units.length,
       };
       ctx.stage1 = output;
-      await ctx.progress.writeSnapshot(ctx.stateDir);
       return output;
     },
   );

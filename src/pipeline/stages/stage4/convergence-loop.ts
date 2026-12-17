@@ -18,7 +18,6 @@ import type {
   Stage4OwnershipBlockedFinding,
   Stage4PendingSerialHandoff,
 } from '../../../spec/contracts.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import { ensureDir } from '../../../util/fs.js';
 import { buildDiagnosticPack, type DiagnosticPack } from '../../../verification/index.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
@@ -208,7 +207,6 @@ async function runStage4SerialRepair(
             })),
           },
         });
-        ctx.progress.notify();
         const resolved = await launchStageAgent(ctx, {
           role: 'resolver',
           stage: 4,
@@ -301,11 +299,6 @@ async function runStage4SerialRepair(
         }
       } finally {
         await repairLease.release();
-        await bestEffortObservability(
-          'Stage 4 serial repair progress snapshot',
-          () => ctx.progress.writeSnapshot(ctx.stateDir),
-          ctx.logger,
-        );
       }
     },
   );
@@ -380,11 +373,6 @@ async function runStage4WaveRepair(
         stage4CacheKey: cacheKey,
         ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
       });
-      await bestEffortObservability(
-        'Stage 4 parallel wave progress snapshot',
-        () => ctx.progress.writeSnapshot(ctx.stateDir),
-        ctx.logger,
-      );
 
       if (waveRes.promotedCount > 0) {
         activeCommit = waveRes.mergedCommit;

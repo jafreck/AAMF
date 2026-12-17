@@ -10,7 +10,7 @@
 import { byId } from './dom.js';
 import { wireVisualizerEvents } from './events.js';
 import { renderInspector } from './inspector.js';
-import { connectLiveUpdates, startLiveClocks } from './live.js';
+import { connectLiveUpdates, setConnectionStatus, startLiveClocks } from './live.js';
 import { createInitialState } from './state.js';
 import type { VisualizerConfig, VisualizerState } from './types.js';
 import { renderHeaderAndRail, renderWorkspaces } from './views.js';
@@ -23,6 +23,7 @@ export function bootstrapVisualizer(): VisualizerState | null {
   const state = createInitialState(config, Boolean(byId('dag-svg')));
 
   wireVisualizerEvents(state);
+  setConnectionStatus(state, state.connectionState);
   connectLiveUpdates(state);
   startLiveClocks(state);
 

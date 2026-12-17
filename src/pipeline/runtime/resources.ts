@@ -5,6 +5,8 @@
  */
 
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   SourceIndexService,
@@ -19,12 +21,10 @@ import {
 } from '../../agents/index.js';
 import { resolveTargetLanguagePack } from '../../languages/registry.js';
 import type { Logger } from '../../logging/logger.js';
-import { ProgressReporter } from '../../observability/index.js';
 import { migrationPolicy, type MigrationPolicy } from '../../policy/index.js';
 import type { MigrationSpec, SandboxExecutor } from '../../spec/index.js';
 import {
   bestEffortCleanup,
-  bestEffortObservability,
   formatErrorMessage,
 } from '../../util/error-policy.js';
 import { fileExists } from '../../util/fs.js';
@@ -43,11 +43,14 @@ import {
   WorktreePool,
   type FaultInjector,
   type GitWorkspaceRepoOptions,
+  type SessionCommand,
   type WorkspaceGitRepo,
   type WorkspaceWorktreePool,
   type WorktreePoolOptions,
 } from '../../workspace/index.js';
 import { createLanguageExcludeMatcher } from '../../workspace/paths.js';
+import { verificationProfileId } from '../convergence/helpers.js';
+import type { ActivityContext, SpanResultSetter } from './capabilities.js';
 import type { PipelineContext } from './context.js';
 import type { StopBoundary } from './contracts.js';
 
@@ -72,6 +75,7 @@ export interface OpenedRuntimeResources {
   readonly worktreePool: WorkspaceWorktreePool;
   readonly targetIndex?: TargetIndexService;
   readonly ctx: PipelineContext;
+  readonly closeDiagnostics: () => Promise<void>;
 }
 
 export interface OpenResourcesInput {
@@ -85,7 +89,8 @@ export interface OpenResourcesInput {
   readonly signal?: AbortSignal;
   readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
   readonly freezeExistingBaseline?: boolean;
-  readonly sessionId?: string;
+  readonly sessionId: string;
+  readonly command: SessionCommand;
   readonly fromSafePoint?: string;
 }
 
@@ -131,13 +136,41 @@ export async function openRuntimeResources(
   const gitRepo = runtimeOptions.createGitRepo
     ? runtimeOptions.createGitRepo(gitRepoOpts)
     : new GitWorkspaceRepo(gitRepoOpts);
-  const gitDir = await gitRepo.ensureRepository();
-
   const ledger = new RunLedger(dbPath, {
     onWarn: (msg) => logger.warn(msg),
   });
   let targetIndex: TargetIndexService | undefined;
+  let owned = false;
+  let closeDiagnostics: (() => Promise<void>) | undefined;
+  const active = new AsyncLocalStorage<ActivityContext>();
   try {
+    const meta = ledger.getRunMeta();
+    if (!meta && (input.command === 'retry' || input.command === 'adopt')) {
+      throw new Error(`Run ledger at ${dbPath} is uninitialized`);
+    }
+    ledger.startSession({
+      sessionId: input.sessionId,
+      command: input.command,
+      generation: meta?.generation ?? 0,
+      pid: process.pid,
+      hostname: hostname(),
+      configuration: {
+        projectName: spec.projectName,
+        maxWorkers: spec.agents.concurrency,
+        maxConvergenceRounds: spec.verification.maxConvergenceRounds,
+        wideUnit: spec.pipeline.wideUnit,
+        agentRuntime: spec.agents.runtime,
+        until: input.until ?? 'final',
+        verificationProfileId: verificationProfileId(spec),
+      },
+      ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
+    }, runId);
+    owned = true;
+    closeDiagnostics = logger.ownRunDiagnostics(join(stateDir, 'logs'), () => ({
+      runId, sessionId: input.sessionId, generation: active.getStore()?.generation ?? ledger.getRunMeta()?.generation,
+      ...active.getStore(),
+    }));
+    const gitDir = await gitRepo.ensureRepository();
     const worktreePoolOpts: WorktreePoolOptions = {
       gitDir,
       stateDir,
@@ -165,14 +198,6 @@ export async function openRuntimeResources(
         scratchBaseDir: join(stateDir, 'sandbox-scratch'),
       });
 
-    const progress = new ProgressReporter({
-      projectName: spec.projectName,
-      runId,
-      maxWorkers: spec.agents.concurrency,
-      maxConvergenceRounds: spec.verification.maxConvergenceRounds,
-      wideUnit: spec.pipeline.wideUnit,
-    });
-
     const promptAssembler = new PromptAssembler(spec, {
       templateRoot: runtimeOptions.templateRoot,
     });
@@ -183,25 +208,17 @@ export async function openRuntimeResources(
       logger,
       backend: runtimeOptions.backend,
       agentLogDir: join(stateDir, 'logs', 'agents'),
-      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      stateDir,
+      sessionId: input.sessionId,
       maxTransportRetries: runtimeOptions.maxTransportRetries,
       initialTokenUsage:
         spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
       onInvocationStart: (record) => ledger.beginInvocation(record),
-      onActiveCountChange: async (count) => {
-        progress.setActiveWorkers(count);
-        await bestEffortObservability(
-          'write active-worker JSON progress snapshot',
-          () => progress.writeJsonSnapshot(stateDir),
-          logger,
-        );
-      },
       onInvocation: (record) => {
         ledger.recordInvocation({
           ...record,
           durationMs: Math.round(record.durationMs),
         });
-        progress.recordInvocation(record);
       },
     });
 
@@ -257,41 +274,44 @@ export async function openRuntimeResources(
       });
     }
 
-    const startSpan: NonNullable<PipelineContext['startSpan']> = (spanInput) => {
-      try {
-        return ledger.startSpan({
-          ...spanInput,
-          ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-          generation: spanInput.generation ?? (ledger.getRunMeta()?.generation ?? 0),
-        });
-      } catch (error) {
-        logger.debug(`Failed to start telemetry span: ${formatErrorMessage(error)}`);
-        return '';
-      }
+    const startSpan: NonNullable<PipelineContext['startSpan']> = spanInput => {
+      const parent = active.getStore();
+      const generation = spanInput.generation ?? parent?.generation ?? (ledger.getRunMeta()?.generation ?? 0);
+      return ledger.startSpan({
+        ...spanInput,
+        parentSpanId: spanInput.parentSpanId ?? (parent?.stage === spanInput.stage && parent.generation === generation
+          ? parent.spanId : undefined),
+        sessionId: input.sessionId,
+        generation,
+      });
     };
     const endSpan: NonNullable<PipelineContext['endSpan']> = (spanId, status, meta) => {
-      if (!spanId) return;
-      try {
-        ledger.endSpan(spanId, { status, ...(meta !== undefined ? { meta } : {}) });
-      } catch (error) {
-        logger.debug(`Failed to close telemetry span ${spanId}: ${formatErrorMessage(error)}`);
-      }
+      ledger.endSpan(spanId, { status, ...(meta !== undefined ? { meta } : {}) });
     };
     const withSpan: NonNullable<PipelineContext['withSpan']> = async (spanInput, fn) => {
-      const spanId = startSpan(spanInput);
+      const parent = active.getStore();
+      const generation = spanInput.generation ?? parent?.generation ?? (ledger.getRunMeta()?.generation ?? 0);
+      const spanId = startSpan({ ...spanInput, generation });
+      let outcome: Parameters<SpanResultSetter>[0] = {};
+      const setResult: SpanResultSetter = update => {
+        outcome = { status: update.status ?? outcome.status, meta: { ...outcome.meta, ...update.meta } };
+      };
+      let value;
       try {
-        const value = await fn(spanId);
-        endSpan(spanId, 'ok');
-        return value;
+        value = await active.run({
+          spanId, generation, stage: spanInput.stage, taskId: spanInput.taskId, unitId: spanInput.unitId,
+          attemptId: spanInput.kind === 'task-attempt' ? spanId : parent?.attemptId,
+          attemptTaskId: spanInput.kind === 'task-attempt' ? spanInput.taskId : parent?.attemptTaskId,
+          lifecycle: spanInput.kind === 'spine' || spanInput.kind === 'integrate' ? spanInput.kind : parent?.lifecycle,
+        }, fn, spanId, setResult);
       } catch (err) {
-        const isCancelled =
-          Boolean(input.signal?.aborted)
-          || (err instanceof Error && /\b(?:cancelled|canceled|aborted)\b/i.test(err.message));
-        endSpan(spanId, isCancelled ? 'cancelled' : 'failed', {
-          error: formatErrorMessage(err),
+        endSpan(spanId, input.signal?.aborted ? 'cancelled' : 'failed', {
+          ...outcome.meta, error: formatErrorMessage(err),
         });
         throw err;
       }
+      endSpan(spanId, outcome.status ?? (input.signal?.aborted ? 'cancelled' : 'ok'), outcome.meta);
+      return value;
     };
 
     const ctx: PipelineContext = {
@@ -310,7 +330,6 @@ export async function openRuntimeResources(
       migrationPolicy: runtimeOptions.migrationPolicy ?? migrationPolicy,
       oracleRunner,
       obligationLedger,
-      progress,
       logger,
       targetIndex,
       sourceIndexService: runtimeOptions.sourceIndexService,
@@ -318,12 +337,14 @@ export async function openRuntimeResources(
       until: input.until,
       signal: input.signal,
       taskGuidanceOverrides: input.taskGuidanceOverrides,
-      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      sessionId: input.sessionId,
       ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
       startSpan,
       endSpan,
       withSpan,
-      getGeneration: () => ledger.getRunMeta()?.generation ?? 0,
+      getActivity: () => active.getStore(),
+      runInSpan: (spanId, generation, stage, fn) => active.run({ spanId, generation, stage }, fn),
+      getGeneration: () => active.getStore()?.generation ?? ledger.getRunMeta()?.generation ?? 0,
       getRunPlanHash: () => ledger.getRunMeta()?.planHash ?? computeSpecPlanHash(spec, runId),
       getMcpServers: () => {
         const servers: Record<string, McpServerConfig> = {};
@@ -337,18 +358,29 @@ export async function openRuntimeResources(
       },
     };
 
-    return { gitRepo, ledger, worktreePool, targetIndex, ctx };
+    return { gitRepo, ledger, worktreePool, targetIndex, ctx, closeDiagnostics };
   } catch (error) {
     if (targetIndex) {
       await bestEffortCleanup('close target index after open failure', () => targetIndex!.close(), logger);
     }
-    ledger.close();
-    throw error;
+    try {
+      if (owned) ledger.endSession(input.sessionId, {
+        status: 'failed', reason: formatErrorMessage(error),
+        runStatus: input.command === 'run' || input.command === 'resume' ? 'failed' : undefined,
+      });
+      throw error;
+    } finally {
+      try {
+        await closeDiagnostics?.();
+      } finally {
+        ledger.close();
+      }
+    }
   }
 }
 
-export async function closeRuntimeResources(
-  resources: Pick<OpenedRuntimeResources, 'ledger' | 'targetIndex' | 'ctx'>,
+export async function drainRuntimeResources(
+  resources: OpenedRuntimeResources,
   logger: Logger,
 ): Promise<void> {
   if (resources.ctx.sourceIndex) {
@@ -357,5 +389,4 @@ export async function closeRuntimeResources(
   if (resources.targetIndex) {
     await bestEffortCleanup('close target index', () => resources.targetIndex!.close(), logger);
   }
-  resources.ledger.close();
 }

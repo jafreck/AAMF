@@ -48,12 +48,13 @@ export const STAGE_LABELS: Readonly<Record<number, string>> = {
   5: 'Stage 5: Cross-Unit Parity Audit & Finalization',
 };
 
-export type TaskProgressStatus = 'pending' | 'running' | 'integrated' | 'failed';
+export type TaskProgressStatus = 'pending' | 'running' | 'prepared' | 'integrated' | 'failed' | 'unknown' | 'interrupted';
 export type UnitProgressStatus = 'pending' | 'in-progress' | 'certified' | 'provisional' | 'failed';
 export type RunProcessStatus =
   | 'waiting'
   | 'plan-preview'
   | 'running'
+  | 'unknown'
   | 'completed'
   | 'failed'
   | 'stopped';
@@ -82,6 +83,7 @@ export interface UnitProgressEntry {
 }
 
 export interface SafePointSummary {
+  readonly id?: string;
   readonly name: string;
   readonly kind: SafePointKind;
   readonly recordedAt: string;
@@ -100,7 +102,7 @@ export interface ActiveAgentSummary {
   readonly attempt?: number;
   readonly model?: string;
   readonly startedAt: string;
-  readonly elapsedMs: number;
+  readonly elapsedMs?: number;
   readonly label: string;
   readonly hasLogFile: boolean;
   readonly sessionId?: string;
@@ -118,7 +120,7 @@ export interface StageProgressSummary {
   readonly stage: number;
   readonly shortLabel: string;
   readonly title: string;
-  readonly status: 'pending' | 'active' | 'done' | 'failed' | 'stopped';
+  readonly status: 'pending' | 'active' | 'done' | 'failed' | 'stopped' | 'unknown' | 'interrupted';
   readonly activeDurationMs: number;
   readonly computeMs: number;
   readonly gateMs: number;
@@ -138,10 +140,11 @@ export interface SessionSummary {
   readonly command: string;
   readonly fromSafePoint?: string;
   readonly startedAt: string;
-  readonly lastHeartbeatAt: string;
   readonly endedAt?: string;
-  readonly durationMs: number;
-  readonly exitStatus: 'running' | 'completed' | 'failed' | 'stopped' | 'crashed';
+  readonly durationMs?: number;
+  readonly interruptedAt?: string;
+  readonly previousSessionId?: string;
+  readonly exitStatus: 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted';
   readonly exitReason?: string;
   readonly pauseBeforeMs?: number;
   readonly invocations: number;
@@ -149,6 +152,7 @@ export interface SessionSummary {
 }
 
 export type Stage4PhaseStatus =
+  | 'unknown'
   | 'verifying'
   | 'resolving'
   | 'auditing'
@@ -166,6 +170,12 @@ export interface Stage4FindingExcerpt {
 }
 
 export interface Stage4GateStatus {
+  readonly id?: string;
+  readonly verificationId?: string;
+  readonly sourceGateId?: string;
+  readonly decisionKind?: 'deferral' | 'assurance';
+  readonly deferred?: boolean;
+  readonly deferralReason?: string;
   readonly gateName: string;
   readonly scopeId: string;
   readonly passed: boolean;
@@ -182,7 +192,7 @@ export interface Stage4InvocationSummary {
   readonly role: string;
   readonly contextLabel?: string;
   readonly attempt: number;
-  readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled';
+  readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled' | 'interrupted';
   readonly model?: string;
   readonly durationMs?: number;
   readonly costUsd?: number;
@@ -194,6 +204,7 @@ export interface Stage4InvocationSummary {
 
 export type Stage4WaveWorkerStatus =
   | 'running'
+  | 'interrupted'
   | 'merged'
   | 'conflicted'
   | 'regressed'
@@ -220,6 +231,7 @@ export interface Stage4WaveWorkerSummary {
 }
 
 export interface Stage4WaveSummary {
+  readonly id?: string;
   readonly clusterCount: number;
   readonly runningCount: number;
   readonly promotedCount: number;
@@ -233,7 +245,7 @@ export interface Stage5WorkPackageSummary {
   readonly index: number;
   readonly total: number;
   readonly title: string;
-  readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
+  readonly status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
   readonly invocationId?: string;
   readonly resolverStatus?: Stage4InvocationSummary['status'];
   readonly model?: string;
@@ -244,16 +256,22 @@ export interface Stage5WorkPackageSummary {
 }
 
 export interface Stage5WorkPackageBatchSummary {
+  readonly id?: string;
+  readonly previousId?: string;
   readonly attempt: number;
   readonly workPackages: readonly Stage5WorkPackageSummary[];
 }
 
 export interface Stage4RoundView {
+  readonly id?: string;
+  readonly verificationIds?: readonly string[];
+  readonly generation?: number;
+  readonly superseded?: boolean;
   readonly round: number;
   readonly scopeId: string;
   readonly treeOid: string;
   readonly startedAt: string;
-  readonly passed: boolean;
+  readonly passed?: boolean;
   readonly findingCount: number;
   readonly gates: readonly Stage4GateStatus[];
   readonly resolver?: Stage4InvocationSummary;
@@ -306,12 +324,15 @@ export interface Stage4ProgressView {
   readonly startedAt?: string;
   readonly updatedAt?: string;
   readonly latestGates: readonly Stage4GateStatus[];
+  readonly latestGateCount?: number;
   readonly rounds: readonly Stage4RoundView[];
+  readonly nextRoundOffset?: number;
   readonly activeInvocation?: Stage4InvocationSummary;
   readonly activeInvocations: readonly Stage4InvocationSummary[];
   readonly openObligations: Stage4OpenObligationsSummary;
   readonly substeps?: readonly Stage4SubstepSummary[];
   readonly finalizationInvocations?: readonly Stage4InvocationSummary[];
+  readonly finalizationInvocationCount?: number;
 }
 
 export interface LedgerDegradation {
@@ -319,10 +340,15 @@ export interface LedgerDegradation {
   readonly message: string;
 }
 
+export type RunInvalidation =
+  | { readonly state: 'ready'; readonly runId: string; readonly revision: number }
+  | { readonly state: 'absent' | 'uninitialized' | 'unreadable' | 'unsupported' | 'preview' };
+
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
   readonly generation?: number;
+  readonly revision?: number;
   readonly runStatus?: RunProcessStatus;
   readonly runStatusReason?: string;
   readonly runPid?: number;
@@ -342,6 +368,7 @@ export interface ProgressSnapshot {
   readonly activeAgents?: readonly ActiveAgentSummary[];
   readonly stages?: readonly StageProgressSummary[];
   readonly activeWorkers: number;
+  readonly pendingInvocations?: number;
   readonly maxWorkers?: number;
   readonly tasksTotal: number;
   readonly tasksCompleted: number;
@@ -379,26 +406,8 @@ export interface ProgressSnapshot {
   readonly taskTelemetry?: Readonly<Record<string, ProgressTaskNodeTelemetry>>;
 }
 
-export type ProgressSnapshotListener = (snapshot: ProgressSnapshot) => void;
-
-export interface ProgressReporterOptions {
-  readonly projectName: string;
-  readonly runId: string;
-  readonly maxWorkers?: number;
-  readonly maxConvergenceRounds?: number;
-  readonly wideUnitThresholds?: ProgressWideUnitThresholds;
-  readonly wideUnit?: ProgressWideUnitThresholds;
-  readonly now?: () => number;
-  readonly startedAt?: string | number;
-}
-
 export function isSyntheticLifecycleTaskId(taskId: string): boolean {
   return taskId.startsWith('spine:') || taskId.startsWith('integrate:');
-}
-
-export function roundProgressNumber(value: number, decimals = 4): number {
-  const factor = Math.pow(10, decimals);
-  return Math.round(value * factor) / factor;
 }
 
 export function normalizeSnapshotMetering(

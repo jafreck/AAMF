@@ -4,10 +4,9 @@
  * @module observability
  */
 
-export * from './convergence/index.js';
 export * from './graph-layout.js';
 export * from './node-inspector.js';
-export * from './progress.js';
+export * from './progress-types.js';
 export * from './report.js';
 export * from './run-state-projector.js';
 export * from './usage.js';

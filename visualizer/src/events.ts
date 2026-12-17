@@ -5,7 +5,7 @@
  * @module visualizer/events
  */
 
-import { renderStage4Workspace } from './convergence.js';
+import { loadOlderRounds, renderStage4Workspace } from './convergence.js';
 import { STORAGE_KEY_INSPECTOR_W, byId } from './dom.js';
 import {
   applyCollapsedGroupsToSvg,
@@ -21,6 +21,8 @@ import {
   renderStage3Graph,
 } from './graph.js';
 import { computeDisplayedOutput, inspectEntity, renderInspector } from './inspector.js';
+import { loadAndRenderHistory } from './history-view.js';
+import { loadAndRenderTimeline } from './timeline-view.js';
 import { getActiveGraphLayout, recordDetailsToggle } from './state.js';
 import type {
   GraphScope,
@@ -66,6 +68,26 @@ export function wireVisualizerEvents(state: VisualizerState): void {
   document.addEventListener('click', (ev) => {
     const target = ev.target;
     if (!(target instanceof Element)) return;
+    const moreRounds = target.closest<HTMLElement>('#stage-convergence-more');
+    if (moreRounds) {
+      void loadOlderRounds(state, moreRounds.dataset.stage === '5' ? 5 : 4, Number(moreRounds.dataset.offset));
+      return;
+    }
+    const historyOffset = target.closest<HTMLElement>('[data-history-offset]')?.dataset.historyOffset;
+    if (historyOffset !== undefined) {
+      void loadAndRenderHistory(state, fetch, Number(historyOffset));
+      return;
+    }
+    const timelineOffset = target.closest<HTMLElement>('[data-timeline-offset]')?.dataset.timelineOffset;
+    if (timelineOffset !== undefined) {
+      void loadAndRenderTimeline(state, fetch, Number(timelineOffset));
+      return;
+    }
+    const inspectionOffset = target.closest<HTMLElement>('[data-inspection-offset]')?.dataset.inspectionOffset;
+    if (inspectionOffset !== undefined && state.selectedEntity) {
+      void inspectEntity(state, state.selectedEntity.kind, state.selectedEntity.id, { silent: true, offset: Number(inspectionOffset) });
+      return;
+    }
 
     const viewBtn = target.closest<HTMLElement>('.view-tab[data-view]');
     if (viewBtn?.dataset.view) {

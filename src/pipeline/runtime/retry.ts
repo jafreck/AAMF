@@ -112,6 +112,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
 
   return withRuntimeSession(
     {
+      command: 'retry',
       runId,
       spec: effectiveSpec,
       stateDir,
@@ -121,10 +122,9 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
       signal: options.signal,
       taskGuidanceOverrides: options.guidance ? { [targetId]: options.guidance } : undefined,
     },
-    async ({ resources, beginSession }) => {
+    async ({ resources, session }) => {
       await resources.gitRepo.reconcile(resources.ledger);
       await resources.worktreePool.cleanupOrphans();
-      const session = beginSession({ command: 'retry' });
       await hydratePersistedState(resources.ctx, { flowId });
 
       const plan = resources.ctx.frozenPlan;
@@ -172,7 +172,6 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
             }
           }
         }
-        resources.ctx.progress.hydrateFromLedger(resources.ledger);
         await runStage3(resources.ctx);
         const tip = await resources.gitRepo.getTipCommit();
         const tree = await resources.gitRepo.getCommitTree(tip);
@@ -340,7 +339,6 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         currentParent = promotedPreserved.commitOid;
       }
 
-      resources.ctx.progress.hydrateFromLedger(resources.ledger);
       await runStage3(resources.ctx);
 
       const finalTip = await resources.gitRepo.getTipCommit();

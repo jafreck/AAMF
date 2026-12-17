@@ -58,7 +58,7 @@ async function fixture(obligations: readonly ObligationRecord[], initial: readon
     getGeneration: () => 0,
     logger: new Logger({ logDir: join(stateDir, 'logs'), level: 'warn', console: false }),
   } as unknown as PipelineContext;
-  return { context, ledger, obligationLedger, list, upsert, seed, gitRepo, progress, safePoint, stateDir, sourceIndexService };
+  return { context, ledger, obligationLedger, list, upsert, seed, gitRepo, safePoint, stateDir, sourceIndexService };
 }
 
 afterEach(async () => {
@@ -69,7 +69,7 @@ afterEach(async () => {
 describe('Stage 0 obligation seeding', () => {
   it('queries SQLite once for 1,000 obligations and inserts each unique ID once, including reruns', async () => {
     const obligations = Array.from({ length: 1_000 }, (_, i) => obligation(`source-file:${i}`));
-    const { context, ledger, obligationLedger, list, upsert, seed, gitRepo, progress, safePoint, stateDir, sourceIndexService } =
+    const { context, ledger, obligationLedger, list, upsert, seed, gitRepo, safePoint, stateDir, sourceIndexService } =
       await fixture([...obligations, obligations[0]!, obligations[500]!]);
 
     expect(await runStage0(context)).toEqual({
@@ -82,7 +82,6 @@ describe('Stage 0 obligation seeding', () => {
     expect(ledger.listObligations()).toHaveLength(1_000);
     expect(obligationLedger.list()).toHaveLength(1_000);
     expect(gitRepo.recordSafePoint).toHaveBeenCalledWith(ledger, expect.objectContaining({ name: 'init', generation: 0 }));
-    expect(progress.onSafePointRecorded).toHaveBeenCalledWith('init', 'stage');
     expect(sourceIndexService.index).toHaveBeenCalledWith(context.spec);
     expect(JSON.parse(await readFile(join(stateDir, 'analysis', 'source-summary.json'), 'utf8'))).toEqual({ files: 1_002 });
 

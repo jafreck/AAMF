@@ -1,3 +1,4 @@
+import { projectRunState } from '../../../src/observability/run-state-projector.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -266,9 +267,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/blocked on deterministic gate failure/);
     expect(run1ResolverCalls).toBe(1);
     expect(run1LintSawPartialFix).toBe(true);
-    const snapAfterFail = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
-      units: Array<{ unitId: string; status: string }>;
-    };
+    const snapAfterFail = (await projectRunState(stateDir))!;
     expect(snapAfterFail.units.find((u) => u.unitId === 'core')?.status).toBe('failed');
 
     // Run 2 (resume): MUST hydrate the persisted partial fix (LINT_A_FIXED) from unit-wip,
@@ -285,9 +284,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
       sandbox: createMockSandbox(
         async (req) => {
           if (req.role === 'resolver') {
-            const snap = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
-              units: Array<{ unitId: string; status: string }>;
-            };
+            const snap = (await projectRunState(stateDir))!;
             run2UnitStatusDuringGateInProgressJson = snap.units.find((u) => u.unitId === 'core')?.status;
             const l = new RunLedger(join(stateDir, 'run.db'));
             try {

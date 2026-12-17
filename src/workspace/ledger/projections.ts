@@ -1,3 +1,4 @@
+import { stringifyStructuredFacts } from './structured-json.js';
 /**
  * Intent projections, receipt replay, recovery intents, promotion cuts,
  * and generation rewind logic for `run.db`.
@@ -19,11 +20,12 @@ import {
   mapPromotionCut,
   mapUnit,
   optStr,
+  num,
   serializeObligationEvidence,
   str,
   type RawRow,
 } from './mappers.js';
-import { interruptSpansOp } from './telemetry.js';
+import { interruptExecutionOp } from './telemetry.js';
 import type {
   BumpGenerationOptions,
   CommitIntentInput,
@@ -126,7 +128,7 @@ export function recordPendingIntentOp(
       input.expectedParent,
       input.candidateTree ?? null,
       input.resultTree,
-      JSON.stringify(receipt),
+      stringifyStructuredFacts(receipt),
       createdAt,
     );
   if (result.changes === 0) throw new Error(`Intent ${input.opId} could not be reopened`);
@@ -157,7 +159,7 @@ export function commitIntentOp(db: DatabaseSync, meta: RunMetaRow, input: Commit
       parsed.unitId ?? null,
       parsed.expectedParentCommit,
       parsed.resultTreeOid,
-      JSON.stringify(parsed),
+      stringifyStructuredFacts(parsed),
       input.commitOid,
       parsed.timestamp,
       committedAt,
@@ -195,13 +197,49 @@ export function abortIntentOp(db: DatabaseSync, opId: string): void {
 
 export function getRecoveryRow(db: DatabaseSync): RecoveryIntent | undefined {
   const row = db
-    .prepare('SELECT data_json FROM recovery_intents WHERE id = ?')
-    .get('active') as RawRow | undefined;
+    .prepare(`SELECT r.data_json FROM run_control c JOIN recovery_intents r ON r.id = c.active_recovery_id
+      WHERE c.singleton = 1`)
+    .get() as RawRow | undefined;
   return row
     ? parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json')
     : undefined;
 }
 
+export function listRecoveryRows(db: DatabaseSync, page?: import('./types.js').LedgerPage): RecoveryIntent[] {
+  return db.prepare(`SELECT data_json FROM recovery_intents ORDER BY rowid ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
+    .all(...(page ? [page.limit, page.offset] : [])).map(row =>
+    parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json'));
+}
+
+export function listGenerationChangesOp(db: DatabaseSync, page?: import('./types.js').LedgerPage): GenerationChange[] {
+  return db.prepare(`SELECT * FROM generation_changes ORDER BY generation ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
+    .all(...(page ? [page.limit, page.offset] : [])).map(row => ({
+    generation: num(row['generation']), previousGeneration: num(row['previous_generation']),
+    sessionId: optStr(row['session_id']), recoveryId: optStr(row['recovery_id']), reason: optStr(row['reason']),
+    targetCommit: str(row['target_commit']), recordedAt: str(row['recorded_at']),
+  }));
+}
+
+export function reuseVerifiedSafePointOp(db: DatabaseSync, generation: number, treeOid: string): void {
+  const recovery = getRecoveryRow(db);
+  if (recovery?.kind !== 'rewind' || recovery.target !== 'verified' || recovery.state !== 'done'
+    || recovery.generation !== generation || recovery.targetSafePointId === undefined
+    || recovery.treeOid !== treeOid) throw new LedgerFactError('Verification reuse requires an exact completed rewind to verified');
+  if (!db.prepare('SELECT 1 FROM safe_points WHERE id = ? AND tree_oid = ? AND generation < ?')
+    .get(recovery.targetSafePointId, treeOid, generation)) throw new LedgerFactError('Invalid source safe point for verification reuse');
+  db.prepare(`INSERT INTO verification_reuses (generation, tree_oid, source_safe_point_id, recovery_id)
+    VALUES (?, ?, ?, ?) ON CONFLICT(generation, tree_oid) DO NOTHING`)
+    .run(generation, treeOid, recovery.targetSafePointId, recovery.id);
+}
+
+export function getVerificationSourceGenerationsOp(db: DatabaseSync, generation: number, treeOid: string): number[] {
+  return db.prepare(`WITH RECURSIVE sources(generation) AS (
+      SELECT ? UNION ALL
+      SELECT sp.generation FROM sources s JOIN verification_reuses r ON r.generation = s.generation
+      JOIN safe_points sp ON sp.id = r.source_safe_point_id WHERE r.tree_oid = ? AND sp.generation < s.generation
+    ) SELECT generation FROM sources ORDER BY generation`)
+    .all(generation, treeOid).map(row => num(row['generation']));
+}
 export function beginRecoveryOp(
   db: DatabaseSync,
   input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>,
@@ -215,10 +253,11 @@ export function beginRecoveryOp(
   }
   if (existing?.id === input.id && existing.state === 'done') return existing;
   const value: RecoveryIntent = { ...input, state: 'pending' };
-  db.prepare('INSERT OR REPLACE INTO recovery_intents (id, data_json) VALUES (?, ?)').run(
-    'active',
-    JSON.stringify(value),
+  db.prepare('INSERT INTO recovery_intents (id, data_json) VALUES (?, ?)').run(
+    input.id,
+    stringifyStructuredFacts(value),
   );
+  db.prepare('UPDATE run_control SET active_recovery_id = ? WHERE singleton = 1').run(input.id);
   return value;
 }
 
@@ -243,9 +282,10 @@ export function fenceRecoveryOp(db: DatabaseSync, meta: RunMetaRow, id: string):
     preservedUnitCerts: existing.preservedUnitCerts,
     preservedTaskIds: new Set(existing.preservedTasks.map((t) => t.taskId)),
     preservedStages,
-  });
+    retainedSafePointIds: existing.retainedSafePointIds,
+  }, { recoveryId: existing.id, targetCommit: existing.targetCommit });
   const value: RecoveryIntent = { ...existing, state: 'fenced', generation };
-  db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(JSON.stringify(value), 'active');
+  db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(stringifyStructuredFacts(value), id);
   return value;
 }
 
@@ -257,7 +297,7 @@ export function updateRecoveryOp(
   const existing = getRecoveryRow(db);
   if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
   const value = { ...existing, ...patch };
-  db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(JSON.stringify(value), 'active');
+  db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(stringifyStructuredFacts(value), id);
   return value;
 }
 
@@ -277,7 +317,7 @@ export function reservePromotionCutOp(
     .get(name, name);
   if (reserved) throw new Error(`Safe cut is already reserved: ${name}`);
   db.prepare(`INSERT INTO promotion_cuts (op_id, generation, name, certs_json, state) VALUES (?, ?, ?, ?, 'pending')`)
-    .run(opId, expectedGeneration, name, JSON.stringify(unitCerts));
+    .run(opId, expectedGeneration, name, stringifyStructuredFacts(unitCerts));
   return { opId, generation: expectedGeneration, name, unitCerts, state: 'pending' };
 }
 
@@ -343,7 +383,7 @@ function replayUnitPublishReceipt(
         commitOid,
         commitOid,
         parsed.resultTreeOid,
-        JSON.stringify(recoveredCert),
+        stringifyStructuredFacts(recoveredCert),
         unitId,
       );
     if (res.changes === 0) {
@@ -359,7 +399,7 @@ function replayUnitPublishReceipt(
         commitOid,
         commitOid,
         parsed.resultTreeOid,
-        JSON.stringify(recoveredCert),
+        stringifyStructuredFacts(recoveredCert),
       );
     }
 
@@ -443,7 +483,7 @@ function replayApiEvolutionReceipt(
         commitOid,
         commitOid,
         parsed.resultTreeOid,
-        JSON.stringify(nextCert),
+        stringifyStructuredFacts(nextCert),
         unitId,
       );
     } else {
@@ -496,7 +536,7 @@ function replayApiEvolutionReceipt(
       nextDepCert.commitOid,
       nextDepCert.commitOid,
       nextDepCert.treeOid,
-      JSON.stringify(nextDepCert),
+      stringifyStructuredFacts(nextDepCert),
       dep.unitId,
     );
   }
@@ -535,7 +575,7 @@ export function replayCommittedReceiptOp(
       parsed.unitId ?? null,
       parsed.expectedParentCommit,
       parsed.resultTreeOid,
-      JSON.stringify(parsed),
+      stringifyStructuredFacts(parsed),
       commitOid,
       parsed.timestamp,
       now,
@@ -569,9 +609,16 @@ export function bumpGenerationOp(
   meta: RunMetaRow,
   newActiveCommit: string,
   options?: BumpGenerationOptions,
+  cause?: { readonly reason: string } | { readonly recoveryId: string; readonly targetCommit: string },
 ): number {
   const nextGeneration = meta.generation + 1;
   const now = new Date().toISOString();
+  if (!cause) throw new Error('Generation change requires a recorded cause');
+  db.prepare(`INSERT INTO generation_changes
+    (generation, previous_generation, session_id, recovery_id, reason, target_commit, recorded_at)
+    VALUES (?, ?, (SELECT owner_session_id FROM run_control WHERE singleton = 1), ?, ?, ?, ?)`)
+    .run(nextGeneration, meta.generation, 'recoveryId' in cause ? cause.recoveryId : null,
+      'reason' in cause ? cause.reason : null, 'targetCommit' in cause ? cause.targetCommit : newActiveCommit, now);
 
   db.prepare(
     `UPDATE run_meta
@@ -585,6 +632,29 @@ export function bumpGenerationOp(
   db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
   db.prepare('DELETE FROM flow_snapshots').run();
   db.prepare('DELETE FROM stage4_pending_handoffs').run();
+  const stages = ['stage0', 'stage1', 'stage2', 'stage3', 'stage4', 'stage5'];
+  const lastPreservedStage = stages.findLastIndex(stage => options?.preservedStages?.includes(stage));
+  db.prepare(`UPDATE run_control SET current_stage = ?,
+    active_plan_id = CASE WHEN ? THEN active_plan_id ELSE NULL END,
+    proposal_json = CASE WHEN ? THEN proposal_json ELSE NULL END WHERE singleton = 1`)
+    .run(lastPreservedStage < 0 ? null : lastPreservedStage, Number(options?.preservedStages?.includes('stage2') ?? false),
+      Number(options?.preservedStages?.includes('stage1') ?? false));
+
+  const stageSafePoints = ['init', 'plan', 'skeleton', null, 'oracle', 'verified'];
+  const preservedSafePoints = stageSafePoints.slice(0, lastPreservedStage + 1).filter(name => name !== null);
+  const priorPoints = db.prepare('SELECT name FROM safe_points WHERE active_line = 1 AND current_record = 1').all();
+  const retire = db.prepare('UPDATE safe_points SET active_line = 0 WHERE name = ? AND active_line = 1');
+  for (const point of priorPoints) {
+    const name = str(point['name']);
+    if (!preservedSafePoints.includes(name) && !(name === 'final' && lastPreservedStage === 5)) retire.run(name);
+  }
+  if (options?.retainedSafePointIds !== undefined) {
+    db.exec('UPDATE safe_points SET active_line = 0 WHERE active_line = 1');
+    const activate = db.prepare('UPDATE safe_points SET active_line = 1 WHERE rowid = ?');
+    for (const id of options.retainedSafePointIds) {
+      if (activate.run(id).changes !== 1) throw new Error(`Unknown retained safe-point receipt ${id}`);
+    }
+  }
   if (options?.preservedStages?.length) {
     db.prepare(
       'DELETE FROM stage_outputs WHERE NOT (' + options.preservedStages.map(() => 'stage_id LIKE ?').join(' OR ') + ')',
@@ -621,7 +691,7 @@ export function bumpGenerationOp(
         cert.commitOid,
         cert.commitOid,
         cert.treeOid,
-        JSON.stringify(cert),
+        stringifyStructuredFacts(cert),
         unitId,
       );
     } else {
@@ -644,7 +714,8 @@ export function bumpGenerationOp(
     }
   }
 
-  interruptSpansOp(db, 'generation < ?', nextGeneration, now);
+  interruptExecutionOp(db, 'generation < ?', nextGeneration, now);
 
   return nextGeneration;
 }
+import { LedgerFactError, type GenerationChange } from './types.js';

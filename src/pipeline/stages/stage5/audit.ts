@@ -25,6 +25,7 @@ import {
   uniqueFindingId,
 } from '../../../verification/index.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
+import { recordGateDispositionToLedger, runRecordedGate } from '../../../verification/workspace/ledger.js';
 import { runCadreFlowUnwrapped } from '../../convergence/helpers.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
@@ -199,7 +200,6 @@ async function launchSingleShardBatch(
       },
     });
 
-    ctx.progress.notify();
     launched = await launchStageAgent(ctx, {
       role: 'auditor',
       stage: 5,
@@ -624,13 +624,21 @@ export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditIn
         }),
       ],
     );
-    const flowRes = await runCadreFlowUnwrapped(shardMapFlow, ctx, {
-      cancelMessage: `Stage 5 cross-unit audit (${scopeLabel}) cancelled`,
-    });
-    const shardOutcomes =
-      (flowRes.outputs['stage5-audit-shards'] as ShardExecutionOutcome[] | undefined) ?? [];
+    const evaluate = async () => {
+      const flowRes = await runCadreFlowUnwrapped(shardMapFlow, ctx, {
+        cancelMessage: `Stage 5 cross-unit audit (${scopeLabel}) cancelled`,
+      });
+      const shardOutcomes =
+        (flowRes.outputs['stage5-audit-shards'] as ShardExecutionOutcome[] | undefined) ?? [];
+      const result = aggregateShardOutcomes(env, shardOutcomes, Date.now() - overallStart);
+      return { ...result, evidence: { ...result.evidence, auditScope: 'discovery' } };
+    };
 
-    return aggregateShardOutcomes(env, shardOutcomes, Date.now() - overallStart);
+    if (lease) return await runRecordedGate(ctx, env.generation, { stage: 5, kind: 'stage', id: scopeLabel, treeOid }, evaluate);
+    const result = await evaluate();
+    recordGateDispositionToLedger(ctx, env.generation, 'stage', scopeLabel, result,
+      'assurance', 'Cross-unit shard selection did not require a new audit', 5);
+    return result;
   } finally {
     if (lease) await lease.release();
   }

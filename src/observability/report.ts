@@ -2,8 +2,7 @@
  * AAMF Observability Report Generator (`ReportGenerator`).
  *
  * Generates structured Markdown + JSON migration reports strictly from
- * authoritative SQLite `RunLedger`, `ObligationLedger`, and `GitWorkspaceRepo`
- * records — never from mutable narrative scratch files.
+ * a consistent `RunLedger` snapshot, not mutable narrative scratch files.
  *
  * @module observability/report
  */
@@ -16,10 +15,8 @@ import type {
   SafePointRecord,
   UnitCertificate,
 } from '../spec/contracts.js';
-import type { GitWorkspaceRepo } from '../workspace/git-repo.js';
-import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { CostBreakdown, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
-import { evaluateRunAssurance, type ClosureReport, type ObligationLedger } from '../verification/index.js';
+import { evaluateRunAssurance, type ClosureReport } from '../verification/index.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
 
@@ -27,13 +24,7 @@ export interface ReportGeneratorInput {
   readonly verificationProfileId?: string;
   readonly projectName: string;
   readonly ledger: RunLedger;
-  readonly obligationLedger?: ObligationLedger;
-  readonly gitRepo?: Pick<GitWorkspaceRepo, 'getTipCommit' | 'getCommitTree'>;
   readonly finalTreeOid?: string;
-  readonly wallTimeMs?: number;
-  readonly mergeQueueMetrics?: Partial<MergeQueueMetrics>;
-  readonly effectiveParallelWidth?: number;
-  readonly serializationRatio?: number;
   readonly generatedAt?: string;
 }
 
@@ -42,6 +33,7 @@ export interface ObservabilityReport {
   readonly projectName: string;
   readonly runId: string;
   readonly generation: number;
+  readonly revision?: number;
   readonly planHash: string;
   readonly status: string;
   readonly generatedAt: string;
@@ -75,6 +67,7 @@ export interface ObservabilityReport {
     readonly mergeQueueWaitMs: number;
     readonly rebaseRetries: number;
     readonly discardedCandidates: number;
+    readonly failedTaskAttempts: number;
     readonly effectiveParallelWidth: number;
     readonly serializationRatio: number;
     readonly totalUnits: number;
@@ -97,46 +90,44 @@ export class ReportGenerator {
   async generate(
     input: ReportGeneratorInput,
   ): Promise<{ readonly report: ObservabilityReport; readonly markdown: string }> {
-    const meta = input.ledger.getRunMeta();
+    const recorded = input.ledger.readSnapshot(() => {
+      const meta = input.ledger.getRunMeta();
+      const activeSafePoints = input.ledger.listSafePointHistory().filter(entry => entry.activeLine).map(entry => entry.point);
+      const final = activeSafePoints.find(point => point.name === 'final') ?? activeSafePoints.find(point => point.name === 'verified');
+      const finalTreeOid = input.finalTreeOid ?? final?.treeOid ?? '';
+      return {
+        meta,
+        revision: input.ledger.getRevision()?.revision,
+        safePoints: input.ledger.listSafePoints(),
+        units: input.ledger.listUnits(),
+        tasks: input.ledger.listTasks(),
+        obligations: input.ledger.listObligations(),
+        gateRows: meta && finalTreeOid ? input.ledger.listEffectiveGateResults(meta.generation, finalTreeOid) : [],
+        finalTreeOid,
+        cost: input.ledger.getCostSummary(),
+        merge: input.ledger.getCumulativeMergeMetrics(),
+        sessions: input.ledger.listSessions(),
+        plan: input.ledger.getActivePlan(),
+        failedTaskAttempts: input.ledger.listAttempts({ generation: meta?.generation }).filter(r => r.status === 'failed').length,
+      };
+    });
+    const { meta, safePoints, units, tasks, obligations: obligationRecords, gateRows, finalTreeOid } = recorded;
     const runId = meta?.runId ?? 'unknown';
     const generation = meta?.generation ?? 0;
     const planHash = meta?.planHash ?? '';
-    const status = meta?.status ?? 'unknown';
+    const status = !meta || meta.status === 'running' ? 'unknown' : meta.status;
     const generatedAt = input.generatedAt ?? new Date().toISOString();
 
-    const safePoints = input.ledger.listSafePoints();
-    const units = input.ledger.listUnits();
-    const tasks = input.ledger.listTasks();
     const unitCertificates: UnitCertificate[] = units
       .map((u) => u.cert)
       .filter((c): c is UnitCertificate => c !== undefined);
 
-    const finalSafePoint =
-      safePoints.find((sp) => sp.name === 'final')
-      ?? safePoints.find((sp) => sp.name === 'verified')
-      ?? safePoints[safePoints.length - 1];
-
-    let finalTreeOid = input.finalTreeOid ?? finalSafePoint?.treeOid ?? '';
-    if (!finalTreeOid && input.gitRepo) {
-      try {
-        const tip = await input.gitRepo.getTipCommit();
-        finalTreeOid = await input.gitRepo.getCommitTree(tip);
-      } catch {
-        finalTreeOid = '';
-      }
-    }
-
-    const obligationRecords = input.obligationLedger
-      ? input.obligationLedger.list()
-      : input.ledger.listObligations();
-
-    const gateRows = input.ledger.listGateResults({ generation });
     const gateResults: GateResult[] = gateRows.map((row) => ({
       gateName: row.gateName,
       tier: 3,
       passed: row.passed,
       treeOid: row.treeOid,
-      durationMs: 0,
+      durationMs: row.durationMs,
       findings: row.findings,
       ...(row.evidence !== undefined ? { evidence: row.evidence } : {}),
       ...(row.deferred ? { deferred: true } : {}),
@@ -162,23 +153,23 @@ export class ReportGenerator {
     const openObligations = obligationRecords.filter((r) => r.status === 'open');
     const waivedObligations = obligationRecords.filter((r) => r.status === 'waived');
 
-    const costSummary = input.ledger.getCostSummary();
+    const costSummary = recorded.cost;
     const totalTokens = costSummary.inputTokens + costSummary.outputTokens;
     const cacheHitRate =
       costSummary.inputTokens > 0
         ? round(costSummary.cachedTokens / costSummary.inputTokens, 4)
         : 0;
 
-    const wallTimeMs =
-      input.wallTimeMs
-      ?? (meta ? Math.max(0, Date.parse(generatedAt) - Date.parse(meta.createdAt)) : 0);
-    const failedAttemptCandidates = input.ledger.getFailures(generation).failedAttempts.length;
+    const wallTimeMs = recorded.sessions.reduce((ms, session) => session.endedAt
+      ? ms + Math.max(0, Date.parse(session.endedAt) - Date.parse(session.startedAt))
+      : ms, 0);
 
     const report: ObservabilityReport = {
       version: 2,
       projectName: input.projectName,
       runId,
       generation,
+      revision: recorded.revision,
       planHash,
       status,
       generatedAt,
@@ -209,11 +200,10 @@ export class ReportGenerator {
       },
       execution: {
         wallTimeMs: Math.max(0, Math.round(wallTimeMs)),
-        mergeQueueWaitMs: input.mergeQueueMetrics?.mergeQueueWaitMs ?? 0,
-        rebaseRetries: input.mergeQueueMetrics?.rebaseRetries ?? 0,
-        discardedCandidates: (input.mergeQueueMetrics?.discardedCandidates ?? 0) + failedAttemptCandidates,
-        effectiveParallelWidth: input.effectiveParallelWidth ?? 0,
-        serializationRatio: input.serializationRatio ?? 0,
+        ...recorded.merge,
+        failedTaskAttempts: recorded.failedTaskAttempts,
+        effectiveParallelWidth: recorded.plan?.effectiveParallelWidth ?? 0,
+        serializationRatio: recorded.plan?.serializationRatio ?? 0,
         totalUnits: units.length,
         certifiedUnits: unitCertificates.filter((c) => c.status === 'certified').length,
         provisionalUnits: unitCertificates.filter((c) => c.status === 'provisional').length,
@@ -236,7 +226,7 @@ export class ReportGenerator {
       '## Assurance & Summary',
       '',
       `- **Assurance Level**: \`${report.assuranceLevel}\``,
-      `- **Run ID**: \`${report.runId}\` (generation ${report.generation}, status: \`${report.status}\`)`,
+      `- **Run ID**: \`${report.runId}\` (generation ${report.generation}, revision ${report.revision ?? 'unavailable'}, status: \`${report.status}\`)`,
       `- **Final Tree OID**: \`${report.finalTreeOid || 'none'}\``,
       `- **Generated At**: ${report.generatedAt}`,
       '',

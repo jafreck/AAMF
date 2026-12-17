@@ -12,6 +12,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { GRAPH_LAYOUT_VERSION } from './layout/elk-graph.js';
 import {
   computeTaskGraphLayout,
   computeUnitGraphLayout,
@@ -19,7 +20,7 @@ import {
   createEmptyUnitGraphLayout,
   type GraphLayoutTelemetry,
 } from './graph-layout.js';
-import type { ProgressSnapshot } from './progress.js';
+import type { ProgressSnapshot } from './progress-types.js';
 import {
   formatStage4RoundPillLabel,
   formatStage4StepperRoundLabel,
@@ -31,13 +32,11 @@ import {
   type VisualizerPayload,
   type VisualizerRenderOptions,
 } from './visualizer-ui/html/shell.js';
-import { renderGraphSvg } from './visualizer-ui/svg.js';
 
 export {
   escapeHtml,
   formatStage4RoundPillLabel,
   formatStage4StepperRoundLabel,
-  renderGraphSvg,
   renderVisualizerPayloadHtml,
   safeJsonForScript,
   type VisualizerPayload,
@@ -46,7 +45,7 @@ export {
 
 /**
  * Compute a deterministic hash over the unit + task graph topology so clients
- * polling `/api/state` or receiving SSE snapshots can patch SVG DOM in-place
+ * replacing snapshots can patch SVG DOM in-place
  * when topology is unchanged.
  */
 export function computeTopologyHash(snapshot: ProgressSnapshot): string {
@@ -62,7 +61,7 @@ export function computeTopologyHash(snapshot: ProgressSnapshot): string {
     .sort()
     .join('|');
   return createHash('sha256')
-    .update(`${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? snapshot.wideUnit ?? {})}`)
+    .update(`${GRAPH_LAYOUT_VERSION}#${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? snapshot.wideUnit ?? {})}`)
     .digest('hex')
     .slice(0, 16);
 }

@@ -97,7 +97,6 @@ export async function publishCertifiedUnit(
           },
           onRecorded: (sp) => {
             safeCuts.push(sp.name);
-            ctx.progress.onSafePointRecorded(sp.name, sp.kind);
           },
         },
         reverifyAfterRebase: async (rebaseCtx: UnitRebaseVerifyContext): Promise<UnitRebaseVerifyResult> => {
@@ -227,22 +226,7 @@ export async function publishCertifiedUnit(
       }),
   );
 
-  const sessionMergeMetrics = ctx.mergeQueue.getMetrics();
-  if (ctx.sessionId) {
-    try {
-      ctx.ledger.heartbeatSession(ctx.sessionId, { mergeMetrics: sessionMergeMetrics });
-      const cumulative = ctx.ledger.getCumulativeMergeMetrics();
-      ctx.progress.updateMergeMetrics({
-        mergeQueueWaitMs: Math.max(cumulative.mergeQueueWaitMs, sessionMergeMetrics.mergeQueueWaitMs),
-        rebaseRetries: Math.max(cumulative.rebaseRetries, sessionMergeMetrics.rebaseRetries),
-        discardedCandidates: Math.max(cumulative.discardedCandidates, sessionMergeMetrics.discardedCandidates),
-      });
-    } catch {
-      ctx.progress.updateMergeMetrics(sessionMergeMetrics);
-    }
-  } else {
-    ctx.progress.updateMergeMetrics(sessionMergeMetrics);
-  }
+  if (ctx.sessionId) ctx.ledger.recordSessionMergeMetrics(ctx.sessionId, ctx.mergeQueue.getMetrics());
   if (publish.status !== 'merged') {
     throw new Error(`Unit "${unit.id}" publication rejected: ${publish.reason}`);
   }
@@ -313,13 +297,8 @@ export async function publishCertifiedUnit(
     );
   }
 
-  ctx.progress.onUnitCertified(
-    unit.id,
-    cert.status === 'provisional' ? 'provisional' : 'certified',
-  );
   ctx.logger.info(
     `Stage 3 published unit "${unit.id}@v${unitVersion}" (${cert.status}, evidence=${cert.evidenceClass}, commit=${publish.commitOid.slice(0, 8)})`,
   );
-  await ctx.progress.writeSnapshot(ctx.stateDir);
   return cert;
 }

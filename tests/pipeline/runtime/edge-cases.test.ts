@@ -1,3 +1,4 @@
+import { projectRunState } from '../../../src/observability/run-state-projector.js';
 /**
  * Targeted unit & edge-case tests for AAMF v2 pipeline modules:
  *   - `src/pipeline/types.ts` (`parseStopBoundary`, `resolveUnitPackageName`,
@@ -1069,9 +1070,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const implPrompts = capturedPrompts.filter((p) => p.role === 'implementer');
     expect(implPrompts.some((p) => p.prompt.includes('Deferred Intra-Unit Cycle Seams'))).toBe(true);
 
-    // Live progress.md snapshot written during Stage 3
-    const progressMd = await readFile(join(stateDir, 'progress.md'), 'utf-8');
-    expect(progressMd).toContain('engine');
+    expect((await projectRunState(stateDir))?.units).toEqual(expect.arrayContaining([expect.objectContaining({ unitId: 'engine' })]));
   });
 
   it('persists failed attempt trees across simulated crash/resume, restores only owned files & diagnostics, and clears ref on merge', async () => {
@@ -1124,13 +1123,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             };
           }
           if (req.role === 'implementer') {
-            const progress = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
-              currentStage: number;
-              tasksRunning: number;
-              activeWorkers: number;
-            };
+            const progress = (await projectRunState(stateDir))!;
             sawRunningSnapshot = progress.currentStage === 3
-              && progress.tasksRunning === 1 && progress.activeWorkers === 1;
+              && progress.tasks.some(task => task.status === 'unknown') && progress.pendingInvocations === 1 && progress.runStatus === 'unknown';
             const outRel = 'crates/core/src/core.rs';
             await writeTargetFile(
               req.cwd,
@@ -1171,7 +1166,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/failed after 1 attempt/);
     expect(sawRunningSnapshot).toBe(true);
-    expect(JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8'))).toMatchObject({
+    expect((await projectRunState(stateDir))).toMatchObject({
       activeWorkers: 0, tasksRunning: 0, tasksFailed: 1,
     });
 
@@ -1189,7 +1184,8 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       expect(latest?.authoredTree).toBeDefined();
       persistedTree = latest!.authoredTree!;
       expect(latest?.diagnostic?.['ownedPaths']).toContain('crates/core/src/core.rs');
-      expect(latest?.diagnostic?.['commandOutput']).toContain('left: 1000, right: 2');
+      expect(latest?.diagnostic).not.toHaveProperty('commandOutput');
+      expect(await readFile(join(stateDir, latest!.diagnosticPath!), 'utf8')).toContain('left: 1000, right: 2');
     } finally {
       ledgerCheck.close();
     }
@@ -1389,10 +1385,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             if (uid === 'heavy') {
               heavyImplCalls += 1;
               if (heavyImplCalls === 1) {
-                const progress = JSON.parse(await readFile(join(spec.pipeline.stateDir, 'progress.json'), 'utf-8')) as {
-                  tasksCompleted: number;
-                  unitsCertified: number;
-                };
+                const progress = (await projectRunState(spec.pipeline.stateDir))!;
                 restoredProgressOnResume = progress.tasksCompleted === 1 && progress.unitsCertified === 1;
               }
             }

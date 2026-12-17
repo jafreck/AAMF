@@ -3,7 +3,7 @@ import { buildScipSharedTypeInventory } from '../../../analysis/index.js';
 import { applyDeclarativeWiring } from '../../../languages/wiring.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import type { DeclarativeWiringDelta, TaskSpec } from '../../../spec/index.js';
-import { recordGateResultsToLedger } from '../../../verification/index.js';
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import {
@@ -395,7 +395,8 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     requiresExplicitBarrelIntegration: Boolean(ctx.languagePack.requiresExplicitBarrelIntegration),
   });
   if (canSkipStepCLlm) {
-    const detStepC = await verificationService(ctx).unit({
+    const detStepC = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid: state.currentUnitTreeOid },
+      () => verificationService(ctx).unit({
       ctx,
       unit,
       worktreePath: lease.path,
@@ -404,10 +405,7 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
       cacheDir: lease.cacheDir,
       namePrefix: 'zero-spine-integrate',
       tier: 1,
-    });
-    if (detStepC.results.length > 0) {
-      recordGateResultsToLedger(ctx, generation, 'unit', unit.id, detStepC.results);
-    }
+      }));
     if (detStepC.passed) {
       ctx.logger.info(
         `Stage 3 unit "${unit.id}" Zero-Spine deterministic Step C passed build/tests; skipping LLM integration pass`,

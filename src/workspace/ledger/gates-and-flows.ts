@@ -4,6 +4,7 @@
  * @module workspace/ledger/gates-and-flows
  */
 
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
@@ -18,6 +19,7 @@ import {
 import {
   mapGateResult,
   mapGateResultSummary,
+  mapVerification,
   num,
   optStr,
   str,
@@ -28,33 +30,147 @@ import type {
   FlowStatusSummary,
   GateResultRow,
   GateResultSummaryRow,
+  RecordGateDispositionInput,
   RecordGateResultInput,
+  ListGateResultsFilter,
 } from './types.js';
+import { LedgerFactError } from './types.js';
+import { getTaskRow } from './entities.js';
 
-export function recordGateResultOp(
+interface VerificationStart {
+  readonly stage: number | null;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly treeOid: string;
+  readonly spanId: string | null;
+  readonly verificationTreeOid?: string;
+  readonly profileId?: string;
+  readonly cold?: boolean;
+}
+
+function assertVerificationScope(
+  db: DatabaseSync, generation: number, sessionId: string | undefined, stage: number | undefined, spanId: string | null,
+  kind: string, id: string, requireOpen: boolean,
+): void {
+  if (spanId === null) {
+    if (sessionId !== undefined && (stage !== undefined || kind !== 'adopt')) {
+      throw new LedgerFactError('Staged verification requires an activity span');
+    }
+    return;
+  }
+  const span = db.prepare(`SELECT task_id, unit_id, status FROM activity_spans
+    WHERE span_id = ? AND generation = ? AND stage IS ? AND session_id IS ?`)
+    .get(spanId, generation, stage ?? null, sessionId ?? null);
+  if (!span) throw new LedgerFactError(`Mismatched activity span: ${spanId}`);
+  if ((kind === 'task' && span['task_id'] !== id)
+    || ((kind === 'unit' || kind === 'spine' || kind === 'integrate') && span['unit_id'] !== id)
+    || ((kind === 'spine' || kind === 'integrate') && span['task_id'] !== null)) {
+    throw new LedgerFactError(`Activity span ${spanId} does not match ${kind} scope ${id}`);
+  }
+  if (requireOpen && span['status'] !== 'running') {
+    throw new LedgerFactError(`Verification requires an open span: ${spanId}`);
+  }
+}
+
+function gateUnitId(db: DatabaseSync, input: RecordGateResultInput): string | undefined {
+  return input.scopeKind === 'unit' || input.scopeKind === 'spine' || input.scopeKind === 'integrate' ? input.scopeId
+    : input.scopeKind === 'task' ? getTaskRow(db, input.scopeId)?.unitId : input.unitId;
+}
+
+export function getGateResultRow(db: DatabaseSync, id: string): GateResultRow | undefined {
+  const row = db.prepare(`SELECT ${gateProjectionSql} FROM gate_results WHERE id = ?`).get(id);
+  return row && mapGateResult(row);
+}
+
+export function recordGateDispositionOp(db: DatabaseSync, generation: number, input: RecordGateDispositionInput): void {
+  assertVerificationScope(db, generation, input.sessionId, input.stage, input.spanId ?? null, input.scopeKind, input.scopeId, false);
+  if (input.sourceGateId !== null) {
+    const source = getGateResultRow(db, input.sourceGateId);
+    if (!source?.verificationId || source.generation !== generation || source.sessionId !== input.sessionId
+      || source.stage !== input.stage || source.scopeKind !== input.scopeKind || source.scopeId !== input.scopeId
+      || source.treeOid !== input.treeOid || source.gateName !== input.gateName) {
+      throw new LedgerFactError(`Disposition ${input.id} has a mismatched source gate: ${input.sourceGateId}`);
+    }
+  } else if (typeof input.evidence?.['decisionContext'] !== 'string' || !input.evidence['decisionContext']) {
+    throw new LedgerFactError(`Disposition ${input.id} requires a recorded decision context`);
+  }
+  if (input.decisionKind === 'deferral' && !input.deferred) {
+    throw new LedgerFactError(`Disposition ${input.id} is not deferred`);
+  }
+  recordGateResultOp(db, generation, { ...input, unitId: gateUnitId(db, input), durationMs: 0 });
+}
+
+export function beginVerificationOp(
+  db: DatabaseSync, generation: number, sessionId: string | undefined, input: VerificationStart,
+): string {
+  assertVerificationScope(db, generation, sessionId, input.stage ?? undefined, input.spanId, input.scopeKind, input.scopeId, true);
+  const id = randomUUID();
+  db.prepare(`INSERT INTO verification_runs
+    (id, generation, session_id, span_id, stage, scope_kind, scope_id, tree_oid, verification_tree_oid, profile_id, cold, status, started_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', ?)`)
+    .run(id, generation, sessionId ?? null, input.spanId, input.stage, input.scopeKind, input.scopeId,
+      input.treeOid, input.verificationTreeOid ?? input.treeOid, input.profileId ?? null, input.cold === true ? 1 : 0, new Date().toISOString());
+  return id;
+}
+
+export function endVerificationOp(
+  db: DatabaseSync, generation: number, sessionId: string | undefined, id: string, passed: boolean, gates: readonly RecordGateResultInput[],
+): void {
+  const row = db.prepare(`SELECT * FROM verification_runs
+    WHERE id = ? AND session_id IS ? AND generation = ? AND status = 'started'`)
+    .get(id, sessionId ?? null, generation);
+  if (!row) throw new LedgerFactError(`No matching open verification execution: ${id}`);
+  const execution = mapVerification(row);
+  for (const gate of gates) {
+    if (execution.sessionId !== gate.sessionId || execution.stage !== gate.stage || execution.spanId !== gate.spanId
+      || execution.scopeKind !== gate.scopeKind || execution.scopeId !== gate.scopeId || execution.treeOid !== gate.treeOid
+      || (gate.evidence?.['verificationTreeOid'] !== undefined && gate.evidence['verificationTreeOid'] !== execution.verificationTreeOid)
+      || gate.deferred || (passed && !gate.passed)) {
+      throw new LedgerFactError(`Gate ${gate.id} has a mismatched verification execution: ${id}`);
+    }
+    recordGateResultOp(db, generation, { ...gate, verificationId: id, unitId: gateUnitId(db, gate) });
+  }
+  db.prepare('UPDATE verification_runs SET status = ?, ended_at = ? WHERE id = ?')
+    .run(passed ? 'passed' : 'failed', new Date().toISOString(), id);
+}
+
+function recordGateResultOp(
   db: DatabaseSync,
   expectedGeneration: number,
-  input: RecordGateResultInput,
+  input: RecordGateResultInput & (
+    { readonly verificationId: string }
+    | { readonly decisionKind: 'deferral' | 'assurance'; readonly sourceGateId: string | null }
+  ),
 ): void {
   const createdAt = input.createdAt ?? new Date().toISOString();
   const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
   const findings = input.findings.map((f) => GateFindingSchema.parse(f));
+  const evidence = input.evidence === undefined ? undefined
+    : Object.fromEntries(Object.entries(input.evidence).filter(([key]) =>
+      key !== 'verificationRunId' && key !== 'verificationProfileId' && key !== 'runPassed' && key !== 'coldCertified'
+        && (key !== 'verificationTreeOid' || !('verificationId' in input))));
   db.prepare(
     `INSERT INTO gate_results (
-       id, generation, scope_kind, scope_id, gate_name, tree_oid,
+       id, generation, stage, span_id, verification_id, source_gate_id, decision_kind, scope_kind, scope_id, unit_id, gate_name, tree_oid,
        passed, findings_json, evidence_json, deferred, deferral_reason,
        duration_ms, session_id, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     input.id,
     expectedGeneration,
+    input.stage ?? null,
+    'verificationId' in input ? null : input.spanId ?? null,
+    'verificationId' in input ? input.verificationId : null,
+    'sourceGateId' in input ? input.sourceGateId : null,
+    'decisionKind' in input ? input.decisionKind : null,
     input.scopeKind,
     input.scopeId,
+    input.unitId ?? null,
     input.gateName,
     input.treeOid,
     input.passed ? 1 : 0,
     JSON.stringify(findings),
-    input.evidence ? JSON.stringify(input.evidence) : null,
+    evidence ? stringifyStructuredFacts(evidence) : null,
     input.deferred ? 1 : 0,
     input.deferralReason ?? null,
     durationMs,
@@ -65,44 +181,36 @@ export function recordGateResultOp(
 
 export function listGateResultRows(
   db: DatabaseSync,
-  filter?: {
-    readonly scopeKind?: string;
-    readonly scopeId?: string;
-    readonly generation?: number;
-    readonly treeOid?: string;
-  },
+  filter: ListGateResultsFilter = {},
 ): GateResultRow[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
-  if (filter?.scopeKind !== undefined) {
-    clauses.push('scope_kind = ?');
-    params.push(filter.scopeKind);
-  }
-  if (filter?.scopeId !== undefined) {
-    clauses.push('scope_id = ?');
-    params.push(filter.scopeId);
-  }
-  if (filter?.generation !== undefined) {
-    clauses.push('generation = ?');
-    params.push(filter.generation);
-  }
-  if (filter?.treeOid !== undefined) {
-    clauses.push('tree_oid = ?');
-    params.push(filter.treeOid);
+  for (const [column, value] of [
+    ['scope_kind', filter.scopeKind], ['scope_id', filter.scopeId], ['generation', filter.generation],
+    ['tree_oid', filter.treeOid], ['stage', filter.stage], ['session_id', filter.sessionId],
+    [gateSpanSql, filter.spanId], ['unit_id', filter.unitId], ['passed', filter.passed === undefined ? undefined : Number(filter.passed)],
+  ] as const) {
+    if (value !== undefined) {
+      clauses.push(`${column} = ?`);
+      params.push(value);
+    }
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  if (filter.page) params.push(filter.page.limit, filter.page.offset);
   const rows = db
     .prepare(
-      `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
-              passed, findings_json, evidence_json, deferred, deferral_reason,
-              duration_ms, session_id, created_at
-       FROM gate_results ${where} ORDER BY rowid ASC`,
+      `SELECT ${gateProjectionSql}
+       FROM gate_results ${where} ORDER BY rowid ${filter.page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`,
     )
     .all(...params) as RawRow[];
-  return rows
-    .map((row) => mapGateResult(row))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return rows.map(mapGateResult);
 }
+
+const gateSpanSql = 'COALESCE((SELECT span_id FROM verification_runs WHERE id = gate_results.verification_id), gate_results.span_id)';
+export const gateProjectionSql = `gate_results.*, ${gateSpanSql} AS execution_span_id,
+  (SELECT verification_tree_oid FROM verification_runs WHERE id = gate_results.verification_id) AS execution_tree_oid,
+  (SELECT profile_id FROM verification_runs WHERE id = gate_results.verification_id) AS execution_profile_id,
+  (SELECT status FROM verification_runs WHERE id = gate_results.verification_id) AS execution_status`;
 
 export function listGateResultSummaryRows(
   db: DatabaseSync,
@@ -129,7 +237,7 @@ export function listGateResultSummaryRows(
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
+      `SELECT id, generation, stage, ${gateSpanSql} AS span_id, verification_id, scope_kind, scope_id, gate_name, tree_oid,
               passed, deferred, deferral_reason,
               duration_ms, session_id, created_at,
               CASE WHEN passed = 0 AND json_valid(findings_json)
@@ -165,7 +273,7 @@ export function saveFlowSnapshotOp(
       if (value === undefined) continue;
       db.prepare(`INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)
         ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json`)
-        .run(flowId, stage, expectedGeneration, JSON.stringify(value));
+        .run(flowId, stage, expectedGeneration, stringifyStructuredFacts(value));
     }
   }
   db.prepare(
@@ -175,7 +283,7 @@ export function saveFlowSnapshotOp(
        generation = excluded.generation,
        snapshot_json = excluded.snapshot_json,
        updated_at = excluded.updated_at`,
-  ).run(flowId, expectedGeneration, JSON.stringify(snapshot), new Date().toISOString());
+  ).run(flowId, expectedGeneration, stringifyStructuredFacts(snapshot), new Date().toISOString());
 }
 
 export function deleteFlowSnapshotOp(db: DatabaseSync, flowId: string): void {
@@ -352,3 +460,4 @@ export function listFlowSnapshotRows(db: DatabaseSync): FlowSnapshotRow[] {
     };
   });
 }
+import { stringifyStructuredFacts } from './structured-json.js';

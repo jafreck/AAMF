@@ -27,9 +27,9 @@ import type {
 import {
   buildDiagnosticPack,
   formatDiagnosticExcerpt,
-  recordGateResultsToLedger,
   withVerificationTree,
 } from '../../../verification/index.js';
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
@@ -245,7 +245,10 @@ async function verifyAndRepairWipUnitImpl(
     wiredTreeOid = wired.treeOid;
   }
 
-  const initialHealth = await verificationService(ctx).unit({
+  const initialHealth = await runRecordedGateExecution(ctx, generation, {
+    stage: 3, kind: 'unit', id: unit.id, treeOid: pureTreeOid, verificationTreeOid: wiredTreeOid,
+  },
+    () => verificationService(ctx).unit({
     ctx,
     unit,
     worktreePath,
@@ -255,10 +258,7 @@ async function verifyAndRepairWipUnitImpl(
     cacheDir,
     namePrefix: 'wip-health',
     tier: 1,
-  });
-  if (initialHealth.results.length > 0) {
-    recordGateResultsToLedger(ctx, generation, 'unit', unit.id, initialHealth.results.map((r) => withVerificationTree(r, wiredTreeOid)));
-  }
+    }), summary => summary.results.map(result => withVerificationTree(result, wiredTreeOid)));
   if (initialHealth.passed) {
     if (needsTempWiring && wiredTreeOid !== pureTreeOid) {
       await candidate.restore();
@@ -330,14 +330,12 @@ export async function recoverLoadedUnitWip(
   }
   for (const completedId of completedTaskSet) {
     ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
-    ctx.progress.onTaskCompleted(completedId, unit.id);
     await bestEffortCleanup(
       `clear attempt ref for recovered task ${completedId}`,
       () => ctx.gitRepo.clearAttemptRef(completedId),
       ctx.logger,
     );
   }
-  await ctx.progress.writeSnapshot(ctx.stateDir);
 
   state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, branch.forkCommit);
   const initialLiveTip = await ctx.gitRepo.getTipCommit();

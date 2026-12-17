@@ -41,7 +41,6 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
     ctx,
     { stage: 0, kind: 'stage', label: 'Stage 0: Index & Baseline' },
     async (stageSpanId) => {
-      ctx.progress.setStage(0, 'Stage 0: Index & Baseline');
       ctx.logger.info('Starting Stage 0: SCIP source indexing and baseline capture');
 
       await ctx.gitRepo.ensureRepository();
@@ -163,7 +162,6 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         treeOid: tipTreeOid,
         unitCerts: [],
       });
-      ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
 
       const output: Stage0Output = {
         safePointCommit: safePoint.commitOid,
@@ -174,7 +172,6 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         ...(oracleBaselineRef !== undefined ? { oracleBaselineRef } : {}),
       };
       ctx.stage0 = output;
-      await ctx.progress.writeSnapshot(ctx.stateDir);
       return output;
     },
   );

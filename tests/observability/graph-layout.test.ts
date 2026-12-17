@@ -126,6 +126,9 @@ describe('observability/graph-layout', () => {
     expect(layout.stateCounts).toEqual({
       integrated: 2,
       running: 1,
+      prepared: 0,
+      unknown: 0,
+      interrupted: 0,
       ready: 0,
       pending: 1,
       blocked: 1,
@@ -226,6 +229,7 @@ describe('observability/graph-layout', () => {
 
   it('enforces unit-DAG publication gates, column floors, failed-unit blocking, and wide-unit parallel readiness', async () => {
     const snapshot = makeSnapshot({
+      lifecycleTasks: { 'spine:wide': 'integrated' },
       units: [
         { unitId: 'vfs', name: 'VFS', dependsOn: [], status: 'in-progress', totalTasks: 2, completedTasks: 0 },
         { unitId: 'storage', name: 'Storage', dependsOn: ['vfs'], status: 'pending', totalTasks: 1, completedTasks: 0 },
@@ -288,6 +292,7 @@ describe('observability/graph-layout', () => {
 
   it('wires wide-unit spine and integration dependencies so leaf tasks are not ready while spine is running', async () => {
     const snapshot = makeSnapshot({
+      lifecycleTasks: { 'spine:base': 'integrated', 'integrate:base': 'integrated' },
       units: [
         { unitId: 'serial-root', name: 'Serial Root', dependsOn: [], status: 'certified', totalTasks: 2, completedTasks: 2 },
         { unitId: 'base', name: 'Base', dependsOn: ['serial-root'], status: 'certified', totalTasks: 3, completedTasks: 3 },
@@ -464,6 +469,9 @@ describe('observability/graph-layout', () => {
     expect(empty.plannedStateCounts).toEqual({
       integrated: 0,
       running: 0,
+      prepared: 0,
+      unknown: 0,
+      interrupted: 0,
       ready: 0,
       pending: 0,
       blocked: 0,
@@ -471,6 +479,7 @@ describe('observability/graph-layout', () => {
     });
 
     const snapshot = makeSnapshot({
+      lifecycleTasks: { 'spine:wide': 'integrated' },
       units: [
         { unitId: 'serial', name: 'Serial', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 },
         { unitId: 'wide', name: 'Wide', dependsOn: ['serial'], status: 'in-progress', totalTasks: 3, completedTasks: 1 },
@@ -494,7 +503,10 @@ describe('observability/graph-layout', () => {
     expect(layout.lifecycleCount).toBe(2);
     expect(layout.stateCounts).toEqual({
       integrated: 3, // s1, w1, spine:wide
-      running: 1,    // w2
+      running: 1,
+      prepared: 0,
+      unknown: 0,
+      interrupted: 0,    // w2
       ready: 1,      // w3
       pending: 1,    // integrate:wide
       blocked: 0,
@@ -502,7 +514,10 @@ describe('observability/graph-layout', () => {
     });
     expect(layout.plannedStateCounts).toEqual({
       integrated: 2, // s1, w1
-      running: 1,    // w2
+      running: 1,
+      prepared: 0,
+      unknown: 0,
+      interrupted: 0,    // w2
       ready: 1,      // w3
       pending: 0,
       blocked: 0,

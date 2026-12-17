@@ -8,11 +8,36 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 3;
+export const RUN_LEDGER_SCHEMA_VERSION = 5;
 
-export const SCHEMA_SQL = `
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS run_control (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  run_id TEXT,
+  owner_session_id TEXT REFERENCES run_sessions(session_id),
+  current_stage INTEGER CHECK(current_stage BETWEEN 0 AND 5),
+  active_plan_id TEXT REFERENCES plan_bindings(plan_id),
+  active_recovery_id TEXT REFERENCES recovery_intents(id),
+  proposal_json TEXT,
+  revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS plan_bindings (
+  plan_id TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  plan_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS recovery_intents (
   id TEXT PRIMARY KEY, data_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS generation_changes (
+  generation INTEGER PRIMARY KEY,
+  previous_generation INTEGER NOT NULL,
+  session_id TEXT REFERENCES run_sessions(session_id),
+  recovery_id TEXT REFERENCES recovery_intents(id),
+  reason TEXT,
+  target_commit TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  CHECK((recovery_id IS NULL) <> (reason IS NULL))
 );
 CREATE TABLE IF NOT EXISTS promotion_cuts (
   op_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, name TEXT NOT NULL UNIQUE,
@@ -27,6 +52,7 @@ CREATE TABLE IF NOT EXISTS run_meta (
   generation INTEGER NOT NULL,
   plan_hash TEXT NOT NULL,
   status TEXT NOT NULL,
+  status_reason TEXT,
   active_commit TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -77,22 +103,41 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS attempts (
   attempt_id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
+  unit_id TEXT,
   generation INTEGER NOT NULL,
+  plan_id TEXT REFERENCES plan_bindings(plan_id),
   base_commit TEXT NOT NULL,
   authored_tree TEXT,
   status TEXT NOT NULL,
+  session_id TEXT REFERENCES run_sessions(session_id),
+  ended_at TEXT,
+  interrupted_at TEXT,
   diagnostic_json TEXT,
+  diagnostic_path TEXT,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, generation);
+CREATE INDEX IF NOT EXISTS idx_attempts_unit ON attempts(unit_id, generation);
 
 CREATE TABLE IF NOT EXISTS safe_points (
-  name TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
   generation INTEGER NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('stage','cut','adopted')),
   commit_oid TEXT NOT NULL,
   tree_oid TEXT NOT NULL,
   unit_certs_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  active_line INTEGER NOT NULL CHECK(active_line IN (0, 1)),
+  current_record INTEGER NOT NULL CHECK(current_record IN (0, 1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_current_safe_point ON safe_points(name) WHERE current_record = 1;
+CREATE TABLE IF NOT EXISTS verification_reuses (
+  generation INTEGER NOT NULL,
+  tree_oid TEXT NOT NULL,
+  source_safe_point_id INTEGER NOT NULL REFERENCES safe_points(id),
+  recovery_id TEXT NOT NULL REFERENCES recovery_intents(id),
+  PRIMARY KEY(generation, tree_oid)
 );
 
 CREATE TABLE IF NOT EXISTS obligations (
@@ -112,21 +157,52 @@ CREATE TABLE IF NOT EXISTS obligations (
 CREATE TABLE IF NOT EXISTS gate_results (
   id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
-  scope_kind TEXT NOT NULL,
-  scope_id TEXT NOT NULL,
+  stage INTEGER CHECK(stage BETWEEN 0 AND 5),
+  span_id TEXT REFERENCES activity_spans(span_id),
+  verification_id TEXT REFERENCES verification_runs(id),
+  source_gate_id TEXT REFERENCES gate_results(id),
+  decision_kind TEXT CHECK(decision_kind IN ('deferral', 'assurance')),
+  scope_kind TEXT NOT NULL CHECK(scope_kind IN ('stage','task','unit','spine','integrate','adopt')),
+  scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
+  unit_id TEXT,
   gate_name TEXT NOT NULL,
-  tree_oid TEXT NOT NULL,
+  tree_oid TEXT NOT NULL CHECK(length(tree_oid) > 0),
   passed INTEGER NOT NULL,
   findings_json TEXT NOT NULL,
   evidence_json TEXT,
   deferred INTEGER NOT NULL DEFAULT 0,
   deferral_reason TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
-  session_id TEXT,
-  created_at TEXT NOT NULL
+  session_id TEXT REFERENCES run_sessions(session_id),
+  created_at TEXT NOT NULL,
+  CHECK((verification_id IS NOT NULL AND span_id IS NULL AND decision_kind IS NULL AND source_gate_id IS NULL)
+     OR (verification_id IS NULL AND decision_kind IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_gate_results_created_at ON gate_results(created_at);
 CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid);
+CREATE INDEX IF NOT EXISTS idx_gate_results_scope ON gate_results(scope_kind, scope_id, generation);
+CREATE INDEX IF NOT EXISTS idx_gate_results_verification ON gate_results(verification_id);
+CREATE INDEX IF NOT EXISTS idx_gate_results_span ON gate_results(span_id);
+CREATE INDEX IF NOT EXISTS idx_gate_results_stage ON gate_results(stage, generation, scope_id, gate_name);
+
+CREATE TABLE IF NOT EXISTS verification_runs (
+  id TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  session_id TEXT REFERENCES run_sessions(session_id),
+  span_id TEXT REFERENCES activity_spans(span_id),
+  stage INTEGER CHECK(stage BETWEEN 0 AND 5),
+  scope_kind TEXT NOT NULL CHECK(scope_kind IN ('stage','task','unit','spine','integrate','adopt')),
+  scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
+  tree_oid TEXT NOT NULL CHECK(length(tree_oid) > 0),
+  verification_tree_oid TEXT NOT NULL CHECK(length(verification_tree_oid) > 0),
+  profile_id TEXT,
+  cold INTEGER NOT NULL CHECK(cold IN (0, 1)),
+  status TEXT NOT NULL CHECK(status IN ('started','passed','failed','interrupted')),
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  interrupted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_verification_runs_span ON verification_runs(span_id);
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,
@@ -141,20 +217,28 @@ CREATE TABLE IF NOT EXISTS invocations (
   cached_tokens INTEGER NOT NULL,
   output_tokens INTEGER NOT NULL,
   cost_usd REAL NOT NULL,
-  duration_ms INTEGER NOT NULL,
+  duration_ms INTEGER,
   transport_retries INTEGER NOT NULL,
   status TEXT NOT NULL,
   error TEXT,
   session_id TEXT,
+  dispatched_at TEXT,
   started_at TEXT,
   created_at TEXT NOT NULL,
   requested_model TEXT,
   cache_write_tokens INTEGER,
   usage_status TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable')),
   usage_by_model_json TEXT,
-  pending INTEGER NOT NULL DEFAULT 0
+  interrupted_at TEXT,
+  transcript_path TEXT,
+  span_id TEXT REFERENCES activity_spans(span_id),
+  attempt_id TEXT REFERENCES attempts(attempt_id)
 );
 CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations(input_tokens, output_tokens, usage_status);
+CREATE INDEX IF NOT EXISTS idx_invocations_span ON invocations(span_id);
+CREATE INDEX IF NOT EXISTS idx_invocations_session ON invocations(session_id, generation);
+CREATE INDEX IF NOT EXISTS idx_invocations_unit ON invocations(unit_id, generation);
+CREATE INDEX IF NOT EXISTS idx_invocations_task ON invocations(task_id, generation);
 
 CREATE TABLE IF NOT EXISTS flow_snapshots (
   flow_id TEXT PRIMARY KEY,
@@ -180,8 +264,10 @@ CREATE TABLE IF NOT EXISTS run_sessions (
   command TEXT NOT NULL,
   from_safe_point TEXT,
   started_at TEXT NOT NULL,
-  last_heartbeat_at TEXT NOT NULL,
   ended_at TEXT,
+  interrupted_at TEXT,
+  previous_session_id TEXT REFERENCES run_sessions(session_id),
+  configuration_json TEXT,
   exit_status TEXT NOT NULL,
   exit_reason TEXT,
   merge_wait_ms INTEGER NOT NULL DEFAULT 0,
@@ -193,24 +279,44 @@ CREATE TABLE IF NOT EXISTS activity_spans (
   span_id TEXT PRIMARY KEY,
   session_id TEXT,
   generation INTEGER NOT NULL,
+  plan_id TEXT REFERENCES plan_bindings(plan_id),
   parent_span_id TEXT,
+  previous_span_id TEXT REFERENCES activity_spans(span_id),
   stage INTEGER NOT NULL,
   kind TEXT NOT NULL,
   label TEXT,
   unit_id TEXT,
   task_id TEXT,
-  invocation_id TEXT,
   status TEXT NOT NULL,
   started_at TEXT NOT NULL,
   ended_at TEXT,
+  interrupted_at TEXT,
   duration_ms INTEGER,
   meta_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_activity_spans_gen_stage ON activity_spans(generation, stage);
 CREATE INDEX IF NOT EXISTS idx_activity_spans_status ON activity_spans(status);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_stage_kind ON activity_spans(stage, kind);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_parent ON activity_spans(parent_span_id);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_previous ON activity_spans(previous_span_id);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_unit ON activity_spans(unit_id, generation);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_task ON activity_spans(task_id, generation);
 `;
 
 export class UnsupportedLedgerSchemaError extends Error {}
+
+export class UninitializedLedgerSchemaError extends Error {}
+
+const REQUIRED_SCHEMA = new Set(
+  SCHEMA_SQL.trim().split(/;\s*/).filter(Boolean).map(sql => sql.replace(' IF NOT EXISTS ', ' ')),
+);
+
+function hasRequiredSchema(db: DatabaseSync): boolean {
+  const rows = db.prepare('SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL').all();
+  return rows.length === REQUIRED_SCHEMA.size
+    && rows.every(row => typeof row['sql'] === 'string' && REQUIRED_SCHEMA.has(row['sql']))
+    && db.prepare('SELECT 1 FROM run_control WHERE singleton = 1').get() !== undefined;
+}
 
 export function openLedgerDatabase(dbPath: string, readOnly: boolean): DatabaseSync {
   if (!readOnly && dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
@@ -218,18 +324,24 @@ export function openLedgerDatabase(dbPath: string, readOnly: boolean): DatabaseS
   try {
     db.exec('PRAGMA busy_timeout = 5000');
     const version = db.prepare('PRAGMA user_version').get()!['user_version'];
-    const fresh = !readOnly && version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+    const fresh = version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+    if (fresh && readOnly) throw new UninitializedLedgerSchemaError(`Empty run ledger at ${dbPath}`);
     // The version covers serialized flow checkpoints as well as SQLite columns.
-    if (!fresh && (version !== RUN_LEDGER_SCHEMA_VERSION ||
-      !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'stage4_pending_handoffs'").get())) {
+    if (!fresh && (version !== RUN_LEDGER_SCHEMA_VERSION || !hasRequiredSchema(db))) {
       throw new UnsupportedLedgerSchemaError(`Unsupported run ledger schema at ${dbPath}. Start a new run in a fresh state directory.`);
     }
     if (!readOnly) {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
-      if (fresh) db.exec(`BEGIN IMMEDIATE; ${SCHEMA_SQL} PRAGMA user_version = ${RUN_LEDGER_SCHEMA_VERSION}; COMMIT;`);
-      else db.exec(`CREATE TABLE IF NOT EXISTS recovery_intents (id TEXT PRIMARY KEY, data_json TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS promotion_cuts (op_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, name TEXT NOT NULL UNIQUE, certs_json TEXT NOT NULL, state TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS stage_outputs (flow_id TEXT NOT NULL, stage_id TEXT NOT NULL, generation INTEGER NOT NULL, output_json TEXT NOT NULL, PRIMARY KEY(flow_id, stage_id));`);
+      if (fresh) {
+        db.exec('BEGIN IMMEDIATE');
+        if (db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
+          throw new Error(`Run ledger at ${dbPath} was initialized by another writer; retry opening it.`);
+        }
+        db.exec(`${SCHEMA_SQL}
+          INSERT INTO run_control(singleton) VALUES (1);
+          PRAGMA user_version = ${RUN_LEDGER_SCHEMA_VERSION};
+          COMMIT;`);
+      }
     }
     return db;
   } catch (error) {

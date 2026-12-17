@@ -99,7 +99,6 @@ export async function runStage3(ctx: PipelineContext, input?: import('../../runt
 }
 
 async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId: string): Promise<Stage3Output> {
-  ctx.progress.setStage(3, 'Stage 3: Unit-Scoped DAG Build & Certification');
   ctx.logger.info('Starting Stage 3: Priority-inversion-free unit-scoped build & certification');
 
   const boundary = parseStopBoundary(ctx.until);
@@ -194,20 +193,9 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
         }
         preCompletedUnitIds.add(unit.id);
         certifiedUnitsMap.set(unit.id, row.cert);
-        ctx.progress.onUnitCertified(
-          unit.id,
-          row.cert.status === 'provisional' ? 'provisional' : 'certified',
-        );
       }
     }
   }
-  for (const task of effectivePlan.tasks) {
-    if (ctx.ledger.getTask(task.id)?.status === 'integrated') {
-      ctx.progress.onTaskCompleted(task.id, task.unitId);
-    }
-  }
-  await ctx.progress.writeSnapshot(ctx.stateDir);
-
   const apiEvolution = new ApiEvolutionCoordinator(ctx, effectivePlan);
   const workspacePackageNames = effectivePlan.units
     .map((u) => u.packageName ?? u.id)
@@ -301,6 +289,5 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     ...(boundary.kind === 'unit' && boundary.unitId ? { stoppedAtUnit: boundary.unitId } : {}),
   };
   ctx.stage3 = output;
-  await ctx.progress.writeSnapshot(ctx.stateDir);
   return output;
 }

@@ -183,7 +183,15 @@ An unrecognized model uses the `default` rates ($5 fresh input / $15 output per 
 
 Run `aamf visualize -c <config>` in a separate terminal before or during `run`/`resume` for live updates; the same command reads historical state after exit. `--plan <path>` can be used alone for plan preview.
 
-If `run.db` is absent, the visualizer can still show `progress.json` or plan previews. An uninitialized ledger is marked in the dashboard; an unreadable or unsupported ledger is reported as an error instead of silently showing a plan preview. Startup and static `--output` exports fail for these ledger errors; an already-running dashboard shows a warning, returns HTTP 503 for ledger-backed detail requests, and displays the error in those detail views until the ledger is readable again. It periodically retries unreadable ledgers even for stopped runs whose files haven't changed.
+Before `run.db` exists, the visualizer waits for a run; it does not treat `progress.json` as a run or automatically preview a plan. An uninitialized ledger is distinct from an unreadable or unsupported ledger. The dashboard can reconnect after ledger availability changes. A browser connection proves only that the visualizer is reachable, not that the migration process is alive. Static `--output` exports fail for unreadable and unsupported ledgers.
+
+Live bootstrap reads the current graph and SQL rollups, not the full execution history. Timeline, history, rounds, and inspector activity load scoped pages at a committed revision; all-run totals are independent of page size. Select an entity to inspect the recorded details.
+
+`--output` embeds structured graph, convergence, timeline, history and inspector data in one HTML file, collecting scoped pages at one committed revision. It omits migration-log records and transcript contents. Export fails if the run changes while data is collected or if the HTML would exceed 50 MiB; retry when the run is paused or complete, or use the live visualizer.
+
+Planning files and the Stage 0 source summary remain available on disk as intentional outputs. The visualizer no longer scans those files or claims that a stage or verification passed based on file presence.
+
+Run diagnostics are versioned JSONL under `logs/migration.log`, owned by the runtime that holds the run lock. The file threshold defaults to `debug`, independently of `--log-level` for console output. Rotation retains a 2 MiB active segment and three closed segments, up to 8 MiB total. Exact-ID searches read at most 512 KiB of retained data; a search with no match does not establish that no such record was ever written. Runtime shutdown flushes queued diagnostics; a crash, I/O failure, or queue pressure can lose diagnostics without changing the ledger. Invocation transcripts and optional failed-attempt command output are separate evidence files. Operators may remove those files without removing the associated invocation or attempt facts. The inspector reads a bounded 64 KiB tail from a recorded locator, not a filename inferred from an invocation ID.
 
 ---
 

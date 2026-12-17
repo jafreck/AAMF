@@ -13,11 +13,11 @@ import type { GateFinding, GateResult, Stage5InvalidFinding } from '../../../spe
 import {
   hasBehavioralOracleOnTree,
   hasColdCertificationOnTree,
-  recordStageGates,
   runFullVerification,
   type ConvergenceRounds,
   type FullVerifyOutcome,
 } from '../../convergence/helpers.js';
+import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
 import { snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
 import { buildSourceContextSection } from '../../convergence/remediation.js';
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
@@ -100,12 +100,10 @@ export async function runInLeaseColdRepair(input: {
           meta: { scopeLabel, round, attempt, coldRepair: true },
         },
         async () => {
-          ctx.progress.notify();
           return launchStageAgent(ctx, {
             role: 'resolver',
             stage: 5,
             generation,
-            taskId: `stage5-cold-repair-${scopeLabel}-r${round}-a${attempt}`,
             prompt,
             workspace: { path: lease.path, env: lease.env },
             attempt,
@@ -143,7 +141,6 @@ export async function runInLeaseColdRepair(input: {
       const coldRecheck = await runFullVerification(ctx, checkpoint, snap.treeOid, scopeLabel, {
         stage: 5,
         warmCache: false,
-        recordInLedger: false,
         parentSpanId,
       });
 
@@ -158,7 +155,6 @@ export async function runInLeaseColdRepair(input: {
           authoredDelta: authoredDeltaFromDiffs(diffs),
           subject: `aamf: stage5 cold-certify repair attempt ${attempt}`,
         });
-        recordStageGates(ctx, 5, generation, scopeLabel, coldRecheck.results);
         ctx.logger.info(
           `Stage 5 cold-cache repair (${scopeLabel}) passed cold verification and promoted commit ${promoted.commitOid.slice(0, 12)}`,
         );
@@ -272,7 +268,6 @@ export async function runStage5ColdCertification(input: {
         ...(parentSpanId ? { auditSpanId: parentSpanId } : {}),
       });
       if (!postRepairAudit.passed) {
-        recordStageGates(ctx, 5, generation, scopeLabel, [postRepairAudit]);
         onPostRepairAuditFailed({
           commitOid: activeCommit,
           treeOid: activeTree,
@@ -298,7 +293,8 @@ export async function runStage5ColdCertification(input: {
     const synthPack = buildDiagnosticPack([synthesizedAuditGate]);
     throw new Error(`${auditFailurePrefix}: ${synthPack.summary}`);
   }
-  recordStageGates(ctx, 5, generation, scopeLabel, [synthesizedAuditGate]);
+  recordGateDispositionToLedger(ctx, generation, 'stage', scopeLabel, synthesizedAuditGate,
+    'assurance', 'Cold repair retained the cross-unit audit shard decisions', 5);
 
   return { commitOid: activeCommit, treeOid: activeTree, auditGate: synthesizedAuditGate };
 }

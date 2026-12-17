@@ -58,7 +58,7 @@ export async function settleRemainingObligations(
   );
 
   const passingGates = ctx.ledger
-    .listGateResults({ generation, treeOid: targetTreeOid })
+    .listEffectiveGateResults(generation, targetTreeOid)
     .filter((row) => row.passed && !row.deferred);
   const findLastGate = (pred: (row: (typeof passingGates)[number]) => boolean) => {
     for (let i = passingGates.length - 1; i >= 0; i--) {

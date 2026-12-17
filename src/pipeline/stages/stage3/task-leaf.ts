@@ -17,9 +17,10 @@ import {
 import {
   buildDiagnosticPack,
   formatDiagnosticExcerpt,
-  recordGateResultsToLedger,
   withVerificationTree,
 } from '../../../verification/index.js';
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
+import { runWithSpan } from '../../runtime/context.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
@@ -289,14 +290,16 @@ async function rebaseAndVerifyStaleLeaf(params: {
     options: wiringOptions,
   }));
 
-  const health = await verificationService(ctx).unit({
+  const health = await runWithSpan(ctx, {
+    stage: 3, kind: 'unit-wip-health', unitId: unit.id, taskId: task.id, generation, label: `Rebased leaf health: ${task.id}`,
+  }, () => runRecordedGateExecution(ctx, generation, {
+    stage: 3, kind: 'task', id: task.id, treeOid: rebasedLeafTreeOid, verificationTreeOid: wired.treeOid,
+  },
+    () => verificationService(ctx).unit({
     ctx, unit, worktreePath: leafLease.path, treeOid: rebasedLeafTreeOid,
     readUnitFile: (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired'),
     env: leafLease.env, cacheDir: leafLease.cacheDir, namePrefix: 'wip-health', tier: 1,
-  });
-  if (health.results.length > 0) {
-    recordGateResultsToLedger(ctx, generation, 'task', task.id, health.results.map((result) => withVerificationTree(result, wired.treeOid)));
-  }
+    }), summary => summary.results.map(result => withVerificationTree(result, wired.treeOid))));
   await rebasedCandidate.restore();
 
   if (health.passed) {

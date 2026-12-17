@@ -272,7 +272,7 @@ async function runShardedUnitAuditSweepImpl(
 
   type PreparedShard = Awaited<ReturnType<typeof prepareShard>>;
 
-  const executePreparedShard = async (prepared: PreparedShard, slot: 'held' | 'queued') => {
+  const executePreparedShard = async (prepared: PreparedShard, slot: 'held' | 'queued'): Promise<Awaited<ReturnType<typeof evaluateShardOutcome>>> => {
     const { shard, gateName, shardAttempt, isShardRetry, auditStart, prompt } = prepared;
     const run = async () => {
       if (!prompt || ctx.signal?.aborted) return undefined;
@@ -291,35 +291,28 @@ async function runShardedUnitAuditSweepImpl(
             retry: isShardRetry,
           },
         },
-        () => launchStageAgent(ctx, {
-          role: 'auditor',
-          stage: 3,
-          generation,
-          prompt,
-          workspace: worktreePath,
-          unitId: unit.id,
-          attempt: shardAttempt,
-        }),
+        async () => {
+          const recorded = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid }, async () => {
+            const launched = await launchStageAgent(ctx, {
+              role: 'auditor', stage: 3, generation, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
+            });
+            const evaluated = await evaluateShardOutcome({ shard, gateName, launched, durationMs: Date.now() - auditStart });
+            return { evaluated, passed: evaluated.gateResults.every(result => result.passed), results: evaluated.gateResults };
+          });
+          return { ...recorded.evaluated, gateResults: recorded.results };
+        },
       );
     };
-    let launched;
-    try {
-      if (slot === 'held') {
-        launched = await run();
-      } else if (!ctx.signal?.aborted) {
-        const priority = options.schedulePriorities.getUnitGatePriority(
-          unit.id,
-          `audit:${shardAttempt}:${shard.shardIndex}${isShardRetry ? ':retry' : ''}`,
-        );
-        launched = await options.workerPool.run(priority, run, ctx.signal);
-      }
-    } catch (error) {
-      if (!ctx.signal?.aborted) throw error;
-    }
-    return { shard, gateName, launched, durationMs: Date.now() - auditStart };
+    const priority = options.schedulePriorities.getUnitGatePriority(
+      unit.id, `audit:${shardAttempt}:${shard.shardIndex}${isShardRetry ? ':retry' : ''}`,
+    );
+    const evaluated = slot === 'held' ? await run() : ctx.signal?.aborted ? undefined : await options.workerPool.run(priority, run, ctx.signal);
+    return evaluated ?? evaluateShardOutcome({ shard, gateName, launched: undefined, durationMs: 0 });
   };
 
-  const evaluateShardOutcome = async (outcome: Awaited<ReturnType<typeof executePreparedShard>>) => {
+  const evaluateShardOutcome = async (outcome: {
+    shard: InternalShard; gateName: string; launched?: Awaited<ReturnType<typeof launchStageAgent<'auditor'>>>; durationMs: number;
+  }) => {
     const { shard, gateName, launched, durationMs } = outcome;
     if (!launched || !launched.ok) {
       const errMessage = launched ? launched.error : 'Audit shard cancelled';
@@ -444,7 +437,7 @@ async function runShardedUnitAuditSweepImpl(
   const evaluatedShards = await Promise.all(
     shardLaunchPromises.map(async (launchPromise, idx) => ({
       shard: shardsToRun[idx]!,
-      evaluated: await evaluateShardOutcome(await launchPromise),
+      evaluated: await launchPromise,
     })),
   );
 
@@ -464,7 +457,7 @@ async function runShardedUnitAuditSweepImpl(
         failedIndices.map((idx) => prepareShard(evaluatedShards[idx]!.shard, attempt + 1, true)),
       );
       const retryLaunchPromises = launchShards(retriedPrepared);
-      const retried = await Promise.all(retryLaunchPromises.map(async (p) => evaluateShardOutcome(await p)));
+      const retried = await Promise.all(retryLaunchPromises);
       for (let i = 0; i < failedIndices.length; i++) {
         evaluatedShards[failedIndices[i]!]!.evaluated = retried[i]!;
       }
@@ -505,3 +498,4 @@ async function runShardedUnitAuditSweepImpl(
   }
   return { gateResults, inUnitBlockingFindings: rawInUnitFindings, apiChangeRequests, shards: baseShards };
 }
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';

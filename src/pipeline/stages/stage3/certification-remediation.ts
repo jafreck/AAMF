@@ -5,11 +5,9 @@ import {
   determineUnitCertificationStatus,
   getStructuralBlockingAuditFindings,
   partitionUnitAuditRepairs,
-  recordGateResultsToLedger,
 } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import { normPath } from './shared.js';
 import {
   dispatchUnitGateApiEvolution,
@@ -42,7 +40,7 @@ export async function runAuditRemediationRound(params: {
     remainingFindings, latestAuditResults, landedFindingIds,
   } = params;
   const {
-    ctx, unit, generation, ensureLease, releaseLease, acquireOrYieldSlot,
+    ctx, unit, ensureLease, releaseLease, acquireOrYieldSlot,
     workerPool, schedulePriorities, runDeterministicGates,
   } = runtime;
 
@@ -174,7 +172,6 @@ export async function runAuditRemediationRound(params: {
           const lease = await ensureLease(candidate);
           await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
           const det = await runDeterministicGates(lease.path, candidate, lease.env, lease.cacheDir);
-          recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
           if (det.passed) {
             overlayPassed = true;
             runtime.activeTreeOid = candidate;
@@ -240,7 +237,6 @@ export async function runAuditRemediationRound(params: {
         const lease = await ensureLease(mergedTree);
         await ctx.gitRepo.materializeTreeToDir(mergedTree, lease.path);
         const mergedDet = await runDeterministicGates(lease.path, mergedTree, lease.env, lease.cacheDir);
-        recordGateResultsToLedger(ctx, generation, 'unit', unit.id, mergedDet.results);
         if (!mergedDet.passed) {
           ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} regressed combined verification; preserving candidate ${outcome.treeOid}`);
           auditWip = {
@@ -307,12 +303,6 @@ export async function finalizeUnitCertification(
       targetPath: unit.targetPath,
       status: 'blocked',
     });
-    ctx.progress.onUnitFailed(unit.id);
-    await bestEffortObservability(
-      `Stage 3 audit block progress snapshot for unit ${unit.id}`,
-      () => ctx.progress.writeSnapshot(ctx.stateDir),
-      ctx.logger,
-    );
     throw new Error(
       `Unit "${unit.id}" blocked on structural completeness audit finding(s) (cannot certify as provisional): ${details}`,
     );

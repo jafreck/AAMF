@@ -86,14 +86,14 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();
     const db = new DatabaseSync(path);
-    db.exec('PRAGMA user_version = 2');
+    db.exec('PRAGMA user_version = 4');
     db.close();
     for (const readOnly of [true, false]) {
       expect(() => new RunLedger(path, { readOnly })).toThrow(/Unsupported run ledger schema/);
     }
   });
 
-  it.each([0, 1, 2, 3])('rejects incompatible schema %i without upgrading or overwriting data', async version => {
+  it.each([0, 1, 2, 3, 4])('rejects incompatible schema %i without upgrading or overwriting data', async version => {
     const path = join(await makeTempDir('incompatible'), 'run.db');
     const db = new DatabaseSync(path);
     try {
@@ -109,7 +109,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it('settles an interrupted receipt exactly once and attributes mixed models without inflating budget or spend', async () => {
+  it('settles a reserved receipt exactly once and attributes mixed models without inflating budget or spend', async () => {
     const path = join(await makeTempDir('metering-settlement'), 'run.db');
     const draft = {
       id: 'dispatch', generation: 0, stage: 3, role: 'implementer', attempt: 1, model: 'requested',
@@ -118,7 +118,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     } as const;
     const start = '2026-01-01T00:00:00.000Z';
     const end = '2026-01-01T00:00:05.000Z';
-    const dispatch = { ...draft, startedAt: start, createdAt: start, sessionId: 'original' };
+    const dispatch = { ...draft, startedAt: start, createdAt: start };
     const launch = new RunLedger(path);
     try {
       launch.initRun({ runId: 'mixed', planHash: 'plan', activeCommit: '1'.repeat(40) });
@@ -132,11 +132,11 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     try {
       expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 0, incompleteInvocations: 1 });
       expect(ledger.listInvocations()).toMatchObject([{
-        pending: true, usageStatus: 'unavailable', status: 'failed', error: draft.error, startedAt: start, sessionId: 'original',
+        pending: true, status: 'pending', startedAt: start,
       }]);
       const failures = ledger.getFailures();
       expect(failures.failedInvocations).toEqual([]);
-      expect(failures.unsettledInvocations).toMatchObject([{ id: draft.id, status: 'unsettled', usageStatus: 'unavailable' }]);
+      expect(failures.unsettledInvocations).toMatchObject([{ id: draft.id, status: 'unsettled' }]);
       expect(failures.unsettledInvocations[0]).not.toHaveProperty('error');
 
       const usageByModel = {
@@ -154,7 +154,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(() => ledger.beginInvocation(draft)).toThrow();
       const [row] = ledger.listInvocations();
       expect(row).toMatchObject({
-        requestedModel: 'requested', model: 'small', usageByModel, startedAt: start, createdAt: end, sessionId: 'original',
+        requestedModel: 'requested', model: 'small', usageByModel, startedAt: start, createdAt: end,
       });
       expect(row).not.toHaveProperty('pending');
       expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 75, incompleteInvocations: 0 });
@@ -170,7 +170,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
       expect(ledger.getCostSummary()).toMatchObject({
         invocations: 3, inputTokens: 79, outputTokens: 15, cachedTokens: 9, cacheWriteTokens: 13, costUsd: 0.375,
-        usageCoverage: { complete: 1, partial: 1, unavailable: 1, unknown: 0 },
+        usageCoverage: { complete: 1, partial: 1, unavailable: 0, unknown: 0, pending: 1 },
         byModel: {
           small: { invocations: 1, inputTokens: 20, outputTokens: 5, cacheWriteTokens: 4, costUsd: 0.125 },
           large: { invocations: 1, inputTokens: 40, outputTokens: 10, cacheWriteTokens: 9, costUsd: 0.25 },
@@ -290,7 +290,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ).toThrow(StaleGenerationError);
 
       expect(() =>
-        ledger.recordGateResult(staleGen, {
+        recordFixtureGate(ledger, staleGen, {
           id: 'g1',
           scopeKind: 'task',
           scopeId: 't1',
@@ -486,7 +486,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         evidenceTreeOid: t1,
         evidence: 'verified by test',
       });
-      ledger.recordGateResult(0, {
+      recordFixtureGate(ledger, 0, {
         id: 'gr-1',
         scopeKind: 'task',
         scopeId: 'T1',
@@ -605,7 +605,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it('tracks run_sessions lifecycle, heartbeats, merge metrics rollup, and reconciles dead sessions + spans', async () => {
+  it('records handoffs even when clocks or process metadata cannot establish liveness', async () => {
     const dir = await makeTempDir('sessions');
     const ledger = new RunLedger(join(dir, 'run.db'));
     try {
@@ -621,12 +621,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         startedAt: '2026-01-01T00:00:00.000Z',
       });
       expect(s1.exitStatus).toBe('running');
-      expect(s1.lastHeartbeatAt).toBe('2026-01-01T00:00:00.000Z');
 
-      ledger.heartbeatSession('sess-1', {
-        now: '2026-01-01T00:00:10.000Z',
-        mergeMetrics: { mergeQueueWaitMs: 120, rebaseRetries: 1, discardedCandidates: 0 },
-      });
+      ledger.recordSessionMergeMetrics('sess-1', { mergeQueueWaitMs: 120, rebaseRetries: 1, discardedCandidates: 0 });
       ledger.endSession('sess-1', {
         status: 'completed',
         reason: 'all stages done',
@@ -634,7 +630,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         mergeMetrics: { mergeQueueWaitMs: 300, rebaseRetries: 2, discardedCandidates: 1 },
       });
 
-      // 2. Crashed session (dead PID on local host) with running and completed spans
+      // Session with both terminal and nonterminal work.
       ledger.startSession({
         sessionId: 'sess-dead',
         generation: 0,
@@ -644,10 +640,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         fromSafePoint: 'skeleton',
         startedAt: '2026-01-01T00:02:00.000Z',
       });
-      ledger.heartbeatSession('sess-dead', {
-        now: '2026-01-01T00:02:30.000Z',
-        mergeMetrics: { mergeQueueWaitMs: 50, rebaseRetries: 1, discardedCandidates: 2 },
-      });
+      ledger.recordSessionMergeMetrics('sess-dead', { mergeQueueWaitMs: 50, rebaseRetries: 1, discardedCandidates: 2 });
       const deadSpanId = ledger.startSpan({
         spanId: 'span-dead-running',
         sessionId: 'sess-dead',
@@ -670,7 +663,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
       ledger.endSpan(deadDoneSpanId, { status: 'ok', endedAt: '2026-01-01T00:02:09.000Z' });
 
-      // 3. Alive PID on local host -> must remain untouched
       ledger.startSession({
         sessionId: 'sess-alive',
         generation: 0,
@@ -688,7 +680,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         startedAt: '2026-01-01T00:03:05.000Z',
       });
 
-      // 4. Remote host running session -> must remain untouched
       ledger.startSession({
         sessionId: 'sess-remote',
         generation: 0,
@@ -698,7 +689,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         startedAt: '2026-01-01T00:04:00.000Z',
       });
 
-      // 5. Excluded session (dead PID but excluded as current session) -> untouched
       ledger.startSession({
         sessionId: 'sess-excluded',
         generation: 0,
@@ -707,13 +697,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         command: 'retry',
         startedAt: '2026-01-01T00:05:00.000Z',
       });
-
-      const reconciled = ledger.reconcileDeadSessions({
-        localHostname: 'host-a',
-        isPidAlive: (pid) => pid === 3003,
-        excludeSessionId: 'sess-excluded',
-      });
-      expect(reconciled).toBe(1);
 
       const sessions = ledger.listSessions();
       expect(sessions.map((s) => s.sessionId)).toEqual([
@@ -725,25 +708,25 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ]);
       const deadRow = sessions.find((s) => s.sessionId === 'sess-dead');
       expect(deadRow).toMatchObject({
-        exitStatus: 'crashed',
-        endedAt: '2026-01-01T00:02:30.000Z',
-        exitReason: 'Process exited unexpectedly',
+        exitStatus: 'interrupted',
+        interruptedAt: '2026-01-01T00:03:00.000Z',
         fromSafePoint: 'skeleton',
       });
-      expect(sessions.find((s) => s.sessionId === 'sess-alive')?.exitStatus).toBe('running');
-      expect(sessions.find((s) => s.sessionId === 'sess-remote')?.exitStatus).toBe('running');
+      expect(deadRow).not.toHaveProperty('endedAt');
+      expect(sessions.find((s) => s.sessionId === 'sess-alive')?.exitStatus).toBe('interrupted');
+      expect(sessions.find((s) => s.sessionId === 'sess-remote')?.exitStatus).toBe('interrupted');
       expect(sessions.find((s) => s.sessionId === 'sess-excluded')?.exitStatus).toBe('running');
 
       const deadSpan = ledger.listSpans({ sessionId: 'sess-dead' }).find((s) => s.spanId === deadSpanId);
       expect(deadSpan).toMatchObject({
         status: 'interrupted',
-        endedAt: '2026-01-01T00:02:30.000Z',
-        durationMs: 20_000,
+        interruptedAt: '2026-01-01T00:03:00.000Z',
       });
+      expect(deadSpan).not.toHaveProperty('durationMs');
       const deadDoneSpan = ledger.listSpans({ sessionId: 'sess-dead' }).find((s) => s.spanId === deadDoneSpanId);
       expect(deadDoneSpan).toMatchObject({ status: 'ok', durationMs: 4_000 });
       const aliveSpan = ledger.listSpans({ sessionId: 'sess-alive' }).find((s) => s.spanId === aliveSpanId);
-      expect(aliveSpan?.status).toBe('running');
+      expect(aliveSpan?.status).toBe('interrupted');
 
       // Cumulative merge metrics roll up across all sessions
       expect(ledger.getCumulativeMergeMetrics()).toEqual({
@@ -791,7 +774,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
 
       // Spans: start, end with meta merge, filter
       const parentId = ledger.startSpan({
-        sessionId: 'sess-a',
         generation: 0,
         stage: 3,
         kind: 'unit',
@@ -801,7 +783,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         meta: { mode: 'wide-unit' },
       });
       const childId = ledger.startSpan({
-        sessionId: 'sess-a',
         generation: 0,
         parentSpanId: parentId,
         stage: 3,
@@ -817,8 +798,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         endedAt: '2026-01-01T00:00:03.500Z',
         meta: { audited: true },
       });
-      // Ending an unknown span is a safe no-op
-      ledger.endSpan('missing-span', { status: 'failed' });
+      expect(() => ledger.endSpan('missing-span', { status: 'failed' })).toThrow(/No matching open span/);
 
       const filtered = ledger.listSpans({ generation: 0, stage: 3, unitId: 'u1', taskId: 'T1', status: 'ok' });
       expect(filtered).toHaveLength(1);
@@ -829,8 +809,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         meta: { attempt: 1, audited: true },
       });
 
-      // Gate result duration_ms and session_id
-      ledger.recordGateResult(0, {
+      // Gate duration belongs to the unit execution.
+      recordFixtureGate(ledger, 0, {
         id: 'gate-dur-1',
         scopeKind: 'unit',
         scopeId: 'u1',
@@ -839,12 +819,13 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         passed: true,
         findings: [],
         durationMs: 412,
-        sessionId: 'sess-a',
+        stage: 3,
+        spanId: parentId,
       });
       const gateRow = ledger.listGateResults({ scopeKind: 'unit', scopeId: 'u1' })[0];
-      expect(gateRow).toMatchObject({ durationMs: 412, sessionId: 'sess-a' });
+      expect(gateRow).toMatchObject({ durationMs: 412, spanId: parentId });
 
-      // Invocations: explicit startedAt and auto-computed startedAt
+      // Invocations do not backdate missing start records.
       ledger.recordInvocation({
         id: 'inv-auto',
         generation: 0,
@@ -861,7 +842,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         durationMs: 2_500,
         transportRetries: 0,
         status: 'ok',
-        sessionId: 'sess-a',
         createdAt: '2026-01-01T00:00:10.000Z',
       });
       ledger.recordInvocation({
@@ -880,17 +860,12 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         durationMs: 1_000,
         transportRetries: 0,
         status: 'ok',
-        sessionId: 'sess-a',
         startedAt: '2026-01-01T00:00:11.000Z',
         createdAt: '2026-01-01T00:00:12.000Z',
       });
       const invs = ledger.listInvocations();
-      expect(invs.find((i) => i.id === 'inv-auto')).toMatchObject({
-        sessionId: 'sess-a',
-        startedAt: '2026-01-01T00:00:07.500Z',
-      });
+      expect(invs.find((i) => i.id === 'inv-auto')).not.toHaveProperty('startedAt');
       expect(invs.find((i) => i.id === 'inv-explicit')).toMatchObject({
-        sessionId: 'sess-a',
         startedAt: '2026-01-01T00:00:11.000Z',
       });
 
@@ -914,8 +889,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: true });
       const parentSpanAfter = ledger.listSpans({ generation: 0 }).find((s) => s.spanId === parentId);
       expect(parentSpanAfter?.status).toBe('interrupted');
-      expect(parentSpanAfter?.endedAt).toBeDefined();
-      expect(parentSpanAfter?.durationMs).toBeGreaterThanOrEqual(0);
+      expect(parentSpanAfter?.interruptedAt).toBeDefined();
+      expect(parentSpanAfter).not.toHaveProperty('durationMs');
 
       // Stale generation fence on markTaskWipCompleted
       expect(() => ledger.markTaskWipCompleted(0, 'T1', 'u1', true)).toThrow(StaleGenerationError);
@@ -1014,15 +989,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         unitId: 'u1',
         startedAt: '2026-12-14T10:05:00.000Z',
       });
-      ledger.reconcileDeadSessions({ localHostname: 'h-reg', isPidAlive: () => false });
-      const invSpan = ledger.listSpans({ sessionId: 'ses-invert' }).find((s) => s.spanId === invSpanId);
-      expect(invSpan).toMatchObject({
-        status: 'interrupted',
-        startedAt: '2026-12-14T10:05:00.000Z',
-        endedAt: '2026-12-14T10:05:00.000Z',
-        durationMs: 0,
-      });
-
       // endSession safety net closes any lingering running spans for that session
       ledger.startSession({
         sessionId: 'ses-end',
@@ -1032,6 +998,9 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         command: 'run',
         startedAt: '2026-12-14T10:10:00.000Z',
       });
+      const invSpan = ledger.listSpans({ sessionId: 'ses-invert' }).find((s) => s.spanId === invSpanId);
+      expect(invSpan).toMatchObject({ status: 'interrupted', startedAt: '2026-12-14T10:05:00.000Z' });
+      expect(invSpan).not.toHaveProperty('endedAt');
       const openSpanId = ledger.startSpan({
         sessionId: 'ses-end',
         generation: 0,
@@ -1040,15 +1009,16 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         unitId: 'u1',
         startedAt: '2026-12-14T10:10:30.000Z',
       });
-      ledger.endSession('ses-end', { status: 'stopped', endedAt: '2026-12-14T10:11:00.000Z' });
+      ledger.endSession('ses-end', { status: 'completed', runStatus: 'completed', endedAt: '2026-12-14T10:11:00.000Z' });
       const closedSpan = ledger.listSpans({ sessionId: 'ses-end' }).find((s) => s.spanId === openSpanId);
       expect(closedSpan).toMatchObject({
         status: 'interrupted',
-        endedAt: '2026-12-14T10:11:00.000Z',
-        durationMs: 30_000,
+        interruptedAt: '2026-12-14T10:11:00.000Z',
       });
+      expect(closedSpan).not.toHaveProperty('durationMs');
 
       // bumpGeneration resets terminal 'completed' status to 'stopped' without manual updateRunStatus
+      ledger.startSession({ sessionId: 'ses-rewind', generation: 0, pid: process.pid, hostname: 'h-reg', command: 'retry' });
       const gen1 = ledger.bumpGeneration(c0, 'rewind from completed');
       expect(gen1).toBe(1);
       expect(ledger.getRunMeta()?.status).toBe('stopped');
@@ -1146,7 +1116,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       const t0 = '2'.repeat(40);
       ledger.initRun({ runId: 'run-lw', planHash: 'h'.repeat(64), activeCommit: c0, generation: 0 });
 
-      ledger.recordGateResult(0, {
+      recordFixtureGate(ledger, 0, {
         id: 'gate-pass',
         scopeKind: 'unit',
         scopeId: 'u1',
@@ -1156,9 +1126,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         findings: [],
         evidence: { stdout: 'x'.repeat(10_000) },
         durationMs: 250,
-        sessionId: 'sess-1',
       });
-      ledger.recordGateResult(0, {
+      recordFixtureGate(ledger, 0, {
         id: 'gate-fail',
         scopeKind: 'stage',
         scopeId: 'verified',
@@ -1171,7 +1140,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         ],
         evidence: { stderr: 'y'.repeat(10_000) },
         durationMs: 1200,
-        sessionId: 'sess-1',
       });
 
       const summaries = ledger.listGateResultSummaries();
@@ -1180,7 +1148,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         passed: true,
         findingCount: 0,
         durationMs: 250,
-        sessionId: 'sess-1',
       });
       expect(summaries.find((g) => g.id === 'gate-pass')?.firstFindingMessage).toBeUndefined();
       expect(summaries.find((g) => g.id === 'gate-fail')).toMatchObject({
@@ -1285,16 +1252,16 @@ describe('RunLock & RunLockSet', () => {
     lock.releaseSync();
     expect(lock.isAcquired()).toBe(false);
 
-    // Corrupt lock file is recovered after grace window
+    // Corrupt lock never grants takeover.
     await writeFile(lockPath, '{not valid json');
     const lock2 = new RunLock({
       lockPath,
       projectName: 'recovered-corrupt',
       runId: 'run-4',
     });
-    await lock2.acquire();
-    expect(lock2.isAcquired()).toBe(true);
-    await lock2.release();
+    await expect(lock2.acquire()).rejects.toThrow(/Cannot verify the owner/);
+    expect(await inspectRunLock(lockPath)).toEqual({ state: 'corrupt' });
+    await rm(lockPath);
 
     // RunLockSet.releaseSync() cleanly releases both locks
     const set2 = await RunLockSet.acquire({
@@ -1330,10 +1297,11 @@ describe('RunLedger schema validation on durable JSON columns', () => {
       try {
         // 1. recovery_intents.data_json
         rawDb.prepare('INSERT INTO recovery_intents (id, data_json) VALUES (?, ?)').run('active', JSON.stringify({ id: 'bad' }));
+        rawDb.exec("UPDATE run_control SET active_recovery_id = 'active' WHERE singleton = 1");
         expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
         rawDb.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run('{broken', 'active');
         expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
-        rawDb.prepare('DELETE FROM recovery_intents').run();
+        rawDb.exec('UPDATE run_control SET active_recovery_id = NULL WHERE singleton = 1; DELETE FROM recovery_intents');
 
         // 2. promotion_cuts.certs_json & state
         rawDb.prepare('INSERT INTO promotion_cuts (op_id, generation, name, certs_json, state) VALUES (?, ?, ?, ?, ?)')
@@ -1357,8 +1325,8 @@ describe('RunLedger schema validation on durable JSON columns', () => {
 
         // 4. gate_results.findings_json & evidence_json
         rawDb.prepare(
-          `INSERT INTO gate_results (id, generation, scope_kind, scope_id, gate_name, tree_oid, passed, findings_json, evidence_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO gate_results (id, generation, scope_kind, scope_id, gate_name, tree_oid, passed, findings_json, evidence_json, created_at, decision_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'assurance')`,
         ).run('gate-bad', 0, 'unit', 'u1', 'build', t0, 0, JSON.stringify([{ id: 'f1' }]), null, now);
         expect(() => ledger.listGateResults()).toThrow(LedgerValidationError);
         rawDb.prepare('UPDATE gate_results SET findings_json = ?, evidence_json = ? WHERE id = ?')
@@ -1376,8 +1344,8 @@ describe('RunLedger schema validation on durable JSON columns', () => {
 
         // 6. safe_points.unit_certs_json
         rawDb.prepare(
-          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at, active_line, current_record)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
         ).run('sp-bad', 0, 'stage', c0, t0, JSON.stringify(['invalid']), now);
         expect(() => ledger.getSafePoint('sp-bad')).toThrow(LedgerValidationError);
         rawDb.prepare('DELETE FROM safe_points').run();
@@ -1427,3 +1395,4 @@ describe('RunLedger schema validation on durable JSON columns', () => {
     }
   });
 });
+import { recordFixtureGate } from '../helpers/gate-receipts.js';

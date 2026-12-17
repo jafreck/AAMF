@@ -3,7 +3,7 @@ import { UnitRepairEngine } from '../../units/repair.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import type { EvidenceClass, GateFinding, GateResult } from '../../../spec/index.js';
-import { buildDiagnosticPack, recordGateResultsToLedger } from '../../../verification/index.js';
+import { buildDiagnosticPack } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import {
@@ -139,7 +139,6 @@ export async function resolveAuditFindingChunk(
         const rebasedDet = await runDeterministicGates(
           postEvoLease.path, candidateWithEdits, postEvoLease.env, postEvoLease.cacheDir,
         );
-        recordGateResultsToLedger(ctx, generation, 'unit', unit.id, rebasedDet.results);
         if (rebasedDet.passed) {
           ctx.logger.info(
             `Unit "${unit.id}" audit resolver${chunkLabel} preserved and rebased ${finalized.diffs.length} compiling scoped edit(s) onto evolved upstream`,
@@ -164,7 +163,6 @@ export async function resolveAuditFindingChunk(
       const recheckDet = await runDeterministicGates(
         postEvoLease.path, finalized.treeOid, postEvoLease.env, postEvoLease.cacheDir,
       );
-      recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
       if (recheckDet.passed) {
         ctx.logger.info(
           `Unit "${unit.id}" audit resolver${chunkLabel} apiChangeRequest rejected, but ${finalized.diffs.length} valid compiling scoped edit(s) passed deterministic gates — preserving edits`,
@@ -200,7 +198,6 @@ export async function resolveAuditFindingChunk(
   let recheckDet = await runDeterministicGates(
     chunkLease.path, finalized.treeOid, chunkLease.env, chunkLease.cacheDir,
   );
-  recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
 
   for (
     let repairAttempt = 1;
@@ -273,7 +270,6 @@ export async function resolveAuditFindingChunk(
     recheckDet = await runDeterministicGates(
       repairLease.path, finalized.treeOid, repairLease.env, repairLease.cacheDir,
     );
-    recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
   }
 
   if (!recheckDet.passed) {

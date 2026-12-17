@@ -192,7 +192,9 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       for (const ws of workerSpans) {
         expect(ws.status).toBe('ok');
         expect(typeof ws.meta?.['clusterId']).toBe('string');
-        expect(typeof ws.meta?.['invocationId']).toBe('string');
+        expect(ledger.listInvocations({ spanId: ws.spanId })).toEqual(
+          expect.arrayContaining([expect.objectContaining({ spanId: ws.spanId, role: 'resolver' })]),
+        );
         expect(Array.isArray(ws.meta?.['families'])).toBe(true);
         expect(ws.meta?.['itemCount']).toBe(1);
       }

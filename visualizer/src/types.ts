@@ -38,11 +38,6 @@ import type {
   TimelinePayload,
 } from '../../src/observability/projector/types.js';
 import type {
-  Stage4GateLabelRule,
-  Stage4StatusPresentation,
-  Stage4WaveOutcomePresentation,
-} from '../../src/observability/visualizer-ui/html/convergence-html.js';
-import type {
   DefaultStageMeta,
   RunStatusPresentation,
 } from '../../src/observability/visualizer-ui/html/header.js';
@@ -67,10 +62,7 @@ export type {
   ProgressSnapshot,
   RunProcessStatus,
   RunStatusPresentation,
-  Stage4GateLabelRule,
   Stage4ProgressView,
-  Stage4StatusPresentation,
-  Stage4WaveOutcomePresentation,
   StageProgressSummary,
   StateVisualStyle,
   TaskGraphLayout,
@@ -108,6 +100,7 @@ export interface SelectedEntity {
 }
 
 export interface VisualizerConfig extends VisualizerPayload {
+  readonly offlineViews?: OfflineVisualizerViews;
   readonly initialScope?: 'units' | 'tasks';
   readonly liveEndpoint?: string | null;
   readonly pollEndpoint?: string | null;
@@ -117,9 +110,6 @@ export interface VisualizerConfig extends VisualizerPayload {
   readonly unitOrder: readonly UnitVisualState[];
   readonly edgeColors: Readonly<Record<string, string>>;
   readonly runStatusMeta?: Readonly<Record<string, RunStatusPresentation>>;
-  readonly stage4StatusMeta?: Readonly<Record<string, Stage4StatusPresentation>>;
-  readonly stage4WaveOutcomeMeta?: Readonly<Record<string, Stage4WaveOutcomePresentation>>;
-  readonly stage4GateLabels?: readonly Stage4GateLabelRule[];
   readonly defaultStages: readonly DefaultStageMeta[];
 }
 
@@ -132,11 +122,13 @@ export interface InspectEntityOptions {
   readonly silent?: boolean;
   readonly tab?: InspectorTab;
   readonly invocationId?: string;
+  readonly offset?: number;
 }
 
 export interface VisualizerState {
   readonly config: VisualizerConfig;
   current: VisualizerPayload;
+  requestSnapshot?: () => void;
   primaryView: PrimaryView;
   focusedStage: number;
   graphScope: GraphScope;
@@ -206,3 +198,4 @@ export interface VisualizerState {
   pollTimer: ReturnType<typeof setInterval> | null;
   pollInFlight: boolean;
 }
+import type { OfflineVisualizerViews } from '../../src/observability/projector/types.js';

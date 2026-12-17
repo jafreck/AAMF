@@ -6,7 +6,7 @@ import { isEditableManifestPath } from '../../workspace/manifests.js';
 import { applyOfflineVerifyFlag, relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../../languages/registry.js';
 import { ensureDir } from '../../util/fs.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
-import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, type BoundGateStep } from '../gate-runner.js';
+import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, type BoundGateStep, type GateRunSummary } from '../gate-runner.js';
 import { buildDiagnosticPack } from '../diagnostic-pack.js';
 import { externalDepsGuardGate, prohibitedDepsGate, type ManifestFileContent } from '../static-gates.js';
 import { resolveUnitPackageName, expandUnitCommand } from '../../languages/unit-manifest.js';
@@ -58,6 +58,7 @@ export interface UnitCommandInput {
   readonly includeLint?: boolean;
   readonly packageName?: string;
   readonly readUnitFile?: UnitManifestReader['readUnitFile'];
+  readonly record?: (run: () => Promise<GateRunSummary>) => Promise<GateRunSummary>;
 }
 
 export interface WorkspaceGateOptions {
@@ -258,7 +259,8 @@ export async function runUnitCommandGates(input: UnitCommandInput & { readonly c
   }
   if (steps.length === 0) return { passed: true, results: [], failedResults: [], summary: '' };
   const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
-  const summary = await runner.runAll(treeOid, steps);
+  const run = () => runner.runAll(treeOid, steps);
+  const summary = await (input.record ? input.record(run) : run());
   const pack = summary.passed ? undefined : buildDiagnosticPack(summary.failedResults);
   return {
     passed: summary.passed, results: summary.results, failedResults: summary.failedResults,

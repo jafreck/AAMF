@@ -77,7 +77,7 @@ export function recordVerificationPass(
   const stagePrefix = scopeId === 'oracle' ? 'stage4' : 'stage5';
   for (const suffix of ['build', 'lint', 'test']) {
     const gateName = `${scopeId}-${suffix}`;
-    ledger.recordGateResult(generation, {
+    recordFixtureGate(ledger, generation, {
       id: `${stagePrefix}:${scopeId}:${gateName}:${randomUUID().slice(0, 8)}`,
       scopeKind: 'stage',
       scopeId,
@@ -88,7 +88,7 @@ export function recordVerificationPass(
       createdAt: opts.createdAt,
     });
   }
-  ledger.recordGateResult(generation, {
+  recordFixtureGate(ledger, generation, {
     id: `${stagePrefix}:${scopeId}:oracle-verify:${randomUUID().slice(0, 8)}`,
     scopeKind: 'stage',
     scopeId,
@@ -203,3 +203,4 @@ export function createStage4ProgressHarness(subdir: string) {
     cleanup,
   };
 }
+import { recordFixtureGate } from './gate-receipts.js';

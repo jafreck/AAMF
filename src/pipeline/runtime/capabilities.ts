@@ -20,7 +20,6 @@ import type {
 } from '../../agents/index.js';
 import type { LanguagePack } from '../../languages/types.js';
 import type { Logger } from '../../logging/logger.js';
-import type { ProgressReporter } from '../../observability/index.js';
 import type { MigrationPolicy } from '../../policy/index.js';
 import type { FrozenPlan, MigrationSpec } from '../../spec/index.js';
 import type { ObligationLedger, OracleRunner } from '../../verification/index.js';
@@ -81,7 +80,25 @@ export type StartSpanInputParams = Omit<Parameters<RunLedger['startSpan']>[0], '
   readonly generation?: number;
 };
 
+export interface ActivityContext {
+  readonly spanId: string;
+  readonly generation: number;
+  readonly stage: number;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly attemptId?: string;
+  readonly attemptTaskId?: string;
+  readonly lifecycle?: 'spine' | 'integrate';
+}
+
+export type SpanResultSetter = (result: {
+  readonly status?: Exclude<SpanStatus, 'running' | 'interrupted'>;
+  readonly meta?: Record<string, unknown>;
+}) => void;
+
 export interface SpanLifecycleContext {
+  getActivity?(): ActivityContext | undefined;
+  runInSpan?<T>(spanId: string, generation: number, stage: number, fn: () => Promise<T>): Promise<T>;
   readonly startSpan?: (input: StartSpanInputParams) => string;
   readonly endSpan?: (
     spanId: string,
@@ -90,7 +107,7 @@ export interface SpanLifecycleContext {
   ) => void;
   readonly withSpan?: <T>(
     input: StartSpanInputParams,
-    fn: (spanId: string) => Promise<T>,
+    fn: (spanId: string, setResult: SpanResultSetter) => Promise<T>,
   ) => Promise<T>;
 }
 
@@ -108,13 +125,7 @@ export interface LedgerContext {
   readonly ledger: RunLedger;
 }
 
-export interface LedgerGateContext extends LedgerContext, GenerationContext, SessionContext {
-  readonly progress: Pick<ProgressReporter, 'notify'>;
-}
-
-export interface ProgressContext extends StateDirContext {
-  readonly progress: ProgressReporter;
-}
+export interface LedgerGateContext extends LedgerContext, GenerationContext, SessionContext {}
 
 export interface AgentDispatchContext extends SpecContext, SignalContext {
   readonly launcher: AgentLauncher;
@@ -181,6 +192,7 @@ export interface UnitRepairContext
 export interface ApiEvolutionContext
   extends WorktreeExecutionContext,
     AgentDispatchContext,
+    SpanLifecycleContext,
     VerificationContext,
     LedgerContext,
     MergeQueueContext,
@@ -204,7 +216,7 @@ export interface ConvergenceVerificationContext
   extends WorktreeExecutionContext,
     OracleVerificationContext,
     LedgerContext,
-    ProgressContext,
+    StateDirContext,
     GenerationContext,
     SessionContext,
     LoggerContext,
@@ -245,7 +257,7 @@ export interface Stage5AuditContext
     PlanReadContext,
     LedgerContext,
     ObligationContext,
-    ProgressContext,
+    StateDirContext,
     GenerationContext,
     SessionContext,
     LoggerContext,

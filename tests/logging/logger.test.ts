@@ -1,12 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { join } from 'node:path';
-import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { Logger } from '../../src/logging/logger.js';
+import { Logger, type LoggerOptions } from '../../src/logging/logger.js';
+import { DIAGNOSTIC_CLOSED_SEGMENTS, readDiagnosticTail } from '../../src/logging/diagnostic-file.js';
 
 describe('Logger', () => {
   let tempDir: string;
   let logDir: string;
+  const owned = (options: LoggerOptions) => {
+    const logger = new Logger(options);
+    logger.ownRunDiagnostics(logDir, () => ({ runId: 'run', sessionId: 'owner' }));
+    return logger;
+  };
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'aamf-logger-test-'));
@@ -18,7 +24,7 @@ describe('Logger', () => {
   });
 
   it('should create migration.log on first log and flush', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
+    const logger = owned({ logDir, level: 'info', console: false });
     logger.info('hello');
     await logger.flush();
 
@@ -30,7 +36,7 @@ describe('Logger', () => {
   });
 
   it('should filter messages below configured level', async () => {
-    const logger = new Logger({ logDir, level: 'warn', console: false });
+    const logger = owned({ logDir, level: 'info', fileLevel: 'warn', console: false });
     logger.debug('d');
     logger.info('i');
     logger.warn('w');
@@ -47,7 +53,7 @@ describe('Logger', () => {
   });
 
   it('should produce log entries with correct structure', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
+    const logger = owned({ logDir, level: 'info', console: false });
     logger.info('structured');
     await logger.flush();
 
@@ -65,7 +71,7 @@ describe('Logger', () => {
   });
 
   it('should preserve structured operational data and omit absent data', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
+    const logger = owned({ logDir, level: 'info', console: false });
     logger.info('with context', { phase: 4, taskId: 'task-001', runId: 'run-1', invocationId: 'inv-2', agent: 'implementer', attempt: 3 });
     logger.info('no context');
     await logger.flush();
@@ -78,7 +84,7 @@ describe('Logger', () => {
   });
 
   it('should create a child logger that inherits config', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
+    const logger = owned({ logDir, level: 'info', console: false });
     const child = logger.child('agent-x');
     child.info('child message');
     await child.flush();
@@ -103,7 +109,7 @@ describe('Logger', () => {
   });
 
   it('should flush all pending writes', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
+    const logger = owned({ logDir, level: 'info', console: false });
     for (let i = 0; i < 5; i++) {
       logger.info(`message-${i}`);
     }
@@ -131,7 +137,7 @@ describe('Logger', () => {
   });
 
   it('should serialize parent and child writes and flush them together', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
+    const logger = owned({ logDir, level: 'info', console: false });
     const child = logger.child('child-source');
     logger.info('parent');
     child.info('child');
@@ -186,5 +192,46 @@ describe('Logger', () => {
     expect(agentLog).toBeDefined();
     // Should not contain an invocationId segment — just agent-taskId-timestamp.log
     expect(agentLog).not.toMatch(/inv-/);
+  });
+
+  it('reads exact IDs across rotation and exposes bounded search coverage', async () => {
+    const logger = new Logger({ logDir, level: 'error', console: false });
+    let taskId = 'task-10';
+    const detach = logger.ownRunDiagnostics(logDir, () => ({ runId: 'run', sessionId: 'owner', taskId }));
+    expect(() => logger.child('child').ownRunDiagnostics(logDir, () => ({}))).toThrow(/already has/);
+    const padding = 'a'.repeat(60 * 1024);
+    for (let i = 0; i < 204; i++) {
+      logger.debug(padding);
+      if (i % 6 === 0) await logger.flush();
+    }
+    taskId = 'task-1';
+    logger.debug('retained exact task');
+    taskId = 'task-10';
+    logger.debug(padding);
+    logger.debug('mention task-1 without being that task');
+    await detach();
+    logger.debug('cannot write without ownership');
+    expect((await readdir(logDir)).length).toBe(DIAGNOSTIC_CLOSED_SEGMENTS + 1);
+    const tail = await readDiagnosticTail(logDir, { taskId: 'task-1' });
+    expect(tail).toMatchObject({ state: 'available', completeWithinRetention: false });
+    expect(tail.bytesRead).toBeLessThanOrEqual(tail.byteLimit);
+    expect(tail.records.map(record => record.message)).toEqual(['retained exact task']);
+  });
+
+  it('reports diagnostic I/O and queue failures directly to stderr', async () => {
+    await writeFile(logDir, 'not a directory');
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      const logger = owned({ logDir, level: 'error', console: false });
+      for (let i = 0; i < 12; i++) logger.debug('a'.repeat(60 * 1024));
+      await logger.flush();
+      expect(stderr.mock.calls.map(call => call[0])).toEqual(expect.arrayContaining([
+        expect.stringContaining('queue byte limit'),
+        expect.stringContaining('writer disabled'),
+      ]));
+      expect(stderr.mock.calls.filter(call => String(call[0]).includes('writer disabled'))).toHaveLength(1);
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });

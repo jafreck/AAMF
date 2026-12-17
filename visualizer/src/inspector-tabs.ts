@@ -83,6 +83,16 @@ export function renderInspectorOverview(
   }
 
   const metrics: [string, string][] = [];
+  if (d.assurance === null) {
+    parts.push('<p class="muted">No recorded assurance verdict.</p>');
+  } else if (d.assurance) {
+    const { assuranceLevel, assuranceReasons, obligationClosed, treeOid, sourceRevision } = d.assurance;
+    metrics.push(['Assurance', assuranceLevel], ['Obligation closure', obligationClosed ? 'Closed' : 'Not closed'],
+      ['Assessed tree', treeOid], ['Evidence revision', String(sourceRevision)]);
+    if (assuranceReasons.length > 0) {
+      parts.push(`<ul>${assuranceReasons.map(reason => `<li>${esc(reason)}</li>`).join('')}</ul>`);
+    }
+  }
   const activeMs =
     typeof sum.activeWallMs === 'number'
       ? sum.activeWallMs
@@ -152,6 +162,14 @@ export function renderInspectorOverview(
     metrics.push(['PID', String(d.session.pid)]);
     metrics.push(['Host', d.session.hostname]);
     metrics.push(['Started', fmtTimeShort(d.session.startedAt)]);
+    if (d.session.endedAt) metrics.push(['Ended', fmtTimeShort(d.session.endedAt)]);
+    if (d.session.interruptedAt) metrics.push(['Interruption recorded', fmtTimeShort(d.session.interruptedAt)]);
+    if (d.session.previousSessionId) metrics.push(['Prior owner', d.session.previousSessionId]);
+    if (d.session.configuration) {
+      metrics.push(['Agent runtime', d.session.configuration.agentRuntime ?? 'Unavailable']);
+      metrics.push(['Configured workers', String(d.session.configuration.maxWorkers)]);
+      metrics.push(['Configured round cap', String(d.session.configuration.maxConvergenceRounds)]);
+    }
   }
   if (metrics.length > 0) {
     parts.push(
@@ -263,18 +281,7 @@ export function renderInspectorOverview(
     );
   }
 
-  if (Array.isArray(d.artifacts) && d.artifacts.length > 0) {
-    parts.push(
-      `<details class="collapsible-section" data-details-key="${esc(`${entityKey}:artifacts`)}" open><summary>Artifacts</summary><div class="collapsible-body">`
-        + d.artifacts
-          .map(
-            (a) =>
-              `<div class="breakdown-row"><span>${esc(a.name)}</span><span class="mini-badge ${a.exists ? 'mini-ok' : 'mini-neutral'}">${a.exists ? '✓ present' : 'missing'}</span></div>`,
-          )
-          .join('')
-        + '</div></details>',
-    );
-  }
+
 
   return parts.join('') || '<div class="muted">No overview details available.</div>';
 }
@@ -427,12 +434,16 @@ export function renderInspectorOutput(
     + `<input type="search" class="ctrl-input" id="insp-out-search" placeholder="Filter output…" value="${esc(state.outputSearch)}" style="flex:1;min-width:110px" />`
     + `<label class="card-meta" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="insp-follow-tail"${state.outputFollowTail ? ' checked' : ''} /> Follow</label>`
     + '</div>'
+    + (d.evidenceState === 'not-included' ? '<div class="card-meta">Raw evidence not included in this export.</div>'
+      : d.evidenceState === 'unavailable' ? '<div class="card-meta">Recorded transcript file is unavailable.</div>'
+        : d.evidenceState === 'unreadable' ? '<div class="card-meta">Recorded transcript file is unreadable.</div>'
+          : d.evidenceState === 'available' ? '<div class="card-meta">Invocation transcript file tail.</div>' : '')
     + (d.outputTruncated
       ? '<div class="card-meta">Showing latest 64 KB tail of agent output.</div>'
       : '')
     + (rawText
       ? `<pre class="output-pre" id="insp-output-pre">${esc(displayed)}</pre>`
-      : '<div class="muted">No agent stdout captured for this entity yet.</div>')
+      : d.evidenceState === 'not-included' ? '' : '<div class="muted">No transcript content in this tail.</div>')
   );
 }
 
@@ -444,12 +455,19 @@ export function renderInspectorLogs(
   const filtered = state.logsWarnErrorOnly
     ? allLogs.filter((l) => l.level === 'warn' || l.level === 'error')
     : allLogs;
+  const search = d.diagnosticSearch;
+  const evidenceNote = d.evidenceState === 'not-included' ? 'Migration logs were not included in this export.'
+    : search?.state === 'unreadable' ? 'Retained diagnostics could not be read completely.'
+      : search?.state === 'absent' ? 'No retained migration log file is available.'
+        : search ? `Searched ${search.bytesRead.toLocaleString()} of up to ${search.byteLimit.toLocaleString()} bytes across the retained segments.`
+          + (search.completeWithinRetention && !search.limited ? '' : ' Results are limited.')
+          : 'No diagnostic lookup for this entity.';
   const head =
     '<div class="output-toolbar">'
     + `<label class="card-meta" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="insp-logs-warn"${state.logsWarnErrorOnly ? ' checked' : ''} /> Warn / Error only (${allLogs.length} total)</label>`
-    + '</div>';
+    + `</div><div class="card-meta">${esc(evidenceNote)}</div>`;
   if (filtered.length === 0) {
-    return `${head}<div class="muted">No matching migration.log entries.</div>`;
+    return `${head}<div class="muted">No matching entries in the searched evidence.</div>`;
   }
   return (
     head

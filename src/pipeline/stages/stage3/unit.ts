@@ -197,8 +197,6 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
           ...(existingUnitRow?.unitVersion ? { unitVersion: existingUnitRow.unitVersion } : {}),
           ...(existingUnitRow?.unitCommit ? { unitCommit: existingUnitRow.unitCommit } : {}),
         });
-        ctx.progress.onUnitStarted(unit.id);
-        await ctx.progress.writeSnapshot(ctx.stateDir);
 
         if (!baseInitialized) {
           const rawPinned = await readUnitDependencyVersions(ctx, unit, '');

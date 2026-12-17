@@ -102,141 +102,10 @@ export function buildBreadcrumbs(
   return crumbs;
 }
 
-export function buildOfflineEntityDetail(
-  state: VisualizerState,
-  kind: InspectionEntityKind,
-  id: string,
-): EntityInspectionPayload {
-  const s = state.current.snapshot;
-  if (kind === 'unit') {
-    const node = (state.current.unitLayout.nodes ?? []).find((n) => n.unitId === id);
-    const tasks = (s.tasks ?? [])
-      .filter((t) => t.unitId === id)
-      .map((t) => ({
-        taskId: t.taskId,
-        name: t.name,
-        status: t.status,
-        ...(t.wipCompleted !== undefined ? { wipCompleted: t.wipCompleted } : {}),
-      }));
-    return {
-      kind: 'unit',
-      id,
-      title: node ? node.name : id,
-      ...(node?.targetPath !== undefined ? { subtitle: node.targetPath } : {}),
-      status: node ? node.state : 'pending',
-      summary: node
-        ? {
-            activeWallMs: node.activeWallMs,
-            computeMs: node.computeMs,
-            gateMs: node.gateMs,
-            costUsd: node.costUsd,
-            invocations: node.invocations,
-          }
-        : {},
-      tasks,
-      invocations: [],
-      attempts: [],
-      gates: [],
-      spans: [],
-      trace: [],
-      logs: [],
-      outputFormatted: '',
-      outputRaw: '',
-      outputTruncated: false,
-    };
-  }
-  if (kind === 'task') {
-    const node = (state.current.taskLayout.nodes ?? []).find((n) => n.id === id);
-    return {
-      kind: 'task',
-      id,
-      title: node ? node.displayName || node.name : id,
-      ...(node?.unitId !== undefined ? { subtitle: node.unitId } : {}),
-      status: node ? node.state : 'pending',
-      summary: node
-        ? {
-            unitId: node.unitId,
-            durationMs: node.durationMs,
-            computeMs: node.computeMs,
-            costUsd: node.costUsd,
-            attempts: node.attempts,
-            waitReason: node.waitReason,
-            lastError: node.lastError,
-          }
-        : {},
-      invocations: [],
-      attempts: [],
-      gates: [],
-      spans: [],
-      trace: [],
-      logs: [],
-      outputFormatted: '',
-      outputRaw: '',
-      outputTruncated: false,
-    };
-  }
-  if (kind === 'stage') {
-    const st = (s.stages ?? []).find((x) => String(x.stage) === String(id));
-    return {
-      kind: 'stage',
-      id: String(id),
-      title: st ? `Stage ${st.stage}: ${st.title}` : `Stage ${id}`,
-      status: st ? st.status : 'pending',
-      summary: st
-        ? {
-            activeDurationMs: st.activeDurationMs,
-            computeMs: st.computeMs,
-            gateMs: st.gateMs,
-            costUsd: st.costUsd,
-            invocations: st.invocations,
-          }
-        : {},
-      invocations: [],
-      attempts: [],
-      gates: [],
-      spans: [],
-      trace: [],
-      logs: [],
-      outputFormatted: '',
-      outputRaw: '',
-      outputTruncated: false,
-    };
-  }
-  if (kind === 'session') {
-    const ses = (s.sessions ?? []).find((x) => x.sessionId === id);
-    return {
-      kind: 'session',
-      id,
-      title: ses ? `Session #${ses.index}` : id,
-      status: ses ? ses.exitStatus : 'unknown',
-      summary: ses ? ({ ...ses } as Record<string, unknown>) : {},
-      invocations: [],
-      attempts: [],
-      gates: [],
-      spans: [],
-      trace: [],
-      logs: [],
-      outputFormatted: '',
-      outputRaw: '',
-      outputTruncated: false,
-    };
-  }
-  const sp = (s.safePoints ?? []).find((x) => x.name === id);
-  return {
-    kind,
-    id,
-    title: sp ? `Safe Point: ${sp.name}` : id,
-    status: sp ? sp.kind : '',
-    summary: sp ? ({ ...sp } as Record<string, unknown>) : {},
-    invocations: [],
-    attempts: [],
-    gates: [],
-    spans: [],
-    trace: [],
-    logs: [],
-    outputFormatted: '',
-    outputRaw: '',
-    outputTruncated: false,
+export function buildOfflineEntityDetail(state: VisualizerState, kind: InspectionEntityKind, id: string): EntityInspectionPayload {
+  return state.config.offlineViews?.inspections[JSON.stringify([kind, id])] ?? {
+    kind, id, title: `${kind} ${id}`, invocations: [], attempts: [], gates: [], spans: [], trace: [], logs: [],
+    outputRaw: '', outputFormatted: '', outputTruncated: false, evidenceState: 'not-included',
   };
 }
 
@@ -256,10 +125,10 @@ export function renderInspector(state: VisualizerState): void {
       + '<div class="card-meta">Click any stage, unit, task, invocation, or session to inspect.</div>';
     const agents = state.current.snapshot.activeAgents ?? [];
     body.innerHTML =
-      `<div class="panel-card"><div class="panel-card-head"><span>Active Now (${agents.length})</span></div>`
+      `<div class="panel-card"><div class="panel-card-head"><span>Awaiting outcomes (${agents.length})</span></div>`
       + (agents.length > 0
         ? agents.map((a) => renderActiveAgentCard(state, a)).join('')
-        : '<div class="muted">No live agent invocations running right now.</div>')
+        : '<div class="muted">No open invocation dispatches recorded.</div>')
       + '</div>'
       + '<div class="panel-card"><div class="panel-card-head"><span>Keyboard Shortcuts</span></div>'
       + '<div class="card-meta"><kbd>/</kbd> Search · <kbd>f</kbd> Focus active · <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> Graph/Timeline/History · <kbd>Esc</kbd> Back / Clear</div></div>';
@@ -301,11 +170,13 @@ export function renderInspector(state: VisualizerState): void {
     return;
   }
 
+  const moreDetails = d.nextOffset === undefined ? ''
+    : `<button type="button" class="ctrl-btn" data-inspection-offset="${d.nextOffset}">More recorded details</button>`;
   if (state.inspectorTab === 'overview') {
-    body.innerHTML = renderInspectorOverview(state, d);
+    body.innerHTML = renderInspectorOverview(state, d) + (d.kind === 'unit' ? moreDetails : '');
     restoreDetailsState(state, body);
   } else if (state.inspectorTab === 'trace') {
-    body.innerHTML = renderInspectorTrace(state, d);
+    body.innerHTML = renderInspectorTrace(state, d) + moreDetails;
     restoreDetailsState(state, body);
   } else if (state.inspectorTab === 'output') {
     body.innerHTML = renderInspectorOutput(state, d);
@@ -361,7 +232,10 @@ export async function inspectEntity(
   }
 
   if (!isOnline(state.config)) {
-    const offlineDetail = buildOfflineEntityDetail(state, kind, id);
+    const stored = state.config.offlineViews?.inspections[JSON.stringify([kind, id])];
+    const offlineDetail: EntityInspectionPayload = stored ?? {
+      ...buildOfflineEntityDetail(state, kind, id), evidenceState: 'not-included',
+    };
     const offlineJson = JSON.stringify(offlineDetail);
     if (silent && offlineJson === state.lastInspectedDetailJson) return;
     state.lastInspectedDetailJson = offlineJson;
@@ -374,6 +248,7 @@ export async function inspectEntity(
   }
 
   const qs = new URLSearchParams();
+  if (opts.offset !== undefined) qs.set('offset', String(opts.offset));
   qs.set('includePriorGenerations', state.includePriorGenerations ? 'true' : 'false');
   if (state.selectedInvocationId && kind !== 'invocation') {
     qs.set('invocation', state.selectedInvocationId);
@@ -395,12 +270,26 @@ export async function inspectEntity(
       const recoveringLedger = Boolean(state.inspectorLedgerError);
       if (silent && !recoveringLedger && nextJson === state.lastInspectedDetailJson) return;
       const nextDetail = JSON.parse(nextJson) as EntityInspectionPayload;
+      if (!isCurrentView(state, nextDetail)) {
+        state.inspectorLedgerError = 'Detail is not at the displayed revision; refreshing.';
+        renderFn(state);
+        return;
+      }
       state.inspectorLedgerError = '';
       const prevInvId =
         state.selectedInvocationId ?? state.inspectedDetail?.selectedInvocationId ?? null;
       const prevInvocations = state.inspectedDetail?.invocations;
       state.lastInspectedDetailJson = nextJson;
-      state.inspectedDetail = nextDetail;
+      const previous = opts.offset && state.inspectedDetail?.revision === nextDetail.revision ? state.inspectedDetail : null;
+      state.inspectedDetail = previous ? {
+        ...nextDetail,
+        invocations: [...previous.invocations, ...nextDetail.invocations],
+        attempts: [...previous.attempts, ...nextDetail.attempts],
+        gates: [...previous.gates, ...nextDetail.gates],
+        spans: [...previous.spans, ...nextDetail.spans],
+        obligations: kind === 'unit' ? [...(previous.obligations ?? []), ...(nextDetail.obligations ?? [])] : undefined,
+        trace: [...previous.trace, ...nextDetail.trace],
+      } : nextDetail;
       if (state.inspectedDetail.selectedInvocationId) {
         state.selectedInvocationId = state.inspectedDetail.selectedInvocationId;
       }
@@ -442,3 +331,4 @@ export async function inspectEntity(
     // Keep current detail on transient error
   }
 }
+import { isCurrentView } from './revision.js';

@@ -1,6 +1,8 @@
 import { statSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { RunLedger, UnsupportedLedgerSchemaError, type RunMetaRow } from '../workspace/run-ledger.js';
+import {
+  RunLedger, UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError, type RunMetaRow,
+} from '../workspace/run-ledger.js';
+import type { RunInvalidation } from './progress-types.js';
 
 export type LedgerAvailability =
   | { readonly state: 'absent'; readonly path: string }
@@ -17,25 +19,26 @@ export class UnreadableLedgerError extends Error {
   }
 }
 
-function isEmptyLedger(dbPath: string): boolean {
-  let db: DatabaseSync | undefined;
-  try {
-    // The ledger opener rejects empty databases as unsupported, even though writers may initialize them.
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    const version = db.prepare('PRAGMA user_version').get()?.['user_version'];
-    return version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-  } finally {
-    db?.close();
-  }
-}
-
-export function readLedgerAvailability(dbPath: string): LedgerAvailability {
-  return readRunLedger(dbPath).availability;
+export function readRunInvalidation(dbPath: string): RunInvalidation {
+  const { availability, data } = readOwnedLedger(dbPath, (_ledger, marker) => marker);
+  if (availability.state !== 'ready') return { state: availability.state };
+  if (!data) return { state: 'unreadable' };
+  return { state: 'ready', ...data };
 }
 
 export function readRunLedger<T>(
   dbPath: string,
   read?: (ledger: RunLedger, meta: RunMetaRow) => T,
+): { readonly availability: LedgerAvailability; readonly data?: T } {
+  return readOwnedLedger(dbPath, ledger => {
+    const meta = ledger.getRunMeta();
+    return meta && read?.(ledger, meta);
+  });
+}
+
+export function readOwnedLedger<T>(
+  dbPath: string,
+  read: (ledger: RunLedger, marker: NonNullable<ReturnType<RunLedger['getRevision']>>) => T,
 ): { readonly availability: LedgerAvailability; readonly data?: T } {
   let ledger: RunLedger | undefined;
   try {
@@ -52,19 +55,20 @@ export function readRunLedger<T>(
     if (info.size === 0) return { availability: { state: 'uninitialized', path: dbPath } };
 
     ledger = new RunLedger(dbPath, { readOnly: true });
-    const meta = ledger.getRunMeta();
-    if (!meta) return { availability: { state: 'uninitialized', path: dbPath } };
-    return {
-      availability: { state: 'ready', path: dbPath },
-      ...(read ? { data: read(ledger, meta) } : {}),
-    };
+    const opened = ledger;
+    return opened.readSnapshot(() => {
+      const marker = opened.getRevision();
+      if (!marker) return { availability: { state: 'uninitialized', path: dbPath } };
+      return {
+        availability: { state: 'ready', path: dbPath },
+        data: read(opened, marker),
+      };
+    });
   } catch (error) {
+    if (error instanceof UninitializedLedgerSchemaError) {
+      return { availability: { state: 'uninitialized', path: dbPath } };
+    }
     if (error instanceof UnsupportedLedgerSchemaError) {
-      try {
-        if (isEmptyLedger(dbPath)) return { availability: { state: 'uninitialized', path: dbPath } };
-      } catch (probeError) {
-        return { availability: { state: 'unreadable', path: dbPath, error: new UnreadableLedgerError(dbPath, probeError) } };
-      }
       return { availability: { state: 'unsupported', path: dbPath, error } };
     }
     return { availability: { state: 'unreadable', path: dbPath, error: new UnreadableLedgerError(dbPath, error) } };
@@ -75,11 +79,4 @@ export function readRunLedger<T>(
 
 export function throwIfLedgerFailed(ledger: LedgerAvailability): void {
   if (ledger.state === 'unreadable' || ledger.state === 'unsupported') throw ledger.error;
-}
-
-export function rethrowInspectionLedgerError(dbPath: string, error: unknown): void {
-  const availability = readLedgerAvailability(dbPath);
-  if (availability.state === 'absent' || availability.state === 'uninitialized') return;
-  throwIfLedgerFailed(availability);
-  throw new UnreadableLedgerError(dbPath, error);
 }

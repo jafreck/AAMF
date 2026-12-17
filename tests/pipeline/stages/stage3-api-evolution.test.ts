@@ -450,6 +450,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
     // Simulate transitive fast API evolution of `core` while `app` was paused (mid's unit ref stays unchanged!)
     const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-transitive' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
+    ledger.startSession({ sessionId: 'fixture-api-evolution', generation: ledger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
     try {
       const tip = await gitRepo.getTipCommit();
       const tipTree = await gitRepo.getCommitTree(tip);
@@ -537,7 +538,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
     } = await import('../../../src/pipeline/index.js');
     const { PromptAssembler, AgentLauncher } = await import('../../../src/agents/index.js');
     const { Logger } = await import('../../../src/logging/logger.js');
-    const { ProgressReporter } = await import('../../../src/observability/index.js');
     const { ObligationLedger, OracleRunner } = await import('../../../src/verification/index.js');
 
     const runScenario = async (opts: {
@@ -727,7 +727,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           languagePack: pack,
           oracleRunner: new OracleRunner(sandbox, sSpec.oracle, sSpec.verification.commandTimeoutMs),
           obligationLedger: new ObligationLedger(),
-          progress: new ProgressReporter({ projectName: 'wip-compat-demo', runId: `run-${opts.label}` }),
           logger,
           excludeMatcher,
           getGeneration: () => 0,

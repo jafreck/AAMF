@@ -154,8 +154,6 @@ export function augmentWideUnitLifecycleTasks(
     const leaves = leavesByUnit.get(unit.unitId)!;
     const spineId = `spine:${unit.unitId}`;
     const integrateId = `integrate:${unit.unitId}`;
-    const unitDone = unit.status === 'certified' || unit.status === 'provisional';
-    const anyLeafStarted = leaves.some((t) => t.status !== 'pending');
 
     const existingSpine = taskById.get(spineId);
     const spineDeps = new Set<string>(existingSpine?.dependsOn ?? []);
@@ -168,10 +166,8 @@ export function augmentWideUnitLifecycleTasks(
     }
     spineDeps.delete(spineId);
 
-    const spineStatus: TaskProgressEntry['status'] = unitDone
-      ? 'integrated'
-      : lifecycleStatuses?.[spineId] ?? existingSpine?.status
-        ?? (decisions.get(unit.unitId)?.zeroSpine || anyLeafStarted ? 'integrated' : 'pending');
+    const spineStatus: TaskProgressEntry['status'] = lifecycleStatuses?.[spineId] ?? existingSpine?.status
+      ?? (decisions.get(unit.unitId)?.zeroSpine ? 'integrated' : 'pending');
 
     result.push(
       buildLifecycleEntry({
@@ -192,9 +188,7 @@ export function augmentWideUnitLifecycleTasks(
     ]);
     integrateDeps.delete(integrateId);
 
-    const integrateStatus: TaskProgressEntry['status'] = unitDone
-      ? 'integrated'
-      : lifecycleStatuses?.[integrateId] ?? existingIntegrate?.status ?? 'pending';
+    const integrateStatus: TaskProgressEntry['status'] = lifecycleStatuses?.[integrateId] ?? existingIntegrate?.status ?? 'pending';
 
     result.push(
       buildLifecycleEntry({
@@ -291,7 +285,7 @@ export function resolveEffectiveTaskStateDetails(
       return info;
     };
 
-    if (entry.status === 'failed' || entry.status === 'integrated' || entry.status === 'running') {
+    if (entry.status !== 'pending') {
       return finish({ state: entry.status });
     }
     if (visiting.has(taskId)) return { state: 'pending' };

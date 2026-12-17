@@ -12,14 +12,13 @@
  *   8. Cross-surface state agreement (CLI, SQLite ledger, ReportGenerator, progress.json, RunStateProjector)
  */
 
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { formatRunResult } from '../../src/index.js';
 import {
   ReportGenerator,
   projectRunState,
-  type ProgressSnapshot,
 } from '../../src/observability/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import { MAX_SHARD_OBLIGATIONS_IN_PROMPT } from '../../src/pipeline/stages/stage5/audit-shards.js';
@@ -550,6 +549,7 @@ describe('8 core migration invariants', () => {
     // Seed 75 open boundary-contract obligations directly into the persisted run ledger before Stage 5
     const runLedger = new RunLedger(join(fix.stateDir, 'run.db'));
     const gen = runLedger.getRunMeta()!.generation;
+    runLedger.startSession({ sessionId: 'fixture-open-obligations', generation: runLedger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
     for (let i = 0; i < totalObs; i++) {
       runLedger.upsertObligation(gen, {
         id: `ob:contract:${String(i).padStart(3, '0')}`,
@@ -700,7 +700,7 @@ describe('8 core migration invariants', () => {
     expect(runAlphaFirst.assuranceLevel).toBe(runBetaFirst.assuranceLevel);
   });
 
-  it('Invariant 8 (Cross-surface state agreement): CLI, SQLite ledger, ReportGenerator, progress.json, and RunStateProjector agree on partial and full runs', async () => {
+  it('Invariant 8 (Cross-surface state agreement): CLI, SQLite ledger, ReportGenerator, and RunStateProjector agree on partial and full runs', async () => {
     const assertAllSurfacesAgree = async (
       fix: TwoUnitProjectFixture,
       result: Awaited<ReturnType<AamfRuntime['run']>>,
@@ -731,7 +731,6 @@ describe('8 core migration invariants', () => {
       const { report } = await generator.generate({
         projectName: fix.spec.projectName,
         ledger,
-        gitRepo,
         finalTreeOid: tipTree,
       });
       expect(report.status).toBe(expectedStatus);
@@ -745,8 +744,7 @@ describe('8 core migration invariants', () => {
       ledger.close();
 
       // 4. progress.json
-      const progressRaw = await readFile(join(fix.stateDir, 'progress.json'), 'utf-8');
-      const progressJson = JSON.parse(progressRaw) as ProgressSnapshot;
+      const progressJson = (await projectRunState(fix.stateDir))!;
       expect(progressJson.runStatus).toBe(expectedStatus);
 
       // 5. RunStateProjector

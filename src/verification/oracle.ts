@@ -458,8 +458,10 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   if (input.obligationClosure.unverified > 0) reasons.push(`${input.obligationClosure.unverified} obligation(s) remain explicitly unverified`);
 
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);
+  const isCompleteAudit = (r: GateResult): boolean =>
+    r.evidence?.['gateKind'] === 'semantic-audit' && r.evidence['auditScope'] === undefined;
   const hasPassingKind = (kind: string): boolean =>
-    finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === kind && !r.deferred);
+    finalResults.some((r) => r.passed && !r.deferred && (kind === 'semantic-audit' ? isCompleteAudit(r) : r.evidence?.['gateKind'] === kind));
   const lastPassingOracle = finalResults.findLastIndex((r) =>
     isPassingBehavioralOracle(r) && (!input.verificationProfileId || r.evidence?.['verificationProfileId'] === input.verificationProfileId),
   );
@@ -470,7 +472,7 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
 
   // The ledger is chronological. An older pass cannot clear a newer rejection.
   const lastPassingAudit = finalResults.findLastIndex((r) =>
-    r.passed && !r.deferred && r.evidence?.['gateKind'] === 'semantic-audit',
+    r.passed && !r.deferred && isCompleteAudit(r),
   );
   const failedOnFinal = finalResults.filter((r, index) => {
     if (r.passed) return false;

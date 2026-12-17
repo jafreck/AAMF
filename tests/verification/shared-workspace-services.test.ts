@@ -10,9 +10,10 @@ import { boundLine } from '../../src/verification/index.js';
 import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
 import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace/gates.js';
 import { formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../src/verification/workspace/index.js';
+import { recordGateDispositionToLedger, runRecordedGate } from '../../src/verification/workspace/ledger.js';
+import { RunLedger } from '../../src/workspace/run-ledger.js';
 import { GateRunner } from '../../src/verification/gate-runner.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
-import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence/projection.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
 import { IntegrationCursor, stageInput } from '../../src/pipeline/runtime/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
@@ -43,10 +44,6 @@ describe('shared workspace services', () => {
     ]);
     expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'final', undefined, { waiverScope: 'stage5' })[2]?.waiverScope).toBe('stage5');
     expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'neutral')[2]?.waiverScope).toBeUndefined();
-    expect(convergenceGatePredicate(4)).toContain("id LIKE 'stage4:%'");
-    expect(convergenceGatePredicate(5)).toContain("id LIKE 'stage5:%'");
-    expect(convergenceSpanKinds(4)).toContain('stage4-wave');
-    expect(convergenceSpanKinds(5)).toContain('stage5-audit-shard');
   });
 
   it('preserves the legacy Stage 4 waiver for Stage 5 without making it a generic default', async () => {
@@ -75,22 +72,50 @@ describe('shared workspace services', () => {
     expect((await legacy.runAll('tree', neutral)).passed).toBe(false);
   });
 
-  it('shares diagnostic excerpts and scoped gate ledger writes without stage dependencies', () => {
+  it('shares diagnostic excerpts and persists execution before its work or a separate policy decision', async () => {
     expect(boundLine('a\n b')).toBe('a b');
     const pack = { failedGates: [], findings: [], totalRawFindings: 0, deduplicatedCount: 0, truncatedFindings: 0, diffExcerpts: [], summary: 'failure' };
     expect(formatDiagnosticExcerpt(pack)).toBe('');
     expect(formatDiagnosticExcerpt({ ...pack, commandOutput: ' output ' })).toBe('output');
     expect(formatDiagnosticExcerpt({ ...pack, commandOutput: 'abc def' }, 4)).toBe('abc...');
-    const recordGateResult = vi.fn();
-    const result = { gateName: 'test', tier: 2 as const, treeOid: 'tree', passed: false, durationMs: 3, findings: [], deferred: true, deferralReason: 'later', evidence: { gateKind: 'test' } };
-    recordGateResultsToLedger({ ledger: { recordGateResult }, sessionId: 'session' }, 1, 'unit', 'u', [result]);
-    recordGateResultsToLedger({ ledger: { recordGateResult } }, 2, 'stage', 'verified', [result], { idPrefix: 'stage5' });
-    expect(recordGateResult).toHaveBeenNthCalledWith(1, 1, {
-      id: expect.stringMatching(/^unit:u:test:[0-9a-f]{8}$/), scopeKind: 'unit', scopeId: 'u', gateName: 'test', treeOid: 'tree', passed: false, durationMs: 3, findings: [], deferred: true, deferralReason: 'later', evidence: { gateKind: 'test' }, sessionId: 'session',
-    });
-    expect(recordGateResult).toHaveBeenNthCalledWith(2, 2, expect.objectContaining({
-      id: expect.stringMatching(/^stage5:verified:test:[0-9a-f]{8}$/), scopeKind: 'stage', scopeId: 'verified', sessionId: undefined,
-    }));
+    const ledger = new RunLedger(':memory:');
+    try {
+      ledger.initRun({ runId: 'gates', planHash: 'plan', activeCommit: 'commit' });
+      ledger.startSession({ sessionId: 'owner', generation: 0, pid: 1, hostname: 'host', command: 'run' });
+      const spanId = ledger.startSpan({ sessionId: 'owner', generation: 0, stage: 3, kind: 'unit-gate-det', unitId: 'u' });
+      const ctx = { ledger, sessionId: 'owner', getActivity: () => ({ stage: 3, spanId }) };
+      const raw = { gateName: 'test', tier: 2 as const, treeOid: 'tree', passed: false, durationMs: 3, findings: [] };
+      const run = vi.fn(async () => {
+        expect(ledger.listVerifications()).toMatchObject([{
+          status: 'started', spanId, sessionId: 'owner', treeOid: 'tree', verificationTreeOid: 'wired-tree',
+        }]);
+        expect(ledger.listGateResults()).toEqual([]);
+        return raw;
+      });
+      const result = await runRecordedGate(ctx, 0, {
+        stage: 3, kind: 'unit', id: 'u', treeOid: 'tree', verificationTreeOid: 'wired-tree',
+      }, run);
+      recordGateResultsToLedger(ctx, 0, 'unit', 'u', [result]);
+      expect(ledger.listGateResults()).toHaveLength(1);
+      expect(() => recordGateResultsToLedger(ctx, 0, 'unit', 'u', [raw])).toThrow(/Missing or mismatched execution receipt/);
+      expect(() => recordGateResultsToLedger(ctx, 0, 'unit', 'other', [result])).toThrow(/Missing or mismatched execution receipt/);
+      expect(() => recordGateResultsToLedger(ctx, 1, 'unit', 'u', [result])).toThrow(/Missing or mismatched execution receipt/);
+      recordGateResultsToLedger(ctx, 0, 'unit', 'u', [{ ...result, passed: true, deferred: true, deferralReason: 'later' }]);
+      recordGateDispositionToLedger(ctx, 0, 'unit', 'u', { ...raw, gateName: 'audit', passed: true, deferred: true },
+        'deferral', 'Risk policy did not select this audit');
+      expect(ledger.listGateResults()).toMatchObject([
+        { id: result.gateReceiptId, verificationId: result.verificationId, passed: false, spanId, durationMs: 3,
+          evidence: { verificationTreeOid: 'wired-tree' } },
+        { sourceGateId: result.gateReceiptId, decisionKind: 'deferral', deferred: true, durationMs: 0 },
+        { decisionKind: 'deferral', evidence: { decisionContext: 'Risk policy did not select this audit' }, durationMs: 0 },
+      ]);
+      expect(ledger.listVerifications()).toHaveLength(1);
+      run.mockClear();
+      await expect(runRecordedGate(ctx, 0, { stage: 3, kind: 'unit', id: 'other', treeOid: 'tree' }, run)).rejects.toThrow(/does not match unit/);
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      ledger.close();
+    }
   });
 
   it('binds explicit upstream stage inputs and scopes verification commands by task, unit and workspace', () => {

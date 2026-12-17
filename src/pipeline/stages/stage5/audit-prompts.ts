@@ -15,6 +15,7 @@ import type {
 } from '../../../spec/contracts.js';
 import type { OperatorWaiver } from '../../../spec/schema.js';
 import { formatErrorMessage } from '../../../util/error-policy.js';
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import {
   STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
   auditFindingToWaiverTarget,
@@ -98,6 +99,7 @@ export interface RunStage5DiffConfirmationResult {
   readonly resolvedEvidence?: ReadonlyMap<string, string>;
   readonly changedFiles: ReadonlySet<string>;
   readonly durationMs: number;
+  readonly gateReceiptId?: string;
   readonly errorMessage?: string;
 }
 
@@ -432,6 +434,7 @@ export async function runStage5DiffConfirmation(
       meta: { scopeLabel, round, openFindingCount: openFindings.length, confirmation: true },
     },
     async () => {
+      const execute = async (): Promise<RunStage5DiffConfirmationResult> => {
       const diffs = preRoundTree !== treeOid ? await ctx.gitRepo.diffTrees(preRoundTree, treeOid) : [];
       const changedFiles = new Set(diffs.map((d) => d.path));
       const requiredFiles = diffs
@@ -497,12 +500,10 @@ export async function runStage5DiffConfirmation(
             },
           });
 
-          ctx.progress.notify();
           launched = await launchStageAgent(ctx, {
             role: 'auditor',
             stage: 5,
             generation,
-            taskId: `stage5-confirm-${scopeLabel}-r${round}${retry > 0 ? `-retry${retry}` : ''}`,
             prompt,
             workspace: lease.path,
             attempt: round + retry,
@@ -600,6 +601,25 @@ export async function runStage5DiffConfirmation(
       } finally {
         await lease.release();
       }
+      };
+      const gateName = `${scopeLabel}-diff-confirmation`;
+      const recorded = await runRecordedGateExecution(ctx, generation, { stage: 5, kind: 'stage', id: scopeLabel, treeOid }, async () => {
+        const outcome = await execute();
+        const passed = outcome.ok && outcome.remainingOpenFindings.length === 0;
+        return { outcome, passed, results: [{
+          gateName, treeOid, tier: 3, passed, durationMs: outcome.durationMs,
+          findings: [...outcome.remainingOpenFindings, ...(outcome.errorMessage ? [{
+            id: `${gateName}:error`, severity: 'critical' as const, category: 'audit-error', message: outcome.errorMessage,
+          }] : [])],
+          evidence: {
+            gateKind: 'semantic-audit', auditScope: 'confirmation', preRoundTree,
+            checkedFiles: outcome.checkedFiles, checkedSymbols: outcome.checkedSymbols,
+            confirmedFixedIds: outcome.confirmedFixedIds, omittedVerdictIds: outcome.omittedVerdictIds,
+            rejectedInvalidIds: outcome.rejectedInvalidIds, newlyInvalidFindings: outcome.newlyInvalidFindings,
+          },
+        }] };
+      });
+      return { ...recorded.outcome, gateReceiptId: recorded.results[0]!.gateReceiptId };
     },
   );
 }

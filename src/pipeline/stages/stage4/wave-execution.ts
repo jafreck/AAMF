@@ -12,7 +12,6 @@ import { bestEffortCleanup } from '../../../util/error-policy.js';
 import type { DiagnosticPack, NormalizedDiagnosticFinding } from '../../../verification/index.js';
 import { boundLine } from '../../../verification/workspace/diagnostics.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
-import type { SpanStatus } from '../../../workspace/run-ledger.js';
 import {
   RepairPromotionCoordinator,
   buildSourceContextSection,
@@ -21,10 +20,7 @@ import {
   verifyRepairCandidate,
 } from '../../convergence/remediation.js';
 import type {
-  SignalContext,
-  SpanLifecycleContext,
   Stage4WaveContext,
-  StartSpanInputParams,
 } from '../../runtime/capabilities.js';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import {
@@ -136,41 +132,6 @@ type WaveWorkerOutcome =
       readonly costUsd: number;
     };
 
-type SpanResultSetter = (res: {
-  readonly status?: Exclude<SpanStatus, 'running'>;
-  readonly meta?: Record<string, unknown>;
-}) => void;
-
-async function runSpanWithMeta<T>(
-  ctx: SpanLifecycleContext & SignalContext,
-  input: StartSpanInputParams,
-  fn: (spanId: string, setResult: SpanResultSetter) => Promise<T>,
-): Promise<T> {
-  if (ctx.startSpan && ctx.endSpan) {
-    const spanId = ctx.startSpan(input);
-    let endStatus: Exclude<SpanStatus, 'running'> = 'ok';
-    let endMeta: Record<string, unknown> | undefined;
-    try {
-      const value = await fn(spanId, (res) => {
-        if (res.status) endStatus = res.status;
-        if (res.meta) endMeta = { ...(endMeta ?? {}), ...res.meta };
-      });
-      ctx.endSpan(spanId, endStatus, endMeta);
-      return value;
-    } catch (err) {
-      const isCancelled =
-        Boolean(ctx.signal?.aborted)
-        || (err instanceof Error && /\b(?:cancelled|canceled|aborted)\b/i.test(err.message));
-      ctx.endSpan(spanId, isCancelled ? 'cancelled' : 'failed', {
-        ...(endMeta ?? {}),
-        error: err instanceof Error ? err.message : String(err),
-      });
-      throw err;
-    }
-  }
-  return runWithSpan(ctx, input, (spanId) => fn(spanId, () => undefined));
-}
-
 export async function runStage4ParallelWave(
   input: Stage4ParallelWaveInput,
 ): Promise<Stage4ParallelWaveResult> {
@@ -186,7 +147,6 @@ export async function runStage4ParallelWave(
   ctx.logger.info(
     `Stage 4 ${roundLabel}: launching parallel convergence wave with ${totalWorkers} cluster worker(s) [${clusters.map((c) => `${c.label}(${c.items.length})`).join(', ')}]`,
   );
-  ctx.progress.notify();
 
   let mergedCommit = verifiedCommit;
   let mergedTree = verifiedTree;
@@ -213,7 +173,6 @@ export async function runStage4ParallelWave(
       label: 'Serialized 3-way merge & verification',
       meta: { round: attempt, attempt, sessionAttempt, maxAttempts, clusterCount: totalWorkers },
     });
-    ctx.progress.notify();
   };
 
   const getCheckLease = async (): Promise<WorktreeLease> => {
@@ -431,7 +390,7 @@ export async function runStage4ParallelWave(
   const settledOutcomes = await Promise.allSettled(
     clusters.map(async (cluster, idx): Promise<WaveWorkerOutcome> => {
       try {
-        const outcome = await runSpanWithMeta(
+        const outcome = await runWithSpan(
           ctx,
           {
             stage: 4,
@@ -535,7 +494,6 @@ export async function runStage4ParallelWave(
                 },
               });
 
-              ctx.progress.notify();
               const resolved = await launchStageAgent(ctx, {
                 role: 'resolver',
                 stage: 4,
@@ -551,7 +509,7 @@ export async function runStage4ParallelWave(
               const durationMs = resolved.invocation.durationMs;
               const costUsd = resolved.invocation.costUsd;
               const summary = summarizeWorkerText(resolved.output?.summary);
-              const baseMeta = { invocationId, model, durationMs, costUsd, ...(summary ? { summary } : {}) };
+              const baseMeta = summary ? { summary } : {};
 
               if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
                 setSpanResult({
@@ -633,7 +591,6 @@ export async function runStage4ParallelWave(
         drainReadyOutcomes();
         return outcome;
       } finally {
-        ctx.progress.notify();
       }
     }),
   );
@@ -680,9 +637,7 @@ export async function runStage4ParallelWave(
           ? { ownershipBlockedCount: ownershipBlockedFindings.length }
           : {};
       if (finalError) {
-        const isCancelled =
-          Boolean(ctx.signal?.aborted)
-          || (finalError instanceof Error && /\b(?:cancelled|canceled|aborted)\b/i.test(finalError.message));
+        const isCancelled = Boolean(ctx.signal?.aborted);
         ctx.endSpan(mergeSpanId, isCancelled ? 'cancelled' : 'failed', {
           promotedCount,
           skippedCount,
@@ -705,7 +660,6 @@ export async function runStage4ParallelWave(
         });
       }
     }
-    ctx.progress.notify();
   }
 
   if (finalError) throw finalError;

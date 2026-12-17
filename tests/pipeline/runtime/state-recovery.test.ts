@@ -1,4 +1,5 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { projectRunState } from '../../../src/observability/run-state-projector.js';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -151,6 +152,7 @@ describe('runtime state recovery', () => {
       planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 1, serializationRatio: 1, createdAt: new Date().toISOString(),
     }));
     let ledger = new RunLedger(join(h.state, 'run.db'));
+    ledger.startSession({ sessionId: 'fixture-recovery', generation: 0, command: 'retry', hostname: 'test', pid: process.pid });
     const tip = ledger.getRunMeta()!.activeCommit;
     const tree = await new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId: 'retry-cleanup' }).getCommitTree(tip);
     ledger.upsertObligation(0, { id: 'audit-debt:u:first', kind: 'audit-debt', subject: 'debt', unitId: 'u', status: 'open' });
@@ -165,8 +167,10 @@ describe('runtime state recovery', () => {
     expect(ledger.listObligations().find((ob) => ob.id === 'audit-debt:u:first')).toBeUndefined();
     expect(ledger.listObligations().find((ob) => ob.id === 'source:u')?.status).toBe('open');
     expect(ledger.getRecovery()?.retryObligationsCleaned).toBe(true);
+    ledger.startSession({ sessionId: 'fixture-evidence', generation: 1, command: 'retry', hostname: 'test', pid: process.pid });
     ledger.upsertObligation(1, { id: 'source:u', kind: 'source-file', subject: 'source.c', unitId: 'u', status: 'discharged', evidenceTreeOid: tree });
     ledger.upsertObligation(1, { id: 'audit-debt:u:again', kind: 'audit-debt', subject: 'debt', unitId: 'u', status: 'open' });
+    ledger.endSession('fixture-evidence', { status: 'completed' });
     ledger.close();
 
     await runtime.resume();
@@ -338,7 +342,7 @@ describe('runtime state recovery', () => {
                   role: 'implementer',
                   unitId: 'core',
                 })).unitPrefix;
-                const snap = context.progress.getSnapshot();
+                const snap = (await projectRunState(context.stateDir))!;
                 observedProgressUnits = snap.units.length;
                 observedCompletedTasks = snap.tasksCompleted;
               },
@@ -364,11 +368,7 @@ describe('runtime state recovery', () => {
       verifyLedger.close();
     }
 
-    const progressJson = JSON.parse(await readFile(join(h.state, 'progress.json'), 'utf-8')) as {
-      units: readonly unknown[];
-      tasksTotal: number;
-      tasksCompleted: number;
-    };
+    const progressJson = (await projectRunState(h.state))!;
     expect(progressJson.units).toHaveLength(1);
     expect(progressJson.tasksTotal).toBe(1);
     expect(progressJson.tasksCompleted).toBe(1);

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
@@ -16,11 +15,13 @@ import {
   type ChangedDiffInfo,
 } from '../../../verification/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
+import { recordGateDispositionToLedger, runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
 import { bestEffortObservability, formatErrorMessage } from '../../../util/error-policy.js';
 import { buildUnitStructuralGuidance } from './shared.js';
 import {
   StepBDrainStopError,
   isUnmergedLeafSelfReference,
+  writeAttemptOutput,
   type RunTaskOnBranchInput,
   type TaskAttemptState,
   type TaskSourceContext,
@@ -218,6 +219,7 @@ export async function evaluateAndRunTaskAudit(params: {
   const { candidateTreeOid, diffs, authoredDelta, manifests, unifiedDiff } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = getMigrationPolicy(ctx);
+  const recordedScope = taskVerificationScope(ctx, unit.id, task.id);
 
   const testResult = allResults.find((r) => r.gateName === `task-test:${task.id}`);
   const names = testResult?.evidence?.['passedTestNames'];
@@ -242,7 +244,7 @@ export async function evaluateAndRunTaskAudit(params: {
   });
 
   if (!risk.requiresImmediateAudit) {
-    allResults.push(withVerificationTree({
+    const deferred = withVerificationTree({
       gateName: `task-audit:${task.id}`,
       tier: 1,
       passed: true,
@@ -257,8 +259,11 @@ export async function evaluateAndRunTaskAudit(params: {
         riskScore: risk.riskScore,
         sampleHashValue: risk.sampleHashValue,
       },
-    }, verificationTreeOid));
-    recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+    }, verificationTreeOid);
+    recordGateDispositionToLedger(ctx, generation, recordedScope.kind, recordedScope.id, deferred,
+      'deferral', 'Task audit risk and sampling decision', 3);
+    recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
+    allResults.push(deferred);
     return { kind: 'accept', audited: false, taskAuditPassedCleanly: false, skipTempWiringRestore: false };
   }
 
@@ -293,72 +298,78 @@ export async function evaluateAndRunTaskAudit(params: {
       extraSections: auditExtraSections,
     },
   });
-  const auditRes = await launchStageAgent(ctx, {
-    role: 'auditor',
-    stage: 3,
-    generation,
-    prompt: auditPrompt,
-    workspace: worktreePath,
-    taskId: task.id,
-    unitId: unit.id,
-    attempt,
-  });
+  const executeAudit = async () => {
+    const auditRes = await launchStageAgent(ctx, {
+      role: 'auditor',
+      stage: 3,
+      generation,
+      prompt: auditPrompt,
+      workspace: worktreePath,
+      taskId: task.id,
+      unitId: unit.id,
+      attempt,
+    });
 
-  let rawAudit: GateResult = withVerificationTree(
-    auditRes.ok
-      ? formatAuditResult(`task-audit:${task.id}`, 1, candidateTreeOid, Date.now() - auditStart, auditRes.output)
-      : {
-          gateName: `task-audit:${task.id}`,
-          tier: 1,
-          passed: false,
-          treeOid: candidateTreeOid,
-          durationMs: Date.now() - auditStart,
-          findings: [{ id: `task-audit:${task.id}:error`, severity: 'critical', category: 'audit-error', message: auditRes.error }],
-          evidence: { gateKind: 'semantic-audit', status: 'failed' },
-        },
-    verificationTreeOid,
-  );
+    let rawAudit: GateResult = withVerificationTree(
+      auditRes.ok
+        ? formatAuditResult(`task-audit:${task.id}`, 1, candidateTreeOid, Date.now() - auditStart, auditRes.output)
+        : {
+            gateName: `task-audit:${task.id}`,
+            tier: 1,
+            passed: false,
+            treeOid: candidateTreeOid,
+            durationMs: Date.now() - auditStart,
+            findings: [{ id: `task-audit:${task.id}:error`, severity: 'critical', category: 'audit-error', message: auditRes.error }],
+            evidence: { gateKind: 'semantic-audit', status: 'failed' },
+          },
+      verificationTreeOid,
+    );
 
-  if (auditRes.ok && isTaskReaudit) {
-    const retryDiffs = state.lastAuditedTreeOid
-      ? await ctx.gitRepo.diffTrees(state.lastAuditedTreeOid, candidateTreeOid)
-      : diffs;
-    let retryPatch = '';
-    if (state.lastAuditedTreeOid) {
-      try {
-        retryPatch = await ctx.gitRepo.diffTreesPatch(state.lastAuditedTreeOid, candidateTreeOid);
-      } catch (patchErr) {
-        ctx.logger.warn(
-          `Task "${task.id}" causal re-audit diff patch failed between ${state.lastAuditedTreeOid.slice(0, 12)} and ${candidateTreeOid.slice(0, 12)}: ${formatErrorMessage(patchErr)}`,
-        );
+    if (auditRes.ok && isTaskReaudit) {
+      const retryDiffs = state.lastAuditedTreeOid
+        ? await ctx.gitRepo.diffTrees(state.lastAuditedTreeOid, candidateTreeOid)
+        : diffs;
+      let retryPatch = '';
+      if (state.lastAuditedTreeOid) {
+        try {
+          retryPatch = await ctx.gitRepo.diffTreesPatch(state.lastAuditedTreeOid, candidateTreeOid);
+        } catch (patchErr) {
+          ctx.logger.warn(
+            `Task "${task.id}" causal re-audit diff patch failed between ${state.lastAuditedTreeOid.slice(0, 12)} and ${candidateTreeOid.slice(0, 12)}: ${formatErrorMessage(patchErr)}`,
+          );
+        }
       }
+      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
+      const retryChangedFiles = new Set<string>(
+        retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
+      );
+      const frozenIds = new Set(state.frozenTaskAuditQueue!.map((f) => f.id));
+      const causal = filterCausalReauditFindings(
+        rawAudit.findings,
+        frozenIds,
+        retryChangedFiles,
+        diffInfo?.changedSymbols ?? new Set<string>(),
+        diffInfo?.changedLinesByFile,
+      );
+      const blockingRetained = causal.retainedFindings.filter(isBlockingFinding);
+      rawAudit = {
+        ...rawAudit,
+        passed: blockingRetained.length === 0,
+        findings: [...causal.retainedFindings],
+      };
     }
-    const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
-    const retryChangedFiles = new Set<string>(
-      retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
-    );
-    const frozenIds = new Set(state.frozenTaskAuditQueue!.map((f) => f.id));
-    const causal = filterCausalReauditFindings(
-      rawAudit.findings,
-      frozenIds,
-      retryChangedFiles,
-      diffInfo?.changedSymbols ?? new Set<string>(),
-      diffInfo?.changedLinesByFile,
-    );
-    const blockingRetained = causal.retainedFindings.filter(isBlockingFinding);
-    rawAudit = {
-      ...rawAudit,
-      passed: blockingRetained.length === 0,
-      findings: [...causal.retainedFindings],
-    };
-  }
 
-  const auditRunner = new GateRunner({ waivers: policy.waivers });
-  const enforcedAudit = await auditRunner.runAll(candidateTreeOid, [
-    { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', run: async () => rawAudit },
-  ]);
+    const auditRunner = new GateRunner({ waivers: policy.waivers });
+    const evaluated = await auditRunner.runAll(candidateTreeOid, [
+      { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', run: async () => rawAudit },
+    ]);
+    return { ...evaluated, auditRes };
+  };
+  const enforcedAudit = await runRecordedGateExecution(ctx, generation,
+    { ...recordedScope, treeOid: candidateTreeOid, verificationTreeOid }, executeAudit);
+  const { auditRes } = enforcedAudit;
   allResults.push(...enforcedAudit.results);
-  recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+  recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
 
   if (enforcedAudit.passed) {
     return { kind: 'accept', audited: true, taskAuditPassedCleanly: true, skipTempWiringRestore: false };
@@ -477,16 +488,18 @@ export async function evaluateAndRunTaskAudit(params: {
     () => ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid),
     ctx.logger,
   );
-  ctx.ledger.recordAttempt(generation, {
-    attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
+  const attemptId = ctx.getActivity?.()?.attemptId;
+  if (attemptId !== undefined) ctx.ledger.recordAttempt(generation, {
+    attemptId,
     taskId: asTaskId(task.id),
     baseTreeOid: asTreeOid(state.checkpointTreeOid),
     authoredTree: asTreeOid(effectiveCandidateTreeOid),
     status: 'failed',
+    diagnosticPath: await writeAttemptOutput(ctx, attemptId, pack.commandOutput),
     diagnostic: {
       reason: `${pack.summary}${apiEvoNote}`,
       summary: pack.summary,
-      ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
+      failureKind: 'task-audit',
       ownedPaths: task.ownedPaths,
       findings: pack.findings,
       ...(state.frozenTaskAuditQueue ? { frozenTaskAuditQueue: state.frozenTaskAuditQueue } : {}),

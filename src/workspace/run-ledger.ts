@@ -8,7 +8,10 @@
  * @module workspace/run-ledger
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { z } from 'zod';
+import { CompilationUnitSpecSchema, FrozenPlanSchema, type CompilationUnitSpec, type FrozenPlan } from '../spec/contracts.js';
 import type {
   ObligationRecord,
   ObligationStatus,
@@ -17,8 +20,8 @@ import type {
   Stage4PendingSerialHandoff,
   UnitCertificate,
 } from '../spec/contracts.js';
-import type { RunId } from '../spec/ids.js';
-import { LedgerValidationError } from './ledger-schemas.js';
+import { asTaskId, asTreeOid, type RunId } from '../spec/ids.js';
+import { LedgerValidationError, parseJsonWithSchema } from './ledger-schemas.js';
 import {
   clearPlanProjectionsOp,
   deleteObligationOp,
@@ -44,8 +47,11 @@ import {
   upsertUnitOp,
 } from './ledger/entities.js';
 import {
+  beginVerificationOp,
   clearStage4PendingHandoffOp,
   deleteFlowSnapshotOp,
+  endVerificationOp,
+  getGateResultRow,
   getFlowSnapshotRow,
   getLatestFlowStatusRow,
   getStageOutputsMap,
@@ -53,11 +59,14 @@ import {
   listGateResultRows,
   listGateResultSummaryRows,
   loadStage4PendingHandoffRow,
-  recordGateResultOp,
+  recordGateDispositionOp,
   saveFlowSnapshotOp,
   saveStage4PendingHandoffOp,
 } from './ledger/gates-and-flows.js';
-import { decodeInvocationMetering, type RawRow } from './ledger/mappers.js';
+import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification, type RawRow } from './ledger/mappers.js';
+import { readConvergenceRoundCount, readConvergenceRows, readConvergenceSummary, readCostRollup, readGraphActivity,
+  readHistoryCounts, readHistoryFailures, readObligationCounts, readOpenObligations, readSessionRollup, readStageRollup,
+  readTimelineUnitMetrics, readUnitBreakdown } from './ledger/view-queries.js';
 import {
   abortIntentOp,
   beginRecoveryOp,
@@ -70,14 +79,19 @@ import {
   getIntentRow,
   getPendingIntentRows,
   getRecoveryRow,
+  getVerificationSourceGenerationsOp,
+  listGenerationChangesOp,
   listPromotionCutRows,
+  listRecoveryRows,
   recordPendingIntentOp,
   replayCommittedReceiptOp,
   reservePromotionCutOp,
+  reuseVerifiedSafePointOp,
   updateRecoveryOp,
 } from './ledger/projections.js';
 import {
   RUN_LEDGER_SCHEMA_VERSION,
+  UninitializedLedgerSchemaError,
   UnsupportedLedgerSchemaError,
   openLedgerDatabase,
 } from './ledger/schema.js';
@@ -87,17 +101,17 @@ import {
   getCumulativeMergeMetricsRow,
   getFailureSummary,
   getTokenBudgetUsageRow,
-  heartbeatSessionOp,
+  recordSessionMergeMetricsOp,
   listInvocationRows,
   listSessionRows,
   listSpanRows,
-  reconcileDeadSessionsOp,
-  startSessionOp,
+  claimSessionOp,
   startSpanOp,
   writeInvocationOp,
 } from './ledger/telemetry.js';
 import {
   StaleGenerationError,
+  LedgerFactError,
   emptyUsageCoverage,
   summarizeInvocationCosts,
   type ActivitySpanRow,
@@ -111,20 +125,24 @@ import {
   type FailureSummary,
   type FlowSnapshotRow,
   type FlowStatusSummary,
+  type GenerationChange,
   type GateResultRow,
   type GateResultSummaryRow,
-  type HeartbeatSessionOptions,
   type IntentRow,
   type IntentState,
   type InvocationLedgerRow,
   type InvocationMetering,
   type ListSafePointsFilter,
   type ListSpansFilter,
+  type ListInvocationsFilter,
+  type ListAttemptsFilter,
+  type ListGateResultsFilter,
+  type LedgerPage,
   type MergeMetricsSnapshot,
   type PendingIntentInput,
   type PromotionCut,
-  type ReconcileDeadSessionsOptions,
   type RecordAttemptInput,
+  type RecordGateDispositionInput,
   type RecordGateResultInput,
   type RecordInvocationInput,
   type RecoveryIntent,
@@ -140,12 +158,14 @@ import {
   type UpsertTaskInput,
   type UpsertUnitInput,
   type UsageCoverage,
+  type VerificationExecution,
 } from './ledger/types.js';
 
 export {
   LedgerValidationError,
   RUN_LEDGER_SCHEMA_VERSION,
   StaleGenerationError,
+  UninitializedLedgerSchemaError,
   UnsupportedLedgerSchemaError,
   decodeInvocationMetering,
   emptyUsageCoverage,
@@ -166,18 +186,20 @@ export type {
   FlowStatusSummary,
   GateResultRow,
   GateResultSummaryRow,
-  HeartbeatSessionOptions,
   IntentRow,
   IntentState,
   InvocationLedgerRow,
   InvocationMetering,
   ListSafePointsFilter,
   ListSpansFilter,
+  ListInvocationsFilter,
+  ListAttemptsFilter,
+  ListGateResultsFilter,
   MergeMetricsSnapshot,
   PendingIntentInput,
   PromotionCut,
-  ReconcileDeadSessionsOptions,
   RecordAttemptInput,
+  RecordGateDispositionInput,
   RecordGateResultInput,
   RecordInvocationInput,
   RecoveryIntent,
@@ -193,14 +215,21 @@ export type {
   UpsertTaskInput,
   UpsertUnitInput,
   UsageCoverage,
+  VerificationExecution,
 };
 
 export class RunLedger {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly ownerStatement: StatementSync;
+  private readonly changeCountStatement: StatementSync;
+  private readonly advanceRevisionStatement: StatementSync;
   private readonly onWarn?: (message: string) => void;
   private closed = false;
   private txDepth = 0;
+  private sessionId?: string;
+  private rolledBackChanges = 0;
+  private writeFailure?: Error;
 
   constructor(
     dbPath: string,
@@ -212,6 +241,10 @@ export class RunLedger {
     this.dbPath = dbPath;
     this.onWarn = options?.onWarn;
     this.db = openLedgerDatabase(dbPath, options?.readOnly ?? false);
+    this.ownerStatement = this.db.prepare(`SELECT c.owner_session_id, s.exit_status
+      FROM run_control c LEFT JOIN run_sessions s ON s.session_id = c.owner_session_id WHERE c.singleton = 1`);
+    this.changeCountStatement = this.db.prepare('SELECT total_changes() AS n');
+    this.advanceRevisionStatement = this.db.prepare('UPDATE run_control SET revision = revision + 1 WHERE singleton = 1');
   }
 
   close(): void {
@@ -232,11 +265,77 @@ export class RunLedger {
     readonly status?: string;
     readonly generation?: number;
   }): RunMetaRow {
-    return this.withImmediateTx(undefined, () => initRunOp(this.db, input));
+    return this.withImmediateTx(undefined, () => {
+      const runId = this.getRunIdentity();
+      if (runId !== undefined && runId !== input.runId) {
+        throw new Error(`Ledger belongs to run ${runId}, not ${input.runId}`);
+      }
+      if (runId === undefined) {
+        this.db.prepare('UPDATE run_control SET run_id = ? WHERE singleton = 1').run(input.runId);
+      }
+      return initRunOp(this.db, input);
+    });
   }
 
   getRunMeta(): RunMetaRow | undefined {
     return readRunMetaRow(this.db);
+  }
+
+  getRunIdentity(): string | undefined {
+    const id = this.db.prepare('SELECT run_id FROM run_control WHERE singleton = 1').get()?.['run_id'];
+    return typeof id === 'string' ? id : undefined;
+  }
+
+  getRevision(): { readonly runId: string; readonly revision: number } | undefined {
+    const row = this.db.prepare('SELECT run_id, revision FROM run_control WHERE singleton = 1').get();
+    return typeof row?.['run_id'] === 'string' && typeof row['revision'] === 'number'
+      ? { runId: row['run_id'], revision: row['revision'] }
+      : undefined;
+  }
+
+  getCurrentStage(): number | undefined {
+    const stage = this.db.prepare('SELECT current_stage FROM run_control WHERE singleton = 1').get()?.['current_stage'];
+    return typeof stage === 'number' ? stage : undefined;
+  }
+
+  getOwnerSessionId(): string | undefined {
+    const owner = this.ownerStatement.get()?.['owner_session_id'];
+    return typeof owner === 'string' ? owner : undefined;
+  }
+
+  getActivePlan(): FrozenPlan | undefined {
+    const row = this.db.prepare(`SELECT p.plan_json FROM run_control c JOIN plan_bindings p
+      ON p.plan_id = c.active_plan_id WHERE c.singleton = 1`).get();
+    return typeof row?.['plan_json'] === 'string'
+      ? parseJsonWithSchema(row['plan_json'], FrozenPlanSchema, 'plan_bindings.plan_json')
+      : undefined;
+  }
+
+  recordProposedUnits(generation: number, units: readonly CompilationUnitSpec[]): void {
+    this.withImmediateTx(generation, () => {
+      this.db.prepare('UPDATE run_control SET proposal_json = ? WHERE singleton = 1')
+        .run(JSON.stringify(z.array(CompilationUnitSpecSchema).parse(units)));
+    });
+  }
+
+  getProposedUnits(): CompilationUnitSpec[] | undefined {
+    const value = this.db.prepare('SELECT proposal_json FROM run_control WHERE singleton = 1').get()?.['proposal_json'];
+    return typeof value === 'string'
+      ? parseJsonWithSchema(value, z.array(CompilationUnitSpecSchema), 'run_control.proposal_json')
+      : undefined;
+  }
+
+  readSnapshot<T>(read: () => T): T {
+    if (this.db.isTransaction) throw new Error('Ledger snapshot requires an independent read transaction');
+    this.db.exec('BEGIN');
+    try {
+      const result = read();
+      if (result instanceof Promise) throw new Error('Ledger snapshot reads must be synchronous');
+      this.db.exec('COMMIT');
+      return result;
+    } finally {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+    }
   }
 
   updateRunStatus(expectedGeneration: number, status: string): void {
@@ -271,6 +370,14 @@ export class RunLedger {
 
   getRecovery(): RecoveryIntent | undefined {
     return getRecoveryRow(this.db);
+  }
+
+  listRecoveries(page?: LedgerPage): RecoveryIntent[] {
+    return listRecoveryRows(this.db, page);
+  }
+
+  listGenerationChanges(page?: LedgerPage): GenerationChange[] {
+    return listGenerationChangesOp(this.db, page);
   }
 
   beginRecovery(input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>): RecoveryIntent {
@@ -327,8 +434,8 @@ export class RunLedger {
     this.withImmediateTx(undefined, (meta) => replayCommittedReceiptOp(this.db, meta, receipt, commitOid));
   }
 
-  bumpGeneration(newActiveCommit: string, _reason: string, options?: BumpGenerationOptions): number {
-    return this.withImmediateTx(undefined, (meta) => bumpGenerationOp(this.db, meta, newActiveCommit, options));
+  bumpGeneration(newActiveCommit: string, reason: string, options?: BumpGenerationOptions): number {
+    return this.withImmediateTx(undefined, (meta) => bumpGenerationOp(this.db, meta, newActiveCommit, options, { reason }));
   }
 
   // ─── Units, Tasks, Attempts, Safe Points, Obligations, Gates, Flows ──────
@@ -359,7 +466,7 @@ export class RunLedger {
   }
 
   recordAttempt(expectedGeneration: number, input: RecordAttemptInput): void {
-    this.withImmediateTx(expectedGeneration, () => recordAttemptOp(this.db, expectedGeneration, input));
+    this.withImmediateTx(expectedGeneration, () => recordAttemptOp(this.db, expectedGeneration, input, this.sessionId));
   }
 
   recordSafePoint(expectedGeneration: number, safePoint: SafePointRecord): void {
@@ -367,7 +474,27 @@ export class RunLedger {
   }
 
   clearPlanProjections(expectedGeneration: number): void {
-    this.withImmediateTx(expectedGeneration, () => clearPlanProjectionsOp(this.db));
+    this.withImmediateTx(expectedGeneration, () => {
+      clearPlanProjectionsOp(this.db);
+      this.db.exec('UPDATE run_control SET active_plan_id = NULL WHERE singleton = 1');
+    });
+  }
+
+  bindFrozenPlan(expectedGeneration: number, plan: FrozenPlan): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      const planId = randomUUID();
+      const verified = FrozenPlanSchema.parse(plan);
+      this.db.prepare('INSERT INTO plan_bindings (plan_id, generation, plan_json) VALUES (?, ?, ?)')
+        .run(planId, expectedGeneration, JSON.stringify(verified));
+      clearPlanProjectionsOp(this.db);
+      for (const unit of verified.units) upsertUnitOp(this.db, expectedGeneration, {
+        unitId: unit.id, packageName: unit.packageName, targetPath: unit.targetPath, status: 'pending',
+      });
+      for (const task of verified.tasks) upsertTaskOp(this.db, expectedGeneration, {
+        taskId: task.id, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn, status: 'pending',
+      });
+      this.db.prepare('UPDATE run_control SET active_plan_id = ? WHERE singleton = 1').run(planId);
+    });
   }
 
   upsertObligation(expectedGeneration: number, obligation: ObligationRecord): void {
@@ -378,16 +505,36 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => deleteObligationOp(this.db, obligationId));
   }
 
-  recordGateResult(expectedGeneration: number, input: RecordGateResultInput): void {
-    this.withImmediateTx(expectedGeneration, () => recordGateResultOp(this.db, expectedGeneration, input));
+  recordGateDisposition(expectedGeneration: number, input: RecordGateDispositionInput): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.requireExecutionSession(input.sessionId);
+      recordGateDispositionOp(this.db, expectedGeneration, input);
+    });
+  }
+
+  getGateResult(id: string): GateResultRow | undefined {
+    return getGateResultRow(this.db, id);
+  }
+
+  beginVerification(generation: number, input: Parameters<typeof beginVerificationOp>[3]): string {
+    return this.withImmediateTx(generation, () => beginVerificationOp(this.db, generation, this.sessionId, input));
+  }
+
+  endVerification(generation: number, id: string, passed: boolean, gates: readonly RecordGateResultInput[]): void {
+    this.withImmediateTx(generation, () => endVerificationOp(this.db, generation, this.sessionId, id, passed, gates));
+  }
+
+  listVerifications(generation?: number, treeOid?: string): VerificationExecution[] {
+    return this.db.prepare('SELECT * FROM verification_runs WHERE (? IS NULL OR generation = ?) AND (? IS NULL OR tree_oid = ?) ORDER BY rowid')
+      .all(generation ?? null, generation ?? null, treeOid ?? null, treeOid ?? null).map(mapVerification);
   }
 
   saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void {
-    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot));
+    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot), { projected: false });
   }
 
   deleteFlowSnapshot(expectedGeneration: number, flowId: string): void {
-    this.withImmediateTx(expectedGeneration, () => deleteFlowSnapshotOp(this.db, flowId));
+    this.withImmediateTx(expectedGeneration, () => deleteFlowSnapshotOp(this.db, flowId), { projected: false });
   }
 
   saveStage4PendingHandoff(
@@ -413,12 +560,38 @@ export class RunLedger {
     return listSafePointRows(this.db, filter);
   }
 
+  listSafePointHistory(options?: { page?: LedgerPage; newest?: boolean; activeLine?: boolean }): { readonly id: string; readonly activeLine: boolean; readonly point: SafePointRecord }[] {
+    const { page, newest, activeLine } = options ?? {};
+    return this.db.prepare(`SELECT rowid AS id, * FROM safe_points ${activeLine ? 'WHERE active_line = 1' : ''}
+      ORDER BY rowid ${newest ? 'DESC' : 'ASC'} ${page ? 'LIMIT ? OFFSET ?' : ''}`).all(...(page ? [page.limit, page.offset] : [])).map(row => ({
+      id: String(row['id']), activeLine: row['active_line'] === 1, point: mapSafePoint(row),
+    }));
+  }
+
+  getHistoricalSafePoint(id: string): SafePointRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM safe_points WHERE rowid = ?').get(id);
+    return row && mapSafePoint(row);
+  }
+
+  reuseVerifiedSafePoint(expectedGeneration: number, treeOid: string): void {
+    this.withImmediateTx(expectedGeneration, () => reuseVerifiedSafePointOp(this.db, expectedGeneration, treeOid));
+  }
+
+  getVerificationSourceGenerations(generation: number, treeOid: string): number[] {
+    return getVerificationSourceGenerationsOp(this.db, generation, treeOid);
+  }
+
+  listEffectiveGateResults(generation: number, treeOid: string): GateResultRow[] {
+    return this.getVerificationSourceGenerations(generation, treeOid).flatMap(source =>
+      this.listGateResults({ generation: source, treeOid, passed: source === generation ? undefined : true }));
+  }
+
   getSafePoint(name: string): SafePointRecord | undefined {
     return getSafePointRow(this.db, name);
   }
 
-  listUnits(): UnitRow[] {
-    return listUnitRows(this.db);
+  listUnits(page?: LedgerPage): UnitRow[] {
+    return listUnitRows(this.db, page);
   }
 
   getUnit(unitId: string): UnitRow | undefined {
@@ -433,24 +606,19 @@ export class RunLedger {
     return getTaskRow(this.db, taskId);
   }
 
-  listAttempts(taskId?: string): AttemptRow[] {
-    return listAttemptRows(this.db, taskId);
+  listAttempts(taskOrFilter?: string | ListAttemptsFilter): AttemptRow[] {
+    return listAttemptRows(this.db, typeof taskOrFilter === 'string' ? { taskId: taskOrFilter } : taskOrFilter);
   }
 
   getLatestAttempt(taskId: string, generation: number): AttemptRow | undefined {
     return getLatestAttemptRow(this.db, taskId, generation);
   }
 
-  listObligations(filter?: { readonly status?: ObligationStatus; readonly unitId?: string }): ObligationRecord[] {
+  listObligations(filter?: { readonly status?: ObligationStatus; readonly unitId?: string; readonly page?: LedgerPage }): ObligationRecord[] {
     return listObligationRows(this.db, filter);
   }
 
-  listGateResults(filter?: {
-    readonly scopeKind?: string;
-    readonly scopeId?: string;
-    readonly generation?: number;
-    readonly treeOid?: string;
-  }): GateResultRow[] {
+  listGateResults(filter?: ListGateResultsFilter): GateResultRow[] {
     return listGateResultRows(this.db, filter);
   }
 
@@ -481,48 +649,110 @@ export class RunLedger {
   // ─── Invocations, Sessions, Spans & Telemetry ────────────────────────────
 
   beginInvocation(input: RecordInvocationInput): void {
-    this.withImmediateTx(undefined, () =>
-      writeInvocationOp(this.db, { ...input, status: 'failed', usageStatus: 'unavailable' }, true));
+    this.withImmediateTx(input.generation, () => {
+      this.requireExecutionSession(input.sessionId);
+      if (this.sessionId !== undefined && (input.spanId === undefined || !this.db.prepare(
+        `SELECT 1 FROM activity_spans
+         WHERE span_id = ? AND session_id = ? AND generation = ? AND stage = ? AND status = 'running'
+           AND (task_id IS NULL OR task_id IS ?) AND (unit_id IS NULL OR unit_id IS ?)`,
+      ).get(input.spanId, this.sessionId, input.generation, input.stage, input.taskId ?? null, input.unitId ?? null))) {
+        throw new LedgerFactError(`Invocation ${input.id} requires a matching open activity span`);
+      }
+      if (input.attemptId !== undefined && !this.db.prepare(`SELECT 1 FROM attempts
+        WHERE attempt_id = ? AND session_id IS ? AND generation = ? AND task_id IS ? AND status = 'started'`)
+        .get(input.attemptId, this.sessionId ?? null, input.generation, input.taskId ?? null)) {
+        throw new LedgerFactError(`Invocation ${input.id} does not match open attempt ${input.attemptId}`);
+      }
+      writeInvocationOp(this.db, { ...input, usageStatus: undefined, usageByModel: undefined }, true);
+    });
   }
 
   recordInvocation(input: RecordInvocationInput): void {
-    this.withImmediateTx(undefined, () => writeInvocationOp(this.db, input, false));
+    this.withImmediateTx(input.generation, () => {
+      this.requireExecutionSession(input.sessionId);
+      if (this.sessionId !== undefined && !this.db.prepare(
+        "SELECT 1 FROM invocations WHERE id = ? AND status = 'pending'",
+      ).get(input.id)) {
+        throw new LedgerFactError(`No reserved invocation: ${input.id}`);
+      }
+      writeInvocationOp(this.db, input, false);
+    });
   }
 
-  listInvocations(): InvocationLedgerRow[] {
-    return listInvocationRows(this.db);
+  listInvocations(filter?: ListInvocationsFilter): InvocationLedgerRow[] {
+    return listInvocationRows(this.db, filter);
+  }
+
+  getInvocation(id: string): InvocationLedgerRow | undefined {
+    const row = this.db.prepare('SELECT * FROM invocations WHERE id = ?').get(id);
+    return row && mapInvocation(row);
   }
 
   getTokenBudgetUsage(): { totalTokens: number; incompleteInvocations: number } {
     return getTokenBudgetUsageRow(this.db);
   }
 
-  getCostSummary(): CostSummary {
-    return summarizeInvocationCosts(this.listInvocations());
+  getCostSummary(breakdowns = true): CostSummary {
+    return readCostRollup(this.db, breakdowns);
+  }
+
+  getStageRollup(generation: number) { return readStageRollup(this.db, generation); }
+  getSessionRollup(page?: LedgerPage, newest = false) { return readSessionRollup(this.db, page, newest); }
+  getGraphActivity(generation: number) { return readGraphActivity(this.db, generation); }
+  getConvergenceSummary(stage: 4 | 5, generation: number, full = false) {
+    return readConvergenceSummary(this.db, stage, generation, full);
+  }
+  getConvergenceRounds(stage: 4 | 5, page?: LedgerPage) {
+    return readConvergenceRows(this.db, stage, page);
+  }
+  countConvergenceRounds(stage: 4 | 5): number { return readConvergenceRoundCount(this.db, stage); }
+  getOpenObligationCounts() { return readOpenObligations(this.db); }
+  getHistoryCounts() { return readHistoryCounts(this.db); }
+  getObligationCounts() { return readObligationCounts(this.db); }
+  listHistoryFailures(page?: LedgerPage) { return readHistoryFailures(this.db, page); }
+  getTimelineUnitMetrics(unitId: string, generation: number) { return readTimelineUnitMetrics(this.db, unitId, generation); }
+  getUnitBreakdown(unitId: string, generation?: number) { return readUnitBreakdown(this.db, unitId, generation); }
+  countUnits() { return Number(this.db.prepare('SELECT COUNT(*) AS count FROM units').get()!['count']); }
+  getActiveLineSafePoint(name: string) {
+    const row = this.db.prepare('SELECT * FROM safe_points WHERE name = ? AND active_line = 1 ORDER BY rowid LIMIT 1').get(name);
+    return row && mapSafePoint(row);
   }
 
   getFailures(generation?: number): FailureSummary {
     return getFailureSummary(this.db, generation);
   }
 
-  startSession(input: StartSessionInput): RunSessionRow {
-    return this.withImmediateTx(undefined, () => startSessionOp(this.db, input));
+  /** Runtime calls this only while holding both run and target exclusion. */
+  startSession(input: StartSessionInput, runId = this.getRunIdentity()): RunSessionRow {
+    if (!runId) throw new Error('Run identity is required to acquire ledger ownership');
+    if (this.txDepth !== 0) throw new Error('Ledger ownership requires an outer transaction');
+    const session = this.withImmediateTx(undefined, meta => claimSessionOp(this.db, runId, meta, input), { acquiringOwnership: true });
+    this.sessionId = input.sessionId;
+    return session;
   }
 
-  heartbeatSession(sessionId: string, opts?: HeartbeatSessionOptions): void {
-    this.withImmediateTx(undefined, () => heartbeatSessionOp(this.db, sessionId, opts));
+  recordSessionMergeMetrics(sessionId: string, metrics: MergeMetricsSnapshot): void {
+    this.withImmediateTx(undefined, () => {
+      this.requireExecutionSession(sessionId);
+      recordSessionMergeMetricsOp(this.db, sessionId, metrics);
+    });
   }
 
   endSession(sessionId: string, input: EndSessionInput): void {
-    this.withImmediateTx(undefined, () => endSessionOp(this.db, sessionId, input));
-  }
-
-  reconcileDeadSessions(opts?: ReconcileDeadSessionsOptions): number {
-    return this.withImmediateTx(undefined, () => reconcileDeadSessionsOp(this.db, opts));
+    this.withImmediateTx(undefined, (meta) => {
+      this.requireExecutionSession(sessionId);
+      endSessionOp(this.db, sessionId, input);
+      if (meta && input.runStatus !== undefined) updateRunStatusOp(this.db, meta.runId, input.runStatus, input.reason);
+    });
   }
 
   listSessions(): RunSessionRow[] {
     return listSessionRows(this.db);
+  }
+
+  getSession(id: string): RunSessionRow | undefined {
+    const row = this.db.prepare('SELECT * FROM run_sessions WHERE session_id = ?').get(id);
+    return row && mapSession(row);
   }
 
   getCumulativeMergeMetrics(): MergeMetricsSnapshot {
@@ -530,11 +760,29 @@ export class RunLedger {
   }
 
   startSpan(input: StartSpanInput): string {
-    return this.withImmediateTx(undefined, () => startSpanOp(this.db, input));
+    return this.withImmediateTx(input.generation, () => {
+      this.requireExecutionSession(input.sessionId);
+      const id = startSpanOp(this.db, input);
+      if (input.kind === 'task-attempt') {
+        if (input.taskId === undefined || input.taskAttemptBaseTree === undefined || input.unitId === undefined
+          || this.getTask(input.taskId)?.unitId !== input.unitId) {
+          throw new LedgerFactError('Task attempt must reference its bound task, unit and base tree');
+        }
+        recordAttemptOp(this.db, input.generation, {
+          attemptId: id, taskId: asTaskId(input.taskId), baseTreeOid: asTreeOid(input.taskAttemptBaseTree),
+          status: 'started', createdAt: input.startedAt,
+        }, this.sessionId);
+      }
+      if (input.kind === 'stage') {
+        this.db.prepare('UPDATE run_control SET current_stage = ? WHERE singleton = 1').run(input.stage);
+      }
+      return id;
+    });
   }
 
   endSpan(spanId: string, input: EndSpanInput): void {
-    this.withImmediateTx(undefined, () => endSpanOp(this.db, spanId, input));
+    this.withImmediateTx(undefined, (meta) =>
+      endSpanOp(this.db, spanId, input, this.sessionId, meta.generation));
   }
 
   listSpans(filter?: ListSpansFilter): ActivitySpanRow[] {
@@ -543,16 +791,46 @@ export class RunLedger {
 
   // ─── Internal Transaction Guard ──────────────────────────────────────────
 
-  private withImmediateTx<T>(expectedGeneration: number | undefined, fn: (meta: RunMetaRow) => T): T {
+  private requireExecutionSession(sessionId?: string): void {
+    if (sessionId !== this.sessionId) throw new Error(`Execution does not belong to ledger owner: ${sessionId}`);
+  }
+
+  private assertOwner(): void {
+    const owner = this.ownerStatement.get();
+    if (!owner || (owner['owner_session_id'] !== null
+      && (owner['owner_session_id'] !== this.sessionId || owner['exit_status'] !== 'running'))) {
+      throw new Error(`Stale run ledger owner: ${this.sessionId ?? 'no session'}`);
+    }
+  }
+
+  private totalChanges(): number {
+    return Number(this.changeCountStatement.get()?.['n']);
+  }
+
+  private withImmediateTx<T>(
+    expectedGeneration: number | undefined,
+    fn: (meta: RunMetaRow) => T,
+    options: { readonly acquiringOwnership?: boolean; readonly projected?: boolean } = {},
+  ): T {
+    if (this.writeFailure) throw this.writeFailure;
     const isOuter = this.txDepth === 0;
     const savepoint = `aamf_sp_${this.txDepth}`;
-    if (isOuter) {
-      this.db.exec('BEGIN IMMEDIATE');
-    } else {
-      this.db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      if (isOuter) {
+        this.db.exec('BEGIN IMMEDIATE');
+        this.rolledBackChanges = 0;
+      } else {
+        this.db.exec(`SAVEPOINT ${savepoint}`);
+      }
+    } catch (error) {
+      throw this.noteWriteFailure(error);
     }
     this.txDepth += 1;
+    let before = 0;
+    const rollbackBefore = this.rolledBackChanges;
     try {
+      before = this.totalChanges();
+      if (!options.acquiringOwnership) this.assertOwner();
       const meta = readRunMetaRow(this.db);
       if (expectedGeneration !== undefined) {
         if (!meta) {
@@ -563,22 +841,38 @@ export class RunLedger {
         }
       }
       const result = fn(meta as RunMetaRow);
+      if (this.writeFailure) throw this.writeFailure;
       if (isOuter) {
+        if (options.projected !== false && this.totalChanges() - before > this.rolledBackChanges) {
+          this.advanceRevisionStatement.run();
+        }
         this.db.exec('COMMIT');
       } else {
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       }
       return result;
     } catch (err) {
-      if (isOuter) {
-        this.db.exec('ROLLBACK');
-      } else {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      const failure = this.noteWriteFailure(err);
+      if (this.db.isTransaction) {
+        if (isOuter) {
+          this.db.exec('ROLLBACK');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          this.rolledBackChanges = rollbackBefore + this.totalChanges() - before;
+        }
       }
-      throw err;
+      throw failure;
     } finally {
       this.txDepth -= 1;
     }
+  }
+
+  private noteWriteFailure(error: unknown): unknown {
+    if (this.sessionId === undefined || !(error instanceof Error)
+      || !(error instanceof LedgerFactError || error instanceof LedgerValidationError || error instanceof z.ZodError
+        || ('code' in error && String(error.code).includes('SQLITE')))) return error;
+    this.writeFailure ??= new Error(`Required run ledger write failed: ${error.message}`, { cause: error });
+    return this.writeFailure;
   }
 }

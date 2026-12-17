@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
@@ -235,7 +234,11 @@ export async function runTaskDeterministicGates(params: {
   if (taskLint) steps.push(taskLint);
 
   const runner = new GateRunner({ waivers: policy.waivers });
-  const summary = await runner.runAll(candidateTreeOid, steps.map((step) => withCandidateVerificationTree(step, verificationTreeOid)));
+  const recordedScope = {
+    ...taskVerificationScope(ctx, unit.id, task.id), treeOid: candidateTreeOid, verificationTreeOid,
+  };
+  const summary = await runRecordedGateExecution(ctx, generation, recordedScope,
+    () => runner.runAll(candidateTreeOid, steps.map((step) => withCandidateVerificationTree(step, verificationTreeOid))));
   const allResults: GateResult[] = [...summary.results];
 
   const failedTestIdx = allResults.findIndex((r) => !r.passed && r.gateName === `task-test:${task.id}`);
@@ -256,9 +259,9 @@ export async function runTaskDeterministicGates(params: {
     allResults[failedTestIdx] = probed.result;
     deferredParallelTestRaceNote = probed.deferredParallelTestRaceNote;
     if (deferredParallelTestRaceNote && taskLint && !allResults.some((r) => r.gateName === `task-lint:${task.id}`)) {
-      const lintSummary = await runner.runAll(candidateTreeOid, [
+      const lintSummary = await runRecordedGateExecution(ctx, generation, recordedScope, () => runner.runAll(candidateTreeOid, [
         withCandidateVerificationTree(taskLint, verificationTreeOid),
-      ]);
+      ]));
       allResults.push(...lintSummary.results);
     }
   }
@@ -284,10 +287,10 @@ export async function runTaskDeterministicGates(params: {
       ctx, worktreePath, unitTargetPath: unit.targetPath, treeOid: state.checkpointTreeOid,
       wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
     }))).treeOid;
-    const lintProbe = await probeUnitBaseline(ctx, lintKey, async () => withVerificationTree(
-      await scopedTaskLint(`base-lint-probe:${task.id}`, false, asTreeOid(state.checkpointTreeOid))!.run(),
-      baselineWired,
-    ));
+    const lintProbe = await probeUnitBaseline(ctx, lintKey, () => runRecordedGate(ctx, generation,
+      { ...recordedScope, treeOid: state.checkpointTreeOid, verificationTreeOid: baselineWired }, async () => withVerificationTree(
+        await scopedTaskLint(`base-lint-probe:${task.id}`, false, asTreeOid(state.checkpointTreeOid))!.run(), baselineWired,
+      )));
     await candidate.restore();
     if (tempLeafWiringApplied) {
       verificationTreeOid = (await candidate.snapshotVerificationView(applyCandidateTempWiring)).treeOid;
@@ -310,6 +313,7 @@ export async function runTaskDeterministicGates(params: {
           passed: true,
           deferred: true,
           deferralReason: 'Pre-existing sibling/spine lint debt on base tree; deferred to Unit Gate',
+          evidence: { ...allResults[lintIdx]!.evidence, baselineProbeReceiptId: lintProbe.gateReceiptId },
           findings: [],
         };
       }
@@ -351,10 +355,9 @@ export async function runTaskDeterministicGates(params: {
       ctx, worktreePath, unitTargetPath: unit.targetPath, treeOid: state.checkpointTreeOid,
       wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
     }))).treeOid;
-    const probeResult = await probeUnitBaseline(ctx, key, async () => withVerificationTree(
-      await probeGate.run(),
-      baselineWired,
-    ));
+    const probeResult = await probeUnitBaseline(ctx, key, () => runRecordedGate(ctx, generation,
+      { ...recordedScope, treeOid: state.checkpointTreeOid, verificationTreeOid: baselineWired },
+      async () => withVerificationTree(await probeGate.run(), baselineWired)));
     const probePaths = diagnosticPaths(probeResult);
     if (
       !probeResult.passed
@@ -382,9 +385,7 @@ export async function runTaskDeterministicGates(params: {
         { worktreePath, originalError: new Error(probeError), logger: ctx.logger },
       );
       ctx.logger.error(probeError);
-      recordGateResultsToLedger(ctx, generation, 'task', task.id, [...allResults, probeResult]);
-      ctx.progress.onTaskFailed(task.id, unit.id, probeError);
-      await ctx.progress.writeSnapshot(ctx.stateDir);
+      recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
       const err = new Error(probeError);
       (err as Error & { skipTempWiringRestore?: boolean }).skipTempWiringRestore = true;
       throw err;
@@ -396,7 +397,7 @@ export async function runTaskDeterministicGates(params: {
     );
   }
 
-  recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
+  recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
   const pack = buildDiagnosticPack(remainingFailedResults, { unifiedDiff });
   state.lastError = pack.summary;
   ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts} failed gates: ${pack.summary}`);
@@ -406,16 +407,18 @@ export async function runTaskDeterministicGates(params: {
     () => ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid),
     ctx.logger,
   );
-  ctx.ledger.recordAttempt(generation, {
-    attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
+  const attemptId = ctx.getActivity?.()?.attemptId;
+  if (attemptId !== undefined) ctx.ledger.recordAttempt(generation, {
+    attemptId,
     taskId: asTaskId(task.id),
     baseTreeOid: asTreeOid(state.checkpointTreeOid),
     authoredTree: candidateTreeOid,
     status: 'failed',
+    diagnosticPath: await writeAttemptOutput(ctx, attemptId, pack.commandOutput),
     diagnostic: {
       reason: pack.summary,
       summary: pack.summary,
-      ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
+      failureKind: 'deterministic-gate',
       ownedPaths: task.ownedPaths,
       findings: pack.findings,
       ...(state.frozenTaskAuditQueue ? { frozenTaskAuditQueue: state.frozenTaskAuditQueue } : {}),
@@ -431,3 +434,5 @@ export async function runTaskDeterministicGates(params: {
   };
   return { kind: 'failed', skipTempWiringRestore: false };
 }
+import { runRecordedGate, runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
+import { writeAttemptOutput } from './task-context.js';

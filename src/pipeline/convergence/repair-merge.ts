@@ -9,7 +9,6 @@ import type {
   RunPlanContext,
   SessionContext,
 } from '../runtime/capabilities.js';
-import type { ProgressReporter } from '../../observability/progress.js';
 import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
@@ -20,7 +19,7 @@ import { bestEffortCleanup, formatErrorMessage } from '../../util/error-policy.j
 import { buildDiagnosticPack } from '../../verification/index.js';
 import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
 import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
-import { recordStageGates, runVerificationInLease } from './helpers.js';
+import { runVerificationInLease } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
@@ -60,7 +59,6 @@ export async function verifyRepairCandidate(
       stage,
       warmCache: true,
       changedManifestPaths,
-      recordInLedger: false,
       promoteCacheSeed: true,
     });
     return { ...result, treeOid };
@@ -93,7 +91,6 @@ export function repairPromotionKey(opId: string): string | undefined {
 export class RepairPromotionCoordinator {
   constructor(private readonly ctx: LedgerContext & RunPlanContext & SessionContext & {
     readonly gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'promote'>;
-    readonly progress: Pick<ProgressReporter, 'notify'>;
   }) {}
 
   async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
@@ -114,9 +111,6 @@ export class RepairPromotionCoordinator {
       ...(input.recordGates ? { gateEvidence: [...input.verification.results] } : {}),
       subject: input.subject,
     });
-    if (input.recordGates && input.stage && input.scopeLabel) {
-      recordStageGates(this.ctx, input.stage, this.ctx.getGeneration(), input.scopeLabel, input.verification.results);
-    }
     return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
   }
 }
@@ -519,12 +513,10 @@ export async function mergeCandidateWithResolution(
           },
         },
         async () => {
-          ctx.progress.notify();
           return launchStageAgent(ctx, {
             role: 'resolver',
             stage,
             generation,
-            taskId: `${stageTag}-merge-resolve-${candidateId}-r${round}-a${mergeAttempt}`,
             prompt,
             workspace: checkLease!,
             readOnlyDirs: [

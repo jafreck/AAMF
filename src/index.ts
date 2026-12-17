@@ -25,10 +25,10 @@ import {
   loadSnapshotFromPlanFile,
   loadSnapshotFromStateDir,
   openVisualizerInBrowser,
-  renderMigrationVisualizerHtml,
   type MigrationVisualizerServerOptions,
   type VisualizerServerAddress,
 } from './observability/index.js';
+import { exportRecordedVisualization } from './observability/visualizer-export.js';
 import {
   AamfRuntime,
   parseStopBoundary,
@@ -224,8 +224,8 @@ export function formatAdoptResult(result: AdoptResult): string {
 const inspectFormatters: { [V in InspectView]: (result: InspectResultByView[V]) => string } = {
   overview: (ov) => [
     `Run ID: ${ov.meta?.runId ?? 'unknown'}`,
-    `Status: ${ov.meta?.status ?? 'unknown'} (generation ${ov.meta?.generation ?? 0})`,
-    `Integration tip: ${ov.integrationTip ?? 'none'}`,
+    `Status: ${ov.liveness === 'unknown' ? 'started; no terminal record; liveness unknown' : ov.meta?.status ?? 'unknown'} (generation ${ov.meta?.generation ?? 0})`,
+    `Recorded integration tip: ${ov.integrationTip ?? 'none'}`,
     `Safe points: ${ov.safePointsCount}`,
     `Units: ${ov.certifiedUnitsCount}/${ov.unitsCount} certified`,
     `Tasks: ${ov.integratedTasksCount}/${ov.tasksCount} integrated`,
@@ -493,13 +493,13 @@ export function createCli(deps: CliDependencies = {}): Command {
                   })
                 : undefined)
               ?? createWaitingSnapshot(projectName);
-          const snapshot = {
+          const snapshot = loaded.revision !== undefined ? loaded : {
             ...loaded,
             ...(spec && loaded.maxWorkers === undefined ? { maxWorkers: spec.agents.concurrency } : {}),
             ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
           };
           await ensureDir(dirname(outPath));
-          await atomicWrite(outPath, await renderMigrationVisualizerHtml(snapshot));
+          await atomicWrite(outPath, await exportRecordedVisualization(snapshot, planPath ? undefined : stateDir));
           stdout(chalk.green(`Exported migration visualization to ${outPath}`));
           return 0;
         }

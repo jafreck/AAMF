@@ -13,7 +13,6 @@ import {
 import { ArchitectOutputSchema } from '../../agents/role-schemas.js';
 import { registerUnitPrefixesForPlan } from '../../agents/unit-prefix.js';
 import { FrozenPlanSchema } from '../../spec/index.js';
-import { bestEffortObservability } from '../../util/error-policy.js';
 import { fileExists } from '../../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verification/index.js';
 import { FlowSnapshotPayloadSchema, SandboxService } from '../../workspace/index.js';
@@ -34,7 +33,6 @@ export class RecoveryValidationError extends Error {
 }
 
 export interface HydratePersistedStateOptions {
-  readonly stageOverride?: number;
   readonly flowId?: string;
   readonly completedStageLimit?: number;
 }
@@ -64,13 +62,6 @@ function validateJsonText<T>(raw: string | undefined, schema: z.ZodType<T>, arti
     );
   }
   return validateValue(parsed, schema, artifact);
-}
-
-export function hydrateCumulativeMergeMetrics(ctx: PipelineContext): void {
-  const cumulative = ctx.ledger.getCumulativeMergeMetrics();
-  if (cumulative.mergeQueueWaitMs > 0 || cumulative.rebaseRetries > 0 || cumulative.discardedCandidates > 0) {
-    ctx.progress.updateMergeMetrics(cumulative);
-  }
 }
 
 // ─── Phase 1: Read ───────────────────────────────────────────────────────────
@@ -260,24 +251,14 @@ async function reconcilePersistedRecoveryState(
 
 // ─── Phase 4: Derive Projections ─────────────────────────────────────────────
 
-async function deriveRecoveryProjections(
-  ctx: PipelineContext,
-  options?: HydratePersistedStateOptions,
-): Promise<void> {
+async function restoreRecoveredWork(ctx: PipelineContext): Promise<void> {
   if (ctx.frozenPlan) {
-    ctx.progress.setPlanSummary(ctx.frozenPlan);
     registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
       charterMd: ctx.charterMd,
       patternsMd: ctx.patternsMd,
       fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
     });
   }
-
-  ctx.progress.hydrateFromLedger(
-    ctx.ledger,
-    options?.stageOverride !== undefined ? { stage: options.stageOverride } : undefined,
-  );
-  hydrateCumulativeMergeMetrics(ctx);
 
   if (ctx.frozenPlan) {
     const generation = ctx.getGeneration();
@@ -291,17 +272,11 @@ async function deriveRecoveryProjections(
       for (const completedId of wip.state.completedTaskIds) {
         if (planTaskIds.has(completedId)) {
           ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
-          ctx.progress.onTaskCompleted(completedId, unit.id);
         }
       }
     }
   }
 
-  await bestEffortObservability(
-    'write recovery progress snapshot',
-    () => ctx.progress.writeSnapshot(ctx.stateDir),
-    ctx.logger,
-  );
 }
 
 /** Single authoritative recovery pipeline: `Read → Validate → Reconcile → Derive`. */
@@ -312,7 +287,7 @@ export async function hydratePersistedState(
   const raw = await readPersistedRecoveryInputs(ctx, options);
   const validated = validatePersistedRecoveryInputs(raw);
   await reconcilePersistedRecoveryState(ctx, validated);
-  await deriveRecoveryProjections(ctx, options);
+  await restoreRecoveredWork(ctx);
 }
 
 export function stageIndexForSafePoint(name: string): number {

@@ -24,6 +24,7 @@ import type {
 } from '../../../spec/index.js';
 import { isBlockingFinding } from '../../../verification/index.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
+import { readContainedEvidence } from '../../../logging/diagnostic-file.js';
 import { ensureDir } from '../../../util/fs.js';
 import { formatErrorMessage, requireWorkspaceRestore } from '../../../util/error-policy.js';
 import {
@@ -195,10 +196,7 @@ export async function hydratePersistedFailedAttempt(
       typeof diag?.['reason'] === 'string' && diag['reason'].length > 0
         ? diag['reason']
         : 'Resumed from persisted failed attempt';
-    const commandOutput =
-      typeof diag?.['commandOutput'] === 'string' && diag['commandOutput'].length > 0
-        ? diag['commandOutput']
-        : undefined;
+    const commandOutput = await readAttemptOutput(ctx, latestAttempt.diagnosticPath);
     const rawFindings = Array.isArray(diag?.['findings'])
       ? (diag['findings'] as GateFinding[]).filter(
           (f): f is GateFinding =>
@@ -215,7 +213,7 @@ export async function hydratePersistedFailedAttempt(
       state.frozenTaskAuditQueue = rawFrozen;
       state.lastAuditedTreeOid = hydratedTreeOid;
       state.taskAuditFailures = 1;
-    } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
+    } else if (diag?.['failureKind'] === 'task-audit' && rawFindings.length > 0) {
       const blocking = rawFindings.filter(isBlockingFinding);
       state.frozenTaskAuditQueue = blocking.length > 0 ? blocking : rawFindings;
       state.lastAuditedTreeOid = hydratedTreeOid;
@@ -247,6 +245,30 @@ export async function hydratePersistedFailedAttempt(
   }
 }
 
+export async function writeAttemptOutput(ctx: PipelineContext, attemptId: string, output?: string): Promise<string | undefined> {
+  if (!output) return undefined;
+  const locator = join('logs', 'attempts', `${attemptId}.log`);
+  try {
+    const path = join(ctx.stateDir, locator);
+    await ensureDir(dirname(path));
+    await writeFile(path, output, { flag: 'wx', mode: 0o600 });
+    return locator;
+  } catch (error) {
+    ctx.logger.warn(`Could not save evidence for attempt ${attemptId}: ${formatErrorMessage(error)}`);
+    return undefined;
+  }
+}
+
+async function readAttemptOutput(ctx: PipelineContext, locator?: string): Promise<string | undefined> {
+  if (locator === undefined) return undefined;
+  try {
+    const { buffer, truncated } = await readContainedEvidence(ctx.stateDir, locator, 64 * 1024);
+    return (truncated ? '[Showing bounded diagnostic tail]\n' : '') + buffer.toString('utf8');
+  } catch (error) {
+    ctx.logger.warn(`Recorded attempt evidence is unavailable: ${formatErrorMessage(error)}`);
+    return undefined;
+  }
+}
 export function prepareTaskSourceContext(input: RunTaskOnBranchInput): TaskSourceContext {
   const { ctx, unit, task, allowedWritePaths } = input;
   const operatorGuidance = ctx.taskGuidanceOverrides?.[task.id];

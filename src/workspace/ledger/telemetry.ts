@@ -1,3 +1,4 @@
+import { stringifyStructuredFacts } from './structured-json.js';
 /**
  * Sessions, activity spans, invocation metering, merge metrics, and failure queries.
  *
@@ -5,11 +6,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { hostname as osHostname } from 'node:os';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { JsonRecordSchema, parseJsonWithSchema } from '../ledger-schemas.js';
-import { isPidAlive } from '../run-lock.js';
-import { listAttemptRows, listTaskRows } from './entities.js';
+import { listAttemptRows, listTaskRows, updateRunStatusOp } from './entities.js';
 import { listGateResultRows } from './gates-and-flows.js';
 import {
   computeDurationMs,
@@ -26,13 +25,13 @@ import type {
   EndSessionInput,
   EndSpanInput,
   FailureSummary,
-  HeartbeatSessionOptions,
   InvocationLedgerRow,
   ListSpansFilter,
+  ListInvocationsFilter,
   MergeMetricsSnapshot,
-  ReconcileDeadSessionsOptions,
   RecordInvocationInput,
   RunSessionRow,
+  RunMetaRow,
   StartSessionInput,
   StartSpanInput,
 } from './types.js';
@@ -43,20 +42,15 @@ export function writeInvocationOp(
   pending: boolean,
 ): void {
   const createdAt = input.createdAt ?? new Date().toISOString();
-  const createdMs = Date.parse(createdAt);
-  const startedAt =
-    input.startedAt
-    ?? (!pending && Number.isFinite(createdMs)
-      ? new Date(createdMs - Math.max(0, input.durationMs)).toISOString()
-      : createdAt);
+  const dispatchedAt = input.dispatchedAt ?? (pending ? createdAt : null);
   const { changes } = db
     .prepare(
       `INSERT INTO invocations (
          id, generation, stage, role, task_id, unit_id, model, attempt,
          input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
-         transport_retries, status, error, session_id, started_at, created_at, requested_model,
-         cache_write_tokens, usage_status, usage_by_model_json, pending
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         transport_retries, status, error, session_id, dispatched_at, started_at, created_at, requested_model,
+         cache_write_tokens, usage_status, usage_by_model_json, transcript_path, span_id, attempt_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model, requested_model = COALESCE(excluded.requested_model, invocations.requested_model),
          input_tokens = excluded.input_tokens, cached_tokens = excluded.cached_tokens,
@@ -64,10 +58,15 @@ export function writeInvocationOp(
          cost_usd = excluded.cost_usd, duration_ms = excluded.duration_ms, transport_retries = excluded.transport_retries,
          usage_status = excluded.usage_status, usage_by_model_json = excluded.usage_by_model_json,
          status = excluded.status, error = excluded.error,
-         session_id = COALESCE(invocations.session_id, excluded.session_id),
-         started_at = COALESCE(invocations.started_at, invocations.created_at),
-         created_at = excluded.created_at, pending = 0
-       WHERE invocations.pending = 1 AND excluded.pending = 0 AND invocations.generation = excluded.generation`,
+         started_at = COALESCE(excluded.started_at, invocations.started_at), created_at = excluded.created_at
+       WHERE invocations.status = 'pending' AND excluded.status <> 'pending'
+         AND invocations.generation = excluded.generation
+         AND invocations.session_id IS excluded.session_id
+         AND invocations.stage = excluded.stage AND invocations.role = excluded.role
+         AND invocations.task_id IS excluded.task_id AND invocations.unit_id IS excluded.unit_id
+         AND invocations.span_id IS excluded.span_id
+         AND invocations.attempt_id IS excluded.attempt_id
+         AND invocations.attempt = excluded.attempt`,
     )
     .run(
       input.id,
@@ -82,24 +81,46 @@ export function writeInvocationOp(
       input.cachedTokens,
       input.outputTokens,
       input.costUsd,
-      input.durationMs,
+      pending ? null : input.durationMs,
       input.transportRetries,
-      input.status,
-      input.error ?? null,
+      pending ? 'pending' : input.status,
+      pending ? null : input.error ?? null,
       input.sessionId ?? null,
-      startedAt,
+      dispatchedAt,
+      input.startedAt ?? null,
       createdAt,
       input.requestedModel ?? null,
       input.cacheWriteTokens ?? null,
       input.usageStatus ?? null,
       input.usageByModel === undefined ? null : JSON.stringify(input.usageByModel),
-      pending ? 1 : 0,
+      input.transcriptPath ?? null,
+      input.spanId ?? null,
+      input.attemptId ?? null,
     );
-  if (changes === 0) throw new Error(`Duplicate or mismatched invocation receipt: ${input.id}`);
+  if (changes === 0) throw new LedgerFactError(`Duplicate or mismatched invocation receipt: ${input.id}`);
 }
 
-export function listInvocationRows(db: DatabaseSync): InvocationLedgerRow[] {
-  const rows = db.prepare('SELECT * FROM invocations ORDER BY created_at ASC').all() as RawRow[];
+export function listInvocationRows(db: DatabaseSync, filter: ListInvocationsFilter = {}): InvocationLedgerRow[] {
+  const clauses: string[] = [];
+  const params: SQLInputValue[] = [];
+  for (const [column, value] of [
+    ['id', filter.id], ['generation', filter.generation], ['stage', filter.stage], ['unit_id', filter.unitId],
+    ['task_id', filter.taskId], ['session_id', filter.sessionId], ['span_id', filter.spanId],
+  ] as const) {
+    if (value !== undefined) {
+      clauses.push(`${column} = ?`);
+      params.push(value);
+    }
+    if (filter.lifecycle) {
+      clauses.push('span_id IN (SELECT span_id FROM activity_spans WHERE kind = ? AND unit_id = ? AND task_id IS NULL)');
+      params.push(filter.lifecycle.kind, filter.lifecycle.unitId);
+    }
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const order = filter.chronological ? 'created_at DESC, id DESC' : filter.page ? 'rowid DESC' : 'rowid ASC';
+  if (filter.page) params.push(filter.page.limit, filter.page.offset);
+  const rows = db.prepare(`SELECT * FROM invocations ${where} ORDER BY ${order}
+    ${filter.page ? 'LIMIT ? OFFSET ?' : ''}`).all(...params);
   return rows.map((row) => mapInvocation(row));
 }
 
@@ -119,14 +140,38 @@ export function getTokenBudgetUsageRow(
   };
 }
 
-export function startSessionOp(db: DatabaseSync, input: StartSessionInput): RunSessionRow {
+export function claimSessionOp(db: DatabaseSync, runId: string, meta: RunMetaRow | undefined, input: StartSessionInput): RunSessionRow {
+  const control = db.prepare('SELECT run_id, owner_session_id FROM run_control WHERE singleton = 1').get();
+  const identity = optStr(control?.['run_id']);
+  if (identity !== undefined && identity !== runId) throw new Error(`Ledger belongs to run ${identity}, not ${runId}`);
+  const generation = meta?.generation ?? 0;
+  if (input.generation !== generation) throw new StaleGenerationError(input.generation, generation);
+  const row = startSessionOp(db, input, optStr(control?.['owner_session_id']));
+  db.prepare('UPDATE run_control SET run_id = ?, owner_session_id = ? WHERE singleton = 1').run(runId, input.sessionId);
+  if (meta && (input.command === 'run' || input.command === 'resume')) updateRunStatusOp(db, meta.runId, 'running');
+  return row;
+}
+
+function startSessionOp(
+  db: DatabaseSync,
+  input: StartSessionInput,
+  previousSessionId?: string,
+): RunSessionRow {
   const startedAt = input.startedAt ?? new Date().toISOString();
+  if (previousSessionId !== undefined) {
+    db.prepare(
+      `UPDATE run_sessions SET exit_status = 'interrupted', interrupted_at = ?,
+       exit_reason = 'Ownership handed off before terminal persistence'
+       WHERE session_id = ? AND exit_status = 'running'`,
+    ).run(startedAt, previousSessionId);
+    interruptExecutionOp(db, 'session_id = ?', previousSessionId, startedAt);
+  }
   db.prepare(
     `INSERT INTO run_sessions (
        session_id, generation, pid, hostname, command, from_safe_point,
-       started_at, last_heartbeat_at, ended_at, exit_status, exit_reason,
+       started_at, ended_at, exit_status, exit_reason, previous_session_id, configuration_json,
        merge_wait_ms, rebase_retries, discarded_candidates
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'running', NULL, 0, 0, 0)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?, 0, 0, 0)`,
   ).run(
     input.sessionId,
     input.generation,
@@ -135,7 +180,8 @@ export function startSessionOp(db: DatabaseSync, input: StartSessionInput): RunS
     input.command,
     input.fromSafePoint ?? null,
     startedAt,
-    startedAt,
+    previousSessionId ?? null,
+    input.configuration === undefined ? null : JSON.stringify(input.configuration),
   );
   return {
     sessionId: input.sessionId,
@@ -145,7 +191,8 @@ export function startSessionOp(db: DatabaseSync, input: StartSessionInput): RunS
     command: input.command,
     ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
     startedAt,
-    lastHeartbeatAt: startedAt,
+    ...(previousSessionId !== undefined ? { previousSessionId } : {}),
+    ...(input.configuration !== undefined ? { configuration: input.configuration } : {}),
     exitStatus: 'running',
     mergeWaitMs: 0,
     rebaseRetries: 0,
@@ -153,53 +200,34 @@ export function startSessionOp(db: DatabaseSync, input: StartSessionInput): RunS
   };
 }
 
-export function heartbeatSessionOp(
+export function recordSessionMergeMetricsOp(
   db: DatabaseSync,
   sessionId: string,
-  opts?: HeartbeatSessionOptions,
+  metrics: MergeMetricsSnapshot,
 ): void {
-  const now = opts?.now ?? new Date().toISOString();
-  if (opts?.mergeMetrics) {
-    db.prepare(
-      `UPDATE run_sessions
-       SET last_heartbeat_at = ?,
-           merge_wait_ms = ?,
-           rebase_retries = ?,
-           discarded_candidates = ?
-       WHERE session_id = ? AND exit_status = 'running'`,
-    ).run(
-      now,
-      Math.max(0, Math.round(opts.mergeMetrics.mergeQueueWaitMs)),
-      Math.max(0, Math.round(opts.mergeMetrics.rebaseRetries)),
-      Math.max(0, Math.round(opts.mergeMetrics.discardedCandidates)),
-      sessionId,
-    );
-  } else {
-    db.prepare(
-      `UPDATE run_sessions
-       SET last_heartbeat_at = ?
-       WHERE session_id = ? AND exit_status = 'running'`,
-    ).run(now, sessionId);
-  }
+  db.prepare(`UPDATE run_sessions SET merge_wait_ms = ?, rebase_retries = ?, discarded_candidates = ?
+    WHERE session_id = ? AND exit_status = 'running'`)
+    .run(Math.round(metrics.mergeQueueWaitMs), metrics.rebaseRetries, metrics.discardedCandidates, sessionId);
 }
 
-export function interruptSpansOp(
+export function interruptExecutionOp(
   db: DatabaseSync,
   filter: 'session_id = ?' | 'generation < ?',
   value: string | number,
-  endedAt: string,
+  recordedAt: string,
 ): void {
-  const spans = db
-    .prepare(`SELECT span_id, started_at FROM activity_spans WHERE status = 'running' AND ${filter}`)
-    .all(value);
-  const interrupt = db.prepare(
-    `UPDATE activity_spans SET status = 'interrupted', ended_at = ?, duration_ms = ? WHERE span_id = ?`,
-  );
-  for (const span of spans) {
-    const start = str(span['started_at']);
-    const end = endedAt >= start ? endedAt : start;
-    interrupt.run(end, computeDurationMs(start, end), str(span['span_id']));
-  }
+  db.prepare(
+    `UPDATE activity_spans SET status = 'interrupted', interrupted_at = ? WHERE status = 'running' AND ${filter}`,
+  ).run(recordedAt, value);
+  db.prepare(
+    `UPDATE invocations SET status = 'interrupted', interrupted_at = ?, usage_status = 'unavailable' WHERE status = 'pending' AND ${filter}`,
+  ).run(recordedAt, value);
+  db.prepare(
+    `UPDATE verification_runs SET status = 'interrupted', interrupted_at = ? WHERE status = 'started' AND ${filter}`,
+  ).run(recordedAt, value);
+  db.prepare(
+    `UPDATE attempts SET status = 'interrupted', interrupted_at = ? WHERE status = 'started' AND ${filter}`,
+  ).run(recordedAt, value);
 }
 
 export function endSessionOp(db: DatabaseSync, sessionId: string, input: EndSessionInput): void {
@@ -210,7 +238,6 @@ export function endSessionOp(db: DatabaseSync, sessionId: string, input: EndSess
        SET exit_status = ?,
            exit_reason = ?,
            ended_at = ?,
-           last_heartbeat_at = ?,
            merge_wait_ms = ?,
            rebase_retries = ?,
            discarded_candidates = ?
@@ -218,7 +245,6 @@ export function endSessionOp(db: DatabaseSync, sessionId: string, input: EndSess
     ).run(
       input.status,
       input.reason ?? null,
-      endedAt,
       endedAt,
       Math.max(0, Math.round(input.mergeMetrics.mergeQueueWaitMs)),
       Math.max(0, Math.round(input.mergeMetrics.rebaseRetries)),
@@ -230,63 +256,18 @@ export function endSessionOp(db: DatabaseSync, sessionId: string, input: EndSess
       `UPDATE run_sessions
        SET exit_status = ?,
            exit_reason = ?,
-           ended_at = ?,
-           last_heartbeat_at = ?
+           ended_at = ?
        WHERE session_id = ?`,
-    ).run(input.status, input.reason ?? null, endedAt, endedAt, sessionId);
+    ).run(input.status, input.reason ?? null, endedAt, sessionId);
   }
-  interruptSpansOp(db, 'session_id = ?', sessionId, endedAt);
-}
-
-export function reconcileDeadSessionsOp(
-  db: DatabaseSync,
-  opts?: ReconcileDeadSessionsOptions,
-): number {
-  const localHost = opts?.localHostname ?? osHostname();
-  const checkPidAlive = opts?.isPidAlive ?? isPidAlive;
-  const runningRows = db
-    .prepare(
-      `SELECT session_id, pid, hostname, last_heartbeat_at
-       FROM run_sessions
-       WHERE exit_status = 'running'`,
-    )
-    .all() as RawRow[];
-
-  const updateSessionStmt = db.prepare(
-    `UPDATE run_sessions
-     SET exit_status = 'crashed',
-         ended_at = ?,
-         exit_reason = 'Process exited unexpectedly'
-     WHERE session_id = ?`,
-  );
-  let reconciled = 0;
-  for (const row of runningRows) {
-    const sid = str(row['session_id']);
-    if (opts?.excludeSessionId !== undefined && sid === opts.excludeSessionId) {
-      continue;
-    }
-    if (str(row['hostname']) !== localHost) {
-      continue;
-    }
-    if (checkPidAlive(num(row['pid']))) {
-      continue;
-    }
-    const endedAt = str(row['last_heartbeat_at']);
-    updateSessionStmt.run(endedAt, sid);
-    interruptSpansOp(db, 'session_id = ?', sid, endedAt);
-    reconciled += 1;
-  }
-  return reconciled;
+  interruptExecutionOp(db, 'session_id = ?', sessionId, endedAt);
 }
 
 export function listSessionRows(db: DatabaseSync): RunSessionRow[] {
   const rows = db
     .prepare(
-      `SELECT session_id, generation, pid, hostname, command, from_safe_point,
-              started_at, last_heartbeat_at, ended_at, exit_status, exit_reason,
-              merge_wait_ms, rebase_retries, discarded_candidates
-       FROM run_sessions
-       ORDER BY started_at ASC, rowid ASC`,
+      `SELECT * FROM run_sessions
+       ORDER BY rowid ASC`,
     )
     .all() as RawRow[];
   return rows.map((row) => mapSession(row));
@@ -312,36 +293,54 @@ export function getCumulativeMergeMetricsRow(db: DatabaseSync): MergeMetricsSnap
 }
 
 export function startSpanOp(db: DatabaseSync, input: StartSpanInput): string {
+  if (input.parentSpanId !== undefined && !db.prepare(
+    `SELECT 1 FROM activity_spans
+     WHERE span_id = ? AND session_id IS ? AND generation = ? AND stage = ? AND status = 'running'`,
+  ).get(input.parentSpanId, input.sessionId ?? null, input.generation, input.stage)) {
+    throw new LedgerFactError(`Unknown or mismatched parent span: ${input.parentSpanId}`);
+  }
+  if (input.previousSpanId !== undefined && !db.prepare(
+    `SELECT 1 FROM activity_spans WHERE span_id = ? AND stage = ? AND kind = ? AND generation = ? AND status <> 'running'`,
+  ).get(input.previousSpanId, input.stage, input.kind, input.generation)) {
+    throw new LedgerFactError(`Unknown or incompatible previous execution: ${input.previousSpanId}`);
+  }
   const spanId = input.spanId ?? randomUUID();
   const startedAt = input.startedAt ?? new Date().toISOString();
   db.prepare(
     `INSERT INTO activity_spans (
-       span_id, session_id, generation, parent_span_id, stage, kind, label,
-       unit_id, task_id, invocation_id, status, started_at, ended_at, duration_ms, meta_json
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, ?)`,
+       span_id, session_id, generation, plan_id, parent_span_id, previous_span_id, stage, kind, label,
+       unit_id, task_id, status, started_at, ended_at, duration_ms, meta_json
+     ) VALUES (?, ?, ?, (SELECT active_plan_id FROM run_control WHERE singleton = 1), ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, ?)`,
   ).run(
     spanId,
     input.sessionId ?? null,
     input.generation,
     input.parentSpanId ?? null,
+    input.previousSpanId ?? null,
     input.stage,
     input.kind,
     input.label ?? null,
     input.unitId ?? null,
     input.taskId ?? null,
-    input.invocationId ?? null,
     startedAt,
-    input.meta !== undefined ? JSON.stringify(input.meta) : null,
+    input.meta !== undefined ? stringifyStructuredFacts(input.meta) : null,
   );
   return spanId;
 }
 
-export function endSpanOp(db: DatabaseSync, spanId: string, input: EndSpanInput): void {
+export function endSpanOp(
+  db: DatabaseSync,
+  spanId: string,
+  input: EndSpanInput,
+  sessionId?: string,
+  generation?: number,
+): void {
   const endedAt = input.endedAt ?? new Date().toISOString();
   const existing = db
-    .prepare('SELECT started_at, meta_json FROM activity_spans WHERE span_id = ?')
-    .get(spanId) as RawRow | undefined;
-  if (!existing) return;
+    .prepare(`SELECT started_at, meta_json FROM activity_spans
+      WHERE span_id = ? AND session_id IS ? AND (? IS NULL OR generation = ?) AND status = 'running'`)
+    .get(spanId, sessionId ?? null, generation ?? null, generation ?? null) as RawRow | undefined;
+  if (!existing) throw new LedgerFactError(`No matching open span: ${spanId}`);
 
   const startedAt = str(existing['started_at']);
   const durationMs = computeDurationMs(startedAt, endedAt);
@@ -352,7 +351,7 @@ export function endSpanOp(db: DatabaseSync, spanId: string, input: EndSpanInput)
       nextMetaJson !== null
         ? parseJsonWithSchema(nextMetaJson, JsonRecordSchema, `activity_spans.meta_json (${spanId})`)
         : {};
-    nextMetaJson = JSON.stringify({ ...prevMeta, ...input.meta });
+    nextMetaJson = stringifyStructuredFacts({ ...prevMeta, ...input.meta });
   }
 
   db.prepare(
@@ -360,11 +359,22 @@ export function endSpanOp(db: DatabaseSync, spanId: string, input: EndSpanInput)
      SET status = ?, ended_at = ?, duration_ms = ?, meta_json = ?
      WHERE span_id = ?`,
   ).run(input.status, endedAt, durationMs, nextMetaJson, spanId);
+  db.prepare(`UPDATE attempts SET status = ?, ended_at = ?
+    WHERE attempt_id = ? AND status = 'started'`)
+    .run(input.status === 'ok' ? 'not-accepted' : input.status, endedAt, spanId);
 }
 
 export function listSpanRows(db: DatabaseSync, filter?: ListSpansFilter): ActivitySpanRow[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
+  if (filter?.spanId !== undefined) {
+    clauses.push('span_id = ?');
+    params.push(filter.spanId);
+  }
+  if (filter?.kind !== undefined) {
+    clauses.push('kind = ?');
+    params.push(filter.kind);
+  }
   if (filter?.generation !== undefined) {
     clauses.push('generation = ?');
     params.push(filter.generation);
@@ -390,12 +400,12 @@ export function listSpanRows(db: DatabaseSync, filter?: ListSpansFilter): Activi
     params.push(filter.sessionId);
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  if (filter?.page) params.push(filter.page.limit, filter.page.offset);
   const rows = db
     .prepare(
-      `SELECT span_id, session_id, generation, parent_span_id, stage, kind, label,
-              unit_id, task_id, invocation_id, status, started_at, ended_at, duration_ms, meta_json
+      `SELECT *
        FROM activity_spans ${where}
-       ORDER BY started_at ASC, rowid ASC`,
+       ORDER BY rowid ${filter?.page && !filter.ascending ? 'DESC' : 'ASC'} ${filter?.page ? 'LIMIT ? OFFSET ?' : ''}`,
     )
     .all(...params) as RawRow[];
   return rows.map((row) => mapSpan(row));
@@ -422,3 +432,4 @@ export function getFailureSummary(db: DatabaseSync, generation?: number): Failur
   }
   return { failedTasks, failedAttempts, failedGates, failedInvocations, unsettledInvocations };
 }
+import { LedgerFactError, StaleGenerationError } from './types.js';

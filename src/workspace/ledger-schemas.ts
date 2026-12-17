@@ -9,6 +9,7 @@
 
 import { z } from 'zod';
 import {
+  AssuranceLevelSchema,
   GateFindingSchema,
   ObligationWitnessSchema,
   UnitCertificateSchema,
@@ -59,6 +60,14 @@ export function parseScalarWithSchema<T>(
 }
 
 export const StringArraySchema = z.array(z.string());
+export const Stage5AssuranceReceiptSchema = z.object({
+  assuranceLevel: AssuranceLevelSchema,
+  assuranceReasons: StringArraySchema,
+  obligationClosed: z.boolean(),
+  treeOid: z.string().min(1),
+  sourceRevision: z.number().int().nonnegative(),
+}).strict();
+export type Stage5AssuranceReceipt = z.infer<typeof Stage5AssuranceReceiptSchema>;
 export const JsonRecordSchema = z.record(z.string(), z.unknown());
 export const UnitCertificateListSchema = z.array(UnitCertificateSchema);
 export const GateFindingListSchema = z.array(GateFindingSchema);
@@ -84,6 +93,8 @@ export const RecoveryIntentSchema = z.object({
   oldGeneration: z.number().int().nonnegative(),
   targetCommit: z.string().min(1),
   treeOid: z.string().min(1),
+  targetSafePointId: z.string().optional(),
+  retainedSafePointIds: z.array(z.string()).optional(),
   preservedUnitCerts: UnitCertificateListSchema,
   preservedTasks: z.array(PreservedTaskSpecSchema),
   invalidatedUnits: z.array(z.string().min(1)).optional(),

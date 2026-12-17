@@ -1,3 +1,4 @@
+import { projectRunState } from '../../../src/observability/run-state-projector.js';
 /**
  * Focused tests for PR 2:
  *   1. Explicit error-handling policy (`src/util/error-policy.ts`)
@@ -8,7 +9,7 @@
  *      stopped status, failure handling, cancellation handling, and lock release)
  */
 
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -187,7 +188,6 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
         getLatestAttempt: vi.fn(() => undefined),
         listAttempts: vi.fn(() => []),
         recordAttempt: vi.fn(),
-        recordGateResult: vi.fn(),
       },
       promptAssembler: {
         assemble: vi.fn(async () => ({
@@ -360,7 +360,6 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
         getLatestAttempt: vi.fn(() => undefined),
         listAttempts: vi.fn(() => []),
         recordAttempt: vi.fn(),
-        recordGateResult: vi.fn(),
       },
       promptAssembler: {
         assemble: vi.fn(async () => ({
@@ -659,9 +658,7 @@ describe('unified run() and resume() lifecycle parity', () => {
       ledger1.close();
     }
 
-    const progress1 = JSON.parse(await readFile(join(fx.stateDir, 'progress.json'), 'utf-8')) as {
-      runStatus: string;
-    };
+    const progress1 = (await projectRunState(fx.stateDir))!;
     expect(progress1.runStatus).toBe('stopped');
 
     // Resume with another partial --until boundary

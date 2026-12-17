@@ -23,7 +23,6 @@ import {
   type Stage5InvalidFinding,
   type Stage5ResolverFeedback,
 } from '../../../spec/contracts.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import {
   buildDiagnosticPack,
   findMatchingObligationWaiver,
@@ -35,8 +34,8 @@ import {
   hasBehavioralOracleOnTree,
   prepareStageCheckpointForResume,
   readIntegrationTip,
-  recordStageGates,
 } from '../../convergence/helpers.js';
+import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
 import {
   recoverRemediationBatchFence,
   resumeRemediationBatch,
@@ -403,7 +402,6 @@ export async function runStage5AuditConvergenceLoop(
                         : {}),
                       ...(auditSpanId ? { auditSpanId } : {}),
                     });
-                    if (!out.passed) recordStageGates(ctx, 5, generation, scopeLabel, [out]);
                     return out;
                   },
                 );
@@ -449,11 +447,6 @@ export async function runStage5AuditConvergenceLoop(
                 }
 
                 persistState(undefined, false);
-                await bestEffortObservability(
-                  'Stage 5 discovery progress snapshot',
-                  () => ctx.progress.writeSnapshot(ctx.stateDir),
-                  ctx.logger,
-                );
 
                 rounds.end('ok');
                 return { discoveryPass, passed: openFindings.length === 0, findingCount: openFindings.length };
@@ -628,7 +621,10 @@ export async function runStage5AuditConvergenceLoop(
                     if (openFindings.length > 0) {
                       const failedGate = makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings);
                       auditResult = failedGate;
-                      recordStageGates(ctx, 5, generation, scopeLabel, [failedGate]);
+                      recordGateDispositionToLedger(ctx, generation, 'stage', scopeLabel, {
+                        ...failedGate, evidence: { ...failedGate.evidence, confirmationGateReceiptId: confirmRes.gateReceiptId },
+                      },
+                        'assurance', 'Cross-unit audit confirmation left unresolved findings', 5);
                     } else {
                       for (const st of auditState.shardStates.values()) {
                         if (st.pendingConfirmation) {
@@ -642,11 +638,6 @@ export async function runStage5AuditConvergenceLoop(
                     }
 
                     persistState(undefined, false);
-                    await bestEffortObservability(
-                      'Stage 5 burn-down progress snapshot',
-                      () => ctx.progress.writeSnapshot(ctx.stateDir),
-                      ctx.logger,
-                    );
 
                     if (burndown.stalled) {
                       persistState();

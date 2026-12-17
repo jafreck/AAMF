@@ -7,7 +7,7 @@
  *   - Unwrapped Cadre `FlowRunner` execution (`runCadreFlowUnwrapped`)
  *   - Shared verification, cold certification, gate recording, and rollback
  *     (`runVerificationInLease`, `runFullVerification`, `hasColdCertificationOnTree`,
- *      `recordStageGates`, `rollbackIntegrationToTree`)
+ *      `rollbackIntegrationToTree`)
  *
  * @module pipeline/convergence/helpers
  */
@@ -29,21 +29,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import type { Logger } from '../../logging/logger.js';
-import type { ProgressReporter } from '../../observability/progress.js';
 import {
   FlowExecutionError, FlowRunner, type FlowCheckpointSnapshot, type FlowDefinition, type FlowExecutionContext, type FlowRunResult, type FlowRunnerOptions, } from '@cadre-dev/framework/flow';
-import { countConvergenceRounds } from '../../observability/convergence/progress.js';
 import type { ConvergenceFailureSignature, GateResult } from '../../spec/contracts.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import {
-  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
+  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
+import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
 import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
-import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
+import { bestEffortCleanup } from '../../util/error-policy.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
 
@@ -77,7 +76,7 @@ export function verificationProfileId(spec: MigrationSpec): string {
 
 export function hasBehavioralOracleOnTree(ctx: SpecContext & LedgerContext, generation: number, treeOid: string): boolean {
   const profileId = verificationProfileId(ctx.spec);
-  return ctx.ledger.listGateResults({ generation, treeOid }).some((row) =>
+  return ctx.ledger.listEffectiveGateResults(generation, treeOid).some((row) =>
     isPassingBehavioralOracle(row) && row.evidence?.['verificationProfileId'] === profileId,
   );
 }
@@ -91,23 +90,15 @@ function hasConfiguredOracle(ctx: SpecContext): boolean {
 }
 
 /**
- * Count prior convergence rounds across both gate history and recorded spans
- * so resumed Stage 4 / Stage 5 sessions preserve continuous round numbering.
+ * Continue display ordinals from the rounds allocated by this producer.
  */
 function countPriorStageRounds(ctx: LedgerContext & GenerationContext, stage: 4 | 5, scopeLabel: string): number {
   const generation = ctx.getGeneration();
-  let prior = countConvergenceRounds(
-    ctx.ledger.listGateResults({ generation, scopeId: scopeLabel }),
-    scopeLabel,
-  );
-  const kinds = new Set([`stage${stage}-round`, `stage${stage}-resolver`, `stage${stage}-merge-resolve`]);
-  if (stage === 4) kinds.add('stage4-wave');
+  let prior = 0;
   for (const span of ctx.ledger.listSpans({ generation, stage })) {
-    if (!kinds.has(span.kind)) continue;
-    const scope = span.meta?.['scopeLabel'];
-    if (stage === 5 && scope !== undefined && scope !== scopeLabel) continue;
-    const round = span.meta?.['round'] ?? span.meta?.['attempt'];
-    if (typeof round === 'number' && Number.isFinite(round)) prior = Math.max(prior, Math.floor(round));
+    if (span.kind !== `stage${stage}-round` || span.meta?.['scopeLabel'] !== scopeLabel) continue;
+    const round = span.meta['round'];
+    if (typeof round === 'number') prior = Math.max(prior, round);
   }
   return prior;
 }
@@ -184,7 +175,9 @@ export class ConvergenceRounds {
       ledger: ctx.ledger, gitRepo: ctx.gitRepo, getExpectedGeneration: () => ctx.getGeneration(),
     });
     try {
-      await runCadreFlowUnwrapped(flow, runtimeCtx, { checkpoint, cancelMessage });
+      const execute = () => runCadreFlowUnwrapped(flow, runtimeCtx, { checkpoint, cancelMessage });
+      if (this.spanId && ctx.runInSpan) await ctx.runInSpan(this.spanId, ctx.getGeneration(), this.stage, execute);
+      else await execute();
     } catch (err) {
       this.end(ctx.signal?.aborted ? 'cancelled' : 'failed', err instanceof Error ? err.message : String(err));
       throw err;
@@ -453,17 +446,6 @@ export async function runCadreFlowUnwrapped<TCtx extends SignalContext>(
  * Record stage-scoped gate results into the ledger with explicit `stage4:` or
  * `stage5:` ID prefixes for accurate observability attribution.
  */
-export function recordStageGates(
-  ctx: GateResultLedgerContext & { readonly progress: Pick<ProgressReporter, 'notify'> },
-  stage: 4 | 5,
-  generation: number,
-  scopeId: string,
-  results: readonly GateResult[],
-): void {
-  recordGateResultsToLedger(ctx, generation, 'stage', scopeId, results, { idPrefix: `stage${stage}` });
-  ctx.progress.notify();
-}
-
 /**
  * Execute ALL workspace verification gates (optional extra static policy steps,
  * build, strict lint, full tests, and oracle) inside an already-acquired worktree
@@ -480,11 +462,26 @@ export async function runVerificationInLease(
     readonly warmCache?: boolean;
     readonly changedManifestPaths?: readonly string[];
     readonly freshCheckout?: boolean;
-    readonly recordInLedger?: boolean;
     readonly promoteCacheSeed?: boolean;
   },
 ): Promise<FullVerifyOutcome> {
   const stage = options?.stage ?? 4;
+  if (ctx.withSpan && ctx.getActivity?.()?.stage !== stage) {
+    return runWithSpan(ctx, {
+      stage, kind: `stage${stage}-verify`, label: `Workspace verification (${scopeLabel})`, meta: { scopeLabel },
+    }, () => verifyInLease(ctx, lease, treeOid, scopeLabel, stage, options));
+  }
+  return verifyInLease(ctx, lease, treeOid, scopeLabel, stage, options);
+}
+
+async function verifyInLease(
+  ctx: ConvergenceVerificationContext,
+  lease: WorktreeLease,
+  treeOid: string,
+  scopeLabel: string,
+  stage: 4 | 5,
+  options?: Parameters<typeof runVerificationInLease>[4],
+): Promise<FullVerifyOutcome> {
   const warmCache = options?.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
@@ -538,28 +535,22 @@ export async function runVerificationInLease(
     });
   }
 
-  const summary = await runConvergenceGates(ctx, treeOid, steps, {
-    failFast: false,
-    changedManifestPaths: options?.changedManifestPaths,
-    assertTreeUnchanged,
-  });
-  const coldCertified = options?.freshCheckout === true && !warmCache && summary.passed;
-  const verificationRunId = randomUUID();
   const profileId = verificationProfileId(ctx.spec);
-  const stampedResults: GateResult[] = summary.results.map((r) => ({
-    ...r,
-    evidence: {
-      ...(r.evidence ?? {}),
-      coldCertified,
-      verificationRunId,
-      verificationProfileId: profileId,
-      runPassed: summary.passed,
-    },
-  }));
-
-  if (options?.recordInLedger !== false) {
-    recordStageGates(ctx, stage, ctx.getGeneration(), scopeLabel, stampedResults);
-  }
+  const summary = await runRecordedGateExecution(
+    ctx, ctx.getGeneration(),
+    { stage, kind: 'stage', id: scopeLabel, treeOid, profileId, cold: options?.freshCheckout === true && !warmCache },
+    () => runConvergenceGates(ctx, treeOid, steps, {
+      failFast: false, changedManifestPaths: options?.changedManifestPaths, assertTreeUnchanged,
+    }),
+    outcome => outcome.results.map(result => ({
+      ...result,
+      evidence: {
+        ...result.evidence,
+        runPassed: outcome.passed, verificationProfileId: profileId,
+      },
+    })),
+  );
+  const stampedResults = summary.results;
 
   // A broken control is a verifier problem, not a defect to send to a repair agent.
   const invalidControl = stampedResults.flatMap((r) => r.findings).find((f) => f.category === 'oracle-mutation-invalid');
@@ -601,10 +592,9 @@ export async function runFullVerification(
     readonly stage: 4 | 5;
     readonly warmCache?: boolean;
     readonly parentSpanId?: string;
-    readonly recordInLedger?: boolean;
   },
 ): Promise<FullVerifyOutcome> {
-  const { stage, parentSpanId, recordInLedger = true } = options;
+  const { stage, parentSpanId } = options;
   const warmCache = options.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
   const outcome = await runWithSpan(
     ctx,
@@ -626,7 +616,6 @@ export async function runFullVerification(
           stage,
           warmCache,
           freshCheckout: !warmCache,
-          recordInLedger,
           promoteCacheSeed: true,
         });
       } finally {
@@ -634,13 +623,6 @@ export async function runFullVerification(
       }
     },
   );
-  if (recordInLedger) {
-    await bestEffortObservability(
-      `Stage ${stage} verification progress snapshot`,
-      () => ctx.progress.writeSnapshot(ctx.stateDir),
-      ctx.logger,
-    );
-  }
   if (ctx.signal?.aborted) throw new Error(`Stage ${stage} verification (${scopeLabel}) cancelled`);
   return outcome;
 }
@@ -649,8 +631,7 @@ export async function runFullVerification(
  * Return true iff `treeOid` has a single complete, passing cold-certified
  * verification run covering every required workspace gate at `generation`.
  *
- * Grouping by `verificationRunId` with `runPassed === true` prevents fabricating
- * cold certification by combining passing gates from multiple failed runs.
+ * Coverage is restricted to gates recorded against a single passing execution.
  */
 export function hasColdCertificationOnTree(
   ctx: SpecContext & LedgerContext,
@@ -666,61 +647,14 @@ export function hasColdCertificationOnTree(
   }
 
   const profileId = verificationProfileId(ctx.spec);
-  const allColdRows = ctx.ledger
-    .listGateResults({ generation, treeOid })
-    .filter((row) => row.evidence?.['coldCertified'] === true && row.evidence['verificationProfileId'] === profileId);
-
-  if (requiredKinds.length === 0) {
-    const oracleSp = ctx.ledger.getSafePoint('oracle');
-    const hasPassingCold = allColdRows.some(
-      (row) => row.passed && row.evidence?.['runPassed'] !== false,
-    );
-    return (
-      hasPassingCold
-      || (oracleSp !== undefined && oracleSp.generation === generation && oracleSp.treeOid === treeOid)
-    );
-  }
-
-  const collectRowKinds = (
-    row: { readonly gateName: string; readonly evidence?: Record<string, unknown> },
-    target: Set<string>,
-  ): void => {
-    const kind = typeof row.evidence?.['gateKind'] === 'string' ? row.evidence['gateKind'] : undefined;
-    if (kind) target.add(kind);
-    if (row.gateName.endsWith('-build')) target.add('build');
-    if (row.gateName.endsWith('-lint')) target.add('lint');
-    if (row.gateName.endsWith('-test')) target.add('test');
-    if (isOracleGateName(row.gateName)) target.add('oracle');
-  };
-
-  const kindsByRunId = new Map<string, Set<string>>();
-  const failedRunIds = new Set<string>();
-  for (const row of allColdRows) {
-    const runId =
-      typeof row.evidence?.['verificationRunId'] === 'string'
-        ? row.evidence['verificationRunId']
-        : undefined;
-    if (runId !== undefined) {
-      if (!row.passed || row.evidence?.['runPassed'] === false) {
-        failedRunIds.add(runId);
-        continue;
-      }
-      if (row.evidence?.['runPassed'] !== true) continue;
-      let kinds = kindsByRunId.get(runId);
-      if (!kinds) {
-        kinds = new Set<string>();
-        kindsByRunId.set(runId, kinds);
-      }
-      collectRowKinds(row, kinds);
-    }
-  }
-
-  for (const [runId, kinds] of kindsByRunId.entries()) {
-    if (failedRunIds.has(runId)) continue;
-    if (requiredKinds.every((k) => kinds.has(k))) return true;
-  }
-
-  return false;
+  const executions = ctx.ledger.getVerificationSourceGenerations(generation, treeOid)
+    .flatMap(source => ctx.ledger.listVerifications(source, treeOid)).filter(row =>
+    row.cold && row.status === 'passed' && row.profileId === profileId,
+  );
+  const gates = ctx.ledger.listEffectiveGateResults(generation, treeOid);
+  return executions.some(execution => requiredKinds.every(kind => gates.some(gate =>
+    gate.verificationId === execution.id && gate.passed && !gate.deferred && gate.evidence?.['gateKind'] === kind,
+  )));
 }
 
 /**

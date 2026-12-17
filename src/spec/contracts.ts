@@ -350,6 +350,7 @@ export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
 export const RemediationBatchSchema = z.object({
   batchId: z.string().min(1),
   sourceRound: z.number().int().positive(),
+  executionSpanId: z.string().optional(),
   preBatchCommit: z.string().min(1),
   preBatchTree: z.string().min(1),
   lastPromotedCommit: z.string().min(1),
@@ -379,6 +380,8 @@ export const GateResultSchema = z.object({
   evidence: z.record(z.string(), z.unknown()).optional(),
   deferred: z.boolean().optional(),
   deferralReason: z.string().optional(),
+  verificationId: z.string().optional(),
+  gateReceiptId: z.string().optional(),
 }).strict();
 
 export type GateResult = z.infer<typeof GateResultSchema>;

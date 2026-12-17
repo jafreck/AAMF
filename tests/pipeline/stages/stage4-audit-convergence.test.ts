@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { loadConvergenceProgress } from '../../../src/observability/index.js';
+import { projectRunState } from '../../../src/observability/index.js';
 import { AamfRuntime, areDeterministicGatesPassing, partitionStage4FailureClusters } from '../../../src/pipeline/index.js';
 import { extractStage4FailureItems } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
@@ -892,26 +892,10 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
     // Stage 4: cold (passes -> safe/oracle) -> Stage 5: warm oracle guard x2 during audit rounds -> mandatory cold certification!
     expect(oracleWarmFlags).toEqual([false, true, true, false]);
 
-    const s4View = await loadConvergenceProgress({
-      stage: 4,
-      stateDir,
-      dbPath: join(stateDir, 'run.db'),
-      currentStage: 4,
-      runStatus: 'completed',
-      safePoints: [{ name: 'oracle', kind: 'stage', recordedAt: new Date().toISOString() }],
-      maxConvergenceRounds: 5,
-    });
+    const s4View = (await projectRunState(stateDir))?.stage4;
     expect(s4View?.currentRound).toBe(1);
 
-    const s5View = await loadConvergenceProgress({
-      stage: 5,
-      stateDir,
-      dbPath: join(stateDir, 'run.db'),
-      currentStage: 5,
-      runStatus: 'completed',
-      safePoints: [{ name: 'verified', kind: 'stage', recordedAt: new Date().toISOString() }],
-      maxConvergenceRounds: 5,
-    });
+    const s5View = (await projectRunState(stateDir))?.stage5;
     expect(s5View?.currentRound).toBe(3);
   });
 });

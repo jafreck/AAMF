@@ -1,8 +1,8 @@
-import type { LoggerContext, VerificationContext } from '../../runtime/capabilities.js';
 import { resolveModuleCandidatesForPack, type LanguagePack } from '../../../languages/index.js';
 import type { Logger } from '../../../logging/logger.js';
 import type { DeclarativeWiringDelta, GateResult } from '../../../spec/index.js';
 import { GateRunner, withVerificationTree } from '../../../verification/index.js';
+import { runRecordedGate, runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import { normPath, withCandidateVerificationTree } from './shared.js';
@@ -135,7 +135,7 @@ export function probeUnitBaseline(ctx: object, key: string, run: () => Promise<G
 }
 
 export async function probeFailedTaskTest(params: {
-  readonly ctx: VerificationContext & LoggerContext;
+  readonly ctx: RunTaskOnBranchInput['ctx'];
   readonly unit: RunTaskOnBranchInput['unit'];
   readonly task: RunTaskOnBranchInput['task'];
   readonly allowedWritePaths: readonly string[];
@@ -178,9 +178,11 @@ export async function probeFailedTaskTest(params: {
   if (!serial) return { result: failedResult };
   const serialCmd = serial.command;
 
-  const serialSummary = await runner.runAll(candidateTreeOid, [
+  const generation = ctx.getGeneration();
+  const recordedScope = { ...taskVerificationScope(ctx, unit.id, task.id), treeOid: candidateTreeOid, verificationTreeOid };
+  const serialSummary = await runRecordedGateExecution(ctx, generation, recordedScope, () => runner.runAll(candidateTreeOid, [
     withCandidateVerificationTree(serial, verificationTreeOid),
-  ]);
+  ]));
   const serialRes = serialSummary.results[0];
   if (!serialSummary.passed || ctx.signal?.aborted || serialRes?.evidence?.['timedOut']) {
     const serialOutput = extractGateCommandOutput(serialRes);
@@ -243,7 +245,8 @@ export async function probeFailedTaskTest(params: {
     };
   }
   const scopedCmd = scoped.command;
-  const leafRes = withVerificationTree(await scoped.run(), verificationTreeOid);
+  const leafRes = await runRecordedGate(ctx, generation, recordedScope,
+    async () => withVerificationTree(await scoped.run(), verificationTreeOid));
   const leafFailed = typeof leafRes.evidence?.['testsFailed'] === 'number' ? (leafRes.evidence['testsFailed'] as number) : 0;
   if (!leafRes.passed || leafFailed !== 0 || ctx.signal?.aborted || leafRes.evidence?.['timedOut']) {
     const leafOut = extractGateCommandOutput(leafRes);
@@ -271,6 +274,8 @@ export async function probeFailedTaskTest(params: {
       evidence: {
         ...failedResult.evidence,
         parallelRaceDeferred: true,
+        serialProbeReceiptId: serialRes?.gateReceiptId,
+        leafProbeReceiptId: leafRes.gateReceiptId,
         ...(typeof serialRes?.evidence?.['testsPassed'] === 'number' ? { testsPassed: serialRes.evidence['testsPassed'] } : {}),
         ...(typeof serialRes?.evidence?.['testsDiscovered'] === 'number' ? { testsDiscovered: serialRes.evidence['testsDiscovered'] } : {}),
       },

@@ -1003,11 +1003,16 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     }
     const tipCommit = await this.getTipCommit();
 
-    const nextGeneration = ledger.bumpGeneration(tipCommit, reason, {
-      preservedUnitCerts: safePoint.unitCerts,
+    const recovery = ledger.beginRecovery({
+      id: `rewind:${safePointName}:${meta.generation}:${tipCommit}`,
+      kind: 'rewind', target: safePointName, reason, oldTip: tipCommit, oldGeneration: meta.generation,
+      targetCommit: safePoint.commitOid, treeOid: safePoint.treeOid, preservedUnitCerts: safePoint.unitCerts,
+      preservedTasks: [], ...await resolveRewindEvidenceBindings(this, ledger, safePoint),
     });
+    const nextGeneration = ledger.fenceRecovery(recovery.id).generation!;
 
     const promoted = await this.promote(ledger, {
+      opId: recovery.id,
       generation: nextGeneration,
       planHash: meta.planHash,
       kind: 'rewind',
@@ -1034,6 +1039,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
       this.store.refs.set(this.unitRef(cert.unitId), cert.commitOid);
       this.store.refs.set(this.unitVersionRef(cert.unitId, cert.unitVersion), cert.commitOid);
     }
+    ledger.updateRecovery(recovery.id, { state: 'done', commitOid: promoted.commitOid });
 
     return {
       generation: nextGeneration,
@@ -1488,3 +1494,4 @@ export function createKeyedFakeWorkspace(): KeyedFakeWorkspace {
     },
   };
 }
+import { resolveRewindEvidenceBindings } from '../../src/workspace/git/reconcile.js';

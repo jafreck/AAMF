@@ -20,18 +20,17 @@ import {
   type Stage5AuditShardSnapshot,
   type UnitCertificate,
 } from '../../../spec/contracts.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import {
   evaluateObligationClosure,
   formatObligationClosureReason,
   openAuditDebtUnits,
 } from '../../../verification/index.js';
+import { parseScalarWithSchema, Stage5AssuranceReceiptSchema } from '../../../workspace/ledger-schemas.js';
 import {
   flushStageCheckpointMetadata,
   hasBehavioralOracleOnTree,
   hasColdCertificationOnTree,
   readIntegrationTip,
-  recordStageGates,
   runCadreFlowUnwrapped,
   verificationProfileId,
 } from '../../convergence/helpers.js';
@@ -75,7 +74,17 @@ export async function runStage5(
   return runWithSpan(
     ctx,
     { stage: 5, kind: 'stage', label: 'Stage 5: Cross-Unit Parity Audit & Finalization' },
-    (stageSpanId) => runStage5Impl(ctx, stageSpanId, input),
+    async (stageSpanId, setResult) => {
+      const output = await runStage5Impl(ctx, stageSpanId, input);
+      setResult({ meta: { assurance: parseScalarWithSchema({
+        assuranceLevel: output.report.assuranceLevel,
+        assuranceReasons: output.report.assuranceReasons,
+        obligationClosed: output.report.obligations.closure.closed,
+        treeOid: output.report.finalTreeOid,
+        sourceRevision: output.report.revision,
+      }, Stage5AssuranceReceiptSchema, 'Stage 5 assurance') } });
+      return output;
+    },
   );
 }
 
@@ -85,12 +94,6 @@ async function runStage5Impl(
   input?: WorkspaceStageInput,
 ): Promise<Stage5Output> {
   if (input?.plan) ctx.frozenPlan = input.plan;
-  ctx.progress.setStage(5, 'Stage 5: Cross-Unit Parity Audit & Finalization');
-  await bestEffortObservability(
-    'Stage 5 start progress snapshot',
-    () => ctx.progress.writeSnapshot(ctx.stateDir),
-    ctx.logger,
-  );
   ctx.logger.info('Starting Stage 5: Cross-Unit Parity Audit, Certification & Finalization');
 
   const generation = ctx.getGeneration();
@@ -132,27 +135,8 @@ async function runStage5Impl(
           if (alreadyAtCurrentGenVerified) {
             const sourceGen = existingVerifiedSp.generation;
             if (rewoundToVerified && sourceGen !== generation) {
-              const priorPassingGates = ctx.ledger
-                .listGateResults({ generation: sourceGen, treeOid: verifiedTree })
-                .filter((row) => row.passed);
-              if (priorPassingGates.length > 0) {
-                recordStageGates(
-                  ctx,
-                  5,
-                  generation,
-                  'verified',
-                  priorPassingGates.map((row) => ({
-                    gateName: row.gateName,
-                    tier: 3 as const,
-                    passed: true,
-                    treeOid: row.treeOid,
-                    durationMs: 0,
-                    findings: [],
-                    evidence: { ...(row.evidence ?? {}), carriedFromGeneration: sourceGen },
-                  })),
-                );
-              }
-              const refreshedSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+              ctx.ledger.reuseVerifiedSafePoint(generation, verifiedTree);
+              await ctx.gitRepo.recordSafePoint(ctx.ledger, {
                 generation,
                 name: 'verified',
                 kind: 'stage',
@@ -160,12 +144,6 @@ async function runStage5Impl(
                 treeOid: verifiedTree,
                 unitCerts,
               });
-              ctx.progress.onSafePointRecorded(refreshedSp.name, refreshedSp.kind);
-              await bestEffortObservability(
-                'Stage 5 refreshed verified safe-point progress snapshot',
-                () => ctx.progress.writeSnapshot(ctx.stateDir),
-                ctx.logger,
-              );
             }
             const savedFinalFlow = ctx.ledger.getFlowSnapshot(stage5ScopeFlowId('final'));
             const savedSnap =
@@ -252,7 +230,7 @@ async function runStage5Impl(
             );
           }
 
-          const verifiedSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+          await ctx.gitRepo.recordSafePoint(ctx.ledger, {
             generation,
             name: 'verified',
             kind: 'stage',
@@ -260,12 +238,6 @@ async function runStage5Impl(
             treeOid: verifiedTree,
             unitCerts,
           });
-          ctx.progress.onSafePointRecorded(verifiedSp.name, verifiedSp.kind);
-          await bestEffortObservability(
-            'Stage 5 verified safe-point progress snapshot',
-            () => ctx.progress.writeSnapshot(ctx.stateDir),
-            ctx.logger,
-          );
 
           finalCommit = verifiedCommit;
           finalTree = verifiedTree;
@@ -305,35 +277,14 @@ async function runStage5Impl(
         run: async () => {
           const reportGenerator = new ReportGenerator();
           const reportsDir = join(ctx.stateDir, 'reports');
-          const mergeMetrics = ctx.mergeQueue.getMetrics();
-          const progressSnap = ctx.progress.getSnapshot();
-
-          const terminalStatus = stoppedAtVerified ? 'stopped' : 'completed';
-          ctx.ledger.updateRunStatus(generation, terminalStatus);
-          if (stoppedAtVerified) {
-            ctx.progress.setRunStatus('stopped', 'Stopped cleanly at --until verified');
-          } else {
-            ctx.progress.setRunStatus('completed');
-          }
 
           const written = await reportGenerator.writeReports(reportsDir, {
             verificationProfileId: verificationProfileId(ctx.spec),
             projectName: ctx.spec.projectName,
             ledger: ctx.ledger,
-            obligationLedger: ctx.obligationLedger,
-            gitRepo: ctx.gitRepo,
             finalTreeOid: finalTree,
-            wallTimeMs: progressSnap.wallTimeMs,
-            mergeQueueMetrics: mergeMetrics,
-            effectiveParallelWidth: ctx.frozenPlan?.effectiveParallelWidth ?? 0,
-            serializationRatio: ctx.frozenPlan?.serializationRatio ?? 0,
           });
 
-          await bestEffortObservability(
-            'Stage 5 report progress snapshot',
-            () => ctx.progress.writeSnapshot(ctx.stateDir),
-            ctx.logger,
-          );
 
           stage5Output = {
             verifiedCommit,
