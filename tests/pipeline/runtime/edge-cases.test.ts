@@ -1231,7 +1231,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeUndefined();
   });
 
-  it('routes localized attempt-2 fix to balanced model, escalates attempt-3 back to frontier, and injects Stage 2 pre-sliced Lore boundary context', async () => {
+  it('honors configured attempt-2 escalation over localized fixes and injects Stage 2 pre-sliced Lore boundary context', async () => {
     const root = await makeTempDir('localized-retry-and-boundary');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1389,7 +1389,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
           if (req.role === 'auditor') {
             if (req.unitId === 'heavy' && req.taskId) {
               heavyAuditCalls += 1;
-              // On attempt 2, fail audit with 3 findings -> attempt 3 must escalate back to frontier
+              // On attempt 2, fail audit with 3 findings -> attempt 3 remains on configured frontier escalation
               if (heavyAuditCalls === 1) {
                 return {
                   json: {
@@ -1445,11 +1445,11 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     expect(restoredProgressOnResume).toBe(true);
 
     // Stage 3 model routing for frontier-difficulty `heavy` task:
-    // attempt 1 -> frontier-m (high), attempt 2 (localized test failure) -> balanced-m (max), attempt 3 -> frontier-m (max)
+    // The active configured escalation takes precedence over attempt 2's localized test failure.
     const heavyImplModels = recordedModels.filter((m) => m.role === 'implementer' && m.unitId === 'heavy');
     expect(heavyImplModels.map((m) => [m.attempt, m.model, m.effort])).toEqual([
       [1, 'frontier-m', 'high'],
-      [2, 'balanced-m', 'max'],
+      [2, 'frontier-m', 'max'],
       [3, 'frontier-m', 'max'],
     ]);
   });

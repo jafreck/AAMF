@@ -269,6 +269,17 @@ export const ModelProfileSchema = z.object({
 
 export type ModelProfile = z.infer<typeof ModelProfileSchema>;
 
+/** Claude Code has a native --effort flag but no generic context-selection flag. */
+export function claudeModelControlError(control: 'effort' | 'context', value: string): string | undefined {
+  if (control === 'effort' && !['low', 'medium', 'high', 'max'].includes(value)) {
+    return `Claude Code does not support reasoning effort "${value}"; supported values: low, medium, high, max`;
+  }
+  if (control === 'context' && value !== 'default') {
+    return `Claude Code does not support context "${value}"; omit it, use null, or use "default" for the CLI default`;
+  }
+  return undefined;
+}
+
 export const DEFAULT_MODEL_TIERS = {
   fast: { model: 'claude-haiku-4.5', effort: 'low' as const },
   balanced: { model: 'claude-sonnet-4.5', effort: 'medium' as const },
@@ -324,7 +335,24 @@ export const AgentsSpecSchema = z.object({
   costOverrides: z.record(z.string().min(1), ModelCostOverrideSchema).optional(),
   tokenBudget: z.number().int().positive().optional(),
   replayDir: z.string().min(1).optional(),
-}).strict();
+  /** Opt in to role/attempt/prompt-hash fixture fallbacks for task-scoped replay. */
+  allowGenericReplayFallback: z.boolean().default(false),
+}).strict().superRefine((agents, ctx) => {
+  if (agents.runtime !== 'claude-code') return;
+  const check = (profile: { effort?: EffortLevel; context?: string | null }, path: (string | number)[]) => {
+    if (profile.effort !== undefined) {
+      const message = claudeModelControlError('effort', profile.effort);
+      if (message) ctx.addIssue({ code: 'custom', path: [...path, 'effort'], message });
+    }
+    if (typeof profile.context === 'string') {
+      const message = claudeModelControlError('context', profile.context);
+      if (message) ctx.addIssue({ code: 'custom', path: [...path, 'context'], message });
+    }
+  };
+  for (const [tier, profile] of Object.entries(agents.tiers)) check(profile, ['tiers', tier]);
+  for (const [role, profile] of Object.entries(agents.byRole ?? {})) check(profile, ['byRole', role]);
+  if (agents.retryEscalation) check(agents.retryEscalation, ['retryEscalation']);
+});
 
 export type AgentsSpec = z.infer<typeof AgentsSpecSchema>;
 

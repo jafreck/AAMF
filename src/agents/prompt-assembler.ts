@@ -20,7 +20,6 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type {
   AgentRole,
-  GateFinding,
   ObligationRecord,
   TaskSpec,
 } from '../spec/contracts.js';
@@ -33,6 +32,8 @@ import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { resolveTemplatePath } from './roles.js';
 import { renderSchemaSummary } from './role-schemas.js';
+import { renderDiagnosticPack, truncateUtf8, type DiagnosticPack } from './prompt-budget.js';
+export type { DiagnosticPack } from './prompt-budget.js';
 
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
 export const STAGE3_MAX_DYNAMIC_BYTES = 192 * 1024;
@@ -76,14 +77,6 @@ export interface TaskContextPacket {
   readonly targetFiles?: readonly string[];
   readonly obligations?: readonly ObligationRecord[];
   readonly extraSections?: Readonly<Record<string, string>>;
-}
-
-export interface DiagnosticPack {
-  readonly attempt: number;
-  readonly reason: string;
-  readonly failedDiff?: string;
-  readonly commandOutput?: string;
-  readonly findings?: readonly GateFinding[];
 }
 
 export interface AssemblePromptRequest {
@@ -142,13 +135,14 @@ function compilePolicySection(spec: MigrationSpec): string {
     `- **FFI Policy**: ${policy.ffi}`,
     `- **API Compatibility**: ${policy.apiCompatibility}`,
     `- **Strict Dead-Code Lint**: ${policy.strictDeadCodeLint ? 'enabled' : 'disabled'}`,
+    `- **External Dependencies**: ${policy.allowExternalDependencies ? 'allowed by policy' : 'disabled — do not add external dependencies; use workspace packages or target standard-library facilities only'}`,
   ];
 
   if (policy.prohibitedDependencies.length > 0) {
     lines.push(`- **Prohibited Dependencies**: ${[...policy.prohibitedDependencies].sort().join(', ')}`);
   }
-  if (policy.allowedDependencies !== undefined && policy.allowedDependencies.length > 0) {
-    lines.push(`- **Allowed Dependencies**: ${[...policy.allowedDependencies].sort().join(', ')}`);
+  if (policy.allowedDependencies !== undefined) {
+    lines.push(`- **Allowed Dependencies**: ${policy.allowedDependencies.length > 0 ? [...policy.allowedDependencies].sort().join(', ') : '(none)'}`);
   }
   if (policy.nonFunctionalRequirements.length > 0) {
     lines.push('- **Non-Functional Requirements**:');
@@ -249,21 +243,9 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
   return Object.freeze({ text, sha256: sha256Hex(text) });
 }
 
-function truncateUtf8(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf-8') <= maxBytes) {
-    return text;
-  }
-  const suffix = '\n... [truncated to stay within Layer 3 dynamic budget]';
-  const suffixBytes = Buffer.byteLength(suffix, 'utf-8');
-  const budget = Math.max(0, maxBytes - suffixBytes);
-  const buf = Buffer.from(text, 'utf-8');
-  // Avoid splitting a multi-byte UTF-8 sequence by backing up from continuation bytes (10xxxxxx)
-  let cut = Math.min(budget, buf.length);
-  while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) {
-    cut--;
-  }
-  return buf.subarray(0, cut).toString('utf-8') + suffix;
-}
+const DYNAMIC_TRUNCATION_NOTICE = '\n... [truncated to stay within Layer 3 dynamic budget]';
+const boundDynamic = (text: string, maxBytes: number): string =>
+  truncateUtf8(text, maxBytes, DYNAMIC_TRUNCATION_NOTICE);
 
 function compileBuildProfilesSection(profiles: readonly SourceBuildProfile[]): string | undefined {
   if (profiles.length === 0) return undefined;
@@ -363,41 +345,6 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
   return sections.length > 0 ? sections.join('\n\n') : undefined;
 }
 
-function compileDiagnosticPackSection(pack: DiagnosticPack): string {
-  const sections: string[] = [
-    `## Retry Diagnostics (Attempt ${pack.attempt})`,
-    `**Failure Reason**: ${pack.reason}`,
-  ];
-
-  if (pack.findings && pack.findings.length > 0) {
-    const lines = ['### Findings'];
-    for (const f of pack.findings) {
-      const loc = f.filePath
-        ? f.line !== undefined
-          ? ` (${f.filePath}:${f.line})`
-          : ` (${f.filePath})`
-        : '';
-      const repair =
-        f.repairPaths && f.repairPaths.length > 0
-          ? ` [repair: ${f.repairPaths.join(', ')}]`
-          : '';
-      const fix = f.suggestedFix ? ` — Suggested fix: ${f.suggestedFix}` : '';
-      lines.push(`- [\`${f.id}\`] **${f.severity.toUpperCase()}** (${f.category})${loc}${repair}: ${f.message}${fix}`);
-    }
-    sections.push(lines.join('\n'));
-  }
-
-  if (pack.failedDiff && pack.failedDiff.trim().length > 0) {
-    sections.push(`### Failed Diff\n\n\`\`\`diff\n${pack.failedDiff.trimEnd()}\n\`\`\``);
-  }
-
-  if (pack.commandOutput && pack.commandOutput.trim().length > 0) {
-    sections.push(`### Verification Output\n\n\`\`\`\n${pack.commandOutput.trimEnd()}\n\`\`\``);
-  }
-
-  return sections.join('\n\n');
-}
-
 function compileLayer3(
   spec: MigrationSpec,
   request: AssemblePromptRequest,
@@ -416,11 +363,11 @@ function compileLayer3(
   if (profileSection) nonDiagSections.push(profileSection);
 
   const diagSection = request.diagnosticPack
-    ? compileDiagnosticPackSection(request.diagnosticPack)
+    ? renderDiagnosticPack(request.diagnosticPack)
     : undefined;
 
   if (!diagSection) {
-    return truncateUtf8(nonDiagSections.join('\n\n'), maxBytes);
+    return boundDynamic(nonDiagSections.join('\n\n'), maxBytes);
   }
 
   const nonDiagRaw = nonDiagSections.join('\n\n');
@@ -432,7 +379,7 @@ function compileLayer3(
   // Reserve UTF-8 byte budget for diagnosticPack first so large inventories
   // or source contexts NEVER push retry/refinement diagnostics off the end.
   if (nonDiagRaw.length === 0) {
-    return truncateUtf8(diagSection, maxBytes);
+    return boundDynamic(diagSection, maxBytes);
   }
 
   const sepBytes = Buffer.byteLength('\n\n', 'utf-8');
@@ -443,15 +390,15 @@ function compileLayer3(
   const protectedDiag =
     diagBytes <= maxDiagBudget
       ? diagSection
-      : truncateUtf8(diagSection, maxDiagBudget);
+      : boundDynamic(diagSection, maxDiagBudget);
   const actualDiagBytes = Buffer.byteLength(protectedDiag, 'utf-8');
   const remainingContextBudget = Math.max(0, maxBytes - actualDiagBytes - sepBytes);
 
   if (remainingContextBudget <= 0) {
-    return truncateUtf8(diagSection, maxBytes);
+    return boundDynamic(diagSection, maxBytes);
   }
 
-  const boundedContext = truncateUtf8(nonDiagRaw, remainingContextBudget);
+  const boundedContext = boundDynamic(nonDiagRaw, remainingContextBudget);
   return `${boundedContext}\n\n${protectedDiag}`;
 }
 
@@ -573,11 +520,10 @@ export class PromptAssembler {
       return cachedUnit.layer;
     }
 
-    const compiled = compileLayer2(unit);
-    const record: CachedUnitLayer = { fingerprint, layer: compiled };
-    this.layer2ByUnit.set(unitId, record);
+    const layer = this.registerUnitPrefix(unitId, unit);
+    const record = this.layer2ByUnit.get(unitId)!;
     this.layer2ByRoleUnit.set(pairKey, record);
-    return compiled;
+    return layer;
   }
 
   /** Assemble all 3 layers into an immutable, prefix-cache-first prompt payload. */

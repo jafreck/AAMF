@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_MODEL_TIERS,
   MigrationSpecSchema,
+  TargetCommandsSchema,
   hydrateTargetCommands,
   loadMigrationSpec,
   normalizeSourceExcludePatterns,
@@ -93,6 +94,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       concurrency: 4,
       timeoutMs: 600_000,
       tiers: DEFAULT_MODEL_TIERS,
+      allowGenericReplayFallback: false,
     });
 
     expect(spec.pipeline).toEqual({
@@ -125,6 +127,27 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
 
     const unknownLang = hydrateTargetCommands('brainfuck', { build: 'bf-build' });
     expect(unknownLang).toEqual({ build: 'bf-build' });
+  });
+
+  it('hydrates exactly the command keys declared by the schema with explicit precedence', () => {
+    const keys = Object.keys(TargetCommandsSchema.shape);
+    const explicit = Object.fromEntries(keys.map(key => [key, `explicit-${key}`]));
+    expect(Object.keys(hydrateTargetCommands('rust', {})).sort()).toEqual(keys.filter(k => k !== 'unitBoundaryCheck').sort());
+    expect(hydrateTargetCommands('rust', explicit)).toEqual(explicit);
+    expect(hydrateTargetCommands('rust', { unitBoundaryCheck: 'verify {unit}' })).toMatchObject({ unitBoundaryCheck: 'verify {unit}' });
+  });
+
+  it('rejects unsupported Claude controls while preserving Copilot controls and explicit replay opt-in', () => {
+    const withAgents = (agents: Record<string, unknown>) => parseMigrationSpec({ ...minimalConfig, agents });
+    expect(() => withAgents({ runtime: 'claude-code', tiers: { frontier: { model: 'frontier', effort: 'xhigh' } } }))
+      .toThrow(/Claude Code does not support reasoning effort "xhigh"/);
+    expect(() => withAgents({ runtime: 'claude-code', byRole: { implementer: { context: 'long_context' } } }))
+      .toThrow(/Claude Code does not support context "long_context"/);
+    expect(withAgents({ runtime: 'claude-code', tiers: { frontier: { model: 'frontier', effort: 'max', context: 'default' } } }).agents.tiers.frontier)
+      .toMatchObject({ effort: 'max', context: 'default' });
+    expect(withAgents({ runtime: 'copilot', tiers: { frontier: { model: 'frontier', effort: 'xhigh', context: 'long_context' } } }).agents.tiers.frontier)
+      .toMatchObject({ effort: 'xhigh', context: 'long_context' });
+    expect(withAgents({ runtime: 'replay', allowGenericReplayFallback: true }).agents.allowGenericReplayFallback).toBe(true);
   });
 
   it('parses a full expressive config with all optional sections and normalizes guidance', async () => {

@@ -894,9 +894,10 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
               charter: '# Custom Architect Charter\nFollow strict error handling.',
               boundaryContracts: [
                 { unitId: 'alpha', contract: boundaryContractText, sharedTypes: ['AlphaHandle'] },
+                { unitId: 'alpha', contract: 'SECOND_ALPHA_CONTRACT' },
               ],
               cycleBreaks: [
-                { fromUnit: 'alpha', toUnit: 'beta', contract: cycleBreakContract },
+                { fromUnit: 'alpha', toUnit: 'beta', contract: cycleBreakContract, units: ['alpha', 'beta'] },
               ],
               ownershipSketch: {},
               risks: [],
@@ -953,16 +954,20 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
     const charterDisk = await readFile(join(stateDir, 'plan', 'charter.md'), 'utf-8');
     expect(charterDisk).toContain('Custom Architect Charter');
     expect(charterDisk).toContain(cycleBreakContract);
+    expect(charterDisk).toContain('[units: alpha, beta]');
     expect(charterDisk).toContain(boundaryContractText);
+    expect(charterDisk).toContain('SECOND_ALPHA_CONTRACT');
 
     // 2. FrozenPlan persisted cycleBreaks and boundaryContracts
     const frozenPlan = JSON.parse(
       await readFile(join(stateDir, 'plan', 'frozen-plan.json'), 'utf-8'),
     ) as FrozenPlan;
     expect(frozenPlan.cycleBreaks).toEqual([
-      { fromUnit: 'alpha', toUnit: 'beta', contract: cycleBreakContract },
+      { fromUnit: 'alpha', toUnit: 'beta', contract: cycleBreakContract, units: ['alpha', 'beta'] },
     ]);
     expect(frozenPlan.boundaryContracts?.some((bc) => bc.contract === boundaryContractText)).toBe(true);
+    expect(frozenPlan.boundaryContracts?.some((bc) => bc.contract === 'SECOND_ALPHA_CONTRACT')).toBe(true);
+    expect(frozenPlan.units.find(u => u.id === 'alpha')?.externalContract).toBeUndefined();
     expect(run1.stage3?.certifiedUnits.map((c) => c.unitId)).toEqual(['alpha']);
 
     // 3. Initial run unit `alpha` prompt received the cycleBreak in Layer 2!

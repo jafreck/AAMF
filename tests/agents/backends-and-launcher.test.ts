@@ -301,6 +301,25 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     });
   });
 
+  it('maps Claude effort explicitly and rejects unsupported controls while retaining Copilot parity', async () => {
+    const prompt = await makePrompt('auditor');
+    const base = { role: 'auditor' as const, capabilities: ROLE_REGISTRY.auditor.capabilities, prompt };
+    const claude = new ClaudeCodeBackendAdapter();
+    for (const effort of ['low', 'medium', 'high', 'max'] as const) {
+      const cmd = claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', effort, context: 'default' } });
+      expect(cmd.args.slice(cmd.args.indexOf('--effort'), cmd.args.indexOf('--effort') + 2)).toEqual(['--effort', effort]);
+      expect(cmd.args).not.toContain('--context');
+    }
+    expect(claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', context: null } }).args).not.toContain('--context');
+    for (const effort of ['none', 'minimal', 'xhigh'] as const) {
+      expect(() => claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', effort } })).toThrow(/does not support reasoning effort/);
+    }
+    expect(() => claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', context: 'long_context' } })).toThrow(/does not support context/);
+    const copilot = new CopilotBackendAdapter().buildCommand({ ...base, model: { model: 'gpt', tier: 'balanced', effort: 'xhigh', context: 'long_context' } });
+    expect(copilot.args).toContain('--reasoning-effort');
+    expect(copilot.args.slice(copilot.args.indexOf('--context'), copilot.args.indexOf('--context') + 2)).toEqual(['--context', 'long_context']);
+  });
+
   describe('replay backend end-to-end execution through SandboxExecutor', () => {
     const scratchDirs: string[] = [];
 
@@ -308,6 +327,33 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       for (const dir of scratchDirs.splice(0)) {
         await rm(dir, { recursive: true, force: true });
       }
+    });
+
+    it('only uses task-scoped fixtures by default and requires explicit generic opt-in', async () => {
+      const prompt = await makePrompt('implementer');
+      const req = { role: 'implementer' as const, taskId: 'task-a', attempt: 2, prompt };
+      expect(getReplayCandidateFilenames(req)).toEqual(['implementer__task-a__attempt-2.json', 'implementer__task-a.json']);
+      const optIn = getReplayCandidateFilenames(req, { allowGenericFallback: true });
+      expect(optIn).toContain('implementer__attempt-2.json');
+      expect(optIn).toContain('implementer.json');
+      expect(getReplayCandidateFilenames({ ...req, taskId: 'task-b' })).not.toContain('implementer__task-a.json');
+      expect(getReplayCandidateFilenames({ ...req, taskId: 'task/a' })).not.toEqual(getReplayCandidateFilenames({ ...req, taskId: 'task_a' }));
+      expect(getReplayCandidateFilenames({ ...req, taskId: undefined })).toContain('implementer.json');
+      const dir = join(process.cwd(), `.test-replay-fallback-${Date.now()}`);
+      scratchDirs.push(dir);
+      await writeReplayFixture(dir, 'implementer.json', { textContent: 'generic' });
+      await writeReplayFixture(dir, 'implementer__task-a.json', { textContent: 'exact' });
+      const read = async (adapter: ReplayBackendAdapter, taskId: string) => {
+        const cmd = adapter.buildCommand({ ...req, taskId, capabilities: [], model: { model: 'replay', tier: 'balanced' } });
+        try {
+          return (await execFileAsync(cmd.command, [...cmd.args], { cwd: process.cwd() })).stdout;
+        } catch (err) {
+          return (err as { stderr: string }).stderr;
+        }
+      };
+      expect(await read(new ReplayBackendAdapter(dir), 'task-a')).toContain('exact');
+      expect(await read(new ReplayBackendAdapter(dir), 'task-b')).toContain('No replay fixture');
+      expect(await read(new ReplayBackendAdapter(dir, true), 'task-b')).toContain('generic');
     });
 
     it('reads recorded replay fixtures from replayDir via sandbox.exec without spawning directly', async () => {
@@ -405,10 +451,57 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
         status: 'ok',
       });
     });
+
+    it('rejects a replay fixture that reports a different task even when generic fallback is opted in', async () => {
+      const replayDir = join(process.cwd(), `.test-replay-mismatch-${Date.now()}`);
+      scratchDirs.push(replayDir);
+      await writeReplayFixture(replayDir, 'implementer.json', {
+        textContent: `\`\`\`aamf-json\n${JSON.stringify({ status: 'completed', summary: 'wrong task', taskId: 'other' })}\n\`\`\``,
+      });
+      const prompt = await makePrompt('implementer');
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime: 'replay', replayDir, allowGenericReplayFallback: true }),
+        sandbox: { confined: true, exec: async req => {
+          const { stdout, stderr } = await execFileAsync(req.command, [...(req.args ?? [])], { cwd: req.cwd });
+          return { exitCode: 0, stdout, stderr, durationMs: 1, timedOut: false };
+        } },
+      });
+      const result = await launcher.launch({ role: 'implementer', stage: 3, generation: 0, prompt, cwd: process.cwd(), taskId: 'requested' });
+      expect(result).toMatchObject({ ok: false, errorKind: 'semantic', output: { taskId: 'other' } });
+      if (!result.ok) expect(result.error).toContain('does not match requested task "requested"');
+    });
   });
 });
 
 describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
+  it('does not silently succeed on needs-review and preserves actionable evidence or E2E defect intent', async () => {
+    const launch = async (role: 'implementer' | 'auditor' | 'e2e-tester', payload: Record<string, unknown>) => {
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime: 'claude-code' }),
+        sandbox: { confined: true, exec: async () => ({
+          exitCode: 0, stdout: JSON.stringify({ type: 'result', is_error: false, result: `\`\`\`aamf-json\n${JSON.stringify(payload)}\n\`\`\`` }),
+          stderr: '', durationMs: 1, timedOut: false,
+        }) },
+      });
+      const prompt = await new PromptAssembler(makeSpec()).assemble({ role });
+      return launcher.launch({ role, stage: role === 'e2e-tester' ? 5 : 3, generation: 0, prompt, cwd: '/work' });
+    };
+    const incomplete = await launch('implementer', { status: 'needs-review', summary: 'partial', taskId: 'task', outputFiles: ['partial.rs'] });
+    expect(incomplete).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { outputFiles: ['partial.rs'] } });
+    const finding = { id: 'parity:src/lib.rs:run', severity: 'major', category: 'parity', message: 'wrong result', repairPaths: ['src/lib.rs'] };
+    const audit = await launch('auditor', { status: 'needs-review', summary: 'evidence', passed: false, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] }, findings: [finding] });
+    expect(audit).toMatchObject({ ok: true, outcome: 'needs-review', output: { findings: [finding], coverage: { checkedFiles: ['src/lib.rs'] } } });
+    const noEvidence = await launch('auditor', { status: 'needs-review', summary: 'unverified', passed: false, coverage: { checkedFiles: [], checkedSymbols: [] } });
+    expect(noEvidence).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { passed: false } });
+    const contradictory = await launch('auditor', { status: 'needs-review', summary: 'unverified pass', passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] } });
+    expect(contradictory).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { passed: true } });
+    const e2e = await launch('e2e-tester', { status: 'needs-review', summary: 'production defect', notes: 'keep accurate test', outputFiles: ['tests/e2e.rs'] });
+    expect(e2e).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { notes: 'keep accurate test', outputFiles: ['tests/e2e.rs'] } });
+    const api = { targetUnit: 'core', kind: 'additive', reason: 'missing API', proposedApi: 'pub fn core()' };
+    expect(await launch('implementer', { status: 'needs-review', summary: 'API handoff', taskId: 'task', apiChangeRequest: api }))
+      .toMatchObject({ ok: true, outcome: 'needs-review', output: { apiChangeRequest: api } });
+  });
+
   it('rejects a role outside its registered stages before dispatch', async () => {
     const exec = vi.fn();
     const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec } });

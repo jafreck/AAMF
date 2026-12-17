@@ -48,6 +48,7 @@ import type { AssembledPrompt } from './prompt-assembler.js';
 import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
   createBackendAdapter,
+  ReplayBackendAdapter,
   type AgentBackendAdapter,
   type BackendParsedOutput,
   type McpServerConfig,
@@ -263,6 +264,7 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
   | {
       readonly ok: true;
       readonly role: R;
+      readonly outcome?: 'needs-review';
       readonly output: RoleOutputMap[R];
       readonly rawText: string;
       readonly model: ResolvedModel;
@@ -273,6 +275,7 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
       readonly ok: false;
       readonly role: R;
       readonly errorKind: LaunchFailureKind;
+      readonly outcome?: 'needs-review';
       readonly error: string;
       readonly output?: RoleOutputMap[R];
       readonly rawText: string;
@@ -280,6 +283,24 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
       readonly invocation: InvocationRecord;
       readonly transportRetries: number;
     };
+
+/** A review may hand off evidence or a structured API/repair action, but cannot pass an audit or E2E role implicitly. */
+function actionableReview<R extends AgentRole>(role: R, output: RoleOutputMap[R]): boolean {
+  if (role === 'auditor' && (output as RoleOutputMap['auditor']).passed) return false;
+  if (role === 'implementer' || role === 'resolver' || role === 'auditor') {
+    const handoff = output as RoleOutputMap['implementer' | 'resolver' | 'auditor'];
+    if (handoff.apiChangeRequest) return true;
+  }
+  if (role === 'auditor') {
+    const audit = output as RoleOutputMap['auditor'];
+    return !audit.passed && audit.findings.length > 0;
+  }
+  if (role === 'resolver') {
+    const repair = output as RoleOutputMap['resolver'];
+    return repair.resolvedFindingIds.length > 0 || repair.modifiedFiles.length > 0;
+  }
+  return false;
+}
 
 function dedupeStrings(values: readonly (string | undefined)[]): string[] {
   const seen = new Set<string>();
@@ -347,6 +368,7 @@ export class AgentLauncher {
     this.backend = options.backend
       ?? createBackendAdapter(options.spec.agents.runtime, {
         replayDir: options.spec.agents.replayDir,
+        allowGenericReplayFallback: options.spec.agents.allowGenericReplayFallback,
       });
     this.onInvocation = options.onInvocation;
     this.onInvocationStart = options.onInvocationStart;
@@ -603,6 +625,7 @@ export class AgentLauncher {
           unitId: req.unitId,
           attempt: semanticAttempt,
           replayDir: this.spec.agents.replayDir,
+          ...(this.spec.agents.allowGenericReplayFallback ? { allowGenericReplayFallback: true } : {}),
           extraEnv: req.extraEnv,
         });
         const execute = async (receipt?: CopilotUsageReceipt) => {
@@ -814,19 +837,25 @@ export class AgentLauncher {
         };
       }
 
-      if (
-        isPlainRecord(roleParsed.data)
-        && roleParsed.data['status'] === 'failed'
-      ) {
+      if (this.backend instanceof ReplayBackendAdapter && req.taskId && roleParsed.data && 'taskId' in roleParsed.data
+        && roleParsed.data.taskId !== req.taskId) {
+        const error = `Replay fixture taskId "${roleParsed.data.taskId}" does not match requested task "${req.taskId}"`;
+        const invocation = await emitRecord('failed', error);
+        return { ok: false, role: req.role, errorKind: 'semantic', error, output: roleParsed.data, rawText: finalRawText, model, invocation, transportRetries };
+      }
+
+      const status = isPlainRecord(roleParsed.data) ? roleParsed.data['status'] : undefined;
+      if (status === 'failed' || (status === 'needs-review' && !actionableReview(req.role, roleParsed.data))) {
         const rawSummary = roleParsed.data['summary'];
         const error = typeof rawSummary === 'string' && rawSummary.length > 0
           ? rawSummary
-          : 'Agent reported status="failed"';
+          : `Agent reported status="${String(status)}"`;
         const invocation = await emitRecord('failed', error);
         return {
           ok: false,
           role: req.role,
           errorKind: 'semantic',
+          ...(status === 'needs-review' ? { outcome: 'needs-review' } : {}),
           error,
           output: roleParsed.data,
           rawText: finalRawText,
@@ -840,6 +869,7 @@ export class AgentLauncher {
       return {
         ok: true,
         role: req.role,
+        ...(status === 'needs-review' ? { outcome: 'needs-review' } : {}),
         output: roleParsed.data,
         rawText: finalRawText,
         model,

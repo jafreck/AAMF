@@ -24,7 +24,7 @@ import {
   type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
 import type { AgentCapability, AgentRole } from '../spec/contracts.js';
-import type { AgentRuntime } from '../spec/schema.js';
+import { claudeModelControlError, type AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
 import { hasCompleteAamfJsonBlock } from './role-schemas.js';
@@ -54,6 +54,7 @@ export interface BackendCommandRequest {
   readonly attempt?: number;
   readonly platform?: NodeJS.Platform;
   readonly replayDir?: string;
+  readonly allowGenericReplayFallback?: boolean;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
 }
 
@@ -521,6 +522,15 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     if (disallowedTools.length > 0) {
       args.push('--disallowedTools', disallowedTools.join(','));
     }
+    if (req.model.effort !== undefined) {
+      const error = claudeModelControlError('effort', req.model.effort);
+      if (error) throw new Error(error);
+      args.push('--effort', req.model.effort);
+    }
+    if (typeof req.model.context === 'string') {
+      const error = claudeModelControlError('context', req.model.context);
+      if (error) throw new Error(error);
+    }
 
     args.push('--strict-mcp-config');
     if (authorizedMcp) {
@@ -601,7 +611,7 @@ const REPLAY_READER_SCRIPT = [
 ].join('\n');
 
 function sanitizeReplayKey(value: string): string {
-  return value.replace(/[^A-Za-z0-9._-]+/g, '_');
+  return value.replace(/[^A-Za-z0-9._-]/g, (char) => `~${char.codePointAt(0)!.toString(16)}`);
 }
 
 /**
@@ -611,12 +621,14 @@ function sanitizeReplayKey(value: string): string {
  */
 export function getReplayCandidateFilenames(req: Pick<
   BackendCommandRequest,
-  'role' | 'taskId' | 'attempt' | 'prompt'
->): string[] {
+  'role' | 'taskId' | 'attempt' | 'prompt' | 'allowGenericReplayFallback'
+>, options: { readonly allowGenericFallback?: boolean } | boolean = {}): string[] {
   const candidates: string[] = [];
   const role = sanitizeReplayKey(req.role);
   const task = req.taskId ? sanitizeReplayKey(req.taskId) : undefined;
   const attempt = req.attempt;
+  const allowGeneric = req.allowGenericReplayFallback
+    ?? (typeof options === 'boolean' ? options : options.allowGenericFallback) ?? false;
   const promptHash = createHash('sha256')
     .update(req.prompt.combinedPrompt, 'utf-8')
     .digest('hex')
@@ -628,6 +640,7 @@ export function getReplayCandidateFilenames(req: Pick<
   if (task) {
     candidates.push(`${role}__${task}.json`);
   }
+  if (task && !allowGeneric) return candidates;
   if (attempt !== undefined) {
     candidates.push(`${role}__attempt-${attempt}.json`);
   }
@@ -652,14 +665,20 @@ export async function writeReplayFixture(
 export class ReplayBackendAdapter implements AgentBackendAdapter {
   readonly name = 'replay' as const;
 
-  constructor(private readonly defaultReplayDir?: string) {}
+  constructor(
+    private readonly defaultReplayDir?: string,
+    private readonly allowGenericFallback: boolean | { readonly allowGenericFallback?: boolean } = false,
+  ) {}
 
   buildCommand(req: BackendCommandRequest): BackendCommandSpec {
     const replayDir = req.replayDir ?? this.defaultReplayDir;
     if (!replayDir) {
       throw new Error('ReplayBackendAdapter requires `agents.replayDir` to be configured');
     }
-    const candidates = getReplayCandidateFilenames(req);
+    const candidates = getReplayCandidateFilenames(req, {
+      allowGenericFallback: typeof this.allowGenericFallback === 'boolean'
+        ? this.allowGenericFallback : this.allowGenericFallback.allowGenericFallback,
+    });
     return {
       command: process.execPath,
       args: ['-e', REPLAY_READER_SCRIPT, replayDir, ...candidates],
@@ -730,6 +749,7 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
 
 export interface BackendAdapterOptions {
   readonly replayDir?: string;
+  readonly allowGenericReplayFallback?: boolean;
 }
 
 export function createBackendAdapter(
@@ -742,6 +762,6 @@ export function createBackendAdapter(
     case 'claude-code':
       return new ClaudeCodeBackendAdapter();
     case 'replay':
-      return new ReplayBackendAdapter(options.replayDir);
+      return new ReplayBackendAdapter(options.replayDir, options.allowGenericReplayFallback);
   }
 }

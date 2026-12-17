@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   PromptAssembler,
+  budgetPromptLines,
+  renderDiagnosticPack,
+  truncateUtf8,
   type DiagnosticPack,
   type UnitPrefixInput,
 } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
 import type { TaskSpec } from '../../src/spec/contracts.js';
 
-function makeSpec() {
+function makeSpec(allowExternalDependencies = true) {
   return parseMigrationSpec({
     projectName: 'codec-mig',
     source: {
@@ -25,6 +28,7 @@ function makeSpec() {
     policy: {
       style: 'native-rewrite',
       apiCompatibility: 'strict',
+      allowExternalDependencies,
       prohibitedDependencies: ['unsafe-c-wrapper'],
       nonFunctionalRequirements: ['Zero panics on untrusted input'],
       waivers: [
@@ -55,6 +59,53 @@ function makeTask(id: string, name: string, file: string): TaskSpec {
 }
 
 describe('PromptAssembler (3-layer prefix-cache-first)', () => {
+  it('shares clean UTF-8 line budgeting and exact diagnostic rendering', () => {
+    const lines = ['é'.repeat(20), 'x'.repeat(200), 'final'];
+    const budget = 125;
+    const bounded = budgetPromptLines(lines, { maxBytes: budget, moduleDocsDir: 'module-docs' });
+    expect(bounded).toContain('2 omitted; full inventory available in moduleDocsDir: module-docs');
+    expect(bounded).toContain('é'.repeat(20));
+    expect(Buffer.byteLength(bounded, 'utf-8')).toBeLessThanOrEqual(budget);
+    expect(truncateUtf8('😀😀', 4)).toBe('😀');
+    expect(truncateUtf8('😀😀', 3)).toBe('');
+    expect(truncateUtf8('😀😀', 8)).toBe('😀😀');
+    const pack: DiagnosticPack = { attempt: 2, reason: 'é', findings: [{ id: 'f', severity: 'major', category: 'parity', message: 'fix', repairPaths: ['src/a'] }] };
+    const rendered = renderDiagnosticPack(pack);
+    expect(rendered).toContain('[repair: src/a]');
+    expect(rendered).toContain('**Failure Reason**: é');
+    expect(budgetPromptLines(['first', 'second'], { maxBytes: 40, moduleDocsDir: 'docs', unit: 'line(s)' })).toBe('first\nsecond');
+  });
+
+  it('surfaces dependency policy in every role without leaking target state paths', async () => {
+    const assembler = new PromptAssembler(makeSpec(false));
+    for (const role of ['architect', 'implementer', 'auditor', 'resolver', 'e2e-tester', 'doc-writer'] as const) {
+      const prompt = await assembler.assemble({ role });
+      expect(prompt.systemPrefix).toContain('External Dependencies**: disabled');
+      expect(prompt.systemPrefix).toContain('do not add external dependencies');
+      expect(prompt.systemPrefix).toContain('target standard-library facilities only');
+    }
+    const enabled = await new PromptAssembler(makeSpec()).assemble({ role: 'implementer' });
+    expect(enabled.systemPrefix).toContain('External Dependencies**: allowed by policy');
+  });
+
+  it('invalidates explicit Layer 2 updates across roles while preserving stable hashes', async () => {
+    const assembler = new PromptAssembler(makeSpec());
+    const initial = { architecture: 'initial contract' };
+    const a = await assembler.assemble({ role: 'implementer', unitId: 'core', unit: initial });
+    const b = await assembler.assemble({ role: 'auditor', unitId: 'core' });
+    expect(b.layer2Sha256).toBe(a.layer2Sha256);
+    const updated = await assembler.assemble({ role: 'implementer', unitId: 'core', unit: { architecture: 'updated contract' } });
+    const auditor = await assembler.assemble({ role: 'auditor', unitId: 'core' });
+    expect(auditor.unitPrefix).toContain('updated contract');
+    expect(auditor.layer2Sha256).toBe(updated.layer2Sha256);
+    expect(auditor.layer2Sha256).not.toBe(a.layer2Sha256);
+    const restored = await assembler.assemble({ role: 'auditor', unitId: 'core', unit: initial });
+    expect(restored.layer2Sha256).toBe(a.layer2Sha256);
+    const implementer = await assembler.assemble({ role: 'implementer', unitId: 'core' });
+    expect(implementer.layer2Sha256).toBe(a.layer2Sha256);
+    assembler.invalidateUnit('core');
+    expect((await assembler.assemble({ role: 'auditor', unitId: 'core' })).unitPrefix).toBe('');
+  });
   it('includes exact partial-symbol implementation ranges in the task prompt', async () => {
     const assembler = new PromptAssembler(makeSpec());
     const prompt = await assembler.assemble({

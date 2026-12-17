@@ -15,9 +15,27 @@ import {
   resolveTemplatePath,
   roleHasCapability,
 } from '../../src/agents/index.js';
-import type { AgentRole } from '../../src/spec/contracts.js';
+import { BoundaryContractSchema, CycleBreakSchema, type AgentRole } from '../../src/spec/contracts.js';
 
 describe('roles, templates, and schemas', () => {
+  it('reuses canonical boundary and cycle contracts without losing units or shared-type defaults', () => {
+    const unit = { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: [], dependsOn: [] };
+    const boundary = { unitId: 'core', contract: 'Shared ABI' };
+    const cycle = { fromUnit: 'core', toUnit: 'app', contract: 'Callback seam', units: ['core', 'app', 'mid'] };
+    const parsed = ArchitectOutputSchema.parse({
+      status: 'completed', summary: 'Plan', units: [unit], patterns: 'patterns',
+      boundaryContracts: [boundary, { ...boundary, contract: 'Second ABI', sharedTypes: ['Handle'] }],
+      cycleBreaks: [cycle],
+    });
+    expect(parsed.boundaryContracts).toEqual([{ ...boundary, sharedTypes: [] }, { ...boundary, contract: 'Second ABI', sharedTypes: ['Handle'] }]);
+    expect(parsed.cycleBreaks).toEqual([cycle]);
+    expect(BoundaryContractSchema.parse(boundary)).toEqual(boundary);
+    expect(CycleBreakSchema.parse(cycle)).toEqual(cycle);
+    expect(ArchitectOutputSchema.safeParse({ status: 'completed', summary: 'Plan', units: [unit], patterns: 'patterns',
+      cycleBreaks: [{ ...cycle, extra: true }] }).success).toBe(false);
+    expect(renderSchemaSummary('architect')).toContain('"units"');
+  });
+
   it('registers all roles with expected stages, tiers, read-only flags, and sandbox profiles', () => {
     expect(AGENT_ROLES).toEqual([
       'architect',

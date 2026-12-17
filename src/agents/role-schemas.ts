@@ -8,7 +8,9 @@
 import { z } from 'zod';
 import { extractCadreJsonWithError } from '@cadre-dev/framework/runtime';
 import {
+  BoundaryContractSchema,
   CompilationUnitSpecSchema,
+  CycleBreakSchema,
   DeclarativeWiringDeltaSchema,
   GateFindingSchema,
   type AgentRole,
@@ -30,11 +32,9 @@ const BaseRoleOutputFields = {
 
 // ─── Role Output Schemas ─────────────────────────────────────────────────────
 
-export const BoundaryContractSpecSchema = z.object({
-  unitId: z.string().min(1),
-  contract: z.string().min(1),
-  sharedTypes: z.array(z.string().min(1)).default([]),
-}).strict();
+export const BoundaryContractSpecSchema = BoundaryContractSchema.extend({
+  sharedTypes: BoundaryContractSchema.shape.sharedTypes.unwrap().default([]),
+});
 
 export type BoundaryContractSpec = z.infer<typeof BoundaryContractSpecSchema>;
 
@@ -46,11 +46,7 @@ export const ArchitectSubmoduleSplitSchema = z.object({
   symbols: z.array(z.string().min(1)).optional(),
 }).strict();
 
-export const ArchitectCycleBreakSchema = z.object({
-  fromUnit: z.string().min(1),
-  toUnit: z.string().min(1),
-  contract: z.string().min(1),
-}).strict();
+export const ArchitectCycleBreakSchema = CycleBreakSchema;
 
 export const ArchitectOutputSchema = z.object({
   ...BaseRoleOutputFields,

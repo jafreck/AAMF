@@ -229,7 +229,7 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
     });
   });
 
-  it('routes localized-fix attempt 2 of frontier implementer tasks to balanced with escalated effort, escalating back to frontier on attempt >= 3', () => {
+  it('prioritizes configured attempt-2 escalation over localized fixes and preserves the fallback when escalation is not active', () => {
     const spec = makeSpec({
       tiers: {
         fast: { model: 'fast-model', effort: 'low' },
@@ -252,14 +252,13 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       effort: 'high',
     });
 
-    // Attempt 2 with retryKind='localized-fix': routes to balanced with maxEffort(balanced.effort, retryEscalation.effort)
+    // An active configured escalation overrides the localized optimization.
     expect(
       resolveAgentModel(spec, 'implementer', { difficulty: 'high', attempt: 2, retryKind: 'localized-fix' }),
     ).toEqual({
-      tier: 'balanced',
-      model: 'balanced-model',
+      tier: 'frontier',
+      model: 'frontier-model',
       effort: 'max',
-      context: 'default',
     });
 
     // Attempt 2 with retryKind='full' or omitted: stays on frontier with monotonic escalation
@@ -287,7 +286,7 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       effort: 'max',
     });
 
-    // When retryEscalation has no effort, falls back to maxEffort(balanced.effort, 'xhigh')
+    // A future escalation does not leak effort or model into attempt 2.
     const specNoEscEffort = makeSpec({
       tiers: {
         fast: { model: 'fast-model', effort: 'low' },
@@ -295,8 +294,10 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
         frontier: { model: 'frontier-model', effort: 'high' },
       },
       retryEscalation: {
-        onAttempt: 2,
+        onAttempt: 3,
         tier: 'frontier',
+        model: 'future-model',
+        effort: 'max',
       },
     });
     expect(
@@ -310,6 +311,17 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       model: 'balanced-model',
       effort: 'xhigh',
     });
+    expect(resolveAgentModel(specNoEscEffort, 'implementer', {
+      difficulty: 'high', attempt: 3, retryKind: 'localized-fix',
+    })).toEqual({ tier: 'frontier', model: 'future-model', effort: 'max' });
+
+    const specNoEscalation = makeSpec({ tiers: {
+      balanced: { model: 'balanced-model', effort: 'medium', context: 'default' },
+      frontier: { model: 'frontier-model', effort: 'high' },
+    } });
+    expect(resolveAgentModel(specNoEscalation, 'implementer', {
+      difficulty: 'high', attempt: 2, retryKind: 'localized-fix',
+    })).toEqual({ tier: 'balanced', model: 'balanced-model', effort: 'xhigh', context: 'default' });
 
     // Explicit byRole.implementer.model pin is respected and NOT downgraded to balanced
     const specPinned = makeSpec({

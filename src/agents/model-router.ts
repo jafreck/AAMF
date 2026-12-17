@@ -30,8 +30,7 @@ export interface ResolveModelOptions {
   /**
    * Optional retry classification for `implementer` retries:
    * - `'localized-fix'`: allows attempt 2 of a frontier-difficulty task to use the
-   *   faster `balanced` coding tier with escalated effort for localized build/test
-   *   or 1–2 finding fixes before escalating back to `frontier` on attempt >= 3.
+   *   faster `balanced` coding tier when no configured escalation is active.
    * - `'full'` (or omitted): keeps standard strictly monotonic retry escalation.
    */
   readonly retryKind?: RetryKind;
@@ -174,12 +173,16 @@ export function resolveAgentModel(
     resolved = applyOverride(spec, resolved, roleOverride);
   }
 
-  // Localized attempt-2 fix optimization for frontier-routed implementer tasks:
-  // when attempt === 2, retryKind === 'localized-fix', base difficulty routed to
-  // frontier, and byRole.implementer did not explicitly pin a model, route to the
-  // faster `balanced` coding tier with escalated effort; attempt >= 3 escalates
-  // monotonically back up to `frontier`.
   const escalation = spec.agents.retryEscalation;
+  const escalationActive = role !== 'auditor' && escalation !== undefined && attempt >= escalation.onAttempt;
+
+  // Configured escalation is authoritative; the localized optimization is only
+  // a fallback for an attempt with no active configuration.
+  if (escalationActive) {
+    resolved = applyMonotonicEscalation(spec, resolved, escalation);
+    return resolved;
+  }
+
   if (
     role === 'implementer'
     && attempt === 2
@@ -189,24 +192,13 @@ export function resolveAgentModel(
     && roleOverride?.model === undefined
   ) {
     const balancedProfile = spec.agents.tiers.balanced;
-    const escalatedEffort = maxEffort(
-      balancedProfile.effort,
-      escalation?.effort ?? 'xhigh',
-    );
+    const escalatedEffort = maxEffort(balancedProfile.effort, 'xhigh');
     return {
       tier: 'balanced',
       model: balancedProfile.model,
       ...(escalatedEffort !== undefined ? { effort: escalatedEffort } : {}),
       ...(balancedProfile.context !== undefined ? { context: balancedProfile.context } : {}),
     };
-  }
-
-  // Step 1 (highest priority): monotonic retry escalation when `attempt >= onAttempt`.
-  // Exempt `auditor` from retryEscalation: bounded re-audits verify an already-frozen
-  // queue F_0, and escalating auditor effort (e.g. high -> xhigh) makes re-audits
-  // slower and more adversarial than Sweep 1, impeding convergence.
-  if (role !== 'auditor' && escalation !== undefined && attempt >= escalation.onAttempt) {
-    resolved = applyMonotonicEscalation(spec, resolved, escalation);
   }
 
   return resolved;

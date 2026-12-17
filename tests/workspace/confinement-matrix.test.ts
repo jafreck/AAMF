@@ -259,7 +259,7 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
     const fakeClaudeCli = await createFakeAgentCli(fakeBinDir, 'claude-code');
 
     // Write deterministic replay fixtures for ReplayBackendAdapter
-    await writeReplayFixture(replayDir, 'implementer.json', {
+    await writeReplayFixture(replayDir, 'implementer__t-replay.json', {
       textContent: `Done.\n\n\`\`\`aamf-json\n${JSON.stringify({
         status: 'completed',
         summary: 'replay-implementer-ok',

@@ -14,8 +14,8 @@ import { join } from 'node:path';
 import {
   analyzeConsumerClusters, buildDirectedFileCallGraph, buildFreezePlanOptions, computePreProposalBoundarySummary, computeProposalBoundaryReview, estimateUnitDagCriticalPath, freezeExecutablePlan, normalizeSourcePath, renderStructuralHintsMarkdown, validateArchitectureProposal, type ArchitectureProposal, type ConsumerClusterHint, type DirectedFileCallGraph, type ProposalBoundaryReview, type ProposalValidationResult, type StructuralHintsReport, type UnitDagCriticalPathReport, } from '../../../analysis/index.js';
 import {
-  DEFAULT_MAX_DYNAMIC_BYTES, type ArchitectOutput, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
-import type { GateFinding } from '../../../spec/contracts.js';
+  DEFAULT_MAX_DYNAMIC_BYTES, budgetPromptLines, renderDiagnosticPack, type ArchitectOutput, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
+import { BoundaryContractSchema, type GateFinding } from '../../../spec/contracts.js';
 import { atomicWrite, ensureDir, writeJson } from '../../../util/fs.js';
 import {
   launchStageAgent, type SchedulingRefinementPlanSnapshot, type SchedulingRefinementRecord, type Stage1Output } from '../../types.js';
@@ -44,125 +44,30 @@ const MAX_TASK_COUNT_DELTA_RATIO = 0.20;
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 function architectOutputToProposal(output: ArchitectOutput): ArchitectureProposal {
-  const contractByUnit = new Map<string, string>();
-  for (const bc of output.boundaryContracts) {
-    if (!contractByUnit.has(bc.unitId)) {
-      contractByUnit.set(bc.unitId, bc.contract);
-    }
-  }
-
-  const units = output.units.map((u) => {
-    const inferredContract = u.externalContract ?? contractByUnit.get(u.id);
-    return {
-      ...u,
-      ...(inferredContract !== undefined ? { externalContract: inferredContract } : {}),
-    };
-  });
-
   const hasSplits =
     output.submoduleSplits !== undefined && Object.keys(output.submoduleSplits).length > 0;
   const hasCycleBreaks = output.cycleBreaks !== undefined && output.cycleBreaks.length > 0;
   const hasBoundaryContracts = output.boundaryContracts.length > 0;
   return {
-    units,
+    units: output.units,
     ...(hasSplits ? { submoduleSplits: output.submoduleSplits } : {}),
     ...(hasCycleBreaks ? { cycleBreaks: output.cycleBreaks } : {}),
-    ...(hasBoundaryContracts
-      ? {
-          boundaryContracts: output.boundaryContracts.map((bc) => ({
-            unitId: bc.unitId,
-            contract: bc.contract,
-            ...(bc.sharedTypes.length > 0 ? { sharedTypes: [...bc.sharedTypes] } : {}),
-          })),
-        }
-      : {}),
+    ...(hasBoundaryContracts ? {
+      boundaryContracts: output.boundaryContracts.map((bc) => BoundaryContractSchema.parse({
+        unitId: bc.unitId,
+        contract: bc.contract,
+        ...(bc.sharedTypes.length > 0 ? { sharedTypes: bc.sharedTypes } : {}),
+      })),
+    } : {}),
   };
 }
 
 function estimateDiagnosticBytes(pack?: PromptDiagnosticPack): number {
-  if (!pack) return 0;
-  let bytes = Buffer.byteLength(pack.reason, 'utf-8') + 256;
-  if (pack.commandOutput) bytes += Buffer.byteLength(pack.commandOutput, 'utf-8') + 64;
-  if (pack.failedDiff) bytes += Buffer.byteLength(pack.failedDiff, 'utf-8') + 64;
-  for (const f of pack.findings ?? []) {
-    bytes +=
-      Buffer.byteLength(f.id, 'utf-8')
-      + Buffer.byteLength(f.category, 'utf-8')
-      + Buffer.byteLength(f.message, 'utf-8')
-      + Buffer.byteLength(f.filePath ?? '', 'utf-8')
-      + Buffer.byteLength(f.suggestedFix ?? '', 'utf-8')
-      + 48;
-  }
-  return bytes;
+  return pack ? Buffer.byteLength(renderDiagnosticPack(pack), 'utf-8') + 2 : 0;
 }
 
-function truncateUtf8Clean(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return '';
-  if (Buffer.byteLength(text, 'utf-8') <= maxBytes) return text;
-  const buf = Buffer.from(text, 'utf-8');
-  let cut = Math.min(maxBytes, buf.length);
-  while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) {
-    cut -= 1;
-  }
-  return buf.subarray(0, cut).toString('utf-8');
-}
-
-function budgetLineList(
-  items: readonly string[],
-  maxBytes: number,
-  moduleDocsDir: string,
-): string {
-  if (items.length === 0) return '*(none)*';
-  const full = items.join('\n');
-  if (Buffer.byteLength(full, 'utf-8') <= maxBytes) return full;
-
-  const worstNotice = `\n... (${items.length} omitted; full inventory available in moduleDocsDir: ${moduleDocsDir})`;
-  const noticeReserve = Buffer.byteLength(worstNotice, 'utf-8');
-  const contentBudget = Math.max(0, maxBytes - noticeReserve);
-
-  const kept: string[] = [];
-  let usedBytes = 0;
-  for (const item of items) {
-    const lineBytes = Buffer.byteLength(item, 'utf-8') + (kept.length > 0 ? 1 : 0);
-    if (usedBytes + lineBytes > contentBudget) break;
-    kept.push(item);
-    usedBytes += lineBytes;
-  }
-
-  const omitted = items.length - kept.length;
-  const notice = `... (${omitted} omitted; full inventory available in moduleDocsDir: ${moduleDocsDir})`;
-  if (kept.length === 0) {
-    return truncateUtf8Clean(notice, maxBytes);
-  }
-  return `${kept.join('\n')}\n${notice}`;
-}
-
-function budgetMarkdownSection(
-  text: string,
-  maxBytes: number,
-  moduleDocsDir: string,
-): string {
-  if (Buffer.byteLength(text, 'utf-8') <= maxBytes) return text;
-  const lines = text.split('\n');
-  const worstNotice = `\n... (${lines.length} line(s) omitted; full inventory available in moduleDocsDir: ${moduleDocsDir})`;
-  const reserve = Buffer.byteLength(worstNotice, 'utf-8');
-  const contentBudget = Math.max(0, maxBytes - reserve);
-
-  const kept: string[] = [];
-  let usedBytes = 0;
-  for (const line of lines) {
-    const lineBytes = Buffer.byteLength(line, 'utf-8') + (kept.length > 0 ? 1 : 0);
-    if (usedBytes + lineBytes > contentBudget) break;
-    kept.push(line);
-    usedBytes += lineBytes;
-  }
-
-  const omitted = lines.length - kept.length;
-  const notice = `... (${omitted} line(s) omitted; full inventory available in moduleDocsDir: ${moduleDocsDir})`;
-  if (kept.length === 0) {
-    return truncateUtf8Clean(notice, maxBytes);
-  }
-  return `${kept.join('\n')}\n${notice}`;
+function cycleUnitsNote(units: readonly string[] | undefined): string {
+  return units?.length ? ` [units: ${units.join(', ')}]` : '';
 }
 
 interface ArchitectInputCache {
@@ -280,35 +185,31 @@ function buildBudgetedArchitectSections(
 
   const sections: Record<string, string> = {
     'Codebase Summary': summaryBlock,
-    'In-Scope Source Files (100% Ownership Required)': budgetLineList(
+    'In-Scope Source Files (100% Ownership Required)': budgetPromptLines(
       cache.fileItems,
-      budgetFor(fileWeight),
-      cache.moduleDocsDir,
+      { maxBytes: budgetFor(fileWeight), moduleDocsDir: cache.moduleDocsDir, empty: '*(none)*' },
     ),
     'File-Level Call SCCs':
       cache.sccItems.length > 0
-        ? budgetLineList(cache.sccItems, budgetFor(sccWeight), cache.moduleDocsDir)
+        ? budgetPromptLines(cache.sccItems, { maxBytes: budgetFor(sccWeight), moduleDocsDir: cache.moduleDocsDir })
         : '*(none — source file call graph is acyclic)*',
-    '$0 Lore Boundary Review (Pre-Proposal)': budgetMarkdownSection(
-      cache.preBoundaryMarkdown,
-      budgetFor(boundaryWeight),
-      cache.moduleDocsDir,
+    '$0 Lore Boundary Review (Pre-Proposal)': budgetPromptLines(
+      cache.preBoundaryMarkdown.split('\n'),
+      { maxBytes: budgetFor(boundaryWeight), moduleDocsDir: cache.moduleDocsDir, unit: 'line(s)' },
     ),
   };
 
   if (cache.structuralHintsMarkdown) {
-    sections['$0 Structural Hints (Candidate Consumer Clusters)'] = budgetMarkdownSection(
-      cache.structuralHintsMarkdown,
-      budgetFor(hintsWeight),
-      cache.moduleDocsDir,
+    sections['$0 Structural Hints (Candidate Consumer Clusters)'] = budgetPromptLines(
+      cache.structuralHintsMarkdown.split('\n'),
+      { maxBytes: budgetFor(hintsWeight), moduleDocsDir: cache.moduleDocsDir, unit: 'line(s)' },
     );
   }
 
   if (cache.giantSymbolItems.length > 0) {
-    sections['Giant Monolithic Symbols (Consider submoduleSplits)'] = budgetLineList(
+    sections['Giant Monolithic Symbols (Consider submoduleSplits)'] = budgetPromptLines(
       cache.giantSymbolItems,
-      budgetFor(giantsWeight),
-      cache.moduleDocsDir,
+      { maxBytes: budgetFor(giantsWeight), moduleDocsDir: cache.moduleDocsDir },
     );
   }
 
@@ -355,7 +256,7 @@ function renderArchitectureMarkdown(
   if (proposal.cycleBreaks && proposal.cycleBreaks.length > 0) {
     lines.push('## Cross-Unit Cycle Breaks', '');
     for (const cb of proposal.cycleBreaks) {
-      lines.push(`- \`${cb.fromUnit}\` <-> \`${cb.toUnit}\`: ${cb.contract}`);
+      lines.push(`- \`${cb.fromUnit}\` <-> \`${cb.toUnit}\`${cycleUnitsNote(cb.units)}: ${cb.contract}`);
     }
     lines.push('');
   }
@@ -380,7 +281,7 @@ function deriveCharterMarkdown(
   if (output.charter && output.charter.trim().length > 0) {
     const base = output.charter.trimEnd();
     const missingCycleBreaks = (proposal.cycleBreaks ?? []).filter(
-      (cb) => !base.includes(cb.contract),
+      (cb) => !base.includes(cb.contract) || (cb.units?.length && !base.includes(cycleUnitsNote(cb.units))),
     );
     const missingBoundaries = output.boundaryContracts.filter(
       (bc) => !base.includes(bc.contract),
@@ -392,7 +293,7 @@ function deriveCharterMarkdown(
     if (missingCycleBreaks.length > 0) {
       appended.push('### Cross-Unit Cycle Breaks', '');
       for (const cb of missingCycleBreaks) {
-        appended.push(`- **\`${cb.fromUnit}\` <-> \`${cb.toUnit}\`**: ${cb.contract}`);
+        appended.push(`- **\`${cb.fromUnit}\` <-> \`${cb.toUnit}\`**${cycleUnitsNote(cb.units)}: ${cb.contract}`);
       }
       appended.push('');
     }
@@ -425,7 +326,7 @@ function deriveCharterMarkdown(
   if (proposal.cycleBreaks && proposal.cycleBreaks.length > 0) {
     lines.push('## Cross-Unit Cycle Breaks', '');
     for (const cb of proposal.cycleBreaks) {
-      lines.push(`- **\`${cb.fromUnit}\` <-> \`${cb.toUnit}\`**: ${cb.contract}`);
+      lines.push(`- **\`${cb.fromUnit}\` <-> \`${cb.toUnit}\`**${cycleUnitsNote(cb.units)}: ${cb.contract}`);
     }
     lines.push('');
   }
