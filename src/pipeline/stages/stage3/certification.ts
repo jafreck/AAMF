@@ -43,6 +43,25 @@ function auditRequestId(request: ApiChangeRequest, attempt: number): string {
   return JSON.stringify([attempt, request.targetUnit.trim(), request.proposedApi.replace(/\r\n/g, '\n').trim()]);
 }
 
+function nextAuditRequestId(state: UnitAuditWip | undefined, request: ApiChangeRequest, attempt: number): string {
+  const base = auditRequestId(request, attempt);
+  if (!state?.apiRequests?.some((entry) => entry.id === base)) return base;
+  const prior = state.apiRequests.find((entry) => entry.id === base)!;
+  if (prior.status === 'pending' || prior.status === 'dispatched' || (prior.status === 'merged' && !prior.rebasedTreeOid)) return base;
+  let occurrence = 2;
+  while (state.apiRequests.some((entry) => entry.id === `${base}:${occurrence}`)) occurrence++;
+  return `${base}:${occurrence}`;
+}
+
+function queueAuditRequests(state: UnitAuditWip, requests: readonly ApiChangeRequest[], attempt: number, source: string): UnitAuditWip {
+  for (const request of requests) {
+    const id = nextAuditRequestId(state, request, attempt);
+    if (state.apiRequests?.some((entry) => entry.id === id && (entry.status === 'pending' || entry.status === 'dispatched'))) continue;
+    state = transitionAuditRequest(state, { id, request, attempt, source, status: 'pending' });
+  }
+  return state;
+}
+
 async function runAuditRepairGroups<T>(input: {
   readonly ctx: PipelineContext;
   readonly unit: CompilationUnitSpec;
@@ -968,8 +987,9 @@ export async function runUnitGateOnBranch(input: {
     attempt: number,
     sourceLabel: string,
     replay = false,
+    persistedId?: string,
   ): Promise<{ readonly merged: boolean; readonly rebasedTreeOid?: string; readonly note?: string }> => {
-    const baseId = auditRequestId(req, attempt);
+    const baseId = persistedId ?? auditRequestId(req, attempt);
     const isAudit = sourceLabel !== 'deterministic resolver' && !sourceLabel.startsWith('deterministic resolver');
     let entry = isAudit ? auditWip?.apiRequests?.find((item) => item.id === baseId) : undefined;
     let id = baseId;
@@ -1025,7 +1045,7 @@ export async function runUnitGateOnBranch(input: {
         label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
         meta: { targetUnit: req.targetUnit, attempt, source: sourceLabel },
       },
-      () => input.apiEvolution.evolve(unit.id, req, attempt),
+      () => input.apiEvolution.evolve(unit.id, req, attempt, entry?.id),
     );
     unitApiBudget.recordOutcome(evo.merged, unitGateBudgetScope);
     if (evo.merged) {
@@ -1258,12 +1278,12 @@ export async function runUnitGateOnBranch(input: {
   let remainingFindings = sweep1.inUnitBlockingFindings;
   const frozenQueue = auditWip?.frozenFindings ?? remainingFindings;
   if (!auditWip && (frozenQueue.length > 0 || sweep1.apiChangeRequests.length > 0)) {
-    await saveAudit({
+    await saveAudit(queueAuditRequests({
       checkpointTree: activeTreeOid, waveBaseTree: activeTreeOid, round: 1, groups: [],
       frozenFindings: [...frozenQueue], remainingFindings: [...remainingFindings],
       shardReceipts: [...sweep1.gateResults],
       shardAssignments: sweep1.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
-    });
+    }, sweep1.apiChangeRequests, 1, 'Sweep 1 auditor'));
   }
 
   const verifyRetainedTree = async (tree: string): Promise<void> => {
@@ -1279,7 +1299,7 @@ export async function runUnitGateOnBranch(input: {
   // Dispatch any auditor-emitted apiChangeRequest from Sweep 1 before handing findings to resolver (Issue 8)
   const pendingRequests = (auditWip?.apiRequests ?? []).filter((entry) => entry.status === 'pending' || (entry.status === 'merged' && !entry.rebasedTreeOid));
   for (const entry of pendingRequests) {
-    const evo = await dispatchUnitGateApiEvolution(entry.request, entry.attempt, entry.source, true);
+    const evo = await dispatchUnitGateApiEvolution(entry.request, entry.attempt, entry.source, true, entry.id);
     if (evo.merged && evo.rebasedTreeOid) {
       activeTreeOid = evo.rebasedTreeOid;
       await verifyRetainedTree(activeTreeOid);
@@ -1288,16 +1308,7 @@ export async function runUnitGateOnBranch(input: {
       break;
     }
   }
-  for (const auditReq of sweep1.apiChangeRequests) {
-    const evo = await dispatchUnitGateApiEvolution(auditReq, 1, 'Sweep 1 auditor');
-    if (evo.merged && evo.rebasedTreeOid) {
-      activeTreeOid = evo.rebasedTreeOid;
-      await verifyRetainedTree(activeTreeOid);
-      await updateAuditTree(activeTreeOid, 'unit-gate-audit-rebase');
-    } else if (unitApiBudget.isExhaustedOrStalled(unitGateBudgetScope)) {
-      break;
-    }
-  }
+  // Fresh Sweep 1 requests were registered in the same checkpoint above and dispatched by the replay loop.
 
   const resolveAuditFindingChunk = async (
     chunkFindings: readonly GateFinding[],
@@ -1675,15 +1686,15 @@ export async function runUnitGateOnBranch(input: {
       }
       let outcome = results.get(idx)!;
       if (outcome.status === 'api-pending') {
-        const requestId = auditRequestId(outcome.request, round);
         const group = auditWip?.groups.find((item) => item.id === groupId(findingChunks[idx]!));
-        const replayRequest = group?.apiRequestId === requestId;
+        const requestId = group?.apiRequestId ?? nextAuditRequestId(auditWip, outcome.request, round);
+        const replayRequest = group?.apiRequestId !== undefined;
         if (auditWip) {
           await saveAudit(transitionAuditGroup(auditWip, groupId(findingChunks[idx]!), {
             apiRequestId: requestId, ...(outcome.candidateTree ? { candidateTree: outcome.candidateTree, candidateBaseTree: baseByIdx.get(idx) ?? waveBase } : {}),
           }));
         }
-        const evo = await dispatchUnitGateApiEvolution(outcome.request, round, `audit group ${idx + 1}`, replayRequest);
+        const evo = await dispatchUnitGateApiEvolution(outcome.request, round, `audit group ${idx + 1}`, replayRequest, replayRequest ? requestId : undefined);
         if (auditWip) await saveAudit(transitionAuditGroup(auditWip, groupId(findingChunks[idx]!), { apiRequestId: undefined }));
         if (evo.merged && evo.rebasedTreeOid) {
           activeTreeOid = evo.rebasedTreeOid;
@@ -1816,15 +1827,15 @@ export async function runUnitGateOnBranch(input: {
     recordGateResultsToLedger(ctx, generation, 'unit', unit.id, reaudit.gateResults);
     latestAuditResults = reaudit.gateResults;
     remainingFindings = reaudit.inUnitBlockingFindings;
-    auditWip = {
+    auditWip = queueAuditRequests({
       ...auditWip, checkpointTree: activeTreeOid, waveBaseTree: activeTreeOid, round: round + 1,
       remainingFindings: [...remainingFindings], groups: [], shardReceipts: [...latestAuditResults],
       shardAssignments: reaudit.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
-    };
+    }, reaudit.apiChangeRequests, round + 1, `re-audit round ${round} auditor`);
     await input.saveAuditWip?.(auditWip);
 
-    for (const auditReq of reaudit.apiChangeRequests) {
-      const evo = await dispatchUnitGateApiEvolution(auditReq, round + 1, `re-audit round ${round} auditor`);
+    for (const entry of (auditWip.apiRequests ?? []).filter((item) => item.status === 'pending' && item.source === `re-audit round ${round} auditor`)) {
+      const evo = await dispatchUnitGateApiEvolution(entry.request, entry.attempt, entry.source, true, entry.id);
       if (evo.merged && evo.rebasedTreeOid) {
         activeTreeOid = evo.rebasedTreeOid;
         await verifyRetainedTree(activeTreeOid);

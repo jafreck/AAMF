@@ -227,8 +227,8 @@ afterAll(async () => {
 });
 
 describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
-  it('replays a pending audit API request saved immediately before dispatch', async () => {
-    const root = await makeTempDir('audit-api-wip-crash');
+  it.each(['sweep', 'reaudit', 'git-cas'] as const)('replays a pending audit API request across the %s boundary', async (mode) => {
+    const root = await makeTempDir(`audit-api-wip-${mode}`);
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -242,17 +242,28 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
     let crash = true;
     let upstreamCalls = 0;
+    let sameCheckpoint = false;
     const statuses: string[] = [];
+    const requestIds = new Map<string, string>();
     const runtime = () => new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
+      ...(mode === 'git-cas' ? { faultInjector: { afterGitCas: ({ kind }) => {
+        if (crash && kind === 'api-evolution') { crash = false; throw new Error('crash after API Git CAS'); }
+      } } } : {}),
       createGitRepo: (options) => {
         const repo = fakeWs.createGitRepo(options);
         const save = repo.saveUnitWip.bind(repo);
         repo.saveUnitWip = async (input) => {
           const saved = await save(input);
           const pending = input.state.auditWip?.apiRequests?.find((entry) => entry.status === 'pending');
-          for (const entry of input.state.auditWip?.apiRequests ?? []) statuses.push(entry.status);
-          if (crash && pending) {
+          for (const entry of input.state.auditWip?.apiRequests ?? []) {
+            statuses.push(entry.status);
+            requestIds.set(entry.status, entry.id);
+          }
+          if (mode === 'reaudit' && input.state.auditWip?.round === 2 && pending) {
+            sameCheckpoint = input.state.auditWip.shardReceipts.some((gate) => gate.treeOid === input.treeOid);
+          }
+          if (mode !== 'git-cas' && crash && pending && (mode === 'sweep' || input.state.auditWip?.round === 2)) {
             crash = false;
             throw new Error('crash between audit WIP save and API dispatch');
           }
@@ -260,7 +271,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         };
         return repo;
       },
-      runId: 'run-audit-api-wip', backend: new MockAdapter(),
+      runId: `run-audit-api-wip-${mode}`, backend: new MockAdapter(),
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }, { path: 'src/app.c', symbol: 'app_fn', calls: ['core_fn'] }]),
       sandbox: createMockSandbox(async (req) => {
         if (req.role === 'architect') return {
@@ -276,6 +287,11 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         if (req.role === 'auditor' && req.unitId === 'app' && req.prompt.includes('Unit Gate Scope') && req.attempt === 1) return {
           status: 'completed', summary: 'needs API', passed: false, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
           findings: [{ id: 'app-api', severity: 'major', category: 'parity', message: 'needs API', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
+          ...(mode !== 'reaudit' ? { apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'need helper', proposedApi: 'pub fn helper() -> i32' } } : {}),
+        };
+        if (mode === 'reaudit' && req.role === 'auditor' && req.unitId === 'app' && req.prompt.includes('Unit Gate Scope') && req.attempt === 2) return {
+          status: 'completed', summary: 'reaudit needs API', passed: true, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [],
+          verdicts: [{ findingId: 'app-api', status: 'confirmed-fixed', evidence: 'Checked crates/app/src/app.rs' }],
           apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'need helper', proposedApi: 'pub fn helper() -> i32' },
         };
         if (req.role === 'resolver' && req.unitId === 'core') {
@@ -293,13 +309,16 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         return { status: 'completed', summary: 'clean', passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/${req.unitId}.rs`], checkedSymbols: ['fn'] }, findings: [] };
       }),
     });
-    await expect(runtime().run({ until: 'unit:app' })).rejects.toThrow(/crash between audit WIP save and API dispatch/);
-    expect(upstreamCalls).toBe(0);
+    await expect(runtime().run({ until: 'unit:app' })).rejects.toThrow(mode === 'git-cas' ? /crash after API Git CAS/ : /crash between audit WIP save and API dispatch/);
+    expect(upstreamCalls).toBe(mode === 'git-cas' ? 1 : 0);
     expect(statuses).toContain('pending');
+    if (mode === 'reaudit') expect(sameCheckpoint).toBe(true);
     const resumed = await runtime().resume({ until: 'unit:app' });
     expect(resumed.status).toBe('completed');
     expect(upstreamCalls).toBe(1);
     expect(statuses).toContain('merged');
+    expect(requestIds.get('pending')).toBe(requestIds.get('merged'));
+    expect(resumed.stage3?.certifiedUnits.find((unit) => unit.unitId === 'core')?.unitVersion).toBe(2);
   });
 
   it('UnitBranch checkpoints transitions in task/wiring order and wiring guard restores on failure', async () => {
@@ -3022,7 +3041,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     const runScenario = async (opts: {
       readonly label: string;
-      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip' | 'new-wip';
+      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip' | 'new-wip' | 'queued-wip';
     }) => {
       const sRoot = join(root, opts.label);
       const sTarget = join(sRoot, 'target');
@@ -3137,7 +3156,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 treeOid: coreBase.treeOid, expectedOldCommit: '', subject: 'aamf: new vtab WIP',
               });
             }
-            if (opts.mode === 'preexisting-broken-wip' || opts.mode === 'new-wip') {
+            if (opts.mode === 'preexisting-broken-wip' || opts.mode === 'new-wip' || opts.mode === 'queued-wip') {
               await writeTargetFile(
                 req.cwd,
                 'crates/core/src/lib.rs',
@@ -3230,6 +3249,24 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           getMcpServers: () => undefined,
         };
 
+        if (opts.mode === 'queued-wip') {
+          const submit = mergeQueue.submitUnitBranch.bind(mergeQueue);
+          let checks = 0;
+          mergeQueue.submitUnitBranch = async (candidate) => submit({
+            ...candidate,
+            getCurrentUpstreamTips: async () => {
+              checks++;
+              if (checks === 2) {
+                const current = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash: 'plan-wip-evo' });
+                await gitRepo.saveUnitWip({
+                  state: { ...current!.state, completedTaskIds: [...current!.state.completedTaskIds, 'fts5-t2'], updatedAt: new Date().toISOString() },
+                  treeOid: current!.treeOid, expectedOldCommit: current!.commitOid, subject: 'aamf: fts5 changed while queued',
+                });
+              }
+              return candidate.getCurrentUpstreamTips();
+            },
+          });
+        }
         const coordinator = new ApiEvolutionCoordinator(ctx, plan, 2);
         const result = await coordinator.evolve('vtab', {
           targetUnit: 'core',
@@ -3284,6 +3321,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(newWip.result.merged).toBe(true);
     expect(newWip.resolverCalls).toBe(2);
     expect(newWip.sawNewWipGuidance).toBe(true);
+
+    const queuedWip = await runScenario({ label: 'queued-wip', mode: 'queued-wip' });
+    expect(queuedWip.result.merged).toBe(true);
+    expect(queuedWip.resolverCalls).toBe(2);
   });
 
   it.concurrent('Wide-Unit Step B handles concurrent StaleUnitEpochError via $0-LLM auto-pass AND bounded re-adaptation after unit-wide rebase', async () => {
