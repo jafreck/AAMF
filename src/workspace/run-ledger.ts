@@ -218,29 +218,6 @@ export type {
   VerificationExecution,
 };
 
-interface OperationalLedgerReads {
-  getRunIdentity(): string | undefined;
-  getRunMeta(): RunMetaRow | undefined;
-  getRevision(): { readonly runId: string; readonly revision: number } | undefined;
-  getOwnerSessionId(): string | undefined;
-  getSession(id: string): RunSessionRow | undefined;
-  listUnits(): UnitRow[];
-  listTasks(): TaskRow[];
-  listObligations(): ObligationRecord[];
-  listSafePoints(): SafePointRecord[];
-  getCostSummary(): CostSummary;
-  getFailures(): FailureSummary;
-}
-
-export function readOperationalLedger<T>(dbPath: string, read: (reader: OperationalLedgerReads) => T): T {
-  const ledger = new RunLedger(dbPath, { readOnly: true });
-  try {
-    return ledger.readSnapshot(() => read(ledger));
-  } finally {
-    ledger.close();
-  }
-}
-
 export class RunLedger {
   readonly dbPath: string;
   private readonly connection: DatabaseSync;

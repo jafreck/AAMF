@@ -22,7 +22,7 @@ import {
   type TaskRow,
   type UnitRow,
 } from '../../workspace/index.js';
-import { readOperationalLedger } from '../../workspace/run-ledger.js';
+import { readOperationalLedger } from '../../workspace/ledger/reader.js';
 import { DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe } from '../flow.js';
 import { executeAdoptOperation, type AdoptOptions, type AdoptResult } from './adopt.js';
 import type { PipelineContext } from './context.js';

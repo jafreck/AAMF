@@ -1,11 +1,37 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { ObligationRecord, SafePointRecord } from '../../spec/contracts.js';
+import { RunLedger } from '../run-ledger.js';
 import {
   readBootstrap, readControl, readConvergence, readConvergenceOverview, readHistory, readInspector, readInvocation,
   readTimeline, readTimelineSpans,
   type InspectionScope, type ReadControl,
 } from './read-queries.js';
-import type { ReadPage } from './read-types.js';
+import type { ReadPage, ReadRevision } from './read-types.js';
 import { openLedgerDatabase } from './schema.js';
+import type { CostSummary, FailureSummary, RunMetaRow, RunSessionRow, TaskRow, UnitRow } from './types.js';
+
+interface OperationalLedgerReads {
+  getRunIdentity(): string | undefined;
+  getRunMeta(): RunMetaRow | undefined;
+  getRevision(): ReadRevision | undefined;
+  getOwnerSessionId(): string | undefined;
+  getSession(id: string): RunSessionRow | undefined;
+  listUnits(): UnitRow[];
+  listTasks(): TaskRow[];
+  listObligations(): ObligationRecord[];
+  listSafePoints(): SafePointRecord[];
+  getCostSummary(): CostSummary;
+  getFailures(): FailureSummary;
+}
+
+export function readOperationalLedger<T>(dbPath: string, read: (reader: OperationalLedgerReads) => T): T {
+  const ledger = new RunLedger(dbPath, { readOnly: true });
+  try {
+    return ledger.readSnapshot(() => read(ledger));
+  } finally {
+    ledger.close();
+  }
+}
 
 class DashboardReader {
   constructor(private readonly db: DatabaseSync, readonly marker: ReadControl) {}
