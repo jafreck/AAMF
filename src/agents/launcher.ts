@@ -48,6 +48,7 @@ import type { AssembledPrompt } from './prompt-assembler.js';
 import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
   createBackendAdapter,
+  ReplayBackendAdapter,
   type AgentBackendAdapter,
   type BackendParsedOutput,
   type McpServerConfig,
@@ -603,6 +604,7 @@ export class AgentLauncher {
           unitId: req.unitId,
           attempt: semanticAttempt,
           replayDir: this.spec.agents.replayDir,
+          allowGenericReplayFallback: this.spec.agents.allowGenericReplayFallback,
           extraEnv: req.extraEnv,
         });
         const execute = async (receipt?: CopilotUsageReceipt) => {
@@ -812,6 +814,13 @@ export class AgentLauncher {
           invocation,
           transportRetries,
         };
+      }
+
+      if (this.backend instanceof ReplayBackendAdapter && req.taskId
+        && 'taskId' in roleParsed.data && roleParsed.data.taskId !== req.taskId) {
+        const error = `Replay fixture taskId "${roleParsed.data.taskId}" does not match requested task "${req.taskId}"`;
+        const invocation = await emitRecord('failed', error);
+        return { ok: false, role: req.role, errorKind: 'schema', error, rawText: finalRawText, model, invocation, transportRetries };
       }
 
       if (
