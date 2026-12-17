@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { isMemoryPath } from './memory-workspace-fs.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -73,7 +74,7 @@ export function createFakeSourceIndexService(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb
           .prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)')
@@ -113,30 +114,32 @@ export function createFakeSourceIndexService(
             }
           }
         }
+        const rdb = isMemoryPath(dbPath) ? wdb : openReadOnly(dbPath, { consumer: 'chaos-pipeline-test' });
+        try {
+          const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
+          const graph = extractSourceGraphSnapshot(rdb, {
+            branch: spec.source.branch,
+            rootDir: sourceRoot,
+          });
+
+          const obligations = buildInitialObligations(spec, graph);
+          return {
+            dbPath,
+            fingerprint: 'fp-chaos-v3',
+            summary,
+            graph,
+            fileSccs: graph.fileSccs,
+            obligations,
+            moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+            mcpUrl: '',
+            close: async () => undefined,
+          };
+        } finally {
+          if (rdb !== wdb) rdb.close();
+        }
       } finally {
         wdb.close();
       }
-
-      const rdb = openReadOnly(dbPath, { consumer: 'chaos-pipeline-test' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, {
-        branch: spec.source.branch,
-        rootDir: sourceRoot,
-      });
-      rdb.close();
-
-      const obligations = buildInitialObligations(spec, graph);
-      return {
-        dbPath,
-        fingerprint: 'fp-chaos-v3',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations,
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }

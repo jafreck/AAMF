@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { SandboxUnavailableError } from '../../../src/workspace/index.js';
 import { runPreflight } from '../../../src/pipeline/index.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'pipeline-tests', 'preflight');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline-tests', 'preflight');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {

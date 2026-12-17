@@ -187,7 +187,9 @@ npm test           # vitest run
 npm run ci:local   # lint + build + CLI help smoke + vitest --coverage
 ```
 
-Pipeline orchestration tests can inject `createKeyedFakeWorkspace()` to keep Git objects, refs, worktree files, and build-cache seeds in memory. Those virtual paths are for in-process test code and mock agents only; native tools and subprocesses need real paths. The SQLite run ledger and source fixtures still use disk. The workspace conformance suite exercises both backends, and end-to-end, chaos, and confinement tests retain real Git and worktrees.
+For in-process pipeline orchestration tests, use `createKeyedFakeWorkspace()` for Git and `newMemoryWorkspaceRoot()` for fixture files and pipeline state. The virtual root keeps atomic writes, plans, progress snapshots, and mock-agent logs off disk. Vitest routes `run.db` under a virtual root to a named in-memory SQLite database so separate runtime sessions can reopen the same ledger. Mock source indexes can build their synthetic graph with Lore's `openDb(':memory:')` and close it once the graph is extracted.
+
+Use real temporary directories (outside the checkout) for subprocesses, native filesystem watchers, and tests of on-disk recovery or durability. The workspace conformance suite exercises both backends, and end-to-end, chaos, and confinement tests retain real Git and worktrees.
 
 ### Coverage
 

@@ -10,9 +10,9 @@ import { afterAll } from 'vitest';
 
 const root = join(tmpdir(), `aamf-memory-workspaces-${randomUUID()}`);
 export const workspaceFs = createFsFromVolume(new Volume());
-const { copyFile: diskCopyFile, rename: diskRename } = nodePromises;
+const { copyFile: diskCopyFile, rename: diskRename, link: diskLink } = nodePromises;
 
-function isMemoryPath(input: unknown): boolean {
+export function isMemoryPath(input: unknown): boolean {
   const path = input instanceof URL && input.protocol === 'file:' ? fileURLToPath(input)
     : Buffer.isBuffer(input) ? input.toString() : input;
   if (typeof path !== 'string') return false;
@@ -47,6 +47,13 @@ function installRoutes(): void {
     patch(nodePromises, key, route(nodePromises[key], mem[key]));
   }
   patch(nodePromises, 'symlink', route(nodePromises.symlink, mem.symlink, 1));
+  patch(nodePromises, 'link', async (from, to) => {
+    const inMemory = isMemoryPath(from);
+    if (inMemory !== isMemoryPath(to)) {
+      throw Object.assign(new Error('Cannot link between disk and a fake workspace'), { code: 'EXDEV' });
+    }
+    return (inMemory ? mem.link : diskLink)(from, to);
+  });
   patch(nodePromises, 'rename', async (from, to) => {
     const inMemory = isMemoryPath(from);
     if (inMemory !== isMemoryPath(to)) {
@@ -69,6 +76,9 @@ function installRoutes(): void {
     await dest.writeFile(to, content, { mode: Number(sourceMode), flag: mode & nodeFs.constants.COPYFILE_EXCL ? 'wx' : 'w' });
   });
   patch(nodeFs, 'existsSync', route(nodeFs.existsSync, workspaceFs.existsSync));
+  patch(nodeFs, 'mkdirSync', route(nodeFs.mkdirSync, workspaceFs.mkdirSync));
+  patch(nodeFs, 'readFileSync', route(nodeFs.readFileSync, workspaceFs.readFileSync));
+  patch(nodeFs, 'rmSync', route(nodeFs.rmSync, workspaceFs.rmSync));
   patch(nodeFs, 'createReadStream', route(nodeFs.createReadStream, workspaceFs.createReadStream.bind(workspaceFs)));
   // Cadre also imports Node's named fs exports. Keep those live bindings in sync.
   syncBuiltinESMExports();

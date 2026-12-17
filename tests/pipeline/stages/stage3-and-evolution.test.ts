@@ -4,7 +4,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { Logger } from '../../../src/logging/logger.js';
 import {
@@ -42,7 +42,10 @@ import {
   createKeyedFakeWorkspace,
 } from '../../helpers/fake-git-workspace.js';
 
+import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
+
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'v31-stage3');
+const MEMORY_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
@@ -65,8 +68,8 @@ function awaitBarrier<T>(promise: Promise<T>, label: string, timeoutMs = 20_000)
   });
 }
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
+async function makeTempDir(label: string, scratchRoot = MEMORY_ROOT): Promise<string> {
+  const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
   await mkdir(dir, { recursive: true });
   createdDirs.push(dir);
   return dir;
@@ -165,7 +168,7 @@ function createFakeSourceIndex(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run(spec.source.branch, 0);
         wdb.prepare('DELETE FROM symbol_refs').run();
@@ -195,24 +198,22 @@ function createFakeSourceIndex(
             if (target) insCall.run(caller.id, caller.fileId, target.id, callee);
           }
         }
+        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
+        const graph = extractSourceGraphSnapshot(wdb, { branch: spec.source.branch, rootDir: sourceRoot });
+        return {
+          dbPath,
+          fingerprint: 'fp-v31',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(spec, graph),
+          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
       } finally {
         wdb.close();
       }
-      const rdb = openReadOnly(dbPath, { consumer: 'v31-test' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, { branch: spec.source.branch, rootDir: sourceRoot });
-      rdb.close();
-      return {
-        dbPath,
-        fingerprint: 'fp-v31',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations: buildInitialObligations(spec, graph),
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }
@@ -5204,7 +5205,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
   });
 
   it.concurrent('retries only failed non-code Sweep-1 shards, excludes audit-error from code resolver, and checkpoints landed Phase 3B audit chunks to unit-wip', async () => {
-    const root = await makeTempDir('stage3-partial-shard-retry-and-wip');
+    const root = await makeTempDir('stage3-partial-shard-retry-and-wip', SCRATCH_ROOT);
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
