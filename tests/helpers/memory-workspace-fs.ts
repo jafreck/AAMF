@@ -79,6 +79,7 @@ function installRoutes(): void {
   patch(nodeFs, 'mkdirSync', route(nodeFs.mkdirSync, workspaceFs.mkdirSync));
   patch(nodeFs, 'readFileSync', route(nodeFs.readFileSync, workspaceFs.readFileSync));
   patch(nodeFs, 'rmSync', route(nodeFs.rmSync, workspaceFs.rmSync));
+  patch(nodeFs, 'statSync', route(nodeFs.statSync, workspaceFs.statSync.bind(workspaceFs)));
   patch(nodeFs, 'createReadStream', route(nodeFs.createReadStream, workspaceFs.createReadStream.bind(workspaceFs)));
   // Cadre also imports Node's named fs exports. Keep those live bindings in sync.
   syncBuiltinESMExports();

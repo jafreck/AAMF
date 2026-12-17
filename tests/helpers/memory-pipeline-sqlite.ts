@@ -24,7 +24,8 @@ vi.mock(import('node:sqlite'), async (importOriginal) => {
         const uri = `file:aamf-${randomUUID()}?mode=memory&cache=shared`;
         const anchor = new NativeDatabase(uri);
         try {
-          workspaceFs.writeFileSync(key, '', { flag: 'wx' });
+          // A zero-byte file is reserved for an uninitialized ledger by disk readers.
+          workspaceFs.writeFileSync(key, 'virtual SQLite ledger\n', { flag: 'wx' });
           stores.set(key, { uri, anchor });
         } catch (error) {
           anchor.close();
