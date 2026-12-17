@@ -1259,6 +1259,7 @@ export class AamfRuntime {
         dbPath: join(this.stateDir, 'kb-target.db'),
         targetRoot: spec.target.outputPath,
         getCurrentGeneration: () => ledger.getRunMeta()?.generation ?? 0,
+        gitRepo,
         targetLanguage: spec.target.language,
         customPacks: spec.languages,
         logger: this.logger,

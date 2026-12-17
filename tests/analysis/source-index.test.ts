@@ -131,6 +131,25 @@ describe('analysis/source-index', () => {
     }
   });
 
+  it('excludes weak resolved-looking edges from source adjacency and SCCs without losing them from the snapshot', () => {
+    const root = join(workDir, 'repo');
+    const dbPath = join(workDir, 'weak.db');
+    seedLoreDb(dbPath, root);
+    const db = openDb(dbPath);
+    try {
+      const file = (db.prepare('SELECT id FROM files WHERE path = ?').get(join(root, 'src/core/a.c')) as { id: number }).id;
+      const caller = (db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ?').get(file, 'alpha') as { id: number }).id;
+      const target = (db.prepare('SELECT id FROM files WHERE path = ?').get(join(root, 'src/app/main.c')) as { id: number }).id;
+      const callee = (db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ?').get(target, 'main') as { id: number }).id;
+      db.prepare(`INSERT INTO symbol_refs (caller_id,file_id,callee_id,callee_name,call_line,call_kind,resolution_method,layer,generation)
+        VALUES (?,?,?,?,?,'direct','heuristic','baseline',0)`).run(caller, file, callee, 'main', 8);
+      const graph = extractSourceGraphSnapshot(db, { branch: 'main', rootDir: root });
+      expect(graph.callEdges.some((edge) => edge.resolution_method === 'heuristic')).toBe(true);
+      expect(graph.fileCallAdjacency.get('src/core/a.c')).toEqual(['src/core/b.c']);
+      expect(graph.fileSccs).toEqual([['src/core/a.c', 'src/core/b.c']]);
+    } finally { db.close(); }
+  });
+
   it('extracts symbolMetricsById from effective_symbol_metrics and falls back gracefully when view is absent', () => {
     const sourceRoot = join(workDir, 'repo-metrics');
     const dbPath = join(workDir, 'kb-metrics.db');

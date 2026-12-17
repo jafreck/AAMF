@@ -121,7 +121,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       },
     ];
 
-    const filtered = filterCausalReauditFindings(reauditFindings, frozenQueueIds, resolverChangedFiles);
+    const filtered = filterCausalReauditFindings(reauditFindings, frozenQueueIds, resolverChangedFiles, new Set(['fix_overflow']));
     expect(filtered.retainedFindings.map((f) => f.id)).toEqual(['f-in', 'f-regressed']);
     expect(filtered.droppedUnlinkedFindings.map((f) => f.id)).toEqual(['f-unlinked-nit']);
 

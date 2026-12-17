@@ -134,6 +134,7 @@ export interface ChangedDiffInfo {
   readonly changedFiles: ReadonlySet<string>;
   readonly changedSymbols: ReadonlySet<string>;
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
+  readonly changedSymbolsByFile?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 const normalizePath = (p: string): string =>
@@ -146,6 +147,7 @@ const CONST_OR_STATIC_SYMBOL_RE =
 const IMPL_SYMBOL_RE =
   /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\b/;
 const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const diffSymbolsByRanges = new WeakMap<ReadonlyMap<string, readonly (readonly [number, number])[]>, ReadonlyMap<string, ReadonlySet<string>>>();
 const IGNORED_SYMBOL_KEYWORDS: ReadonlySet<string> = new Set([
   'fn', 'mut', 'pub', 'const', 'static', 'type', 'struct', 'enum', 'trait', 'impl',
   'mod', 'use', 'let', 'var', 'def', 'class', 'func', 'function', 'interface', 'unsafe',
@@ -176,8 +178,16 @@ function extractDeclarationSymbol(body: string): string | undefined {
 export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
   const changedFiles = new Set<string>();
   const changedSymbols = new Set<string>();
+  const symbolsByFile = new Map<string, Set<string>>();
   const rangesMap = new Map<string, Array<readonly [number, number]>>();
   let currentFile: string | undefined;
+  const addSymbol = (symbol: string | undefined): void => {
+    if (!symbol || !currentFile) return;
+    changedSymbols.add(symbol);
+    const symbols = symbolsByFile.get(currentFile) ?? new Set<string>();
+    symbols.add(symbol);
+    symbolsByFile.set(currentFile, symbols);
+  };
 
   for (const line of patch.split(/\r?\n/)) {
     if (line.startsWith('diff --git ')) {
@@ -206,16 +216,17 @@ export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
       else rangesMap.set(currentFile, [[start, end]]);
       const ctx = hunk[3]?.trim() ?? '';
       const sym = ctx ? extractDeclarationSymbol(ctx) : undefined;
-      if (sym) changedSymbols.add(sym);
+      addSymbol(sym);
       continue;
     }
     if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) {
       const sym = extractDeclarationSymbol(line.slice(1));
-      if (sym) changedSymbols.add(sym);
+      addSymbol(sym);
     }
   }
 
-  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap };
+  diffSymbolsByRanges.set(rangesMap, symbolsByFile);
+  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap, changedSymbolsByFile: symbolsByFile };
 }
 
 function lineNearChangedHunk(
@@ -389,11 +400,26 @@ export function filterCausalReauditFindings(
   resolverChangedFiles: ReadonlySet<string>,
   resolverChangedSymbols: ReadonlySet<string> = new Set(),
   changedLinesByFile?: ReadonlyMap<string, readonly (readonly [number, number])[]>,
+  changedSymbolsByFile?: ReadonlyMap<string, ReadonlySet<string>>,
 ): CausalReauditFilterResult {
   const normalizedChanged = new Set([...resolverChangedFiles].map(normalizePath));
+  const normalizedRanges = new Map(changedLinesByFile
+    ? [...changedLinesByFile].map(([file, ranges]) => [normalizePath(file), ranges])
+    : []);
+  const scopedSymbols = changedSymbolsByFile ?? (changedLinesByFile ? diffSymbolsByRanges.get(changedLinesByFile) : undefined);
+  const normalizedSymbols = new Map(scopedSymbols
+    ? [...scopedSymbols].map(([file, symbols]) => [normalizePath(file), symbols])
+    : []);
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
-  const hasDiffLineEvidence = changedLinesByFile !== undefined && changedLinesByFile.size > 0;
+  const symbolsFor = (file: string): ReadonlySet<string> =>
+    normalizedSymbols.get(file) ?? (normalizedSymbols.size === 0 && normalizedChanged.size === 1 ? resolverChangedSymbols : new Set());
+  const matchingFile = (raw: string): string | undefined => {
+    const path = normalizePath(raw);
+    if (normalizedChanged.has(path)) return path;
+    const matches = [...normalizedChanged].filter((changed) => changed.endsWith(`/${path}`));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
 
   for (const finding of findings) {
     if (frozenQueueIds.has(finding.id)) {
@@ -407,63 +433,34 @@ export function filterCausalReauditFindings(
       continue;
     }
 
-    const linkNorm = normalizePath(link);
-    const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
-    const linkPathPart = rawPathPart.length > 0 ? normalizePath(rawPathPart) : '';
-    const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
-    const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
-    const matchesFileLink = [...normalizedChanged].some((changed) => {
-      const changedBase = changed.split('/').pop() ?? changed;
-      return (
-        linkNorm === changed
-        || linkNorm.startsWith(`${changed}::`)
-        || linkNorm.startsWith(`${changed}#`)
-        || linkNorm.startsWith(`${changed}:`)
-        || linkNorm.includes(`/${changed}`)
-        || (hasValidPathPart && (changed === linkPathPart || changed.endsWith(`/${linkPathPart}`)))
-        || (hasValidPathPart && linkPathPart === changedBase && link.includes('::'))
-      );
-    });
-
-    if (matchesSymbol) {
-      retainedFindings.push(finding);
-      continue;
-    }
-
-    if (matchesFileLink) {
-      if (hasDiffLineEvidence) {
-        const hasLinkQualifier = link.includes('::') || link.includes('#') || /:\d+/.test(link);
-        const ranges = finding.filePath !== undefined
-          ? changedLinesByFile.get(normalizePath(finding.filePath))
-          : undefined;
-        if (ranges && ranges.length > 0) {
-          if (finding.line !== undefined) {
-            if (lineNearChangedHunk(finding.line, ranges)) {
-              retainedFindings.push(finding);
-            } else {
-              droppedUnlinkedFindings.push(finding);
-            }
-            continue;
-          }
-          if (hasLinkQualifier) {
-            retainedFindings.push(finding);
-          } else {
-            droppedUnlinkedFindings.push(finding);
-          }
-          continue;
-        }
-        // Cross-file or unlocated finding with diff evidence still requires a symbol/hunk qualifier
-        if (hasLinkQualifier) {
-          retainedFindings.push(finding);
-        } else {
-          droppedUnlinkedFindings.push(finding);
-        }
-        continue;
-      }
-      retainedFindings.push(finding);
-    } else {
-      droppedUnlinkedFindings.push(finding);
-    }
+    const explicitSymbol = /^(.*?)::([^:]+)$/.exec(link);
+    const explicitLine = /^(.*?)(?:#L?(\d+)(?::\d+)?|:(\d+)(?::\d+)?)$/.exec(link);
+    const rawPath = explicitSymbol?.[1] ?? explicitLine?.[1] ?? link;
+    const linkedFile = matchingFile(rawPath);
+    const findingFile = finding.filePath ? matchingFile(finding.filePath) : undefined;
+    if ((explicitSymbol || explicitLine) && rawPath && !linkedFile) { droppedUnlinkedFindings.push(finding); continue; }
+    if (!explicitSymbol && !explicitLine && rawPath.includes('/') && !linkedFile) { droppedUnlinkedFindings.push(finding); continue; }
+    if (finding.filePath && !findingFile) { droppedUnlinkedFindings.push(finding); continue; }
+    if (linkedFile && findingFile && linkedFile !== findingFile) { droppedUnlinkedFindings.push(finding); continue; }
+    const file = linkedFile ?? findingFile;
+    const qualifierLine = explicitLine?.[2] ?? explicitLine?.[3];
+    const symbol = explicitSymbol?.[2];
+    const ranges = file ? normalizedRanges.get(file) : undefined;
+    const concreteLine = (line: number | undefined): boolean =>
+      line !== undefined && Boolean(ranges?.length && lineNearChangedHunk(line, ranges));
+    const concreteSymbol = (candidate: string, exact: boolean): boolean => {
+      if (!file) return false;
+      const syms = symbolsFor(file);
+      return [...syms].some((s) => exact ? candidate === s || candidate.endsWith(`::${s}`) : linkContainsSymbol(candidate, s));
+    };
+    const matched = qualifierLine !== undefined
+      ? (file !== undefined && concreteLine(Number(qualifierLine)) && (finding.line === undefined || concreteLine(finding.line)))
+      : symbol !== undefined
+        ? concreteSymbol(symbol, true)
+        : linkedFile !== undefined
+          ? concreteLine(finding.line)
+          : file !== undefined && concreteSymbol(link, false);
+    (matched ? retainedFindings : droppedUnlinkedFindings).push(finding);
   }
 
   return { retainedFindings, droppedUnlinkedFindings };

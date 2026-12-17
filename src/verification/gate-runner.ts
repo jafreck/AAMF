@@ -8,6 +8,7 @@ import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../languages/registry.js';
+import { expandUnitCommand, isShellSafePackageName } from '../languages/unit-manifest.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
@@ -333,13 +334,20 @@ function buildExcerpt(stdout: string, stderr: string, maxChars = 3000): string {
   return `${text.slice(0, headLen)}\n... (truncated ${text.length - maxChars} chars) ...\n${text.slice(-tailLen)}`;
 }
 
+function commandSucceeded(res: Awaited<ReturnType<SandboxExecutor['exec']>>): boolean {
+  return res.exitCode === 0 && !res.timedOut && !res.cancelled && !res.signal;
+}
+
 /** Create a build/lint/test gate executing exclusively through `SandboxExecutor` (`offline-verify`). */
 export function createCommandGate(config: CommandGateConfig): VerificationGate<CommandGateInput> {
   return {
     name: config.name,
     tier: config.tier,
     async run(input: CommandGateInput): Promise<GateResult> {
-      let effectiveCommand = config.command;
+      if (config.unitPackageName && config.command.includes('{unit}') && !isShellSafePackageName(config.unitPackageName)) {
+        throw new Error(`Unsafe unit package name '${config.unitPackageName}' for ${config.kind} gate`);
+      }
+      let effectiveCommand = config.unitPackageName ? expandUnitCommand(config.command, config.unitPackageName) : config.command;
       if (config.kind === 'lint' && config.targetLanguage) {
         if (config.unitPackageName) {
           effectiveCommand = scopeUnitLintCommand(config.targetLanguage, effectiveCommand, config.unitPackageName, config.customPacks) ?? effectiveCommand;
@@ -361,7 +369,7 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
         signal: config.signal,
       });
 
-      const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const ok = commandSucceeded(res);
       const findings: GateFinding[] = ok ? [] : [{
         id: `${config.name}:command-failed`,
         severity: 'critical',
@@ -435,7 +443,7 @@ export function createContractWitnessGate(config: ContractWitnessGateConfig): Ve
         signal: config.signal,
       });
 
-      const passed = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const passed = commandSucceeded(res);
       const findings: GateFinding[] = passed ? [] : [{
         id: `${gateName}:witness-failed`,
         severity: 'critical',

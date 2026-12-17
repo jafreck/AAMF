@@ -44,6 +44,11 @@ import {
   type ParallelWidthReport,
 } from './dag-scheduler.js';
 import {
+  buildFileCallAdjacency,
+  fileCallEdgeWeights,
+  isReliableCallEdge,
+  isStrongCallEdge,
+  isStrongTypeEdge,
   normalizeSourcePath,
   type LoreDatabase,
   type SourceGraphSnapshot,
@@ -86,6 +91,7 @@ export type ArchitectureProposal = z.infer<typeof ArchitectureProposalSchema>;
 export type ProposalViolationCode =
   | 'duplicate-unit-id'
   | 'unknown-dependency'
+  | 'unknown-boundary-unit'
   | 'uncovered-source-file'
   | 'unknown-source-file'
   | 'duplicate-source-owner'
@@ -172,9 +178,6 @@ const DEFAULT_MAX_FILES_PER_TASK = 8;
 const SCC_STRONG_EDGE_MIN_WEIGHT = 15;
 const SCC_STRONG_EDGE_MIN_SHARE = 0.20;
 const SCC_SMALL_CLUSTER_MERGE_FLOOR = 400;
-const WEAK_REF_KINDS = new Set(['macro', 'forward_declaration', 'forward_decl', 'comment', 'doc']);
-const WEAK_SYMBOL_KINDS = new Set(['macro', 'preprocessor']);
-const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const CONCURRENCY_UNSAFE_RE =
   /(?:^|[^a-z0-9]|_)(?:mutex|rwlock|spinlock|condvar|atomic|pthread|thread|semaphore|futex|channel|mpsc|async|await|spawn|unsafe|extern|asm|volatile|transmute|raw_ptr|mmap|ioctl|syscall|sigaction|lock_guard)(?:$|[^a-z0-9]|_)/i;
 const WIRE_FORMAT_RE =
@@ -217,14 +220,23 @@ function hasBoundaryContract(
   b: string,
   unitById: ReadonlyMap<string, ProposedUnit>,
   cycleBreaks: readonly CycleBreak[],
+  boundaryContracts: readonly BoundaryContract[] = [],
 ): boolean {
-  if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract) return true;
+  if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract
+    || boundaryContracts.some((bc) => bc.unitId === a || bc.unitId === b)) return true;
   return cycleBreaks.some(
     (cb) =>
       (cb.fromUnit === a && cb.toUnit === b)
       || (cb.fromUnit === b && cb.toUnit === a)
       || Boolean(cb.units?.includes(a) && cb.units?.includes(b)),
   );
+}
+
+function boundaryContractUnits(proposal: ArchitectureProposal): string[] {
+  return [...new Set([
+    ...(proposal.boundaryContracts ?? []).map((bc) => bc.unitId),
+    ...(proposal.cycleBreaks ?? []).flatMap((cb) => [cb.fromUnit, cb.toUnit, ...(cb.units ?? [])]),
+  ])];
 }
 
 function formatRepairSummary(violations: readonly ProposalViolation[]): string {
@@ -250,7 +262,8 @@ export function validateArchitectureProposal(
 ): ProposalValidationResult {
   const violations: ProposalViolation[] = [];
   const unitById = new Map<string, ProposedUnit>();
-  const cycleBreaks = proposal.cycleBreaks ?? [];
+  const cycleBreaks = normalizeCycleBreaks(proposal.cycleBreaks);
+  const boundaryContracts = normalizeBoundaryContracts(proposal);
   const fail = (
     code: ProposalViolationCode,
     message: string,
@@ -261,6 +274,9 @@ export function validateArchitectureProposal(
   for (const unit of proposal.units) {
     if (unitById.has(unit.id)) fail('duplicate-unit-id', `Duplicate unit ID "${unit.id}".`, { unitIds: [unit.id] });
     else unitById.set(unit.id, unit);
+  }
+  for (const id of boundaryContractUnits(proposal)) {
+    if (!unitById.has(id)) fail('unknown-boundary-unit', `Boundary contract or cycle break references unknown unit "${id}".`, { unitIds: [id] });
   }
 
   const unitDeps = new Map<string, string[]>();
@@ -366,7 +382,7 @@ export function validateArchitectureProposal(
     let covered = true;
     for (let i = 0; i < units.length && covered; i++) {
       for (let j = i + 1; j < units.length; j++) {
-        if (!hasBoundaryContract(units[i]!, units[j]!, unitById, cycleBreaks)) { covered = false; break; }
+        if (!hasBoundaryContract(units[i]!, units[j]!, unitById, cycleBreaks, boundaryContracts)) { covered = false; break; }
       }
     }
     if (!covered) {
@@ -382,11 +398,11 @@ export function validateArchitectureProposal(
     dstKind: string | null, method: string, name: string,
   ) => {
     if (!srcFile || !dstFile || srcFile === dstFile) return;
-    if (WEAK_REF_KINDS.has(refKind.toLowerCase()) || (dstKind && WEAK_SYMBOL_KINDS.has(dstKind.toLowerCase())) || WEAK_METHODS.has(method.toLowerCase())) return;
+    if (!isStrongTypeEdge({ refKind, targetKind: dstKind, method })) return;
     const srcUnit = ownerOf.get(srcFile);
     const dstUnit = ownerOf.get(dstFile);
     if (!srcUnit || !dstUnit || srcUnit === dstUnit) return;
-    if (reachable.get(srcUnit)?.has(dstUnit) || hasBoundaryContract(srcUnit, dstUnit, unitById, cycleBreaks)) return;
+    if (reachable.get(srcUnit)?.has(dstUnit) || hasBoundaryContract(srcUnit, dstUnit, unitById, cycleBreaks, boundaryContracts)) return;
     const pairKey = `${srcUnit}->${dstUnit}`;
     if (seenTypePairs.has(pairKey)) return;
     seenTypePairs.add(pairKey);
@@ -472,17 +488,7 @@ const stemOf = (filePath: string): string => {
 // ─── Oversized Multi-File SCC Breaking (Shared by Stage 2 & Task Freezer) ────
 
 function buildFileCallWeights(graph: SourceGraphSnapshot): Map<string, Map<string, number>> {
-  const weights = new Map<string, Map<string, number>>();
-  for (const e of graph.callEdges) {
-    if (e.callee_id === null || !e.callee_file_path || e.caller_file_path === e.callee_file_path) continue;
-    let inner = weights.get(e.caller_file_path);
-    if (!inner) {
-      inner = new Map<string, number>();
-      weights.set(e.caller_file_path, inner);
-    }
-    inner.set(e.callee_file_path, (inner.get(e.callee_file_path) ?? 0) + 1);
-  }
-  return weights;
+  return fileCallEdgeWeights(graph);
 }
 
 function clusterPairWeight(
@@ -630,6 +636,7 @@ export function computeOversizedUnitSccs(
   excludedFiles?: ReadonlySet<string>,
 ): OversizedSccCutResult {
   const fileWeights = buildFileCallWeights(graph);
+  const adjacency = buildFileCallAdjacency(graph);
   const cutsByUnit = new Map<string, OversizedSccCut[]>();
   const allCuts: OversizedSccCut[] = [];
   const softTargetLines = Math.floor(maxLines * 0.55);
@@ -647,7 +654,7 @@ export function computeOversizedUnitSccs(
     if (nonSplitFiles.length <= 1) continue;
     const fileSet = new Set(nonSplitFiles);
     const adj = new Map<string, string[]>(
-      nonSplitFiles.map((f) => [f, (graph.fileCallAdjacency.get(f) ?? []).filter((n) => fileSet.has(n))]),
+      nonSplitFiles.map((f) => [f, (adjacency.get(f) ?? []).filter((n) => fileSet.has(n))]),
     );
 
     const sccs = findStronglyConnectedComponents(nonSplitFiles, adj, { includeSelfLoops: false })
@@ -777,15 +784,15 @@ export function computeOversizedUnitSccs(
       const seenSeams = new Set<string>();
       const seams: OversizedSccSeam[] = [];
       for (const e of graph.callEdges) {
-        if (e.callee_id === null || !e.callee_file_path) continue;
+        if (!isStrongCallEdge(e)) continue;
         if (!brokenFilePairs.has(`${e.caller_file_path}\0${e.callee_file_path}`)) continue;
         const seamKey = `${e.caller_file_path}\0${e.callee_file_path}\0${e.callee_name}`;
         if (seenSeams.has(seamKey)) continue;
         seenSeams.add(seamKey);
-        const sig = graph.symbolById.get(e.callee_id)?.signature ?? undefined;
+        const sig = graph.symbolById.get(e.callee_id!)?.signature ?? undefined;
         seams.push({
           fromFile: e.caller_file_path,
-          toFile: e.callee_file_path,
+          toFile: e.callee_file_path!,
           calleeName: e.callee_name,
           ...(sig ? { signature: sig } : {}),
         });
@@ -873,7 +880,8 @@ function clusterRemainingFiles(
   const left = files.filter((f) => !assigned.has(f)).sort(cmp);
   if (left.length > 0) {
     const leftSet = new Set(left);
-    const adj = new Map<string, string[]>(left.map((f) => [f, (graph.fileCallAdjacency.get(f) ?? []).filter((n) => leftSet.has(n))]));
+    const adjacency = buildFileCallAdjacency(graph);
+    const adj = new Map<string, string[]>(left.map((f) => [f, (adjacency.get(f) ?? []).filter((n) => leftSet.has(n))]));
     const inScc = new Set<string>();
     const atoms: string[][] = [];
     for (const scc of findStronglyConnectedComponents(left, adj, { includeSelfLoops: false })) {
@@ -888,7 +896,7 @@ function clusterRemainingFiles(
     const packed: string[][] = [];
     for (const atom of atoms) {
       const last = packed[packed.length - 1];
-      const linked = last !== undefined && atom.some((f) => last.some((lf) => (graph.fileCallAdjacency.get(f)?.includes(lf) ?? false) || (graph.fileCallAdjacency.get(lf)?.includes(f) ?? false)));
+      const linked = last !== undefined && atom.some((f) => last.some((lf) => (adjacency.get(f)?.includes(lf) ?? false) || (adjacency.get(lf)?.includes(f) ?? false)));
       if (last && linked && linesOf(atom) < minLines && linesOf([...last, ...atom]) <= maxLines) {
         last.push(...atom);
         last.sort(cmp);
@@ -1552,14 +1560,14 @@ function buildProvisionalWorkingGraph(
   };
 
   for (const e of graph.callEdges) {
-    if (e.callee_id === null) continue;
+    if (e.callee_id === null || !isReliableCallEdge(e)) continue;
     recordDirectedEdge(
       findSymbolTask(taskBySym, e.caller_id, e.call_line)?.id,
       findSymbolTask(taskBySym, e.callee_id)?.id,
     );
   }
   for (const r of graph.typeRefs) {
-    if (r.symbol_id === null || r.type_id === null || WEAK_REF_KINDS.has(r.ref_kind.toLowerCase())) continue;
+    if (r.symbol_id === null || r.type_id === null || !isStrongTypeEdge({ refKind: r.ref_kind, targetKind: r.type_kind, method: r.resolution_method })) continue;
     recordDirectedEdge(
       findSymbolTask(taskBySym, r.symbol_id, r.ref_line)?.id,
       findSymbolTask(taskBySym, r.type_id)?.id,
@@ -1721,23 +1729,25 @@ export function buildFreezePlanOptions(
   };
 }
 
-function normalizeCycleBreaks(cycleBreaks?: readonly CycleBreak[]): CycleBreak[] {
+export function normalizeCycleBreaks(cycleBreaks?: readonly CycleBreak[]): CycleBreak[] {
   if (!cycleBreaks || cycleBreaks.length === 0) return [];
-  const seen = new Set<string>();
-  const out: CycleBreak[] = [];
+  const byKey = new Map<string, CycleBreak>();
   for (const cb of cycleBreaks) {
     const units = cb.units && cb.units.length > 0 ? [...new Set(cb.units)].sort(cmp) : undefined;
-    const key = `${cb.fromUnit}\0${cb.toUnit}\0${cb.contract}\0${units?.join(',') ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({
+    const key = `${cb.fromUnit}\0${cb.toUnit}\0${cb.contract}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (units) byKey.set(key, { ...existing, units: [...new Set([...(existing.units ?? []), ...units])].sort(cmp) });
+      continue;
+    }
+    byKey.set(key, {
       fromUnit: cb.fromUnit,
       toUnit: cb.toUnit,
       contract: cb.contract,
       ...(units ? { units } : {}),
     });
   }
-  return out.sort(
+  return [...byKey.values()].sort(
     (a, b) =>
       cmp(a.fromUnit, b.fromUnit)
       || cmp(a.toUnit, b.toUnit)
@@ -1745,9 +1755,9 @@ function normalizeCycleBreaks(cycleBreaks?: readonly CycleBreak[]): CycleBreak[]
   );
 }
 
-function normalizeBoundaryContracts(
+export function normalizeBoundaryContracts(
   proposal: ArchitectureProposal,
-  units: readonly CompilationUnitSpec[],
+  units: readonly Pick<CompilationUnitSpec, 'id' | 'externalContract'>[] = proposal.units,
 ): BoundaryContract[] {
   const seen = new Set<string>();
   const out: BoundaryContract[] = [];
@@ -1756,7 +1766,14 @@ function normalizeBoundaryContracts(
       ? [...new Set(bc.sharedTypes)].sort(cmp)
       : undefined;
     const key = `${bc.unitId}\0${bc.contract}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key)) {
+      const existing = out.find((entry) => entry.unitId === bc.unitId && entry.contract === bc.contract);
+      if (existing && sharedTypes) {
+        const merged = [...new Set([...(existing.sharedTypes ?? []), ...sharedTypes])].sort(cmp);
+        out[out.indexOf(existing)] = { ...existing, sharedTypes: merged };
+      }
+      continue;
+    }
     seen.add(key);
     out.push({
       unitId: bc.unitId,
@@ -1788,6 +1805,8 @@ export function freezeExecutablePlan(
   spec: MigrationSpec,
   options: FreezePlanOptions = {},
 ): FreezePlanResult {
+  const unknownBoundary = boundaryContractUnits(proposal).filter((id) => !proposal.units.some((unit) => unit.id === id));
+  if (unknownBoundary.length > 0) throw new Error(`Boundary contract or cycle break references unknown unit: ${unknownBoundary.join(', ')}`);
   const targetViolations = validateArchitectureProposal(proposal, graph, spec).violations
     .filter((v) => v.code === 'invalid-target-ownership' || v.code === 'target-path-collision');
   if (targetViolations.length > 0) throw new Error(`Invalid target ownership: ${targetViolations.map((v) => v.message).join('; ')}`);

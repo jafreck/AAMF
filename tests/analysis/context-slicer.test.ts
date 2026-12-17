@@ -285,6 +285,20 @@ describe('analysis/context-slicer', () => {
     expect(unindexed.assignedSourceCoverage[0]!.indexUnavailable).toBe(true);
   });
 
+  it('keeps 1-hop callers, callees and types when signatures are disabled, and can separately omit neighbors', () => {
+    const full = sliceTaskContext(task, graph);
+    const noSignatures = sliceTaskContext(task, graph, { includeNeighborSignatures: false });
+    expect(noSignatures.oneHopCallers.map(({ signature: _signature, ...ref }) => ref))
+      .toEqual(full.oneHopCallers.map(({ signature: _signature, ...ref }) => ref));
+    expect(noSignatures.oneHopCallees.map(({ signature: _signature, ...ref }) => ref))
+      .toEqual(full.oneHopCallees.map(({ signature: _signature, ...ref }) => ref));
+    expect(noSignatures.referencedTypes.map(({ signature: _signature, ...ref }) => ref))
+      .toEqual(full.referencedTypes.map(({ signature: _signature, ...ref }) => ref));
+    expect([...noSignatures.oneHopCallers, ...noSignatures.oneHopCallees, ...noSignatures.referencedTypes].every((ref) => ref.signature === undefined)).toBe(true);
+    const none = sliceTaskContext(task, graph, { includeNeighbors: false });
+    expect([none.oneHopCallers, none.oneHopCallees, none.referencedTypes]).toEqual([[], [], []]);
+  });
+
   it('extracts public and optional package-internal target API signatures deterministically, skipping scoped #[cfg(test)] and joining multiline signatures', () => {
     const files = [
       {

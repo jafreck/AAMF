@@ -60,6 +60,8 @@ export interface ContextSlicerOptions {
   readonly maxBytes?: number;
   readonly assignedInlineBytes?: number;
   readonly assignedChunkLines?: number;
+  /** Include 1-hop references independently of their optional declaration signatures. */
+  readonly includeNeighbors?: boolean;
   readonly includeNeighborSignatures?: boolean;
   readonly fileMappings?: Readonly<Record<string, string>>;
   readonly readFileText?: (relativePath: string) => string | undefined;
@@ -241,7 +243,8 @@ export function sliceTaskContext(
   options: ContextSlicerOptions = {},
 ): TaskContextPacket {
   const maxBytes = Math.max(512, options.maxBytes ?? DEFAULT_CONTEXT_MAX_BYTES);
-  const includeNeighbors = options.includeNeighborSignatures ?? true;
+  const includeNeighbors = options.includeNeighbors ?? true;
+  const includeNeighborSignatures = options.includeNeighborSignatures ?? true;
   const inlineBytes = Math.max(1, options.assignedInlineBytes ?? DEFAULT_ASSIGNED_SOURCE_INLINE_BYTES);
   const chunkLines = Math.max(1, options.assignedChunkLines ?? DEFAULT_ASSIGNED_SOURCE_CHUNK_LINES);
   const readText = (relPath: string): string | undefined => {
@@ -336,7 +339,7 @@ export function sliceTaskContext(
   ) => {
     const key = sym ? String(sym.id) : `${sourceFile}:${line}:${symbolName}`;
     if (map.has(key)) return;
-    const signature = includeNeighbors ? declarationSignature(sym?.signature) ?? declarationSignature(sym?.resolved_type_signature) : undefined;
+    const signature = includeNeighborSignatures ? declarationSignature(sym?.signature) ?? declarationSignature(sym?.resolved_type_signature) : undefined;
     map.set(key, {
       direction, symbolName, kind, sourceFile, line,
       ...(sym ? { symbolId: sym.id } : {}),

@@ -3,10 +3,12 @@ import {
   analyzeConsumerClusters,
   buildDirectedFileCallGraph,
   computeProposalBoundaryReview,
+  computeOversizedUnitSccs,
   renderStructuralHintsMarkdown,
   type ArchitectureProposal,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
+import { fileCallEdgeWeights } from '../../src/analysis/source-index.js';
 
 interface SyntheticFile {
   readonly path: string;
@@ -159,6 +161,29 @@ function makeSyntheticGraph(
 }
 
 describe('analysis/structural-hints', () => {
+  it('applies the same weak-edge and weight policy across source adjacency, structural hints and decomposer cuts', () => {
+    const graph = makeSyntheticGraph([
+      { path: 'a.src', lines: 100 }, { path: 'b.src', lines: 100 },
+    ], [
+      { from: 'a.src', to: 'b.src', count: 3 },
+      { from: 'b.src', to: 'a.src', count: 2 },
+      { from: 'a.src', to: 'b.src', count: 7, resolutionMethod: 'heuristic' },
+      { from: 'b.src', to: 'a.src', count: 5, resolutionMethod: 'ambiguous_definition' },
+    ]);
+    const weighted = fileCallEdgeWeights(graph);
+    expect(weighted.get('a.src')?.get('b.src')).toBe(3);
+    expect(weighted.get('b.src')?.get('a.src')).toBe(2);
+    const hints = buildDirectedFileCallGraph(graph);
+    expect(hints.outWeights.get('a.src')?.get('b.src')).toBe(3);
+    expect(hints.outWeights.get('b.src')?.get('a.src')).toBe(2);
+    expect(hints.unresolvedCallEdgeCount).toBe(12);
+    const cut = computeOversizedUnitSccs(
+      [{ id: 'u', name: 'U', targetPath: 'pkg', sourceFiles: ['a.src', 'b.src'], dependsOn: [] }],
+      { ...graph, fileSccs: [['a.src', 'b.src']] }, 100, 8,
+    );
+    expect(cut.allCuts[0]?.brokenEdges.every((edge) => edge.weight <= 3)).toBe(true);
+  });
+
   it('builds one normalized directed file graph, excludes unresolved/heuristic edges, and produces identical results under edge reordering', () => {
     // Large SCC of 12 files:
     // - Shared core (6 files): core_0..core_5 (mutually connected)

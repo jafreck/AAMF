@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import {
+  normalizeBoundaryContracts,
   computeOversizedUnitSccs,
   extractSourceGraphSnapshot,
   freezeExecutablePlan,
@@ -98,6 +99,22 @@ describe('analysis/task-decomposer', () => {
   });
 
   describe('Stage 1 validateArchitectureProposal', () => {
+    it('rejects unknown boundary and cycle-break units and canonicalizes duplicate shared types once', () => {
+      const units = [
+        { id: 'a', name: 'A', targetPath: 'crates/a', sourceFiles: graph.files.map((f) => f.path), dependsOn: [], externalContract: 'contract' },
+      ];
+      const proposal: ArchitectureProposal = { units, boundaryContracts: [
+        { unitId: 'a', contract: 'contract', sharedTypes: ['Z', 'A'] },
+        { unitId: 'a', contract: 'contract', sharedTypes: ['A', 'B'] },
+      ] };
+      expect(normalizeBoundaryContracts(proposal)).toEqual([{ unitId: 'a', contract: 'contract', sharedTypes: ['A', 'B', 'Z'] }]);
+      expect(validateArchitectureProposal({ ...proposal, boundaryContracts: [{ unitId: 'missing', contract: 'x' }] }, graph, createSpec())
+        .violations.some((v) => v.code === 'unknown-boundary-unit' && v.unitIds?.includes('missing'))).toBe(true);
+      expect(() => freezeExecutablePlan({ ...proposal, boundaryContracts: [{ unitId: 'missing', contract: 'x' }] }, graph, createSpec())).toThrow(/unknown unit/);
+      expect(validateArchitectureProposal({ ...proposal, cycleBreaks: [{ fromUnit: 'a', toUnit: 'a', contract: 'x', units: ['ghost'] }] }, graph, createSpec())
+        .violations.some((v) => v.code === 'unknown-boundary-unit' && v.unitIds?.includes('ghost'))).toBe(true);
+    });
+
     it('accepts root and trailing-slash owners but rejects overlapping generated write scopes', () => {
       const owner = { id: 'core', name: 'Core', sourceFiles: graph.files.map((f) => f.path), dependsOn: [] };
       for (const targetPath of ['.', 'pkg/']) {

@@ -84,10 +84,34 @@ function splitDiffByFile(unifiedDiff: string): Map<string, string> {
 }
 
 function extractFallbackMessage(gate: GateResult, maxLines: number): string {
-  const stderr = typeof gate.evidence?.['stderr'] === 'string' ? gate.evidence['stderr'] : '';
-  const stdout = typeof gate.evidence?.['stdout'] === 'string' ? gate.evidence['stdout'] : '';
-  const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n');
+  const combined = gateCommandStreams(gate).map((stream) => formatGateCommandStream(stream)).join('\n');
   return combined ? combined.split(/\r?\n/).slice(0, maxLines).join('\n') : `Gate '${gate.gateName}' failed with no diagnostic output`;
+}
+
+interface GateCommandStream { readonly label?: string; readonly stream: string; readonly text: string }
+
+const formatGateCommandStream = ({ label, stream, text }: GateCommandStream): string =>
+  label ? `[${label}] ${stream}:\n${text}` : text;
+
+function gateCommandStreams(gate: GateResult): GateCommandStream[] {
+  const evidence = gate.evidence ?? {};
+  const read = (value: unknown, label?: string): GateCommandStream[] => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+    const record = value as Record<string, unknown>;
+    return ['stderr', 'stdout'].flatMap((stream) => {
+      const raw = record[stream];
+      const text = typeof raw === 'string' ? stripVTControlCharacters(raw).trim() : '';
+      return text ? [{ ...(label ? { label } : {}), stream, text }] : [];
+    });
+  };
+  const outputs = evidence['outputs'];
+  if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) return read(evidence);
+  const labels = new Set<string>();
+  if (Array.isArray(evidence['commandsRun'])) {
+    for (const label of evidence['commandsRun']) if (typeof label === 'string') labels.add(label);
+  }
+  for (const label of Object.keys(outputs)) labels.add(label);
+  return [...labels].flatMap((label) => read((outputs as Record<string, unknown>)[label], label)).concat(read(evidence));
 }
 
 /** Normalize failed `GateResult`s into a compact, bounded, deduplicated `DiagnosticPack`. */
@@ -169,10 +193,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
     : `${failedGates.length} failed gate(s) [${failedGates.join(', ')}]: ${sorted.length} unique finding(s) (${totalRawFindings} total${truncatedFindings > 0 ? `, ${truncatedFindings} omitted` : ''})`;
 
   const rawCommandOutput = onlyFailed.flatMap((gate) => {
-    const output = ['stderr', 'stdout']
-      .map((key) => gate.evidence?.[key])
-      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-      .map((value) => stripVTControlCharacters(value).trim());
+    const output = gateCommandStreams(gate).map(formatGateCommandStream);
     return output.length > 0 ? [`[${gate.gateName}]\n${output.join('\n')}`] : [];
   }).join('\n\n');
   let commandOutput = rawCommandOutput.slice(0, maxCommandOutputChars);
