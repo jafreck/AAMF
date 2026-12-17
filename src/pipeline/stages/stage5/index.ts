@@ -35,12 +35,13 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
-  FlowExecutionError, catchError, defineFlow, loop, step, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
+  FlowExecutionError, catchError, defineFlow, loop, step, type FlowCheckpointSnapshot, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
+import { E2eSuiteRecordSchema, type E2eTesterOutput } from '../../../agents/index.js';
 import { ReportGenerator } from '../../../observability/report.js';
 import {
   Stage5AuditShardSnapshotSchema, Stage5FlowStateSchema, type GateFinding, type GateResult, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../../../spec/contracts.js';
 import {
-  buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, openAuditDebtUnits, } from '../../../verification/index.js';
+  buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, isTestFilePath, openAuditDebtUnits, type ClosureReport, } from '../../../verification/index.js';
 import {
   ConvergenceRounds, readIntegrationTip, hasBehavioralOracleOnTree, flushStageCheckpointMetadata, hasColdCertificationOnTree, verificationProfileId, prepareStageCheckpointForResume, recordStageGates, resolveConvergenceCacheKey, rollbackIntegrationToTree, runCadreFlowUnwrapped, runFullVerification, type FullVerifyOutcome, } from '../../convergence/helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
@@ -52,6 +53,7 @@ import {
 import {
   launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, parseStopBoundary, type Stage5Output } from '../../types.js';
 import { LedgerCheckpointAdapter } from '../../runtime/checkpoint-adapter.js';
+import { normalizeRepoRelativePath, overlayScopedDelta } from '../../../workspace/paths.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
@@ -176,6 +178,54 @@ function settleRemainingObligations(
       );
       ctx.ledger.upsertObligation(generation, updated);
     }
+  }
+}
+
+function stage5ObligationClosure(ctx: PipelineContext, treeOid: string): ClosureReport {
+  const certs = ctx.ledger.listUnits().flatMap((unit) => unit.cert ? [unit.cert] : []);
+  const unitTrees = new Map(certs.map((cert) => [cert.unitId, cert.treeOid]));
+  const historical = new Map(ctx.ledger.listSafePoints().flatMap((point) =>
+    point.unitCerts.map((cert) => [cert.treeOid, cert.unitId] as const),
+  ));
+  // Extra arguments are consumed by the observability closure API when present;
+  // the fallback below keeps standalone lifecycle branches compatible.
+  const assertClosed = Reflect.get(ctx.obligationLedger, 'assertClosed') as (...args: unknown[]) => ClosureReport;
+  const closure = Reflect.apply(assertClosed, ctx.obligationLedger, [treeOid, unitTrees, historical]) as ClosureReport;
+  const validSource = (id: string): boolean => {
+    const ob = ctx.obligationLedger.get(id);
+    if (ob?.kind !== 'source-file' || !ob.evidenceTreeOid) return false;
+    const current = ob.unitId ? unitTrees.get(ob.unitId) : [...unitTrees.values()].find((tree) => tree === ob.evidenceTreeOid);
+    const historicalUnit = historical.get(ob.evidenceTreeOid);
+    return ob.evidenceTreeOid === current || Boolean(historicalUnit && unitTrees.has(historicalUnit)
+      && (ob.unitId === undefined || ob.unitId === historicalUnit));
+  };
+  const mismatchedTreeIds = closure.mismatchedTreeIds.filter((id) => !validSource(id));
+  return { ...closure, closed: closure.open === 0 && mismatchedTreeIds.length === 0, mismatchedTreeIds };
+}
+
+function assertStage5FinalObligations(ctx: PipelineContext, finalTree: string): void {
+  const closure = stage5ObligationClosure(ctx, finalTree);
+  if (!closure.closed) {
+    throw new Error(`Stage 5 Obligation Ledger not closed for safe/final: ${closure.open} open (${closure.openIds.join(', ')}); ${closure.mismatchedTreeIds.length} mismatched (${closure.mismatchedTreeIds.join(', ')})`);
+  }
+  const ledgerRows = ctx.ledger.listObligations();
+  const inMemory = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
+  const ledgerIds = new Set(ledgerRows.map((ob) => ob.id));
+  const divergent = ledgerRows.filter((ob) => {
+    const current = inMemory.get(ob.id);
+    return !current || current.status !== ob.status || current.evidenceTreeOid !== ob.evidenceTreeOid;
+  }).map((ob) => ob.id);
+  divergent.push(...[...inMemory.keys()].filter((id) => !ledgerIds.has(id)));
+  if (divergent.length > 0) {
+    throw new Error(`Stage 5 SQLite obligation projection diverged from safe/final closure: ${divergent.join(', ')}`);
+  }
+}
+
+function rebindFinalObligations(ctx: PipelineContext, finalTree: string): void {
+  for (const ob of ctx.obligationLedger.list({ status: 'discharged' })) {
+    if (ob.kind === 'source-file' || !ob.evidenceTreeOid || ob.evidenceTreeOid === finalTree) continue;
+    const updated = ctx.obligationLedger.discharge(ob.id, finalTree, ob.evidence);
+    ctx.ledger.upsertObligation(ctx.getGeneration(), updated);
   }
 }
 
@@ -1054,6 +1104,14 @@ const finalizationIntegrationSchema = z.object({
   treeOid: z.string().min(1),
 }).strict();
 
+const e2eEvidenceSchema = z.object({
+  status: z.enum(['failed', 'needs-review']),
+  summary: z.string().min(1),
+  notes: z.string().optional(),
+  testPaths: z.array(z.string().min(1)),
+  suites: z.array(E2eSuiteRecordSchema),
+}).strict();
+
 const finalizationRoleProgressSchema = finalizationIntegrationSchema.extend({
   completed: z.boolean(),
   retry: z.boolean().optional(),
@@ -1063,6 +1121,7 @@ const finalizationProgressSchema = z.object({
   verifiedCommit: z.string().min(1),
   verifiedTree: z.string().min(1),
   verifiedAuditShards: z.array(Stage5AuditShardSnapshotSchema).optional(),
+  e2eEvidence: e2eEvidenceSchema.optional(),
   roles: z.object({
     'e2e-tester': finalizationRoleProgressSchema.optional(),
     'doc-writer': finalizationRoleProgressSchema.optional(),
@@ -1073,6 +1132,7 @@ const finalizationProgressSchema = z.object({
 
 type FinalizationProgress = z.infer<typeof finalizationProgressSchema>;
 type FinalizationIntegration = z.infer<typeof finalizationIntegrationSchema>;
+type E2eEvidence = z.infer<typeof e2eEvidenceSchema>;
 
 const finalizationRoleIds: Record<FinalizationRole, string> = {
   'e2e-tester': 'stage5-final-e2e-tester',
@@ -1081,6 +1141,53 @@ const finalizationRoleIds: Record<FinalizationRole, string> = {
 
 function finalizationRoleTaskId(role: FinalizationRole): string {
   return `stage5-final-${role}`;
+}
+
+function e2eTestPath(path: string): boolean {
+  return isTestFilePath(path)
+    || /(?:^|\/)(?:fixtures?|testdata|test-data|snapshots?)\//i.test(path)
+    || /(?:^|\/)(?:e2e|integration|acceptance)(?:[._-]|$)/i.test(path);
+}
+
+function partialE2eEvidence(output: E2eTesterOutput): E2eEvidence | undefined {
+  if (output.status !== 'failed' && output.status !== 'needs-review') return undefined;
+  const paths = new Set<string>();
+  for (const path of [...output.outputFiles, ...output.suites.map((suite) => suite.filePath)]) {
+    const normalized = normalizeRepoRelativePath(path);
+    if (normalized && e2eTestPath(normalized)) paths.add(normalized);
+  }
+  return {
+    status: output.status,
+    summary: output.summary,
+    ...(output.notes ? { notes: output.notes } : {}),
+    testPaths: [...paths].sort(),
+    suites: output.suites.filter((suite) => {
+      const path = normalizeRepoRelativePath(suite.filePath);
+      return path !== undefined && e2eTestPath(path);
+    }),
+  };
+}
+
+function e2eEvidenceFinding(evidence: E2eEvidence): GateFinding {
+  return {
+    id: 'e2e-tester:production-defect',
+    severity: 'major',
+    category: 'e2e-production-defect',
+    ...(evidence.testPaths[0] ? { filePath: evidence.testPaths[0] } : {}),
+    message: [evidence.summary, evidence.notes].filter(Boolean).join('\n').slice(0, MAX_STAGE5_REPAIR_DIAG_CHARS),
+  };
+}
+
+function e2eEvidenceSection(evidence: E2eEvidence): string {
+  return [
+    `The E2E tester reported status="${evidence.status}"; this is not an implicit pass.`,
+    `Summary: ${evidence.summary}`,
+    ...(evidence.notes ? [`Notes: ${evidence.notes}`] : []),
+    `Preserved explicitly reported test paths: ${evidence.testPaths.join(', ') || '(none)'}`,
+    ...evidence.suites.map((suite) =>
+      `Suite ${suite.name} (${suite.filePath}): ${suite.scenarios.join(', ') || '(no scenarios reported)'}`),
+    'Preserve these regression tests and fixtures. Fix the production defect they expose; do not weaken, delete, or skip the tests.',
+  ].join('\n').slice(0, MAX_STAGE5_REPAIR_DIAG_CHARS);
 }
 
 function finalizationCheckpoint(ctx: PipelineContext): LedgerCheckpointAdapter<PipelineContext> {
@@ -1132,7 +1239,7 @@ async function recoverFinalizationProgress(
   const tip = await readIntegrationTip(ctx);
   const latest = state.finalAudit ?? state.roles['doc-writer'] ?? state.roles['e2e-tester'] ?? verified;
   if (tip.activeCommit === latest.commitOid) return;
-  if (tip.activeTree === verified.treeOid && (state.roles['e2e-tester'] || state.roles['doc-writer'])) return;
+  if (tip.activeTree === verified.treeOid && (state.roles['doc-writer'] || state.roles['e2e-tester']?.retry)) return;
   if (!await ctx.gitRepo.isAncestor(verified.commitOid, tip.activeCommit)) {
     throw new Error(`Stage 5 finalization integration diverged from safe/verified ${verified.treeOid.slice(0, 12)}`);
   }
@@ -1194,6 +1301,7 @@ async function restoreCompletedFinalizationRoles(
       if (tip.activeCommit !== prior.commitOid) state.roles[role] = { ...prior, commitOid: tip.activeCommit };
       continue;
     }
+    if (tip.activeTree !== verified.treeOid && await ctx.gitRepo.isAncestor(prior.commitOid, tip.activeCommit)) continue;
     if (tip.activeTree !== verified.treeOid && (role === 'e2e-tester' || tip.activeTree !== state.roles['e2e-tester']?.treeOid)) {
       throw new Error(`Stage 5 cannot restore completed ${role} from an unrecognized integration tree ${tip.activeTree.slice(0, 12)}`);
     }
@@ -1211,6 +1319,23 @@ async function restoreCompletedFinalizationRoles(
   }
 }
 
+function invalidateFinalizationAudit(ctx: PipelineContext, state: FinalizationProgress): void {
+  delete state.finalAudit;
+  const row = ctx.ledger.getFlowSnapshot(STAGE5_FINALIZATION_FLOW_ID);
+  if (row?.generation !== ctx.getGeneration()) return;
+  const snapshot = row.snapshot as FlowCheckpointSnapshot<PipelineContext> | undefined;
+  if (!snapshot) return;
+  const id = `${STAGE5_FINALIZATION_FLOW_ID}/stage5-final-audit`;
+  const { [id]: _executionOutput, ...executionOutputs } = snapshot.executionOutputs;
+  const { 'stage5-final-audit': _output, ...outputs } = snapshot.outputs;
+  ctx.ledger.saveFlowSnapshot(ctx.getGeneration(), STAGE5_FINALIZATION_FLOW_ID, {
+    ...snapshot, status: 'running', updatedAt: new Date().toISOString(),
+    completedExecutionIds: snapshot.completedExecutionIds.filter((item) => item !== id),
+    outputs, executionOutputs,
+    metadata: { ...(snapshot.metadata ?? {}), [STAGE5_FINALIZATION_METADATA_KEY]: state },
+  });
+}
+
 async function runFinalizationRole(
   ctx: PipelineContext,
   role: FinalizationRole,
@@ -1219,6 +1344,8 @@ async function runFinalizationRole(
   promoted?: FinalizationIntegration,
   onPromotion?: (integration: FinalizationIntegration) => void,
   onFailure?: () => void,
+  e2eEvidence?: E2eEvidence,
+  onE2eEvidence?: (evidence: E2eEvidence | undefined) => void,
 ) {
   return runWithSpan(
     ctx,
@@ -1228,7 +1355,7 @@ async function runFinalizationRole(
       ...(parentSpanId ? { parentSpanId } : {}),
       label: `Stage 5 ${role}`,
     },
-    (roleSpanId) => runFinalizationRoleImpl(ctx, role, description, roleSpanId, promoted, onPromotion, onFailure),
+    (roleSpanId) => runFinalizationRoleImpl(ctx, role, description, roleSpanId, promoted, onPromotion, onFailure, e2eEvidence, onE2eEvidence),
   );
 }
 
@@ -1240,6 +1367,8 @@ async function runFinalizationRoleImpl(
   promoted?: FinalizationIntegration,
   onPromotion?: (integration: FinalizationIntegration) => void,
   onFailure?: () => void,
+  e2eEvidence?: E2eEvidence,
+  onE2eEvidence?: (evidence: E2eEvidence | undefined) => void,
 ): Promise<{
   readonly commitOid: string;
   readonly treeOid: string;
@@ -1288,7 +1417,13 @@ async function runFinalizationRoleImpl(
         attempt: roleAttempt,
       });
 
-      if (!launched.ok) {
+      const output = launched.output;
+      if (role === 'e2e-tester' && output && 'suites' in output) {
+        e2eEvidence = partialE2eEvidence(output);
+        onE2eEvidence?.(e2eEvidence);
+      }
+      const partialE2e = role === 'e2e-tester' && e2eEvidence !== undefined;
+      if (!launched.ok && !partialE2e) {
         if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
           throw new Error(`Stage 5 ${role} cancelled: ${launched.error}`);
         }
@@ -1303,13 +1438,32 @@ async function runFinalizationRoleImpl(
         );
         continue;
       }
+      if (ctx.signal?.aborted) {
+        throw new Error(`Stage 5 ${role} cancelled`);
+      }
+      if (partialE2e && !launched.ok && launched.errorKind !== 'semantic') {
+        throw new Error(`Stage 5 ${role} failed: ${launched.error}`);
+      }
 
-      const { treeOid: nextTree, changedManifestPaths } = await snapshotWithManifestAwareLockfiles(
-        ctx, baseTree, lease.path, { expectedPaths: launched.output.outputFiles },
+      const { treeOid: snapshotTree, changedManifestPaths } = await snapshotWithManifestAwareLockfiles(
+        ctx, baseTree, lease.path, { expectedPaths: output?.outputFiles },
       );
+      let nextTree = snapshotTree;
+      if (partialE2e && e2eEvidence) {
+        const diffs = await ctx.gitRepo.diffTrees(baseTree, snapshotTree);
+        const testPaths = new Set(e2eEvidence.testPaths);
+        const scoped = diffs.filter((diff) => testPaths.has(diff.path)).map((diff) => diff.path);
+        if (scoped.length === 0) {
+          previousRoleError = `${e2eEvidence.summary}${e2eEvidence.notes ? `: ${e2eEvidence.notes}` : ''} (no explicitly reported E2E test edits)`;
+          if (roleAttempt >= maxRoleAttempts) throw new Error(`Stage 5 ${role} failed after ${maxRoleAttempts} attempt(s): ${previousRoleError}`);
+          ctx.logger.warn(`Stage 5 ${role} failed on attempt ${roleAttempt}/${maxRoleAttempts} (${previousRoleError}); retrying`);
+          continue;
+        }
+        nextTree = await overlayScopedDelta(ctx.gitRepo, baseTree, snapshotTree, baseTree, scoped);
+      }
 
       if (nextTree !== baseTree) {
-        const rejected = await checkManifestPolicy(ctx, nextTree, changedManifestPaths);
+        const rejected = await checkManifestPolicy(ctx, nextTree, partialE2e ? [] : changedManifestPaths);
         if (rejected.length > 0) {
           previousRoleError = rejected.flatMap((g) => g.findings.map((f) => f.message)).join('; ');
           if (roleAttempt >= maxRoleAttempts) {
@@ -1341,7 +1495,7 @@ async function runFinalizationRoleImpl(
 
   // Re-verify build, lint, test, and oracle with bounded Stage 5 resolver repair
   // whenever the role mutated the tree (or when the tree is not yet cold-certified).
-  if (activeTree === baseTree && hasColdCertificationOnTree(ctx, generation, activeTree)) {
+  if (activeTree === baseTree && !e2eEvidence && hasColdCertificationOnTree(ctx, generation, activeTree)) {
     return {
       commitOid: activeCommit,
       treeOid: activeTree,
@@ -1368,7 +1522,22 @@ async function runFinalizationRoleImpl(
         parentSpanId: roleSpanId,
       });
     }
+    if (e2eEvidence && verifyRes.passed && attempt === 1) {
+      const gate: GateResult = {
+        gateName: `${scopeLabel}-agent`, tier: 3, passed: false, treeOid: activeTree, durationMs: 0,
+        findings: [e2eEvidenceFinding(e2eEvidence)],
+        evidence: { gateKind: 'semantic', status: e2eEvidence.status },
+      };
+      recordStageGates(ctx, 5, generation, scopeLabel, [gate]);
+      verifyRes = { ...verifyRes, passed: false, results: [...verifyRes.results, gate] };
+    }
     if (verifyRes.passed) {
+      if (e2eEvidence) {
+        recordStageGates(ctx, 5, generation, scopeLabel, [{
+          gateName: `${scopeLabel}-agent`, tier: 3, passed: true, treeOid: activeTree, durationMs: 0,
+          findings: [], evidence: { gateKind: 'semantic', status: 'resolved' },
+        }]);
+      }
       return {
         commitOid: activeCommit,
         treeOid: activeTree,
@@ -1376,6 +1545,7 @@ async function runFinalizationRoleImpl(
     }
 
     const pack = buildDiagnosticPack(verifyRes.results);
+    const evidenceFinding = e2eEvidence ? e2eEvidenceFinding(e2eEvidence) : undefined;
     if (attempt >= maxRoleAttempts) {
       throw verificationFailure(
         `Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s): ${pack.summary}`,
@@ -1397,13 +1567,19 @@ async function runFinalizationRoleImpl(
               `The Stage 5 \`${role}\` pass introduced a build, lint, test, or oracle regression.`,
               'Fix the regression cleanly while preserving the finalization changes and all existing tests/oracles. **Do NOT emit `apiChangeRequest`.**',
             ].join('\n'),
+            ...(e2eEvidence ? { 'E2E Tester Production-Defect Evidence': e2eEvidenceSection(e2eEvidence) } : {}),
           },
         },
         diagnosticPack: {
           attempt,
           reason: `Stage 5 post-${role} verification failed (attempt ${attempt}/${maxRoleAttempts})`,
           commandOutput: formatFullStage4Diagnostics(verifyRes.results, MAX_STAGE5_REPAIR_DIAG_CHARS) || pack.summary,
-          findings: pack.findings,
+          findings: [
+            ...pack.findings,
+            ...(evidenceFinding && !pack.findings.some((finding) => finding.id === evidenceFinding.id || finding.rawId === evidenceFinding.id)
+              ? [{ ...evidenceFinding, gateName: `${scopeLabel}-agent`, tier: 3 as const, occurrences: 1 }]
+              : []),
+          ],
         },
       });
       const resolved = await runWithSpan(
@@ -1668,6 +1844,8 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                 const verified = { commitOid: verifiedCommit, treeOid: verifiedTree };
                 const existingFinal = ctx.ledger.getSafePoint('final');
                 if (existingFinal?.generation === generation && existingFinal.treeOid === finalTree) {
+                  rebindFinalObligations(ctx, finalTree);
+                  assertStage5FinalObligations(ctx, finalTree);
                   return { finalCommit, finalTree };
                 }
                 const progress = loadFinalizationProgress(ctx, verified);
@@ -1687,6 +1865,16 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   });
                   progress.rollbackRequired = false;
                   persistFinalizationProgress(ctx, progress);
+                }
+                if (progress.finalAudit) {
+                  const tip = await readIntegrationTip(ctx);
+                  if (tip.activeTree === progress.finalAudit.treeOid) {
+                    progress.finalAudit = { commitOid: tip.activeCommit, treeOid: tip.activeTree };
+                  } else if (tip.activeTree === verifiedTree || await ctx.gitRepo.isAncestor(progress.finalAudit.commitOid, tip.activeCommit)) {
+                    invalidateFinalizationAudit(ctx, progress);
+                  } else {
+                    throw new Error(`Stage 5 finalization integration diverged from completed final audit ${progress.finalAudit.treeOid.slice(0, 12)}`);
+                  }
                 }
                 await restoreCompletedFinalizationRoles(ctx, progress, verified);
                 if (progress.finalAudit) {
@@ -1725,10 +1913,15 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                           progress.roles[role] = { ...integration, completed: false };
                           save(execCtx);
                         }, () => {
-                          if (progress.roles[role]) {
+                          if (progress.roles[role] && !(role === 'e2e-tester' && progress.e2eEvidence)) {
                             progress.roles[role] = { ...progress.roles[role]!, retry: true };
                             save(execCtx);
                           }
+                        }, role === 'e2e-tester' ? progress.e2eEvidence : undefined, (evidence) => {
+                          if (role !== 'e2e-tester') return;
+                          if (evidence) progress.e2eEvidence = evidence;
+                          else delete progress.e2eEvidence;
+                          save(execCtx);
                         });
                       finalCommit = result.commitOid;
                       finalTree = result.treeOid;
@@ -1837,6 +2030,10 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   throw new Error('Stage 5 finalization cancelled');
                 }
 
+                settleRemainingObligations(ctx, finalTree, hasBehavioralOracleOnTree(ctx, generation, finalTree),
+                  progress.verifiedAuditShards ?? verifiedAuditShards);
+                rebindFinalObligations(ctx, finalTree);
+                assertStage5FinalObligations(ctx, finalTree);
                 const finalSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
                   generation,
                   name: 'final',
@@ -1877,6 +2074,10 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
           });
 
           if (!stoppedAtVerified) {
+            assertStage5FinalObligations(ctx, finalTree);
+            if (!written.report.obligations.closure.closed) {
+              throw new Error(`Stage 5 report obligation closure is not closed for safe/final: ${written.report.obligations.closure.openIds.join(', ')}; ${written.report.obligations.closure.mismatchedTreeIds.join(', ')}`);
+            }
             ctx.ledger.updateRunStatus(generation, 'completed');
           }
           await ctx.progress.writeSnapshot(ctx.stateDir);

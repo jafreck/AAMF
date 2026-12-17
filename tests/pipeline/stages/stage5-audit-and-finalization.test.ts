@@ -1302,7 +1302,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     expect(resumedTaskIds[0]).toContain('wp-2');
 
     // Also verify corrupt flow_snapshots row logs warning and recovers cleanly
-    const wsCorrupt = await harness.setupWorkspace({ label: 'stage5-corrupt-snapshot', maxConvergenceRounds: 4 });
+    const wsCorrupt = await harness.setupWorkspace({ label: 'stage5-finalization-role-crash', maxConvergenceRounds: 4 });
     await wsCorrupt.makeRuntime().run({ until: 'oracle' });
     const db = new DatabaseSync(join(wsCorrupt.stateDir, 'run.db'));
     db.prepare(
@@ -1519,6 +1519,217 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-stage5-injected-resolver' });
     const tree = await repo.getCommitTree(await repo.getTipCommit());
     expect((await repo.readTreeEntries(tree)).get('Cargo.lock')).toBeUndefined();
+  });
+
+  it('preserves explicitly reported partial E2E regression tests across a Git crash and forwards production-defect evidence to the resolver', async () => {
+    const ws = await harness.setupWorkspace({ label: 'partial-e2e-regression', maxFinalRetries: 1 });
+    await ws.makeRuntime().run({ until: 'verified' });
+    const testPath = 'tests/e2e.rs';
+    const productionPath = 'crates/core/src/impl_core.rs';
+    const notes = 'Production core returns 1 instead of 2; preserve the accurate regression test.';
+    let e2eCalls = 0;
+    let resolverCalls = 0;
+    const e2e = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      e2eCalls++;
+      await writeTargetFile(req.cwd, testPath, '#[test] fn core_regression() { assert_eq!(2, run_core()); }\n');
+      await writeTargetFile(req.cwd, productionPath, 'pub fn run_core() -> i32 { /* UNREPORTED_PRODUCTION_EDIT */ 99 }\n');
+      return { json: {
+        status: 'needs-review', summary: 'E2E exposed a production defect', notes,
+        outputFiles: [testPath, productionPath],
+        suites: [{ name: 'core-regression', filePath: testPath, coveredUnits: ['core'], scenarios: ['returns two'] }],
+      } };
+    };
+    const offline = async (req: Parameters<NonNullable<Parameters<typeof ws.makeRuntime>[1]>>[0]) => {
+      if (req.command !== 'mock-test') return undefined;
+      const test = await readFile(join(req.cwd, testPath), 'utf8').catch(() => '');
+      const production = await readFile(join(req.cwd, productionPath), 'utf8').catch(() => '');
+      if (test.includes('core_regression') && !production.includes('FIXED')) {
+        return { exitCode: 1, stdout: '', stderr: 'E2E regression: expected 2, got 1', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    };
+    const auditor = async () => makePassingAudit([
+      'Cargo.toml', testPath, productionPath, 'crates/core/src/lib.rs',
+      'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs',
+    ]);
+    const promote = Reflect.get(FakeGitWorkspaceRepo.prototype, 'promote') as FakeGitWorkspaceRepo['promote'];
+    const fault = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'promote').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+      if (request.subject?.includes('rollback failed stage5 final')) throw new Error('simulated partial rollback failure');
+      const result = await promote.call(this, ledger, request);
+      if (request.kind === 'stage' && request.taskId === 'stage5-final-e2e-tester') throw new Error('simulated partial Git crash');
+      return result;
+    });
+    try {
+      await expect(ws.makeRuntime({ 'e2e-tester': e2e, auditor }, offline).resume())
+        .rejects.toThrow(/simulated partial Git crash.*simulated partial rollback failure/);
+    } finally {
+      fault.mockRestore();
+    }
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const snapshot = ledger.getFlowSnapshot(STAGE5_FINALIZATION_FLOW_ID);
+    const state = (snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_FINALIZATION_METADATA_KEY];
+    expect(state).toMatchObject({ e2eEvidence: { status: 'needs-review', notes, testPaths: [testPath] } });
+    ledger.close();
+    const result = await ws.makeRuntime({
+      'e2e-tester': e2e,
+      auditor,
+      resolver: async (req) => {
+        resolverCalls++;
+        expect(req.prompt).toContain(notes);
+        expect(req.prompt).toContain('Preserve these regression tests');
+        expect(req.prompt).toContain('core-regression');
+        expect(await readFile(join(req.cwd, testPath), 'utf8')).toContain('core_regression');
+        expect(await readFile(join(req.cwd, productionPath), 'utf8')).not.toContain('UNREPORTED_PRODUCTION_EDIT');
+        await writeTargetFile(req.cwd, productionPath, 'pub fn run_core() -> i32 { /* FIXED */ 2 }\n');
+        return makeResolverOk('Fixed production core', { modifiedFiles: [productionPath] });
+      },
+    }, offline).resume();
+    expect(result.status).toBe('completed');
+    expect(e2eCalls).toBe(1);
+    expect(resolverCalls).toBe(1);
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-partial-e2e-regression' });
+    const entries = await repo.readTreeEntries(result.stage5!.finalTree);
+    expect(await repo.readBlob(entries.get(testPath)!.oid)).toContain('core_regression');
+    expect(await repo.readBlob(entries.get(productionPath)!.oid)).toContain('FIXED');
+  });
+
+  it('does not implicitly pass needs-review without edits or when deterministic verification passes', async () => {
+    const ws = await harness.setupWorkspace({ label: 'e2e-needs-review-no-edits', maxFinalRetries: 0 });
+    await ws.makeRuntime().run({ until: 'verified' });
+    let calls = 0;
+    await expect(ws.makeRuntime({
+      'e2e-tester': async () => {
+        calls++;
+        return { json: { status: 'needs-review', summary: 'No explicit test edits', notes: 'Unresolved', suites: [] } };
+      },
+    }).resume()).rejects.toThrow(/no explicitly reported E2E test edits/);
+    expect(calls).toBe(1);
+
+    for (const status of ['needs-review', 'failed'] as const) {
+      const passing = await harness.setupWorkspace({ label: `e2e-${status}-passing-gates`, maxFinalRetries: 1 });
+      await passing.makeRuntime().run({ until: 'verified' });
+      let resolverCalls = 0;
+      const testPath = 'tests/e2e.rs';
+      const result = await passing.makeRuntime({
+        auditor: async () => makePassingAudit(['Cargo.toml', testPath, 'crates/core/src/impl_core.rs', 'crates/core/src/lib.rs', 'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs']),
+        'e2e-tester': async (req) => {
+          await writeTargetFile(req.cwd, testPath, '#[test] fn regression() {}\n');
+          return { json: { status, summary: 'Review production defect', notes: 'Explicit evidence', outputFiles: [testPath], suites: [] } };
+        },
+        resolver: async (req) => {
+          resolverCalls++;
+          expect(req.prompt).toContain('Explicit evidence');
+          expect(await readFile(join(req.cwd, testPath), 'utf8')).toContain('regression');
+          await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* RESOLVED */ 1 }\n');
+          return makeResolverOk('Resolved explicit evidence');
+        },
+      }).resume();
+      expect(result.status).toBe('completed');
+      expect(resolverCalls).toBe(1);
+    }
+  });
+
+  it('resumes a docs promotion committed before its checkpoint without replaying E2E or docs', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-descendant-docs-promotion' });
+    await ws.makeRuntime().run({ until: 'verified' });
+    let e2eCalls = 0;
+    let docsCalls = 0;
+    const docsPath = 'MIGRATION.md';
+    const docs = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      docsCalls++;
+      await writeTargetFile(req.cwd, docsPath, '# Migration notes\n');
+      return { json: { status: 'completed', summary: 'Docs promoted', outputFiles: [docsPath], documents: [] } };
+    };
+    const e2e = async () => {
+      e2eCalls++;
+      return { json: { status: 'completed', summary: 'No E2E edits', outputFiles: [], suites: [] } };
+    };
+    const auditor = async () => makePassingAudit(['Cargo.toml', docsPath, 'crates/core/src/impl_core.rs', 'crates/core/src/lib.rs', 'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs']);
+    const promote = Reflect.get(FakeGitWorkspaceRepo.prototype, 'promote') as FakeGitWorkspaceRepo['promote'];
+    const fault = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'promote').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+      if (request.subject?.includes('rollback failed stage5 final')) throw new Error('simulated docs rollback failure');
+      const result = await promote.call(this, ledger, request);
+      if (request.kind === 'stage' && request.taskId === 'stage5-final-doc-writer') throw new Error('simulated docs Git crash');
+      return result;
+    });
+    try {
+      await expect(ws.makeRuntime({ 'e2e-tester': e2e, 'doc-writer': docs, auditor }).resume())
+        .rejects.toThrow(/simulated docs Git crash.*simulated docs rollback failure/);
+    } finally {
+      fault.mockRestore();
+    }
+    const resumed = await ws.makeRuntime({ 'e2e-tester': e2e, 'doc-writer': docs, auditor }).resume();
+    expect(resumed.status).toBe('completed');
+    expect(e2eCalls).toBe(1);
+    expect(docsCalls).toBe(1);
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-stage5-descendant-docs-promotion' });
+    const entries = await repo.readTreeEntries(resumed.stage5!.finalTree);
+    expect(await repo.readBlob(entries.get(docsPath)!.oid)).toContain('Migration notes');
+  });
+
+  it('re-audits a descendant after final audit completed but safe/final was not recorded, and rebinds non-source obligations', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-descendant-final-audit' });
+    await ws.makeRuntime().run({ until: 'verified' });
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const verified = ledger.getSafePoint('verified')!;
+    for (const kind of ['entry-point', 'non-code-asset', 'boundary-contract', 'build-profile'] as const) {
+      ledger.upsertObligation(0, {
+        id: `${kind}:final-rebind`, kind, subject: 'final-rebind', status: 'discharged',
+        evidenceTreeOid: verified.treeOid, evidence: `Verified ${kind}`,
+      });
+    }
+    ledger.close();
+    const productionPath = 'crates/core/src/impl_core.rs';
+    const downstreamPath = 'MIGRATION.md';
+    let e2eCalls = 0;
+    let downstreamAudits = 0;
+    const e2e = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      e2eCalls++;
+      await writeTargetFile(req.cwd, productionPath, 'pub fn run_core() -> i32 { /* E2E */ 1 }\n');
+      return { json: { status: 'completed', summary: 'E2E edit', outputFiles: [productionPath], suites: [] } };
+    };
+    const auditor = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      if (req.cwd.includes('stage5-audit-final-')) {
+        const downstream = await readFile(join(req.cwd, downstreamPath), 'utf8').catch(() => '');
+        if (downstream.includes('DOWNSTREAM')) downstreamAudits++;
+      }
+      return makePassingAudit(['Cargo.toml', downstreamPath, productionPath, 'crates/core/src/lib.rs', 'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs']);
+    };
+    const recordSafePoint = Reflect.get(FakeGitWorkspaceRepo.prototype, 'recordSafePoint') as FakeGitWorkspaceRepo['recordSafePoint'];
+    const fault = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'recordSafePoint').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, input) {
+      if (input.name === 'final') {
+        const dir = await harness.makeTestDir('stage5-final-descendant');
+        await this.materializeTreeToDir(input.treeOid, dir);
+        await writeTargetFile(dir, downstreamPath, '# DOWNSTREAM\n');
+        const tree = await this.writeTreeFromDir(dir);
+        await this.promote(ledger, {
+          generation: input.generation, planHash: ledger.getRunMeta()!.planHash, kind: 'repair',
+          expectedParentCommit: input.commitOid, resultTreeOid: tree,
+          authoredDelta: { added: [downstreamPath], modified: [], deleted: [] },
+          subject: 'aamf: downstream final audit fault',
+        });
+        throw new Error('simulated final safe-point crash');
+      }
+      return recordSafePoint.call(this, ledger, input);
+    });
+    try {
+      await expect(ws.makeRuntime({ 'e2e-tester': e2e, auditor }).resume()).rejects.toThrow('simulated final safe-point crash');
+    } finally {
+      fault.mockRestore();
+    }
+    const resumed = await ws.makeRuntime({ 'e2e-tester': e2e, auditor }).resume();
+    expect(resumed.status).toBe('completed');
+    expect(e2eCalls).toBe(1);
+    expect(downstreamAudits).toBeGreaterThan(0);
+    expect(resumed.stage5?.finalTree).not.toBe(verified.treeOid);
+    expect(resumed.stage5?.report.obligations.closure.closed).toBe(true);
+    const finalLedger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    for (const kind of ['entry-point', 'non-code-asset', 'boundary-contract', 'build-profile']) {
+      expect(finalLedger.listObligations().find((ob) => ob.id === `${kind}:final-rebind`))
+        .toMatchObject({ status: 'discharged', evidenceTreeOid: resumed.stage5!.finalTree });
+    }
+    expect(finalLedger.getSafePoint('final')?.treeOid).toBe(resumed.stage5!.finalTree);
+    finalLedger.close();
   });
 
   it('resets invalidated shards on verified -> final while skipping clean shards, handles finalization cold-repair, and rolls back integration to safe/verified on finalization failure', async () => {
