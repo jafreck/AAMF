@@ -244,6 +244,7 @@ export async function openRuntimeResources(
       targetIndex = new TargetIndexService({
         dbPath: join(stateDir, 'kb-target.db'),
         targetRoot: spec.target.outputPath,
+        gitRepo,
         getCurrentGeneration: () => ledger.getRunMeta()?.generation ?? 0,
         targetLanguage: spec.target.language,
         customPacks: spec.languages,

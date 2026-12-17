@@ -2,12 +2,23 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { openReadOnly } from '@jafreck/lore';
 import {
   TargetIndexService,
   type TargetIndexBuilderFactory,
   type TargetIndexBuilderFactoryOptions,
   type TargetIndexServerFactory,
 } from '../../src/analysis/index.js';
+
+const git = (cwd: string, ...args: string[]) => promisify(execFile)('git', ['-C', cwd, ...args]).then((result) => result.stdout.trim());
+const mockGit = {
+  async getCommitTree(commit: string) { return commit; },
+  async diffTrees() { return []; },
+  async isAncestor() { return false; },
+  async materializeTreeToDir(_tree: string, dir: string) { await mkdir(dir, { recursive: true }); },
+};
 
 function deferred<T = void>() {
   let resolve!: (val: T) => void;
@@ -56,6 +67,7 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
+      gitRepo: mockGit,
       targetLanguage: 'rust',
       getCurrentGeneration: () => 1,
       builderFactory,
@@ -120,6 +132,7 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
+      gitRepo: mockGit,
       getCurrentGeneration: () => 1,
       builderFactory,
       serverFactory,
@@ -161,6 +174,7 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
+      gitRepo: mockGit,
       getCurrentGeneration: () => currentGeneration,
       builderFactory,
       serverFactory,
@@ -221,6 +235,7 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
+      gitRepo: mockGit,
       getCurrentGeneration: () => 5,
       startMcpServer: false,
       builderFactory,
@@ -242,12 +257,67 @@ describe('analysis/target-index', () => {
     // Only 2 total builder invocations: initial build + 1 coalesced update.
     expect(calls).toEqual([
       { op: 'build', files: [] },
-      { op: 'update', files: ['a.rs', 'b.rs', 'c.rs', 'd.rs'] },
+      { op: 'update', files: ['a.rs', 'b.rs', 'c.rs', 'd.rs'].map((file) => join(`${dbPath}.snapshot`, file)) },
     ]);
     expect(r4.commitOid).toBe('c4');
-    expect(await readFile(dbPath, 'utf-8')).toBe('v2:a.rs,b.rs,c.rs,d.rs');
+    expect(await readFile(dbPath, 'utf-8')).toBe(`v2:${['a.rs', 'b.rs', 'c.rs', 'd.rs'].map((file) => join(`${dbPath}.snapshot`, file)).join(',')}`);
     expect(svc.getStatus().appliedUpdateCount).toBe(2);
 
+    await svc.close();
+  });
+
+  it('keeps a newer descendant when older publications arrive during a base build and after indexing', async () => {
+    const target = join(workDir, 'repo');
+    await mkdir(target, { recursive: true });
+    await git(target, 'init', '--quiet');
+    await git(target, 'config', 'user.name', 'Index Test');
+    await git(target, 'config', 'user.email', 'index@example.invalid');
+    const commit = async (value: string): Promise<string> => {
+      await writeFile(join(target, 'state.ts'), `export const state = '${value}';\n`);
+      await git(target, 'add', '.');
+      await git(target, 'commit', '--quiet', '-m', value);
+      return git(target, 'rev-parse', 'HEAD');
+    };
+    const base = await commit('base');
+    const older = await commit('older');
+    const newer = await commit('newer');
+    const dbPath = join(workDir, 'target.db');
+    const started = deferred();
+    const release = deferred();
+    const indexed: string[] = [];
+    const svc = new TargetIndexService({
+      dbPath, targetRoot: target, getCurrentGeneration: () => 1, startMcpServer: false,
+      builderFactory: async (stagingPath, root) => ({
+        async build() {
+          const content = await readFile(join(root, 'state.ts'), 'utf-8');
+          indexed.push(content);
+          await writeFile(stagingPath, content);
+          started.resolve();
+          await release.promise;
+        },
+        async update() {
+          const content = await readFile(join(root, 'state.ts'), 'utf-8');
+          indexed.push(content);
+          await writeFile(stagingPath, content);
+        },
+      }),
+    });
+    const baseResult = svc.scheduleUpdate({ generation: 1, commitOid: base, changedFiles: [], forceRebuild: true });
+    await started.promise;
+    const newerResult = svc.scheduleUpdate({ generation: 1, commitOid: newer, changedFiles: ['state.ts'] });
+    const olderResult = svc.scheduleUpdate({ generation: 1, commitOid: older, changedFiles: ['state.ts'] });
+    release.resolve();
+    expect((await baseResult).commitOid).toBe(base);
+    expect((await newerResult).commitOid).toBe(newer);
+    expect(await olderResult).toMatchObject({ status: 'discarded-stale', commitOid: older });
+    expect(indexed).toEqual(["export const state = 'base';\n", "export const state = 'newer';\n"]);
+    expect(await readFile(dbPath, 'utf-8')).toContain('newer');
+    expect(svc.getStatus()).toMatchObject({ lastCommitOid: newer, discardedStaleCount: 1 });
+    expect(await svc.scheduleUpdate({ generation: 1, commitOid: older, changedFiles: ['state.ts'] }))
+      .toMatchObject({ status: 'discarded-stale', commitOid: older });
+    expect(await svc.scheduleUpdate({ generation: 1, commitOid: base, changedFiles: [] }))
+      .toMatchObject({ status: 'discarded-stale', commitOid: base });
+    expect(svc.getStatus()).toMatchObject({ lastCommitOid: newer, appliedUpdateCount: 2, discardedStaleCount: 3 });
     await svc.close();
   });
 
@@ -261,6 +331,7 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
+      gitRepo: mockGit,
       getCurrentGeneration: () => gen,
       startMcpServer: false,
       builderFactory: async (stagingPath) => ({
@@ -314,6 +385,7 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
+      gitRepo: mockGit,
       getCurrentGeneration: () => 1,
       builderFactory: async (stagingPath) => ({
         async build() {
@@ -345,5 +417,65 @@ describe('analysis/target-index', () => {
 
     await svc.close();
     expect(await svc.start()).toBeNull();
+  });
+
+  it('indexes real Lore snapshots pinned to Git trees, resolves absolute paths, and removes deleted files incrementally', async () => {
+    const target = join(workDir, 'repo');
+    await mkdir(target, { recursive: true });
+    await git(target, 'init', '--quiet');
+    await git(target, 'config', 'user.name', 'Index Test');
+    await git(target, 'config', 'user.email', 'index@example.invalid');
+    await writeFile(join(target, 'kept.ts'), 'export const kept = 1;\n');
+    await writeFile(join(target, 'removed.ts'), 'export const removed = 2;\n');
+    await git(target, 'add', '.');
+    await git(target, 'commit', '--quiet', '-m', 'first');
+    const first = await git(target, 'rev-parse', 'HEAD');
+    await writeFile(join(target, 'kept.ts'), 'export const changed = 3;\n');
+    await git(target, 'add', '.');
+    await git(target, 'commit', '--quiet', '-m', 'second');
+    const second = await git(target, 'rev-parse', 'HEAD');
+    await rm(join(target, 'removed.ts'));
+    await git(target, 'add', '-A');
+    await git(target, 'commit', '--quiet', '-m', 'third');
+    const third = await git(target, 'rev-parse', 'HEAD');
+    await writeFile(join(target, 'kept.ts'), 'export const checkoutOnly = 4;\n');
+    await writeFile(join(target, 'checkout-only.ts'), 'export const checkoutOnly = 5;\n');
+
+    const dbPath = join(workDir, 'target.db');
+    const roots: string[] = [];
+    const calls: string[][] = [];
+    const svc = new TargetIndexService({
+      dbPath, targetRoot: target, getCurrentGeneration: () => 1, startMcpServer: false,
+      builderFactory: async (db, root, opts) => {
+        roots.push(root);
+        const { IndexBuilder } = await import('@jafreck/lore');
+        const builder = new IndexBuilder(db, { rootDir: root, branch: 'main', excludeGlobs: [...opts.excludeGlobs] }, undefined, {
+          scip: false, lsp: false, embeddings: false, execution: opts.execution,
+        });
+        return {
+          build: () => builder.build(),
+          update: (files) => { calls.push(files); return builder.update(files); },
+        };
+      },
+    });
+    const list = (): string[] => {
+      const db = openReadOnly(dbPath);
+      try { return db.prepare('SELECT path FROM effective_files ORDER BY path').all().map((row: unknown) => (row as { path: string }).path); }
+      finally { db.close(); }
+    };
+    try {
+      await svc.scheduleUpdate({ generation: 1, commitOid: first, changedFiles: [], forceRebuild: true });
+      expect(list()).toEqual([join(roots[0]!, 'kept.ts'), join(roots[0]!, 'removed.ts')]);
+      await svc.scheduleUpdate({ generation: 1, commitOid: second, changedFiles: ['kept.ts'] });
+      await svc.scheduleUpdate({ generation: 1, commitOid: third, changedFiles: [], forceRebuild: false }).then((result) => expect(result.status).toBe('applied'));
+      expect(roots[0]).not.toBe(target);
+      expect(new Set(roots).size).toBe(1);
+      expect(calls).toEqual([[join(roots[0]!, 'kept.ts')], [join(roots[0]!, 'removed.ts')]]);
+      expect(list()).toEqual([join(roots[0]!, 'kept.ts')]);
+      const db = openReadOnly(dbPath);
+      try {
+        expect((db.prepare('SELECT source FROM effective_files WHERE path = ?').get(join(roots[0]!, 'kept.ts')) as { source: string }).source).toContain('changed');
+      } finally { db.close(); }
+    } finally { await svc.close(); }
   });
 });

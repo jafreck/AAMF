@@ -14,6 +14,110 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
+  it('starts the advisory target index from the integration tip on resume', async () => {
+    const root = await makeTempDir('target-index-resume-tip');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(join(sourceDir, 'src'), { recursive: true });
+    await writeFile(join(sourceDir, 'src/base.c'), 'int base_fn(int x) { return x; }\n');
+    await writeFile(join(sourceDir, 'src/app.c'), 'int app_fn(int x) { return x; }\n');
+
+    const spec = parseMigrationSpec({
+      projectName: 'target-index-resume-tip',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir,
+        language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+    });
+
+    let targetGitRepo: ReturnType<typeof fakeWs.createGitRepo> | undefined;
+    const indexedCommitOids: string[] = [];
+    const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      createGitRepo: (options) => (targetGitRepo = fakeWs.createGitRepo(options)),
+      runId: 'run-target-index-resume-tip',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [
+        { path: 'src/base.c', symbol: 'base_fn' },
+        { path: 'src/app.c', symbol: 'app_fn' },
+      ]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') {
+          return {
+            status: 'completed',
+            summary: 'base then app',
+            outputFiles: [],
+            units: [
+              { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: ['src/base.c'], dependsOn: [] },
+              { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['base'] },
+            ],
+            patterns: '# Patterns',
+            boundaryContracts: [],
+            ownershipSketch: {},
+            risks: [],
+          };
+        }
+        if (req.role === 'implementer') {
+          const file = `crates/${req.unitId}/src/lib.rs`;
+          await writeTargetFile(req.cwd, file, 'pub fn migrated() {}\n#[test] fn works() {}\n');
+          return implDone(req.taskId, [file]);
+        }
+        if (req.role === 'auditor') return passingTaskAudit;
+        return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }),
+      enableTargetIndex: true,
+      targetIndexOptions: {
+        gitRepo: {
+          getCommitTree: async (commitOid) => {
+            indexedCommitOids.push(commitOid);
+            return targetGitRepo!.getCommitTree(commitOid);
+          },
+          diffTrees: (baseTree, targetTree) => targetGitRepo!.diffTrees(baseTree, targetTree),
+          materializeTreeToDir: (treeOid, dir) => targetGitRepo!.materializeTreeToDir(treeOid, dir),
+          isAncestor: (ancestorCommit, descendantCommit) =>
+            targetGitRepo!.isAncestor(ancestorCommit, descendantCommit),
+        },
+        builderFactory: async (stagingPath) => ({
+          async build() {
+            await writeFile(stagingPath, 'db', 'utf-8');
+          },
+          async update() {
+            await writeFile(stagingPath, 'db-updated', 'utf-8');
+          },
+        }),
+        serverFactory: () => ({
+          url: 'http://127.0.0.1:41236/mcp',
+          async start() {},
+          async stop() {},
+        }),
+      },
+    });
+
+    const firstRun = await rt.run({ until: 'unit:base' });
+    expect(firstRun.status).toBe('stopped');
+    const integrationTip = await targetGitRepo!.getTipCommit();
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    let skeletonCommit: string;
+    try {
+      skeletonCommit = ledger.getSafePoint('skeleton')!.commitOid;
+    } finally {
+      ledger.close();
+    }
+    expect(integrationTip).not.toBe(skeletonCommit);
+    expect(await targetGitRepo!.isAncestor(skeletonCommit, integrationTip)).toBe(true);
+
+    indexedCommitOids.length = 0;
+    const resumed = await rt.resume({ until: 'unit:app' });
+    expect(resumed.status).toBe('stopped');
+    expect(indexedCommitOids[0]).toBe(integrationTip);
+  });
+
   it.concurrent('blocks a unit on deterministic build/test failure (status=blocked) and refuses Stage 3 certification', async () => {
     const root = await makeTempDir('unit-blocked-det');
     const sourceDir = join(root, 'source');
