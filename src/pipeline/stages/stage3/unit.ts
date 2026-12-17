@@ -54,7 +54,12 @@ async function readUnitDependencyVersions(
   for (const depId of unit.dependsOn) {
     const unitTip = await ctx.gitRepo.getUnitTip(depId);
     const ledgerRow = ctx.ledger.getUnit(depId);
-    versions[depId] = unitTip ?? ledgerRow?.unitCommit ?? ledgerRow?.certCommit ?? fallbackCommit;
+    if (unitTip) versions[depId] = unitTip;
+    else if (ledgerRow?.status === 'certified' || ledgerRow?.status === 'provisional') {
+      throw new Error(`Unit "${unit.id}" cannot find Git tip for certified dependency "${depId}"`);
+    } else if (fallbackCommit) {
+      ctx.logger.debug(`Unit "${unit.id}" dependency "${depId}" has no Git tip yet`);
+    }
   }
   return versions;
 }
@@ -485,7 +490,6 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       readonly auditWip?: UnitAuditWip;
     },
   ): Promise<string> => {
-    branch.setFork(overrides?.forkCommit ?? branch.forkCommit, overrides?.forkTreeOid ?? branch.forkTreeOid);
     return branch.save(treeOid, subject, overrides);
   };
 
@@ -774,6 +778,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       currentUnitTreeOid = rebased.rebasedTreeOid;
       pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, branch.forkCommit);
       if (checkpoint.commit !== undefined) {
+        if (branch.auditWip) branch.setAuditWip({ ...branch.auditWip, checkpointTree: currentUnitTreeOid });
         currentUnitCommit = await persistWipCheckpoint(
           currentUnitTreeOid,
           `aamf: unit-wip ${unit.id} rebase on api evolution`,
@@ -819,24 +824,15 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
           onUnitRebased,
           workspacePackageNames,
         });
-        const candidateCompleted = [...completedTaskSet, task.id];
-        const candidateDischarged = new Set(branch.dischargedObligations);
-        for (const obId of taskRes.dischargedObligationIds) candidateDischarged.add(obId);
-        const candidateAuditedBlobs = taskRes.auditedFileBlobs
-          ? { ...branch.auditedFileBlobs, ...taskRes.auditedFileBlobs }
-          : { ...branch.auditedFileBlobs };
-        currentUnitCommit = await persistWipCheckpoint(
+        currentUnitCommit = await branch.saveTask(
           taskRes.treeOid,
           `aamf: unit ${unit.id} task ${task.id}`,
           {
-            completedTaskIds: candidateCompleted,
-            dischargedObligationIds: [...candidateDischarged],
-            auditedFileBlobs: candidateAuditedBlobs,
+            taskId: task.id,
+            discharged: taskRes.dischargedObligationIds,
+            ...(taskRes.auditedFileBlobs ? { auditedBlobs: taskRes.auditedFileBlobs } : {}),
           },
         );
-        branch.completeTask(task.id);
-        for (const obId of taskRes.dischargedObligationIds) branch.discharge(obId);
-        if (taskRes.auditedFileBlobs) branch.recordAuditedBlobs(taskRes.auditedFileBlobs);
         currentUnitTreeOid = taskRes.treeOid;
         await finalizeVerifiedTask({
           ctx,
@@ -905,18 +901,14 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
           extraTaskSections: spineExtraSections,
           workspacePackageNames,
         });
-        const candidateDischarged = new Set(branch.dischargedObligations);
-        for (const obId of spineRes.dischargedObligationIds) candidateDischarged.add(obId);
-        currentUnitCommit = await persistWipCheckpoint(
+        currentUnitCommit = await branch.saveTask(
           spineRes.treeOid,
           `aamf: unit ${unit.id} jit-spine`,
           {
             spineDone: true,
-            dischargedObligationIds: [...candidateDischarged],
+            discharged: spineRes.dischargedObligationIds,
           },
         );
-        branch.setSpineDone(true);
-        for (const obId of spineRes.dischargedObligationIds) branch.discharge(obId);
         currentUnitTreeOid = spineRes.treeOid;
         await finalizeVerifiedTask({
           ctx,
@@ -996,8 +988,6 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
                     : `aamf: unit-wip ${unit.id} step-b rebase`,
                   { forkCommit: newBaseCommit, forkTreeOid: newBaseTreeOid },
                 );
-                branch.setForkCommit(newBaseCommit);
-                branch.setForkTree(newBaseTreeOid);
                 pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, branch.forkCommit);
                 await refreshUpstreamLayer2Signatures(health.treeOid);
                 return { treeOid: health.treeOid, commitOid: savedCommit };
@@ -1083,45 +1073,17 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
                     shouldStop: shouldStopStepB,
                     onPersistBaselineRepair: (treeOid) => persistWipCheckpoint(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
                     onPersistLeafMerge: async (leafRes, nextTreeOid) => {
-                      const candidateCompleted = completedTaskSet.has(task.id)
-                        ? [...completedTaskSet]
-                        : [...completedTaskSet, task.id];
-                      const candidateWiring = leafRes.wiringDelta
-                        ? [...branch.wiringEntries, { taskId: task.id, delta: leafRes.wiringDelta }]
-                        : [...branch.wiringEntries];
-                      const candidateDischarged = new Set(branch.dischargedObligations);
-                      for (const obId of leafRes.dischargedObligationIds) candidateDischarged.add(obId);
-                      const candidateAuditedBlobs = leafRes.auditedFileBlobs
-                        ? { ...branch.auditedFileBlobs, ...leafRes.auditedFileBlobs }
-                        : { ...branch.auditedFileBlobs };
-                      const newRaceNote =
-                        leafRes.deferredParallelTestRaceNote
-                        && !branch.parallelTestRaceNotes.includes(leafRes.deferredParallelTestRaceNote)
-                          ? leafRes.deferredParallelTestRaceNote
-                          : undefined;
-
-                      const commitOid = await persistWipCheckpoint(
+                      return branch.saveTask(
                         nextTreeOid,
                         `aamf: unit ${unit.id} leaf ${task.id}`,
                         {
-                          completedTaskIds: candidateCompleted,
-                          wiringDeltas: candidateWiring,
-                          dischargedObligationIds: [...candidateDischarged],
-                          auditedFileBlobs: candidateAuditedBlobs,
-                          parallelTestRaceNotes: newRaceNote
-                            ? [...branch.parallelTestRaceNotes, newRaceNote]
-                            : branch.parallelTestRaceNotes,
+                          taskId: task.id,
+                          ...(leafRes.wiringDelta ? { wiring: { taskId: task.id, delta: leafRes.wiringDelta } } : {}),
+                          discharged: leafRes.dischargedObligationIds,
+                          ...(leafRes.auditedFileBlobs ? { auditedBlobs: leafRes.auditedFileBlobs } : {}),
+                          ...(leafRes.deferredParallelTestRaceNote ? { raceNote: leafRes.deferredParallelTestRaceNote } : {}),
                         },
                       );
-
-                      branch.completeTask(task.id);
-                      if (leafRes.wiringDelta) {
-                        branch.addWiring({ taskId: task.id, delta: leafRes.wiringDelta });
-                      }
-                      for (const obId of leafRes.dischargedObligationIds) branch.discharge(obId);
-                      if (leafRes.auditedFileBlobs) branch.recordAuditedBlobs(leafRes.auditedFileBlobs);
-                      if (newRaceNote) branch.recordRaceNote(newRaceNote);
-                      return commitOid;
                     },
                   });
                 } catch (err) {
@@ -1295,18 +1257,14 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
             ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
             workspacePackageNames,
           });
-          const candidateDischarged = new Set(branch.dischargedObligations);
-          for (const obId of intRes.dischargedObligationIds) candidateDischarged.add(obId);
-          currentUnitCommit = await persistWipCheckpoint(
+          currentUnitCommit = await branch.saveTask(
             intRes.treeOid,
             `aamf: unit ${unit.id} final-integration`,
             {
               integrateDone: true,
-              dischargedObligationIds: [...candidateDischarged],
+              discharged: intRes.dischargedObligationIds,
             },
           );
-          branch.setIntegrateDone(true);
-          for (const obId of intRes.dischargedObligationIds) branch.discharge(obId);
           currentUnitTreeOid = intRes.treeOid;
           await finalizeVerifiedTask({
             ctx,

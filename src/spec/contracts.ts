@@ -555,13 +555,29 @@ export const UnitAuditWipSchema = z.object({
     files: z.array(z.string()),
     estimatedLines: z.number().nonnegative(),
   }).strict()).optional(),
+  apiRequests: z.array(z.object({
+    id: z.string().min(1),
+    request: z.object({
+      targetUnit: z.string().min(1),
+      kind: z.enum(['additive', 'breaking']),
+      reason: z.string().min(1),
+      proposedApi: z.string().min(1),
+    }).strict(),
+    attempt: z.number().int().positive(),
+    source: z.string().min(1),
+    status: z.enum(['pending', 'dispatched', 'merged', 'rejected']),
+    note: z.string().optional(),
+    rebasedTreeOid: z.string().min(1).optional(),
+  }).strict()).optional(),
   groups: z.array(z.object({
     id: z.string().min(1),
     findingIds: z.array(z.string().min(1)),
     repairPaths: z.array(z.string().min(1)),
     status: z.enum(['pending', 'landed', 'failed']),
     candidateTree: z.string().min(1).optional(),
+    candidateBaseTree: z.string().min(1).optional(),
     failure: z.string().optional(),
+    apiRequestId: z.string().min(1).optional(),
   }).strict()),
 }).strict();
 export type UnitAuditWip = z.infer<typeof UnitAuditWipSchema>;

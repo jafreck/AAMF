@@ -1,9 +1,10 @@
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
+import { createScopedUnitWiringGuard, prepareScopedLeafWiring } from '../../units/wiring.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { randomUUID } from 'node:crypto';
-import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join } from 'node:path';
 import { ensureDir } from '../../../util/fs.js';
 import { normalizeSourcePath, sliceTaskContext } from '../../../analysis/index.js';
 import {
@@ -32,6 +33,31 @@ import {
 const MAX_NON_SEMANTIC_SCHEMA_RETRIES = 2;
 
 export const GLOB_REEXPORT_MODULE_PACKS: ReadonlySet<string> = new Set(['typescript', 'javascript']);
+
+interface TaskRetryState {
+  readonly attempt: number;
+  readonly effectiveMaxAttempts: number;
+  readonly nonSemanticRetriesUsed: number;
+  readonly taskAuditFailures: number;
+  readonly totalTaskAudits: number;
+  readonly lastFailureWasLocalized: boolean;
+}
+
+function readTaskRetryState(diagnostic?: Readonly<Record<string, unknown>>): Partial<TaskRetryState> {
+  const state = diagnostic?.['taskRetryState'];
+  if (!state || typeof state !== 'object') return {};
+  const raw = state as Record<string, unknown>;
+  const count = (key: string): number | undefined =>
+    typeof raw[key] === 'number' && Number.isInteger(raw[key]) && raw[key] >= 0 ? raw[key] : undefined;
+  return {
+    ...(count('attempt') !== undefined ? { attempt: count('attempt') } : {}),
+    ...(count('effectiveMaxAttempts') !== undefined ? { effectiveMaxAttempts: count('effectiveMaxAttempts') } : {}),
+    ...(count('nonSemanticRetriesUsed') !== undefined ? { nonSemanticRetriesUsed: count('nonSemanticRetriesUsed') } : {}),
+    ...(count('taskAuditFailures') !== undefined ? { taskAuditFailures: count('taskAuditFailures') } : {}),
+    ...(count('totalTaskAudits') !== undefined ? { totalTaskAudits: count('totalTaskAudits') } : {}),
+    ...(typeof raw['lastFailureWasLocalized'] === 'boolean' ? { lastFailureWasLocalized: raw['lastFailureWasLocalized'] } : {}),
+  };
+}
 
 function extractGateCommandOutput(result: GateResult | undefined): string {
   if (!result?.evidence) return '';
@@ -341,6 +367,10 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
   let taskAuditFailures = 0;
   let totalTaskAudits = 0;
   let effectiveMaxAttempts = maxAttempts;
+  let startAttempt = 1;
+  const retryState = (attempt: number): TaskRetryState => ({
+    attempt, effectiveMaxAttempts, nonSemanticRetriesUsed, taskAuditFailures, totalTaskAudits, lastFailureWasLocalized,
+  });
 
   // Hydrate persisted failed attempt tree from same generation on crash/resume
   // (skipped when caller already materialized a fresh rebased tree for re-adaptation)
@@ -348,6 +378,27 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
   const latestAttempt = input.initialMaterialized
     ? undefined
     : ctx.ledger.getLatestAttempt(task.id, generation);
+  if (latestAttempt?.status === 'failed') {
+    const saved = readTaskRetryState(latestAttempt.diagnostic);
+    if (saved.effectiveMaxAttempts !== undefined) effectiveMaxAttempts = Math.max(maxAttempts, saved.effectiveMaxAttempts);
+    if (saved.attempt !== undefined && saved.attempt < effectiveMaxAttempts) startAttempt = saved.attempt + 1;
+    nonSemanticRetriesUsed = saved.nonSemanticRetriesUsed ?? 0;
+    taskAuditFailures = saved.taskAuditFailures ?? 0;
+    totalTaskAudits = saved.totalTaskAudits ?? 0;
+    lastFailureWasLocalized = saved.lastFailureWasLocalized ?? false;
+    const diagnostic = latestAttempt.diagnostic;
+    if (typeof diagnostic?.['reason'] === 'string') lastError = diagnostic['reason'];
+    if (Array.isArray(diagnostic?.['frozenTaskAuditQueue'])) {
+      const frozen = (diagnostic['frozenTaskAuditQueue'] as GateFinding[]).filter((finding) =>
+        typeof finding === 'object' && finding !== null && typeof finding.id === 'string' && typeof finding.message === 'string');
+      if (frozen.length > 0) {
+        frozenTaskAuditQueue = frozen;
+        lastAuditedTreeOid = latestAttempt.authoredTree;
+        taskAuditFailures = Math.max(taskAuditFailures, 1);
+        totalTaskAudits = Math.max(totalTaskAudits, 1);
+      }
+    }
+  }
   if (latestAttempt && latestAttempt.status === 'failed' && latestAttempt.authoredTree) {
     try {
       const treeEntries = await ctx.gitRepo.readTreeEntries(latestAttempt.authoredTree);
@@ -391,15 +442,17 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         if (rawFrozen.length > 0) {
           frozenTaskAuditQueue = rawFrozen;
           lastAuditedTreeOid = hydratedTreeOid;
-          taskAuditFailures = 1;
+          taskAuditFailures = Math.max(taskAuditFailures, 1);
+          totalTaskAudits = Math.max(totalTaskAudits, 1);
         } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
           frozenTaskAuditQueue = rawFindings.filter(isBlockingFinding);
           if (frozenTaskAuditQueue.length === 0) frozenTaskAuditQueue = rawFindings;
           lastAuditedTreeOid = hydratedTreeOid;
-          taskAuditFailures = 1;
+          taskAuditFailures = Math.max(taskAuditFailures, 1);
+          totalTaskAudits = Math.max(totalTaskAudits, 1);
         }
         diagnosticPack = {
-          attempt: 1,
+          attempt: startAttempt - 1,
           reason,
           ...(commandOutput !== undefined ? { commandOutput } : {}),
           ...(rawFindings.length > 0 ? { findings: rawFindings } : {}),
@@ -548,7 +601,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     };
   };
 
-  for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+  for (let attempt = startAttempt; attempt <= effectiveMaxAttempts; attempt++) {
     if (ctx.signal?.aborted) {
       throw new Error(`Task "${task.id}" aborted`);
     }
@@ -593,45 +646,20 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
 
     const preWireTreeOid = lastValidAttemptTreeOid ?? checkpointTreeOid;
     let preLaunchWiredTreeOid = preWireTreeOid;
-    const preWireRestores = new Map<string, { preLaunchOid: string | undefined; restoreOid: string | undefined }>();
+    let restoreUntouchedWiring: (() => Promise<void>) | undefined;
     if (!ownsFullUnit) {
       try {
-        const preWireEntries = await ctx.gitRepo.readTreeEntries(preWireTreeOid);
-        const preWireKeys = [...preWireEntries.keys()];
-        const wiringEntries = new Map<string, unknown>(preWireEntries);
-        const seededSet = new Set<string>();
-        for (const rawPath of allowedWritePaths) {
-          const trimmed = rawPath.trim();
-          if (!trimmed || /[/\\]$/.test(trimmed)) continue;
-          const np = normPath(trimmed);
-          if (!np || !isPathInsidePrefix(np, unit.targetPath) || !extname(basename(np))) continue;
-          if (preWireEntries.has(np) || preWireKeys.some((k) => k.startsWith(`${np}/`))) continue;
-          const absPath = join(worktreePath, np);
-          if (await stat(absPath).catch(() => undefined)) continue;
-          await ensureDir(dirname(absPath));
-          await writeFile(absPath, '', 'utf-8');
-          seededSet.add(np);
-          wiringEntries.set(np, true);
-        }
-        await applyTemporaryUnitWiring({
+        const prepared = await prepareScopedLeafWiring({
           ctx,
           worktreePath,
           unitTargetPath: unit.targetPath,
           treeOid: preWireTreeOid,
-          treeEntries: wiringEntries,
+          allowedPaths: allowedWritePaths,
           wiringDeltas: input.getPriorLeafWiringDeltas?.() ?? [],
           options: wiringOptions,
         });
-        preLaunchWiredTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
-        const preLaunchDiffs = await ctx.gitRepo.diffTrees(preWireTreeOid, preLaunchWiredTreeOid);
-        const preLaunchEntries = await ctx.gitRepo.readTreeEntries(preLaunchWiredTreeOid);
-        for (const d of preLaunchDiffs) {
-          if (!seededSet.has(d.path) && allowedWritePaths.some((p) => isPathInsidePrefix(d.path, p))) continue;
-          preWireRestores.set(d.path, {
-            preLaunchOid: preLaunchEntries.get(d.path)?.oid,
-            restoreOid: preWireEntries.get(d.path)?.oid,
-          });
-        }
+        preLaunchWiredTreeOid = prepared.wiredTreeOid;
+        restoreUntouchedWiring = prepared.restoreUntouched;
       } catch (err) {
         await ctx.gitRepo.materializeTreeToDir(preWireTreeOid, worktreePath).catch(() => undefined);
         throw err;
@@ -685,6 +713,16 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           reason: `Implementer invocation failed (${launched.errorKind}): ${launched.error}`,
         };
       }
+      ctx.ledger.recordAttempt(generation, {
+        attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
+        taskId: task.id, baseCommit: checkpointTreeOid, status: 'failed',
+        ...(lastValidAttemptTreeOid ? { authoredTree: lastValidAttemptTreeOid } : {}),
+        diagnostic: {
+          reason: diagnosticPack.reason, taskRetryState: retryState(attempt),
+          ...(diagnosticPack.findings ? { findings: diagnosticPack.findings } : {}),
+          ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
+        },
+      });
       continue;
     }
 
@@ -753,25 +791,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     }
 
     // Strip untouched pre-wiring/placeholders while preserving unauthorized unowned edits for validation.
-    if (preWireRestores.size > 0) {
-      const postEntries = await ctx.gitRepo.readTreeEntries(
-        await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher),
-      );
-      const stopDir = resolve(worktreePath, unit.targetPath);
-      for (const [relPath, { preLaunchOid, restoreOid }] of preWireRestores) {
-        if (postEntries.get(relPath)?.oid !== preLaunchOid) continue;
-        const absPath = join(worktreePath, relPath);
-        if (restoreOid !== undefined) {
-          await ensureDir(dirname(absPath));
-          await writeFile(absPath, await ctx.gitRepo.readBlob(restoreOid), 'utf-8');
-        } else {
-          await rm(absPath, { force: true });
-          for (let d = dirname(resolve(absPath)); d.length > stopDir.length && d.startsWith(`${stopDir}${sep}`); d = dirname(d)) {
-            try { await rmdir(d); } catch { break; }
-          }
-        }
-      }
-    }
+    await restoreUntouchedWiring?.();
 
     // Apply declarative wiring & module-tree sync when task owns the full unit directory;
     // in Wide-Unit Step B leaf mode, validate leaf diffs first and forward sanitized wiringDelta to Step C.
@@ -840,8 +860,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     let taskAuditPassedCleanly = false;
     let deferredParallelTestRaceNote: string | undefined;
     const livePriorLeafWiringDeltas = !ownsFullUnit ? (input.getPriorLeafWiringDeltas?.() ?? []) : [];
-    const applyCandidateTempWiring = () =>
-      applyTemporaryUnitWiring({
+    const candidateWiringGuard = createScopedUnitWiringGuard({
         ctx,
         worktreePath,
         unitTargetPath: unit.targetPath,
@@ -853,6 +872,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           : {}),
         options: wiringOptions,
       });
+    const applyCandidateTempWiring = candidateWiringGuard.apply;
     try {
       if (!ownsFullUnit) {
         const tempWiring = await applyCandidateTempWiring();
@@ -1244,6 +1264,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           ownedPaths: task.ownedPaths,
           findings: pack.findings,
           ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
+          taskRetryState: retryState(attempt),
         },
       });
       // Keep the unit-scoped candidate tree materialized in worktreePath so the next
@@ -1496,6 +1517,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
               ownedPaths: task.ownedPaths,
               findings: pack.findings,
               ...(frozenTaskAuditQueue ? { frozenTaskAuditQueue } : {}),
+              taskRetryState: retryState(attempt),
             },
           });
           if (rebasedOnAuditorRequest) {
@@ -1536,7 +1558,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     }
     } finally {
       if (tempLeafWiringApplied && !skipTempWiringRestore) {
-        await ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath).catch(() => undefined);
+        await candidateWiringGuard.restore().catch(() => undefined);
       }
     }
 

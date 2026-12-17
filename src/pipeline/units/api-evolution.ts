@@ -234,6 +234,26 @@ export class ApiEvolutionCoordinator {
     return loaded;
   }
 
+  private wipSignature(wip: readonly LoadedWipDependent[]): string {
+    return JSON.stringify(wip.map(({ unit, wip }) => [unit.id, wip.commitOid, wip.treeOid]).sort((a, b) => a[0]!.localeCompare(b[0]!)));
+  }
+
+  private async dependencyTips(unit: CompilationUnitSpec, pinned: Readonly<Record<string, string>> = {}): Promise<Record<string, string>> {
+    const tips: Record<string, string> = {};
+    for (const depId of unit.dependsOn) {
+      const tip = await this.ctx.gitRepo.getUnitTip(depId);
+      if (tip) tips[depId] = tip;
+      else if (pinned[depId]) throw new Error(`API evolution for "${unit.id}" lost pinned Git tip for upstream "${depId}" (${pinned[depId]})`);
+      else {
+        const row = this.ctx.ledger.getUnit(depId);
+        if (row?.status === 'certified' || row?.status === 'provisional') {
+          throw new Error(`API evolution for "${unit.id}" cannot find Git tip for certified upstream "${depId}"`);
+        }
+      }
+    }
+    return tips;
+  }
+
   private async verifyWipDependents(
     baseCommit: string,
     baseTreeOid: string,
@@ -363,13 +383,16 @@ export class ApiEvolutionCoordinator {
         const baseTreeOid = await this.ctx.gitRepo.getCommitTree(baseCommit);
 
         // Snapshot pinned upstream dependency tips immediately alongside baseCommit (zero TOCTOU!)
-        const pinnedUpstreams: Record<string, string> = {};
-        for (const depId of targetUnit.dependsOn) {
-          const tip = await this.ctx.gitRepo.getUnitTip(depId);
-          if (tip) pinnedUpstreams[depId] = tip;
-        }
+        const pinnedUpstreams = await this.dependencyTips(targetUnit);
 
         const wipDependents = await this.loadActiveWipDependents(targetUnit.id, generation, runPlanHash);
+        const wipSignature = this.wipSignature(wipDependents);
+        const wipUnchanged = async (): Promise<boolean> => {
+          const current = await this.loadActiveWipDependents(targetUnit.id, generation, runPlanHash);
+          if (this.wipSignature(current) === wipSignature) return true;
+          this.ctx.logger.info(`ApiEvolutionCoordinator("${targetUnit.id}") detected changed in-flight WIP dependents; retrying compatibility verification`);
+          return false;
+        };
 
         const lease = await this.ctx.worktreePool.acquire(baseCommit, {
           leaseId: `api-evo-${targetUnit.id}-v${nextVersion}-${randomUUID().slice(0, 6)}`,
@@ -507,6 +530,8 @@ export class ApiEvolutionCoordinator {
 
           const activeDependents = getActiveDependentsNow();
           const verifiedDependentIds = new Set(activeDependents.map((d) => d.id));
+          const finalGates = new Map<string, readonly GateResult[]>();
+          finalGates.set(targetUnit.id, maintainerResults);
 
           const brokenDependents: CompilationUnitSpec[] = [];
           const brokenDiagnostics: string[] = [];
@@ -526,6 +551,8 @@ export class ApiEvolutionCoordinator {
             if (!depCheck.passed) {
               brokenDependents.push(depUnit);
               brokenDiagnostics.push(`### Dependent \`${depUnit.id}\` (\`${depUnit.targetPath}\`)\n${depCheck.summary}`);
+            } else {
+              finalGates.set(depUnit.id, depCheck.results);
             }
           }
 
@@ -544,7 +571,6 @@ export class ApiEvolutionCoordinator {
             let coEvoErr = brokenDiagnostics.join('\n\n');
 
             for (let round = 1; round <= this.maxMaintainerRounds; round++) {
-              const preCoEvoTree = candidateTreeOid;
               const coPrompt = await this.ctx.promptAssembler.assemble({
                 role: 'resolver',
                 unitId: targetUnit.id,
@@ -585,20 +611,9 @@ export class ApiEvolutionCoordinator {
                 this.ctx.excludeMatcher,
               );
 
-              // Check whether targetUnit itself changed during co-evolution; if so, re-verify
-              // ALL activeDependents (not only brokenDependents) so initially-passing dependents
-              // cannot silently break!
-              const coDiffs = await this.ctx.gitRepo.diffTrees(preCoEvoTree, candidateTreeOid);
-              const normTarget = targetUnit.targetPath.replaceAll('\\', '/').replace(/\/+$/, '');
-              const targetUnitChanged = coDiffs.some(
-                (d) => d.path === normTarget || d.path.startsWith(`${normTarget}/`),
-              );
-              const unitsToVerify = targetUnitChanged
-                ? [targetUnit, ...activeDependents]
-                : [targetUnit, ...brokenDependents];
-
               const failures: string[] = [];
-              for (const checkUnit of unitsToVerify) {
+              const roundGates = new Map<string, readonly GateResult[]>();
+              for (const checkUnit of [targetUnit, ...activeDependents]) {
                 const checkRes = await verificationService(this.ctx).unit({
                   ctx: this.ctx,
                   unit: checkUnit,
@@ -610,6 +625,7 @@ export class ApiEvolutionCoordinator {
                   tier: 2,
                   includeLint: checkUnit.id === targetUnit.id,
                 });
+                roundGates.set(checkUnit.id, checkRes.results);
                 if (!checkRes.passed) {
                   failures.push(`Unit \`${checkUnit.id}\`: ${checkRes.summary}`);
                 }
@@ -629,6 +645,8 @@ export class ApiEvolutionCoordinator {
                 }
               }
               if (failures.length === 0) {
+                for (const [id, gates] of roundGates) finalGates.set(id, gates);
+                maintainerResults = finalGates.get(targetUnit.id) ?? [];
                 coEvoOk = true;
                 break;
               }
@@ -658,9 +676,20 @@ export class ApiEvolutionCoordinator {
             candidateTreeOid,
             [targetUnit.targetPath],
           );
+          if (!await wipUnchanged()) {
+            if (outerAttempt < maxOuterCompatRetries) continue;
+            return { merged: false, targetUnit: targetUnit.id, error: 'In-flight WIP dependents changed during API evolution verification' };
+          }
 
           const brokenIdSet = new Set(brokenDependents.map((d) => d.id));
           const versionByBrokenId = new Map(additionalUnitRefUpdates.map((u) => [u.unitId, u.version]));
+          const latestGates = (receiptGates: readonly GateResult[], unitId?: string): GateResult[] => {
+            const latest = new Map<string, GateResult>();
+            for (const gate of receiptGates) {
+              if (unitId === undefined || gate.gateName.endsWith(`:${unitId}`)) latest.set(gate.gateName, gate);
+            }
+            return [...latest.values()];
+          };
 
           const publish = await this.ctx.mergeQueue.submitUnitBranch({
             generation,
@@ -673,17 +702,10 @@ export class ApiEvolutionCoordinator {
             ownedUnitPaths,
             pinnedDependencyVersions: pinnedUpstreams,
             additionalUnitRefUpdates,
-            initialGateResults: maintainerResults,
+            initialGateResults: [...finalGates.values()].flat(),
             cacheKey: this.ctx.cacheKey,
             subject: `aamf: api-evolution ${targetUnit.id}@v${nextVersion} (${evolutionPath})`,
-            getCurrentUpstreamTips: async () => {
-              const tips: Record<string, string> = {};
-              for (const depId of targetUnit.dependsOn) {
-                const tip = await this.ctx.gitRepo.getUnitTip(depId);
-                if (tip) tips[depId] = tip;
-              }
-              return tips;
-            },
+            getCurrentUpstreamTips: () => this.dependencyTips(targetUnit, pinnedUpstreams),
             reverifyAfterRebase: async (rebaseCtx) => {
               const results: GateResult[] = [];
               for (const checkUnit of [targetUnit, ...activeDependents]) {
@@ -739,7 +761,7 @@ export class ApiEvolutionCoordinator {
                   : {}),
               })),
             }),
-            onProject: ({ commitOid, treeOid, dependencyVersions }) => {
+            onProject: ({ commitOid, treeOid, dependencyVersions, receipt }) => {
               // Atomically upgrade targetUnit's certificate and all active dependents' dependencyVectors
               const upgradedTarget = this.ctx.ledger.upgradeUnitCertificate(
                 generation,
@@ -750,7 +772,7 @@ export class ApiEvolutionCoordinator {
                   commitOid,
                   treeOid,
                   dependencyVersions: { ...dependencyVersions },
-                  checks: [...existing.checks, ...maintainerResults],
+                  checks: [...existing.checks, ...latestGates(receipt.gateEvidence)],
                   certifiedAt: new Date().toISOString(),
                 }),
               );
@@ -789,6 +811,9 @@ export class ApiEvolutionCoordinator {
                       ...existing.prerequisiteContracts,
                       [targetUnit.id]: treeOid,
                     },
+                    ...(latestGates(receipt.gateEvidence, depUnit.id).length > 0
+                      ? { checks: [...existing.checks, ...latestGates(receipt.gateEvidence, depUnit.id)] }
+                      : {}),
                     certifiedAt: new Date().toISOString(),
                   }),
                 );

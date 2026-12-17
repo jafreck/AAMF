@@ -6,6 +6,22 @@ export type UnitCheckpointOverrides = Partial<{ [K in keyof Pick<UnitWipState,
   'wiringDeltas' | 'dischargedObligationIds' | 'auditedFileBlobs' | 'parallelTestRaceNotes' | 'auditWip'
 >]: Readonly<UnitWipState[K]> }>;
 
+function withCheckpointOverrides(state: UnitWipState, overrides?: UnitCheckpointOverrides): UnitWipState {
+  return {
+    ...state,
+    ...(overrides?.forkCommit !== undefined ? { forkCommit: overrides.forkCommit } : {}),
+    ...(overrides?.forkTreeOid !== undefined ? { forkTreeOid: overrides.forkTreeOid } : {}),
+    ...(overrides?.spineDone !== undefined ? { spineDone: overrides.spineDone } : {}),
+    ...(overrides?.integrateDone !== undefined ? { integrateDone: overrides.integrateDone } : {}),
+    ...(overrides?.auditWip !== undefined ? { auditWip: overrides.auditWip } : {}),
+    ...(overrides?.completedTaskIds ? { completedTaskIds: [...overrides.completedTaskIds] } : {}),
+    ...(overrides?.wiringDeltas ? { wiringDeltas: [...overrides.wiringDeltas] } : {}),
+    ...(overrides?.dischargedObligationIds ? { dischargedObligationIds: [...overrides.dischargedObligationIds] } : {}),
+    ...(overrides?.auditedFileBlobs ? { auditedFileBlobs: { ...overrides.auditedFileBlobs } } : {}),
+    ...(overrides?.parallelTestRaceNotes ? { parallelTestRaceNotes: [...overrides.parallelTestRaceNotes] } : {}),
+  };
+}
+
 /** Per-unit execution state, independent of stage orchestration and merge publication. */
 export class UnitBranch {
   readonly checkpoint: UnitBranchCheckpoint;
@@ -62,28 +78,53 @@ export class UnitBranch {
       ...(this.parallelTestRaceNotes.length > 0 ? { parallelTestRaceNotes: [...this.parallelTestRaceNotes] } : {}),
       updatedAt: new Date().toISOString(),
     };
-    if (overrides?.forkCommit !== undefined) state.forkCommit = overrides.forkCommit;
-    if (overrides?.forkTreeOid !== undefined) state.forkTreeOid = overrides.forkTreeOid;
-    if (overrides?.completedTaskIds) state.completedTaskIds = [...overrides.completedTaskIds];
-    if (overrides?.spineDone !== undefined) state.spineDone = overrides.spineDone;
-    if (overrides?.integrateDone !== undefined) state.integrateDone = overrides.integrateDone;
-    if (overrides?.wiringDeltas) state.wiringDeltas = [...overrides.wiringDeltas];
-    if (overrides?.dischargedObligationIds) state.dischargedObligationIds = [...overrides.dischargedObligationIds];
-    if (overrides?.auditedFileBlobs) state.auditedFileBlobs = { ...overrides.auditedFileBlobs };
-    if (overrides?.parallelTestRaceNotes) state.parallelTestRaceNotes = [...overrides.parallelTestRaceNotes];
-    if (overrides?.auditWip) state.auditWip = overrides.auditWip;
-    return state;
+    return withCheckpointOverrides(state, overrides);
   }
 
   async save(treeOid: string, subject: string, overrides?: UnitCheckpointOverrides): Promise<string> {
     const state = this.snapshot(overrides);
     const commit = await this.checkpoint.save(treeOid, subject, state);
     this.state = state;
+    this.completedTaskIds.clear();
     for (const taskId of state.completedTaskIds) this.completedTaskIds.add(taskId);
     this.wiringEntries.splice(0, this.wiringEntries.length, ...state.wiringDeltas);
+    this.dischargedObligations.clear();
     for (const id of state.dischargedObligationIds) this.dischargedObligations.add(id);
-    if (state.auditedFileBlobs) Object.assign(this.auditedFileBlobs, state.auditedFileBlobs);
-    for (const note of state.parallelTestRaceNotes ?? []) this.recordRaceNote(note);
+    for (const path of Object.keys(this.auditedFileBlobs)) delete this.auditedFileBlobs[path];
+    Object.assign(this.auditedFileBlobs, state.auditedFileBlobs);
+    this.parallelTestRaceNotes.splice(0, this.parallelTestRaceNotes.length, ...(state.parallelTestRaceNotes ?? []));
+    return commit;
+  }
+
+  async saveTask(treeOid: string, subject: string, input: {
+    readonly taskId?: string;
+    readonly wiring?: UnitWipState['wiringDeltas'][number];
+    readonly discharged?: readonly string[];
+    readonly auditedBlobs?: Readonly<Record<string, string>>;
+    readonly raceNote?: string;
+    readonly spineDone?: boolean;
+    readonly integrateDone?: boolean;
+  }): Promise<string> {
+    const completed = new Set(this.completedTaskIds);
+    if (input.taskId) completed.add(input.taskId);
+    const wiring = [...this.wiringEntries];
+    if (input.wiring) {
+      const index = wiring.findIndex((entry) => entry.taskId === input.wiring!.taskId);
+      if (index >= 0) wiring[index] = input.wiring;
+      else wiring.push(input.wiring);
+    }
+    const discharged = new Set([...this.dischargedObligations, ...(input.discharged ?? [])]);
+    const raceNotes = [...this.parallelTestRaceNotes];
+    if (input.raceNote && !raceNotes.includes(input.raceNote)) raceNotes.push(input.raceNote);
+    const commit = await this.save(treeOid, subject, {
+      completedTaskIds: [...completed],
+      wiringDeltas: wiring,
+      dischargedObligationIds: [...discharged],
+      auditedFileBlobs: { ...this.auditedFileBlobs, ...input.auditedBlobs },
+      parallelTestRaceNotes: raceNotes,
+      ...(input.spineDone !== undefined ? { spineDone: input.spineDone } : {}),
+      ...(input.integrateDone !== undefined ? { integrateDone: input.integrateDone } : {}),
+    });
     return commit;
   }
 
@@ -103,20 +144,10 @@ export class UnitBranchCheckpoint {
   get commit(): string | undefined { return this.refCommit; }
 
   async save(treeOid: string, subject: string, state: UnitWipState, overrides?: UnitCheckpointOverrides): Promise<string> {
-    const merged: UnitWipState = {
+    const merged: UnitWipState = withCheckpointOverrides({
       ...state,
       updatedAt: new Date().toISOString(),
-    };
-    if (overrides?.forkCommit !== undefined) merged.forkCommit = overrides.forkCommit;
-    if (overrides?.forkTreeOid !== undefined) merged.forkTreeOid = overrides.forkTreeOid;
-    if (overrides?.spineDone !== undefined) merged.spineDone = overrides.spineDone;
-    if (overrides?.integrateDone !== undefined) merged.integrateDone = overrides.integrateDone;
-    if (overrides?.auditWip !== undefined) merged.auditWip = overrides.auditWip;
-    if (overrides?.completedTaskIds) merged.completedTaskIds = [...overrides.completedTaskIds];
-    if (overrides?.wiringDeltas) merged.wiringDeltas = [...overrides.wiringDeltas];
-    if (overrides?.dischargedObligationIds) merged.dischargedObligationIds = [...overrides.dischargedObligationIds];
-    if (overrides?.parallelTestRaceNotes) merged.parallelTestRaceNotes = [...overrides.parallelTestRaceNotes];
-    if (overrides?.auditedFileBlobs) merged.auditedFileBlobs = { ...overrides.auditedFileBlobs };
+    }, overrides);
     const saved = await this.gitRepo.saveUnitWip({
       state: merged, treeOid, expectedOldCommit: this.refCommit ?? '', subject,
     });
