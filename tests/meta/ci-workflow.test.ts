@@ -69,11 +69,13 @@ describe('CI workflow (.github/workflows/ci.yml)', () => {
     expect(text).toContain('npm ci');
   });
 
-  it('should run production and test type-checks before Vitest', async () => {
+  it('should run production, visualizer, and test type-checks before Vitest', async () => {
     const text = await loadContent();
     expect(text).toContain('npm run typecheck:prod');
+    expect(text).toContain('npm run typecheck:visualizer');
     expect(text).toContain('npm run typecheck:test');
     expect(text.indexOf('npm run typecheck:prod')).toBeLessThan(text.indexOf('npx vitest run --coverage'));
+    expect(text.indexOf('npm run typecheck:visualizer')).toBeLessThan(text.indexOf('npx vitest run --coverage'));
     expect(text.indexOf('npm run typecheck:test')).toBeLessThan(text.indexOf('npx vitest run --coverage'));
   });
 
