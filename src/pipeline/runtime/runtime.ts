@@ -38,7 +38,7 @@ import {
   stageIndexForSafePoint,
 } from './recovery.js';
 import {
-  cleanupRetryObligations,
+  finishPendingRetryCleanup,
   executeRetryOperation,
   type RequiresRewindResult,
   type RetryCompletedResult,
@@ -242,14 +242,7 @@ export class AamfRuntime {
               : {}),
           flowId: this.recipe.id,
         });
-        if (
-          recovery?.kind === 'retry'
-          && recovery.generation === resources.ctx.getGeneration()
-          && recovery.invalidatedUnits
-          && resources.ctx.frozenPlan
-        ) {
-          cleanupRetryObligations(resources.ctx, new Set(recovery.invalidatedUnits));
-        }
+        finishPendingRetryCleanup(resources.ctx, recovery);
         resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
         resources.ctx.progress.setRunStatus('running');
         prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
