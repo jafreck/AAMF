@@ -5,6 +5,7 @@ import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '..
 import { getMigrationPolicy, type TaskRetryKind } from '../../../policy/index.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
+import { prepareVerificationTree } from '../../../verification/workspace/prepare.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import {
   bestEffortCleanup,
@@ -179,7 +180,6 @@ async function executeTaskAttempt(
       sourceCtx,
       state,
       prepared: validated.prepared,
-      launchedTestFiles: launched.output.testFiles,
       attempt,
       generation,
       wiringOptions,
@@ -267,7 +267,6 @@ async function verifyTaskCandidate(params: {
   readonly sourceCtx: ReturnType<typeof prepareTaskSourceContext>;
   readonly state: TaskAttemptState;
   readonly prepared: PreparedTaskCandidate;
-  readonly launchedTestFiles: readonly string[];
   readonly attempt: number;
   readonly generation: number;
   readonly wiringOptions: DeclarativeWiringOptions;
@@ -281,7 +280,7 @@ async function verifyTaskCandidate(params: {
   | { readonly kind: 'retry' }
   | { readonly kind: 'baseline-repaired' }
 > {
-  const { input, sourceCtx, state, prepared, launchedTestFiles, attempt, generation, wiringOptions } = params;
+  const { input, sourceCtx, state, prepared, attempt, generation, wiringOptions } = params;
   const { ctx, unit, task, worktreePath } = input;
   const { candidate, candidateTreeOid, authoredDelta, candidateEntries, effectiveWiringDelta } = prepared;
   const livePriorLeafWiringDeltas = !sourceCtx.ownsFullUnit ? (input.getPriorLeafWiringDeltas?.() ?? []) : [];
@@ -298,7 +297,8 @@ async function verifyTaskCandidate(params: {
     });
 
   let tempLeafWiringApplied = false;
-  let verificationTreeOid = candidateTreeOid;
+  let temporaryLockfile = false;
+  let verificationTreeOid: string = candidateTreeOid;
   let skipTempWiringRestore = false;
   let verificationThrew = false;
   let verificationError: unknown;
@@ -313,6 +313,11 @@ async function verifyTaskCandidate(params: {
       }
     }
 
+    const preparedVerificationTree = await prepareVerificationTree(ctx, {
+      path: worktreePath, env: input.env, cacheDir: input.cacheDir,
+    }, verificationTreeOid);
+    temporaryLockfile = preparedVerificationTree !== verificationTreeOid;
+    verificationTreeOid = preparedVerificationTree;
     const detOutcome = await runTaskDeterministicGates({
       input,
       sourceCtx,
@@ -343,7 +348,6 @@ async function verifyTaskCandidate(params: {
       prepared,
       allResults: detOutcome.allResults,
       verificationTreeOid: detOutcome.verificationTreeOid,
-      launchedTestFiles,
       attempt,
       generation,
       formatAuditResult: auditorOutputToGateResult,
@@ -366,7 +370,7 @@ async function verifyTaskCandidate(params: {
     verificationError = err;
     throw err;
   } finally {
-    if (tempLeafWiringApplied && !skipTempWiringRestore) {
+    if ((tempLeafWiringApplied || temporaryLockfile) && !skipTempWiringRestore) {
       await requireWorkspaceRestore(
         `task ${task.id} restore pure candidate after temporary leaf wiring`,
         () => candidate.restore(),

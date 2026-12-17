@@ -7,6 +7,7 @@
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import { NODE_TEST_EVIDENCE_MARKER } from '../languages/node-test-reporter.js';
 import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
 
@@ -199,7 +200,7 @@ export class GateRunner {
 
 // ─── Test Runner Output Parsing ──────────────────────────────────────────────
 
-export type TestRunnerKind = 'auto' | 'cargo' | 'vitest' | 'jest' | 'pytest' | 'go' | 'dotnet';
+export type TestRunnerKind = 'auto' | 'cargo' | 'vitest' | 'jest' | 'pytest' | 'go' | 'dotnet' | 'node';
 
 export interface ParsedTestCounts {
   readonly runner: Exclude<TestRunnerKind, 'auto'> | 'unknown';
@@ -218,6 +219,25 @@ const makeCounts = (runner: ParsedTestCounts['runner'], passed: number, failed: 
 });
 
 const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: string) => ParsedTestCounts | undefined>> = {
+  node(out) {
+    let matched = false;
+    let discovered = 0, passed = 0, failed = 0, skipped = 0;
+    const summary = new RegExp(`^${NODE_TEST_EVIDENCE_MARKER} (\\d+) (\\d+) (\\d+) (\\d+)\\r?$`, 'gm');
+    for (const match of out.matchAll(summary)) {
+      const [tests, ok, errors, ignored] = match.slice(1).map(Number) as [number, number, number, number];
+      if (![tests, ok, errors, ignored].every(Number.isSafeInteger) || tests !== ok + errors + ignored) continue;
+      matched = true;
+      discovered += tests;
+      passed += ok;
+      failed += errors;
+      skipped += ignored;
+    }
+    if (matched) return makeCounts('node', passed, failed, skipped, discovered);
+    // Native aggregate counters can credit files that never registered a test.
+    return /^TAP version 13\r?$/m.test(out)
+      || /^\u2139 tests \d+\r?\n\u2139 suites \d+\r?\n\u2139 pass \d+\r?\n\u2139 fail \d+\r?\n\u2139 cancelled \d+\r?\n\u2139 skipped \d+\r?\n\u2139 todo \d+\r?$/m.test(out)
+      ? makeCounts('node', 0, 0, 0) : undefined;
+  },
   cargo(out) {
     let matched = false;
     let passed = 0, failed = 0, skipped = 0;
@@ -277,8 +297,8 @@ const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: strin
     let okPkgs = 0, failPkgs = 0, saw = false;
     for (const line of out.split(/\r?\n/)) {
       if (/^\?\s+\S+\s+\[no test files\]/.test(line)) saw = true;
-      else if (/^ok\s+\S+\s+/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
-      else if (/^FAIL\s+\S+/.test(line)) { saw = true; failPkgs++; }
+      else if (/^ok[ \t]*\t\S+\t/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
+      else if (/^FAIL[ \t]*\t\S+/.test(line)) { saw = true; failPkgs++; }
     }
     return saw ? makeCounts('go', okPkgs, failPkgs, 0) : undefined;
   },
@@ -287,7 +307,7 @@ const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: strin
 export function parseTestCounts(stdout: string, stderr: string, runner: TestRunnerKind = 'auto'): ParsedTestCounts {
   const combined = stripVTControlCharacters(`${stdout}\n${stderr}`);
   if (runner !== 'auto') return TEST_PARSERS[runner](combined) ?? makeCounts(runner, 0, 0, 0, 0);
-  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go'] as const) {
+  for (const key of ['node', 'cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go'] as const) {
     const parsed = TEST_PARSERS[key](combined);
     if (parsed) return parsed;
   }

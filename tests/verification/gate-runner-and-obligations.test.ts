@@ -153,6 +153,7 @@ describe('parseTestCounts & createCommandGate', () => {
 
     const goNoTests = parseTestCounts('?   example.com/pkg   [no test files]\n', '');
     expect(goNoTests.testsDiscovered).toBe(0);
+    expect(parseTestCounts('ok  \texample.com/pkg\t0.001s\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
 
     const dotnet = parseTestCounts('Passed!  - Failed:     0, Passed:    18, Skipped:     1, Total:    19', '');
     expect(dotnet).toEqual({
@@ -173,6 +174,20 @@ describe('parseTestCounts & createCommandGate', () => {
     });
 
     expect(parseTestCounts('no test output here', '').runner).toBe('unknown');
+  });
+
+  it.each([true, false])('does not count skipped TAP tests as Go passes (complete summary: %s)', async complete => {
+    const stdout = [
+      'TAP version 13', '# Subtest: not executed', 'ok 1 - not executed # SKIP', '1..1',
+      ...(complete ? ['# tests 1', '# suites 0', '# pass 0', '# fail 0', '# cancelled 0', '# skipped 1', '# todo 0'] : []),
+    ].join('\n');
+    const { sandbox } = makeMockSandbox(() => ({ exitCode: 0, stdout }));
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'node --test', cwd: '/w', sandbox });
+    const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID }, { gateKind: 'test' })]);
+    expect(summary).toMatchObject({
+      passed: false,
+      results: [{ evidence: { testRunner: 'node', testsPassed: 0 } }],
+    });
   });
 
   it('records failure findings when command exits non-zero or times out', async () => {

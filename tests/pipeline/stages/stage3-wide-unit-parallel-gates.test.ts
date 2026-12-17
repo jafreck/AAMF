@@ -670,7 +670,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     expect(wipLibStayedCleanAfterLeafMerge).toBe(true);
   });
 
-  it.concurrent('probes serial and leaf-scoped parallel task-test execution to defer Step B cross-module races to Step C while rejecting intra-leaf, Step C, and deterministic failures', async () => {
+  it.concurrent.each([false, true])('probes Step B test races without accepting drift from a leaf-scoped probe (%s)', async mutateScopedProbe => {
     let leafACalls = 0;
     let leafBCalls = 0;
     let leafCCalls = 0;
@@ -681,14 +681,15 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     let integrateAttempt2SawOwnParallelRaceDiag = false;
     const seenTestCommands: string[] = [];
 
-    const res = await runWideUnitScenario({
-      label: 'parallel-test-race',
+    const run = runWideUnitScenario({
+      label: mutateScopedProbe ? 'mutating-scoped-probe' : 'parallel-test-race',
       offlineVerify: false,
       commands: {
         build: 'cargo build --workspace',
         test: 'cargo test --workspace',
         unitBuild: 'cargo build -p {unit}',
         unitTest: 'cargo test -p {unit}',
+        ...(mutateScopedProbe ? { lint: 'true' } : {}),
       },
       async onImplementer(req) {
         if (req.taskId === 'spine:gc') {
@@ -743,6 +744,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         const isScoped = req.command.includes('--lib -- ');
         const readSrc = (f: string) => readFile(join(req.cwd, `crates/gc/src/${f}`), 'utf-8').catch(() => '');
         const [libRs, aRs, bRs, cRs] = await Promise.all([readSrc('lib.rs'), readSrc('a.rs'), readSrc('b.rs'), readSrc('c.rs')]);
+        if (mutateScopedProbe && aRs.includes('CROSS_MODULE_RACE_A') && req.command.includes('--lib -- a::')) {
+          await writeTargetFile(req.cwd, 'crates/gc/src/a.rs', aRs.replace('{ x }', '{ 0 }'));
+        }
         if (cRs.includes('DET_FAIL_C')) {
           return isSerial
             ? { exitCode: 101, stdout: "thread 'c::tc' panicked at SERIAL_ASSERTION_LEFT_EQ_RIGHT\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n", stderr: '', durationMs: 2, timedOut: false }
@@ -759,7 +763,11 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
       },
     });
 
-    expect(res.status).toBe('stopped');
+    if (mutateScopedProbe) {
+      await expect(run).rejects.toThrow(/after gate 'leaf-parallel-test-probe:[^']+'.*crates\/gc\/src\/a\.rs/);
+      return;
+    }
+    await expect(run).resolves.toMatchObject({ status: 'stopped' });
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawIntraLeafRaceDiag).toBe(true);
@@ -773,13 +781,13 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- b::'))).toBe(true);
   });
 
-  it.concurrent('composes Step B cross-module task-test deferral with base task-lint deferral while rejecting leaf-introduced lint errors', async () => {
+  it.concurrent.each([false, true])('uses baseline lint for deferral only if the probe preserves the baseline (%s)', async mutateBaseline => {
     let leafACalls = 0;
     let leafBCalls = 0;
     let leafBSawOwnLintError = false;
 
-    const res = await runWideUnitScenario({
-      label: 'compose-deferrals',
+    const run = runWideUnitScenario({
+      label: mutateBaseline ? 'mutating-lint-baseline' : 'compose-deferrals',
       offlineVerify: false,
       commands: {
         build: 'cargo build --workspace',
@@ -831,6 +839,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
             return { exitCode: 101, stdout: '', stderr: 'error: LEAF_B_OWN_CLIPPY_ERROR', durationMs: 2, timedOut: false };
           }
           if (libRs.includes('BASE_LINT_AND_RACE') && !bRs.includes('CLEAN_B') && leafACalls === 1 && leafBCalls === 0) {
+            if (mutateBaseline && aRs === '') {
+              await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', 'pub struct MutatedBaseline;\n');
+            }
             return { exitCode: 101, stdout: '', stderr: 'error: pre-existing base spine clippy debt', durationMs: 2, timedOut: false };
           }
           return { exitCode: 0, stdout: '', stderr: '', durationMs: 2, timedOut: false };
@@ -839,7 +850,11 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
       },
     });
 
-    expect(res.status).toBe('stopped');
+    if (mutateBaseline) {
+      await expect(run).rejects.toThrow(/after gate 'base-lint-probe:[^']+'.*crates\/gc\/src\/lib\.rs/);
+      return;
+    }
+    await expect(run).resolves.toMatchObject({ status: 'stopped' });
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawOwnLintError).toBe(true);

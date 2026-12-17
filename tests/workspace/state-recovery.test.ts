@@ -356,7 +356,7 @@ describe('durable state recovery', () => {
     } finally { h.ledger.close(); }
   });
 
-  it.each([false, true])('commits authored trees and exact obligation effects (crash after CAS: %s)', async crash => {
+  it.each([false, true])('commits authored trees, obligation effects and the same cut certificate (crash after CAS: %s)', async crash => {
     const h = await stack(`parity-${crash}`);
     try {
       h.ledger.upsertTask(0, { taskId: 't', unitId: 'u', ownedPaths: ['u'], dependsOn: [], status: 'pending' });
@@ -367,10 +367,12 @@ describe('durable state recovery', () => {
       await mkdir(candidateDir);
       await writeFile(join(candidateDir, 'file'), 'candidate');
       const candidate = await h.repo.writeTreeFromDir(candidateDir);
-      const promotion = h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'unit-publish', unitId: 'u',
+      h.ledger.reservePromotionCut(0, 'unit-publish', 'cut-1', []);
+      const promotion = h.repo.promote(h.ledger, { opId: 'unit-publish', generation: 0, planHash: 'plan', kind: 'unit-publish', unitId: 'u',
         expectedParentCommit: h.init.commitOid, candidateTreeOid: candidate, resultTreeOid: h.init.treeOid,
         unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only',
-          prerequisiteContracts: {}, obligationEffects: [{ kind: 'audit-debt', id: 'audit-debt:u:task:t:f' }] },
+          certificatePlanHash: 'frozen-executable-plan', prerequisiteContracts: {},
+          obligationEffects: [{ kind: 'audit-debt', id: 'audit-debt:u:task:t:f' }] },
       });
       if (crash) {
         await expect(promotion).rejects.toThrow('crash');
@@ -379,11 +381,19 @@ describe('durable state recovery', () => {
         h.repo.setFaultInjector();
         await h.repo.reconcile(h.ledger);
       } else {
-        await promotion;
+        const published = await promotion;
+        await h.repo.recordSafePoint(h.ledger, {
+          generation: 0, name: 'cut-1', kind: 'cut', commitOid: published.commitOid, treeOid: published.treeOid,
+          unitCerts: h.ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []),
+        });
       }
       const tip = await h.repo.getTipCommit();
       expect(h.ledger.getTask('t')).toMatchObject({ authoredTree: candidate, integratedCommit: tip, status: 'integrated' });
-      expect(h.ledger.getUnit('u')?.cert).toMatchObject({ commitOid: tip, treeOid: h.init.treeOid, status: 'certified' });
+      const certificate = h.ledger.getUnit('u')?.cert;
+      expect(certificate).toMatchObject({
+        commitOid: tip, treeOid: h.init.treeOid, status: 'certified', planHash: 'frozen-executable-plan',
+      });
+      expect(h.ledger.getSafePoint('cut-1')?.unitCerts).toEqual([certificate]);
       expect(h.ledger.getObligation('audit-debt:u:task:t:f')).toMatchObject({
         status: 'discharged', witness: { kind: 'unit-certificate', certCommitOid: tip },
       });

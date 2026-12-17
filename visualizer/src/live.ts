@@ -19,6 +19,7 @@ import { isCurrentView, type ViewRevision } from './revision.js';
 
 const advertisedRevision = new WeakMap<VisualizerState, RunInvalidation>();
 const queuedSnapshot = new WeakSet<VisualizerState>();
+const connectedStreams = new WeakSet<VisualizerState>();
 
 export function setConnectionStatus(state: VisualizerState, status: ConnectionState): void {
   state.connectionState = status;
@@ -162,27 +163,39 @@ export function pollSnapshotOnce(
   const requested = advertisedRevision.get(state);
   state.pollInFlight = true;
   void fetchImpl(state.config.pollEndpoint)
-    .then((r) => (r.ok ? (r.json() as Promise<VisualizerPayload>) : null))
+    .then((r) => {
+      if (!r.ok) throw new Error(`Snapshot request failed (${r.status})`);
+      return r.json() as Promise<VisualizerPayload>;
+    })
     .then((next) => {
-      if (next && next.snapshot) {
-        const latest = advertisedRevision.get(state);
-        const { runId, revision, ledgerDegradation } = next.snapshot;
-        if (latest?.state === 'ready' && !ledgerDegradation
-          && (latest.runId !== runId || (revision ?? -1) < latest.revision)) return;
-        if (latest !== requested && latest?.state !== 'ready') return;
-        applyIncomingPayload(state, next, !ledgerDegradation);
+      if (!next?.snapshot) throw new Error('Snapshot response is missing run state');
+      const latest = advertisedRevision.get(state);
+      const { runId, revision, ledgerDegradation } = next.snapshot;
+      const acknowledges = latest?.state !== 'ready' || (!ledgerDegradation
+        && latest.runId === runId && (revision ?? -1) >= latest.revision);
+      if (!acknowledges) {
+        setConnectionStatus(state, 'reconnecting');
+        startFallbackPolling(state, fetchImpl);
+      }
+      if ((!acknowledges && !ledgerDegradation) || (latest !== requested && latest?.state !== 'ready')) return;
+      applyIncomingPayload(state, next, !ledgerDegradation);
+      if (acknowledges && connectedStreams.has(state)) {
+        stopFallbackPolling(state);
       }
     })
-    .catch(() => setConnectionStatus(state, 'reconnecting'))
+    .catch(() => {
+      setConnectionStatus(state, 'reconnecting');
+      startFallbackPolling(state, fetchImpl);
+    })
     .finally(() => {
       state.pollInFlight = false;
       if (queuedSnapshot.delete(state) || advertisedRevision.get(state) !== requested) pollSnapshotOnce(state, fetchImpl);
     });
 }
 
-export function startFallbackPolling(state: VisualizerState): void {
+export function startFallbackPolling(state: VisualizerState, fetchImpl: typeof fetch = fetch): void {
   if (!state.config.pollEndpoint || state.pollTimer != null) return;
-  state.pollTimer = setInterval(() => pollSnapshotOnce(state), 3000);
+  state.pollTimer = setInterval(() => pollSnapshotOnce(state, fetchImpl), 3000);
 }
 
 export function connectLiveUpdates(state: VisualizerState): void {
@@ -194,13 +207,14 @@ export function connectLiveUpdates(state: VisualizerState): void {
         const msg = ev as MessageEvent<string>;
         const next = JSON.parse(msg.data) as RunInvalidation;
         const snapshot = state.current.snapshot;
+        connectedStreams.add(state);
         advertisedRevision.set(state, next);
-        stopFallbackPolling(state);
         if (next.state !== 'ready' || next.runId !== snapshot.runId || next.revision > (snapshot.revision ?? -1)
           || snapshot.ledgerDegradation !== undefined) {
           if (next.state === 'unreadable' || next.state === 'unsupported') setConnectionStatus(state, 'reconnecting');
           pollSnapshotOnce(state);
         } else {
+          stopFallbackPolling(state);
           setConnectionStatus(state, 'live');
         }
       } catch {
@@ -208,9 +222,10 @@ export function connectLiveUpdates(state: VisualizerState): void {
       }
     });
     es.onopen = () => {
-      stopFallbackPolling(state);
+      connectedStreams.add(state);
     };
     es.onerror = () => {
+      connectedStreams.delete(state);
       setConnectionStatus(state, 'reconnecting');
       startFallbackPolling(state);
     };

@@ -30,41 +30,6 @@ function rustModulePath(path: string, unitTargetPath: string): string | undefine
   return segments.join('::');
 }
 
-/** Match new test declarations in authored, conventional Rust modules against exact passing libtest IDs. */
-export function hasPassingAuthoredRustTest(
-  diff: string,
-  testFiles: readonly string[],
-  unitTargetPath: string,
-  passedTestNames: readonly string[],
-): boolean {
-  const names = new Set(passedTestNames);
-  if (names.size === 0) return false;
-  const testPaths = new Set(testFiles);
-  let module: string | undefined;
-  let pendingTestAttribute = false;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git ')) module = undefined;
-    if (line.startsWith('+++ b/')) {
-      const path = line.slice(6).replace(/\t$/, '');
-      module = testPaths.has(path) ? rustModulePath(path, unitTargetPath) : undefined;
-    }
-    if (!module || !line.startsWith('+') || line.startsWith('+++')) {
-      pendingTestAttribute = false;
-      continue;
-    }
-    const text = line.slice(1).trim();
-    const inlineModule = /^#\[\s*cfg\(test\)\s*\]\s*mod\s+tests\s*\{\s*/.exec(text);
-    const attribute = /^#\[\s*test\s*\]\s*/.exec(text.slice(inlineModule?.[0].length ?? 0));
-    const declaration: string = attribute
-      ? text.slice((inlineModule?.[0].length ?? 0) + attribute[0].length)
-      : pendingTestAttribute ? text : '';
-    const name = /^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(declaration)?.[1];
-    if (name && (names.has(`${module}::tests::${name}`) || (!inlineModule && names.has(`${module}::${name}`)))) return true;
-    pendingTestAttribute = Boolean(attribute && !declaration);
-  }
-  return false;
-}
-
 /**
  * Rewrite a simple `cargo test` command to run serially (`--test-threads=1`).
  * Fails closed (`undefined`) on non-`cargo test` / compound shell commands or

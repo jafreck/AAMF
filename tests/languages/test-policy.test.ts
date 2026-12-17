@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRustScopedTestCommand,
-  hasPassingAuthoredRustTest,
   buildRustSerialTestCommand,
   resolveTargetLanguagePack,
 } from '../../src/languages/index.js';
@@ -40,17 +39,6 @@ describe('Language Pack test policy', () => {
     ])('fails closed on %j', (cmd) => {
       expect(buildRustSerialTestCommand(cmd)).toBeUndefined();
     });
-  });
-
-  it('only credits a passing Rust test with a matching authored declaration and qualified module', () => {
-    const path = 'crates/core/src/a/b.rs';
-    const patch = `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+#[cfg(test)] mod tests { #[test] fn exact() {} }\n`;
-    const matches = (names: readonly string[], files = [path], diff = patch) =>
-      hasPassingAuthoredRustTest(diff, files, 'crates/core', names);
-    expect(matches(['a::b::tests::exact'])).toBe(true);
-    expect(matches(['a::bb::tests::exact', 'a::b::tests::another', 'a::b::tests::exactly'])).toBe(false);
-    expect(matches(['a::b::tests::exact'], ['crates/core/src/other.rs'])).toBe(false);
-    expect(matches(['a::b::tests::exact'], [path], patch.replace('+#[cfg', ' #[cfg'))).toBe(false);
   });
 
   describe('buildRustScopedTestCommand', () => {
