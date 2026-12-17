@@ -105,6 +105,18 @@ async function runStage5Impl(
     ctx.fromSafePoint === 'verified'
     && existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree;
+  // A current-generation safe/verified that the integration tip descends from
+  // means finalization was interrupted; finalization recovers its own progress.
+  const resumingFinalization =
+    existingVerifiedSp !== undefined
+    && existingVerifiedSp.generation === generation
+    && existingVerifiedSp.commitOid !== verifiedCommit
+    && hasColdCertificationOnTree(ctx, generation, existingVerifiedSp.treeOid)
+    && await ctx.gitRepo.isAncestor(existingVerifiedSp.commitOid, verifiedCommit);
+  if (resumingFinalization) {
+    verifiedCommit = existingVerifiedSp.commitOid;
+    verifiedTree = existingVerifiedSp.treeOid;
+  }
   const alreadyAtCurrentGenVerified =
     existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree

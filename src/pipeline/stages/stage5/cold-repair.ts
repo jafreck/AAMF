@@ -43,11 +43,12 @@ export async function runInLeaseColdRepair(input: {
   readonly round: number;
   readonly initialVerify: FullVerifyOutcome;
   readonly parentSpanId?: string;
+  readonly candidateGuard?: (baseTree: string, candidateTree: string) => Promise<string | undefined>;
 }): Promise<
   | { readonly repaired: true; readonly commitOid: string; readonly treeOid: string }
   | { readonly repaired: false }
 > {
-  const { ctx, commitOid, treeOid, scopeLabel, round, initialVerify, parentSpanId } = input;
+  const { ctx, commitOid, treeOid, scopeLabel, round, initialVerify, parentSpanId, candidateGuard } = input;
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
@@ -58,6 +59,7 @@ export async function runInLeaseColdRepair(input: {
 
   let currentVerify = initialVerify;
   let lastTree = treeOid;
+  let candidateViolation: string | undefined;
 
   try {
     for (
@@ -77,6 +79,7 @@ export async function runInLeaseColdRepair(input: {
         ].join('\n'),
       };
       if (sourceContext) extraSections['Upstream Source Context'] = sourceContext;
+      if (candidateViolation) extraSections['Previous Attempt Feedback'] = `The previous candidate was rejected: ${candidateViolation}`;
 
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
@@ -134,6 +137,11 @@ export async function runInLeaseColdRepair(input: {
         break;
       }
       lastTree = snap.treeOid;
+      candidateViolation = await candidateGuard?.(treeOid, snap.treeOid);
+      if (candidateViolation) {
+        ctx.logger.warn(`Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} rejected: ${candidateViolation}`);
+        continue;
+      }
 
       const checkpoint = await ctx.gitRepo.createLocalCheckpointCommit(
         commitOid,
@@ -190,6 +198,7 @@ export async function runStage5ColdCertification(input: {
   readonly auditFailurePrefix: string;
   readonly verifyFailurePrefix: string;
   readonly parentSpanId?: string;
+  readonly candidateGuard?: (baseTree: string, candidateTree: string) => Promise<string | undefined>;
   readonly refreshShardMembership: (commitOid: string, treeOid: string) => Promise<Stage5CrossUnitAuditState>;
   readonly onPostRepairAuditFailed: (failed: {
     readonly commitOid: string;
@@ -215,6 +224,7 @@ export async function runStage5ColdCertification(input: {
     auditFailurePrefix,
     verifyFailurePrefix,
     parentSpanId,
+    candidateGuard,
     refreshShardMembership,
     onPostRepairAuditFailed,
   } = input;
@@ -249,6 +259,7 @@ export async function runStage5ColdCertification(input: {
         round: Math.max(1, rounds.globalRound),
         initialVerify: coldVerify,
         ...(parentSpanId ? { parentSpanId } : {}),
+        ...(candidateGuard ? { candidateGuard } : {}),
       });
       if (!repairRes.repaired) {
         throw new Error(

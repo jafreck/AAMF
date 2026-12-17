@@ -359,6 +359,19 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           return makeNoEdit('Resolver reverted all edits during gate repair retry', snap.revertedLockfiles);
         }
 
+        const candidateViolation = await input.validateCandidate?.(baseTree, candidateTree);
+        if (candidateViolation) {
+          return {
+            wpIdx,
+            pkg,
+            assignedFindings,
+            status: 'gate-failed',
+            reason: candidateViolation,
+            summary: resolverSummary,
+            attemptedFiles: (await ctx.gitRepo.diffTrees(baseTree, candidateTree)).map((d) => d.path),
+          };
+        }
+
         if (!verifyCheck.passed) {
           const failedNames = verifyCheck.results
             .filter((r) => !r.passed)

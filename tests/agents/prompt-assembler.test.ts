@@ -226,6 +226,16 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(assembler.getCacheStats()).toEqual({ layer1Entries: 0, layer2Entries: 0 });
   });
 
+  it('serves an updated unit prefix to roles that previously reused the stale cached prefix', async () => {
+    const assembler = new PromptAssembler(makeSpec());
+    const initial = await assembler.assemble({ role: 'implementer', unitId: 'core', unit: { architecture: 'initial contract' } });
+    expect((await assembler.assemble({ role: 'auditor', unitId: 'core' })).layer2Sha256).toBe(initial.layer2Sha256);
+    const updated = await assembler.assemble({ role: 'implementer', unitId: 'core', unit: { architecture: 'updated contract' } });
+    const auditor = await assembler.assemble({ role: 'auditor', unitId: 'core' });
+    expect(auditor.unitPrefix).toContain('updated contract');
+    expect(auditor.layer2Sha256).toBe(updated.layer2Sha256);
+  });
+
   it('reserves UTF-8 byte budget for diagnosticPack so huge inventories never truncate diagnostics', async () => {
     const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes: 4096 });
     const hugeInventory = Array.from({ length: 400 }, (_, i) => `- \`src/mod_${String(i).padStart(4, '0')}.x\` (~120 lines)`).join('\n');

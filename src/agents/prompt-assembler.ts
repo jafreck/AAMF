@@ -609,11 +609,9 @@ export class PromptAssembler {
       return cachedUnit.layer;
     }
 
-    const compiled = compileLayer2(unit);
-    const record: CachedUnitLayer = { fingerprint, layer: compiled };
-    this.layer2ByUnit.set(unitId, record);
-    this.layer2ByRoleUnit.set(pairKey, record);
-    return compiled;
+    const layer = this.registerUnitPrefix(unitId, unit);
+    this.layer2ByRoleUnit.set(pairKey, this.layer2ByUnit.get(unitId)!);
+    return layer;
   }
 
   /** Assemble all 3 layers into an immutable, prefix-cache-first prompt payload. */

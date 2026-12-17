@@ -566,6 +566,8 @@ export interface RemediationContext {
   readonly failureSummaryPath?: string;
   readonly failureManifestPath?: string;
   readonly oracleCommandOutput?: string;
+  /** Deterministic candidate fence; returns a violation for trees that must never be promoted. */
+  readonly validateCandidate?: (baseTree: string, candidateTree: string) => Promise<string | undefined>;
 }
 
 export interface NewRemediationBatch extends RemediationContext {

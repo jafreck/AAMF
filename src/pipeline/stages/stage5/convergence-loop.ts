@@ -55,6 +55,7 @@ import {
   type Stage5CrossUnitAuditState,
 } from './audit.js';
 import { runStage5ColdCertification } from './cold-repair.js';
+import type { Stage5CandidateGuard } from './e2e-evidence.js';
 
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
 export const MAX_STAGE5_ZERO_BURNDOWN_ROUNDS = MAX_AUDIT_BURNDOWN_ROUNDS;
@@ -96,6 +97,8 @@ export interface Stage5AuditConvergenceOptions {
   readonly auditFailurePrefix: string;
   readonly verifyFailurePrefix: string;
   readonly stallPrefix: string;
+  /** Applied to every resolver candidate (remediation batches and cold repair) before promotion. */
+  readonly candidateGuard?: Stage5CandidateGuard;
 }
 
 export interface Stage5AuditConvergenceResult {
@@ -322,6 +325,7 @@ export async function runStage5AuditConvergenceLoop(
               findingHistory,
               onPersist: persistBatch,
               parentSpanId,
+              ...(options.candidateGuard ? { validateCandidate: options.candidateGuard } : {}),
             },
             activeBatch,
           );
@@ -502,6 +506,7 @@ export async function runStage5AuditConvergenceLoop(
                     findingHistory,
                     onPersist: persistBatch,
                     parentSpanId: rounds.spanId,
+                    ...(options.candidateGuard ? { validateCandidate: options.candidateGuard } : {}),
                   });
                   activeCommit = batchRes.commitOid;
                   activeTree = batchRes.treeOid;
@@ -710,6 +715,7 @@ export async function runStage5AuditConvergenceLoop(
             auditFailurePrefix,
             verifyFailurePrefix,
             parentSpanId,
+            ...(options.candidateGuard ? { candidateGuard: options.candidateGuard } : {}),
             refreshShardMembership: async (commitOid, treeOid) => {
               activeCommit = commitOid;
               activeTree = treeOid;

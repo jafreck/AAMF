@@ -38,7 +38,7 @@ function makeSpec(agentsOverrides: Record<string, unknown> = {}) {
   });
 }
 
-async function makePrompt(role: 'implementer' | 'auditor', unitId = 'core') {
+async function makePrompt(role: 'implementer' | 'auditor' | 'resolver' | 'e2e-tester', unitId = 'core') {
   const assembler = new PromptAssembler(makeSpec());
   return assembler.assemble({
     role,
@@ -845,6 +845,43 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     }
     expect(semanticFailExec).toHaveBeenCalledTimes(1);
     expect(invocations[1]?.status).toBe('failed');
+  });
+
+  it('fails non-actionable needs-review outcomes while preserving actionable auditor, resolver, and API evidence', async () => {
+    const launch = async (role: 'implementer' | 'auditor' | 'resolver' | 'e2e-tester', payload: Record<string, unknown>) => {
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime: 'claude-code' }),
+        sandbox: { confined: true, exec: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ type: 'result', is_error: false, result: `\`\`\`aamf-json\n${JSON.stringify(payload)}\n\`\`\`` }),
+          stderr: '', durationMs: 1, timedOut: false,
+        }) },
+      });
+      return launcher.launch({ role, stage: role === 'implementer' ? 3 : 5, generation: 0, prompt: await makePrompt(role), cwd: '/work' });
+    };
+    const finding = { id: 'parity:src/lib.rs:run', severity: 'major', category: 'parity', message: 'wrong result', repairPaths: ['src/lib.rs'] };
+    const api = { targetUnit: 'core', kind: 'additive', reason: 'missing API', proposedApi: 'pub fn core()' };
+
+    expect(await launch('implementer', { status: 'needs-review', summary: 'partial', taskId: 'task', outputFiles: ['partial.rs'] }))
+      .toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', error: 'partial', output: { outputFiles: ['partial.rs'] } });
+    expect(await launch('implementer', { status: 'needs-review', summary: 'API handoff', taskId: 'task', apiChangeRequest: api }))
+      .toMatchObject({ ok: true, outcome: 'needs-review', output: { apiChangeRequest: api } });
+    expect(await launch('auditor', { status: 'needs-review', summary: 'evidence', passed: false, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] }, findings: [finding] }))
+      .toMatchObject({ ok: true, outcome: 'needs-review', output: { passed: false, findings: [finding] } });
+    expect(await launch('auditor', { status: 'needs-review', summary: 'unverified', passed: false, coverage: { checkedFiles: [], checkedSymbols: [] } }))
+      .toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { passed: false } });
+    expect(await launch('auditor', { status: 'needs-review', summary: 'unverified pass', passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] } }))
+      .toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { passed: true } });
+    expect(await launch('resolver', { status: 'needs-review', summary: 'partial repair', resolvedFindingIds: ['f1'], unresolvedFindingIds: ['f2'] }))
+      .toMatchObject({ ok: true, outcome: 'needs-review', output: { resolvedFindingIds: ['f1'] } });
+    expect(await launch('resolver', { status: 'needs-review', summary: 'blocked', unresolvedFindingIds: ['f1'] }))
+      .toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review' });
+    const e2ePayload = {
+      status: 'needs-review', summary: 'production defect', notes: 'keep accurate test', outputFiles: ['tests/e2e.rs'],
+      suites: [{ name: 'regression', filePath: 'tests/e2e.rs', coveredUnits: ['core'], scenarios: ['empty input'] }],
+    };
+    expect(await launch('e2e-tester', e2ePayload))
+      .toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', invocation: { status: 'failed' }, output: e2ePayload });
   });
 
   it('handles timeout, cancellation, non-transient CLI errors, and exhausted transport retries', async () => {

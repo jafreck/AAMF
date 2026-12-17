@@ -8,7 +8,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
@@ -33,6 +33,8 @@ import {
   type GateFinding,
 } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import type { AgentHandlerContext, AgentHandlerResponse } from '../../helpers/chaos-pipeline-harness.js';
+import { FakeGitWorkspaceRepo } from '../../helpers/fake-git-workspace.js';
 import {
   PUBLIC_BOUNDARY_TWO_UNITS,
   createStage45Harness,
@@ -1388,6 +1390,292 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     }).run();
     expect(result.status).toBe('completed');
     expect(repairs).toBe(1);
+  });
+
+  describe('finalization recovery and E2E evidence', () => {
+    const appPath = 'crates/app/src/impl_app.rs';
+    const e2eTestPath = 'crates/app/tests/e2e_app.rs';
+    type Handler = (req: AgentHandlerContext) => Promise<AgentHandlerResponse>;
+
+    const readFinalFile = async (
+      ws: { readonly targetDir: string; readonly stateDir: string },
+      label: string,
+      treeOid: string,
+      path: string,
+    ): Promise<string | undefined> => {
+      const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
+      const entry = (await repo.readTreeEntries(treeOid)).get(path);
+      return entry ? repo.readBlob(entry.oid) : undefined;
+    };
+
+    /** Simulates a process crash right after a matching Git promotion: the in-process rollback also fails. */
+    const crashAfterPromotion = (matches: (request: Parameters<FakeGitWorkspaceRepo['promote']>[1]) => boolean) => {
+      const promote = Reflect.get(FakeGitWorkspaceRepo.prototype, 'promote') as FakeGitWorkspaceRepo['promote'];
+      return vi.spyOn(FakeGitWorkspaceRepo.prototype, 'promote').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+        if (request.subject?.includes('rollback failed stage5 final')) throw new Error('simulated rollback failure');
+        const result = await promote.call(this, ledger, request);
+        if (matches(request)) throw new Error('simulated crash after Git promotion');
+        return result;
+      });
+    };
+
+    const completedE2e = (counter: { calls: number }): Handler => async (req) => {
+      counter.calls++;
+      await writeTargetFile(req.cwd, e2eTestPath, '#[test]\nfn e2e_app() { assert_eq!(app::run_app(), 1); }\n');
+      return {
+        json: {
+          status: 'completed',
+          summary: 'Added app E2E test',
+          outputFiles: [e2eTestPath],
+          suites: [{ name: 'e2e_app', filePath: e2eTestPath, coveredUnits: ['app'], scenarios: ['run'] }],
+        },
+      };
+    };
+
+    it('promotes only explicitly reported regression tests from needs-review E2E evidence and forwards the defect to the resolver', async () => {
+      const label = 'e2e-needs-review-evidence';
+      const ws = await harness.setupWorkspace({ label, maxFinalRetries: 2 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const e2ePrompts: string[] = [];
+      const resolverPrompts: string[] = [];
+      const result = await ws.makeRuntime({
+        'e2e-tester': async (req) => {
+          e2ePrompts.push(req.prompt);
+          await writeTargetFile(req.cwd, appPath, 'pub fn run_app() -> i32 { /* E2E_PROD_EDIT */ 2 }\n');
+          if (e2ePrompts.length === 1) {
+            return {
+              json: {
+                status: 'needs-review',
+                summary: 'run_app returns 1 instead of 2',
+                outputFiles: [appPath],
+                suites: [{ name: 'inline', filePath: appPath, coveredUnits: ['app'], scenarios: ['value'] }],
+              },
+            };
+          }
+          await writeTargetFile(req.cwd, e2eTestPath, '#[test]\nfn value() { assert_eq!(app::run_app(), 2); }\n');
+          return {
+            json: {
+              status: 'needs-review',
+              summary: 'run_app returns 1 instead of 2',
+              outputFiles: [e2eTestPath, appPath],
+              suites: [{ name: 'e2e_app', filePath: e2eTestPath, coveredUnits: ['app'], scenarios: ['value'] }],
+            },
+          };
+        },
+        resolver: async (req) => {
+          resolverPrompts.push(req.prompt);
+          expect(await readFile(join(req.cwd, e2eTestPath), 'utf8')).toContain('fn value()');
+          expect(await readFile(join(req.cwd, appPath), 'utf8')).not.toContain('E2E_PROD_EDIT');
+          await writeTargetFile(req.cwd, appPath, 'pub fn run_app() -> i32 { 2 }\n');
+          return makeResolverOk('Fixed run_app', { modifiedFiles: [appPath] });
+        },
+      }).resume();
+
+      expect(result.status).toBe('completed');
+      expect(e2ePrompts).toHaveLength(2);
+      expect(e2ePrompts[1]).toContain('E2E suite(s) reported in production source cannot be promoted');
+      expect(resolverPrompts).toHaveLength(1);
+      expect(resolverPrompts[0]).toContain('E2E Tester Production-Defect Evidence');
+      expect(resolverPrompts[0]).toContain('run_app returns 1 instead of 2');
+      const finalTree = result.stage5!.finalTree;
+      expect(await readFinalFile(ws, label, finalTree, e2eTestPath)).toContain('fn value()');
+      expect(await readFinalFile(ws, label, finalTree, appPath)).toBe('pub fn run_app() -> i32 { 2 }\n');
+    });
+
+    it('recovers an E2E promotion that landed before its checkpoint without relaunching E2E or re-certifying safe/verified', async () => {
+      const label = 'finalization-e2e-git-crash';
+      const ws = await harness.setupWorkspace({ label, maxFinalRetries: 0 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const verifiedBefore = (() => {
+        const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+        try {
+          return ledger.getSafePoint('verified')!;
+        } finally {
+          ledger.close();
+        }
+      })();
+      const e2e = { calls: 0 };
+      const fault = crashAfterPromotion((request) => request.taskId === 'stage5-final-e2e-tester' && request.kind === 'stage');
+      try {
+        await expect(ws.makeRuntime({ 'e2e-tester': completedE2e(e2e) }).resume()).rejects.toThrow('simulated crash after Git promotion');
+      } finally {
+        fault.mockRestore();
+      }
+      expect(e2e.calls).toBe(1);
+
+      const resumed = await ws.makeRuntime({ 'e2e-tester': completedE2e(e2e) }).resume();
+      expect(resumed.status).toBe('completed');
+      expect(e2e.calls).toBe(1);
+      expect(resumed.stage5?.verifiedTree).toBe(verifiedBefore.treeOid);
+      expect(await readFinalFile(ws, label, resumed.stage5!.finalTree, e2eTestPath)).toContain('fn e2e_app()');
+    });
+
+    it('restores a completed E2E result after a docs failure rollback instead of replaying the E2E tester', async () => {
+      const label = 'finalization-docs-crash';
+      const ws = await harness.setupWorkspace({ label, maxFinalRetries: 0 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const e2e = { calls: 0 };
+      let docs = 0;
+      const docWriter: Handler = async (req) => {
+        docs++;
+        if (docs === 1) throw new Error('simulated doc-writer crash');
+        await writeTargetFile(req.cwd, 'docs/MIGRATION.md', '# Migration\n');
+        return { json: { status: 'completed', summary: 'Docs', outputFiles: ['docs/MIGRATION.md'] } };
+      };
+      await expect(ws.makeRuntime({ 'e2e-tester': completedE2e(e2e), 'doc-writer': docWriter }).resume()).rejects.toThrow();
+
+      const resumed = await ws.makeRuntime({ 'e2e-tester': completedE2e(e2e), 'doc-writer': docWriter }).resume();
+      expect(resumed.status).toBe('completed');
+      expect(e2e.calls).toBe(1);
+      expect(docs).toBe(2);
+      expect(await readFinalFile(ws, label, resumed.stage5!.finalTree, e2eTestPath)).toContain('fn e2e_app()');
+      expect(await readFinalFile(ws, label, resumed.stage5!.finalTree, 'docs/MIGRATION.md')).toBe('# Migration\n');
+    });
+
+    it('does not re-run a converged final audit when the process crashed before recording safe/final', async () => {
+      const label = 'finalization-final-sp-crash';
+      const ws = await harness.setupWorkspace({ label, maxFinalRetries: 0 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const e2e = { calls: 0 };
+      let finalAudits = 0;
+      const auditor: Handler = async (req) => {
+        if (isStage5AuditRequest(req) && req.cwd.includes('stage5-audit-final-')) finalAudits++;
+        return makePassingAudit();
+      };
+      const recordSafePoint = Reflect.get(FakeGitWorkspaceRepo.prototype, 'recordSafePoint') as FakeGitWorkspaceRepo['recordSafePoint'];
+      const fault = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'recordSafePoint').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, input) {
+        if (input.name === 'final') throw new Error('simulated final safe-point crash');
+        return recordSafePoint.call(this, ledger, input);
+      });
+      try {
+        await expect(ws.makeRuntime({ 'e2e-tester': completedE2e(e2e), auditor }).resume()).rejects.toThrow('simulated final safe-point crash');
+      } finally {
+        fault.mockRestore();
+      }
+      const auditsBeforeResume = finalAudits;
+      expect(auditsBeforeResume).toBeGreaterThan(0);
+
+      const resumed = await ws.makeRuntime({ 'e2e-tester': completedE2e(e2e), auditor }).resume();
+      expect(resumed.status).toBe('completed');
+      expect(e2e.calls).toBe(1);
+      expect(finalAudits).toBe(auditsBeforeResume);
+      const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+      expect(ledger.getSafePoint('final')?.treeOid).toBe(resumed.stage5!.finalTree);
+      ledger.close();
+    });
+
+    it('rejects post-docs resolver candidates that delete a reported E2E regression test', async () => {
+      const ws = await harness.setupWorkspace({ label: 'finalization-docs-protection', maxFinalRetries: 1 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      let resolverCalls = 0;
+      await expect(ws.makeRuntime({
+        'e2e-tester': completedE2e({ calls: 0 }),
+        'doc-writer': async (req) => {
+          await writeTargetFile(req.cwd, appPath, 'pub fn run_app() -> i32 { /* DOCS_BREAK */ 1 }\n');
+          return { json: { status: 'completed', summary: 'Docs', outputFiles: [appPath] } };
+        },
+        resolver: async (req) => {
+          resolverCalls++;
+          await rm(join(req.cwd, e2eTestPath));
+          await writeTargetFile(req.cwd, appPath, 'pub fn run_app() -> i32 { 1 }\n');
+          return makeResolverOk('Fixed docs regression', { modifiedFiles: [appPath, e2eTestPath] });
+        },
+      }, async (req) => {
+        if (req.command !== 'mock-build') return undefined;
+        const text = await readFile(join(req.cwd, appPath), 'utf8');
+        return text.includes('DOCS_BREAK')
+          ? { exitCode: 1, stdout: '', stderr: 'docs broke the build', durationMs: 1, timedOut: false }
+          : undefined;
+      }).resume()).rejects.toThrow(`removes preserved E2E regression test(s): deleted ${e2eTestPath}`);
+      expect(resolverCalls).toBe(1);
+    });
+
+    it('rejects final-audit remediation candidates that delete a reported E2E regression test', async () => {
+      const label = 'finalization-audit-protection';
+      const ws = await harness.setupWorkspace({ label, maxFinalRetries: 0, maxConvergenceRounds: 4 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const id = 'parity:app:final';
+      let resolverCalls = 0;
+      const result = await ws.makeRuntime({
+        'e2e-tester': async (req) => {
+          await writeTargetFile(req.cwd, appPath, 'pub fn run_app() -> i32 { 0 }\n');
+          await writeTargetFile(req.cwd, e2eTestPath, '#[test]\nfn e2e_app() { assert_eq!(app::run_app(), 1); }\n');
+          return {
+            json: {
+              status: 'completed',
+              summary: 'Added app E2E test',
+              outputFiles: [appPath, e2eTestPath],
+              suites: [{ name: 'e2e_app', filePath: e2eTestPath, coveredUnits: ['app'], scenarios: ['run'] }],
+            },
+          };
+        },
+        auditor: async (req) => {
+          if (!isStage5AuditRequest(req)) return makePassingAudit();
+          const text = await readFile(join(req.cwd, appPath), 'utf-8');
+          if (isStage5ConfirmationRequest(req)) {
+            return makeConfirmAudit([{ findingId: id, status: text.includes('{ 1 }') ? 'confirmed-fixed' : 'incomplete', evidence: `${appPath}::run_app` }]);
+          }
+          if (req.unitId === 'app' && text.includes('{ 0 }')) {
+            return makeFailingAudit([{ id, severity: 'major', category: 'parity', filePath: appPath, message: 'Expected 1' }]);
+          }
+          return makePassingAudit();
+        },
+        resolver: async (req) => {
+          resolverCalls++;
+          if (resolverCalls === 1) await rm(join(req.cwd, e2eTestPath));
+          await writeTargetFile(req.cwd, appPath, 'pub fn run_app() -> i32 { 1 }\n');
+          return makeResolverOk('Restored app behavior', { resolvedFindingIds: [id], modifiedFiles: [appPath] });
+        },
+      }).resume();
+      expect(result.status).toBe('completed');
+      expect(resolverCalls).toBeGreaterThan(1);
+      expect(await readFinalFile(ws, label, result.stage5!.finalTree, e2eTestPath)).toContain('fn e2e_app()');
+      expect(await readFinalFile(ws, label, result.stage5!.finalTree, appPath)).toBe('pub fn run_app() -> i32 { 1 }\n');
+    });
+
+    it('rejects final cold-certification repair candidates that delete a reported E2E regression test', async () => {
+      const label = 'finalization-cold-protection';
+      const ws = await harness.setupWorkspace({ label, maxFinalRetries: 0 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const coldRepairPrompts: string[] = [];
+      const e2eTest = '#[test]\nfn e2e_app() { assert_eq!(app::run_app(), 1); }\n';
+      const result = await ws.makeRuntime({
+        'e2e-tester': completedE2e({ calls: 0 }),
+        'doc-writer': async (req) => {
+          await writeTargetFile(req.cwd, 'docs/MIGRATION.md', '# Migration\n');
+          return { json: { status: 'completed', summary: 'Docs', outputFiles: ['docs/MIGRATION.md'] } };
+        },
+        auditor: async (req) => {
+          if (!isStage5AuditRequest(req)) return makePassingAudit();
+          const lib = await readFile(join(req.cwd, 'crates/app/src/lib.rs'), 'utf8').catch(() => '');
+          const docs = await readFile(join(req.cwd, 'docs/MIGRATION.md'), 'utf8').catch(() => '');
+          return makeStage5AuditResponse(req, req.unitId === 'app' && docs && !lib.includes('AUDIT_FIXED') ? [{
+            id: 'parity:app:docs', filePath: 'crates/app/src/lib.rs', category: 'parity', severity: 'major', message: 'App lib parity',
+          }] : []);
+        },
+        resolver: async (req) => {
+          if (!req.taskId?.includes('cold-repair-final')) {
+            await writeTargetFile(req.cwd, 'crates/app/src/lib.rs', '// AUDIT_FIXED\n');
+            return makeResolverOk('Fixed parity', { resolvedFindingIds: ['parity:app:docs'], modifiedFiles: ['crates/app/src/lib.rs'] });
+          }
+          coldRepairPrompts.push(req.prompt);
+          if (coldRepairPrompts.length === 1) await rm(join(req.cwd, e2eTestPath));
+          else await writeTargetFile(req.cwd, e2eTestPath, e2eTest);
+          await writeTargetFile(req.cwd, 'crates/app/src/lib.rs', `// AUDIT_FIXED COLD_OK ${coldRepairPrompts.length}\n`);
+          return makeResolverOk('Fixed cold build', { modifiedFiles: ['crates/app/src/lib.rs'] });
+        },
+      }, async (req) => {
+        if (req.command !== 'mock-build' || !req.cwd.includes('stage5-final-cold-')) return undefined;
+        const lib = await readFile(join(req.cwd, 'crates/app/src/lib.rs'), 'utf8').catch(() => '');
+        return !lib.includes('AUDIT_FIXED') || lib.includes('COLD_OK')
+          ? undefined
+          : { exitCode: 1, stdout: '', stderr: 'cold build failed', durationMs: 1, timedOut: false };
+      }).resume();
+      expect(result.status).toBe('completed');
+      expect(coldRepairPrompts).toHaveLength(2);
+      expect(coldRepairPrompts[1]).toContain('removes preserved E2E regression test(s)');
+      expect(await readFinalFile(ws, label, result.stage5!.finalTree, e2eTestPath)).toBe(e2eTest);
+    });
   });
 
   it('resets invalidated shards on verified -> final while skipping clean shards, handles finalization cold-repair, and rolls back integration to safe/verified on finalization failure', async () => {

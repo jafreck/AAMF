@@ -263,6 +263,7 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
   | {
       readonly ok: true;
       readonly role: R;
+      readonly outcome?: 'needs-review';
       readonly output: RoleOutputMap[R];
       readonly rawText: string;
       readonly model: ResolvedModel;
@@ -272,6 +273,7 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
   | {
       readonly ok: false;
       readonly role: R;
+      readonly outcome?: 'needs-review';
       readonly errorKind: LaunchFailureKind;
       readonly error: string;
       readonly output?: RoleOutputMap[R];
@@ -280,6 +282,26 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
       readonly invocation: InvocationRecord;
       readonly transportRetries: number;
     };
+
+/** `needs-review` may hand off findings, repairs, or an API request, but never implicitly passes a role. */
+function isActionableReview<R extends AgentRole>(role: R, output: RoleOutputMap[R]): boolean {
+  if (role === 'auditor') {
+    const audit = output as RoleOutputMap['auditor'];
+    if (audit.passed) return false;
+    return audit.apiChangeRequest !== undefined || audit.findings.length > 0;
+  }
+  if (role === 'implementer') {
+    return (output as RoleOutputMap['implementer']).apiChangeRequest !== undefined;
+  }
+  if (role === 'resolver') {
+    const repair = output as RoleOutputMap['resolver'];
+    return repair.apiChangeRequest !== undefined
+      || repair.resolvedFindingIds.length > 0
+      || repair.blockedFindings.length > 0
+      || repair.modifiedFiles.length > 0;
+  }
+  return false;
+}
 
 function dedupeStrings(values: readonly (string | undefined)[]): string[] {
   const seen = new Set<string>();
@@ -819,18 +841,18 @@ export class AgentLauncher {
         };
       }
 
-      if (
-        isPlainRecord(roleParsed.data)
-        && roleParsed.data['status'] === 'failed'
-      ) {
+      const status = isPlainRecord(roleParsed.data) ? roleParsed.data['status'] : undefined;
+      const needsReview = status === 'needs-review';
+      if (status === 'failed' || (needsReview && !isActionableReview(req.role, roleParsed.data))) {
         const rawSummary = roleParsed.data['summary'];
         const error = typeof rawSummary === 'string' && rawSummary.length > 0
           ? rawSummary
-          : 'Agent reported status="failed"';
+          : `Agent reported status="${String(status)}"`;
         const invocation = await emitRecord('failed', error);
         return {
           ok: false,
           role: req.role,
+          ...(needsReview ? { outcome: 'needs-review' as const } : {}),
           errorKind: 'semantic',
           error,
           output: roleParsed.data,
@@ -845,6 +867,7 @@ export class AgentLauncher {
       return {
         ok: true,
         role: req.role,
+        ...(needsReview ? { outcome: 'needs-review' as const } : {}),
         output: roleParsed.data,
         rawText: finalRawText,
         model,

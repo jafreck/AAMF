@@ -284,6 +284,8 @@ async function executeRemediationBatch(
   ): Promise<string[]> => {
     const first = candidates[0]!.pkg;
     const ids = candidates.map((c) => c.pkg.id);
+    const violation = await input.validateCandidate?.(activeTree, resultTree);
+    if (violation) throw new Error(`Stage ${stage} remediation ${ids.join(', ')} cannot be promoted: ${violation}`);
     const repairPackageFiles = wave ? Object.fromEntries(candidates.map(({ pkg, modifiedFiles }) => {
       if (!modifiedFiles) throw new Error(`Missing staged edits for remediation package ${pkg.id}`);
       return [pkg.id, modifiedFiles] as const;

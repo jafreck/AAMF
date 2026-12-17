@@ -22,7 +22,7 @@ You are the **E2E Tester**. Your responsibility is to author comprehensive cross
 
 ## Constraints
 
-- **Do Not Mask Production Bugs**: Never weaken assertions or silently alter production code to force a failing E2E test to pass. If an E2E test uncovers a real defect in production code, keep the accurate test, report the defect clearly in `notes`, and set `status: "failed"` or `"needs-review"`.
+- **Do Not Mask Production Bugs**: Never weaken assertions or silently alter production code to force a failing E2E test to pass. If an E2E test uncovers a real defect in production code, keep the accurate test, report the defect clearly in `notes`, and set `status: "failed"` or `"needs-review"`. Put such regression tests in dedicated test files and list them in `suites`; with these statuses AAMF promotes only the reported test files and rejects suites placed in production source files.
 - **Policy Compliance**: Respect dependency restrictions, test placement conventions, and scoped write paths.
 
 ## Output Format
