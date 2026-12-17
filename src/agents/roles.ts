@@ -1,7 +1,7 @@
 /**
  * Authoritative AAMF Agent Role Registry.
  *
- * Defines the 7 agent roles, their pipeline stages, backend-neutral
+ * Defines agent roles, their pipeline stages, backend-neutral
  * capabilities, default model tiers, template filenames, read-only enforcement
  * flags, and host sandbox profiles.
  *
@@ -103,16 +103,6 @@ export const ROLE_REGISTRY: Readonly<Record<AgentRole, RoleDefinition>> = Object
     capabilities: ['read', 'search', 'write', 'source-kb', 'target-kb'],
     defaultTier: 'fast',
     templateFile: 'doc-writer.md',
-    readOnly: false,
-    sandboxProfile: 'online-agent',
-  }),
-  refactorer: defineRole({
-    role: 'refactorer',
-    stage: 5,
-    stages: [5],
-    capabilities: ['read', 'search', 'write', 'execute', 'target-kb'],
-    defaultTier: 'balanced',
-    templateFile: 'refactorer.md',
     readOnly: false,
     sandboxProfile: 'online-agent',
   }),

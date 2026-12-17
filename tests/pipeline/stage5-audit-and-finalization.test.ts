@@ -18,6 +18,7 @@ import {
   buildStage5DiffConfirmationPromptSections,
   evaluateStage5BurndownProgress,
   hasColdCertificationOnTree,
+  verificationProfileId,
   parseSourceRef,
   resolveSourceRefSnippetsSection,
   stage5ScopeFlowId,
@@ -315,7 +316,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
       treeOid: tree,
       passed,
       findings: [],
-      evidence: { gateKind, coldCertified: true, verificationRunId: runId, runPassed },
+      evidence: { gateKind, coldCertified: true, verificationRunId: runId, runPassed, verificationProfileId: verificationProfileId(ws.spec) },
       durationMs: 1,
     });
 
@@ -338,6 +339,12 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     ledger.recordGateResult(0, makeRow('g10', 'oracle-oracle', 'oracle', true, 'run-3', true));
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(true);
     expect(hasColdCertificationOnTree(fakeCtx, 1, tree)).toBe(false);
+    const withMutation = { ...ws.spec, oracle: { ...ws.spec.oracle, mutationCommand: 'mutate' } };
+    expect(hasColdCertificationOnTree({ ...fakeCtx, spec: withMutation }, 0, tree)).toBe(false);
+    for (const command of ['verifyCommand', 'policyCommand', 'differentialCommand']) {
+      const changed = { ...ws.spec, oracle: { ...ws.spec.oracle, [command]: 'new-check' } };
+      expect(hasColdCertificationOnTree({ ...fakeCtx, spec: changed }, 0, tree)).toBe(false);
+    }
     ledger.close();
   });
 });
@@ -1281,6 +1288,39 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       .resume({ until: 'verified' });
     expect(recovered.stage5?.stoppedAtVerified).toBe(true);
     expect(warnings.some((m) => m.includes('Discarding invalid Stage 5 checkpoint state'))).toBe(true);
+  });
+
+  it('allows final parity remediation when finalization role retries are disabled', async () => {
+    const ws = await harness.setupWorkspace({
+      label: 'independent-final-audit', maxFinalRetries: 0, maxConvergenceRounds: 2,
+    });
+    const path = 'crates/app/src/impl_app.rs';
+    const id = 'parity:app:final';
+    let repairs = 0;
+    const result = await ws.makeRuntime({
+      'e2e-tester': async (req) => {
+        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 0 }\n');
+        return { json: { status: 'completed', summary: 'Updated app', outputFiles: [path], suites: [] } };
+      },
+      auditor: async (req) => {
+        if (!isStage5AuditRequest(req)) return makePassingAudit();
+        if (isStage5ConfirmationRequest(req)) {
+          expect(await readFile(join(req.cwd, path), 'utf-8')).toContain('{ 1 }');
+          return makeConfirmAudit([{ findingId: id, status: 'confirmed-fixed', evidence: `${path}::run_app returns 1` }]);
+        }
+        if (req.unitId === 'app' && (await readFile(join(req.cwd, path), 'utf-8')).includes('{ 0 }')) {
+          return makeFailingAudit([{ id, severity: 'major', category: 'parity', filePath: path, message: 'Expected 1' }]);
+        }
+        return makePassingAudit();
+      },
+      resolver: async (req) => {
+        repairs++;
+        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 1 }\n');
+        return makeResolverOk('Restored app behavior', { resolvedFindingIds: [id], modifiedFiles: [path] });
+      },
+    }).run();
+    expect(result.status).toBe('completed');
+    expect(repairs).toBe(1);
   });
 
   it('resets invalidated shards on verified -> final while skipping clean shards, handles finalization cold-repair, and rolls back integration to safe/verified on finalization failure', async () => {

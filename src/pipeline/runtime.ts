@@ -54,6 +54,7 @@ import {
   createCommandGate,
   prohibitedDepsGate,
   stubAndFfiPolicyGate,
+  verifyBaselineIntegrity,
   type AuthoredFileContent,
   type ManifestFileContent,
 } from '../verification/index.js';
@@ -90,7 +91,9 @@ import {
 } from './flow.js';
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
+import { hasColdCertificationOnTree } from './convergence-helpers.js';
 import {
+  authoredDeltaFromDiffs,
   createLanguageExcludeMatcher,
   registerUnitPrefixesForPlan,
   type PipelineContext,
@@ -132,7 +135,6 @@ export interface AamfRuntimeOptions {
   readonly enableTargetIndex?: boolean;
   readonly targetIndexOptions?: Partial<TargetIndexServiceOptions>;
   readonly maxTransportRetries?: number;
-  readonly synthesizedOracleConfig?: PipelineContext['synthesizedOracleConfig'];
   readonly faultInjector?: FaultInjector;
   readonly createGitRepo?: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
   readonly createWorktreePool?: (options: WorktreePoolOptions) => WorkspaceWorktreePool;
@@ -256,11 +258,6 @@ function stageIndexForSafePoint(name: string): number {
 function completedStageIndexForSafePoint(name: string): number {
   if (name.startsWith('cut-')) return 2;
   return stageIndexForSafePoint(name);
-}
-
-function parseStageNumber(stage: string): number {
-  const m = /(\d+)/.exec(stage);
-  return m ? Number(m[1]) : 0;
 }
 
 function applyModelOverrideToSpec(spec: MigrationSpec, model?: string): MigrationSpec {
@@ -539,7 +536,7 @@ export class AamfRuntime {
           }
           const currentGen = resources.ctx.getGeneration();
           const oracleSp = resources.ledger.getSafePoint('oracle');
-          if (oracleSp === undefined) {
+          if (!oracleSp || !hasColdCertificationOnTree(resources.ctx, oracleSp.generation, oracleSp.treeOid)) {
             updatedIds = updatedIds.filter(
               (id) =>
                 !id.endsWith(`/${STAGE_NODE_IDS.stage4}`)
@@ -547,7 +544,8 @@ export class AamfRuntime {
             );
           }
           const finalSp = resources.ledger.getSafePoint('final');
-          const hasActiveFinal = finalSp !== undefined && finalSp.generation === currentGen;
+          const hasActiveFinal = finalSp !== undefined && finalSp.generation === currentGen
+            && hasColdCertificationOnTree(resources.ctx, currentGen, finalSp.treeOid);
           if (!hasActiveFinal) {
             updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage5}`));
           }
@@ -1109,11 +1107,7 @@ export class AamfRuntime {
           resources.ctx.excludeMatcher,
         );
         const diffs = await resources.gitRepo.diffTrees(tipTree, adoptedTree);
-        const authoredDelta: AuthoredDelta = {
-          added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-          modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-          deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-        };
+        const authoredDelta = authoredDeltaFromDiffs(diffs);
 
         // Run Tier 0–2 gates on the resulting tree before promoting
         const policy = resolvePolicySpec(this.spec.policy);
@@ -1610,15 +1604,13 @@ export class AamfRuntime {
     const launcher = new AgentLauncher({
       spec,
       sandbox,
+      logger: this.logger,
       backend: this.options.backend,
       agentLogDir: join(this.stateDir, 'logs', 'agents'),
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
       maxTransportRetries: this.options.maxTransportRetries,
       initialTokenUsage: spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
-      onInvocationStart: record => ledger.beginInvocation({
-        ...record,
-        stage: parseStageNumber(record.stage),
-      }),
+      onInvocationStart: record => ledger.beginInvocation(record),
       onActiveCountChange: async (count) => {
         progress.setActiveWorkers(count);
         await progress.writeJsonSnapshot(this.stateDir).catch(() => undefined);
@@ -1626,7 +1618,6 @@ export class AamfRuntime {
       onInvocation: (record) => {
         ledger.recordInvocation({
           ...record,
-          stage: parseStageNumber(record.stage),
           durationMs: Math.round(record.durationMs),
         });
         progress.recordInvocation(record);
@@ -1743,7 +1734,6 @@ export class AamfRuntime {
       until: runOpts.until,
       signal: runOpts.signal,
       taskGuidanceOverrides: runOpts.taskGuidanceOverrides,
-      synthesizedOracleConfig: this.options.synthesizedOracleConfig,
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
       ...(runOpts.fromSafePoint !== undefined ? { fromSafePoint: runOpts.fromSafePoint } : {}),
       startSpan,
@@ -1863,7 +1853,6 @@ export class AamfRuntime {
     const oracleDir = join(this.stateDir, 'oracle-baseline');
     if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
       ctx.oracleBaselineDir = oracleDir;
-      ctx.hasCapturedBaseline = true;
       if (ctx.sandbox instanceof SandboxService) {
         ctx.sandbox.freezeOracleBaseline(oracleDir);
       }
@@ -1876,6 +1865,12 @@ export class AamfRuntime {
         ?? new SourceIndexService({ stateDir: this.stateDir, logger: this.logger });
       const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
       ctx.sourceIndex = sourceIndex;
+      if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
+        const integrity = await verifyBaselineIntegrity(oracleDir, {
+          sourceRoot: ctx.spec.source.path, sourceFingerprint: sourceIndex.fingerprint,
+        });
+        if (!integrity.valid) throw new Error(`Cannot resume with an invalid oracle baseline: ${integrity.reasons.join('; ')}`);
+      }
       if (sourceIndex.mcpUrl && ctx.sandbox instanceof SandboxService) {
         try {
           const parsed = new URL(sourceIndex.mcpUrl);

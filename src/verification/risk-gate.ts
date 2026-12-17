@@ -18,11 +18,6 @@ import type {
 import type { AuditMode } from '../spec/schema.js';
 import { classifyUnifiedDiff, type ManifestFileContent } from './static-gates.js';
 
-export const DEFAULT_HIGH_FAN_OUT_THRESHOLD = 5;
-export const DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD = 50;
-export const DEFAULT_MAX_LINES_PER_TASK = 1500;
-export const RISK_SCORE_IMMEDIATE_AUDIT_THRESHOLD = 30;
-
 export interface RiskEvaluationInput {
   readonly planHash: string;
   readonly treeOid?: string;
@@ -48,11 +43,7 @@ export interface RiskEvaluationInput {
   readonly usedWaiver?: boolean;
   readonly publicBoundaryPaths?: readonly string[];
   readonly independentTestsPassed?: number;
-  readonly graphFanOut?: number;
   readonly languagePack?: Pick<LanguagePackMetadata, 'unitRootBarrels' | 'policyPatterns'>;
-  readonly highFanOutThreshold?: number;
-  readonly crossUnitFanInThreshold?: number;
-  readonly maxLinesPerTask?: number;
   /**
    * When true and production added lines are present in `unifiedDiff`, evaluate
    * concurrency/unsafe risk from the actual landed target diff instead of stale

@@ -570,7 +570,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 2 },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3 },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
     });

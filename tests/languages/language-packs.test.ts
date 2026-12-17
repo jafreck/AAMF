@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import {
   COMMON_GITIGNORE,
-  formatTargetLanguagePromptHints,
   getBuildOutputMarkers,
   getProtectedManifestExtensions,
   getProtectedManifestNames,
@@ -112,10 +111,11 @@ describe('Declarative Language Pack Registry', () => {
     expect(gitignore).toContain('nimcache/');
     expect(gitignore).toContain('.DS_Store');
 
-    const hints = formatTargetLanguagePromptHints('nimlang', customPacks);
-    expect(hints).toContain('packages/core (Nimble package)');
-    expect(hints).toContain('test_*.nim');
-    expect(hints).toContain('Nim ref/value types');
+    expect(pack.promptHints).toMatchObject({
+      compilationUnitExample: expect.stringContaining('packages/core (Nimble package)'),
+      testPlacement: expect.stringContaining('test_*.nim'),
+      idiomsNote: expect.stringContaining('Nim ref/value types'),
+    });
   });
 
   it('merges partial overrides onto built-in packs and handles empty/unknown inputs gracefully', () => {
@@ -135,9 +135,6 @@ describe('Declarative Language Pack Registry', () => {
     expect(rust.promptHints?.idiomsNote).toBe('Prefer zero-copy slices.');
     expect(rust.promptHints?.compilationUnitExample).toContain('crates/core');
 
-    expect(formatTargetLanguagePromptHints(undefined)).toBe('');
-    expect(formatTargetLanguagePromptHints('   ')).toBe('');
-    expect(formatTargetLanguagePromptHints('brainfuck')).toBe('');
     expect(renderGitignoreForLanguage('brainfuck')).toBe(COMMON_GITIGNORE);
   });
 

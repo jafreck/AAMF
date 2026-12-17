@@ -10,7 +10,7 @@ For the project overview, pipeline internals and full configuration/CLI referenc
 
 - **`@cadre-dev/framework` (Cadre)** owns flow execution (`FlowRunner`), continuous Ready-DAG scheduling (`concurrentNodes: true`), loops/gates, subprocess lifecycle, OS confinement (`SandboxService`), disposable Git worktree pooling & CoW commit/build-cache seeding (`WorktreePool`, `CowSeedCache`), streaming/cancellation, fenced-output extraction, pricing math, and flow checkpoint contracts.
 - **`@jafreck/lore` (Lore)** owns SCIP structural indexing, fingerprinting, symbol/call/type graph queries, structural clustering (`buildCodebaseSummary`), and in-process HTTP MCP servers (`LoreHttpServer`).
-- **AAMF** owns migration policy: minimal-to-expressive `MigrationSpec`, declarative Language Packs, source-to-target decomposition & context slicing, 7-role prompt assembly & model routing, single-authority Git refs + `node:sqlite` ledger + optimistic `MergeQueue`, host-owned `SandboxService`, Verification Pyramid + Obligation Ledger, and observability reports.
+- **AAMF** owns migration policy: minimal-to-expressive `MigrationSpec`, declarative Language Packs, source-to-target decomposition & context slicing, role prompt assembly & model routing, single-authority Git refs + `node:sqlite` ledger + optimistic `MergeQueue`, host-owned `SandboxService`, Verification Pyramid + Obligation Ledger, and observability reports.
 
 ## Architecture
 
@@ -46,11 +46,11 @@ migration.config.json → AamfRuntime (RunLockSet + runPreflight)
 - `src/workspace/` — Single-authority Git ref manager (`git-repo.ts`, including per-unit versioned refs `refs/aamf/runs/<runId>/units/<unitId>`), `node:sqlite` ledger (`run-ledger.ts`), isolated worktrees & CoW build caches (`worktree-pool.ts`), zero-blocking-lock optimistic `MergeQueue` & `UnitLocalMergeQueue` (`merge-queue.ts`), OS confinement with 3-axis monotonic timeouts (`sandbox.ts`), and run/target locks (`run-lock.ts`).
 - `src/analysis/` — SCIP `SourceIndexService`, `$0` Lore Boundary Review (`boundary-review.ts`), incremental `TargetIndexService`, `TaskDecomposer` + deterministic validation, `ContextSlicer`, and priority-inversion-free critical-path unit scheduler (`dag-scheduler.ts`).
 - `src/verification/` — `GateRunner`, Tier 0 static/policy gates including pre-build `externalDepsGuardGate` (`static-gates.ts`), sharded bounded causal auditing & three-state certification (`unit-audit.ts`), `ObligationLedger`, `OracleRunner` (with progressive `sliceCommands`), calibrated hard-risk gate (`risk-gate.ts`), and `DiagnosticPack` builder (`diagnostic-pack.ts`).
-- `src/agents/` — Authoritative 7-role registry (`roles.ts`), Zod output schemas with `charter` & `apiChangeRequest` (`role-schemas.ts`), 3-layer prefix-cache-first `PromptAssembler` (including `charter.md` in Layer 2), single-pass `model-router.ts`, CLI/replay `backends.ts` with granular HTTP 422 classification, and `AgentLauncher` with neutral reframing retry & 3-axis timeouts.
+- `src/agents/` — Authoritative role registry (`roles.ts`), Zod output schemas with `charter` & `apiChangeRequest` (`role-schemas.ts`), 3-layer prefix-cache-first `PromptAssembler` (including `charter.md` in Layer 2), single-pass `model-router.ts`, CLI/replay `backends.ts` with granular HTTP 422 classification, and Cadre-backed `AgentLauncher` with neutral reframing retry & 3-axis timeouts.
 - `src/languages/` — Declarative Language Pack registry (`metadata.ts`, `registry.ts` with `--offline` verification flag support, `scaffolders.ts`, `rust-module-sync.ts`, `unit-manifest.ts`, `lint-policy.ts`).
-- `src/pipeline/` — 6-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage5.ts`, `remediation-batch.ts`, `stage5-audit.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runPreflight`, and `AamfRuntime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
+- `src/pipeline/` — 6-stage Cadre flow (`flow.ts`, `stage0.ts`–`stage5.ts`), Stage 3 unit/task execution and certification (`stage3-*.ts`), shared Stage 4/5 convergence (`convergence-helpers.ts`, `remediation-batch.ts`), per-unit `ApiEvolutionCoordinator` (`api-evolution.ts`), `LedgerCheckpointAdapter`, `$0` `runPreflight`, and `AamfRuntime` (`run`, `resume`, `retry`, `adopt`, `inspect`).
 - `src/observability/`, `src/budget/`, `src/logging/`, `src/util/` — Live progress reporter, ledger-backed JSON/Markdown reports with assurance level, token/cost tracking, structured logger, and filesystem/process utilities.
-- `agents/templates/` — Bundled concise Markdown templates for all 7 roles (`architect`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`, `refactorer`).
+- `agents/templates/` — Bundled concise Markdown templates for all roles (`architect`, `implementer`, `auditor`, `resolver`, `e2e-tester`, `doc-writer`).
 
 ## Pipeline Stages
 
@@ -61,7 +61,7 @@ migration.config.json → AamfRuntime (RunLockSet + runPreflight)
 | 2 | Scaffold & Freeze DAG | *(deterministic `$0`)* Language Pack scaffold, deliverable asset materialization, CoW build-cache seed, and executable task DAG freeze | `skeleton` |
 | 3 | Unit-Scoped DAG Build & Certification | Priority-inversion-free unit scheduler, stateful unit branches (or wide-unit JIT spine + parallel leaves), `ApiEvolutionCoordinator`, sharded causal unit audits, three-state certification (`certified`/`provisional`/`blocked`), progressive oracle slices | `cut-N` |
 | 4 | Functional & Oracle Convergence | Checkpointed Cadre flow: full-workspace build/lint/test/policy/oracle convergence, disjoint parallel waves, `$0` connected-component remediation batches, and merge-resolution reconciliation | `oracle` |
-| 5 | Parity Audit & Finalization | Sharded cross-unit parity audit, verify-before-promote remediation with lightweight resolver bailout feedback, cold-cache assurance gate, `e2e-tester`, `doc-writer`, optional `refactorer` (`pipeline.polish.enabled`), reports | `verified`, `final` |
+| 5 | Parity Audit & Finalization | Sharded cross-unit parity audit, verify-before-promote remediation with lightweight resolver bailout feedback, cold-cache assurance gate, `e2e-tester`, `doc-writer`, reports | `verified`, `final` |
 
 ## Agent Runtimes & Role Contracts
 

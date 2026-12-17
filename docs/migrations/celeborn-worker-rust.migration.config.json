@@ -81,6 +81,7 @@
     "maxUnitRetries": 2,
     "maxAuditRounds": 3,
     "maxFinalRetries": 5,
+    "maxConvergenceRounds": 6,
     "offlineVerify": true,
     "commandTimeoutMs": 1800000
   },
@@ -94,7 +95,6 @@
       "celeborn-worker": "node ../celeborn-oracle/oracle.mjs slice --cases control-and-expiry,master-ha --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\""
     },
     "policyCommand": "node ../celeborn-oracle/oracle.mjs policy --target \"$AAMF_TARGET_PATH\"",
-    "synthesize": false,
     "timeoutMs": 3600000
   },
   "agents": {
@@ -110,7 +110,6 @@
   "pipeline": {
     "stateDir": ".aamf",
     "maxLinesPerTask": 1200,
-    "polish": { "enabled": true },
     "confinement": { "enabled": true }
   }
 }

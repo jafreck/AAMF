@@ -18,7 +18,6 @@ export const AgentRoleSchema = z.enum([
   'resolver',
   'e2e-tester',
   'doc-writer',
-  'refactorer',
 ]);
 
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
@@ -40,7 +39,6 @@ export type ModelTier = z.infer<typeof ModelTierSchema>;
 
 export const AssuranceLevelSchema = z.enum([
   'differentially-verified',
-  'synthesized-oracle-verified',
   'built-and-audited',
   'unverified',
 ]);
@@ -277,7 +275,7 @@ export const RemediationBatchSchema = z.object({
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),
-  findings: z.array(GateFindingSchema).optional(),
+  findings: z.array(GateFindingSchema),
 }).strict();
 
 export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
@@ -331,7 +329,6 @@ export const Stage4FlowStateSchema = z.object({
   forceSerialNextRound: z.boolean().default(false),
   previousStallReminder: z.string().optional(),
   operatorOraclePassed: z.boolean().default(false),
-  synthesizedOracleVerified: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 
@@ -390,8 +387,6 @@ export const Stage5FlowStateSchema = z.object({
   consecutiveZeroBurndownRounds: z.number().int().nonnegative().default(0),
   previousOpenBlockingCount: z.number().int().nonnegative().optional(),
   previousOpenCriticalCount: z.number().int().nonnegative().optional(),
-  operatorOraclePassed: z.boolean().default(false),
-  synthesizedOracleVerified: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 
@@ -576,7 +571,7 @@ export type InvocationStatus = z.infer<typeof InvocationStatusSchema>;
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
-  stage: z.string().min(1),
+  stage: z.number().int().nonnegative(),
   role: AgentRoleSchema,
   taskId: z.string().min(1).optional(),
   unitId: z.string().min(1).optional(),

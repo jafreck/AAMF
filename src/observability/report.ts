@@ -25,6 +25,7 @@ import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
 
 export interface ReportGeneratorInput {
+  readonly verificationProfileId?: string;
   readonly projectName: string;
   readonly ledger: RunLedger;
   readonly obligationLedger?: ObligationLedger;
@@ -34,8 +35,6 @@ export interface ReportGeneratorInput {
   readonly mergeQueueMetrics?: Partial<MergeQueueMetrics>;
   readonly effectiveParallelWidth?: number;
   readonly serializationRatio?: number;
-  readonly operatorOraclePassed?: boolean;
-  readonly synthesizedOracleVerified?: boolean;
   readonly generatedAt?: string;
 }
 
@@ -191,11 +190,10 @@ export class ReportGenerator {
     }));
 
     const assurance = explainAssuranceLevel({
+      verificationProfileId: input.verificationProfileId,
       finalTreeOid,
       gateResults,
       obligationClosure: closure,
-      operatorOraclePassed: input.operatorOraclePassed,
-      synthesizedOracleVerified: input.synthesizedOracleVerified,
       openAuditDebtUnits: openAuditDebtUnits(unitCertificates, obligationRecords),
     });
 

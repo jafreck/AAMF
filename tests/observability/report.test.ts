@@ -116,7 +116,7 @@ function seedLedgerWithGates(
       treeOid,
       passed: true,
       findings: [],
-      evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['verify'] },
+      evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['verify'] },
     });
   }
 
@@ -354,22 +354,6 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(resWithFailedAttempt.report.execution.discardedCandidates).toBe(2);
     } finally {
       ledger1.close();
-    }
-
-    // 2. synthesized-oracle-verified
-    const ledger2 = seedLedgerWithGates(join(dir, 'run2.db'), treeOid, { includeOperatorOracle: false });
-    try {
-      const res2 = await generator.generate({
-        projectName: 'demo',
-        ledger: ledger2,
-        obligationLedger: ob1,
-        finalTreeOid: treeOid,
-        synthesizedOracleVerified: true,
-      });
-      expect(res2.report.assuranceLevel).toBe('synthesized-oracle-verified');
-      expect(res2.markdown).toContain('`synthesized-oracle-verified`');
-    } finally {
-      ledger2.close();
     }
 
     // 3. built-and-audited

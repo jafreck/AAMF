@@ -12,6 +12,7 @@ export * from './stage0.js';
 export * from './stage1.js';
 export * from './stage2.js';
 export * from './stage3.js';
+export { sanitizeStepBLeafWiringDelta, type SanitizeStepBLeafWiringInput } from './stage3-task.js';
 export * from './convergence-helpers.js';
 export * from './convergence-policy.js';
 export * from './remediation-batch.js';

@@ -104,7 +104,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
     });
     const okRes = await launcher.launch({
       role: 'implementer',
-      stage: 'stage3',
+      stage: 3,
       generation: 0,
       prompt,
       cwd: process.cwd(),
@@ -139,7 +139,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
     });
     const failRes = await fastFailLauncher.launch({
       role: 'implementer',
-      stage: 'stage3',
+      stage: 3,
       generation: 0,
       prompt,
       cwd: process.cwd(),

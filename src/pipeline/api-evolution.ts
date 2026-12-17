@@ -24,6 +24,7 @@ import type {
   UnitWipState,
 } from '../spec/contracts.js';
 import {
+  launchStageAgent,
   applyTemporaryUnitWiring,
   buildUnitWiringDepConstraints,
   overlayScopedDelta,
@@ -31,6 +32,99 @@ import {
   runUnitCommandGates,
   type PipelineContext,
 } from './types.js';
+
+const MAX_CONSECUTIVE_FAILED_EVOLUTIONS = 2;
+
+export function computeUnitApiEvolutionCeiling(
+  unit: Pick<CompilationUnitSpec, 'dependsOn'>,
+  override?: number,
+): number {
+  return override ?? Math.max(8, unit.dependsOn.length * 2);
+}
+
+export interface ApiEvolutionBudgetCheck {
+  readonly allowed: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * Unit-scoped convergence and stall tracker for `apiChangeRequest` dispatches.
+ *
+ * Enforces:
+ * - Duplicate `(targetUnit, proposedApi)` detection with exact-case `targetUnit`
+ *   and conservative line-ending/edge-trim normalization
+ * - Per-caller consecutive unmerged/failed evolution stall detection (`>= 2`)
+ *   so parallel Step B leaves do not interfere with each other
+ * - Fan-in scaled unit ceiling (overridable via `verification.maxApiEvolutionsPerUnit`)
+ */
+export class ApiEvolutionBudget {
+  private used = 0;
+  private readonly consecutiveFailuresByScope = new Map<string, number>();
+  private readonly seenKeys = new Set<string>();
+  readonly unitId: string;
+  readonly maxEvolutions: number;
+
+  constructor(unitId: string, maxEvolutions: number) {
+    this.unitId = unitId;
+    this.maxEvolutions = maxEvolutions;
+  }
+
+  static normalizeKey(req: Pick<ApiChangeRequest, 'targetUnit' | 'proposedApi'>): string {
+    return `${req.targetUnit.trim()}\0${req.proposedApi.replace(/\r\n/g, '\n').trim()}`;
+  }
+
+  get count(): number {
+    return this.used;
+  }
+
+  getConsecutiveFailedCount(scopeId = 'default'): number {
+    return this.consecutiveFailuresByScope.get(scopeId) ?? 0;
+  }
+
+  isExhaustedOrStalled(scopeId = 'default'): boolean {
+    return (
+      this.used >= this.maxEvolutions
+      || this.getConsecutiveFailedCount(scopeId) >= MAX_CONSECUTIVE_FAILED_EVOLUTIONS
+    );
+  }
+
+  tryAcquire(
+    req: Pick<ApiChangeRequest, 'targetUnit' | 'proposedApi'>,
+    scopeId = 'default',
+  ): ApiEvolutionBudgetCheck {
+    const key = ApiEvolutionBudget.normalizeKey(req);
+    if (this.seenKeys.has(key)) {
+      return {
+        allowed: false,
+        reason: `Duplicate API evolution request for unit "${this.unitId}" targeting "${req.targetUnit}" did not converge`,
+      };
+    }
+    const consecutiveFailures = this.getConsecutiveFailedCount(scopeId);
+    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILED_EVOLUTIONS) {
+      return {
+        allowed: false,
+        reason: `API evolution stalled for unit "${this.unitId}" after ${consecutiveFailures} consecutive failed evolutions (target "${req.targetUnit}")`,
+      };
+    }
+    if (this.used >= this.maxEvolutions) {
+      return {
+        allowed: false,
+        reason: `API evolution limit reached for unit "${this.unitId}" (${this.used}/${this.maxEvolutions}, target "${req.targetUnit}")`,
+      };
+    }
+    this.seenKeys.add(key);
+    this.used += 1;
+    return { allowed: true };
+  }
+
+  recordOutcome(merged: boolean, scopeId = 'default'): void {
+    if (merged) {
+      this.consecutiveFailuresByScope.set(scopeId, 0);
+    } else {
+      this.consecutiveFailuresByScope.set(scopeId, this.getConsecutiveFailedCount(scopeId) + 1);
+    }
+  }
+}
 
 interface LoadedWipDependent {
   readonly unit: CompilationUnitSpec;
@@ -333,19 +427,14 @@ export class ApiEvolutionCoordinator {
                 : {}),
             });
 
-            const launched = await this.ctx.launcher.launch({
+            const launched = await launchStageAgent(this.ctx, {
               role: 'resolver',
-              stage: 'stage3',
+              stage: 3,
               generation,
               prompt,
-              cwd: lease.path,
-              writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-              readOnlyDirs: [this.ctx.spec.source.path],
+              workspace: lease,
               unitId: targetUnit.id,
               attempt: attempt + round - 1,
-              mcpServers: this.ctx.getMcpServers(),
-              signal: this.ctx.signal,
-              extraEnv: lease.env,
             });
 
             if (!launched.ok) {
@@ -485,19 +574,14 @@ export class ApiEvolutionCoordinator {
                 },
               });
 
-              const coLaunched = await this.ctx.launcher.launch({
+              const coLaunched = await launchStageAgent(this.ctx, {
                 role: 'resolver',
-                stage: 'stage3',
+                stage: 3,
                 generation,
                 prompt: coPrompt,
-                cwd: lease.path,
-                writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-                readOnlyDirs: [this.ctx.spec.source.path],
+                workspace: lease,
                 unitId: targetUnit.id,
                 attempt: attempt + round,
-                mcpServers: this.ctx.getMcpServers(),
-                signal: this.ctx.signal,
-                extraEnv: lease.env,
               });
 
               if (!coLaunched.ok) {

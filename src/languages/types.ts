@@ -25,7 +25,7 @@ export interface LanguagePromptHints {
   readonly compilationUnitExample?: string;
   /** Concise test placement convention for `implementer` and `e2e-tester`. */
   readonly testPlacement?: string;
-  /** Concise target-language idiom hint for `implementer` and `refactorer`. */
+  /** Concise target-language idiom hint for the implementer. */
   readonly idiomsNote?: string;
   /** Concise module layout / reserved entry-name convention for target units. */
   readonly moduleLayoutNote?: string;
