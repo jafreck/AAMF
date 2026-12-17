@@ -222,7 +222,7 @@ export function computeOversizedUnitSccs(
         lines: estimateLines(graph.symbolsByFile.get(f) ?? []),
       }));
 
-      for (;;) {
+      const mergeBestPair = (): boolean => {
         let bestI = -1;
         let bestJ = -1;
         let bestBidir = -1;
@@ -267,12 +267,16 @@ export function computeOversizedUnitSccs(
           }
         }
 
-        if (bestI < 0 || bestJ < 0) break;
+        if (bestI < 0 || bestJ < 0) return false;
         const target = subClusters[bestI]!;
         const source = subClusters[bestJ]!;
         target.files = [...target.files, ...source.files].sort(cmp);
         target.lines += source.lines;
         subClusters.splice(bestJ, 1);
+        return true;
+      };
+      while (mergeBestPair()) {
+        // Each merge changes the set of pairs to score.
       }
 
       subClusters.sort((a, b) => cmp(a.files[0] ?? '', b.files[0] ?? ''));
@@ -641,6 +645,25 @@ export function coalesceUnitTasks(
   const directlyLinked = (a: WorkingTask, b: WorkingTask): boolean =>
     a.deps.has(b.id) || b.deps.has(a.id);
 
+  const mergeFirstPair = (unitTasks: readonly WorkingTask[], pass: 1 | 2 | 3, unitName: string): boolean => {
+    for (let i = 0; i < unitTasks.length; i++) {
+      const a = unitTasks[i]!;
+      if (pass === 3 && a.chunk.estimatedLines >= smallThreshold) continue;
+
+      for (let j = i + 1; j < unitTasks.length; j++) {
+        const b = unitTasks[j]!;
+        if (pass === 1 && !sharesPathOrSource(a, b)) continue;
+        if (pass === 2 && !directlyLinked(a, b)) continue;
+        if (!canPair(a, b)) continue;
+
+        const [keep, absorb] = cmp(a.id, b.id) <= 0 ? [a, b] : [b, a];
+        mergeWorkingTasks(keep, absorb, working, depsView, unitName);
+        return true;
+      }
+    }
+    return false;
+  };
+
   const unitIds = [...new Set(working.map((w) => w.unitId))];
   for (const unitId of unitIds) {
     const unitName = unitById.get(unitId)?.name ?? unitId;
@@ -648,7 +671,6 @@ export function coalesceUnitTasks(
     for (const pass of [1, 2, 3] as const) {
       let mergedAny = true;
       while (mergedAny) {
-        mergedAny = false;
         const unitTasks = working
           .filter((w) => w.unitId === unitId)
           .sort((a, b) => (a.chunk.estimatedLines - b.chunk.estimatedLines) || cmp(a.id, b.id));
@@ -657,22 +679,7 @@ export function coalesceUnitTasks(
           break;
         }
 
-        for (let i = 0; i < unitTasks.length && !mergedAny; i++) {
-          const a = unitTasks[i]!;
-          if (pass === 3 && a.chunk.estimatedLines >= smallThreshold) continue;
-
-          for (let j = i + 1; j < unitTasks.length; j++) {
-            const b = unitTasks[j]!;
-            if (pass === 1 && !sharesPathOrSource(a, b)) continue;
-            if (pass === 2 && !directlyLinked(a, b)) continue;
-            if (!canPair(a, b)) continue;
-
-            const [keep, absorb] = cmp(a.id, b.id) <= 0 ? [a, b] : [b, a];
-            mergeWorkingTasks(keep, absorb, working, depsView, unitName);
-            mergedAny = true;
-            break;
-          }
-        }
+        mergedAny = mergeFirstPair(unitTasks, pass, unitName);
       }
     }
   }

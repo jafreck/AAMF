@@ -127,7 +127,7 @@ describe('runtime state recovery', () => {
     expect(observed).toContain('persisted-cache');
   });
 
-  it('cleans durable invalidated obligations on repeated no-receipt retries after fencing', async () => {
+  it('cleans invalidated obligations after fencing and on explicit retry, but keeps fresh evidence on ordinary resume', async () => {
     const h = await harness();
     const runtime = new AamfRuntime(h.spec, {
       runId: 'retry-cleanup', enableTargetIndex: false,
@@ -160,11 +160,19 @@ describe('runtime state recovery', () => {
     ledger.fenceRecovery(recovery.id);
     ledger.close();
 
-    expect((await runtime.retry('target')).status).toBe('completed');
+    await runtime.resume();
     ledger = new RunLedger(join(h.state, 'run.db'));
     expect(ledger.listObligations().find((ob) => ob.id === 'audit-debt:u:first')).toBeUndefined();
     expect(ledger.listObligations().find((ob) => ob.id === 'source:u')?.status).toBe('open');
+    expect(ledger.getRecovery()?.retryObligationsCleaned).toBe(true);
+    ledger.upsertObligation(1, { id: 'source:u', kind: 'source-file', subject: 'source.c', unitId: 'u', status: 'discharged', evidenceTreeOid: tree });
     ledger.upsertObligation(1, { id: 'audit-debt:u:again', kind: 'audit-debt', subject: 'debt', unitId: 'u', status: 'open' });
+    ledger.close();
+
+    await runtime.resume();
+    ledger = new RunLedger(join(h.state, 'run.db'));
+    expect(ledger.listObligations().find((ob) => ob.id === 'source:u')).toMatchObject({ status: 'discharged', evidenceTreeOid: tree });
+    expect(ledger.listObligations().find((ob) => ob.id === 'audit-debt:u:again')).toBeDefined();
     ledger.close();
 
     expect((await runtime.retry('target')).status).toBe('completed');
