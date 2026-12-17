@@ -128,6 +128,8 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
+JavaScript targets scaffold ESM packages with `src/index.js`, Node syntax-check build and lint scripts, and `node --test`. TypeScript targets retain their compiler manifests.
+
 Claude Code forwards configured reasoning effort exactly through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override.
 
 Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Set `agents.allowGenericReplayFallback` to `true` to also try role, attempt, and prompt-hash fixtures for a task. A fixture that reports another task ID is rejected.
