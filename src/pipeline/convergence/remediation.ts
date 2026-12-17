@@ -32,7 +32,7 @@ import { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../../wor
 import {
   recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped, runVerificationInLease, } from './helpers.js';
 import {
-  isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions, } from './policy.js';
+  convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions, } from './policy.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import {
   launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix } from '../types.js';
@@ -1500,13 +1500,15 @@ async function executeRemediationBatch(
         promoteCacheSeed: true,
       });
     }
+    const waiver = convergenceWaiverOptions(stage);
     return runWarmDeterministicGates(
       ctx,
       lease,
       treeOid,
       `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`,
       changedManifestPaths,
-      `stage${stage}`,
+      waiver.waiverScope,
+      waiver.waiverScopes,
     );
   };
 

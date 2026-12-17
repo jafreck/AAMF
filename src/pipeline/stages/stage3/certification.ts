@@ -9,7 +9,7 @@ import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../../../spec/index.js';
 import {
-  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, createCommandGate, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
+  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, createCommandGate, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { type WorktreeLease } from '../../../workspace/index.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
@@ -21,7 +21,6 @@ import {
   applyOffline,
   readFilesFromWorktree,
   readManifestFiles,
-  recordGateResultsToLedger,
 } from './shared.js';
 
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;

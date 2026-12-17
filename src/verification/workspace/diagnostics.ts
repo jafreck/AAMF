@@ -2,6 +2,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { posix } from 'node:path';
 import type { CompilationUnitSpec, GateResult } from '../../spec/contracts.js';
 import { computeFindingId, normalizeDiagnosticMessage } from '../diagnostic-pack.js';
+import type { DiagnosticPack } from '../diagnostic-pack.js';
 import { matchPathToCompilationUnit, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths } from '../../workspace/paths.js';
 
 const MAX_LINE_LEN = 260;
@@ -280,6 +281,13 @@ function parseGroupedOverflowLine(
 export function boundLine(text: string): string {
   const clean = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
   return clean.length > MAX_LINE_LEN ? `${clean.slice(0, MAX_LINE_LEN)}...` : clean;
+}
+
+export function formatDiagnosticExcerpt(pack: DiagnosticPack, maxChars = 600): string {
+  const raw = pack.commandOutput?.trim();
+  if (!raw) return '';
+  if (raw.length <= maxChars) return raw;
+  return `${raw.slice(0, maxChars).trimEnd()}...`;
 }
 
 /**

@@ -6,7 +6,11 @@ import { Logger } from '../../src/logging/logger.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
+import { boundLine } from '../../src/pipeline/index.js';
+import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
 import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace/gates.js';
+import { formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../src/verification/workspace/index.js';
+import { GateRunner } from '../../src/verification/gate-runner.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
 import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence/projection.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
@@ -43,6 +47,50 @@ describe('shared workspace services', () => {
     expect(convergenceGatePredicate(5)).toContain("id LIKE 'stage5:%'");
     expect(convergenceSpanKinds(4)).toContain('stage4-wave');
     expect(convergenceSpanKinds(5)).toContain('stage5-audit-shard');
+  });
+
+  it('preserves the legacy Stage 4 waiver for Stage 5 without making it a generic default', async () => {
+    const spec = parseMigrationSpec({
+      projectName: 'waiver-alias', source: { path: '/source', language: 'c' },
+      target: { outputPath: '/target', language: 'rust', commands: { test: 'mock-test' } },
+    });
+    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false }) } };
+    const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
+    const stage5 = convergenceWaiverOptions(5);
+    expect(stage5).toEqual({ waiverScope: 'stage5', waiverScopes: ['stage4'] });
+    expect(convergenceWaiverOptions(4)).toEqual({ waiverScope: 'stage4' });
+    const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'verified', undefined, stage5);
+    expect(steps.find((step) => step.gateKind === 'test')).toMatchObject({ waiverScope: 'stage5', waiverScopes: ['stage4'] });
+    for (const scope of ['stage4', 'zero-tests:stage4', 'stage5', 'zero-tests:stage5', 'zero-tests:verified-test', '*']) {
+      const runner = new GateRunner({ waivers: [{ id: 'w', scope, reason: 'known empty suite' }] });
+      expect((await runner.runAll('tree', steps)).passed, scope).toBe(true);
+    }
+    const unrelated = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:unrelated', reason: 'not applicable' }] });
+    expect((await unrelated.runAll('tree', steps)).passed).toBe(false);
+    const stage4 = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'oracle', undefined, convergenceWaiverOptions(4));
+    const stage5Only = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:stage5', reason: 'only Stage 5' }] });
+    expect((await stage5Only.runAll('tree', stage4)).passed).toBe(false);
+    const neutral = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'neutral');
+    const legacy = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:stage4', reason: 'legacy Stage 5 alias' }] });
+    expect((await legacy.runAll('tree', neutral)).passed).toBe(false);
+  });
+
+  it('shares diagnostic excerpts and scoped gate ledger writes without stage dependencies', () => {
+    expect(boundLine('a\n b')).toBe('a b');
+    const pack = { failedGates: [], findings: [], totalRawFindings: 0, deduplicatedCount: 0, truncatedFindings: 0, diffExcerpts: [], summary: 'failure' };
+    expect(formatDiagnosticExcerpt(pack)).toBe('');
+    expect(formatDiagnosticExcerpt({ ...pack, commandOutput: ' output ' })).toBe('output');
+    expect(formatDiagnosticExcerpt({ ...pack, commandOutput: 'abc def' }, 4)).toBe('abc...');
+    const recordGateResult = vi.fn();
+    const result = { gateName: 'test', tier: 2 as const, treeOid: 'tree', passed: false, durationMs: 3, findings: [], deferred: true, deferralReason: 'later', evidence: { gateKind: 'test' } };
+    recordGateResultsToLedger({ ledger: { recordGateResult }, sessionId: 'session' }, 1, 'unit', 'u', [result]);
+    recordGateResultsToLedger({ ledger: { recordGateResult } }, 2, 'stage', 'verified', [result], { idPrefix: 'stage5' });
+    expect(recordGateResult).toHaveBeenNthCalledWith(1, 1, {
+      id: expect.stringMatching(/^unit:u:test:[0-9a-f]{8}$/), scopeKind: 'unit', scopeId: 'u', gateName: 'test', treeOid: 'tree', passed: false, durationMs: 3, findings: [], deferred: true, deferralReason: 'later', evidence: { gateKind: 'test' }, sessionId: 'session',
+    });
+    expect(recordGateResult).toHaveBeenNthCalledWith(2, 2, expect.objectContaining({
+      id: expect.stringMatching(/^stage5:verified:test:[0-9a-f]{8}$/), scopeKind: 'stage', scopeId: 'verified', sessionId: undefined,
+    }));
   });
 
   it('binds explicit upstream stage inputs and scopes verification commands by task, unit and workspace', () => {
@@ -151,6 +199,41 @@ describe('shared workspace services', () => {
       expect(cargo).not.toContain('not-applied');
       expect(JSON.parse(await readFile(js, 'utf8'))).toEqual({ name: 'u', scripts: { build: 'keep', test: 'run' } });
       expect(warnings.mock.calls.flat()).toEqual(expect.arrayContaining([expect.stringContaining('unsupported manifest entry "dependencies"')]));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not overwrite malformed manifest groups or create empty groups when another change succeeds', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-preserve-'));
+    try {
+      const js = join(dir, 'package.json');
+      const pack = resolveTargetLanguagePack('javascript');
+      const logger = new Logger({ logDir: dir, level: 'warn', console: false });
+      const warnings = vi.spyOn(logger, 'warn');
+      const authored = { added: [], modified: [], deleted: [] };
+      await writeFile(js, '{"name":"u","scripts":"keep","engines":{"node":">=20"}}');
+      await applyDeclarativeWiring(dir, {
+        manifestDeps: { first: '1' }, manifestEntries: { scripts: { bad: 42 }, engines: { node: 'replace' } },
+      }, authored, pack, undefined, logger);
+      expect(JSON.parse(await readFile(js, 'utf8'))).toEqual({
+        name: 'u', scripts: 'keep', engines: { node: '>=20' }, dependencies: { first: '1' },
+      });
+      expect(warnings).toHaveBeenCalledWith(expect.stringContaining('skipping non-object manifest entry "scripts"'));
+
+      await writeFile(js, '{"name":"u","scripts":{"build":"keep"},"engines":[]}');
+      await applyDeclarativeWiring(dir, {
+        manifestDeps: { second: '2' }, manifestEntries: { scripts: { test: 'run' }, engines: { node: '>=20' } },
+      }, authored, pack, undefined, logger);
+      expect(JSON.parse(await readFile(js, 'utf8'))).toEqual({
+        name: 'u', scripts: { build: 'keep', test: 'run' }, engines: [], dependencies: { second: '2' },
+      });
+
+      await writeFile(js, '{"name":"u"}');
+      await applyDeclarativeWiring(dir, {
+        manifestDeps: { third: '3' }, manifestEntries: { scripts: { bad: 42 }, engines: {} },
+      }, authored, pack, undefined, logger);
+      expect(JSON.parse(await readFile(js, 'utf8'))).toEqual({ name: 'u', dependencies: { third: '3' } });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
