@@ -19,10 +19,10 @@ import {
   recordGateResultsToLedger,
   stubAndFfiPolicyGate,
   symbolCoverageGate,
-  withVerificationTree,
   type BoundGateStep,
 } from '../../../verification/index.js';
-import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
+import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
+import { prepareVerificationTree } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type TreeDiffEntry, type TreeEntry } from '../../../workspace/index.js';
 import { authoredDeltaFromDiffs, overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortObservability, requireWorkspaceRestore } from '../../../util/error-policy.js';
@@ -158,6 +158,25 @@ export type TaskDeterministicGateOutcome =
       readonly skipTempWiringRestore: boolean;
     };
 
+async function runBaselineProbe(input: {
+  readonly ctx: RunTaskOnBranchInput['ctx'];
+  readonly generation: number;
+  readonly recordedScope: ReturnType<typeof taskVerificationScope>;
+  readonly worktreePath: string;
+  readonly treeOid: string;
+  readonly verificationTreeOid: string;
+  readonly step: BoundGateStep;
+}): Promise<GateResult> {
+  const { ctx, generation, recordedScope, worktreePath, treeOid, verificationTreeOid, step } = input;
+  const runner = new GateRunner({
+    waivers: ctx.spec.policy.waivers,
+    assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, verificationTreeOid),
+  });
+  const summary = await runRecordedGateExecution(ctx, generation, { ...recordedScope, treeOid, verificationTreeOid },
+    () => runner.runAll(treeOid, [withCandidateVerificationTree(step, verificationTreeOid)]));
+  return summary.results[0]!;
+}
+
 export async function runTaskDeterministicGates(params: {
   readonly input: RunTaskOnBranchInput;
   readonly sourceCtx: TaskSourceContext;
@@ -185,6 +204,7 @@ export async function runTaskDeterministicGates(params: {
     applyCandidateTempWiring,
   } = params;
   const { ctx, unit, task, worktreePath, env, cacheDir, allowedWritePaths } = input;
+  const checkout = { path: worktreePath, env, cacheDir };
   const { candidate, candidateTreeOid, authoredDelta, changedFiles, manifests, unifiedDiff, unitPkg } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = getMigrationPolicy(ctx);
@@ -233,7 +253,10 @@ export async function runTaskDeterministicGates(params: {
   const taskLint = scopedTaskLint(`task-lint:${task.id}`, task.id === `integrate:${unit.id}` && policy.strictDeadCodeLint);
   if (taskLint) steps.push(taskLint);
 
-  const runner = new GateRunner({ waivers: policy.waivers });
+  const runner = new GateRunner({
+    waivers: policy.waivers,
+    assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, verificationTreeOid),
+  });
   const recordedScope = {
     ...taskVerificationScope(ctx, unit.id, task.id), treeOid: candidateTreeOid, verificationTreeOid,
   };
@@ -287,14 +310,18 @@ export async function runTaskDeterministicGates(params: {
       ctx, worktreePath, unitTargetPath: unit.targetPath, treeOid: state.checkpointTreeOid,
       wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
     }))).treeOid;
-    const lintProbe = await probeUnitBaseline(ctx, lintKey, () => runRecordedGate(ctx, generation,
-      { ...recordedScope, treeOid: state.checkpointTreeOid, verificationTreeOid: baselineWired }, async () => withVerificationTree(
-        await scopedTaskLint(`base-lint-probe:${task.id}`, false, asTreeOid(state.checkpointTreeOid))!.run(), baselineWired,
-      )));
+    const lintProbe = await probeUnitBaseline(ctx, lintKey, async () => runBaselineProbe({
+      ctx, generation, recordedScope, treeOid: state.checkpointTreeOid,
+      verificationTreeOid: await prepareVerificationTree(ctx, checkout, baselineWired), worktreePath,
+      step: scopedTaskLint(`base-lint-probe:${task.id}`, false, asTreeOid(state.checkpointTreeOid))!,
+    }));
     await candidate.restore();
     if (tempLeafWiringApplied) {
       verificationTreeOid = (await candidate.snapshotVerificationView(applyCandidateTempWiring)).treeOid;
+    } else {
+      verificationTreeOid = candidateTreeOid;
     }
+    verificationTreeOid = await prepareVerificationTree(ctx, checkout, verificationTreeOid);
     const lintPaths = diagnosticPaths(remainingFailedResults[0]!);
     const baselineLintPaths = diagnosticPaths(lintProbe);
     if (
@@ -355,9 +382,11 @@ export async function runTaskDeterministicGates(params: {
       ctx, worktreePath, unitTargetPath: unit.targetPath, treeOid: state.checkpointTreeOid,
       wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
     }))).treeOid;
-    const probeResult = await probeUnitBaseline(ctx, key, () => runRecordedGate(ctx, generation,
-      { ...recordedScope, treeOid: state.checkpointTreeOid, verificationTreeOid: baselineWired },
-      async () => withVerificationTree(await probeGate.run(), baselineWired)));
+    const probeResult = await probeUnitBaseline(ctx, key, async () => runBaselineProbe({
+      ctx, generation, recordedScope, treeOid: state.checkpointTreeOid,
+      verificationTreeOid: await prepareVerificationTree(ctx, checkout, baselineWired), worktreePath,
+      step: probeGate,
+    }));
     const probePaths = diagnosticPaths(probeResult);
     if (
       !probeResult.passed
@@ -434,5 +463,5 @@ export async function runTaskDeterministicGates(params: {
   };
   return { kind: 'failed', skipTempWiringRestore: false };
 }
-import { runRecordedGate, runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
+import { runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
 import { writeAttemptOutput } from './task-context.js';

@@ -2,10 +2,11 @@ import type { LanguagePackMetadata } from '../types.js';
 import { goApiSyntax, jsApiSyntax, pythonApiSyntax } from '../api-syntax.js';
 import { goTestOutput, jestOutput, pytestOutput, vitestOutput } from '../test-reporters.js';
 import { goManifest, packageJsonManifest, pythonManifest } from '../manifest-formats.js';
+import { nodeTestOutput } from '../node-test-reporter.js';
 
 const jsSyntax = {
   apiSyntax: jsApiSyntax,
-  testOutputs: [vitestOutput, jestOutput],
+  testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
   defaultSourceExcludes: ['node_modules'],
   riskSyntax: { concurrencyUnsafeOrPlatform: /\bprocess\.dlopen\b/ },

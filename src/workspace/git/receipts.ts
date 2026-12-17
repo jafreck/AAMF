@@ -9,12 +9,14 @@ import { createHash } from 'node:crypto';
 import type { RunId } from '../../spec/ids.js';
 import {
   PromotionReceiptSchema,
+  UnitCertificateSchema,
   UnitWipStateSchema,
   type AuthoredDelta,
   type GateResult,
   type PromotionKind,
   type PromotionReceipt,
   type ReceiptUnitMetadata,
+  type UnitCertificate,
   type UnitWipState,
 } from '../../spec/contracts.js';
 
@@ -23,6 +25,27 @@ export const RECEIPT_END = '---AAMF-RECEIPT-END---';
 export const UNIT_WIP_BEGIN = '---AAMF-UNIT-WIP-BEGIN---';
 export const UNIT_WIP_END = '---AAMF-UNIT-WIP-END---';
 export const ZERO_OID_SHA1 = '0'.repeat(40);
+
+export function unitCertificateFromPublication(receipt: PromotionReceipt, commitOid: string): UnitCertificate | undefined {
+  const unit = receipt.unitMeta;
+  if (receipt.kind !== 'unit-publish' || !receipt.unitId || !unit) return undefined;
+  return UnitCertificateSchema.parse({
+    unitId: receipt.unitId,
+    generation: receipt.generation,
+    planHash: unit.certificatePlanHash ?? receipt.planHash,
+    commitOid,
+    treeOid: receipt.resultTreeOid,
+    status: unit.status,
+    unitVersion: unit.unitVersion,
+    dependencyVersions: unit.dependencyVersions,
+    ...(unit.profileFingerprint !== undefined ? { profileFingerprint: unit.profileFingerprint } : {}),
+    ...(unit.openAuditDebt?.length ? { openAuditDebt: unit.openAuditDebt } : {}),
+    evidenceClass: unit.evidenceClass,
+    prerequisiteContracts: unit.prerequisiteContracts,
+    checks: receipt.gateEvidence,
+    certifiedAt: receipt.timestamp,
+  });
+}
 
 export class CasConflictError extends Error {
   readonly ref: string;

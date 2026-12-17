@@ -151,7 +151,10 @@ export function projectRounds(dataset: ReturnType<typeof readConvergence>, stage
     const roundInvocations = dataset.invocations.filter(inv => inv.spanId !== undefined && roundBySpan.get(inv.spanId) === round.spanId);
     const verifications = dataset.verifications.filter(v => v.roundSpanId === round.spanId);
     const verificationIds = new Set(verifications.map(v => v.id));
-    const verification = verifications.at(-1);
+    const primarySpans = new Set(roundSpans.filter(span =>
+      span.parentSpanId === round.spanId && span.kind === `stage${stage}-verify`,
+    ).map(span => span.spanId));
+    const verification = verifications.findLast(v => v.spanId !== undefined && primarySpans.has(v.spanId));
     const gates = dataset.gateDetails.filter(({ gate }) => gate.roundSpanId === round.spanId);
     const metrics = dataset.gateMetrics.get(round.spanId);
     const resolvers = roundInvocations.filter(inv => inv.role === 'resolver');

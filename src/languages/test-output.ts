@@ -20,7 +20,8 @@ export function parseTestOutput(
 ): ParsedTestOutput {
   const cleanStdout = stripVTControlCharacters(stdout);
   const combined = `${cleanStdout}\n${stripVTControlCharacters(stderr)}`;
-  const reporters = new Set([...(pack?.testOutputs ?? []), ...builtInReporters]);
+  const reporters = [...new Set([...(pack?.testOutputs ?? []), ...builtInReporters])]
+    .sort((a, b) => Number(b.detectFirst ?? false) - Number(a.detectFirst ?? false));
   for (const useFallback of [false, true]) {
     for (const reporter of reporters) {
       if (runner !== 'auto' && reporter.id !== runner) continue;

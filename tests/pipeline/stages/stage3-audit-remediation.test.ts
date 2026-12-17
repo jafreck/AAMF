@@ -14,6 +14,127 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservation', () => {
+  it.each(['prepare-lockfile', 'refresh-shared-lockfile', 'scaffold-source-drift', 'unit-source-drift'] as const)('binds Stage 2 and Stage 3 to the verified tree (%s)', async (mode) => {
+    const root = await makeTempDir(mode);
+    const sourceDir = join(root, 'source');
+    const stateDir = join(root, 'state');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 7; }\n');
+    const targetRoot = join(root, 'target');
+    const runId = `run-${mode}`;
+    const spec = parseMigrationSpec({
+      projectName: 'unit-verification-tree-drift',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetRoot, language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test',
+          unitBuild: mode === 'refresh-shared-lockfile' ? 'cargo build -p {unit}' : 'mock-unit-build', unitTest: 'mock-unit-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      agents: { runtime: 'replay' },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const file = 'crates/core/src/core.rs';
+    const original = 'pub fn core_fn() -> i32 { 0 }\n';
+    const changed = 'pub fn core_fn() -> i32 { 7 }\n';
+    let buildsOnAuthoredFile = 0;
+    let testsOnMutatedFile = 0;
+    const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId,
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn', lines: 1 }]),
+      sandbox: createMockSandbox(async (req) => {
+        const base = { status: 'completed', summary: 'fixture', outputFiles: [] };
+        if (req.role === 'architect') return {
+          ...base, units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+          patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+        };
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, file, original);
+          const implementedFiles = [file];
+          if (mode === 'refresh-shared-lockfile') {
+            const manifest = 'crates/core/Cargo.toml';
+            const before = await readFile(join(req.cwd, manifest), 'utf8');
+            await writeTargetFile(req.cwd, manifest, before.replace('version = "0.1.0"', 'version = "0.2.0"'));
+            implementedFiles.push(manifest);
+          }
+          return { ...base, taskId: req.taskId, implementedFiles, testFiles: [], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') return {
+          ...passingTaskAudit, coverage: { checkedFiles: [file], checkedSymbols: ['core_fn'] },
+        };
+        throw new Error(`Unexpected role ${req.role}`);
+      }, async (req) => {
+        const lock = join(req.cwd, 'Cargo.lock');
+        if (mode === 'refresh-shared-lockfile') {
+          if (req.command === 'mock-build' || req.command.startsWith('cargo build ') || req.args?.[0] === 'update') {
+            const manifest = await readFile(join(req.cwd, 'crates/core/Cargo.toml'), 'utf8');
+            const version = manifest.includes('version = "0.2.0"') ? '0.2.0' : '0.1.0';
+            await writeFile(lock, `version = 4\n\n[[package]]\nname = "core"\nversion = "${version}"\n`);
+          }
+          return undefined;
+        }
+        if (mode === 'prepare-lockfile' && (req.command === 'mock-build' || req.command === 'mock-unit-build')) {
+          // Cargo creates a missing lockfile but leaves a current one unchanged.
+          const exists = await readFile(lock, 'utf8').then(() => true, () => false);
+          if (!exists) await writeFile(lock, 'version = 4\n');
+        }
+        if (mode === 'scaffold-source-drift' && req.command === 'mock-build') {
+          await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn changed() {}\n');
+        }
+        if (!req.command.includes('mock-unit-')) return undefined;
+        const content = await readFile(join(req.cwd, file), 'utf8');
+        if (mode === 'unit-source-drift' && req.command.includes('mock-unit-build')
+          && content === original && ++buildsOnAuthoredFile === 2) {
+          await writeTargetFile(req.cwd, file, changed);
+        }
+        if (req.command.includes('mock-unit-test') && content === changed) {
+          testsOnMutatedFile++;
+          await writeTargetFile(req.cwd, file, original);
+        }
+        return undefined;
+      }),
+    });
+    const run = runtime.run({ until: 'unit:core' });
+    if (mode === 'prepare-lockfile' || mode === 'refresh-shared-lockfile') {
+      await expect(run).resolves.toMatchObject({ status: 'stopped' });
+    } else {
+      await expect(run).rejects.toThrow(mode === 'scaffold-source-drift'
+        ? /Scaffold build changed the candidate tree: crates\/core\/src\/lib\.rs/
+        : /after gate 'unit-build:core'.*crates\/core\/src\/core\.rs/);
+    }
+    expect(testsOnMutatedFile).toBe(0);
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      if (mode === 'prepare-lockfile') {
+        const treeOid = ledger.getSafePoint('skeleton')?.treeOid;
+        const gates = ledger.listGateResults({ scopeId: 'stage2' });
+        expect(gates).toMatchObject([
+          { passed: false, findings: [{ category: 'scaffold-lockfiles-prepared' }] },
+          { passed: true, treeOid },
+        ]);
+        expect(gates[0]?.treeOid).not.toBe(treeOid);
+        expect(ledger.getUnit('core')?.cert).toBeDefined();
+      } else if (mode === 'refresh-shared-lockfile') {
+        const repo = fakeWs.createGitRepo({ targetRoot, stateDir, runId });
+        const cut = ledger.getSafePoint('cut-1')!;
+        const lock = (await repo.readTreeEntries(cut.treeOid)).get('Cargo.lock')!;
+        expect(await repo.readBlob(lock.oid)).toContain('version = "0.2.0"');
+        const taskBuild = ledger.listGateResults({ stage: 3 }).find(gate => gate.gateName.startsWith('task-build:'));
+        expect(taskBuild?.evidence?.['verificationTreeOid']).toEqual(expect.any(String));
+        expect(taskBuild?.evidence?.['verificationTreeOid']).not.toBe(taskBuild?.treeOid);
+        expect(ledger.getUnit('core')?.cert?.checks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ gateName: 'unit-build:core', passed: true, treeOid: cut.treeOid }),
+        ]));
+      } else {
+        expect(ledger.getUnit('core')?.cert).toBeUndefined();
+        if (mode === 'scaffold-source-drift') expect(ledger.getSafePoint('skeleton')).toBeUndefined();
+      }
+    } finally {
+      ledger.close();
+    }
+  });
+
   it.concurrent('chunks Unit-Gate audit resolution into <= 8-finding batches, records failed recheckDet to RunLedger, and repairs deterministic errors without discarding semantic fixes', async () => {
     const root = await makeTempDir('unit-gate-chunk-and-repair');
     const sourceDir = join(root, 'source');

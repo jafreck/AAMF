@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   TASK_STATE_ORDER,
   TASK_STATE_STYLES,
@@ -34,7 +34,7 @@ import {
   computeDisplayedOutput,
   inspectEntity,
 } from '../../visualizer/src/inspector.js';
-import { applyIncomingPayload } from '../../visualizer/src/live.js';
+import { applyIncomingPayload, connectLiveUpdates, stopFallbackPolling } from '../../visualizer/src/live.js';
 import {
   buildOfflineUnitScopedLayout,
   createInitialState,
@@ -95,6 +95,36 @@ async function makeConfig(
 }
 
 describe('visualizer/src typed browser client', () => {
+  it('retries failed and stale snapshot responses until the advertised revision is applied', async () => {
+    const snapshot = makeSnapshot({ revision: 5 });
+    const config = await makeConfig(snapshot, { liveEndpoint: '/api/events', pollEndpoint: '/api/snapshot' });
+    const state = createInitialState(config);
+    const stream = new EventTarget();
+    const readSnapshot = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(config))
+      .mockResolvedValueOnce(Response.json({ ...config, snapshot: { ...snapshot, revision: 6 } }));
+    vi.useFakeTimers();
+    vi.stubGlobal('EventSource', function () { return stream; });
+    vi.stubGlobal('fetch', readSnapshot);
+    vi.stubGlobal('document', { getElementById: () => null, querySelectorAll: () => [] });
+    try {
+      connectLiveUpdates(state);
+      stream.dispatchEvent(new MessageEvent('revision', {
+        data: JSON.stringify({ state: 'ready', runId: snapshot.runId, revision: 6 }),
+      }));
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(state.current.snapshot.revision).toBe(5);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(state.current.snapshot.revision).toBe(6);
+      expect(readSnapshot).toHaveBeenCalledTimes(3);
+    } finally {
+      stopFallbackPolling(state);
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it('discards older and out-of-order details and requests a snapshot for a newer revision', async () => {
     const snapshot = makeSnapshot({ revision: 5 });
     const state = createInitialState(await makeConfig(snapshot, { liveEndpoint: '/api/events' }));

@@ -19,6 +19,7 @@ import {
   LedgerDivergenceError,
   extractUnitWipFromMessage,
   formatUnitWipCommitMessage,
+  unitCertificateFromPublication,
   type FaultInjector,
   type PromoteRequest,
   type PromoteResult,
@@ -240,24 +241,9 @@ export async function finishPromotionCutsOp(host: GitReconcileHost, ledger: RunL
     }
     if (intent.state !== 'committed' || !intent.commitOid) continue;
     const certs = new Map(cut.unitCerts.map((cert) => [cert.unitId, cert]));
-    if (intent.receipt.unitId && intent.receipt.unitMeta) {
-      const unit = intent.receipt.unitMeta;
-      certs.set(intent.receipt.unitId, {
-        unitId: intent.receipt.unitId,
-        generation: intent.generation,
-        planHash: intent.receipt.planHash,
-        commitOid: intent.commitOid,
-        treeOid: intent.resultTree,
-        status: unit.status,
-        unitVersion: unit.unitVersion,
-        dependencyVersions: unit.dependencyVersions,
-        evidenceClass: unit.evidenceClass,
-        ...(unit.profileFingerprint !== undefined ? { profileFingerprint: unit.profileFingerprint } : {}),
-        ...(unit.openAuditDebt !== undefined ? { openAuditDebt: unit.openAuditDebt } : {}),
-        prerequisiteContracts: unit.prerequisiteContracts,
-        checks: [...intent.receipt.gateEvidence],
-        certifiedAt: intent.receipt.timestamp,
-      });
+    const publishedCert = unitCertificateFromPublication(intent.receipt, intent.commitOid);
+    if (publishedCert) {
+      certs.set(publishedCert.unitId, publishedCert);
     } else if (intent.receipt.unitId) {
       const unit = ledger.getUnit(intent.receipt.unitId);
       if (unit?.cert?.commitOid === intent.commitOid) certs.set(unit.unitId, unit.cert);

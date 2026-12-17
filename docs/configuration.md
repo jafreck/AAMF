@@ -130,7 +130,9 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 Use `sourceExtension` for generated target paths and `sourceExtensions` for additional recognized suffixes. Use `unitRootBarrels` for protected paths relative to a unit, and `moduleEntryNames` for entry basenames that can occur in nested modules. `promptHints.spineVisibility` and `promptHints.testRaceRepair` supply wide-unit guidance when the toolchain needs it. Stub and FFI regexes in `policyPatterns` are validated when the config is loaded. JSON overrides configure declarative conventions; new manifest or test-output parsers are implemented in a code-backed [Language Pack](architecture.md#shared-services).
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
-JavaScript targets scaffold ESM packages with `src/index.js`, Node syntax-check build and lint scripts, and `node --test`. TypeScript targets retain their compiler manifests.
+JavaScript targets scaffold ESM packages with `src/index.js`, Node syntax-check build and lint scripts, and `node --test` with a generated `aamf-node-test-reporter.mjs`. The reporter keeps TAP diagnostics and counts executed test cases, not files that only loaded successfully. Plain Node TAP or spec totals do not supply passing evidence; use the generated reporter for native Node scripts or an explicit waiver. TypeScript targets retain their compiler manifests.
+
+Direct Cargo verification prepares the root workspace lockfile offline. If you wrap Cargo or verify a different manifest, supply an up-to-date lockfile before verification. Workspaces that already reused older Stage 3 receipts are not automatically recertified by updating AAMF.
 
 Claude Code forwards configured reasoning effort exactly through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override.
 

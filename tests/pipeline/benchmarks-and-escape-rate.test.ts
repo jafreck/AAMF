@@ -9,19 +9,15 @@
  *      dependents) with BOTH high-risk and low-risk tasks and seeded defects.
  *
  * Measures & asserts:
- *   - Billed cost (USD) and cost savings of `risk-gated` vs `every-task`,
+ *   - Billed cost (USD),
  *   - Prefix cache hit rate (`cachedTokens / inputTokens`) AND exact
  *     `layer1Sha256` & `layer2Sha256` reuse across tasks within each unit,
  *   - Wall time to first verified unit (`cut-1`),
  *   - Merge-queue wait, rebase retries, discarded candidates,
  *   - Effective parallel width report (`parallel-width.json`),
- *   - Escape-rate comparison (`auditMode: 'risk-gated'` with reproducible
- *     deterministic hash sampling + Unit Gate vs `auditMode: 'every-task'`):
- *       * high-risk defects caught immediately at Task Gate in BOTH modes,
- *       * non-sampled low-risk tasks defer to Unit Gate with recorded deferral
- *         reasons & reproducible `computeDeterministicSampleValue` sampling,
- *       * deferred low-risk defects caught at Unit Gate and fixed by `resolver`,
- *       * ZERO escaped defects in final certified Git trees in BOTH modes.
+ *   - Escape-rate comparison: both audit modes catch high- and low-risk
+ *     production defects immediately when test output lacks source provenance.
+ *     No seeded defects escape into the certified Git trees.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -52,7 +48,6 @@ import {
   type SandboxExecResult,
   type SandboxExecutor,
 } from '../../src/spec/index.js';
-import { computeDeterministicSampleValue } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
@@ -455,7 +450,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(report.execution.effectiveParallelWidth).toBeGreaterThanOrEqual(1);
   });
 
-  it('benchmarks multi-unit cyclic zstd-shaped graph and compares risk-gated (deterministic sampling + Unit Gate) vs every-task escape rates', async () => {
+  it('benchmarks multi-unit cyclic migrations and requires immediate audits without source-bound test evidence', async () => {
     interface ZstdRunMetrics {
       readonly mode: AuditMode;
       readonly planHash: string;
@@ -868,7 +863,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
 
     // Run all three independent scenarios concurrently on the identical cyclic zstd-shaped codebase:
     //  - `every-task` baseline
-    //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.0 so low-risk defers to Unit Gate)
+    //  - `risk-gated` without optional sampling
     //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.5)
     const [everyTask, riskGated, sampledRun] = await Promise.all([
       runZstdScenario('every-task', 0),
@@ -884,23 +879,12 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(everyTask.highRiskCaughtAtTaskGate).toBe(true);
     expect(riskGated.highRiskCaughtAtTaskGate).toBe(true);
 
-    // 3. Low-risk defect caught at Task Gate in every-task, deferred & caught at Unit Gate in risk-gated!
-    expect(everyTask.lowRiskCaughtAtTaskGate).toBe(true);
-    expect(riskGated.lowRiskCaughtAtTaskGate).toBe(false);
-    expect(riskGated.lowRiskCaughtAtUnitGate).toBe(true);
-    expect(riskGated.resolverInvocations).toBe(1);
-
-    // 4. Risk-gated invokes fewer Task Gate audits, records explicit deferral reasons, and costs less!
-    expect(riskGated.taskAuditorInvocations).toBeLessThan(everyTask.taskAuditorInvocations);
-    expect(riskGated.deferredTaskGates.length).toBeGreaterThanOrEqual(4);
-    for (const dg of riskGated.deferredTaskGates) {
-      expect(dg.gateName).toMatch(/^task-audit:/);
-      expect(dg.deferralReason).toContain('auditMode=risk-gated');
-      expect(dg.deferralReason).toContain('sampleHash=');
+    // Matching names in the libtest output cannot discharge the production audit.
+    for (const run of [everyTask, riskGated, sampledRun]) {
+      expect(run.lowRiskCaughtAtTaskGate).toBe(true);
+      expect(run.escapedDefects).toEqual([]);
+      expect(run.deferredTaskGates).toHaveLength(0);
     }
-    expect(everyTask.deferredTaskGates).toHaveLength(0);
-    expect(riskGated.costUsd).toBeGreaterThan(0);
-    expect(riskGated.costUsd).toBeLessThan(everyTask.costUsd);
 
     // 5. Prefix cache reuse: within every multi-task unit (`compress`, `decompress`),
     //    ALL tasks share the EXACT same layer1Sha256 and layer2Sha256!
@@ -919,22 +903,5 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       expect(run.prefixReuseByUnit['decompress']!.uniqueL2).toBe(1);
     }
 
-    // 6. Reproducible deterministic hash sampling check:
-    //    verify `sampleRate = 0.5` deterministically selects the exact subset of tasks whose
-    //    `computeDeterministicSampleValue(planHash, taskId) < 0.5`!
-    expect(sampledRun.escapedDefects).toEqual([]);
-    const deferredIds = new Set(
-      sampledRun.deferredTaskGates.map((g) => g.gateName.replace(/^task-audit:/, '')),
-    );
-    for (const taskId of sampledRun.taskIdsByUnit['decompress']!) {
-      const h = computeDeterministicSampleValue(sampledRun.planHash, taskId);
-      const secondH = computeDeterministicSampleValue(sampledRun.planHash, taskId);
-      expect(h).toBe(secondH); // strictly reproducible hash
-      if (h >= 0.5) {
-        expect(deferredIds.has(taskId)).toBe(true);
-      } else {
-        expect(deferredIds.has(taskId)).toBe(false);
-      }
-    }
   });
 });

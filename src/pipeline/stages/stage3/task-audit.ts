@@ -198,7 +198,6 @@ export async function evaluateAndRunTaskAudit(params: {
   readonly prepared: PreparedTaskCandidate;
   readonly allResults: GateResult[];
   readonly verificationTreeOid: string;
-  readonly launchedTestFiles: readonly string[];
   readonly attempt: number;
   readonly generation: number;
   readonly formatAuditResult: AuditGateResultFormatter;
@@ -210,7 +209,6 @@ export async function evaluateAndRunTaskAudit(params: {
     prepared,
     allResults,
     verificationTreeOid,
-    launchedTestFiles,
     attempt,
     generation,
     formatAuditResult,
@@ -221,13 +219,6 @@ export async function evaluateAndRunTaskAudit(params: {
   const policyEngine = getMigrationPolicy(ctx);
   const recordedScope = taskVerificationScope(ctx, unit.id, task.id);
 
-  const testResult = allResults.find((r) => r.gateName === `task-test:${task.id}`);
-  const names = testResult?.evidence?.['passedTestNames'];
-  const independentlyTested = testResult?.passed && !testResult.deferred && Array.isArray(names)
-    && ctx.languagePack.hasPassingAuthoredTest?.(
-      unifiedDiff, launchedTestFiles, unit.targetPath,
-      names.filter((name): name is string => typeof name === 'string'),
-    );
   const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests, ctx.languagePack);
   const risk = evaluateTaskRisk({
     planHash: plan.planHash,
@@ -237,7 +228,6 @@ export async function evaluateAndRunTaskAudit(params: {
     sampleRate: ctx.spec.verification.sampleRate,
     authoredDelta,
     unifiedDiff,
-    independentTestsPassed: independentlyTested ? 1 : 0,
     languagePack: ctx.languagePack,
     publicBoundaryPaths,
     preferLiveDiffForConcurrency: true,

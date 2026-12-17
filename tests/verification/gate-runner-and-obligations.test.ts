@@ -154,6 +154,7 @@ describe('parseTestCounts & createCommandGate', () => {
 
     const goNoTests = parseTestCounts('?   example.com/pkg   [no test files]\n', '');
     expect(goNoTests.testsDiscovered).toBe(0);
+    expect(parseTestCounts('ok  \texample.com/pkg\t0.001s\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
 
     const dotnet = parseTestCounts('Passed!  - Failed:     0, Passed:    18, Skipped:     1, Total:    19', '');
     expect(dotnet).toEqual({
@@ -174,6 +175,35 @@ describe('parseTestCounts & createCommandGate', () => {
     });
 
     expect(parseTestCounts('no test output here', '').runner).toBe('unknown');
+  });
+
+  it.each([true, false])('does not count skipped TAP tests as Go passes (complete summary: %s)', async complete => {
+    const stdout = [
+      'TAP version 13', '# Subtest: not executed', 'ok 1 - not executed # SKIP', '1..1',
+      ...(complete ? ['# tests 1', '# suites 0', '# pass 0', '# fail 0', '# cancelled 0', '# skipped 1', '# todo 0'] : []),
+    ].join('\n');
+    const { sandbox } = makeMockSandbox(() => ({ exitCode: 0, stdout }));
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'node --test', cwd: '/w', sandbox });
+    const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID }, { gateKind: 'test' })]);
+    expect(summary).toMatchObject({
+      passed: false,
+      results: [{ evidence: { testRunner: 'node', testsPassed: 0 } }],
+    });
+  });
+
+  it('uses the instrumented Node report before other test summaries from the selected pack', async () => {
+    const { sandbox } = makeMockSandbox(() => ({
+      exitCode: 0,
+      stdout: 'TAP version 13\nAAMF_NODE_TESTS 4 3 0 0\nAAMF_NODE_TESTS 2 1 0 1\nTests: 8 passed, 8 total\n',
+    }));
+    const gate = createCommandGate({
+      name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
+      languagePack: resolveLanguageMetadata('javascript'),
+    });
+    const result = await gate.run({ treeOid: TREE_OID });
+    expect(result.evidence).toMatchObject({
+      testRunner: 'node', testsDiscovered: 2, testsPassed: 1, testsFailed: 0, testsSkipped: 1,
+    });
   });
 
   it('records failure findings when command exits non-zero or times out', async () => {
@@ -238,7 +268,7 @@ describe('parseTestCounts & createCommandGate', () => {
   it('does not credit loose package output over a secondary runner reporting zero passing tests', async () => {
     const { sandbox } = makeMockSandbox(() => ({
       exitCode: 0,
-      stdout: 'ok example.com/pkg 0.001s\nTests: 1 skipped, 1 total\n',
+      stdout: 'ok  \texample.com/pkg\t0.001s\nTests: 1 skipped, 1 total\n',
     }));
     const gate = createCommandGate({
       name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
@@ -246,7 +276,7 @@ describe('parseTestCounts & createCommandGate', () => {
     });
     const result = await gate.run({ treeOid: TREE_OID });
     expect(result.evidence).toMatchObject({ testRunner: 'jest', testsDiscovered: 1, testsPassed: 0, testsSkipped: 1 });
-    expect(parseTestCounts('ok example.com/pkg (cached)\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
+    expect(parseTestCounts('ok  \texample.com/pkg\t(cached)\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
     expect(parseTestCounts('ok setup complete\n', '')).toMatchObject({ runner: 'unknown', testsPassed: 0 });
   });
 

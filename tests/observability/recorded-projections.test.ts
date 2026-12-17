@@ -334,6 +334,13 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       ledger.startSpan({ sessionId: 'owner', generation, stage, kind, parentSpanId, meta });
     const stage4 = span(4, 'stage');
     const round = span(4, 'stage4-round', stage4, { round: 1, scopeLabel: 'oracle' });
+    const verify = span(4, 'stage4-verify', round);
+    const verification = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree', spanId: verify });
+    ledger.endVerification(0, verification, false, [{
+      id: 'gate-execution', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree',
+      spanId: verify, gateName: 'oracle', passed: false, findings: [],
+    }]);
+    ledger.endSpan(verify, { status: 'failed' });
     const wave = span(4, 'stage4-wave', round);
     const worker = span(4, 'stage4-wave-worker', wave, { clusterId: 'cluster', families: ['symbol'], targetUnits: ['u'], itemCount: 1 });
     const merge = span(4, 'stage4-wave-merge', wave);
@@ -345,13 +352,13 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     ledger.beginInvocation(result);
     ledger.recordInvocation(result);
     ledger.endSpan(worker, { status: 'ok' });
+    const repairCheck = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: 'candidate', spanId: merge });
+    ledger.endVerification(0, repairCheck, true, [{
+      id: 'candidate-build', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'candidate',
+      spanId: merge, gateName: 'build', passed: true, findings: [],
+    }]);
     ledger.endSpan(merge, { status: 'ok', meta: { promotedCount: 1, outcomes: [{ clusterId: 'cluster', status: 'merged' }] } });
     ledger.endSpan(wave, { status: 'ok' });
-    const verification = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree', spanId: round });
-    ledger.endVerification(0, verification, true, [{
-        id: 'gate-execution', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree',
-        spanId: round, gateName: 'oracle', passed: true, findings: [],
-    }]);
       ledger.recordGateDisposition(0, {
         id: 'gate', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree', spanId: round,
         sourceGateId: 'gate-execution', decisionKind: 'deferral',
@@ -380,12 +387,13 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     ledger.endSpan(batch, { status: 'ok' });
     const snapshot = (await projectRunState(dir))!;
     expect(snapshot.stage4?.rounds).toMatchObject([{
-      id: round, superseded: true, verificationIds: [verification],
-      gates: [{ id: 'gate-execution', deferred: false }, { id: 'gate', deferred: true }],
+      id: round, superseded: true, verificationIds: [verification, repairCheck], treeOid: 'tree', passed: false,
+      gates: [{ id: 'gate-execution', deferred: false }, { id: 'candidate-build', deferred: false }, { id: 'gate', deferred: true }],
       wave: { id: wave, workers: [{ invocationId: 'wave-dispatch', clusterId: 'cluster', status: 'merged' }] },
     }]);
     expect(snapshot.stage5?.rounds).toMatchObject([{ id: audit, workPackageBatches: [{ id: batch, workPackages: [{ workPackageId: 'wp', status: 'failed' }] }] }]);
     const stage4Html = renderStage4PanelContentHtml(snapshot.stage4!, 4);
+    expect(stage4Html).toContain('Verification failed');
     expect(stage4Html).toContain('Superseded (G0)');
     expect(stage4Html).toContain('data-open-output="wave-dispatch"');
     expect(stage4Html).toContain('&lt;not available&gt;');

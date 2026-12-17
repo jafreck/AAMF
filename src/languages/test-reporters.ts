@@ -105,11 +105,11 @@ export const goTestOutput: LanguageTestOutput = {
     let okPkgs = 0, failPkgs = 0, saw = false;
     for (const line of out.split(/\r?\n/)) {
       if (/^\?\s+\S+\s+\[no test files\]/.test(line)) saw = true;
-      else if (/^ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))(?=\s|$)/.test(line)) {
+      else if (/^ok[ \t]*\t\S+\t/.test(line)) {
         saw = true;
         if (!/\[no tests to run\]/.test(line)) okPkgs++;
       }
-      else if (/^FAIL\s+\S+/.test(line)) { saw = true; failPkgs++; }
+      else if (/^FAIL[ \t]*\t\S+/.test(line)) { saw = true; failPkgs++; }
     }
     return saw ? counts(okPkgs, failPkgs, 0) : undefined;
   },

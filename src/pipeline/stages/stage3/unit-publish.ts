@@ -13,6 +13,7 @@ import {
 } from '../../../workspace/index.js';
 import { bestEffortCleanup, bestEffortObservability } from '../../../util/error-policy.js';
 import { runUnitDeterministicGates } from './certification.js';
+import { prepareVerificationTree, verificationLockfileCommand } from '../../../verification/workspace/prepare.js';
 import {
   computeProfileFingerprint,
   readUnitDependencyVersions,
@@ -104,6 +105,16 @@ export async function publishCertifiedUnit(
             safeCuts.push(sp.name);
           },
         },
+        prepareComposedTree: verificationLockfileCommand(ctx) && (async ({ treeOid, worktreePath, env, cacheDir }) => {
+          const prepared = await prepareVerificationTree(ctx, { path: worktreePath, env, cacheDir }, treeOid);
+          if (prepared === treeOid) return;
+          const det = await runUnitDeterministicGates(ctx, unit, worktreePath, prepared, env, cacheDir, workspacePackageNames);
+          return {
+            passed: det.passed,
+            gateResults: det.results,
+            ...(det.passed ? { resolvedTreeOid: prepared } : { summary: buildDiagnosticPack(det.failedResults).summary }),
+          };
+        }),
         reverifyAfterRebase: async (rebaseCtx: UnitRebaseVerifyContext): Promise<UnitRebaseVerifyResult> => {
           ctx.logger.info(
             `Unit "${unit.id}" detected upstream API evolution (${rebaseCtx.staleUpstreamUnits.join(', ')}) while in flight; re-verifying on rebased tree`,
