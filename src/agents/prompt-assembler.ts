@@ -169,9 +169,15 @@ function compilePolicySection(spec: MigrationSpec): string {
 }
 
 function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMetadata): string {
+  const sourceLanguages = [...new Set(
+    (spec.source.languages ?? [spec.source.language]).map((l) => l.trim()).filter(Boolean),
+  )];
+  const sourceLangLabel = sourceLanguages.length > 1
+    ? `${spec.source.language} (polyglot: ${sourceLanguages.join(', ')})`
+    : spec.source.language;
   const lines: string[] = [
     '## Target Language Conventions',
-    `- **Source Language**: ${spec.source.language}`,
+    `- **Source Language**: ${sourceLangLabel}`,
     `- **Target Language**: ${spec.target.language} (pack: \`${pack.id}\`)`,
   ];
 
