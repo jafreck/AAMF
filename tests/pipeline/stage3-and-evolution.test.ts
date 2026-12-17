@@ -2240,7 +2240,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(stepCLibRs).toContain('pub mod c;');
   });
 
-  it('resumes legacy #396 WIP checkpoints with overlapping fts5 varint exports cleanly via deduplicated barrel merge', async () => {
+  it.concurrent('resumes legacy #396 WIP checkpoints with overlapping fts5 varint exports cleanly via deduplicated barrel merge', async () => {
     const root = await makeTempDir('wide-unit-legacy-fts5-resume');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
