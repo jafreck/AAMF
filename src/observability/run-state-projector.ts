@@ -19,8 +19,6 @@ import { join, resolve } from 'node:path';
 import type { FrozenPlan, ObligationRecord, SafePointRecord } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
 import {
-  RunLedger,
-  UnsupportedLedgerSchemaError,
   summarizeInvocationCosts,
   type ActivitySpanRow,
   type AttemptRow,
@@ -43,6 +41,7 @@ import {
   type RunLockInspection,
 } from '../workspace/run-lock.js';
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
+import { readRunLedger, throwIfLedgerFailed, type LedgerAvailability } from './ledger-availability.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
@@ -54,6 +53,7 @@ import {
 } from './node-inspector.js';
 import type {
   ActiveAgentSummary,
+  LedgerDegradation,
   ProgressSnapshot,
   RunProcessStatus,
   SafePointSummary,
@@ -67,6 +67,8 @@ import type {
 } from './progress.js';
 import { isSyntheticLifecycleTaskId, normalizeSnapshotMetering } from './progress.js';
 import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence/progress.js';
+
+export { UnreadableLedgerError, type LedgerAvailability } from './ledger-availability.js';
 
 const PROGRESS_JSON_LOCK_GRACE_MS = 2_000;
 const PROGRESS_JSON_WIP_GRACE_MS = 5_000;
@@ -135,6 +137,11 @@ export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly maxConvergenceRounds?: number;
   readonly now?: () => number;
 }
+
+export type ProjectRunStateResult =
+  | { readonly ledger: Extract<LedgerAvailability, { state: 'absent' | 'ready' }>; readonly snapshot?: ProgressSnapshot; readonly degradation?: never }
+  | { readonly ledger: Extract<LedgerAvailability, { state: 'uninitialized' }>; readonly snapshot?: ProgressSnapshot; readonly degradation: LedgerDegradation }
+  | { readonly ledger: Extract<LedgerAvailability, { state: 'unreadable' | 'unsupported' }>; readonly snapshot?: never; readonly degradation: LedgerDegradation };
 
 export interface TimelinePauseGap {
   readonly startedAt: string;
@@ -306,12 +313,8 @@ function mapLedgerUnitStatus(status: string, certStatus?: string): UnitProgressS
   return 'pending';
 }
 
-function readLedgerDataset(dbPath: string): LedgerDataset | undefined {
-  let ledger: RunLedger | undefined;
-  try {
-    ledger = new RunLedger(dbPath, { readOnly: true });
-    const meta = ledger.getRunMeta();
-    if (!meta) return undefined;
+function readLedgerDataset(dbPath: string): { readonly availability: LedgerAvailability; readonly dataset?: LedgerDataset } {
+  const { availability, data } = readRunLedger(dbPath, (ledger, meta) => {
     const invocations = ledger.listInvocations();
     return {
       meta,
@@ -328,12 +331,8 @@ function readLedgerDataset(dbPath: string): LedgerDataset | undefined {
       flow: ledger.getLatestFlowStatus(meta.generation),
       cumulativeMerge: ledger.getCumulativeMergeMetrics(),
     };
-  } catch (error) {
-    if (error instanceof UnsupportedLedgerSchemaError) throw error;
-    return undefined;
-  } finally {
-    ledger?.close();
-  }
+  });
+  return { availability, ...(data ? { dataset: data } : {}) };
 }
 
 async function readOptionalJson<T>(filePath: string): Promise<T | undefined> {
@@ -1763,21 +1762,50 @@ export function buildPlanPreviewSnapshot(
 interface InternalProjectRunStateResult {
   readonly snapshot?: ProgressSnapshot;
   readonly dataset?: LedgerDataset;
+  readonly ledger: LedgerAvailability;
   readonly lock: RunLockInspection;
   readonly sessionProj?: ReturnType<typeof projectSessions>;
   readonly nowMs: number;
 }
 
 /**
+ * Project state and report ledger availability explicitly, including failures.
+ * Uninitialized ledgers may use other state files; failed ledgers supply no snapshot.
+ */
+export async function projectRunStateWithAvailability(
+  stateDir: string,
+  options: ProjectRunStateOptions = {},
+): Promise<ProjectRunStateResult> {
+  const res = await projectRunStateInternal(stateDir, options);
+  if (res.ledger.state === 'unreadable' || res.ledger.state === 'unsupported') {
+    return { ledger: res.ledger, degradation: { state: res.ledger.state, message: res.ledger.error.message } };
+  }
+  if (res.ledger.state === 'uninitialized') {
+    const uninitialized = {
+      state: res.ledger.state,
+      message: `Run ledger at ${res.ledger.path} is not initialized; progress is based on other state files only.`,
+    } as const;
+    return {
+      ledger: res.ledger,
+      degradation: uninitialized,
+      ...(res.snapshot ? { snapshot: { ...res.snapshot, ledgerDegradation: uninitialized } } : {}),
+    };
+  }
+  return { ledger: res.ledger, ...(res.snapshot ? { snapshot: res.snapshot } : {}) };
+}
+
+/**
  * Project the complete, unified, strictly read-only `ProgressSnapshot` from
  * an AAMF state directory (`run.db` + `run.lock` + `plan/` + `progress.json` +
- * `logs/agents/`).
+ * `logs/agents/`). Present but failed ledgers throw; use
+ * `projectRunStateWithAvailability` to inspect their availability without throwing.
  */
 export async function projectRunState(
   stateDir: string,
   options: ProjectRunStateOptions = {},
 ): Promise<ProgressSnapshot | undefined> {
-  const res = await projectRunStateInternal(stateDir, options);
+  const res = await projectRunStateWithAvailability(stateDir, options);
+  throwIfLedgerFailed(res.ledger);
   return res.snapshot;
 }
 
@@ -1804,7 +1832,10 @@ async function projectRunStateInternal(
     readRecentAgentMetaFiles(agentsDir, RECENT_META_LIMIT),
   ]);
 
-  const dataset = (await fileExists(dbPath)) ? readLedgerDataset(dbPath) : undefined;
+  const { availability: ledger, dataset } = readLedgerDataset(dbPath);
+  if (ledger.state === 'unreadable' || ledger.state === 'unsupported') {
+    return { ledger, lock, nowMs };
+  }
 
   if (dataset) {
     const { meta } = dataset;
@@ -2269,13 +2300,14 @@ async function projectRunStateInternal(
         taskTelemetry,
       },
       dataset,
+      ledger,
       lock,
       sessionProj,
       nowMs,
     };
   }
 
-  // Fallback 1: progress.json exists without run.db
+  // Fallback 1: progress.json exists without initialized run.db
   if (progressJson) {
     const planUnitById = new Map((plan?.units ?? []).map((u) => [u.id, u]));
     const planTaskById = new Map((plan?.tasks ?? []).filter((t) => !isSyntheticLifecycleTaskId(t.id)).map((t) => [t.id, t]));
@@ -2424,6 +2456,7 @@ async function projectRunStateInternal(
         tasks,
         lifecycleTasks: Object.keys(fallbackLifecycle).length > 0 ? fallbackLifecycle : undefined,
       },
+      ledger,
       lock,
       nowMs,
     };
@@ -2446,6 +2479,7 @@ async function projectRunStateInternal(
         runStatus: liveness.runStatus,
         ...(liveness.runPid !== undefined ? { runPid: liveness.runPid } : {}),
       },
+      ledger,
       lock,
       nowMs,
     };
@@ -2467,6 +2501,7 @@ async function projectRunStateInternal(
         runStatus: liveness.runStatus,
         ...(liveness.runPid !== undefined ? { runPid: liveness.runPid } : {}),
       },
+      ledger,
       lock,
       nowMs,
     };
@@ -2533,12 +2568,13 @@ async function projectRunStateInternal(
         units: [],
         tasks: [],
       },
+      ledger,
       lock,
       nowMs,
     };
   }
 
-  return { lock, nowMs };
+  return { ledger, lock, nowMs };
 }
 
 function buildBreakdown(
@@ -2563,7 +2599,8 @@ export async function loadTimelinePayload(
   stateDir: string,
   options: ProjectRunStateOptions = {},
 ): Promise<TimelinePayload> {
-  const { snapshot, dataset, lock, sessionProj, nowMs } = await projectRunStateInternal(stateDir, options);
+  const { snapshot, dataset, ledger, lock, sessionProj, nowMs } = await projectRunStateInternal(stateDir, options);
+  throwIfLedgerFailed(ledger);
 
   if (!dataset || !sessionProj) {
     return {
@@ -2656,7 +2693,8 @@ export async function loadHistoryPayload(
   const resolvedDir = resolve(stateDir);
   const agentsDir = join(resolvedDir, 'logs', 'agents');
 
-  const { snapshot, dataset } = await projectRunStateInternal(resolvedDir, options);
+  const { snapshot, dataset, ledger } = await projectRunStateInternal(resolvedDir, options);
+  throwIfLedgerFailed(ledger);
   if (!dataset) {
     return {
       runId: snapshot?.runId ?? 'waiting',

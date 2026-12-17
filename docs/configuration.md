@@ -173,6 +173,8 @@ An unrecognized model uses the `default` rates ($5 fresh input / $15 output per 
 
 Run `aamf visualize -c <config>` in a separate terminal before or during `run`/`resume` for live updates; the same command reads historical state after exit. `--plan <path>` can be used alone for plan preview.
 
+If `run.db` is absent, the visualizer can still show `progress.json` or plan previews. An uninitialized ledger is marked in the dashboard; an unreadable or unsupported ledger is reported as an error instead of silently showing a plan preview. Startup and static `--output` exports fail for these ledger errors; an already-running dashboard shows a warning, returns HTTP 503 for ledger-backed detail requests, and displays the error in those detail views until the ledger is readable again.
+
 ---
 
 ## Development & Coverage

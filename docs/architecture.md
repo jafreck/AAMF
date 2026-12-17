@@ -43,6 +43,8 @@ Workspace-scoped verification is grouped under `src/verification/workspace/`; St
 
 Writers and read-only tools use one SQLite layout for `run.db`. Its version covers serialized checkpoints as well as tables, so version 2 runs require a fresh `pipeline.stateDir`. Only an empty database is initialized. AAMF will not upgrade an incompatible ledger or invent sessions and spans for missing telemetry. To keep an older run, preserve its state directory and use the AAMF revision that created it. Resuming reuses cold verification only when the tree and verification configuration match.
 
+The [run-state projector](../src/observability/run-state-projector.ts) distinguishes absent, uninitialized, ready, unreadable and unsupported ledgers without writing to them. An absent ledger still permits `progress.json` or plan preview; an uninitialized ledger is explicitly marked when fallback data is shown. A present but unreadable or unsupported ledger does not silently produce preview data: static visualizer exports fail with the underlying error, and an already-running visualizer reports degradation and returns HTTP 503 for ledger-backed detail requests. The live dashboard shows detail errors rather than stale or empty fallbacks and can recover when the ledger becomes readable again.
+
 ## Pipeline Stages
 
 | Stage | Name | Roles / Runtime | Safe Point |
