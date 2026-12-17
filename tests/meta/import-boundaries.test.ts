@@ -1,5 +1,6 @@
+import { parse } from '@babel/parser';
 import { readdir, readFile } from 'node:fs/promises';
-import { dirname, join, posix, relative, resolve } from 'node:path';
+import { dirname, extname, join, posix, relative, resolve } from 'node:path';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { GateRawStream, Stage4FailureItem } from '../../src/pipeline/index.js';
 import type { GateRawStream as VerificationGateRawStream, Stage4FailureItem as VerificationStage4FailureItem } from '../../src/verification/workspace/diagnostics.js';
@@ -12,32 +13,63 @@ interface ModuleReference {
   readonly kind: 'import' | 'export';
 }
 
+function isAstNode(value: unknown): value is Readonly<Record<string, unknown>> & { readonly type: string } {
+  return value !== null && typeof value === 'object' && 'type' in value && typeof value.type === 'string';
+}
+
 async function sourceFiles(directory: string): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true });
   const files = await Promise.all(entries.map(async (entry) => {
     const path = join(directory, entry.name);
-    return entry.isDirectory() ? sourceFiles(path) : entry.name.endsWith('.ts') ? [path] : [];
+    return entry.isDirectory() ? sourceFiles(path) : /\.(?:tsx?|[cm]ts)$/.test(entry.name) ? [path] : [];
   }));
   return files.flat().sort();
 }
 
 function references(path: string, text: string): ModuleReference[] {
   const result: ModuleReference[] = [];
-  const add = (specifier: string, kind: ModuleReference['kind'], clause?: string): void => {
+  const add = (specifier: string, kind: ModuleReference['kind'], names: readonly string[] = []): void => {
     const target = specifier.startsWith('.')
-      ? posix.normalize(relative(src, resolve(dirname(path), specifier)).replaceAll('\\', '/')).replace(/\.js$/, '.ts')
+      ? posix.normalize(relative(src, resolve(dirname(path), specifier)).replaceAll('\\', '/'))
+        .replace(/\.([cm]?)js$/, '.$1ts')
       : specifier;
-    const names: string[] = [];
-    const bindings = clause?.match(/\{([^}]+)\}/)?.[1];
-    if (bindings) {
-      names.push(...bindings.split(',').map((binding) => binding.trim().replace(/^type\s+/, '').split(/\s+as\s+/).at(-1)!).filter(Boolean));
-    }
     result.push({ target, names, kind });
   };
-  const declarations = /^\s*(import|export)\s+(?:type\s+)?(?:([^;]*?)\s+from\s+)?(['"])([^'"]+)\3/gm;
-  for (const match of text.matchAll(declarations)) add(match[4]!, match[1] === 'export' ? 'export' : 'import', match[2]);
-  const expressions = /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g;
-  for (const match of text.matchAll(expressions)) add(match[2]!, 'import');
+
+  const literal = (value: unknown): string | undefined =>
+    isAstNode(value) && value.type === 'StringLiteral' && typeof value.value === 'string' ? value.value : undefined;
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (!isAstNode(value)) return;
+    const node = value;
+    const specifier = literal(
+      node.type === 'ImportExpression' ? node.source
+        : node.type === 'TSImportType' ? node.argument
+          : node.type === 'TSExternalModuleReference' ? node.expression
+            : undefined,
+    );
+    if (specifier !== undefined) add(specifier, 'import');
+    for (const child of Object.values(node)) visit(child);
+  };
+  const { program } = parse(text, {
+    sourceType: 'unambiguous',
+    createImportExpressions: true,
+    plugins: extname(path) === '.tsx' ? ['typescript', 'jsx'] : ['typescript'],
+  });
+  for (const node of program.body) {
+    if (node.type === 'ImportDeclaration') {
+      add(node.source.value, 'import', node.specifiers.map((binding) => binding.local.name));
+    } else if (node.type === 'ExportNamedDeclaration' && node.source) {
+      add(node.source.value, 'export', node.specifiers.map(({ exported }) =>
+        exported.type === 'Identifier' ? exported.name : exported.value));
+    } else if (node.type === 'ExportAllDeclaration') {
+      add(node.source.value, 'export');
+    }
+    visit(node);
+  }
   return result;
 }
 
@@ -46,6 +78,21 @@ const isFacade = (target: string): boolean => facades.has(target) || target === 
 const isStage = (target: string): boolean => target === 'pipeline/stages' || target.startsWith('pipeline/stages/');
 
 describe('capability import boundaries', () => {
+  it('recognizes type imports, re-exports, dynamic imports, and import assignments without treating comments as imports', () => {
+    const refs = references(join(src, 'workspace', 'probe.ts'), [
+      '// import "../pipeline/stages/ignored.js";',
+      'type T = import("../pipeline/types.js").T;',
+      'export type { U } from "../pipeline/index.js";',
+      'const stage = import("../pipeline/stages/stage3", {});',
+      'import V = require("../pipeline");',
+    ].join('\n'));
+    expect(refs.map(({ kind, target }) => [kind, target])).toEqual([
+      ['import', 'pipeline/types.ts'],
+      ['export', 'pipeline/index.ts'],
+      ['import', 'pipeline/stages/stage3'],
+      ['import', 'pipeline'],
+    ]);
+  });
   it('keeps runtime, stages, units and convergence off the public pipeline facades', async () => {
     const files = await sourceFiles(join(src, 'pipeline'));
     const violations: string[] = [];
