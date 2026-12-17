@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,10 +11,12 @@ import {
   loadHistoryPayload,
   loadTimelinePayload,
   projectRunState,
+  projectRunStateWithAvailability,
+  UnreadableLedgerError,
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
-import { RunLedger, RunLock } from '../../src/workspace/index.js';
+import { RunLedger, RunLock, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'run-state-projector');
 const createdDirs: string[] = [];
@@ -420,12 +422,128 @@ describe('observability/run-state-projector', () => {
     expect(history.failures.map((f) => f.kind).sort()).toEqual(['gate', 'invocation', 'task']);
   });
 
+  it('distinguishes an absent ledger from an uninitialized database and keeps read-only progress.json fallback', async () => {
+    const dir = await makeTempDir('availability');
+    const dbPath = join(dir, 'run.db');
+    const progress = createWaitingSnapshot('fallback');
+    await writeJson(join(dir, 'progress.json'), { ...progress, runId: 'json-run', currentStage: 2 });
+    const opts = { fallbackProjectName: 'fallback' };
+    expect(await projectRunStateWithAvailability(dir, opts)).toEqual({
+      ledger: { state: 'absent', path: dbPath },
+      snapshot: expect.objectContaining({ runId: 'json-run', currentStage: 2 }),
+    });
+    expect((await projectRunState(dir, opts))?.ledgerDegradation).toBeUndefined();
+    expect((await loadTimelinePayload(dir, opts)).runId).toBe('json-run');
+    expect((await loadHistoryPayload(dir, opts)).runId).toBe('json-run');
+    await writeFile(dbPath, '');
+    expect(await projectRunStateWithAvailability(dir, opts)).toMatchObject({
+      ledger: { state: 'uninitialized', path: dbPath },
+      degradation: { state: 'uninitialized', message: expect.stringContaining('not initialized') },
+      snapshot: { runId: 'json-run', ledgerDegradation: { state: 'uninitialized' } },
+    });
+    expect((await stat(dbPath)).size).toBe(0);
+
+    const emptyDb = new DatabaseSync(dbPath);
+    emptyDb.exec('VACUUM');
+    emptyDb.close();
+    expect((await stat(dbPath)).size).toBeGreaterThan(0);
+    expect((await projectRunStateWithAvailability(dir, opts)).ledger.state).toBe('uninitialized');
+    expect((await projectRunState(dir, opts))?.runId).toBe('json-run');
+    expect((await stat(dbPath)).size).toBeGreaterThan(0);
+
+    const ledger = new RunLedger(dbPath);
+    ledger.close();
+    expect(await projectRunStateWithAvailability(dir, opts)).toMatchObject({
+      ledger: { state: 'uninitialized', path: dbPath },
+      snapshot: { runId: 'json-run' },
+    });
+
+    const initialized = new RunLedger(dbPath);
+    initialized.initRun({ runId: 'db-run', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40) });
+    initialized.close();
+    expect(await projectRunStateWithAvailability(dir, opts)).toMatchObject({
+      ledger: { state: 'ready', path: dbPath },
+      snapshot: { runId: 'db-run' },
+    });
+    expect((await projectRunState(dir, opts))?.ledgerDegradation).toBeUndefined();
+    expect((await loadTimelinePayload(dir, opts)).runId).toBe('db-run');
+    expect((await loadHistoryPayload(dir, opts)).runId).toBe('db-run');
+  });
+
   it('reports an incompatible ledger instead of fabricating progress from other artifacts', async () => {
     const dir = await makeTempDir('incompatible');
-    const db = new DatabaseSync(join(dir, 'run.db'));
+    const dbPath = join(dir, 'run.db');
+    const db = new DatabaseSync(dbPath);
     db.exec('CREATE TABLE invocations (id TEXT)');
     db.close();
-    await expect(projectRunState(dir)).rejects.toThrow(/Unsupported run ledger schema/);
+    await writeJson(join(dir, 'progress.json'), { ...createWaitingSnapshot('fallback'), runId: 'json-run' });
+    const result = await projectRunStateWithAvailability(dir);
+    expect(result).toEqual({
+      ledger: { state: 'unsupported', path: dbPath, error: expect.any(UnsupportedLedgerSchemaError) },
+      degradation: { state: 'unsupported', message: expect.stringContaining('Unsupported run ledger schema') },
+    });
+    await expect(projectRunState(dir)).rejects.toBeInstanceOf(UnsupportedLedgerSchemaError);
+    await expect(loadTimelinePayload(dir)).rejects.toThrow(/Unsupported run ledger schema/);
+    await expect(loadHistoryPayload(dir)).rejects.toThrow(/Unsupported run ledger schema/);
+  });
+
+  it('surfaces present-but-unreadable and corrupt ledgers without returning ordinary preview data', async () => {
+    const dir = await makeTempDir('corrupt');
+    const dbPath = join(dir, 'run.db');
+    await writeJson(join(dir, 'progress.json'), { ...createWaitingSnapshot('fallback'), runId: 'json-run' });
+    await mkdir(join(dir, 'plan'), { recursive: true });
+    await writeJson(join(dir, 'plan', 'frozen-plan.json'), makePlan());
+    const garbage = 'not a SQLite database';
+    await writeFile(dbPath, garbage);
+    const result = await projectRunStateWithAvailability(dir);
+    expect(result).toEqual({
+      ledger: { state: 'unreadable', path: dbPath, error: expect.any(UnreadableLedgerError) },
+      degradation: { state: 'unreadable', message: expect.stringMatching(/Unable to read run ledger.*file is not a database/) },
+    });
+    if (result.ledger.state === 'unreadable') {
+      expect(result.ledger.error.cause).toBeInstanceOf(Error);
+      await expect(projectRunState(dir)).rejects.toThrow(result.ledger.error.message);
+    }
+    await expect(loadTimelinePayload(dir)).rejects.toThrow(/Unable to read run ledger/);
+    await expect(loadHistoryPayload(dir)).rejects.toThrow(/Unable to read run ledger/);
+    expect(await readFile(dbPath, 'utf-8')).toBe(garbage);
+
+    await rm(dbPath);
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'db-run', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40) });
+    ledger.close();
+    const db = new DatabaseSync(dbPath);
+    db.exec('DROP TABLE run_meta');
+    db.close();
+    expect((await projectRunStateWithAvailability(dir)).ledger).toMatchObject({
+      state: 'unreadable', error: expect.objectContaining({ message: expect.stringContaining('no such table: run_meta') }),
+    });
+    await expect(projectRunState(dir)).rejects.toThrow(/no such table: run_meta/);
+  });
+
+  it('classifies non-file and nonempty unversioned databases without modifying them', async () => {
+    const dir = await makeTempDir('ledger-files');
+    const dbPath = join(dir, 'run.db');
+    await mkdir(dbPath);
+    const nonFile = await projectRunStateWithAvailability(dir);
+    expect(nonFile).toMatchObject({
+      ledger: { state: 'unreadable', error: { message: expect.stringContaining('Not a regular file') } },
+      degradation: { state: 'unreadable' },
+    });
+    await expect(projectRunState(dir)).rejects.toThrow(/Not a regular file/);
+    await rm(dbPath, { recursive: true });
+
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE unrelated (id TEXT); INSERT INTO unrelated VALUES (\'keep\')');
+    db.close();
+    const before = await readFile(dbPath);
+    const unsupported = await projectRunStateWithAvailability(dir);
+    expect(unsupported).toMatchObject({
+      ledger: { state: 'unsupported', error: expect.any(UnsupportedLedgerSchemaError) },
+      degradation: { state: 'unsupported' },
+    });
+    expect(await readFile(dbPath)).toEqual(before);
+    await expect(projectRunState(dir)).rejects.toBeInstanceOf(UnsupportedLedgerSchemaError);
   });
 
   it('filters orphaned .meta.json files and exposes authentic active agents + activePhase across all stages', async () => {
