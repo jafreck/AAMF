@@ -392,7 +392,7 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     zeroSpine: effectiveZeroSpine,
     raceNotes: branch.parallelTestRaceNotes,
     hasModuleSync: Boolean(ctx.languagePack.syncModuleTree),
-    languageId: ctx.languagePack.id,
+    requiresExplicitBarrelIntegration: Boolean(ctx.languagePack.requiresExplicitBarrelIntegration),
   });
   if (canSkipStepCLlm) {
     const detStepC = await verificationService(ctx).unit({

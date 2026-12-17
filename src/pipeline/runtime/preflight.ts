@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { collectHoistedBinDirs } from '@jafreck/lore';
+import { resolveLanguageMetadata } from '../../languages/metadata.js';
 import { resolveTargetLanguagePack } from '../../languages/registry.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import { SandboxService } from '../../workspace/sandbox.js';
@@ -44,29 +45,6 @@ export interface PreflightOptions {
   /** Optional binary lookup override (for deterministic testing). */
   readonly whichFn?: (binary: string) => Promise<string | undefined>;
 }
-
-const SCIP_INDEXER_BINARIES: Readonly<Record<string, readonly string[]>> = {
-  typescript: ['scip-typescript'],
-  ts: ['scip-typescript'],
-  javascript: ['scip-typescript'],
-  js: ['scip-typescript'],
-  python: ['scip-python'],
-  py: ['scip-python'],
-  c: ['scip-clang'],
-  cpp: ['scip-clang'],
-  'c++': ['scip-clang'],
-  go: ['scip-go'],
-  golang: ['scip-go'],
-  rust: ['rust-analyzer'],
-  rs: ['rust-analyzer'],
-  csharp: ['scip-dotnet'],
-  'c#': ['scip-dotnet'],
-  cs: ['scip-dotnet'],
-  java: ['scip-java'],
-  kotlin: ['scip-java'],
-  ruby: ['scip-ruby'],
-  php: ['scip-php'],
-};
 
 async function isExecutable(filePath: string): Promise<boolean> {
   try {
@@ -259,8 +237,7 @@ export async function runPreflight(
     const missing: string[] = [];
     const found: string[] = [];
     for (const lang of langs) {
-      const key = lang.trim().toLowerCase();
-      const candidates = SCIP_INDEXER_BINARIES[key];
+      const candidates = resolveLanguageMetadata(lang, spec.languages).scipIndexers;
       if (!candidates || candidates.length === 0) {
         found.push(`${lang} (custom/unspecified)`);
         continue;

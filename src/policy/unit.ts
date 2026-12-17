@@ -69,10 +69,10 @@ export function canSkipWideIntegration(input: {
   readonly zeroSpine: boolean;
   readonly raceNotes: readonly string[];
   readonly hasModuleSync: boolean;
-  readonly languageId: string;
+  readonly requiresExplicitBarrelIntegration: boolean;
 }): boolean {
   return input.zeroSpine && input.raceNotes.length === 0 && input.hasModuleSync
-    && input.languageId !== 'typescript' && input.languageId !== 'javascript';
+    && !input.requiresExplicitBarrelIntegration;
 }
 
 export function unitRepairPaths(unit: Pick<CompilationUnitSpec, 'targetPath'>, paths: readonly string[]): readonly string[] {
