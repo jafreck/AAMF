@@ -1559,7 +1559,6 @@ async function loadStageArtifacts(stateDir: string, stage: number): Promise<read
             { name: 'patterns.md', relPath: join('plan', 'patterns.md') },
             { name: 'charter.md', relPath: join('plan', 'charter.md') },
             { name: 'boundary-review.json', relPath: join('plan', 'boundary-review.json') },
-            { name: 'scheduling-refinement.json', relPath: join('plan', 'scheduling-refinement.json') },
           ]
         : stage === 2
           ? [

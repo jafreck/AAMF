@@ -3,6 +3,7 @@ export * from './stage0/index.js';
 export * from './stage1/index.js';
 export * from './stage2/index.js';
 export * from './stage3/index.js';
+export { createStage3WorkerPool, runReadyUnits, type ReadyUnitOptions, type Stage3WorkerLease, type Stage3WorkerPool } from './stage3/ready-units.js';
 export * from './stage4/index.js';
 export * from './stage4/waves.js';
 export * from './stage5/index.js';

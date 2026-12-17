@@ -5,14 +5,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { Logger } from '../../../src/logging/logger.js';
 import {
-  PriorityWorkerPool,
   buildInitialObligations,
   extractSourceGraphSnapshot,
   type SourceIndexResult,
   type SourceIndexService,
 } from '../../../src/analysis/index.js';
+import type { Stage3WorkerPool } from '../../../src/pipeline/stages/stage3/ready-units.js';
 import type {
   AgentBackendAdapter,
   BackendCommandRequest,
@@ -3615,10 +3616,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     // records Leaf 1's fatal error and aborts queued Step B siblings (zero setTimeout races).
     let stepBAbortHooked = false;
     const origPoolAcquire = Object.getOwnPropertyDescriptor(PriorityWorkerPool.prototype, 'acquire')!
-      .value as PriorityWorkerPool['acquire'];
+      .value as Stage3WorkerPool['acquire'];
     const poolAcquireSpy = vi.spyOn(PriorityWorkerPool.prototype, 'acquire').mockImplementation(function (
-      this: PriorityWorkerPool,
-      priority: Parameters<PriorityWorkerPool['acquire']>[0],
+      this: Stage3WorkerPool,
+      priority: Parameters<Stage3WorkerPool['acquire']>[0],
       signal?: AbortSignal,
     ) {
       if (!stepBAbortHooked && signal && priority.workId.startsWith('leaf:wide:')) {
@@ -6746,10 +6747,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let wideLeavesStarted = 0;
 
     const origPoolAcquire = Object.getOwnPropertyDescriptor(PriorityWorkerPool.prototype, 'acquire')!
-      .value as PriorityWorkerPool['acquire'];
+      .value as Stage3WorkerPool['acquire'];
     const poolAcquireSpy = vi.spyOn(PriorityWorkerPool.prototype, 'acquire').mockImplementation(function (
-      this: PriorityWorkerPool,
-      priority: Parameters<PriorityWorkerPool['acquire']>[0],
+      this: Stage3WorkerPool,
+      priority: Parameters<Stage3WorkerPool['acquire']>[0],
       signal?: AbortSignal,
     ) {
       const result = origPoolAcquire.call(this, priority, signal);
@@ -7095,10 +7096,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
     const origPoolAcquire = Object.getOwnPropertyDescriptor(PriorityWorkerPool.prototype, 'acquire')!
-      .value as PriorityWorkerPool['acquire'];
+      .value as Stage3WorkerPool['acquire'];
     const poolAcquireSpy = vi.spyOn(PriorityWorkerPool.prototype, 'acquire').mockImplementation(function (
-      this: PriorityWorkerPool,
-      priority: Parameters<PriorityWorkerPool['acquire']>[0],
+      this: Stage3WorkerPool,
+      priority: Parameters<Stage3WorkerPool['acquire']>[0],
       signal?: AbortSignal,
     ) {
       if (priority.workId.startsWith('task:queued:')) {
@@ -7523,10 +7524,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     let resumedRebasedOnPublish = false;
 
     const origPoolAcquire = Object.getOwnPropertyDescriptor(PriorityWorkerPool.prototype, 'acquire')!
-      .value as PriorityWorkerPool['acquire'];
+      .value as Stage3WorkerPool['acquire'];
     const poolAcquireSpy = vi.spyOn(PriorityWorkerPool.prototype, 'acquire').mockImplementation(function (
-      this: PriorityWorkerPool,
-      priority: Parameters<PriorityWorkerPool['acquire']>[0],
+      this: Stage3WorkerPool,
+      priority: Parameters<Stage3WorkerPool['acquire']>[0],
       signal?: AbortSignal,
     ) {
       if (priority.workId === 'gate:resumed:gate-init') {
@@ -8015,10 +8016,10 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const origPoolAcquire = Object.getOwnPropertyDescriptor(PriorityWorkerPool.prototype, 'acquire')!
-      .value as PriorityWorkerPool['acquire'];
+      .value as Stage3WorkerPool['acquire'];
     const poolAcquireSpy = vi.spyOn(PriorityWorkerPool.prototype, 'acquire').mockImplementation(function (
-      this: PriorityWorkerPool,
-      priority: Parameters<PriorityWorkerPool['acquire']>[0],
+      this: Stage3WorkerPool,
+      priority: Parameters<Stage3WorkerPool['acquire']>[0],
       signal?: AbortSignal,
     ) {
       const res = origPoolAcquire.call(this, priority, signal);
