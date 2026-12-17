@@ -9,7 +9,7 @@ import { normalizeSourcePath, sliceTaskContext } from '../../../analysis/index.j
 import {
   STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
 import {
-  normalizeRustTopLevelModuleIdent, type LanguagePack, } from '../../../languages/index.js';
+  hasPassingAuthoredRustTest, normalizeRustTopLevelModuleIdent, type LanguagePack, } from '../../../languages/index.js';
 import { type Logger } from '../../../logging/logger.js';
 import {
   resolvePolicySpec, type AuthoredDelta, type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type GateFinding, type GateResult, type TaskSpec, } from '../../../spec/index.js';
@@ -1183,15 +1183,13 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     }
 
     // Calibrated Pillar 4 task risk evaluation (hard-risk signals only!)
-    const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
-    let independentTestsPassed = (task.id.startsWith('spine:') || task.id.startsWith('integrate:'))
-      && typeof testResult?.evidence?.['testsPassed'] === 'number' ? testResult.evidence['testsPassed'] as number : 0;
-    if (testResult?.passed && launched.output.testFiles.length > 0) {
-      const names = testResult.evidence?.['testNames'];
-      if (Array.isArray(names) && names.some((name) => typeof name === 'string' && launched.output.testFiles.some((path) => name.includes(basename(path, extname(path)))))) {
-        independentTestsPassed = 1;
-      }
-    }
+    const testResult = allResults.find((r) => r.gateName === `task-test:${task.id}`);
+    const names = testResult?.evidence?.['passedTestNames'];
+    const independentlyTested = testResult?.passed && !testResult.deferred && Array.isArray(names)
+      && hasPassingAuthoredRustTest(
+        unifiedDiff, launched.output.testFiles, unit.targetPath,
+        names.filter((name): name is string => typeof name === 'string'),
+      );
     const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
     const risk = evaluateTaskRisk({
       planHash: plan.planHash,
@@ -1201,7 +1199,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       sampleRate: ctx.spec.verification.sampleRate,
       authoredDelta,
       unifiedDiff,
-      independentTestsPassed,
+      independentTestsPassed: independentlyTested ? 1 : 0,
       languagePack: ctx.languagePack,
       publicBoundaryPaths,
       preferLiveDiffForConcurrency: true,

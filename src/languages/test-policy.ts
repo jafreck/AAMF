@@ -17,6 +17,54 @@ const NON_LIB_TARGET_FLAG_RE = /^--(bins|doc|examples|benches|(?:bin|test|exampl
 const normalizePosixRel = (raw: string): string =>
   posix.normalize(raw.trim().replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
 
+function rustModulePath(path: string, unitTargetPath: string): string | undefined {
+  const normUnit = normalizePosixRel(unitTargetPath);
+  const srcPrefix = normUnit && normUnit !== '.' ? `${normUnit}/src/` : 'src/';
+  if (!path || /[/\\]$/.test(path.trim())) return undefined;
+  const np = normalizePosixRel(path);
+  if (!np.startsWith(srcPrefix) || !np.endsWith('.rs')) return undefined;
+  const rel = np.slice(srcPrefix.length);
+  if (rel === 'lib.rs' || rel === 'main.rs' || rel === 'mod.rs' || rel.startsWith('bin/')) return undefined;
+  const segments = rel.slice(0, -3).replace(/\/mod$/, '').split('/');
+  if (segments.some((s) => !RUST_MODULE_SEGMENT_RE.test(s) || RUST_UNESCAPABLE_KEYWORDS.has(s))) return undefined;
+  return segments.join('::');
+}
+
+/** Match new test declarations in authored, conventional Rust modules against exact passing libtest IDs. */
+export function hasPassingAuthoredRustTest(
+  diff: string,
+  testFiles: readonly string[],
+  unitTargetPath: string,
+  passedTestNames: readonly string[],
+): boolean {
+  const names = new Set(passedTestNames);
+  if (names.size === 0) return false;
+  const testPaths = new Set(testFiles);
+  let module: string | undefined;
+  let pendingTestAttribute = false;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) module = undefined;
+    if (line.startsWith('+++ b/')) {
+      const path = line.slice(6).replace(/\t$/, '');
+      module = testPaths.has(path) ? rustModulePath(path, unitTargetPath) : undefined;
+    }
+    if (!module || !line.startsWith('+') || line.startsWith('+++')) {
+      pendingTestAttribute = false;
+      continue;
+    }
+    const text = line.slice(1).trim();
+    const inlineModule = /^#\[\s*cfg\(test\)\s*\]\s*mod\s+tests\s*\{\s*/.exec(text);
+    const attribute = /^#\[\s*test\s*\]\s*/.exec(text.slice(inlineModule?.[0].length ?? 0));
+    const declaration = attribute
+      ? text.slice((inlineModule?.[0].length ?? 0) + attribute[0].length)
+      : pendingTestAttribute ? text : '';
+    const name = /^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(declaration)?.[1];
+    if (name && (names.has(`${module}::tests::${name}`) || (!inlineModule && names.has(`${module}::${name}`)))) return true;
+    pendingTestAttribute = Boolean(attribute && !declaration);
+  }
+  return false;
+}
+
 /**
  * Rewrite a simple `cargo test` command to run serially (`--test-threads=1`).
  * Fails closed (`undefined`) on non-`cargo test` / compound shell commands or
@@ -74,23 +122,11 @@ export function buildRustScopedTestCommand(
     return undefined;
   }
 
-  const normUnit = normalizePosixRel(unitTargetPath);
-  const srcPrefix = normUnit && normUnit !== '.' ? `${normUnit}/src/` : 'src/';
   const filters = new Set<string>();
   for (const rawPath of ownedPaths) {
-    if (!rawPath || /[/\\]$/.test(rawPath.trim())) return undefined;
-    const np = normalizePosixRel(rawPath);
-    if (!np.startsWith(srcPrefix) || !np.endsWith('.rs')) return undefined;
-    const rel = np.slice(srcPrefix.length);
-    if (rel === 'lib.rs' || rel === 'main.rs' || rel === 'mod.rs' || rel.startsWith('bin/')) {
-      return undefined;
-    }
-    const stem = rel.slice(0, -3).replace(/\/mod$/, '');
-    const segments = stem.split('/');
-    if (!stem || segments.some((s) => !RUST_MODULE_SEGMENT_RE.test(s) || RUST_UNESCAPABLE_KEYWORDS.has(s))) {
-      return undefined;
-    }
-    filters.add(`${segments.join('::')}::`);
+    const module = rustModulePath(rawPath, unitTargetPath);
+    if (!module) return undefined;
+    filters.add(`${module}::`);
   }
 
   const filterSuffix = [...filters].join(' ');

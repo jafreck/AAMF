@@ -56,14 +56,15 @@ function makeLowRiskInput(overrides: Partial<RiskEvaluationInput> = {}): RiskEva
 }
 
 describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
-  it('counts only real added unsafe lines and recognizes scoped inline tests', () => {
+  it('does not infer passing evidence from ignored inline tests or changed test files', () => {
     const diff = ['diff --git a/crates/core/src/math.rs b/crates/core/src/math.rs', '--- a/crates/core/src/math.rs', '+++ b/crates/core/src/math.rs', '@@ -1,2 +1,2 @@', ' unsafe fn preexisting() {}', '-let a = 0;', '+let a = 1;'].join('\n');
     expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: diff, independentTestsPassed: 0, preferLiveDiffForConcurrency: true })).reasons).toEqual(['missing-independent-test-evidence']);
-    const inline = `${diff}\n+#[test]\n+fn test_inline() {}`;
-    expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: inline, independentTestsPassed: 0 })).reasons).toEqual([]);
-    for (const line of ['return x.split(",");', 'return pattern.test(x);', '// it("unused")', 'const msg = "test(";']) {
-      expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: `${diff}\n+${line}`, independentTestsPassed: 0 })).reasons)
-        .toContain('missing-independent-test-evidence');
+    const inline = `${diff}\n+#[test]\n+#[ignore]\n+fn test_inline() {}`;
+    for (const unifiedDiff of [inline, SAFE_PROD_AND_TEST_DIFF]) {
+      const input = makeLowRiskInput({ unifiedDiff, independentTestsPassed: 0 });
+      expect(evaluateTaskRisk(input).requiresImmediateAudit).toBe(true);
+      expect(evaluateTaskRisk(input).reasons).toEqual(['missing-independent-test-evidence']);
+      expect(evaluateTaskRisk({ ...input, independentTestsPassed: 1 }).requiresImmediateAudit).toBe(false);
     }
     const long = `${' '.repeat(17_000)}\n${diff}\n+unsafe fn new_unsafe() {}`;
     expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: long, independentTestsPassed: 1, preferLiveDiffForConcurrency: true })).reasons).toContain('concurrency-unsafe-or-platform');
