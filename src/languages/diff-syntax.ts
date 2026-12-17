@@ -35,23 +35,13 @@ export function isCommentOnlyLine(line: string): boolean {
   return trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed);
 }
 
-const declarationSymbol =
-  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
-const constOrStaticSymbol =
-  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/;
-const implementationSymbol =
-  /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\b/;
-const ignoredWords = new Set([
-  'fn', 'mut', 'pub', 'const', 'static', 'type', 'struct', 'enum', 'trait', 'impl',
-  'mod', 'use', 'let', 'var', 'def', 'class', 'func', 'function', 'interface', 'unsafe',
-  'async', 'extern', 'return', 'if', 'else', 'for', 'while', 'match', 'self', 'Self',
-  'crate', 'super', 'std', 'core', 'alloc',
-  'of', 'in', 'as', 'is', 'to', 'by', 'the', 'and', 'or', 'new',
-]);
+export type DeclarationSymbolPack = SourceFilePack & Pick<LanguagePackMetadata, 'extractDeclarationSymbol'>;
 
-export function extractDeclarationSymbol(line: string): string | undefined {
-  if (isCommentOnlyLine(line)) return undefined;
-  const content = line.replace(/^\s*\/\*[\s\S]*?\*\/\s*/, '');
-  const symbol = (declarationSymbol.exec(content) ?? constOrStaticSymbol.exec(content) ?? implementationSymbol.exec(content))?.[1];
-  return symbol && symbol.length >= 2 && !ignoredWords.has(symbol) ? symbol : undefined;
+export function declarationSymbolExtractor(path: string, pack?: DeclarationSymbolPack): DeclarationSymbolPack['extractDeclarationSymbol'] {
+  if (pack && isPackSourceFile(pack, path)) return pack.extractDeclarationSymbol;
+  const extractors = new Set(getSourceFilePacks(path).flatMap((candidate) =>
+    candidate.extractDeclarationSymbol ? [candidate.extractDeclarationSymbol] : [],
+  ));
+  // Shared suffixes are usable only when the packs agree on the parser.
+  return extractors.size === 1 ? extractors.values().next().value : undefined;
 }

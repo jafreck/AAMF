@@ -621,6 +621,54 @@ describe('analysis/task-decomposer', () => {
       expect(apiTask.crossUnitFanOut).toBe(1);
     });
 
+    it('scores indexed source symbols and resolved calls using their own packs, not the target or primary source pack', () => {
+      const dbPath = join(workDir, 'polyglot-hazards.db');
+      const db = openDb(dbPath);
+      try {
+        db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0)").run();
+        const insertFile = db.prepare("INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', ?, 100, 'baseline', 0)");
+        const native = Number(insertFile.run('src/native.c', 'c').lastInsertRowid);
+        const script = Number(insertFile.run('src/script.ts', 'typescript').lastInsertRowid);
+        const toy = Number(insertFile.run('src/gateway', 'toy').lastInsertRowid);
+        const insertSymbol = db.prepare("INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation) VALUES (?, ?, 'function', ?, ?, ?, 1, 'baseline', 0)");
+        const entry = Number(insertSymbol.run(native, 'start', 0, 29, 'void start(void)').lastInsertRowid);
+        insertSymbol.run(script, 'pthread', 0, 29, 'function pthread(): void');
+        const acquire = Number(insertSymbol.run(toy, 'acquire', 0, 29, 'expose acquire(lease@exclusive)').lastInsertRowid);
+        const insertCall = db.prepare("INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation) VALUES (?, ?, ?, 'acquire', ?, 'direct', 'scip_definition', 'baseline', 0)");
+        for (const line of [5, 6, 7]) insertCall.run(entry, native, acquire, line);
+      } finally {
+        db.close();
+      }
+
+      const reader = openReadOnly(dbPath, { consumer: 'polyglot-risk-test' });
+      try {
+        const graph = extractSourceGraphSnapshot(reader, { branch: 'main' });
+        const spec = parseMigrationSpec({
+          projectName: 'polyglot-risk',
+          source: { path: '/src', language: 'c', languages: ['c', 'typescript', 'toy'] },
+          target: { outputPath: '/out', language: 'rust' },
+          languages: { toy: { policyPatterns: { sourceConcurrencyPatterns: ['lease@exclusive'] } } },
+        });
+        const proposal: ArchitectureProposal = {
+          units: [
+            { id: 'toy', name: 'Toy', targetPath: 'crates/toy', sourceFiles: ['src/gateway'], dependsOn: [] },
+            { id: 'native', name: 'Native', targetPath: 'crates/native', sourceFiles: ['src/native.c'], dependsOn: ['toy'] },
+            { id: 'script', name: 'Script', targetPath: 'crates/script', sourceFiles: ['src/script.ts'], dependsOn: [] },
+          ],
+        };
+        const freeze = (input: typeof spec) => freezeExecutablePlan(proposal, graph, input).plan.tasks;
+        const tasks = freeze(spec);
+        expect(tasks.find((t) => t.unitId === 'toy')?.touchesConcurrencyOrUnsafe).toBe(true);
+        expect(tasks.find((t) => t.unitId === 'native')?.touchesConcurrencyOrUnsafe).toBe(true);
+        expect(tasks.find((t) => t.unitId === 'script')?.touchesConcurrencyOrUnsafe).toBe(false);
+        const noToyMatchers = freeze({ ...spec, languages: undefined });
+        expect(noToyMatchers.find((t) => t.unitId === 'native')?.touchesConcurrencyOrUnsafe).toBe(false);
+        expect(noToyMatchers.find((t) => t.unitId === 'toy')?.touchesConcurrencyOrUnsafe).toBe(false);
+      } finally {
+        reader.close();
+      }
+    });
+
     it('folds SCIP declaration-only headers into their canonical definition chunk and keeps provisional IDs 1-to-1 with frozen IDs', () => {
       const hdrDbPath = join(workDir, 'header-fold.db');
       const db = openDb(hdrDbPath);

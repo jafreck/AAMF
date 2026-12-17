@@ -272,7 +272,7 @@ async function runPostRepairUnitReaudit(params: {
     .map((d) => d.path)
     .filter((path) => isPathInsidePrefix(path, unit.targetPath));
   const patch = await ctx.gitRepo.diffTreesPatch(base, runtime.activeTreeOid, [unit.targetPath], Number.MAX_SAFE_INTEGER);
-  const resolverDiffInfo = extractChangedDiffInfo(patch);
+  const resolverDiffInfo = extractChangedDiffInfo(patch, ctx.languagePack);
 
   await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit:${round + 1}:0`), releaseLease);
   const reauditLease = await ensureLease(runtime.activeTreeOid);
