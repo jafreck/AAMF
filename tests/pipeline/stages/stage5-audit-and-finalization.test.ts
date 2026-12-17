@@ -1480,6 +1480,37 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     ledger.close();
   });
 
+  it('reports both the finalization error and the failure to roll back unverified edits', async () => {
+    const ws = await harness.setupWorkspace({ label: 'finalization-rollback-error', maxFinalRetries: 0 });
+    const editedPath = 'crates/core/src/e2e_dirty.rs';
+    const runtime = ws.makeRuntime({
+      'e2e-tester': async (req) => {
+        await writeTargetFile(req.cwd, editedPath, 'pub fn dirty_finalization_edit() {}\n');
+        return { json: { status: 'completed', summary: 'Wrote e2e file', outputFiles: [editedPath], suites: [] } };
+      },
+      'doc-writer': async () => { throw new Error('simulated docs crash'); },
+    }, undefined, {
+      createGitRepo: (options) => {
+        const repo = harness.fakeWs.createGitRepo(options);
+        const promote = repo.promote.bind(repo);
+        repo.promote = (ledger, request) => {
+          if (request.subject === 'aamf: rollback failed stage5 final') throw new Error('simulated rollback refusal');
+          return promote(ledger, request);
+        };
+        return repo;
+      },
+    });
+
+    await expect(runtime.run()).rejects.toThrow(/simulated docs crash; .*simulated rollback refusal/);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    try {
+      expect(ledger.getSafePoint('verified')).toBeDefined();
+      expect(ledger.getSafePoint('final')).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('partitions >60 open obligations across auditor batches without silent drops and refuses rubber-stamp settlement without concrete evidence', async () => {
     const manyAssets = Array.from({ length: 65 }, (_, i) => ({
       path: `refs/doc-${String(i).padStart(3, '0')}.txt`,

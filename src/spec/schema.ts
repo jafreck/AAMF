@@ -334,6 +334,7 @@ export const AgentsSpecSchema = z.object({
   costOverrides: z.record(z.string().min(1), ModelCostOverrideSchema).optional(),
   tokenBudget: z.number().int().positive().optional(),
   replayDir: z.string().min(1).optional(),
+  allowGenericReplayFallback: z.boolean().optional(),
 }).strict().superRefine((agents, ctx) => {
   if (agents.runtime !== 'claude-code') return;
   const check = (profile: { effort?: EffortLevel; context?: string | null }, path: string[]): void => {

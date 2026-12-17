@@ -5,7 +5,7 @@ import { Logger } from '../../../src/logging/logger.js';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, runWideUnitScenario, cleanup } = createStage3Harness('stage3-unit-branch');
 
@@ -68,6 +68,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// attempted lint fix\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
             return { status: 'completed', summary: 'attempted lint fix', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
           }
+          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {

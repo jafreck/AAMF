@@ -193,6 +193,22 @@ describe('parseTestCounts & createCommandGate', () => {
     expect(hangRes.findings[0]?.message).toContain('timed out');
   });
 
+  it('records only unambiguous Cargo tests reported as passing', async () => {
+    const { sandbox } = makeMockSandbox(() => ({
+      exitCode: 0,
+      stdout: [
+        'test codec::tests::ran ... ok',
+        'test codec::tests::skipped ... ignored, needs fixtures',
+        'test codec::tests::failed ... FAILED',
+        'test codec::tests::ambiguous ... ok',
+        'test codec::tests::ambiguous ... ignored',
+        'test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out',
+      ].join('\n'),
+    }));
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'cargo test', cwd: '/w', sandbox });
+    expect((await gate.run({ treeOid: TREE_OID })).evidence?.['passedTestNames']).toEqual(['codec::tests::ran']);
+  });
+
   it('executes constructed commands verbatim via SandboxExecutor with profile=offline-verify', async () => {
     const { sandbox, requests } = makeMockSandbox(() => ({
       exitCode: 0,
