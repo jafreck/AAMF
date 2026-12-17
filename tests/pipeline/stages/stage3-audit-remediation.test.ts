@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec, type SandboxExecutor } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { SCRATCH_ROOT, fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-remediation');
 
@@ -71,6 +71,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             };
           }
           if (req.role === 'auditor') {
+            if (req.taskId) return passingTaskAudit;
             auditCalls += 1;
             if (auditCalls === 1) {
               const findings = Array.from({ length: 10 }, (_, i) => ({
@@ -228,6 +229,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// LINT_A LINT_B\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
             return { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
           }
+          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           if (req.role === 'resolver') {
             run1ResolverCalls += 1;
             const cur = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
@@ -393,6 +395,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           };
         }
         if (req.role === 'auditor') {
+          if (req.taskId) return passingTaskAudit;
           const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
           const shardNum = match ? Number(match[1]) : 1;
           const list = shardsByAttempt.get(req.attempt) ?? [];
@@ -551,6 +554,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         };
       }
       if (req.role === 'auditor') {
+        if (req.taskId) return passingTaskAudit;
         const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
         const shardNum = match ? Number(match[1]) : 1;
         const list = shardsByAttempt.get(req.attempt) ?? [];
@@ -748,6 +752,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         };
       }
       if (req.role === 'auditor') {
+        if (req.taskId) return passingTaskAudit;
         const shardNum = req.prompt.includes('(1/3)') ? 1 : req.prompt.includes('(2/3)') ? 2 : 3;
         const list = sweepCallsByShard.get(shardNum) ?? [];
         list.push(req.attempt);
