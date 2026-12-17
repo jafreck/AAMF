@@ -12,7 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
-import { link, lstat, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { link, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -170,15 +170,15 @@ export async function resolveCanonicalTargetLockPath(
   const canonicalTargetPath = await canonicalizeTargetPath(targetPath);
   let repositoryRoot = canonicalTargetPath;
   try {
-    await lstat(join(canonicalTargetPath, '.git'));
-    const { stdout } = await execFileAsync('git', ['-C', canonicalTargetPath, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    // Explicitly address the target's Git directory; discovery can select the enclosing checkout.
+    const { stdout } = await execFileAsync('git', [`--git-dir=${join(canonicalTargetPath, '.git')}`, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
       env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
     });
     const common = stdout.trim();
     if (common.endsWith('/.git') || common.endsWith('\\.git')) repositoryRoot = dirname(common);
     else repositoryRoot = await realpath(common);
   } catch {
-    // The target may not exist yet; canonicalize its deepest existing ancestor instead.
+    // Targets without a usable Git directory are locked by their canonical path.
   }
   const root = lockRootDir
     ?? process.env['AAMF_TARGET_LOCK_DIR']

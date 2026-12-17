@@ -3,7 +3,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { GitWorkspaceRepo, ImmutableRefConflictError, MergeQueue, RunLedger, RunLockSet, WorktreePool } from '../../src/workspace/index.js';
+import { GitWorkspaceRepo, ImmutableRefConflictError, MergeQueue, resolveCanonicalTargetLockPath, RunLedger, RunLockSet, WorktreePool } from '../../src/workspace/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 
 const exec = promisify(execFile);
@@ -33,6 +33,19 @@ afterEach(async () => {
 });
 
 describe('durable state recovery', () => {
+  it('does not assign targets with uninitialized Git directories the enclosing checkout lock', async () => {
+    const h = await stack('nested-locks');
+    try {
+      const one = join(h.target, 'one');
+      const two = join(h.target, 'two');
+      await mkdir(join(one, '.git'), { recursive: true });
+      await mkdir(join(two, '.git'), { recursive: true });
+      const first = await resolveCanonicalTargetLockPath(one);
+      const second = await resolveCanonicalTargetLockPath(two);
+      expect(first.lockPath).not.toBe(second.lockPath);
+    } finally { h.ledger.close(); }
+  });
+
   it('shares a canonical target lock across state roots and preserves an explicit override', async () => {
     const h = await stack('locks');
     const one = join(h.root, 'one');
