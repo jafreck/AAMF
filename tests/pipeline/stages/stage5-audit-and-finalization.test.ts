@@ -6,7 +6,7 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
@@ -1627,6 +1627,128 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       expect(result.status).toBe('completed');
       expect(resolverCalls).toBe(1);
     }
+  });
+
+  it('rejects resolver deletion of an explicitly preserved E2E test before promotion', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-e2e-resolver-deletion', maxFinalRetries: 1 });
+    await ws.makeRuntime().run({ until: 'verified' });
+    const path = 'tests/e2e.rs';
+    const result = ws.makeRuntime({
+      'e2e-tester': async (req) => {
+        await writeTargetFile(req.cwd, path, '#[test] fn regression() { assert!(false); }\n');
+        return { json: { status: 'needs-review', summary: 'Regression found', outputFiles: [path], suites: [] } };
+      },
+      resolver: async (req) => {
+        expect(await readFile(join(req.cwd, path), 'utf8')).toContain('regression');
+        await rm(join(req.cwd, path));
+        return makeResolverOk('Deleted the regression', { modifiedFiles: [path] });
+      },
+    }, async (req) => req.command === 'mock-test'
+      ? { exitCode: 1, stdout: '', stderr: 'regression failed', durationMs: 1, timedOut: false }
+      : undefined).resume();
+    await expect(result).rejects.toThrow(/resolver deleted preserved E2E test path\(s\): tests\/e2e.rs/);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    const verified = ledger.getSafePoint('verified')!;
+    expect(ledger.getSafePoint('final')).toBeUndefined();
+    ledger.close();
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-stage5-e2e-resolver-deletion' });
+    const tip = await repo.getTipCommit();
+    expect(await repo.getCommitTree(tip)).toBe(verified.treeOid);
+    const receipts = await repo.listReceiptsSince(verified.commitOid, tip);
+    expect(receipts.some((item) => item.receipt.kind === 'repair' && item.receipt.taskId === 'stage5-final-e2e-tester')).toBe(false);
+  });
+
+  it('verifies recovered resolver promotions before redispatch and only retries when verification still fails', async () => {
+    for (const fixedFirst of [true, false]) {
+      const ws = await harness.setupWorkspace({ label: `stage5-e2e-resolver-crash-${fixedFirst}`, maxFinalRetries: 1 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const testPath = 'tests/e2e.rs';
+      const productionPath = 'crates/core/src/impl_core.rs';
+      let e2eCalls = 0;
+      let resolverCalls = 0;
+      const e2e = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+        e2eCalls++;
+        await writeTargetFile(req.cwd, testPath, '#[test] fn regression() { assert!(false); }\n');
+        return { json: { status: 'needs-review', summary: 'Regression found', notes: 'Production must be fixed', outputFiles: [testPath], suites: [] } };
+      };
+      const resolver = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+        resolverCalls++;
+        expect(req.prompt).toContain('Production must be fixed');
+        expect(await readFile(join(req.cwd, testPath), 'utf8')).toContain('regression');
+        const fixed = fixedFirst || resolverCalls > 1;
+        await writeTargetFile(req.cwd, productionPath, `pub fn run_core() -> i32 { /* ${fixed ? 'FIXED' : 'PARTIAL'} */ 1 }\n`);
+        return makeResolverOk('Applied resolver candidate', { modifiedFiles: [productionPath] });
+      };
+      const auditor = async () => makePassingAudit(['Cargo.toml', testPath, productionPath, 'crates/core/src/lib.rs', 'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs']);
+      const offline = async (req: Parameters<NonNullable<Parameters<typeof ws.makeRuntime>[1]>>[0]) => {
+        if (req.command !== 'mock-test') return undefined;
+        const test = await readFile(join(req.cwd, testPath), 'utf8').catch(() => '');
+        const production = await readFile(join(req.cwd, productionPath), 'utf8').catch(() => '');
+        if (test.includes('regression') && !production.includes('FIXED')) {
+          return { exitCode: 1, stdout: '', stderr: 'regression failed', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      };
+      const promote = Reflect.get(FakeGitWorkspaceRepo.prototype, 'promote') as FakeGitWorkspaceRepo['promote'];
+      const fault = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'promote').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+        if (request.subject?.includes('rollback failed stage5 final')) throw new Error('simulated resolver rollback failure');
+        const result = await promote.call(this, ledger, request);
+        if (request.kind === 'repair' && request.taskId === 'stage5-final-e2e-tester') throw new Error('simulated resolver Git crash');
+        return result;
+      });
+      try {
+        await expect(ws.makeRuntime({ 'e2e-tester': e2e, resolver, auditor }, offline).resume())
+          .rejects.toThrow(/simulated resolver Git crash.*simulated resolver rollback failure/);
+      } finally {
+        fault.mockRestore();
+      }
+      const resumed = await ws.makeRuntime({ 'e2e-tester': e2e, resolver, auditor }, offline).resume();
+      expect(resumed.status).toBe('completed');
+      expect(e2eCalls).toBe(1);
+      expect(resolverCalls).toBe(fixedFirst ? 1 : 2);
+    }
+  });
+
+  it('honors explicit E2E suite paths in source files while filtering unrelated production edits in the same file', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-e2e-mixed-suite', maxFinalRetries: 1 });
+    await ws.makeRuntime().run({ until: 'verified' });
+    const suitePath = 'crates/core/src/lib.rs';
+    const productionPath = 'crates/core/src/impl_core.rs';
+    let resolverCalls = 0;
+    const result = await ws.makeRuntime({
+      auditor: async () => makePassingAudit(['Cargo.toml', suitePath, productionPath, 'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs']),
+      'e2e-tester': async (req) => {
+        const base = await readFile(join(req.cwd, suitePath), 'utf8');
+        await writeTargetFile(req.cwd, suitePath, `${base}\npub fn unreported_production() {}\n\n#[cfg(test)]\nmod e2e_regression {\n    #[test]\n    fn regression() { assert!(false); }\n}\n`);
+        return { json: {
+          status: 'needs-review', summary: 'Mixed-file regression', notes: 'Keep the explicit suite',
+          outputFiles: [], suites: [{ name: 'e2e_regression', filePath: suitePath, coveredUnits: ['core'], scenarios: ['regression'] }],
+        } };
+      },
+      resolver: async (req) => {
+        resolverCalls++;
+        const suite = await readFile(join(req.cwd, suitePath), 'utf8');
+        expect(suite).toContain('mod e2e_regression');
+        expect(suite).not.toContain('unreported_production');
+        await writeTargetFile(req.cwd, productionPath, 'pub fn run_core() -> i32 { /* FIXED */ 2 }\n');
+        return makeResolverOk('Fixed production');
+      },
+    }, async (req) => {
+      if (req.command !== 'mock-test') return undefined;
+      const suite = await readFile(join(req.cwd, suitePath), 'utf8').catch(() => '');
+      const production = await readFile(join(req.cwd, productionPath), 'utf8').catch(() => '');
+      if (suite.includes('e2e_regression') && !production.includes('FIXED')) {
+        return { exitCode: 1, stdout: '', stderr: 'mixed regression failed', durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    }).resume();
+    expect(result.status).toBe('completed');
+    expect(resolverCalls).toBe(1);
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-stage5-e2e-mixed-suite' });
+    const entries = await repo.readTreeEntries(result.stage5!.finalTree);
+    const suite = await repo.readBlob(entries.get(suitePath)!.oid);
+    expect(suite).toContain('mod e2e_regression');
+    expect(suite).not.toContain('unreported_production');
   });
 
   it('resumes a docs promotion committed before its checkpoint without replaying E2E or docs', async () => {

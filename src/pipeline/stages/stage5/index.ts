@@ -41,7 +41,7 @@ import { ReportGenerator } from '../../../observability/report.js';
 import {
   Stage5AuditShardSnapshotSchema, Stage5FlowStateSchema, type GateFinding, type GateResult, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../../../spec/contracts.js';
 import {
-  buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, isTestFilePath, openAuditDebtUnits, type ClosureReport, } from '../../../verification/index.js';
+  buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, openAuditDebtUnits, type ClosureReport, } from '../../../verification/index.js';
 import {
   ConvergenceRounds, readIntegrationTip, hasBehavioralOracleOnTree, flushStageCheckpointMetadata, hasColdCertificationOnTree, verificationProfileId, prepareStageCheckpointForResume, recordStageGates, resolveConvergenceCacheKey, rollbackIntegrationToTree, runCadreFlowUnwrapped, runFullVerification, type FullVerifyOutcome, } from '../../convergence/helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
@@ -49,11 +49,11 @@ import {
   buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from '../../convergence/remediation.js';
 import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
 import {
-  collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
+  assertStage5E2eTestPaths, collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, filterStage5E2eTestEdits, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, stage5E2eTestPath, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
 import {
   launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, parseStopBoundary, type Stage5Output } from '../../types.js';
 import { LedgerCheckpointAdapter } from '../../runtime/checkpoint-adapter.js';
-import { normalizeRepoRelativePath, overlayScopedDelta } from '../../../workspace/paths.js';
+import { normalizeRepoRelativePath } from '../../../workspace/paths.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
@@ -1115,6 +1115,7 @@ const e2eEvidenceSchema = z.object({
 const finalizationRoleProgressSchema = finalizationIntegrationSchema.extend({
   completed: z.boolean(),
   retry: z.boolean().optional(),
+  repairPromoted: z.boolean().optional(),
 }).strict();
 
 const finalizationProgressSchema = z.object({
@@ -1143,18 +1144,17 @@ function finalizationRoleTaskId(role: FinalizationRole): string {
   return `stage5-final-${role}`;
 }
 
-function e2eTestPath(path: string): boolean {
-  return isTestFilePath(path)
-    || /(?:^|\/)(?:fixtures?|testdata|test-data|snapshots?)\//i.test(path)
-    || /(?:^|\/)(?:e2e|integration|acceptance)(?:[._-]|$)/i.test(path);
-}
-
 function partialE2eEvidence(output: E2eTesterOutput): E2eEvidence | undefined {
   if (output.status !== 'failed' && output.status !== 'needs-review') return undefined;
   const paths = new Set<string>();
-  for (const path of [...output.outputFiles, ...output.suites.map((suite) => suite.filePath)]) {
+  const suitePaths = new Set<string>();
+  for (const suite of output.suites) {
+    const path = normalizeRepoRelativePath(suite.filePath);
+    if (path) { suitePaths.add(path); paths.add(path); }
+  }
+  for (const path of output.outputFiles) {
     const normalized = normalizeRepoRelativePath(path);
-    if (normalized && e2eTestPath(normalized)) paths.add(normalized);
+    if (normalized && stage5E2eTestPath(normalized)) paths.add(normalized);
   }
   return {
     status: output.status,
@@ -1163,8 +1163,8 @@ function partialE2eEvidence(output: E2eTesterOutput): E2eEvidence | undefined {
     testPaths: [...paths].sort(),
     suites: output.suites.filter((suite) => {
       const path = normalizeRepoRelativePath(suite.filePath);
-      return path !== undefined && e2eTestPath(path);
-    }),
+      return path !== undefined && suitePaths.has(path);
+    }).map((suite) => ({ ...suite, filePath: normalizeRepoRelativePath(suite.filePath)! })),
   };
 }
 
@@ -1257,6 +1257,7 @@ async function recoverFinalizationProgress(
           commitOid, treeOid: receipt.resultTreeOid,
           completed: prior?.completed === true && prior.treeOid === receipt.resultTreeOid,
           ...(prior?.retry ? { retry: true } : {}),
+          repairPromoted: false,
         };
       }
     }
@@ -1271,6 +1272,7 @@ async function recoverFinalizationProgress(
         state.roles[role] = {
           commitOid: next.commitOid, treeOid: next.receipt.resultTreeOid, completed: false,
           ...(current.retry ? { retry: true } : {}),
+          repairPromoted: true,
         };
       } else if (next.receipt.taskId === finalizationRoleTaskId('doc-writer') && role === 'e2e-tester') {
         state.roles[role] = { ...state.roles[role]!, completed: true };
@@ -1310,12 +1312,12 @@ async function restoreCompletedFinalizationRoles(
     }
     const diffs = await ctx.gitRepo.diffTrees(tip.activeTree, prior.treeOid);
     const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-      generation: ctx.getGeneration(), planHash: ctx.getRunPlanHash(), kind: 'stage',
+      generation: ctx.getGeneration(), planHash: ctx.getRunPlanHash(), kind: prior.repairPromoted ? 'repair' : 'stage',
       taskId: finalizationRoleTaskId(role), expectedParentCommit: tip.activeCommit,
       resultTreeOid: prior.treeOid, authoredDelta: authoredDeltaFromDiffs(diffs),
       subject: `aamf: stage5 ${role} checkpoint replay`,
     });
-    state.roles[role] = { commitOid: promoted.commitOid, treeOid: promoted.treeOid, completed: prior.completed };
+    state.roles[role] = { ...prior, commitOid: promoted.commitOid, treeOid: promoted.treeOid };
   }
 }
 
@@ -1341,8 +1343,8 @@ async function runFinalizationRole(
   role: FinalizationRole,
   description: string,
   parentSpanId?: string,
-  promoted?: FinalizationIntegration,
-  onPromotion?: (integration: FinalizationIntegration) => void,
+  promoted?: FinalizationIntegration & { readonly repairPromoted?: boolean },
+  onPromotion?: (integration: FinalizationIntegration, repair: boolean) => void,
   onFailure?: () => void,
   e2eEvidence?: E2eEvidence,
   onE2eEvidence?: (evidence: E2eEvidence | undefined) => void,
@@ -1364,8 +1366,8 @@ async function runFinalizationRoleImpl(
   role: FinalizationRole,
   description: string,
   roleSpanId: string,
-  promoted?: FinalizationIntegration,
-  onPromotion?: (integration: FinalizationIntegration) => void,
+  promoted?: FinalizationIntegration & { readonly repairPromoted?: boolean },
+  onPromotion?: (integration: FinalizationIntegration, repair: boolean) => void,
   onFailure?: () => void,
   e2eEvidence?: E2eEvidence,
   onE2eEvidence?: (evidence: E2eEvidence | undefined) => void,
@@ -1381,6 +1383,8 @@ async function runFinalizationRoleImpl(
   const tip = await readIntegrationTip(ctx);
   const baseCommit = promoted?.commitOid ?? tip.activeCommit;
   const baseTree = promoted?.treeOid ?? tip.activeTree;
+  const recoveredRepair = promoted?.repairPromoted
+    ?? (promoted ? (await ctx.gitRepo.readReceipt(promoted.commitOid)).kind === 'repair' : false);
 
   let activeCommit = baseCommit;
   let activeTree = baseTree;
@@ -1450,16 +1454,13 @@ async function runFinalizationRoleImpl(
       );
       let nextTree = snapshotTree;
       if (partialE2e && e2eEvidence) {
-        const diffs = await ctx.gitRepo.diffTrees(baseTree, snapshotTree);
-        const testPaths = new Set(e2eEvidence.testPaths);
-        const scoped = diffs.filter((diff) => testPaths.has(diff.path)).map((diff) => diff.path);
-        if (scoped.length === 0) {
+        nextTree = await filterStage5E2eTestEdits(ctx, baseTree, snapshotTree, lease.path, e2eEvidence);
+        if (nextTree === baseTree) {
           previousRoleError = `${e2eEvidence.summary}${e2eEvidence.notes ? `: ${e2eEvidence.notes}` : ''} (no explicitly reported E2E test edits)`;
           if (roleAttempt >= maxRoleAttempts) throw new Error(`Stage 5 ${role} failed after ${maxRoleAttempts} attempt(s): ${previousRoleError}`);
           ctx.logger.warn(`Stage 5 ${role} failed on attempt ${roleAttempt}/${maxRoleAttempts} (${previousRoleError}); retrying`);
           continue;
         }
-        nextTree = await overlayScopedDelta(ctx.gitRepo, baseTree, snapshotTree, baseTree, scoped);
       }
 
       if (nextTree !== baseTree) {
@@ -1485,7 +1486,7 @@ async function runFinalizationRoleImpl(
         });
         activeCommit = promoted.commitOid;
         activeTree = promoted.treeOid;
-        onPromotion?.({ commitOid: activeCommit, treeOid: activeTree });
+        onPromotion?.({ commitOid: activeCommit, treeOid: activeTree }, false);
       }
       break;
     } finally {
@@ -1522,7 +1523,7 @@ async function runFinalizationRoleImpl(
         parentSpanId: roleSpanId,
       });
     }
-    if (e2eEvidence && verifyRes.passed && attempt === 1) {
+    if (e2eEvidence && verifyRes.passed && attempt === 1 && !recoveredRepair) {
       const gate: GateResult = {
         gateName: `${scopeLabel}-agent`, tier: 3, passed: false, treeOid: activeTree, durationMs: 0,
         findings: [e2eEvidenceFinding(e2eEvidence)],
@@ -1619,6 +1620,7 @@ async function runFinalizationRoleImpl(
       const snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, repairLease.path, {
         findings: verifyRes.results.flatMap((g) => g.findings),
       });
+      if (e2eEvidence) await assertStage5E2eTestPaths(ctx, activeTree, snap.treeOid, e2eEvidence);
       if (snap.treeOid === activeTree) {
         throw verificationFailure(`Stage 5 post-${role} verification failed (resolver produced zero edits): ${pack.summary}`);
       }
@@ -1640,7 +1642,7 @@ async function runFinalizationRoleImpl(
       });
       activeCommit = promoted.commitOid;
       activeTree = promoted.treeOid;
-      onPromotion?.({ commitOid: activeCommit, treeOid: activeTree });
+      onPromotion?.({ commitOid: activeCommit, treeOid: activeTree }, true);
     } finally {
       await repairLease.release();
     }
@@ -1909,8 +1911,8 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                       }
                       if (prior?.retry) delete progress.roles[role];
                       const result = await runFinalizationRole(ctx, role, description, stageSpanId,
-                        prior && !prior.completed && !prior.retry ? prior : undefined, (integration) => {
-                          progress.roles[role] = { ...integration, completed: false };
+                        prior && !prior.completed && !prior.retry ? prior : undefined, (integration, repair) => {
+                          progress.roles[role] = { ...integration, completed: false, repairPromoted: repair };
                           save(execCtx);
                         }, () => {
                           if (progress.roles[role] && !(role === 'e2e-tester' && progress.e2eEvidence)) {
