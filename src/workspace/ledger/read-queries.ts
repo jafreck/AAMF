@@ -8,13 +8,12 @@ import {
   mapAttempt, mapGateResult, mapInvocation, mapObligation, mapRunMeta, mapSafePoint, mapSession, mapSpan, mapUnit,
   mapVerification, num, optNum, optStr, str, type RawRow,
 } from './mappers.js';
-import { getVerificationSourceGenerationsOp } from './projections.js';
 import { readSessionActivity, readSessionTotals, readStageActivity } from './read-aggregates.js';
 import { readCursor, writeCursor, type CursorScope } from './read-cursor.js';
 import type { ReadPage, ReadRevision } from './read-types.js';
 import { getCumulativeMergeMetricsRow } from './telemetry.js';
 import type { ListAttemptsFilter, ListGateResultsFilter, ListInvocationsFilter, ListSpansFilter } from './types.js';
-import { readCostRollup, readHistoricalUnitEvidence, readHistoryCounts, readObligationCounts, readOpenObligations, readUnitBreakdown } from './view-queries.js';
+import { readCostRollup, readHistoryCounts, readObligationCounts, readOpenObligations, readUnitBreakdown } from './view-queries.js';
 
 export const historyCursorScope: CursorScope = {
   view: 'history', scope: [],
@@ -38,8 +37,8 @@ export const timelineSpanCursorScope = (unitId: string): CursorScope => ({
 });
 export const inspectorCursorScope = (kind: string, id: string, includePriorGenerations: boolean): CursorScope => ({
   view: 'inspector', scope: [kind, id, includePriorGenerations],
-  order: kind === 'gate' ? 'findings:ordinal:asc' : 'invocations,attempts,gates,spans:rowid:desc',
-  keys: kind === 'gate' ? ['rowid'] : ['optional-rowid', 'optional-rowid', 'optional-rowid', 'optional-rowid'],
+  order: kind === 'gate' ? 'findings:ordinal:asc' : 'invocations,attempts,gates,spans:rowid:desc;obligations:id:asc',
+  keys: kind === 'gate' ? ['rowid'] : ['optional-rowid', 'optional-rowid', 'optional-rowid', 'optional-rowid', 'optional-text'],
   validateKeys: keys => keys.some(key => key !== null),
 });
 
@@ -107,10 +106,6 @@ export function readSession(db: DatabaseSync, id?: string) {
 export function readInvocation(db: DatabaseSync, id: string) {
   const row = db.prepare('SELECT * FROM invocations WHERE id = ?').get(id);
   return row && mapInvocation(row);
-}
-
-function readActiveSafePoints(db: DatabaseSync) {
-  return db.prepare('SELECT * FROM safe_points WHERE active_line = 1 ORDER BY id').all().map(mapSafePoint);
 }
 
 function safePointSummary(row: RawRow) {
@@ -488,10 +483,10 @@ function gateWhere(scope: ListGateResultsFilter, generation?: number) {
 
 export function readInspector(
   db: DatabaseSync, marker: ReadControl, kind: string, id: string, scope: InspectionScope,
-  includePriorGenerations: boolean, selectedId?: string, page?: ReadPage, complete = false,
+  includePriorGenerations: boolean, selectedId?: string, page?: ReadPage, complete = false, includeEvidence = true,
 ) {
   const layout = inspectorCursorScope(kind, id, includePriorGenerations);
-  const keys = readCursor(page, marker, layout) as readonly (number | null)[] | undefined;
+  const keys = readCursor(page, marker, layout) as readonly [number | null, number | null, number | null, number | null, string | null] | undefined;
   const meta = readMeta(db, marker);
   if (!meta) return undefined;
   const current = meta.generation;
@@ -531,12 +526,19 @@ export function readInspector(
     json_array_length(gate_results.findings_json) AS finding_count`;
   const rawGates = gateFilter ? boundedRows(db, 'gate_results', gateFilter, limit, keys?.[2], undefined, gateColumns) : [];
   const rawSpans = spanFilter ? boundedRows(db, 'activity_spans', spanFilter, limit, keys?.[3]) : [];
+  const obligationAfter = keys?.[4];
+  const rawObligations = kind !== 'unit' || obligationAfter === null ? [] : db.prepare(`SELECT obligation_id, kind,
+    subject, owner_task_id, unit_id, status, evidence_tree, evidence_json, waiver_reason FROM obligations WHERE unit_id = ?
+    ${obligationAfter === undefined ? '' : 'AND obligation_id > ?'} ORDER BY obligation_id ${limit === undefined ? '' : 'LIMIT ?'}`)
+    .all(id, ...(obligationAfter === undefined ? [] : [obligationAfter]), ...(limit === undefined ? [] : [limit + 1]));
   const trim = (rows: readonly RawRow[]) => limit === undefined ? rows : rows.slice(0, limit);
-  const next = limit === undefined ? [] : [rawInv, rawAttempts, rawGates, rawSpans]
-    .map(rows => rows.length > limit ? num(rows[limit - 1]?.['read_rowid']) : null);
+  const next = limit === undefined ? [] : [
+    ...[rawInv, rawAttempts, rawGates, rawSpans].map(rows => rows.length > limit ? num(rows[limit - 1]?.['read_rowid']) : null),
+    rawObligations.length > limit ? str(rawObligations[limit - 1]?.['obligation_id']) : null,
+  ];
   const invocations = invocation ? [invocation] : trim(rawInv).map(mapInvocation);
   const selected = selectedId ?? (kind === 'invocation' ? id : invocations[0]?.id);
-  const selectedRow = selected === undefined || invWhere === undefined ? undefined
+  const selectedRow = !includeEvidence || selected === undefined || invWhere === undefined ? undefined
     : db.prepare(`SELECT transcript_path FROM invocations ${invWhere.sql} ${invAnchor ? `AND (${invAnchor})` : ''} AND id = ?`)
       .get(...invWhere.values, selected);
   const directSpan = invocation?.spanId === undefined ? undefined
@@ -549,23 +551,15 @@ export function readInspector(
   const latestFilterSql = latestFilter && spanWhere(latestFilter, current);
   const latest = latestFilterSql && db.prepare(`SELECT * FROM activity_spans ${latestFilterSql.sql} ORDER BY rowid DESC LIMIT 1`)
     .get(...latestFilterSql.values);
-  const stage5 = kind === 'stage' && scope.spans?.stage === 5;
-  const safePoints = stage5 ? readActiveSafePoints(db) : [];
-  const finalTreeOid = (safePoints.find(row => row.name === 'final') ?? safePoints.find(row => row.name === 'verified'))?.treeOid ?? '';
   return {
     meta, invocation, point, round, unit, task, latest: latest && mapSpan(latest), plan, proposedUnits,
     session: kind === 'session' ? readSession(db, id) : undefined,
     tasks: kind === 'unit' ? listTaskRows(db, { unitId: id }) : [],
-    obligations: stage5 ? listObligationRows(db) : kind === 'unit' ? listObligationRows(db, { unitId: id }) : [],
-    certificates: stage5 ? listUnitRows(db).flatMap(unit => unit.cert ? [unit.cert] : []) : [],
-    historicalUnitEvidence: stage5 ? readHistoricalUnitEvidence(db) : undefined, finalTreeOid,
+    obligations: trim(rawObligations).map(mapObligation),
     unitBreakdown: kind === 'unit' ? readUnitBreakdown(db, id, generation) : [],
-    verificationProfileId: stage5 ? readSession(db, marker.ownerSessionId)?.configuration?.verificationProfileId : undefined,
-    effectiveGates: !finalTreeOid ? [] : getVerificationSourceGenerationsOp(db, current, finalTreeOid).flatMap(source =>
-      db.prepare(`SELECT ${GATE_COLUMNS} FROM gate_results WHERE generation = ? AND tree_oid = ?
-        ${source === current ? '' : 'AND passed = 1'} ORDER BY rowid`).all(source, finalTreeOid).map(mapGateResult)),
     invocations, selected,
-    locator: invocation?.id === selected ? invocation?.transcriptPath : optStr(selectedRow?.['transcript_path']),
+    locator: !includeEvidence ? undefined
+      : invocation?.id === selected ? invocation?.transcriptPath : optStr(selectedRow?.['transcript_path']),
     attempts: trim(rawAttempts).map(mapAttempt),
     gates: (directGate ? [directGate] : trim(rawGates)).map(row => ({
       ...mapGateResult(row), findingCount: num(row['finding_count']),

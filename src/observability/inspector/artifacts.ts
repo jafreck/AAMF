@@ -56,9 +56,6 @@ function classifyUnitActivityKind(
       : { kind: 'unit-gate-audit', label: 'Unit Semantic Audit' };
   }
   if (role === 'resolver') return { kind: 'resolver', label: 'Unit Resolver' };
-  if (role === 'api-evolver' || role === 'evolution') {
-    return { kind: 'api-evolution', label: 'API Evolution' };
-  }
   return { kind: role, label: role };
 }
 

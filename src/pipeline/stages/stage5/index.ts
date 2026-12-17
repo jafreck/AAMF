@@ -25,6 +25,7 @@ import {
   formatObligationClosureReason,
   openAuditDebtUnits,
 } from '../../../verification/index.js';
+import { parseScalarWithSchema, Stage5AssuranceReceiptSchema } from '../../../workspace/ledger-schemas.js';
 import {
   flushStageCheckpointMetadata,
   hasBehavioralOracleOnTree,
@@ -73,7 +74,17 @@ export async function runStage5(
   return runWithSpan(
     ctx,
     { stage: 5, kind: 'stage', label: 'Stage 5: Cross-Unit Parity Audit & Finalization' },
-    (stageSpanId) => runStage5Impl(ctx, stageSpanId, input),
+    async (stageSpanId, setResult) => {
+      const output = await runStage5Impl(ctx, stageSpanId, input);
+      setResult({ meta: { assurance: parseScalarWithSchema({
+        assuranceLevel: output.report.assuranceLevel,
+        assuranceReasons: output.report.assuranceReasons,
+        obligationClosed: output.report.obligations.closure.closed,
+        treeOid: output.report.finalTreeOid,
+        sourceRevision: output.report.revision,
+      }, Stage5AssuranceReceiptSchema, 'Stage 5 assurance') } });
+      return output;
+    },
   );
 }
 

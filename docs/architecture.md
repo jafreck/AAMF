@@ -9,7 +9,7 @@ AAMF analyzes the source code and helps agents create a migration plan. Agents t
 ## Ownership Boundaries
 
 - **[Cadre](https://github.com/jafreck/CADRE) (`@cadre-dev/framework`)** runs the flow: Ready-DAG scheduling, loops and gates, subprocess lifecycle, OS confinement, worktree pooling, cancellation and checkpoint contracts.
-- **Lore (`@jafreck/lore`)** owns SCIP structural indexing, symbol/call/type graph queries, structural clustering and the in-process MCP servers agents query.
+- **Lore (`@jafreck/lore`)** owns SCIP structural indexing, symbol/call/type graph queries, structural clustering and the in-process MCP servers agents query. The [advisory target index](../src/analysis/target-index.ts) materializes the published Git tree, not the live checkout; tree diffs account for deleted files during incremental updates.
 - **AAMF** owns migration policy: the `MigrationSpec`, Language Packs, decomposition and context slicing, role prompts and model routing, the Git ref authority and run ledger, the verification pyramid and obligation ledger, and reports.
 
 AAMF performs no LLM reasoning itself. Stages use `launchStageAgent` to bind the source, worktree, cache, MCP servers and cancellation signal. AAMF selects the model and enforces concurrency and token budgets. Every physical attempt, including retries and replay, goes through Cadre's `AgentLauncher.launchAgent` and shared rate-limit gate. The AAMF backend uses the host sandbox supplied by Cadre, preserving the lease environment and recording one usage receipt per attempt.
@@ -71,6 +71,8 @@ Ledger commands commit complete facts under one synchronous, owner- and generati
 A command that changes projected facts advances the revision once in that transaction. Rolled-back and idempotent commands do not advance it. SSE advertises revisions and availability, not rows or full snapshots. Dashboard readers use short, read-only transactions; the revision and the facts in each result come from the same commit. Clients request replacement summaries; Cadre's operational checkpoint writes and WAL checkpoints do not invalidate the UI. A Stage 5 report records the revision it observed and can legitimately precede the terminal run outcome.
 
 Live summaries materialize the current graph, bounded recent activity, and SQL rollups for exact totals. Scoped timeline, history, convergence, and inspector pages carry the revision they read. Offline export deliberately traverses those recorded views, rejecting mixed revisions and oversized output.
+
+Stage 5 records the report's assurance verdict, tree and source revision when its activity span finishes successfully. The inspector reads that outcome without re-evaluating the run's evidence; assurance is unavailable until the producer records it.
 
 Actual gate work reserves a verification execution before dispatch. Gate outcomes link to that execution, which owns the candidate tree, actual verification tree (including temporary wiring), scope, session, generation, and applicable activity span and recorded round. A policy decision (for example deferral or synthesized audit assurance) is a separate receipt referencing the original result or naming its decision context; it does not add execution time or certify that a verifier ran. Lifecycle work uses its recorded unit/span or convergence scope, not a fabricated DAG task.
 

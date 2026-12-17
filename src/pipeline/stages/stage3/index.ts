@@ -116,8 +116,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
   });
 
-  const skeletonSp = ctx.ledger.getSafePoint('skeleton');
-  const baselineCommit = skeletonSp?.commitOid ?? (await ctx.gitRepo.getTipCommit());
+  const baselineCommit = await ctx.gitRepo.getTipCommit();
 
   // Start advisory target index (non-blocking if unavailable)
   if (ctx.targetIndex) {

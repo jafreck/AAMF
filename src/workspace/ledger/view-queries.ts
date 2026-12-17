@@ -248,15 +248,6 @@ export function readHistoryCounts(db: DatabaseSync) {
   };
 }
 
-export function readHistoricalUnitEvidence(db: DatabaseSync) {
-  return new Map(db.prepare(`WITH matches AS (
-    SELECT j.value ->> '$.treeOid' AS tree, j.value ->> '$.unitId' AS unit,
-      ROW_NUMBER() OVER (PARTITION BY j.value ->> '$.treeOid' ORDER BY s.rowid DESC, j.key DESC) AS position
-    FROM safe_points s, json_each(s.unit_certs_json) j
-    WHERE s.active_line = 1 AND (j.value ->> '$.treeOid') IN (SELECT evidence_tree FROM obligations WHERE evidence_tree IS NOT NULL)
-  ) SELECT tree, unit FROM matches WHERE position = 1`).all().map(row => [String(row['tree']), String(row['unit'])]));
-}
-
 export function readTimelineUnitMetrics(db: DatabaseSync, unitId: string, generation: number) {
   const row = db.prepare(`SELECT COUNT(*) AS invocations, COALESCE(SUM(duration_ms),0) AS compute_ms,
     COALESCE(SUM(cost_usd),0) AS cost_usd,

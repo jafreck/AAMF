@@ -3,7 +3,7 @@ import { inspectorCursorScope, type InspectionScope, type readInspector } from '
 import { readCursor } from '../../workspace/ledger/read-cursor.js';
 import type { ReadPage } from '../../workspace/ledger/read-types.js';
 import type { ActivitySpanRow } from '../../workspace/ledger/types.js';
-import { evaluateRunAssurance } from '../../verification/assurance.js';
+import { parseScalarWithSchema, Stage5AssuranceReceiptSchema } from '../../workspace/ledger-schemas.js';
 import { readDashboardLedger, throwIfLedgerFailed } from '../ledger-availability.js';
 import { STAGE_META } from '../projector/ledger-health.js';
 import { taskStatus } from '../projector/stage-projection.js';
@@ -73,23 +73,16 @@ function describeEntity(data: NonNullable<ReturnType<typeof readInspector>>, kin
         title: binding?.name ?? `Unit ${id}`, status: unit?.status,
         plan: binding && { sourceFiles: binding.sourceFiles, ownedPaths: [binding.targetPath], symbolNames: [], acceptanceCriteria: [] },
         summary: { unitVersion: unit?.unitVersion, targetPath: unit?.targetPath },
-        obligations: data.obligations, tasks,
+        tasks,
       };
     }
     case 'stage': {
       const stage = scope.spans?.stage ?? 0;
-      if (stage !== 5) return { title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest) };
-      const assurance = evaluateRunAssurance({
-        finalTreeOid: data.finalTreeOid,
-        verificationProfileId: data.verificationProfileId,
-        gateResults: data.effectiveGates.map(gate => ({ ...gate, tier: 3 })),
-        obligations: data.obligations,
-        unitCertificates: data.certificates,
-        historicalUnitEvidence: data.historicalUnitEvidence,
-      });
+      const assurance = latest?.status === 'ok' ? latest.meta?.['assurance'] : undefined;
       return {
         title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest),
-        summary: { assuranceLevel: assurance.level, assuranceReasons: assurance.reasons, obligationClosed: assurance.closure.closed },
+        assurance: stage !== 5 ? undefined : assurance === undefined ? null
+          : parseScalarWithSchema(assurance, Stage5AssuranceReceiptSchema, `Stage 5 assurance (${latest?.spanId})`),
       };
     }
     case 'session': {
@@ -145,7 +138,7 @@ async function loadInspection(
 ): Promise<EntityInspectionPayload> {
   const scope = entityScope(kind, id);
   const { availability, data } = readDashboardLedger(join(stateDir, 'run.db'), reader => {
-    const raw = reader.inspector(kind, id, scope, options.includePriorGenerations !== false, options.invocationId, page, complete);
+    const raw = reader.inspector(kind, id, scope, options.includePriorGenerations !== false, options.invocationId, page, complete, options.includeEvidence !== false);
     if (!raw) return {
       facts: {
         kind, id, title: `${kind} ${id}`, runId: reader.marker.runId, revision: reader.marker.revision,
@@ -161,6 +154,7 @@ async function loadInspection(
       kind, id, title: `${kind} ${id}`, runId: reader.marker.runId, revision: reader.marker.revision, currentGeneration: raw.meta.generation,
       ...describeEntity(raw, kind, id, scope),
       invocations, attempts, gates, spans, selectedInvocationId: selected,
+      obligations: kind === 'unit' ? raw.obligations : undefined,
       breakdown: kind === 'unit' ? computeUnitBreakdown(raw.unitBreakdown) : undefined,
       nextCursor: raw.nextCursor,
       trace: buildChronologicalTrace({ invocations, attempts, gates, spans }),

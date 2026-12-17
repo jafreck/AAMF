@@ -269,6 +269,16 @@ export const ModelProfileSchema = z.object({
 
 export type ModelProfile = z.infer<typeof ModelProfileSchema>;
 
+export function claudeModelControlError(profile: { effort?: EffortLevel; context?: string | null }): string | undefined {
+  if (profile.effort === 'none' || profile.effort === 'minimal') {
+    return `Claude Code does not support reasoning effort "${profile.effort}"; use low, medium, high, xhigh, or max`;
+  }
+  if (typeof profile.context === 'string' && profile.context !== 'default') {
+    return `Claude Code does not support context "${profile.context}"; omit it or use "default"`;
+  }
+  return undefined;
+}
+
 export const DEFAULT_MODEL_TIERS = {
   fast: { model: 'claude-haiku-4.5', effort: 'low' as const },
   balanced: { model: 'claude-sonnet-4.5', effort: 'medium' as const },
@@ -325,7 +335,16 @@ export const AgentsSpecSchema = z.object({
   tokenBudget: z.number().int().positive().optional(),
   replayDir: z.string().min(1).optional(),
   allowGenericReplayFallback: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((agents, ctx) => {
+  if (agents.runtime !== 'claude-code') return;
+  const check = (profile: { effort?: EffortLevel; context?: string | null }, path: string[]): void => {
+    const message = claudeModelControlError(profile);
+    if (message) ctx.addIssue({ code: 'custom', path, message });
+  };
+  for (const [tier, profile] of Object.entries(agents.tiers)) check(profile, ['tiers', tier]);
+  for (const [role, profile] of Object.entries(agents.byRole ?? {})) check(profile, ['byRole', role]);
+  if (agents.retryEscalation) check(agents.retryEscalation, ['retryEscalation']);
+});
 
 export type AgentsSpec = z.infer<typeof AgentsSpecSchema>;
 

@@ -143,10 +143,87 @@ it('advertises only committed revisions and reconnect replaces removed graph dat
     const replacement = (await summary()).snapshot;
     expect(replacement).toMatchObject({ runId: 'real', units: [], revision: beforeCheckpoint?.revision });
     expect((await summary()).snapshot).toEqual(replacement);
+
+    second.close();
+    ledger.close();
+    ledger = undefined;
+    await rm(dbPath);
+    expect((await summary()).snapshot).toMatchObject({ runId: 'waiting', units: [] });
+    expect(await (await fetch(new URL('/api/timeline', url))).json()).toMatchObject({ runId: 'waiting', units: [] });
+    ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'replacement', planHash: 'another-plan', activeCommit: 'another-commit' });
+    second = await subscribe(url);
+    expect(await second.next()).toEqual({ state: 'ready', ...ledger.getRevision() });
+    expect((await summary()).snapshot).toMatchObject({ runId: 'replacement', revision: ledger.getRevision()?.revision });
   } finally {
     first?.close();
     second?.close();
     ledger?.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('distinguishes an empty ledger from an unsupported version without changing the database', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-dashboard-schema-'));
+  const dbPath = join(dir, 'run.db');
+  const server = new MigrationVisualizerServer({ stateDir: dir, port: 0 });
+  let stream: Awaited<ReturnType<typeof subscribe>> | undefined;
+  try {
+    await writeFile(dbPath, '');
+    const { url } = await server.start();
+    stream = await subscribe(url);
+    expect(await stream.next()).toEqual({ state: 'uninitialized' });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('CREATE TABLE legacy (id TEXT); PRAGMA user_version = 4');
+      expect(await stream.next()).toEqual({ state: 'unsupported' });
+      for (const path of ['/api/inspect/stage/5', '/api/convergence/5', '/api/evidence/invocation/legacy']) {
+        const response = await fetch(new URL(path, url));
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({ ledgerState: 'unsupported' });
+      }
+      expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+    } finally {
+      db.close();
+    }
+  } finally {
+    stream?.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps an explicit plan preview unexecuted even with a conflicting run directory', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-dashboard-preview-'));
+  const file = join(dir, 'plan.json');
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  const server = new MigrationVisualizerServer({ stateDir: dir, planPath: file, port: 0, maxWorkers: 3 });
+  let stream: Awaited<ReturnType<typeof subscribe>> | undefined;
+  try {
+    ledger.initRun({ runId: 'other-run', activeCommit: 'commit', planHash: 'hash' });
+    await writeFile(file, JSON.stringify({
+      units: [{ id: 'preview-unit' }],
+      tasks: [{ id: 'preview-task', unitId: 'preview-unit', difficulty: 'low', estimatedLines: 5, ownedPaths: ['src/file.ts'] }],
+    }));
+    const { url } = await server.start();
+    const get = (path: string) => fetch(new URL(path, url));
+    const { snapshot } = await (await get('/api/snapshot')).json() as VisualizerPayload;
+    expect(snapshot).toMatchObject({
+      runId: 'plan-preview', runStatus: 'plan-preview', maxWorkers: 3, currentStage: 2,
+      units: [{ unitId: 'preview-unit', totalTasks: 1 }],
+      tasks: [{ taskId: 'preview-task', status: 'pending', ownedPaths: ['src/file.ts'] }],
+    });
+    expect(snapshot.revision).toBeUndefined();
+    expect(await (await get('/api/logs')).json()).toEqual({ logs: [], state: 'absent' });
+    for (const path of ['/api/history', '/api/inspect/unit/preview-unit', '/api/convergence/5', '/api/evidence/invocation/call']) {
+      expect((await get(path)).status).toBe(404);
+    }
+    stream = await subscribe(url);
+    expect(await stream.next()).toEqual({ state: 'preview' });
+  } finally {
+    stream?.close();
+    ledger.close();
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -180,6 +257,9 @@ it('serves revision-scoped pages and exact evidence, and reports a malformed led
     const { url } = await server.start();
     const get = (path: string) => fetch(new URL(path, url));
     const revision = writer.getRevision()?.revision;
+    const html = await (await get('/')).text();
+    expect(html).toContain('"liveEndpoint":"/api/events"');
+    expect((await fetch(new URL('/api/snapshot', url), { method: 'POST' })).status).toBe(405);
     const history = await (await get('/api/history?limit=1')).json() as HistoryPayload;
     expect(history).toMatchObject({ runId: 'views', revision, nextCursor: expect.any(String), invocations: [{ id: 'two' }] });
     const historyCursor = encodeURIComponent(history.nextCursor!);
@@ -191,6 +271,7 @@ it('serves revision-scoped pages and exact evidence, and reports a malformed led
       breakdown: [expect.objectContaining({ count: 2 })],
     });
     expect(await (await get('/api/timeline?limit=1')).json()).toMatchObject({ revision, units: [{ unitId: 'u' }] });
+    expect(await (await get('/api/timeline?unitId=u')).json()).toMatchObject({ revision, unitId: 'u', spans: [] });
     const inspection = await (await get('/api/inspect/stage/4?limit=1')).json() as EntityInspectionPayload;
     expect(inspection).toMatchObject({ revision, nextCursor: expect.any(String), invocations: [{ id: 'two' }] });
     expect(await (await get(`/api/inspect/stage/4?limit=1&cursor=${inspection.nextCursor}`)).json())
@@ -208,6 +289,10 @@ it('serves revision-scoped pages and exact evidence, and reports a malformed led
     expect(await (await get('/api/logs?unitId=u')).json()).toMatchObject({ state: 'available', logs: [{ message: 'exact diagnostic' }] });
     expect((await get('/api/inspect/unit/u?offset=-1')).status).toBe(400);
     expect((await get('/api/history?limit=201')).status).toBe(400);
+    expect((await get('/api/convergence/5?limit=0')).status).toBe(400);
+    for (const path of ['/api/evidence/invocation/%ZZ', '/api/layout/unit/%ZZ', '/api/inspect/unit/%ZZ']) {
+      expect((await get(path)).status).toBe(400);
+    }
     expect((await get('/api/inspect/no-such-kind/u')).status).toBe(400);
     expect((await get('/api/state')).status).toBe(404);
 

@@ -83,6 +83,16 @@ export function renderInspectorOverview(
   }
 
   const metrics: [string, string][] = [];
+  if (d.assurance === null) {
+    parts.push('<p class="muted">No recorded assurance verdict.</p>');
+  } else if (d.assurance) {
+    const { assuranceLevel, assuranceReasons, obligationClosed, treeOid, sourceRevision } = d.assurance;
+    metrics.push(['Assurance', assuranceLevel], ['Obligation closure', obligationClosed ? 'Closed' : 'Not closed'],
+      ['Assessed tree', treeOid], ['Evidence revision', String(sourceRevision)]);
+    if (assuranceReasons.length > 0) {
+      parts.push(`<ul>${assuranceReasons.map(reason => `<li>${esc(reason)}</li>`).join('')}</ul>`);
+    }
+  }
   const activeMs =
     typeof sum.activeWallMs === 'number'
       ? sum.activeWallMs

@@ -193,7 +193,9 @@ export function renderInspector(state: VisualizerState): void {
   } else if (state.inspectorTab === 'logs') {
     body.innerHTML = renderInspectorLogs(state, d);
   }
-  if (more) body.insertAdjacentHTML('beforeend', more);
+  if (more && (state.inspectorTab === 'trace' || (state.inspectorTab === 'overview' && d.kind === 'unit'))) {
+    body.insertAdjacentHTML('beforeend', more);
+  }
 }
 
 export async function inspectEntity(

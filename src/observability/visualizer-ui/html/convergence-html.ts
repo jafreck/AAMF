@@ -93,10 +93,9 @@ export function renderStage4PanelContentHtml(
     + `<h2 class="stage4-title">Stage ${stage}: ${stage === 4 ? 'Functional &amp; Oracle Convergence' : 'Parity Audit &amp; Finalization'}</h2>`
     + `<span class="pill" id="stage4-status-pill">${escapeHtml(phase)}</span>`
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(formatStage4RoundPillLabel(view))}</span></div>`
-    + `<div class="stage4-head-right">Recorded elapsed: ${escapeHtml(formatDuration(view.elapsedMs))} · Estimate: ${escapeHtml(formatCostUsd(view.totalCostUsd))}</div></div>`
-    + `<section class="panel-card"><div class="panel-card-head"><span>Latest recorded gates</span>`
-    + `<button type="button" class="ctrl-btn ctrl-btn-sm" data-inspect-kind="stage" data-inspect-id="${stage}" data-inspect-tab="trace">Inspect stage activity</button>`
-    + '</div>'
+    + `<div class="stage4-head-right">Recorded elapsed: ${escapeHtml(formatDuration(view.elapsedMs))} · Estimate: ${escapeHtml(formatCostUsd(view.totalCostUsd))}`
+    + ` <button type="button" class="ctrl-btn" data-inspect-kind="stage" data-inspect-id="${stage}">Inspect Stage ${stage}</button></div></div>`
+    + `<section class="panel-card"><div class="panel-card-head"><span>Latest recorded gates</span></div>`
     + ((view.latestGateCount ?? 0) > view.latestGates.length
       ? `<p class="muted">Showing ${view.latestGates.length} of ${view.latestGateCount} latest gates.</p>` : '')
     + `<div class="stage4-gates-grid">${view.latestGates.map(gateCard).join('')}</div></section>`

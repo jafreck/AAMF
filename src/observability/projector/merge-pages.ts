@@ -38,6 +38,7 @@ export function mergeInspectionPage(previous: EntityInspectionPayload, next: Ent
     attempts,
     gates: [...previous.gates, ...next.gates],
     spans: [...previous.spans, ...next.spans],
+    obligations: next.kind === 'unit' ? [...(previous.obligations ?? []), ...(next.obligations ?? [])] : undefined,
     trace: [...previous.trace, ...next.trace].filter(row => row.kind !== 'span' || !attemptIds.has(row.id))
       .sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id)),
   };

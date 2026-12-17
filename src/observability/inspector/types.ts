@@ -10,6 +10,7 @@ import type {
   ObligationRecord,
   SafePointRecord,
 } from "../../spec/contracts.js";
+import type { Stage5AssuranceReceipt } from "../../workspace/ledger-schemas.js";
 import type {
   ActivitySpanRow,
   InvocationMetering,
@@ -172,6 +173,7 @@ export interface EntityInspectionPayload {
   readonly status?: string;
   readonly currentGeneration?: number;
   readonly summary?: Record<string, unknown>;
+  readonly assurance?: Stage5AssuranceReceipt | null;
   readonly plan?: NodePlanMetadata;
   readonly invocations: readonly NodeInvocationDetail[];
   readonly selectedInvocationId?: string;

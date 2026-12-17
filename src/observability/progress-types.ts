@@ -411,11 +411,6 @@ export function isSyntheticLifecycleTaskId(taskId: string): boolean {
   return taskId.startsWith('spine:') || taskId.startsWith('integrate:');
 }
 
-export function roundProgressNumber(value: number, decimals = 4): number {
-  const factor = Math.pow(10, decimals);
-  return Math.round(value * factor) / factor;
-}
-
 export function normalizeSnapshotMetering(
   snapshot: Pick<ProgressSnapshot, 'invocations'>
     & Partial<Pick<ProgressSnapshot, 'cacheWriteTokens' | 'usageCoverage'>>,

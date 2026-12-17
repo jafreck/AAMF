@@ -126,7 +126,7 @@ export async function exportRecordedVisualization(snapshot: ProgressSnapshot, st
       const key = JSON.stringify([kind, id]);
       if (Object.hasOwn(inspections, key)) continue;
       const detail = await collect(page => loadExportInspection(stateDir, kind, id, page), mergeInspectionPage,
-        page => [page.invocations, page.attempts, page.gates, page.spans, page.trace]);
+        page => [page.invocations, page.attempts, page.gates, page.spans, page.obligations, page.trace]);
       inspections[key] = detail;
     }
     checkRevision();

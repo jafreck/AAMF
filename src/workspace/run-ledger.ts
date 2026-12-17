@@ -65,7 +65,7 @@ import {
 } from './ledger/gates-and-flows.js';
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readConvergenceRoundCount, readConvergenceRows, readConvergenceSummary, readCostRollup, readGraphActivity,
-  readHistoricalUnitEvidence, readHistoryCounts, readHistoryFailures, readObligationCounts, readOpenObligations, readSessionRollup, readStageRollup,
+  readHistoryCounts, readHistoryFailures, readObligationCounts, readOpenObligations, readSessionRollup, readStageRollup,
   readTimelineUnitMetrics, readUnitBreakdown } from './ledger/view-queries.js';
 import {
   abortIntentOp,
@@ -703,7 +703,6 @@ export class RunLedger {
   getHistoryCounts() { return readHistoryCounts(this.connection); }
   getObligationCounts() { return readObligationCounts(this.connection); }
   listHistoryFailures(page?: LedgerPage) { return readHistoryFailures(this.connection, page); }
-  getHistoricalUnitEvidence() { return readHistoricalUnitEvidence(this.connection); }
   getTimelineUnitMetrics(unitId: string, generation: number) { return readTimelineUnitMetrics(this.connection, unitId, generation); }
   getUnitBreakdown(unitId: string, generation?: number) { return readUnitBreakdown(this.connection, unitId, generation); }
   countUnits() { return Number(this.db.prepare('SELECT COUNT(*) AS count FROM units').get()!['count']); }

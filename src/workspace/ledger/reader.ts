@@ -42,8 +42,8 @@ class DashboardReader {
   history(page?: ReadPage) { return readHistory(this.db, this.marker, page); }
   convergence(stage: 4 | 5, page?: ReadPage, complete = false) { return readConvergence(this.db, this.marker, stage, page, complete); }
   convergenceOverview(stage: 4 | 5) { return readConvergenceOverview(this.db, this.marker, stage); }
-  inspector(kind: string, id: string, scope: InspectionScope, includePrior: boolean, selected?: string, page?: ReadPage, complete = false) {
-    return readInspector(this.db, this.marker, kind, id, scope, includePrior, selected, page, complete);
+  inspector(kind: string, id: string, scope: InspectionScope, includePrior: boolean, selected?: string, page?: ReadPage, complete = false, includeEvidence = true) {
+    return readInspector(this.db, this.marker, kind, id, scope, includePrior, selected, page, complete, includeEvidence);
   }
   invocation(id: string) { return readInvocation(this.db, id); }
 }

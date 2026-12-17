@@ -1,4 +1,5 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
+import { loadEntityInspection } from '../../../src/observability/node-inspector.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -538,6 +539,16 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(reportJson.status).toBe('unknown');
     expect(reportJson.revision).toBeGreaterThan(0);
     expect(res.stage5!.report.status).toBe('unknown');
+    expect(await loadEntityInspection(stateDir, 'stage', '5', { limit: 1, includeEvidence: false })).toMatchObject({
+      status: 'ok',
+      assurance: {
+        assuranceLevel: res.stage5!.report.assuranceLevel,
+        assuranceReasons: res.stage5!.report.assuranceReasons,
+        obligationClosed: res.stage5!.report.obligations.closure.closed,
+        treeOid: res.stage5!.report.finalTreeOid,
+        sourceRevision: reportJson.revision,
+      },
+    });
     expect(reportMd).toContain('`differentially-verified`');
     expect(reportMd).toContain('status: `unknown`');
     expect(reportMd).not.toContain('status: `running`');
