@@ -192,14 +192,22 @@ export class MergeQueue {
       this.validateUnitBranchDiffs(unitId, diffs, candidate.ownedUnitPaths);
       let authoredDelta = authoredDeltaFromDiffs(diffs);
 
-      const tipCommit = await this.gitRepo.getTipCommit();
-      const tipTreeOid = await this.gitRepo.getCommitTree(tipCommit);
-      const currentUpstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
-      if (!currentUpstreamTips) {
+      const snapshot = await this.writerLock(async () => {
+        const tipCommit = await this.gitRepo.getTipCommit();
+        const upstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
+        if (!upstreamTips || (await this.gitRepo.getTipCommit()) !== tipCommit) return undefined;
+        return {
+          tipCommit,
+          tipTreeOid: await this.gitRepo.getCommitTree(tipCommit),
+          upstreamTips,
+        };
+      });
+      if (!snapshot) {
         this.rebaseRetries += 1;
         this.discardedCandidates += 1;
         continue;
       }
+      const { tipCommit, tipTreeOid, upstreamTips: currentUpstreamTips } = snapshot;
       const staleUpstreams = findStaleUpstreams(verifiedDeps, currentUpstreamTips);
 
       // Compose unit's owned-path delta onto current integration tip (OUTSIDE writerLock).
@@ -326,10 +334,35 @@ export class MergeQueue {
 
         try {
           const kind = candidate.kind ?? 'unit-publish';
-          const unitMeta = candidate.buildUnitMeta?.({
+          const versionByUnit = new Map<string, number>();
+          for (const unitId of new Set([
+            candidate.unitId,
+            ...(candidate.additionalUnitRefUpdates ?? []).map(({ unitId }) => unitId),
+          ])) {
+            versionByUnit.set(
+              unitId,
+              await this.gitRepo.nextUnitVersion(unitId, this.ledger.getUnit(unitId)?.unitVersion),
+            );
+          }
+          const unitVersionRefs = [...versionByUnit].map(([unitId, version]) => ({ unitId, version }));
+          const unitMetaInput = candidate.buildUnitMeta?.({
             dependencyVersions: verifiedDeps,
             resultTreeOid,
           });
+          const unitMeta = unitMetaInput
+            ? {
+                ...unitMetaInput,
+                unitVersion: versionByUnit.get(candidate.unitId)!,
+                ...(unitMetaInput.upgradedDependents
+                  ? {
+                      upgradedDependents: unitMetaInput.upgradedDependents.map((dependent) => {
+                        const version = versionByUnit.get(dependent.unitId);
+                        return version === undefined ? dependent : { ...dependent, unitVersion: version };
+                      }),
+                    }
+                  : {}),
+              }
+            : undefined;
           if (candidate.recordSafeCut && !cutName) {
             cutName = candidate.recordSafeCut.nextCutName();
             while (this.ledger.listPromotionCuts(candidate.generation).some((cut) => cut.name === cutName)
@@ -350,7 +383,8 @@ export class MergeQueue {
             wiringPaths: [],
             gateEvidence: allGateResults,
             ...(unitMeta !== undefined ? { unitMeta } : {}),
-            subject: candidate.subject ?? `aamf: ${kind} ${candidate.unitId}@v${candidate.unitVersion}`,
+            unitVersionRefs,
+            subject: candidate.subject ?? `aamf: ${kind} ${candidate.unitId}@v${versionByUnit.get(candidate.unitId)!}`,
             onProject: candidate.onProject
               ? ({ commitOid, treeOid, receipt }) =>
                   candidate.onProject?.({
@@ -365,7 +399,7 @@ export class MergeQueue {
           await this.gitRepo.updateUnitRef(
             candidate.unitId,
             promoted.commitOid,
-            candidate.unitVersion,
+            versionByUnit.get(candidate.unitId)!,
           );
           const updatedTargetCert = this.ledger.getUnit(candidate.unitId)?.cert;
           if (updatedTargetCert) {
@@ -375,7 +409,7 @@ export class MergeQueue {
             });
           }
           for (const extra of candidate.additionalUnitRefUpdates ?? []) {
-            await this.gitRepo.updateUnitRef(extra.unitId, promoted.commitOid, extra.version);
+            await this.gitRepo.updateUnitRef(extra.unitId, promoted.commitOid, versionByUnit.get(extra.unitId)!);
             const extraCert = this.ledger.getUnit(extra.unitId)?.cert;
             if (extraCert) {
               await this.gitRepo.recordUnitCertificate(this.ledger, {

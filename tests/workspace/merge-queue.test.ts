@@ -327,6 +327,90 @@ describe('MergeQueue & WorktreePool', () => {
     }
   });
 
+  it('allocates all target and co-evolved unit versions before atomically publishing integration', async () => {
+    const { repo, ledger, pool, queue, init } = await createHarness('atomic-unit-versions');
+    try {
+      await repo.updateUnitRef('shared', init.commitOid, 1);
+      const lease = await pool.acquire(init.commitOid);
+      await mkdir(join(lease.path, 'packages/consumer/src'), { recursive: true });
+      await writeFile(join(lease.path, 'packages/consumer/src/index.ts'), 'export const value = 1;\n');
+      const tree = await repo.writeTreeFromDir(lease.path);
+      await lease.release();
+
+      const result = await queue.submitUnitBranch({
+        generation: 0,
+        planHash: 'plan-mq',
+        kind: 'api-evolution',
+        unitId: 'consumer',
+        unitVersion: 1,
+        baseCommit: init.commitOid,
+        authoredTreeOid: tree,
+        ownedUnitPaths: ['packages/consumer'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        additionalUnitRefUpdates: [{ unitId: 'shared', version: 1 }],
+        initialGateResults: [passingGate(tree)],
+        buildUnitMeta: () => ({
+          status: 'certified',
+          unitVersion: 1,
+          dependencyVersions: {},
+          evidenceClass: 'unit-tests-only',
+          prerequisiteContracts: {},
+          upgradedDependents: [{ unitId: 'shared', coEvolved: true, unitVersion: 1 }],
+        }),
+      });
+
+      expect(result.status).toBe('merged');
+      if (result.status !== 'merged') return;
+      expect(result.receipt.unitMeta?.unitVersion).toBe(1);
+      expect(result.receipt.unitMeta?.upgradedDependents).toEqual([
+        { unitId: 'shared', coEvolved: true, unitVersion: 2 },
+      ]);
+      expect(await repo.getRef(repo.unitVersionRef('shared', 1))).toBe(init.commitOid);
+      expect(await repo.getRef(repo.unitVersionRef('shared', 2))).toBe(result.commitOid);
+      expect(await repo.getRef(repo.unitVersionRef('consumer', 1))).toBe(result.commitOid);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('does not advance integration when an immutable version ref conflicts at publication', async () => {
+    const { repo, ledger, pool, queue, init } = await createHarness('version-ref-conflict');
+    try {
+      const lease = await pool.acquire(init.commitOid);
+      await mkdir(join(lease.path, 'packages/consumer/src'), { recursive: true });
+      await writeFile(join(lease.path, 'packages/consumer/src/index.ts'), 'export const value = 2;\n');
+      const tree = await repo.writeTreeFromDir(lease.path);
+      await lease.release();
+      repo.setFaultInjector({
+        afterIntent: async ({ opId }) => {
+          if (opId === 'conflicting-version') {
+            await repo.updateUnitRef('consumer', init.commitOid, 1);
+          }
+        },
+      });
+
+      await expect(queue.submitUnitBranch({
+        opId: 'conflicting-version',
+        generation: 0,
+        planHash: 'plan-mq',
+        unitId: 'consumer',
+        unitVersion: 1,
+        baseCommit: init.commitOid,
+        authoredTreeOid: tree,
+        ownedUnitPaths: ['packages/consumer'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [passingGate(tree)],
+      })).rejects.toThrow('Immutable Git ref');
+      expect(await repo.getTipCommit()).toBe(init.commitOid);
+      expect(ledger.getIntent('conflicting-version')?.state).toBe('aborted');
+    } finally {
+      repo.setFaultInjector();
+      ledger.close();
+    }
+  });
+
   it('re-verifies outside writerLock when upstream dependency evolved in flight and handles deletion + max rebase exhaustion', async () => {
     const { repo, ledger, pool, queue, init } = await createHarness('dep-evolution-rebase', TEST_LANG_PACK, 2);
     try {

@@ -180,7 +180,7 @@ export async function publishCertifiedUnit(
             treeOid,
             commitOid,
             status: gateOutcome.certStatus,
-            unitVersion,
+            unitVersion: receipt.unitMeta?.unitVersion ?? unitVersion,
             dependencyVersions: { ...dependencyVersions },
             profileFingerprint,
             evidenceClass: gateOutcome.evidenceClass,

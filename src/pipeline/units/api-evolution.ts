@@ -535,14 +535,19 @@ export class ApiEvolutionCoordinator {
                   : {}),
               })),
             }),
-            onProject: ({ commitOid, treeOid, dependencyVersions }) => {
+            onProject: ({ commitOid, treeOid, receipt, dependencyVersions }) => {
+              const publishedVersion = receipt.unitMeta?.unitVersion ?? nextVersion;
+              const publishedDependentVersions = new Map(
+                (receipt.unitMeta?.upgradedDependents ?? []).flatMap((dependent) =>
+                  dependent.unitVersion === undefined ? [] : [[dependent.unitId, dependent.unitVersion] as const]),
+              );
               // Atomically upgrade targetUnit's certificate and all active dependents' dependencyVectors
               const upgradedTarget = this.ctx.ledger.upgradeUnitCertificate(
                 generation,
                 targetUnit.id,
                 (existing): UnitCertificate => ({
                   ...existing,
-                  unitVersion: nextVersion,
+                  unitVersion: publishedVersion,
                   commitOid,
                   treeOid,
                   dependencyVersions: { ...dependencyVersions },
@@ -556,7 +561,7 @@ export class ApiEvolutionCoordinator {
                   packageName: existingRow?.packageName ?? targetUnit.packageName,
                   targetPath: targetUnit.targetPath,
                   status: existingRow?.status ?? 'certified',
-                  unitVersion: nextVersion,
+                  unitVersion: publishedVersion,
                   unitCommit: commitOid,
                   certCommit: existingRow?.certCommit,
                   certTree: existingRow?.certTree,
@@ -572,7 +577,7 @@ export class ApiEvolutionCoordinator {
                     ...existing,
                     ...(brokenIdSet.has(depUnit.id)
                       ? {
-                          unitVersion: versionByBrokenId.get(depUnit.id) ?? existing.unitVersion + 1,
+                          unitVersion: publishedDependentVersions.get(depUnit.id) ?? versionByBrokenId.get(depUnit.id) ?? existing.unitVersion + 1,
                           commitOid,
                           treeOid,
                         }
@@ -610,14 +615,15 @@ export class ApiEvolutionCoordinator {
             };
           }
 
+          const publishedVersion = publish.receipt.unitMeta?.unitVersion ?? nextVersion;
           this.ctx.logger.info(
-            `ApiEvolutionCoordinator evolved "${targetUnit.id}" to v${nextVersion} (${evolutionPath}, commit=${publish.commitOid.slice(0, 8)}, upgraded=${activeDependents.length}, wipChecked=${wipDependents.length})`,
+            `ApiEvolutionCoordinator evolved "${targetUnit.id}" to v${publishedVersion} (${evolutionPath}, commit=${publish.commitOid.slice(0, 8)}, upgraded=${activeDependents.length}, wipChecked=${wipDependents.length})`,
           );
 
           return {
             merged: true,
             targetUnit: targetUnit.id,
-            newVersion: nextVersion,
+            newVersion: publishedVersion,
             commitOid: publish.commitOid,
             treeOid: publish.treeOid,
             path: evolutionPath,

@@ -407,12 +407,7 @@ export async function finishRecoveryOp(
 ): Promise<RecoveryIntent> {
   let recovery = initial;
   if (recovery.state === 'done') return recovery;
-  if (recovery.state !== 'promoted') {
-    for (const cert of recovery.preservedUnitCerts) {
-      await host.getCommitTree(cert.commitOid);
-      await host.versionRefCommands(cert.unitId, cert.unitVersion, cert.commitOid);
-    }
-  }
+  if (recovery.state !== 'promoted') await validatePreservedCertificates(host, recovery.preservedUnitCerts);
   if (recovery.state === 'pending') {
     recovery = ledger.fenceRecovery(recovery.id);
     await host.faultInjector?.afterFence?.({
@@ -433,6 +428,11 @@ export async function finishRecoveryOp(
       expectedParentCommit: recovery.oldTip,
       resultTreeOid: recovery.treeOid,
       prerequisiteReceipts: [recovery.targetCommit],
+      unitVersionRefs: recovery.preservedUnitCerts.map((cert) => ({
+        unitId: cert.unitId,
+        version: cert.unitVersion,
+        commitOid: cert.commitOid,
+      })),
       subject:
         recovery.kind === 'rewind'
           ? `aamf: rewind to ${recovery.target}`
@@ -535,6 +535,7 @@ export async function rewindToSafePointOp(
     throw new Error('Cannot rewind uninitialized RunLedger');
   }
   const tipCommit = await host.getTipCommit();
+  await validatePreservedCertificates(host, safePoint.unitCerts);
 
   const recovery = await beginRecoveryOp(host, ledger, {
     id: `rewind:${safePointName}:${meta.generation}:${tipCommit}`,
@@ -555,6 +556,21 @@ export async function rewindToSafePointOp(
     treeOid: finished.treeOid,
     safePoint,
   };
+}
+
+async function validatePreservedCertificates(
+  host: GitReconcileHost,
+  certificates: readonly UnitCertificate[],
+): Promise<void> {
+  for (const cert of certificates) {
+    const actualTree = await host.getCommitTree(cert.commitOid);
+    if (actualTree !== cert.treeOid) {
+      throw new Error(
+        `Cannot restore ${cert.unitId}@v${cert.unitVersion}: certificate tree ${cert.treeOid} does not match commit tree ${actualTree}`,
+      );
+    }
+    await host.versionRefCommands(cert.unitId, cert.unitVersion, cert.commitOid);
+  }
 }
 
 export async function resetUnitAndCertRefsForSafePointOp(

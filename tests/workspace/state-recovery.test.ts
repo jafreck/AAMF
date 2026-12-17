@@ -139,6 +139,7 @@ describe('durable state recovery', () => {
       const firstCert = cert(unit, first.commitOid, first.treeOid);
       await h.repo.recordUnitCertificate(h.ledger, { generation: 0, cert: firstCert });
       await h.repo.recordSafePoint(h.ledger, { generation: 0, name: 'cut-1', kind: 'cut', commitOid: first.commitOid, treeOid: first.treeOid, unitCerts: [firstCert] });
+      expect(h.ledger.getSafePoint('cut-1')?.unitCerts[0]?.commitOid).toBe(first.commitOid);
       const reset = await h.repo.rewindToSafePoint(h.ledger, 'init');
       const nextVersion = await h.repo.nextUnitVersion(unit, h.ledger.getUnit(unit)?.unitVersion);
       expect(nextVersion).toBe(2);
@@ -146,13 +147,17 @@ describe('durable state recovery', () => {
       await h.repo.recordUnitCertificate(h.ledger, { generation: reset.generation, cert: {
         ...cert(unit, second.commitOid, second.treeOid), generation: reset.generation, unitVersion: nextVersion,
       } });
+      expect(h.ledger.getSafePoint('cut-1')?.unitCerts[0]?.commitOid).toBe(first.commitOid);
       const oldVersionRef = h.repo.unitVersionRef(unit, 1);
       const gitDir = `--git-dir=${await h.repo.getGitDir()}`;
       await exec('git', [gitDir, 'update-ref', oldVersionRef, second.commitOid]);
+      const recoveryBeforeFailedPreflight = h.ledger.getRecovery();
       await expect(h.repo.rewindToSafePoint(h.ledger, 'cut-1')).rejects.toBeInstanceOf(ImmutableRefConflictError);
+      expect(h.ledger.getRecovery()).toEqual(recoveryBeforeFailedPreflight);
       expect(await h.repo.getTipCommit()).toBe(second.commitOid);
       expect(h.ledger.getRunMeta()?.generation).toBe(reset.generation);
       await exec('git', [gitDir, 'update-ref', oldVersionRef, first.commitOid]);
+      expect(await h.repo.getRef(oldVersionRef)).toBe(first.commitOid);
       h.repo.setFaultInjector({ afterGitCas: ({ kind }) => { if (kind === 'rewind') throw new Error('crash'); } });
       await expect(h.repo.rewindToSafePoint(h.ledger, 'cut-1')).rejects.toThrow('crash');
       h.repo.setFaultInjector();

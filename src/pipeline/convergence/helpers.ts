@@ -70,7 +70,7 @@ export function verificationProfileId(spec: MigrationSpec): string {
   const { build, lint, test } = spec.target.commands;
   const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
   return createHash('sha256').update(JSON.stringify([
-    build, lint, test, spec.verification.offlineVerify, spec.policy,
+    'deliverable-tree-guard-v2', build, lint, test, spec.verification.offlineVerify, spec.policy,
     captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand,
   ])).digest('hex');
 }
@@ -511,6 +511,7 @@ export async function runVerificationInLease(
             mutationWorkspace: { leaseRoot: lease.leaseRoot, gitRepo: ctx.gitRepo, excludeMatcher: ctx.excludeMatcher },
             ...(gateEnv ? { env: gateEnv } : {}),
             ...(lease.cacheDir ? { writableRoots } : {}),
+            onCommandComplete: async () => assertTreeUnchanged(`${scopeLabel}-oracle`),
             signal: ctx.signal,
           });
         const first = await runOracle();
@@ -520,7 +521,6 @@ export async function runVerificationInLease(
           && isPureTimeoutOracleFailure(first)
           && first.durationMs < oracleTimeoutMs * 0.5
         ) {
-          await assertTreeUnchanged(`${scopeLabel}-oracle`);
           ctx.logger.warn(
             `Stage ${stage} oracle (${scopeLabel}) failed solely due to wall-clock timeout(s); retrying once to rule out transient host contention`,
           );

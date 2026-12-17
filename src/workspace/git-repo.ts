@@ -585,7 +585,7 @@ export class GitWorkspaceRepo {
   private async versionRefCommands(unitId: string, version: number, commitOid: string): Promise<string[]> {
     const ref = this.unitVersionRef(unitId, version);
     const existing = await this.getRef(ref);
-    if (existing === commitOid) return [];
+    if (existing === commitOid) return [`verify ${ref} ${commitOid}`];
     if (existing) throw new ImmutableRefConflictError(ref, commitOid, existing);
     return [`create ${ref} ${commitOid}`];
   }
