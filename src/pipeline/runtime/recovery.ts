@@ -10,6 +10,7 @@ import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verif
 import { SandboxService } from '../../workspace/index.js';
 import { registerUnitPrefixesForPlan } from '../../agents/unit-prefix.js';
 import type { PipelineContext } from './context.js';
+import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output } from './contracts.js';
 
 export function hydrateCumulativeMergeMetrics(ctx: PipelineContext): void {
   const cumulative = ctx.ledger.getCumulativeMergeMetrics();
@@ -18,7 +19,7 @@ export function hydrateCumulativeMergeMetrics(ctx: PipelineContext): void {
 
 export async function hydratePersistedState(
     ctx: PipelineContext,
-    options?: { readonly stageOverride?: number },
+    options?: { readonly stageOverride?: number; readonly flowId?: string; readonly completedStageLimit?: number },
   ): Promise<void> {
     const planDir = join(ctx.stateDir, 'plan');
     const proposalPath = join(planDir, 'architecture-proposal.json');
@@ -26,18 +27,25 @@ export async function hydratePersistedState(
     const charterPath = join(planDir, 'charter.md');
     const frozenPlanPath = join(planDir, 'frozen-plan.json');
 
-    if (await fileExists(proposalPath)) {
+    const limit = options?.completedStageLimit;
+    if ((limit === undefined || limit >= 1) && await fileExists(proposalPath)) {
       ctx.proposal = await readJson<ArchitectureProposal>(proposalPath);
     }
-    if (await fileExists(patternsPath)) {
+    if ((limit === undefined || limit >= 1) && await fileExists(patternsPath)) {
       ctx.patternsMd = await readFile(patternsPath, 'utf-8');
     }
-    if (await fileExists(charterPath)) {
+    if ((limit === undefined || limit >= 1) && await fileExists(charterPath)) {
       ctx.charterMd = await readFile(charterPath, 'utf-8');
     }
-    if (await fileExists(frozenPlanPath)) {
+    if ((limit === undefined || limit >= 2) && await fileExists(frozenPlanPath)) {
       ctx.frozenPlan = await readJson<FrozenPlan>(frozenPlanPath);
       ctx.progress.setPlanSummary(ctx.frozenPlan);
+    }
+    if (limit === undefined || limit >= 1) {
+      const architectPath = join(planDir, 'architect-output.json');
+      const boundaryPath = join(planDir, 'boundary-review.json');
+      if (await fileExists(architectPath)) ctx.architectOutput = await readJson<NonNullable<PipelineContext['architectOutput']>>(architectPath);
+      if (await fileExists(boundaryPath)) ctx.boundaryReview = await readJson<NonNullable<PipelineContext['boundaryReview']>>(boundaryPath);
     }
     if (ctx.frozenPlan) {
       registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
@@ -110,6 +118,47 @@ export async function hydratePersistedState(
         }
       }
     }
+      if (options?.flowId) {
+        const saved = ctx.ledger.getStageOutputs(options.flowId, ctx.getGeneration());
+        const snapshot = ctx.ledger.getFlowSnapshot(options.flowId);
+        if (snapshot?.snapshot && typeof snapshot.snapshot === 'object') {
+          const raw = snapshot.snapshot as FlowCheckpointSnapshot<PipelineContext>;
+          for (const id of raw.completedExecutionIds ?? []) {
+            if (!id.startsWith(`${options.flowId}/`)) continue;
+            const key = id.slice(options.flowId.length + 1);
+            const value = raw.executionOutputs?.[id] ?? raw.outputs?.[key];
+            if (value !== undefined && saved[key] === undefined) saved[key] = value;
+          }
+        }
+        const stage0 = saved[STAGE_NODE_IDS.stage0] as Stage0Output | undefined;
+        const stage1 = saved[STAGE_NODE_IDS.stage1] as Stage1Output | undefined;
+        const stage2 = saved[STAGE_NODE_IDS.stage2] as Stage2Output | undefined;
+        if (stage0 && (limit === undefined || limit >= 0)) ctx.stage0 = stage0;
+        if (stage1 && (limit === undefined || limit >= 1)) {
+          ctx.stage1 = stage1; ctx.proposal = stage1.proposal; ctx.patternsMd = stage1.patternsMd; ctx.charterMd = stage1.charterMd;
+          if (stage1.boundaryReview) ctx.boundaryReview = stage1.boundaryReview;
+        }
+        if (stage2 && (limit === undefined || limit >= 2)) {
+          ctx.stage2 = stage2; ctx.frozenPlan = stage2.plan; ctx.cacheKey = stage2.cacheKey;
+        }
+        if (limit === undefined || limit >= 3) ctx.stage3 = saved[STAGE_NODE_IDS.stage3] as Stage3Output | undefined;
+        if (limit === undefined || limit >= 4) ctx.stage4 = saved[STAGE_NODE_IDS.stage4] as Stage4Output | undefined;
+        if (limit === undefined || limit >= 5) ctx.stage5 = saved[STAGE_NODE_IDS.stage5] as Stage5Output | undefined;
+      }
+      const init = ctx.ledger.getSafePoint('init');
+      if (!ctx.stage0 && init && ctx.sourceIndex && (limit === undefined || limit >= 0)) {
+        ctx.stage0 = { safePointCommit: init.commitOid, safePointTree: init.treeOid, fingerprint: ctx.sourceIndex.fingerprint,
+          obligationsSeeded: ctx.ledger.listObligations().length, ...(ctx.oracleBaselineDir ? { oracleBaselineDir: ctx.oracleBaselineDir } : {}) };
+      }
+      const plan = ctx.ledger.getSafePoint('plan');
+      if (!ctx.stage1 && plan && ctx.proposal && ctx.patternsMd !== undefined && ctx.charterMd !== undefined && (limit === undefined || limit >= 1)) {
+        ctx.stage1 = { safePointCommit: plan.commitOid, safePointTree: plan.treeOid, proposal: ctx.proposal, patternsMd: ctx.patternsMd,
+          charterMd: ctx.charterMd, ...(ctx.boundaryReview ? { boundaryReview: ctx.boundaryReview } : {}), repairRounds: 0, unitCount: ctx.proposal.units.length };
+      }
+      const skeleton = ctx.ledger.getSafePoint('skeleton');
+      if (!ctx.stage2 && skeleton && ctx.frozenPlan && (limit === undefined || limit >= 2)) {
+        ctx.stage2 = { safePointCommit: skeleton.commitOid, safePointTree: skeleton.treeOid, plan: ctx.frozenPlan, cacheSeedPromoted: false };
+      }
   }
 
 
@@ -134,6 +183,23 @@ export function completedStageIndexForSafePoint(name: string): number {
 export function prepareOrdinaryResumeCheckpoint(ctx: PipelineContext, flowId: string, fromSafePoint?: string): void {
       if (!fromSafePoint) {
         const existingSnap = ctx.ledger.getFlowSnapshot(flowId);
+        if (!existingSnap) {
+          const stages = [ctx.stage0 && STAGE_NODE_IDS.stage0, ctx.stage1 && STAGE_NODE_IDS.stage1, ctx.stage2 && STAGE_NODE_IDS.stage2,
+            ctx.stage3 && STAGE_NODE_IDS.stage3, ctx.stage4 && STAGE_NODE_IDS.stage4, ctx.stage5 && STAGE_NODE_IDS.stage5].filter((id) => id !== undefined);
+          if (stages.length > 0) {
+            const outputs = ctx.ledger.getStageOutputs(flowId, ctx.getGeneration());
+            const values = [ctx.stage0, ctx.stage1, ctx.stage2, ctx.stage3, ctx.stage4, ctx.stage5];
+            const stageIds: readonly string[] = Object.values(STAGE_NODE_IDS);
+            for (let index = 0; index < stageIds.length; index++) if (values[index] !== undefined) outputs[stageIds[index]!] = values[index];
+            const now = new Date().toISOString();
+            ctx.ledger.saveFlowSnapshot(ctx.getGeneration(), flowId, {
+              flowId, status: 'running', startedAt: now, updatedAt: now,
+              completedExecutionIds: stages.map((id) => `${flowId}/${id}`),
+              outputs: Object.fromEntries(stages.map((id) => [id, outputs[id]])),
+              executionOutputs: Object.fromEntries(stages.map((id) => [`${flowId}/${id}`, outputs[id]])),
+            });
+          }
+        }
         if (existingSnap && existingSnap.snapshot && typeof existingSnap.snapshot === 'object') {
           const snap = existingSnap.snapshot as FlowCheckpointSnapshot<PipelineContext>;
           let updatedIds = [...snap.completedExecutionIds];
