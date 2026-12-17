@@ -864,7 +864,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       });
     try {
       if (!ownsFullUnit) {
-        const tempWiring = await candidate.snapshotVerificationView(applyCandidateTempWiring);
+        const tempWiring = await candidate.snapshotVerificationView(applyCandidateTempWiring, { worktreeIsPure: true });
         tempLeafWiringApplied = tempWiring.applied;
         verificationTreeOid = tempWiring.treeOid;
         if (verificationTreeOid !== candidateTreeOid) {
