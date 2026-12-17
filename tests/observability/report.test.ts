@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RunLedger } from '../../src/workspace/index.js';
@@ -7,7 +8,7 @@ import { ObligationLedger } from '../../src/verification/index.js';
 import { formatInspectCost, ProgressReporter, ReportGenerator } from '../../src/observability/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'report-v2');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'report-v2');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {
