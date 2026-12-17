@@ -20,6 +20,7 @@ import {
 } from 'node:http';
 import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
+import type { WideUnitModeThresholds } from '../analysis/dag-scheduler.js';
 import { readJson } from '../util/fs.js';
 import type { InspectRunLockOptions } from '../workspace/run-lock.js';
 import {
@@ -129,6 +130,7 @@ export interface MigrationVisualizerServerOptions {
   readonly maxWorkers?: number;
   /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
   readonly maxConvergenceRounds?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
   /** Bind host (defaults to loopback `127.0.0.1`). */
   readonly host?: string;
   /** Bind port (`0` selects an available OS port; defaults to `4173`). */
@@ -144,6 +146,7 @@ export interface MigrationVisualizerServerOptions {
 export interface LoadSnapshotOptions extends InspectRunLockOptions {
   /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
   readonly maxConvergenceRounds?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
   /** Optional clock override for deterministic tests. */
   readonly now?: () => number;
 }
@@ -223,6 +226,7 @@ export function normalizeSnapshotWithPlan(
     const pt = planTasks.get(t.taskId);
     const difficulty = t.difficulty ?? pt?.difficulty;
     const estimatedLines = t.estimatedLines ?? pt?.estimatedLines;
+    const ownedPaths = t.ownedPaths ?? pt?.ownedPaths;
     return {
       taskId: t.taskId,
       unitId: t.unitId,
@@ -232,6 +236,7 @@ export function normalizeSnapshotWithPlan(
         : [...(pt?.dependsOn ?? [])],
       ...(difficulty !== undefined ? { difficulty } : {}),
       ...(estimatedLines !== undefined ? { estimatedLines } : {}),
+      ...(ownedPaths?.length ? { ownedPaths } : {}),
       status: t.status,
       ...(t.wipCompleted !== undefined ? { wipCompleted: t.wipCompleted } : {}),
       ...(t.lastError !== undefined ? { lastError: t.lastError } : {}),
@@ -258,10 +263,11 @@ export function normalizeSnapshotWithPlan(
 export async function loadSnapshotFromPlanFile(
   planPath: string,
   projectName = 'migration',
+  wideUnitThresholds?: WideUnitModeThresholds,
 ): Promise<ProgressSnapshot> {
   const resolvedPath = resolve(planPath);
   const raw = await readJson<PlanPreviewFile>(resolvedPath);
-  return buildPlanPreviewSnapshot(raw, projectName);
+  return buildPlanPreviewSnapshot(raw, projectName, undefined, wideUnitThresholds);
 }
 
 /**
@@ -414,6 +420,7 @@ export class MigrationVisualizerServer {
   private readonly projectName: string;
   private readonly maxWorkers?: number;
   private readonly maxConvergenceRounds?: number;
+  private readonly wideUnitThresholds?: WideUnitModeThresholds;
   private readonly host: string;
   private readonly port: number;
   private readonly pollIntervalMs: number;
@@ -448,6 +455,7 @@ export class MigrationVisualizerServer {
     this.projectName = options.projectName ?? 'migration';
     this.maxWorkers = options.maxWorkers;
     this.maxConvergenceRounds = options.maxConvergenceRounds;
+    this.wideUnitThresholds = options.wideUnitThresholds;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
     this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
@@ -548,12 +556,13 @@ export class MigrationVisualizerServer {
     let watchStateDir = false;
     let initialSnapshot = this.currentSnapshot;
     if (this.planPath) {
-      initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
+      initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName, this.wideUnitThresholds);
     } else if (this.stateDir) {
       this.lastDiskRefreshAtMs = Date.now();
       initialSnapshot =
         (await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
           maxConvergenceRounds: this.maxConvergenceRounds,
+          wideUnitThresholds: this.wideUnitThresholds,
         }))
         ?? this.currentSnapshot;
       const activeIds = (initialSnapshot.activeAgents ?? [])
@@ -715,6 +724,7 @@ export class MigrationVisualizerServer {
       this.lastDiskRefreshAtMs = now;
       const next = await loadSnapshotFromStateDir(dir, this.projectName, {
         maxConvergenceRounds: this.maxConvergenceRounds,
+        wideUnitThresholds: this.wideUnitThresholds,
       });
       if (next) {
         const nextActiveIds = (next.activeAgents ?? [])
@@ -939,6 +949,7 @@ export class MigrationVisualizerServer {
       ? await loadTimelinePayload(this.stateDir, {
           fallbackProjectName: this.projectName,
           maxConvergenceRounds: this.maxConvergenceRounds,
+          wideUnitThresholds: this.wideUnitThresholds,
         })
       : {
           runId: this.currentSnapshot.runId,
@@ -964,6 +975,7 @@ export class MigrationVisualizerServer {
       ? await loadHistoryPayload(this.stateDir, {
           fallbackProjectName: this.projectName,
           maxConvergenceRounds: this.maxConvergenceRounds,
+          wideUnitThresholds: this.wideUnitThresholds,
         })
       : {
           runId: this.currentSnapshot.runId,

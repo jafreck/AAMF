@@ -10,10 +10,12 @@
  * @module observability/visualizer-ui/client
  */
 
+import { formatStage4RoundPillLabel, formatStage4StepperRoundLabel, serializeConvergenceFunctions } from './convergence-format.js';
+
 /**
  * Return the self-contained browser JavaScript embedded inside `<script>`.
  */
-export function renderVisualizerClientScript(): string {
+export function renderVisualizerClientScript(convergenceSource = ''): string {
   return `
   (function () {
     const CONFIG = JSON.parse(document.getElementById('aamf-config').textContent || '{}');
@@ -136,6 +138,16 @@ export function renderVisualizerClientScript(): string {
       const truncated = Math.floor((safe + 1e-9) * 100) / 100;
       return '$' + truncated.toFixed(2);
     }
+
+    const escapeHtml = esc;
+    const formatDuration = fmtDuration;
+    const formatCompactDuration = fmtCompact;
+    const formatCostUsd = fmtCost;
+    const truncateText = trunc;
+    const STAGE4_STATUS_META = CONFIG.stage4StatusMeta || {};
+    const STAGE4_WAVE_OUTCOME_META = CONFIG.stage4WaveOutcomeMeta || {};
+    const STAGE4_GATE_LABELS = CONFIG.stage4GateLabels || [];
+    ${convergenceSource}
 
     function fmtInvocationCost(inv) {
       return inv.pending || inv.status === 'running' || inv.status === 'unsettled' || inv.usageStatus === 'unavailable'
@@ -1459,74 +1471,7 @@ export function renderVisualizerClientScript(): string {
         + '</div></details></td></tr>';
     }
 
-    function formatStage4StepperRoundLabel(s4) {
-      const currentRound = s4.currentRound || 0;
-      if (currentRound <= 0) return 'init';
-
-      const maxRounds = s4.maxRounds;
-      const sessionRound = s4.currentSessionRound;
-
-      const sessionKeys = new Set();
-      for (const r of (s4.rounds || [])) {
-        if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
-        if (r.sessionId) sessionKeys.add(r.sessionId);
-        else if (r.sessionIndex != null) sessionKeys.add(r.sessionIndex);
-      }
-      const hasMultipleSessions = sessionKeys.size > 1;
-
-      if (maxRounds == null) {
-        if (sessionRound != null && currentRound > sessionRound) {
-          return 'R' + currentRound + ' · S' + sessionRound;
-        }
-        return 'R' + currentRound;
-      }
-
-      if (sessionRound != null && currentRound > sessionRound) {
-        return 'R' + currentRound + ' · S' + sessionRound + '/' + maxRounds;
-      }
-
-      if (hasMultipleSessions || currentRound > maxRounds) {
-        return sessionRound != null && sessionRound <= maxRounds
-          ? 'R' + currentRound + ' · S' + sessionRound + '/' + maxRounds
-          : 'R' + currentRound;
-      }
-
-      return 'R' + currentRound + '/' + maxRounds;
-    }
-
-    function formatStage4RoundPillLabel(s4) {
-      const currentRound = s4.currentRound || 0;
-      const maxRounds = s4.maxRounds;
-      const sessionRound = s4.currentSessionRound;
-
-      const sessionKeys = new Set();
-      for (const r of (s4.rounds || [])) {
-        if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
-        if (r.sessionId) sessionKeys.add(r.sessionId);
-        else if (r.sessionIndex != null) sessionKeys.add(r.sessionIndex);
-      }
-      const hasMultipleSessions = sessionKeys.size > 1;
-
-      if (maxRounds == null) {
-        if (currentRound <= 0) return 'Starting…';
-        if (sessionRound != null && currentRound > sessionRound) {
-          return 'Round ' + currentRound + ' · session ' + sessionRound;
-        }
-        return 'Round ' + currentRound;
-      }
-
-      if (sessionRound != null && currentRound > sessionRound) {
-        return 'Round ' + currentRound + ' · session ' + sessionRound + '/' + maxRounds;
-      }
-
-      if (hasMultipleSessions || currentRound > maxRounds) {
-        return sessionRound != null && sessionRound <= maxRounds
-          ? 'Round ' + currentRound + ' · session ' + sessionRound + '/' + maxRounds
-          : 'Round ' + currentRound + ' (budget ' + maxRounds + '/session)';
-      }
-
-      return 'Round ' + currentRound + ' / ' + maxRounds;
-    }
+    ${serializeConvergenceFunctions([formatStage4StepperRoundLabel, formatStage4RoundPillLabel])}
 
     function renderStage4Workspace() {
       const panel = $('stage4-panel');
@@ -1553,6 +1498,15 @@ export function renderVisualizerClientScript(): string {
         substeps: [],
         finalizationInvocations: [],
       };
+      if (typeof renderStage4PanelContentHtml === 'function') {
+        panel.innerHTML = renderStage4PanelContentHtml(s4, convStage, {
+          refMs: Date.now(), elapsedMs: computeLiveStage4Elapsed(s4, runStatus),
+          unitFilter: stage4ObUnitFilter, kindFilter: stage4ObKindFilter,
+        });
+        restoreDetailsState(panel);
+        panel.scrollTop = prevScrollTop;
+        return;
+      }
       const stMeta = stage4StatusMeta(s4.status, s4.currentRound);
       const roundLabel = formatStage4RoundPillLabel(s4);
       const activeElapsed = computeLiveStage4Elapsed(s4, runStatus);

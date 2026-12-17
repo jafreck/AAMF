@@ -46,6 +46,37 @@ export interface ObligationLedgerOptions {
   readonly initialRecords?: readonly ObligationRecord[];
 }
 
+/** Shared closure calculation for ledger-backed and report-only obligation records. */
+export function computeObligationClosure(
+  records: readonly ObligationRecord[],
+  expectedTreeOid?: string,
+  unitEvidenceTrees?: ReadonlyMap<string, string>,
+): ClosureReport {
+  let discharged = 0, waived = 0, unverified = 0, open = 0;
+  const openIds: string[] = [];
+  const unverifiedIds: string[] = [];
+  const mismatchedTreeIds: string[] = [];
+  for (const rec of records) {
+    if (rec.status === 'discharged') {
+      discharged++;
+      const unitEvidence = rec.kind === 'source-file' && unitEvidenceTrees
+        ? rec.unitId !== undefined ? unitEvidenceTrees.get(rec.unitId)
+          : [...unitEvidenceTrees.values()].find((tree) => tree === rec.evidenceTreeOid)
+        : undefined;
+      if (!rec.evidenceTreeOid || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid
+        && rec.evidenceTreeOid !== unitEvidence)) mismatchedTreeIds.push(rec.id);
+    } else if (rec.status === 'waived') waived++;
+    else if (rec.status === 'unverified') {
+      unverified++;
+      unverifiedIds.push(rec.id);
+    } else {
+      open++;
+      openIds.push(rec.id);
+    }
+  }
+  return { total: records.length, discharged, waived, unverified, open, closed: open === 0 && mismatchedTreeIds.length === 0, openIds, unverifiedIds, mismatchedTreeIds };
+}
+
 export interface ObligationWaiverTarget {
   readonly id: string;
   readonly kind: ObligationKind;
@@ -142,12 +173,14 @@ export function findMatchingObligationWaiver(
 export function openAuditDebtUnits(
   certificates: readonly UnitCertificate[],
   records: readonly ObligationRecord[],
+  expectedTreeOid?: string,
 ): string[] {
   const settled = new Set<string>();
   const pending = new Set<string>();
   for (const ob of records) {
     if (ob.kind !== 'audit-debt') continue;
-    if (ob.status === 'waived' || ob.status === 'discharged') settled.add(ob.id);
+    if (ob.status === 'waived' || (ob.status === 'discharged'
+      && (expectedTreeOid === undefined || (ob.evidenceTreeOid && ob.evidenceTreeOid === expectedTreeOid)))) settled.add(ob.id);
     else if (ob.unitId) pending.add(ob.unitId);
   }
   for (const cert of certificates) {
@@ -263,30 +296,8 @@ export class ObligationLedger {
   }
 
   /** Verify zero `'open'` obligations remain before `safe/verified` certification. */
-  assertClosed(expectedTreeOid?: string): ClosureReport {
-    let discharged = 0, waived = 0, unverified = 0, open = 0;
-    const openIds: string[] = [];
-    const unverifiedIds: string[] = [];
-    const mismatchedTreeIds: string[] = [];
-
-    for (const rec of this.records.values()) {
-      if (rec.status === 'discharged') {
-        discharged++;
-        if (!rec.evidenceTreeOid || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid)) {
-          mismatchedTreeIds.push(rec.id);
-        }
-      } else if (rec.status === 'waived') {
-        waived++;
-      } else if (rec.status === 'unverified') {
-        unverified++;
-        unverifiedIds.push(rec.id);
-      } else {
-        open++;
-        openIds.push(rec.id);
-      }
-    }
-
-    return { total: this.records.size, discharged, waived, unverified, open, closed: open === 0 && mismatchedTreeIds.length === 0, openIds, unverifiedIds, mismatchedTreeIds };
+  assertClosed(expectedTreeOid?: string, unitEvidenceTrees?: ReadonlyMap<string, string>): ClosureReport {
+    return computeObligationClosure([...this.records.values()], expectedTreeOid, unitEvidenceTrees);
   }
 
   private baseFields(rec: ObligationRecord): Pick<ObligationRecord, 'id' | 'kind' | 'subject' | 'ownerTaskId' | 'unitId'> {

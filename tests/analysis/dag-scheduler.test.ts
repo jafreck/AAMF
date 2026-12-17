@@ -16,6 +16,7 @@ import {
   topologicalOrderOrThrow,
   type WorkPriorityKey,
 } from '../../src/analysis/index.js';
+import { projectUnitExecutionModes } from '../../src/analysis/dag-scheduler.js';
 
 function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>): TaskSpec {
   return {
@@ -45,6 +46,14 @@ function makePlan(units: FrozenPlan['units'], tasks: TaskSpec[]): FrozenPlan {
 }
 
 describe('analysis/dag-scheduler', () => {
+  it('projects configured zero-spine and disjoint ownership without changing scheduler decisions', () => {
+    const tasks = [1, 2, 3].map((i) => makeTask({ id: `t${i}`, unitId: 'u', estimatedLines: 1000 }));
+    const thresholds = { minParallelWidth: 3, minEstimatedLines: 10_000, zeroSpineMinEstimatedLines: 3_000 };
+    expect(projectUnitExecutionModes(tasks, ['u'], thresholds).get('u')).toEqual(classifyUnitExecutionMode(tasks, thresholds));
+    expect(projectUnitExecutionModes(tasks, ['u'], { ...thresholds, minParallelWidth: 4 }).get('u')?.mode).toBe('stateful-unit-branch');
+    expect(projectUnitExecutionModes(tasks.map((t) => ({ ...t, ownedPaths: ['shared'] })), ['u'], thresholds).get('u')?.mode).toBe('stateful-unit-branch');
+  });
+
   it('orders units by weighted critical-path tail DESC, unblockedDependents DESC, totalTasks ASC', () => {
     const plan = makePlan(
       [

@@ -37,6 +37,8 @@ import {
 } from '../workspace/run-lock.js';
 import { disambiguateUnitTaskLabels } from './graph-layout.js';
 import type { ProgressSnapshot } from './progress.js';
+import { resolveLifecycleStatus, unitEnteredGateAfterIntegration, latestIntegrationInvocationAt } from './lifecycle.js';
+import { gateBelongsToStage } from './gate-attribution.js';
 
 export { formatAgentOutputStream, formatAgentOutputStream as formatAgentOutputText };
 
@@ -1619,27 +1621,6 @@ async function loadStageArtifacts(stateDir: string, stage: number): Promise<read
   );
 }
 
-function gateBelongsToStage(gate: GateResultRow, stage: number): boolean {
-  if (stage === 5) {
-    return (
-      gate.id.startsWith('stage5:')
-      || (gate.scopeKind === 'stage' && (gate.scopeId === 'verified' || gate.scopeId === 'final' || gate.scopeId.startsWith('final-')))
-    );
-  }
-  if (stage === 4) {
-    return (
-      gate.id.startsWith('stage4:')
-      || (gate.scopeKind === 'workspace' && !gate.id.startsWith('stage5:'))
-      || (gate.scopeKind === 'stage' && gate.scopeId === 'oracle' && !gate.id.startsWith('stage5:'))
-    );
-  }
-  if (stage === 3) {
-    return gate.scopeKind === 'task' || gate.scopeKind === 'unit' || gate.scopeId === 'stage3';
-  }
-  const tag = `stage${stage}`;
-  return gate.scopeId === tag || gate.id.startsWith(`${tag}:`) || gate.gateName.startsWith(`${tag}-`);
-}
-
 /**
  * Unified read-only entity inspector supporting all 6 visualizer entity kinds:
  * `stage`, `session`, `unit`, `task`, `invocation`, and `safe-point`.
@@ -1798,13 +1779,17 @@ export async function loadEntityInspection(
           if (taskRow) {
             if (taskRow.status === 'integrated') {
               status = 'integrated';
-            } else if (hasRunningInvocation) {
-              status = 'running';
             } else if (taskRow.status === 'failed') {
               status = 'failed';
+            } else if (taskRow.status === 'running' && (await inspectRunLock(join(resolvedDir, 'run.lock'), {
+              hostname: opts.hostname, isPidAlive: opts.isPidAlive,
+            })).state === 'active') {
+              status = 'running';
             } else if (Boolean(taskRow.wipCompleted) || progressTaskStatus === 'integrated') {
               status = 'integrated';
               wipCompleted = true;
+            } else if (hasRunningInvocation) {
+              status = 'running';
             } else {
               status = taskRow.status;
             }
@@ -1813,47 +1798,34 @@ export async function loadEntityInspection(
             const unitDone =
               owningUnit?.status === 'certified'
               || owningUnit?.status === 'provisional'
-              || owningUnit?.cert !== undefined;
+              || owningUnit?.cert?.status === 'certified'
+              || owningUnit?.cert?.status === 'provisional';
             const currentGenSpans = spans.filter((s) => currentGeneration === undefined || s.generation === currentGeneration);
-            if (unitDone) {
-              status = 'integrated';
-            } else if (hasRunningInvocation) {
-              status = 'running';
-            } else if (currentGenSpans.some((s) => s.status === 'ok') || progressTaskStatus === 'integrated') {
-              status = 'integrated';
-            } else if (isSpine) {
-              const unitTasks = ledger.listTasks({ unitId: resolvedUnitId });
-              const anyLeafStarted = unitTasks.some((t) => t.status !== 'pending' || Boolean(t.wipCompleted));
-              status = anyLeafStarted
-                ? 'integrated'
-                : currentGenSpans[currentGenSpans.length - 1]?.status === 'failed' || progressTaskStatus === 'failed'
-                  ? 'failed'
-                  : 'pending';
-            } else {
-              // integrate:<unit> — check if unit already entered Unit Gate / unit-level audit after latest integrate invocation
-              const gen = currentGeneration ?? 0;
-              const latestIntegrateAt = detail.invocations[0]?.completedAt ?? detail.invocations[0]?.startedAt;
-              const unitGates = ledger.listGateResults({ scopeKind: 'unit', scopeId: resolvedUnitId, generation: gen });
-              const hasPostIntegrateUnitGate = unitGates.some((g) => !latestIntegrateAt || g.createdAt >= latestIntegrateAt);
-              const hasPostIntegrateUnitInv =
-                latestIntegrateAt !== undefined
-                && ledger
-                  .listInvocations()
-                  .some(
-                    (i) =>
-                      i.generation === gen
-                      && i.unitId === resolvedUnitId
-                      && !i.taskId
-                      && (i.role === 'auditor' || i.role === 'resolver')
-                      && i.createdAt >= latestIntegrateAt,
-                  );
-              status =
-                hasPostIntegrateUnitGate || hasPostIntegrateUnitInv
-                  ? 'integrated'
-                  : currentGenSpans[currentGenSpans.length - 1]?.status === 'failed' || progressTaskStatus === 'failed'
-                    ? 'failed'
-                    : 'pending';
-            }
+            const gen = currentGeneration ?? 0;
+            const unitTasks = ledger.listTasks({ unitId: resolvedUnitId })
+              .filter((t) => !t.taskId.startsWith('spine:') && !t.taskId.startsWith('integrate:'));
+            const progressIntegrated = new Set((progressJson?.tasks ?? [])
+              .filter((t) => t.status === 'integrated').map((t) => t.taskId));
+            const integrated = (t: typeof unitTasks[number]): boolean =>
+              t.status === 'integrated' || Boolean(t.wipCompleted) || (t.status === 'pending' && progressIntegrated.has(t.taskId));
+            const invocations = ledger.listInvocations().filter((i) => i.generation === gen);
+            const latestIntegrateAt = latestIntegrationInvocationAt(resolvedUnitId, invocations);
+            const enteredGate = unitEnteredGateAfterIntegration(resolvedUnitId, latestIntegrateAt,
+              ledger.listGateResults({ scopeKind: 'unit', scopeId: resolvedUnitId, generation: gen }),
+              invocations, ledger.listSpans({ unitId: resolvedUnitId }).filter((s) => s.generation === gen));
+            status = resolveLifecycleStatus({
+              kind: isSpine ? 'spine' : 'integrate',
+              unitDone,
+              live: hasRunningInvocation || currentGenSpans.some((s) => s.status === 'running'),
+              spans: currentGenSpans.filter((s) => s.taskId === id && (s.kind === 'spine' || s.kind === 'integrate')),
+              progressStatus: progressTaskStatus,
+              trustProgressRunning: progressTaskStatus === 'running' && (await inspectRunLock(join(resolvedDir, 'run.lock'), {
+                hostname: opts.hostname, isPidAlive: opts.isPidAlive,
+              })).state === 'active',
+              anyLeafStarted: unitTasks.some((t) => t.status !== 'pending' || Boolean(t.wipCompleted) || progressIntegrated.has(t.taskId)),
+              allLeavesIntegrated: unitTasks.length > 0 && unitTasks.every(integrated),
+              enteredUnitGate: enteredGate,
+            }) ?? 'pending';
           } else if (hasRunningInvocation) {
             status = 'running';
           }
