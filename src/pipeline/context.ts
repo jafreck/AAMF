@@ -27,6 +27,34 @@ export interface Stage3Input { readonly plan: FrozenPlan }
 export interface IntegrationInput { readonly commitOid: string; readonly treeOid: string }
 export interface WorkspaceStageInput { readonly integration: IntegrationInput; readonly plan?: FrozenPlan }
 
+/** Follows explicitly supplied integration; later promotions advance it without rereading a different tip. */
+export class IntegrationCursor {
+  private current?: IntegrationInput;
+  private readonly pinned: boolean;
+
+  constructor(private readonly readTip: () => Promise<IntegrationInput>, initial?: IntegrationInput) {
+    this.current = initial;
+    this.pinned = initial !== undefined;
+  }
+
+  async read(): Promise<IntegrationInput> {
+    if (this.pinned && this.current) return this.current;
+    return this.readTip();
+  }
+
+  advance(commitOid: string, treeOid: string): void {
+    this.current = { commitOid, treeOid };
+  }
+
+  async assertAuthoritative(): Promise<void> {
+    if (!this.pinned || !this.current) return;
+    const live = await this.readTip();
+    if (live.commitOid !== this.current.commitOid || live.treeOid !== this.current.treeOid) {
+      throw new Error(`Integration changed from supplied commit/tree ${this.current.commitOid}/${this.current.treeOid} to ${live.commitOid}/${live.treeOid}`);
+    }
+  }
+}
+
 /** Hydrated state is only a resume fallback; the flow passes these inputs explicitly. */
 export function stageInput<T>(input: T | undefined, fallback: T | undefined, stage: string): T {
   if (input !== undefined) return input;

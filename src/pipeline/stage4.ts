@@ -13,7 +13,7 @@
  * @module pipeline/stage4
  */
 
-import { runWithSpan, type PipelineContext } from './context.js';
+import { IntegrationCursor, runWithSpan, type PipelineContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -237,6 +237,14 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
+  const integration = new IntegrationCursor(async () => {
+    const tip = await readIntegrationTip(ctx);
+    return { commitOid: tip.activeCommit, treeOid: tip.activeTree };
+  }, input?.integration);
+  const currentTip = async () => {
+    const tip = await integration.read();
+    return { activeCommit: tip.commitOid, activeTree: tip.treeOid };
+  };
 
   let pendingSerialHandoff: Stage4PendingSerialHandoff | undefined =
     ctx.ledger.loadStage4PendingHandoff(generation, scopeLabel);
@@ -291,9 +299,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             checkpointState(execCtx);
             return { materialized: 0 };
           }
-          const { activeCommit, activeTree } = input?.integration
-            ? { activeCommit: input.integration.commitOid, activeTree: input.integration.treeOid }
-            : await readIntegrationTip(ctx);
+          const { activeCommit, activeTree } = await currentTip();
           const existingEntries = await ctx.gitRepo.readTreeEntries(activeTree);
           const hasMissingAsset = targetAssets.some((a) => {
             const norm = a.targetPath!.replaceAll('\\', '/').replace(/^\.\//, '');
@@ -317,7 +323,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               const nextTree = await ctx.gitRepo.writeTreeFromDir(assetLease.path, ctx.excludeMatcher);
               if (nextTree !== activeTree) {
                 const diffs = await ctx.gitRepo.diffTrees(activeTree, nextTree);
-                await ctx.gitRepo.promote(ctx.ledger, {
+                const promoted = await ctx.gitRepo.promote(ctx.ledger, {
                   generation,
                   planHash: runPlanHash,
                   kind: 'stage',
@@ -326,6 +332,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   authoredDelta: authoredDeltaFromDiffs(diffs),
                   subject: 'aamf: materialize declared source assets',
                 });
+                integration.advance(promoted.commitOid, promoted.treeOid);
                 ctx.logger.info(
                   `Stage 4 materialized ${copied.length} missing declared source asset(s): ${copied.join(', ')}`,
                 );
@@ -356,7 +363,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
           };
           let resumed = false;
           if (batch?.packages.some((pkg) => pkg.status === 'pending')) {
-            const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+            const { activeCommit, activeTree } = await currentTip();
             const result = await resumeRemediationBatch({
               ctx, stage: 4, scopeLabel, commitOid: activeCommit, treeOid: activeTree,
               findingHistory: flowState.findingHistory,
@@ -364,6 +371,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               parentSpanId: stageSpanId,
             }, batch);
             resumed = result !== undefined;
+            if (result?.promotedCount) integration.advance(result.commitOid, result.treeOid);
           }
           checkpointState(execCtx);
           return { resumed };
@@ -383,7 +391,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             name: 'Stage 4: Verify Workspace & Oracle',
             run: async (execCtx) => {
               rounds.begin();
-              const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+              const { activeCommit, activeTree } = await currentTip();
               const useWarmVerify = rounds.sessionAttempt > 1 && hasCacheSeed;
 
               const treeChanged = flowState.lastVerifiedTree !== activeTree;
@@ -441,7 +449,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               if (!lastVerifyOutcome?.passed) {
                 return { converged: false };
               }
-              const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+              const { activeCommit, activeTree } = await currentTip();
 
               if (flowState.lastVerifiedTree !== activeTree) {
                 throw new Error('Stage 4 integration changed during verification; resume to verify the new tree');
@@ -490,7 +498,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               const roundLabel = rounds.label;
 
               try {
-                let { activeCommit, activeTree } = await readIntegrationTip(ctx);
+                let { activeCommit, activeTree } = await currentTip();
                 const { sessionAttempt } = rounds;
 
                 if (!lastVerifyOutcome || flowState.lastVerifiedTree !== activeTree) {
@@ -751,6 +759,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                           });
                           activeCommit = promoted.commitOid;
                           activeTree = promoted.treeOid;
+                          integration.advance(activeCommit, activeTree);
                           if (emittedApiReq) {
                             ctx.logger.warn(
                               `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
@@ -864,6 +873,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                       if (waveRes.promotedCount > 0) {
                         activeCommit = waveRes.mergedCommit;
                         activeTree = waveRes.mergedTree;
+                        integration.advance(activeCommit, activeTree);
                         flowState = {
                           ...flowState,
                           consecutiveZeroEditRounds: 0,
@@ -965,6 +975,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                 });
 
                 if (batchRes.promotedCount > 0) {
+                  integration.advance(batchRes.commitOid, batchRes.treeOid);
                   flowState = { ...flowState, consecutiveZeroEditRounds: 0 };
                 } else {
                   const nextZero = flowState.consecutiveZeroEditRounds + 1;
@@ -1003,7 +1014,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
             pendingSerialHandoff = undefined;
           }
-          const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+          const { activeCommit, activeTree } = await currentTip();
+          if (input?.integration) await integration.assertAuthoritative();
           if (activeTree !== flowState.lastColdCertifiedTree) {
             throw new Error('Stage 4 integration changed after cold certification; resume to verify the new tree');
           }

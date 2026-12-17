@@ -10,7 +10,7 @@ import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../..
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
 import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence-projection.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/unit-branch.js';
-import { stageInput } from '../../src/pipeline/context.js';
+import { IntegrationCursor, stageInput } from '../../src/pipeline/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
 
 describe('shared workspace services', () => {
@@ -90,6 +90,40 @@ describe('shared workspace services', () => {
     expect(saveUnitWip.mock.calls[0]?.[0].state.completedTaskIds).toEqual(['a']);
     expect(saveUnitWip.mock.calls[1]?.[0].state.completedTaskIds).toEqual([]);
     expect(checkpoint.commit).toBe('commit-second');
+  });
+
+  it('owns recoverable unit transitions and keeps an explicit integration cursor pinned through promotions', async () => {
+    const state: UnitWipState = {
+      version: 1, runId: 'run', generation: 1, planHash: 'plan', unitId: 'unit', mode: 'wide-unit',
+      forkCommit: 'fork', forkTreeOid: 'fork-tree', completedTaskIds: [], spineDone: false,
+      integrateDone: false, wiringDeltas: [], dischargedObligationIds: [], updatedAt: 'old',
+    };
+    const saveUnitWip = vi.fn(async (input: Parameters<ConstructorParameters<typeof UnitBranchCheckpoint>[0]['saveUnitWip']>[0]) => ({
+      commitOid: `commit-${input.treeOid}`, treeOid: input.treeOid, state: input.state,
+    }));
+    const branch = new UnitBranch({ saveUnitWip }, 'unit', 'wide-unit', { commitOid: 'initial', state });
+    branch.setFork('new-fork', 'new-tree');
+    branch.setSpineDone(true);
+    branch.completeTask('task');
+    branch.addWiring({ taskId: 'task', delta: { modules: ['module'] } });
+    branch.discharge('obligation');
+    branch.recordAuditedBlobs({ 'a.rs': 'blob' });
+    branch.recordRaceNote('race');
+    branch.setIntegrateDone(true);
+    await branch.save('next', 'checkpoint');
+    expect(saveUnitWip.mock.calls[0]?.[0].state).toMatchObject({
+      forkCommit: 'new-fork', forkTreeOid: 'new-tree', spineDone: true, integrateDone: true,
+      completedTaskIds: ['task'], wiringDeltas: [{ taskId: 'task', delta: { modules: ['module'] } }],
+      dischargedObligationIds: ['obligation'], auditedFileBlobs: { 'a.rs': 'blob' }, parallelTestRaceNotes: ['race'],
+    });
+    expect(branch.snapshot()).toMatchObject({ spineDone: true, integrateDone: true });
+    const read = vi.fn(async () => ({ commitOid: 'ledger', treeOid: 'ledger-tree' }));
+    const cursor = new IntegrationCursor(read, { commitOid: 'supplied', treeOid: 'supplied-tree' });
+    expect(await cursor.read()).toEqual({ commitOid: 'supplied', treeOid: 'supplied-tree' });
+    cursor.advance('promoted', 'promoted-tree');
+    expect(await cursor.read()).toEqual({ commitOid: 'promoted', treeOid: 'promoted-tree' });
+    expect(read).not.toHaveBeenCalled();
+    await expect(cursor.assertAuthoritative()).rejects.toThrow('Integration changed');
   });
 
   it('applies supported manifest entries through pack hooks, preserving existing entries and rejecting unsafe keys', async () => {
