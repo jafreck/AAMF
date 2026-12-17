@@ -43,11 +43,11 @@
     "language": "rust",
     "framework": "tokio",
     "commands": {
-      "build": "cargo build --workspace --all-targets --all-features --locked",
-      "test": "cargo test --workspace --all-features --locked",
-      "unitBuild": "cargo build -p {unit} --all-targets --locked",
-      "unitTest": "cargo test -p {unit} --locked",
-      "lint": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D unsafe_code",
+      "build": "cargo build --workspace --all-targets --all-features",
+      "test": "cargo test --workspace --all-features",
+      "unitBuild": "cargo build -p {unit} --all-targets",
+      "unitTest": "cargo test -p {unit}",
+      "lint": "cargo clippy --workspace --all-targets --all-features -- -D warnings -D unsafe_code",
       "format": "cargo fmt --all"
     },
     "git": {
@@ -86,15 +86,15 @@
     "commandTimeoutMs": 1800000
   },
   "oracle": {
-    "captureCommand": "node ../celeborn-oracle/oracle.mjs capture",
-    "differentialCommand": "node ../celeborn-oracle/oracle.mjs differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "unitCommand": "node ../celeborn-oracle/oracle.mjs unit --unit {unit} --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "captureCommand": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" capture",
+    "differentialCommand": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "unitCommand": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" unit --unit {unit} --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
     "sliceCommands": {
-      "celeborn-wire": "node ../celeborn-oracle/oracle.mjs slice --cases wire-data --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-      "celeborn-storage": "node ../celeborn-oracle/oracle.mjs slice --cases storage-pressure,crash-local,durability --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-      "celeborn-worker": "node ../celeborn-oracle/oracle.mjs slice --cases control-and-expiry,master-ha --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\""
+      "celeborn-wire": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" slice --cases wire-data --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+      "celeborn-storage": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" slice --cases storage-pressure,crash-local,durability --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+      "celeborn-worker": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" slice --cases control-and-expiry,master-ha --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\""
     },
-    "policyCommand": "node ../celeborn-oracle/oracle.mjs policy --target \"$AAMF_TARGET_PATH\"",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH/../celeborn-oracle/oracle.mjs\" policy --target \"$AAMF_TARGET_PATH\"",
     "timeoutMs": 3600000
   },
   "agents": {

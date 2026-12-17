@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CandidateWorkspace, GitWorkspaceRepo, isEditableManifestPath, snapshotWithManifestAwareLockfiles } from '../../src/workspace/index.js';
+import { overlayScopedDelta } from '../../src/workspace/paths.js';
 import { GateRunner, withVerificationTree } from '../../src/verification/gate-runner.js';
 
 const dirs: string[] = [];
@@ -94,7 +95,7 @@ describe('CandidateWorkspace', () => {
     await set('other.rs', 'new upstream');
     await set('upstream.rs', 'fresh');
     const onto = await git.writeTreeFromDir(candidate.worktreePath);
-    const overlaid = await candidate.overlayOnto(base, onto, ['src']);
+    const overlaid = await overlayScopedDelta(git, base, candidate.pureTreeOid, onto, ['src']);
     const entries = await git.readTreeEntries(overlaid);
     expect(entries.has('src/old.rs')).toBe(false);
     expect(entries.has('src/temporary.rs')).toBe(false);
@@ -215,7 +216,7 @@ describe('CandidateWorkspace', () => {
     await set('unit/source.rs ', 'different file');
     await candidate.snapshot();
     expect(await candidate.read('unit/source.rs ')).toBe('different file');
-    const overlay = await candidate.overlayOnto(base, base, ['unit/source.rs']);
+    const overlay = await overlayScopedDelta(git, base, candidate.pureTreeOid, base, ['unit/source.rs']);
     expect(await git.diffTrees(base, overlay)).toEqual([]);
   });
 

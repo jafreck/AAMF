@@ -543,7 +543,6 @@ async function runStage5AuditConvergenceLoop(
           const resumed = await resumeRemediationBatch({
             ctx, stage: 5, scopeLabel, commitOid: activeCommit, treeOid: activeTree,
             findingHistory, onPersist: persistBatch, parentSpanId,
-            policy: { parallelism: ctx.spec.agents.concurrency, verification: 'full', ownership: 'workspace', oracle: 'wave-end' },
           }, activeBatch);
           if (resumed) {
             preRoundTree = batchPreTree;
@@ -728,7 +727,6 @@ async function runStage5AuditConvergenceLoop(
                     findingHistory,
                     onPersist: persistBatch,
                     parentSpanId: rounds.spanId,
-                    policy: { parallelism: ctx.spec.agents.concurrency, verification: 'full', ownership: 'workspace', oracle: 'wave-end' },
                   });
                   activeCommit = batchRes.commitOid;
                   activeTree = batchRes.treeOid;

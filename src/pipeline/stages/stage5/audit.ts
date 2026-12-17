@@ -267,19 +267,23 @@ export async function collectStage5UnitAuditFiles(
   const result = new Map<string, AuditFileInfo[]>();
   if (!units || units.length <= 1) return result;
 
-  const seamUnits = units.filter((u) => u.isPublicBoundary === true || u.dependsOn.length >= 2);
+  const seamUnits = units.filter((u) =>
+    (u.isPublicBoundary === true || u.dependsOn.length >= 2) && normalizeUnitTargetPath(u.targetPath),
+  );
   if (seamUnits.length === 0) return result;
 
   const entries = await ctx.gitRepo.readTreeEntries(treeOid);
   const sortedPaths = [...entries.keys()].sort((a, b) => a.localeCompare(b));
+  const pathsBySeam = new Map<string, string[]>(seamUnits.map((unit) => [unit.id, []]));
+  for (const relPath of sortedPaths) {
+    if (!isLiveProductionFile(relPath, ctx.languagePack)) continue;
+    const owner = matchPathToCompilationUnit(relPath, units);
+    if (owner) pathsBySeam.get(owner.id)?.push(relPath);
+  }
 
   for (const unit of seamUnits) {
-    const normTarget = normalizeUnitTargetPath(unit.targetPath);
-    if (!normTarget) continue;
     const files: AuditFileInfo[] = [];
-    for (const relPath of sortedPaths) {
-      if (matchPathToCompilationUnit(relPath, units)?.id !== unit.id) continue;
-      if (!isLiveProductionFile(relPath, ctx.languagePack)) continue;
+    for (const relPath of pathsBySeam.get(unit.id)!) {
       const entry = entries.get(relPath);
       if (!entry) continue;
       const text = await ctx.gitRepo.readBlob(entry.oid);

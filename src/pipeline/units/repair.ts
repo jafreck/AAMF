@@ -9,7 +9,7 @@ import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
-import { isPathInsidePrefix } from '../../workspace/paths.js';
+import { isPathInsidePrefix, overlayScopedDelta } from '../../workspace/paths.js';
 
 export async function finalizeScopedUnitEdit(input: {
   readonly ctx: PipelineContext;
@@ -43,12 +43,6 @@ export async function finalizeScopedUnitEdit(input: {
   const diffs = await candidate.diff(baseTreeOid);
   const violation = validateUnitScopedDiffs(unit, diffs, allowedPaths);
   return { treeOid, diffs, ...(violation ? { violation } : {}) };
-}
-
-export function isPreservablePartialResolver(
-  result: { readonly ok: boolean; readonly errorKind?: string; readonly output?: unknown },
-): boolean {
-  return !result.ok && result.errorKind === 'semantic' && result.output !== undefined;
 }
 
 export function validateUnitScopedDiffs(
@@ -187,7 +181,6 @@ export async function runBoundedUnitResolver(input: {
       await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
       throw new Error(`${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
     }
-    const canPreservePartial = isPreservablePartialResolver(resolved);
     if (disposition === 'skip') {
       lastError = resolved.ok ? 'Resolver skipped' : resolved.error;
       lastCommandOutput = undefined;
@@ -216,7 +209,7 @@ export async function runBoundedUnitResolver(input: {
       ?? (temporaryEdits.length > 0
         ? `Resolver edited temporary verification wiring in unit "${unit.id}": ${temporaryEdits.join(', ')}`
         : undefined);
-    if (violation || (input.requireDiff && diffs.length === 0) || (canPreservePartial && roundDiffs.length === 0)) {
+    if (violation || (input.requireDiff && diffs.length === 0) || (!resolved.ok && roundDiffs.length === 0)) {
       lastError =
         violation
         ?? (!resolved.ok ? resolved.error : `Resolver produced no edits inside "${unit.targetPath}"`);
@@ -227,7 +220,7 @@ export async function runBoundedUnitResolver(input: {
       continue;
     }
 
-    const evolvedPureTreeOid = await candidate.overlayOnto(wiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
+    const evolvedPureTreeOid = await overlayScopedDelta(ctx.gitRepo, wiredTreeOid, candidateWiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
     const gates = await verificationService(ctx).unit({
       ctx,
       unit,
@@ -284,7 +277,4 @@ export class UnitRepairEngine {
     return validateUnitScopedDiffs(unit, diffs, allowedPaths);
   }
 
-  preservable(result: Parameters<typeof isPreservablePartialResolver>[0]) {
-    return isPreservablePartialResolver(result);
-  }
 }

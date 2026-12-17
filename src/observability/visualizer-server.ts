@@ -50,7 +50,7 @@ import {
   type PlanWideUnitOptions,
   type TimelinePayload,
 } from './run-state-projector.js';
-import { UnreadableLedgerError } from './ledger-availability.js';
+import { readLedgerAvailability, throwIfLedgerFailed, UnreadableLedgerError } from './ledger-availability.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
@@ -931,7 +931,7 @@ export class MigrationVisualizerServer {
     res: ServerResponse,
   ): Promise<void> {
     try {
-      if (!await this.requireAvailableLedger(res)) return;
+      this.requireAvailableLedger();
       const payload: EntityInspectionPayload = this.stateDir
         ? await loadEntityInspection(this.stateDir, kind, id, {
             ...(invocationId !== undefined ? { invocationId } : {}),
@@ -1020,7 +1020,7 @@ export class MigrationVisualizerServer {
     res: ServerResponse,
   ): Promise<void> {
     try {
-      if (!await this.requireAvailableLedger(res)) return;
+      this.requireAvailableLedger();
       const detail = this.stateDir
         ? await loadNodeDetail(this.stateDir, mode, nodeId, invocationId)
         : {
@@ -1041,14 +1041,8 @@ export class MigrationVisualizerServer {
     }
   }
 
-  private async requireAvailableLedger(res: ServerResponse): Promise<boolean> {
-    if (!this.stateDir) return true;
-    const { ledger } = await projectRunStateWithAvailability(this.stateDir, {
-      fallbackProjectName: this.projectName,
-      maxConvergenceRounds: this.maxConvergenceRounds,
-    });
-    if (ledger.state !== 'unreadable' && ledger.state !== 'unsupported') return true;
-    return !this.sendLedgerError(res, ledger.error);
+  private requireAvailableLedger(): void {
+    if (this.stateDir) throwIfLedgerFailed(readLedgerAvailability(resolve(this.stateDir, 'run.db')));
   }
 
   private sendLedgerError(res: ServerResponse, error: unknown): boolean {

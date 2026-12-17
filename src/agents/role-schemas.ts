@@ -8,11 +8,13 @@
 import { z } from 'zod';
 import { extractCadreJsonWithError } from '@cadre-dev/framework/runtime';
 import {
+  ApiChangeRequestSchema,
   CompilationUnitSpecSchema,
   DeclarativeWiringDeltaSchema,
   GateFindingSchema,
   type AgentRole,
 } from '../spec/contracts.js';
+export { ApiChangeRequestSchema, type ApiChangeRequest } from '../spec/contracts.js';
 
 export const MISSING_BLOCK_ERROR = 'missing aamf-json block';
 
@@ -67,15 +69,6 @@ export const ArchitectOutputSchema = z.object({
 }).strict();
 
 export type ArchitectOutput = z.infer<typeof ArchitectOutputSchema>;
-
-export const ApiChangeRequestSchema = z.object({
-  targetUnit: z.string().min(1),
-  kind: z.enum(['additive', 'breaking']),
-  reason: z.string().min(1),
-  proposedApi: z.string().min(1),
-}).strict();
-
-export type ApiChangeRequest = z.infer<typeof ApiChangeRequestSchema>;
 
 export const ImplementerOutputSchema = z.object({
   ...BaseRoleOutputFields,
