@@ -130,7 +130,7 @@ export class ApiEvolutionCoordinator {
 
       for (let outerAttempt = 1; outerAttempt <= maxOuterCompatRetries; outerAttempt++) {
         const existingRow = this.ctx.ledger.getUnit(targetUnit.id);
-        const nextVersion = Math.max(1, (existingRow?.unitVersion ?? existingRow?.cert?.unitVersion ?? 0) + 1);
+        const nextVersion = await this.ctx.gitRepo.nextUnitVersion(targetUnit.id, existingRow?.unitVersion);
 
         const baseCommit = await this.ctx.gitRepo.getTipCommit();
         const baseTreeOid = await this.ctx.gitRepo.getCommitTree(baseCommit);
@@ -436,8 +436,7 @@ export class ApiEvolutionCoordinator {
             }
 
             for (const broken of brokenDependents) {
-              const bRow = this.ctx.ledger.getUnit(broken.id);
-              const nextDepVer = Math.max(1, (bRow?.unitVersion ?? bRow?.cert?.unitVersion ?? 0) + 1);
+              const nextDepVer = await this.ctx.gitRepo.nextUnitVersion(broken.id, this.ctx.ledger.getUnit(broken.id)?.unitVersion);
               additionalUnitRefUpdates.push({ unitId: broken.id, version: nextDepVer });
             }
           }
