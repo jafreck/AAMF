@@ -19,7 +19,7 @@
     "typescript/no-floating-promises": "error",
     "typescript/no-misused-promises": "error",
     "typescript/no-explicit-any": "error",
-    "max-depth": ["warn", 5]
+    "max-depth": ["error", 5]
   },
   "overrides": [
     {

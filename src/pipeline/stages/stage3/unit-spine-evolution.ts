@@ -156,6 +156,25 @@ export function createSpineEvolutionCoalescer(
   };
 
   const drain = async (): Promise<void> => {
+    const resolveIndividually = async (batch: typeof queue): Promise<boolean> => {
+      for (let i = 0; i < batch.length; i++) {
+        const entry = batch[i]!;
+        const fallbackStop = stopError();
+        if (fallbackStop) {
+          rejectAll(batch.slice(i), fallbackStop);
+          rejectAll(queue.splice(0), fallbackStop);
+          return false;
+        }
+        try {
+          const singleRes = await evolveWideUnitSpineBatch({ ...base, items: [entry.item] });
+          entry.resolve(singleRes);
+        } catch (singleErr) {
+          entry.reject(singleErr);
+        }
+      }
+      return true;
+    };
+
     draining = true;
     try {
       while (queue.length > 0) {
@@ -172,22 +191,8 @@ export function createSpineEvolutionCoalescer(
           });
           if (res.merged || batch.length === 1) {
             for (const entry of batch) entry.resolve(res);
-          } else {
-            for (let i = 0; i < batch.length; i++) {
-              const entry = batch[i]!;
-              const fallbackStop = stopError();
-              if (fallbackStop) {
-                rejectAll(batch.slice(i), fallbackStop);
-                rejectAll(queue.splice(0), fallbackStop);
-                return;
-              }
-              try {
-                const singleRes = await evolveWideUnitSpineBatch({ ...base, items: [entry.item] });
-                entry.resolve(singleRes);
-              } catch (singleErr) {
-                entry.reject(singleErr);
-              }
-            }
+          } else if (!await resolveIndividually(batch)) {
+            return;
           }
         } catch (err) {
           for (const entry of batch) entry.reject(err);

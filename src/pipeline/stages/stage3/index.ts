@@ -182,17 +182,16 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
         // Mirror any provisional openAuditDebt into in-memory ObligationLedger if missing
         for (const debt of row.cert.openAuditDebt ?? []) {
           const obId = `audit-debt:${unit.id}:${debt.id}`;
-          if (!ctx.obligationLedger.get(obId)) {
-            const seeded = ctx.obligationLedger.seed([
-              {
-                id: obId,
-                kind: 'audit-debt',
-                subject: `[${debt.category}] ${debt.filePath ?? unit.targetPath}: ${debt.message}`,
-                unitId: unit.id,
-              },
-            ]);
-            for (const rec of seeded) ctx.ledger.upsertObligation(ctx.getGeneration(), rec);
-          }
+          if (ctx.obligationLedger.get(obId)) continue;
+          const seeded = ctx.obligationLedger.seed([
+            {
+              id: obId,
+              kind: 'audit-debt',
+              subject: `[${debt.category}] ${debt.filePath ?? unit.targetPath}: ${debt.message}`,
+              unitId: unit.id,
+            },
+          ]);
+          for (const rec of seeded) ctx.ledger.upsertObligation(ctx.getGeneration(), rec);
         }
         preCompletedUnitIds.add(unit.id);
         certifiedUnitsMap.set(unit.id, row.cert);
