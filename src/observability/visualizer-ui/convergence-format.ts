@@ -1,4 +1,4 @@
-import type { Stage4ProgressView } from '../progress.js';
+import type { Stage4ProgressView } from '../progress-types.js';
 
 type RoundInput = Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>;
 
@@ -46,7 +46,3 @@ export function formatStage4RoundPillLabel(s4: RoundInput): string {
   return `Round ${currentRound} / ${maxRounds}`;
 }
 
-/** Serialize only standalone, dependency-free functions for the offline browser script. */
-export function serializeConvergenceFunctions(functions: readonly ((...args: never[]) => unknown)[]): string {
-  return functions.map((fn) => fn.toString().split('\n').map((line) => `    ${line}`).join('\n')).join('\n');
-}

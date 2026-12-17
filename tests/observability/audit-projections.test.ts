@@ -3,6 +3,7 @@ import { mkdir, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Script } from 'node:vm';
+import { renderStage4PanelContentHtml as renderBrowserConvergencePanel } from '../../visualizer/src/convergence.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { classifyUnitExecutionMode, projectUnitExecutionModes } from '../../src/analysis/index.js';
 import { convergenceGatePredicate } from '../../src/observability/convergence/projection.js';
@@ -13,8 +14,6 @@ import { ReportGenerator } from '../../src/observability/report.js';
 import { projectRunState } from '../../src/observability/run-state-projector.js';
 import { createWaitingSnapshot } from '../../src/observability/visualizer-server.js';
 import { renderMigrationVisualizerHtml } from '../../src/observability/visualizer-html.js';
-import { formatCostUsd } from '../../src/observability/node-inspector.js';
-import { escapeHtml, formatCompactDuration, formatDuration, truncateText } from '../../src/observability/visualizer-ui/svg.js';
 import { ProgressReporter, type Stage4ProgressView, type TaskProgressEntry } from '../../src/observability/progress.js';
 import { computeObligationClosure, ObligationLedger, openAuditDebtUnits } from '../../src/verification/obligation-ledger.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
@@ -216,16 +215,9 @@ describe('audit observability projections', () => {
     const html = await renderMigrationVisualizerHtml({ ...createWaitingSnapshot(), currentStage: 4, stage4: view });
     const staticPanel = html.match(/id="stage4-panel"[^>]*>\s*([\s\S]*?)\s*<\/section>/)?.[1];
     const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
-    const names = ['shortStage4GateLabel', 'getStage4StatusPresentation', 'renderStage4GateCardHtml', 'renderStage4FamilyChipsHtml',
-      'renderStage4WavePillHtml', 'renderStage4WorkerDurationHtml', 'normalizeActiveInvocationsAsWave', 'renderStage4FanoutPanelHtml',
-      'renderStage4ActiveBannerHtml', 'renderStage4WaveDetailsRowHtml', 'renderStage5WorkPackageRowHtml', 'renderStage4PanelContentHtml',
-      'formatStage4RoundPillLabel'];
-    const sources = names.map((name) => script.match(new RegExp(`function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`))?.[0]).join('\n');
-    const config = JSON.parse(html.match(/<script id="aamf-config" type="application\/json">([\s\S]*?)<\/script>/)?.[1] ?? '{}') as Record<string, unknown>;
-    const browser = new Script(`${sources}\nrenderStage4PanelContentHtml(view, 4);`).runInNewContext({
-      view, escapeHtml, formatDuration, formatCompactDuration, formatCostUsd, truncateText,
-      STAGE4_STATUS_META: config['stage4StatusMeta'], STAGE4_WAVE_OUTCOME_META: config['stage4WaveOutcomeMeta'], STAGE4_GATE_LABELS: config['stage4GateLabels'],
-    }) as string;
+    expect(() => new Script(script)).not.toThrow();
+    expect(script).not.toMatch(/<\/script/i);
+    const browser = renderBrowserConvergencePanel(view, 4);
     expect(staticPanel).toBe(browser);
     expect(browser).toContain('&lt;script&gt;bad&lt;/script&gt;');
     expect(browser).toContain('data-details-key="s4-open-obligations"');

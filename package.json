@@ -8,15 +8,16 @@
     "aamf": "./dist/index.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/build-visualizer.mjs",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck:prod": "tsc --noEmit",
+    "typecheck:visualizer": "tsc -p tsconfig.visualizer.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
-    "typecheck": "npm run typecheck:prod && npm run typecheck:test",
-    "lint:static": "oxlint --type-aware src tests",
+    "typecheck": "npm run typecheck:prod && npm run typecheck:visualizer && npm run typecheck:test",
+    "lint:static": "oxlint --type-aware src visualizer tests",
     "lint": "npm run typecheck && npm run lint:static",
     "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
     "demo:generate": "node scripts/generate-demo.mjs"
