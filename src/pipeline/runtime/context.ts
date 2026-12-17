@@ -136,7 +136,8 @@ export interface PipelineContext extends RunServices, RunIdentity, PipelineStage
 
 export type SpanContext = Pick<RunServices, 'withSpan'>;
 
-export interface StageAgentContext extends Pick<RunServices, 'launcher'>, Pick<RunIdentity, 'signal' | 'getMcpServers'> {
+export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpServers'> {
+  readonly launcher: Pick<AgentLauncher, 'launch'>;
   readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
 }
 

@@ -421,6 +421,7 @@ export type WorkspaceGitRepo = Pick<
 export type GitTreeEntryReader = Pick<WorkspaceGitRepo, 'readTreeEntries'>;
 export type GitTreeReader = GitTreeEntryReader & Pick<WorkspaceGitRepo, 'readBlob'>;
 export type GitTreeDiffReader = Pick<WorkspaceGitRepo, 'diffTrees'>;
+export type GitReceiptReader = Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAncestor' | 'listReceiptsSince'>;
 
 export class GitWorkspaceRepo {
   readonly targetRoot: string;

@@ -1,4 +1,4 @@
-import type { PipelineContext } from '../runtime/context.js';
+import type { PipelineContext, PipelineStageState } from '../runtime/context.js';
 import { readFile } from 'node:fs/promises';
 import { posix, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -135,7 +135,9 @@ export function buildSourceContextSection(
   return lines.join('\n');
 }
 
-function defaultVerificationHint(ctx: { readonly spec: Pick<MigrationSpec, 'target'> }): string {
+function defaultVerificationHint(ctx: {
+  readonly spec: { readonly target: { readonly commands: Pick<MigrationSpec['target']['commands'], 'build' | 'lint' | 'test'> } };
+}): string {
   const cmds = [
     ctx.spec.target.commands.build,
     ctx.spec.target.commands.lint,
@@ -592,7 +594,7 @@ export interface NewRemediationBatch extends RemediationContext {
 }
 
 export function buildRemediationSourceContext(
-  ctx: PipelineContext,
+  ctx: Pick<PipelineStageState, 'frozenPlan'>,
   kind: RemediationKind,
   options: BuildSourceContextOptions,
 ): string | undefined {

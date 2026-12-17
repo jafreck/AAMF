@@ -1,6 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, posix, relative, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import type { GateRawStream, Stage4FailureItem } from '../../src/pipeline/index.js';
+import type { GateRawStream as VerificationGateRawStream, Stage4FailureItem as VerificationStage4FailureItem } from '../../src/verification/workspace/diagnostics.js';
 
 const src = resolve(import.meta.dirname, '../../src');
 
@@ -49,13 +51,38 @@ describe('capability import boundaries', () => {
     const violations: string[] = [];
     for (const path of files) {
       const source = relative(src, path);
-      for (const ref of references(path, await readFile(path, 'utf8'))) {
+      const text = await readFile(path, 'utf8');
+      if (/\bPick\s*<\s*PipelineContext\s*,/.test(text)) violations.push(`${source}: Pick<PipelineContext>`);
+      for (const ref of references(path, text)) {
         if (facades.has(source) ? ref.kind !== 'export' : isFacade(ref.target)) {
           violations.push(`${source}: ${ref.target}`);
         }
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it('preserves public pipeline exports while internal consumers import owners', async () => {
+    const pipeline = await import('../../src/pipeline/index.js');
+    const compatibility = await import('../../src/pipeline/types.js');
+    const diagnostics = await import('../../src/verification/workspace/diagnostics.js');
+    const gates = await import('../../src/verification/workspace/gates.js');
+    const paths = await import('../../src/workspace/paths.js');
+    const runtime = await import('../../src/pipeline/runtime/context.js');
+    expect(pipeline).toMatchObject({
+      boundLine: diagnostics.boundLine, deriveGenericFamilyStem: diagnostics.deriveGenericFamilyStem,
+      extractGateRawStreams: diagnostics.extractGateRawStreams, extractStage4FailureItems: diagnostics.extractStage4FailureItems,
+      formatFullStage4Diagnostics: diagnostics.formatFullStage4Diagnostics, isPureTimeoutOracleFailure: diagnostics.isPureTimeoutOracleFailure,
+      normalizeStage4DiagnosticText: diagnostics.normalizeStage4DiagnosticText, buildStage4DeterministicGateSteps: gates.buildStage4DeterministicGateSteps,
+      normalizeRepoRelativePath: paths.normalizeRepoRelativePath, matchPathToCompilationUnit: paths.matchPathToCompilationUnit,
+      runWarmDeterministicGates: gates.runWarmDeterministicGates,
+    });
+    expect(compatibility).toMatchObject({
+      authoredDeltaFromDiffs: paths.authoredDeltaFromDiffs, auditorOutputToGateResult: diagnostics.auditorOutputToGateResult,
+      launchStageAgent: runtime.launchStageAgent, runWithSpan: runtime.runWithSpan,
+    });
+    expectTypeOf<GateRawStream>().toEqualTypeOf<VerificationGateRawStream>();
+    expectTypeOf<Stage4FailureItem>().toEqualTypeOf<VerificationStage4FailureItem>();
   });
 
   it('keeps shared verification and workspace independent of stages and pipeline facades', async () => {

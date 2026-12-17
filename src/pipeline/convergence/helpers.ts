@@ -16,6 +16,7 @@ import { runWithSpan, type PipelineContext, type PipelineStageState } from '../r
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
+import type { ProgressReporter } from '../../observability/progress.js';
 import {
   FlowExecutionError, FlowRunner, type FlowCheckpointSnapshot, type FlowDefinition, type FlowExecutionContext, type FlowRunResult, type FlowRunnerOptions, } from '@cadre-dev/framework/flow';
 import { countConvergenceRounds } from '../../observability/convergence/progress.js';
@@ -433,7 +434,7 @@ export async function runCadreFlowUnwrapped(
  * `stage5:` ID prefixes for accurate observability attribution.
  */
 export function recordStageGates(
-  ctx: GateResultLedgerContext & { readonly progress: Pick<PipelineContext['progress'], 'notify'> },
+  ctx: GateResultLedgerContext & { readonly progress: Pick<ProgressReporter, 'notify'> },
   stage: 4 | 5,
   generation: number,
   scopeId: string,
