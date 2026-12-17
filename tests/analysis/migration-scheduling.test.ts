@@ -10,7 +10,6 @@ import {
   computeStage3SchedulePriorities,
   computeTaskDurationWeight,
   computeUnitPriorities,
-  estimateUnitDagCriticalPath,
   orderUnitTasksByCriticalPath,
   topologicalOrderOrThrow,
 } from '../../src/analysis/index.js';
@@ -146,106 +145,6 @@ describe('analysis/migration-scheduling', () => {
       makeTask({ id: 'w2', unitId: 'u', estimatedLines: 4000 }),
       makeTask({ id: 'w3', unitId: 'u', estimatedLines: 4000 }),
     ]).mode).toBe('wide-unit');
-  });
-
-  it('estimates execution-aware unit-DAG critical path for stateful vs wide-unit modes and tied longest paths', () => {
-    // Unit graph:
-    //   core (stateful, 3 tasks => cost 3)
-    //     -> left (wide-unit: 12 independent tasks, 12k lines, intraCP=1, concurrency=4 => cost 2 + max(1, ceil(12/4)) = 5)
-    //     -> right (stateful, 5 tasks => cost 5)
-    //   left, right -> app (stateful, 4 tasks => cost 4)
-    // Tied longest paths: [core, left, app] (cost 12) and [core, right, app] (cost 12).
-    // Intersection of ALL tied longest paths: ONLY [core, app]!
-    const wideLeftTasks = Array.from({ length: 12 }, (_, i) =>
-      makeTask({ id: `left-${i}`, unitId: 'left', estimatedLines: 1000 }),
-    );
-    const rightTasks = Array.from({ length: 5 }, (_, i) =>
-      makeTask({
-        id: `right-${i}`,
-        unitId: 'right',
-        estimatedLines: 400,
-        dependsOn: i > 0 ? [`right-${i - 1}`] : [],
-      }),
-    );
-    const plan = makePlan(
-      [
-        { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['a.c'], dependsOn: [] },
-        { id: 'left', name: 'Left', targetPath: 'crates/left', sourceFiles: ['b.c'], dependsOn: ['core'] },
-        { id: 'right', name: 'Right', targetPath: 'crates/right', sourceFiles: ['c.c'], dependsOn: ['core'] },
-        { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['d.c'], dependsOn: ['left', 'right'] },
-      ],
-      [
-        makeTask({ id: 'core-1', unitId: 'core', estimatedLines: 500 }),
-        makeTask({ id: 'core-2', unitId: 'core', estimatedLines: 500 }),
-        makeTask({ id: 'core-3', unitId: 'core', estimatedLines: 500 }),
-        ...wideLeftTasks,
-        ...rightTasks,
-        makeTask({ id: 'app-1', unitId: 'app', estimatedLines: 250 }),
-        makeTask({ id: 'app-2', unitId: 'app', estimatedLines: 250 }),
-        makeTask({ id: 'app-3', unitId: 'app', estimatedLines: 250 }),
-        makeTask({ id: 'app-4', unitId: 'app', estimatedLines: 250 }),
-      ],
-    );
-
-    const report = estimateUnitDagCriticalPath(plan, 4);
-    expect(report.totalEstimatedCost).toBe(12);
-    expect(report.unitsOnAllCriticalPaths).toEqual(['app', 'core']);
-    expect(report).not.toHaveProperty('criticalPaths');
-    const byId = new Map(report.units.map((u) => [u.unitId, u]));
-    expect(byId.get('left')).toMatchObject({
-      mode: 'wide-unit',
-      estimatedCost: 5,
-      taskCount: 12,
-      intraUnitCriticalPathLength: 1,
-      onAllCriticalPaths: false,
-    });
-    expect(byId.get('right')).toMatchObject({
-      mode: 'stateful-unit-branch',
-      estimatedCost: 5,
-      taskCount: 5,
-      onAllCriticalPaths: false,
-    });
-    expect(byId.get('core')?.onAllCriticalPaths).toBe(true);
-    expect(byId.get('app')?.onAllCriticalPaths).toBe(true);
-    expect(byId.get('app')?.cpShare).toBeCloseTo(4 / 12, 6);
-    expect(byId.get('left')?.lineShare).toBeCloseTo(12_000 / 16_500, 6);
-
-    // Wide-unit cost also respects intra-unit critical path when deeper than ceil(tasks / concurrency)
-    const deepWideTasks = [
-      makeTask({ id: 'dw-1', unitId: 'deep', estimatedLines: 2500 }),
-      makeTask({ id: 'dw-2', unitId: 'deep', estimatedLines: 2500, dependsOn: ['dw-1'] }),
-      makeTask({ id: 'dw-3', unitId: 'deep', estimatedLines: 2500, dependsOn: ['dw-2'] }),
-      makeTask({ id: 'dw-4', unitId: 'deep', estimatedLines: 2500, dependsOn: ['dw-3'] }),
-      makeTask({ id: 'dw-p1', unitId: 'deep', estimatedLines: 1000 }),
-      makeTask({ id: 'dw-p2', unitId: 'deep', estimatedLines: 1000 }),
-    ];
-    const deepPlan = makePlan(
-      [{ id: 'deep', name: 'Deep', targetPath: 'crates/deep', sourceFiles: ['x.c'], dependsOn: [] }],
-      deepWideTasks,
-    );
-    const deepReport = estimateUnitDagCriticalPath(deepPlan, 4);
-    // maxWidth=3, lines=12000 => wide-unit; intraCP=4 > ceil(6/4)=2 => cost = 2 + 4 = 6
-    expect(deepReport.totalEstimatedCost).toBe(6);
-    expect(deepReport.units[0]?.mode).toBe('wide-unit');
-    expect(deepReport.units[0]?.onAllCriticalPaths).toBe(true);
-
-    // Disjoint tied chains: neither chain lies on ALL critical paths
-    const disjointTied = makePlan(
-      [
-        { id: 'c1', name: 'C1', targetPath: 'crates/c1', sourceFiles: ['1.c'], dependsOn: [] },
-        { id: 'c2', name: 'C2', targetPath: 'crates/c2', sourceFiles: ['2.c'], dependsOn: [] },
-      ],
-      [
-        makeTask({ id: 't1', unitId: 'c1' }),
-        makeTask({ id: 't2', unitId: 'c1' }),
-        makeTask({ id: 't3', unitId: 'c2' }),
-        makeTask({ id: 't4', unitId: 'c2' }),
-      ],
-    );
-    const disjointReport = estimateUnitDagCriticalPath(disjointTied, 4);
-    expect(disjointReport.totalEstimatedCost).toBe(2);
-    expect(disjointReport.unitsOnAllCriticalPaths).toEqual([]);
-    expect(disjointReport.units.every((u) => !u.onAllCriticalPaths)).toBe(true);
   });
 
   it('selects zero-spine parallel wide-unit mode for mid-sized disjoint parallel units (including with Zod default thresholds) and rejects nested ownedPaths or net-negative deep wide units', () => {

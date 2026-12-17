@@ -85,7 +85,6 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'stage0-index': 'Source Indexing',
   'stage0-oracle': 'Baseline Oracle Capture',
   'stage1-architect': 'Architecture Proposal',
-  'stage1-refine': 'Boundary Refinement',
   'stage2-scaffold': 'Workspace Scaffolding',
   'stage2-build': 'Scaffold Build Gate',
   'unit': 'Unit Execution',
@@ -117,7 +116,6 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
 /** Span kinds that wrap a single LLM agent invocation (excluding container, task, and deterministic spans). */
 const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
   'stage1-architect': 'architect',
-  'stage1-refine': 'architect',
   'stage2-scaffold': 'scaffolder',
   'unit-audit-shard': 'auditor',
   'unit-resolver': 'resolver',
