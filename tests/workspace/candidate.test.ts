@@ -183,6 +183,17 @@ describe('CandidateWorkspace', () => {
     expect(readEntries).toHaveBeenCalledTimes(1);
   });
 
+  it('reads and overlays literal Git paths without aliasing whitespace', async () => {
+    const { candidate, git, set } = await setup();
+    await set('unit/source.rs', 'original');
+    const base = await candidate.snapshot();
+    await set('unit/source.rs ', 'different file');
+    await candidate.snapshot();
+    expect(await candidate.read('unit/source.rs ')).toBe('different file');
+    const overlay = await candidate.overlayOnto(base, base, ['unit/source.rs']);
+    expect(await git.diffTrees(base, overlay)).toEqual([]);
+  });
+
   it('preserves targeted owned lockfiles, reverts incidental and unowned locks, and keeps manifest coupling', async () => {
     const { git, path, candidate, set } = await setup();
     await set('Cargo.lock', 'root base');
