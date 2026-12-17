@@ -13,3 +13,5 @@ export * from './git-repo.js';
 export * from './sandbox.js';
 export * from './worktree-pool.js';
 export * from './merge-queue.js';
+export * from './paths.js';
+export * from './lockfiles.js';

@@ -52,6 +52,7 @@ import {
   runAndMergeStepBLeaf,
 } from './stage3-task.js';
 import { runUnitDeterministicGates, runUnitGateOnBranch } from './stage3-certification.js';
+import { UnitBranchCheckpoint } from './unit-branch.js';
 import {
   readTargetApiSignaturesForPrefixes,
   formatDiagnosticExcerpt,
@@ -493,7 +494,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
   let pinnedDependencyVersions: Record<string, string> = {};
   let currentUnitCommit = loadedWip ? loadedWip.commitOid : '';
   let currentUnitTreeOid = loadedWip ? loadedWip.treeOid : '';
-  let wipRefCommit: string | undefined = loadedWip?.commitOid;
+  const checkpoint = new UnitBranchCheckpoint(ctx.gitRepo, loadedWip?.commitOid);
 
   const completedTaskSet = new Set<string>(loadedWip?.state.completedTaskIds ?? []);
   let spineDone = loadedWip ? loadedWip.state.spineDone : effectiveZeroSpine;
@@ -553,14 +554,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       ...(overrides?.auditWip ?? auditWip ? { auditWip: overrides?.auditWip ?? auditWip } : {}),
       updatedAt: new Date().toISOString(),
     };
-    const saved = await ctx.gitRepo.saveUnitWip({
-      state,
-      treeOid,
-      expectedOldCommit: wipRefCommit ?? '',
-      subject,
-    });
-    wipRefCommit = saved.commitOid;
-    return saved.commitOid;
+    return checkpoint.save(treeOid, subject, state, overrides);
   };
 
   // Extract live compiled upstream `pub` API signatures into this unit's immutable Layer 2 prefix
@@ -846,7 +840,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       forkTreeOid = rebased.newBaseTreeOid;
       currentUnitTreeOid = rebased.rebasedTreeOid;
       pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, forkCommit);
-      if (wipRefCommit !== undefined) {
+      if (checkpoint.commit !== undefined) {
         currentUnitCommit = await persistWipCheckpoint(
           currentUnitTreeOid,
           `aamf: unit-wip ${unit.id} rebase on api evolution`,
@@ -1663,7 +1657,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
     }
 
     // Delete durable WIP ref ONLY after publication succeeded (CAS-fenced).
-    await ctx.gitRepo.clearUnitWip(unit.id, generation, wipRefCommit).catch(() => undefined);
+    await ctx.gitRepo.clearUnitWip(unit.id, generation, checkpoint.commit).catch(() => undefined);
 
     const cert: UnitCertificate = publishedCert ?? ctx.ledger.getUnit(unit.id)!.cert!;
 

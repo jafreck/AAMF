@@ -15,17 +15,10 @@ import { runStage3 } from './stage3.js';
 import { runStage4 } from './stage4.js';
 import { runStage5 } from './stage5.js';
 import { parseStopBoundary, type PipelineContext } from './types.js';
+import { STAGE_NODE_IDS } from './stage-ids.js';
+export { STAGE_NODE_IDS } from './stage-ids.js';
 
 export const DEFAULT_FLOW_ID = 'aamf-migration';
-
-export const STAGE_NODE_IDS = {
-  stage0: 'stage0-index-baseline',
-  stage1: 'stage1-architect-propose',
-  stage2: 'stage2-scaffold-freeze',
-  stage3: 'stage3-ready-dag',
-  stage4: 'stage4-oracle-convergence',
-  stage5: 'stage5-audit-finalize',
-} as const;
 
 export interface PipelineRecipe {
   readonly id: string;

@@ -91,6 +91,19 @@ export type SessionExitStatus = 'running' | 'completed' | 'failed' | 'stopped' |
 export type SessionCommand = 'run' | 'resume' | 'retry' | 'adopt';
 export type SpanStatus = 'running' | 'ok' | 'failed' | 'cancelled' | 'interrupted';
 
+/** SQL predicate used by read-only convergence projections; legacy scope rows are included deliberately. */
+export function convergenceGatePredicate(stage: 4 | 5): string {
+  return stage === 4
+    ? `(id LIKE 'stage4:%' OR (scope_kind = 'workspace' AND id NOT LIKE 'stage5:%') OR (scope_kind = 'stage' AND scope_id = 'oracle' AND id NOT LIKE 'stage5:%'))`
+    : `(id LIKE 'stage5:%' OR (scope_kind = 'stage' AND id NOT LIKE 'stage4:%' AND scope_id NOT IN ('stage0', 'stage1', 'stage2', 'stage3', 'oracle')))`;
+}
+
+export function convergenceSpanKinds(stage: 4 | 5): readonly string[] {
+  return stage === 4
+    ? ['stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver', 'stage4-merge-resolve', 'stage4-diff-audit']
+    : ['stage5-round', 'stage5-resolver', 'stage5-merge-resolve', 'stage5-audit', 'stage5-audit-shard', 'stage5-e2e', 'stage5-docs'];
+}
+
 export interface MergeMetricsSnapshot {
   readonly mergeQueueWaitMs: number;
   readonly rebaseRetries: number;

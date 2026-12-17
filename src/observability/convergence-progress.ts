@@ -16,7 +16,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { fileExists } from '../util/fs.js';
 import { isOracleGateName } from '../verification/oracle.js';
 import { inspectRunLock } from '../workspace/run-lock.js';
-import { openLedgerDatabase, UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
+import { convergenceGatePredicate, convergenceSpanKinds, openLedgerDatabase, UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
@@ -1585,13 +1585,7 @@ export async function loadConvergenceProgress(
     if (!metaRow) return minimalOrUndefined();
     generation = asNumber(metaRow['generation']);
 
-    const gateWhere =
-      stage === 4
-        ? `(id LIKE 'stage4:%' OR (scope_kind = 'workspace' AND id NOT LIKE 'stage5:%') OR (scope_kind = 'stage' AND scope_id = 'oracle' AND id NOT LIKE 'stage5:%'))`
-        : `(
-             id LIKE 'stage5:%'
-             OR (scope_kind = 'stage' AND id NOT LIKE 'stage4:%' AND scope_id NOT IN ('stage0', 'stage1', 'stage2', 'stage3', 'oracle'))
-           )`;
+    const gateWhere = convergenceGatePredicate(stage);
 
     const gateRows = db
       .prepare(
@@ -1612,10 +1606,7 @@ export async function loadConvergenceProgress(
       )
       .all(generation, stage) as RawRow[];
 
-    const spanKinds =
-      stage === 4
-        ? `'stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver', 'stage4-merge-resolve', 'stage4-diff-audit'`
-        : `'stage5-round', 'stage5-resolver', 'stage5-merge-resolve', 'stage5-audit', 'stage5-audit-shard', 'stage5-e2e', 'stage5-docs'`;
+    const spanKinds = convergenceSpanKinds(stage).map((kind) => `'${kind}'`).join(', ');
     const spanRows = db
       .prepare(
         `SELECT span_id, parent_span_id, kind, label, invocation_id, task_id, session_id,

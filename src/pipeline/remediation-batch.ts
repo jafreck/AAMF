@@ -36,6 +36,7 @@ import type {
 import { ensureDir } from '../util/fs.js';
 import { buildDiagnosticPack } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
+import { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../workspace/paths.js';
 import {
   recordStageGates,
   resolveConvergenceCacheKey,
@@ -44,15 +45,11 @@ import {
 } from './convergence-helpers.js';
 import {
   isEditableManifestPath,
+  runWarmDeterministicGates,
   snapshotWithManifestAwareLockfiles,
   type SnapshotLockfileOptions,
 } from './convergence-policy.js';
-import {
-  formatFullStage4Diagnostics,
-  matchPathToCompilationUnit,
-  normalizeRepoRelativePath,
-  runWarmDeterministicGates,
-} from './stage4-waves.js';
+import { formatFullStage4Diagnostics } from '../verification/workspace-diagnostics.js';
 import {
   launchStageAgent,
   authoredDeltaFromDiffs,

@@ -1,4 +1,6 @@
 import { posix } from 'node:path';
+import type { WorktreeLease } from '../workspace/index.js';
+import { buildWorkspaceDeterministicGateSteps } from '../verification/workspace-gates.js';
 import type { GateFinding, GateResult } from '../spec/contracts.js';
 import { resolvePolicySpec } from '../spec/schema.js';
 import {
@@ -114,4 +116,23 @@ export async function runConvergenceGates(
 
   const runner = new GateRunner({ failFast: options.failFast, waivers: ctx.spec.policy.waivers });
   return runner.runAll(treeOid, steps);
+}
+
+/**
+ * Run fast warm deterministic workspace gates (`build`, `lint`, `test` — NO
+ * oracle) inside an existing warm worktree lease to guard 3-way merges during
+ * a Stage 4 parallel convergence wave or remediation work package promotion.
+ */
+export async function runWarmDeterministicGates(
+  ctx: PipelineContext,
+  lease: WorktreeLease,
+  treeOid: string,
+  scopeLabel: string,
+  changedManifestPaths?: readonly string[],
+): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
+  const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
+  const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv, {
+    waiverScope: scopeLabel.startsWith('stage5') ? 'stage5' : 'stage4',
+  });
+  return runConvergenceGates(ctx, treeOid, steps, { changedManifestPaths, failFast: true });
 }

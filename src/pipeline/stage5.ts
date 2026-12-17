@@ -80,7 +80,7 @@ import {
   resumeRemediationBatch,
   startRemediationBatch,
 } from './remediation-batch.js';
-import { formatFullStage4Diagnostics } from './stage4-waves.js';
+import { formatFullStage4Diagnostics } from '../verification/workspace-diagnostics.js';
 import {
   collectStage4DiffHotspotFiles,
   collectStage5UnitAuditFiles,

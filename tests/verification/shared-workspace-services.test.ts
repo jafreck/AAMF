@@ -1,0 +1,95 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { Logger } from '../../src/logging/logger.js';
+import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
+import { parseMigrationSpec } from '../../src/spec/loader.js';
+import { buildWorkspaceDeterministicGateSteps } from '../../src/verification/workspace-gates.js';
+import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
+import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/workspace/run-ledger.js';
+import { UnitBranchCheckpoint } from '../../src/pipeline/unit-branch.js';
+import type { UnitWipState } from '../../src/spec/contracts.js';
+
+describe('shared workspace services', () => {
+  it('owns normalization, containment and authored deltas independently of stages', () => {
+    expect(normalizeRepoRelativePath('./crates\\core/src/lib.rs')).toBe('crates/core/src/lib.rs');
+    expect(normalizeRepoRelativePath('../crates/core')).toBeUndefined();
+    expect(isPathInsidePrefix('crates/core/src/lib.rs', 'crates/core')).toBe(true);
+    expect(isPathInsidePrefix('crates/core-other/src/lib.rs', 'crates/core')).toBe(false);
+    expect(authoredDeltaFromDiffs([
+      { path: 'a', status: 'A' }, { path: 'b', status: 'M' }, { path: 'c', status: 'T' }, { path: 'd', status: 'D' },
+    ])).toEqual({ added: ['a'], modified: ['b', 'c'], deleted: ['d'] });
+  });
+
+  it('allows verification callers to choose waiver scope and tiers without stage coupling', () => {
+    const spec = parseMigrationSpec({
+      projectName: 'shared-gates', source: { path: '/source', language: 'c' },
+      target: { outputPath: '/target', language: 'rust', commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' } },
+    });
+    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false }) } };
+    const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
+    const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'adopt', undefined, {
+      waiverScope: 'adopt', tiers: { build: 1, lint: 2, test: 2 },
+    });
+    expect(steps.map((s) => [s.name, s.tier, s.waiverScope])).toEqual([
+      ['adopt-build', 1, undefined], ['adopt-lint', 2, undefined], ['adopt-test', 2, 'adopt'],
+    ]);
+    expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'final', undefined, { waiverScope: 'stage5' })[2]?.waiverScope).toBe('stage5');
+    expect(convergenceGatePredicate(4)).toContain("id LIKE 'stage4:%'");
+    expect(convergenceGatePredicate(5)).toContain("id LIKE 'stage5:%'");
+    expect(convergenceSpanKinds(4)).toContain('stage4-wave');
+    expect(convergenceSpanKinds(5)).toContain('stage5-audit-shard');
+  });
+
+  it('fences successive unit WIP saves against the prior ref and copies checkpoint overrides', async () => {
+    const state: UnitWipState = {
+      version: 1, runId: 'run', generation: 1, planHash: 'plan', unitId: 'unit', mode: 'wide-unit',
+      forkCommit: 'fork', forkTreeOid: 'fork-tree', completedTaskIds: [], spineDone: false,
+      integrateDone: false, wiringDeltas: [], dischargedObligationIds: [], updatedAt: 'old',
+    };
+    const saveUnitWip = vi.fn(async (input: Parameters<ConstructorParameters<typeof UnitBranchCheckpoint>[0]['saveUnitWip']>[0]) => ({
+      commitOid: `commit-${input.treeOid}`, treeOid: input.treeOid, state: input.state,
+    }));
+    const checkpoint = new UnitBranchCheckpoint({ saveUnitWip });
+    const completed = ['a'];
+    await checkpoint.save('first', 'first', state, { completedTaskIds: completed });
+    completed.push('b');
+    await checkpoint.save('second', 'second', state);
+    expect(saveUnitWip.mock.calls.map(([input]) => input.expectedOldCommit)).toEqual(['', 'commit-first']);
+    expect(saveUnitWip.mock.calls[0]?.[0].state.completedTaskIds).toEqual(['a']);
+    expect(saveUnitWip.mock.calls[1]?.[0].state.completedTaskIds).toEqual([]);
+    expect(checkpoint.commit).toBe('commit-second');
+  });
+
+  it('applies supported manifest entries through pack hooks, preserving existing entries and rejecting unsafe keys', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-'));
+    try {
+      const rust = join(dir, 'Cargo.toml');
+      const js = join(dir, 'package.json');
+      await writeFile(rust, '[package]\nname = "u"\n\n[features]\ndefault = []\n');
+      await writeFile(js, '{"name":"u","scripts":{"build":"keep"}}');
+      const rustPack = resolveTargetLanguagePack('rust');
+      const jsPack = resolveTargetLanguagePack('typescript');
+      expect(rustPack.mergeManifestWiring).toBeTypeOf('function');
+      expect(jsPack.mergeManifestWiring).toBeTypeOf('function');
+      const logger = new Logger({ logDir: dir, level: 'warn', console: false });
+      const warnings = vi.spyOn(logger, 'warn');
+      const rustDelta = { manifestEntries: { features: { default: ['not-applied'], extra: ['dep:optional'] }, dependencies: {} } };
+      const jsDelta = { manifestEntries: { scripts: { build: 'replace', test: 'run' }, dependencies: { injected: 'bad' } } };
+      await applyDeclarativeWiring(dir, rustDelta, { added: [], modified: [], deleted: [] }, rustPack, undefined, logger);
+      await applyDeclarativeWiring(dir, jsDelta, { added: [], modified: [], deleted: [] }, jsPack, undefined, logger);
+      await applyDeclarativeWiring(dir, rustDelta, { added: [], modified: [], deleted: [] }, rustPack);
+      await applyDeclarativeWiring(dir, jsDelta, { added: [], modified: [], deleted: [] }, jsPack);
+      const cargo = await readFile(rust, 'utf8');
+      expect(cargo.match(/extra =/g)).toHaveLength(1);
+      expect(cargo).toContain('default = []');
+      expect(cargo).not.toContain('not-applied');
+      expect(JSON.parse(await readFile(js, 'utf8'))).toEqual({ name: 'u', scripts: { build: 'keep', test: 'run' } });
+      expect(warnings.mock.calls.flat()).toEqual(expect.arrayContaining([expect.stringContaining('unsupported manifest entry "dependencies"')]));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

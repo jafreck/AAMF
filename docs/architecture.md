@@ -14,6 +14,14 @@ AAMF analyzes the source code and helps agents create a migration plan. Agents t
 
 AAMF performs no LLM reasoning itself. Stages use `launchStageAgent` to bind the source, worktree, cache, MCP servers and cancellation signal. AAMF selects the model and enforces concurrency and token budgets. Every physical attempt, including retries and replay, goes through Cadre's `AgentLauncher.launchAgent` and shared rate-limit gate. The AAMF backend uses the host sandbox supplied by Cadre, preserving the lease environment and recording one usage receipt per attempt.
 
+## Shared Services
+
+- [Pipeline context](../src/pipeline/context.ts) separates run identity, injected services and mutable stage artifacts. [Run recovery](../src/pipeline/run-recovery.ts) hydrates persisted planning artifacts, WIP progress and source/baseline state without embedding recovery in stage implementations.
+- [Workspace paths](../src/workspace/paths.ts) owns repository-relative normalization, ownership and tree overlays. [Lockfiles](../src/workspace/lockfiles.ts) owns restoration of toolchain-generated files; manifest policy remains separate from editable manifest detection.
+- [Verification gates](../src/verification/workspace-gates.ts) and [diagnostics](../src/verification/workspace-diagnostics.ts) are stage-independent: Stage 3 unit checks, Stage 4/5 convergence, and operator adoption share deterministic command construction and diagnostics. Shared services must not import a stage module.
+- [Language wiring](../src/languages/wiring.ts) owns manifest and barrel operations; packs register manifest hooks. `wiringDelta.manifestEntries` currently supports Cargo `features` (feature name to string array) and JavaScript/TypeScript `scripts` and `engines` (name to string). Existing entries are preserved; unsupported keys are warned and skipped. Dependencies still use `manifestDeps` and are checked against the frozen upstream DAG and dependency policy.
+- [Unit branch checkpoints](../src/pipeline/unit-branch.ts) serialize generation-fenced WIP refs and preserve the expected previous ref on every save. The [ledger](../src/workspace/run-ledger.ts) owns convergence gate and span attribution predicates used by observability.
+
 ## Run State
 
 Writers and read-only tools use one SQLite layout for `run.db`. Its version covers serialized checkpoints as well as tables, so version 2 runs require a fresh `pipeline.stateDir`. Only an empty database is initialized. AAMF will not upgrade an incompatible ledger or invent sessions and spans for missing telemetry. To keep an older run, preserve its state directory and use the AAMF revision that created it. Resuming reuses cold verification only when the tree and verification configuration match.

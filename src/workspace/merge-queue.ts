@@ -10,7 +10,7 @@
  * @module workspace/merge-queue
  */
 
-import { basename, extname, posix } from 'node:path';
+import { basename, extname } from 'node:path';
 import pLimit from 'p-limit';
 import type {
   AuthoredDelta,
@@ -22,6 +22,8 @@ import type {
 } from '../spec/contracts.js';
 import type { LanguagePack } from '../languages/types.js';
 import type { Logger } from '../logging/logger.js';
+import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRelPath, overlayScopedDelta } from './paths.js';
+export { isPathInsidePrefix, overlayScopedDelta } from './paths.js';
 import {
   CasConflictError,
   type ExcludeMatcher,
@@ -213,48 +215,6 @@ export interface MergeQueueMetrics {
   readonly mergedCount: number;
 }
 
-function normalizeRelPath(p: string): string {
-  return posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
-}
-
-export function isPathInsidePrefix(filePath: string, prefixPath: string): boolean {
-  const file = normalizeRelPath(filePath);
-  const owned = normalizeRelPath(prefixPath);
-  if (owned === '' || owned === '.') return true;
-  return file === owned || file.startsWith(`${owned}/`);
-}
-
-/**
- * Pure Git tree helper: extract diffs from `fromBaseTree` to `fromTargetTree`
- * filtered strictly to `allowedPaths`, and overlay those entries onto
- * `ontoBaseTree` without touching any files outside `allowedPaths`.
- */
-export async function overlayScopedDelta(
-  gitRepo: WorkspaceGitRepo,
-  fromBaseTree: string,
-  fromTargetTree: string,
-  ontoBaseTree: string,
-  allowedPaths: readonly string[],
-): Promise<string> {
-  const diffs = await gitRepo.diffTrees(fromBaseTree, fromTargetTree);
-  const scopedDiffs = diffs.filter((d) =>
-    allowedPaths.some((p) => isPathInsidePrefix(d.path, p)),
-  );
-  if (scopedDiffs.length === 0) return ontoBaseTree;
-
-  const baseEntries = new Map<string, TreeEntry>(await gitRepo.readTreeEntries(ontoBaseTree));
-  const targetEntries = await gitRepo.readTreeEntries(fromTargetTree);
-
-  for (const d of scopedDiffs) {
-    if (d.status === 'D') {
-      baseEntries.delete(d.path);
-    } else {
-      baseEntries.set(d.path, targetEntries.get(d.path) ?? { mode: d.newMode, oid: d.newOid });
-    }
-  }
-  return gitRepo.buildTreeFromEntries(baseEntries);
-}
-
 const matchesOwnedPath = isPathInsidePrefix;
 
 function isProtectedRootManifest(filePath: string, pack?: LanguagePack): boolean {
@@ -264,18 +224,6 @@ function isProtectedRootManifest(filePath: string, pack?: LanguagePack): boolean
   if (pack.manifestNames.includes(base)) return true;
   const ext = extname(base);
   return ext.length > 0 && pack.manifestExtensions.includes(ext);
-}
-
-function toAuthoredDelta(diffs: readonly TreeDiffEntry[]): AuthoredDelta {
-  const added: string[] = [];
-  const modified: string[] = [];
-  const deleted: string[] = [];
-  for (const d of diffs) {
-    if (d.status === 'A') added.push(d.path);
-    else if (d.status === 'D') deleted.push(d.path);
-    else modified.push(d.path);
-  }
-  return { added, modified, deleted };
 }
 
 function findStaleUpstreams(
@@ -531,7 +479,7 @@ export class UnitLocalMergeQueue {
         }
       }
       const nextTreeOid = await this.gitRepo.buildTreeFromEntries(nextEntries);
-      const authoredDelta = toAuthoredDelta(diffs);
+      const authoredDelta = authoredDeltaFromDiffs(diffs);
       const hookedCommitOid = input.onBeforeAdvance
         ? await input.onBeforeAdvance({
             prevCommitOid: this.currentCommit,
@@ -615,7 +563,7 @@ export class MergeQueue {
       const baseTreeOid = await this.gitRepo.getCommitTree(workingBaseCommit);
       const diffs = await this.gitRepo.diffTrees(baseTreeOid, workingAuthoredTree);
       this.validateUnitBranchDiffs(candidate.unitId, diffs, candidate.ownedUnitPaths);
-      let authoredDelta = toAuthoredDelta(diffs);
+      let authoredDelta = authoredDeltaFromDiffs(diffs);
 
       const tipCommit = await this.gitRepo.getTipCommit();
       const tipTreeOid = await this.gitRepo.getCommitTree(tipCommit);
@@ -666,7 +614,7 @@ export class MergeQueue {
               const resolvedDiffs = await this.gitRepo.diffTrees(tipTreeOid, verifyRes.resolvedTreeOid);
               this.validateUnitBranchDiffs(candidate.unitId, resolvedDiffs, candidate.ownedUnitPaths);
               resultTreeOid = verifyRes.resolvedTreeOid;
-              authoredDelta = toAuthoredDelta(resolvedDiffs);
+              authoredDelta = authoredDeltaFromDiffs(resolvedDiffs);
             }
           } finally {
             await lease.release();

@@ -18,8 +18,6 @@ import { FlowRunner, type FlowCheckpointSnapshot } from '@cadre-dev/framework/fl
 import {
   SourceIndexService,
   TargetIndexService,
-  type ArchitectureProposal,
-  type SourceIndexResult,
   type TargetIndexServiceOptions,
 } from '../analysis/index.js';
 import {
@@ -29,7 +27,7 @@ import {
   type AgentBackendAdapter,
   type McpServerConfig,
 } from '../agents/index.js';
-import { applyOfflineVerifyFlag, resolveTargetLanguagePack } from '../languages/registry.js';
+import { resolveTargetLanguagePack } from '../languages/registry.js';
 import { Logger } from '../logging/logger.js';
 import {
   MigrationVisualizerServer,
@@ -51,10 +49,8 @@ import {
   ObligationLedger,
   OracleRunner,
   bindGate,
-  createCommandGate,
   prohibitedDepsGate,
   stubAndFfiPolicyGate,
-  verifyBaselineIntegrity,
   type AuthoredFileContent,
   type ManifestFileContent,
 } from '../verification/index.js';
@@ -91,11 +87,11 @@ import {
 } from './flow.js';
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
-import { hasColdCertificationOnTree } from './convergence-helpers.js';
+import { completedStageIndexForSafePoint, hydrateCumulativeMergeMetrics, hydratePersistedState, prepareOrdinaryResumeCheckpoint, stageIndexForSafePoint } from './run-recovery.js';
+import { buildWorkspaceDeterministicGateSteps } from '../verification/workspace-gates.js';
 import {
   authoredDeltaFromDiffs,
   createLanguageExcludeMatcher,
-  registerUnitPrefixesForPlan,
   type PipelineContext,
   type Stage0Output,
   type Stage1Output,
@@ -244,22 +240,6 @@ function computeSpecPlanHash(spec: MigrationSpec, runId: string): string {
     .digest('hex');
 }
 
-function stageIndexForSafePoint(name: string): number {
-  if (name === 'init') return 0;
-  if (name === 'plan') return 1;
-  if (name === 'skeleton') return 2;
-  if (name.startsWith('cut-')) return 3;
-  if (name === 'oracle') return 4;
-  if (name === 'verified') return 4;
-  if (name === 'final') return 5;
-  return 2;
-}
-
-function completedStageIndexForSafePoint(name: string): number {
-  if (name.startsWith('cut-')) return 2;
-  return stageIndexForSafePoint(name);
-}
-
 function applyModelOverrideToSpec(spec: MigrationSpec, model?: string): MigrationSpec {
   if (!model) return spec;
   return {
@@ -346,7 +326,7 @@ export class AamfRuntime {
       });
       session = this.beginSession(resources, { sessionId, command: 'run' });
       resources.ctx.progress.hydrateFromLedger(resources.ledger);
-      this.hydrateCumulativeMergeMetrics(resources.ctx);
+      hydrateCumulativeMergeMetrics(resources.ctx);
 
       const flow = this.recipe.buildFlow(resources.ctx);
       const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
@@ -510,59 +490,13 @@ export class AamfRuntime {
       });
 
       // Reload persisted Stage 0/1/2 artifacts so resumed stages have full context
-      await this.hydratePersistedState(resources.ctx, {
+      await hydratePersistedState(resources.ctx, {
         ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
       });
       resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
       resources.ctx.progress.setRunStatus('running');
 
-      // If previous run stopped early at --until unit:<id>, --until oracle, or --until verified,
-      // allow Stage 3 / Stage 4 / Stage 5 to continue completing remaining stages.
-      if (!opts.fromSafePoint) {
-        const existingSnap = resources.ledger.getFlowSnapshot(this.recipe.id);
-        if (existingSnap && existingSnap.snapshot && typeof existingSnap.snapshot === 'object') {
-          const snap = existingSnap.snapshot as FlowCheckpointSnapshot<PipelineContext>;
-          let updatedIds = [...snap.completedExecutionIds];
-          const allUnitsCertified =
-            resources.ctx.frozenPlan !== undefined
-            && resources.ctx.frozenPlan.units.every((u) => resources.ledger.getUnit(u.id)?.cert !== undefined);
-          if (!allUnitsCertified) {
-            updatedIds = updatedIds.filter(
-              (id) =>
-                !id.endsWith(`/${STAGE_NODE_IDS.stage3}`)
-                && !id.endsWith(`/${STAGE_NODE_IDS.stage4}`)
-                && !id.endsWith(`/${STAGE_NODE_IDS.stage5}`),
-            );
-          }
-          const currentGen = resources.ctx.getGeneration();
-          const oracleSp = resources.ledger.getSafePoint('oracle');
-          if (!oracleSp || !hasColdCertificationOnTree(resources.ctx, oracleSp.generation, oracleSp.treeOid)) {
-            updatedIds = updatedIds.filter(
-              (id) =>
-                !id.endsWith(`/${STAGE_NODE_IDS.stage4}`)
-                && !id.endsWith(`/${STAGE_NODE_IDS.stage5}`),
-            );
-          }
-          const finalSp = resources.ledger.getSafePoint('final');
-          const hasActiveFinal = finalSp !== undefined && finalSp.generation === currentGen
-            && hasColdCertificationOnTree(resources.ctx, currentGen, finalSp.treeOid);
-          if (!hasActiveFinal) {
-            updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage5}`));
-          }
-          const needsStatusReset = snap.status !== 'running';
-          if (updatedIds.length !== snap.completedExecutionIds.length || needsStatusReset) {
-            const { error: _staleError, ...restSnap } = snap as FlowCheckpointSnapshot<PipelineContext> & {
-              error?: unknown;
-            };
-            resources.ledger.saveFlowSnapshot(resources.ctx.getGeneration(), this.recipe.id, {
-              ...restSnap,
-              status: 'running',
-              updatedAt: new Date().toISOString(),
-              completedExecutionIds: updatedIds,
-            });
-          }
-        }
-      }
+      prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
 
       const flow = this.recipe.buildFlow(resources.ctx);
       const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
@@ -676,7 +610,7 @@ export class AamfRuntime {
       await resources.gitRepo.reconcile(resources.ledger);
       await resources.worktreePool.cleanupOrphans();
       session = this.beginSession(resources, { sessionId, command: 'retry' });
-      await this.hydratePersistedState(resources.ctx);
+      await hydratePersistedState(resources.ctx);
 
       const plan = resources.ctx.frozenPlan;
       if (!plan) {
@@ -1160,85 +1094,10 @@ export class AamfRuntime {
           ),
         ];
 
-        const offline = this.spec.verification.offlineVerify;
-        if (this.spec.target.commands.build) {
-          steps.push(
-            bindGate(
-              createCommandGate({
-                name: 'adopt-build',
-                tier: 1,
-                kind: 'build',
-                command: applyOfflineVerifyFlag(
-                  this.spec.target.language,
-                  this.spec.target.commands.build,
-                  offline,
-                  this.spec.languages,
-                ),
-                cwd: lease.path,
-                sandbox: resources.ctx.sandbox,
-                env: lease.env,
-                writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-                timeoutMs: this.spec.verification.commandTimeoutMs,
-                signal: opts.signal,
-              }),
-              { treeOid: adoptedTree },
-              { gateKind: 'build' },
-            ),
-          );
-        }
-        if (this.spec.target.commands.lint) {
-          steps.push(
-            bindGate(
-              createCommandGate({
-                name: 'adopt-lint',
-                tier: 2,
-                kind: 'lint',
-                command: applyOfflineVerifyFlag(
-                  this.spec.target.language,
-                  this.spec.target.commands.lint,
-                  offline,
-                  this.spec.languages,
-                ),
-                cwd: lease.path,
-                sandbox: resources.ctx.sandbox,
-                env: lease.env,
-                writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-                timeoutMs: this.spec.verification.commandTimeoutMs,
-                signal: opts.signal,
-                targetLanguage: this.spec.target.language,
-                customPacks: this.spec.languages,
-                relaxDeadCode: false,
-              }),
-              { treeOid: adoptedTree },
-              { gateKind: 'lint' },
-            ),
-          );
-        }
-        if (this.spec.target.commands.test) {
-          steps.push(
-            bindGate(
-              createCommandGate({
-                name: 'adopt-test',
-                tier: 2,
-                kind: 'test',
-                command: applyOfflineVerifyFlag(
-                  this.spec.target.language,
-                  this.spec.target.commands.test,
-                  offline,
-                  this.spec.languages,
-                ),
-                cwd: lease.path,
-                sandbox: resources.ctx.sandbox,
-                env: lease.env,
-                writableRoots: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-                timeoutMs: this.spec.verification.commandTimeoutMs,
-                signal: opts.signal,
-              }),
-              { treeOid: adoptedTree },
-              { gateKind: 'test', waiverScope: 'adopt' },
-            ),
-          );
-        }
+        steps.push(...buildWorkspaceDeterministicGateSteps(resources.ctx, lease, adoptedTree, 'adopt', lease.env, {
+          waiverScope: 'adopt',
+          tiers: { build: 1, lint: 2, test: 2 },
+        }));
 
         const runner = new GateRunner({ waivers: policy.waivers });
         const summary = await runner.runAll(adoptedTree, steps);
@@ -1514,17 +1373,6 @@ export class AamfRuntime {
     };
   }
 
-  private hydrateCumulativeMergeMetrics(ctx: PipelineContext): void {
-    const cumulative = ctx.ledger.getCumulativeMergeMetrics();
-    if (
-      cumulative.mergeQueueWaitMs > 0
-      || cumulative.rebaseRetries > 0
-      || cumulative.discardedCandidates > 0
-    ) {
-      ctx.progress.updateMergeMetrics(cumulative);
-    }
-  }
-
   private async openResources(
     runId: string,
     spec: MigrationSpec,
@@ -1784,102 +1632,6 @@ export class AamfRuntime {
     await resources.ctx.sourceIndex?.close().catch(() => undefined);
     await resources.targetIndex?.close().catch(() => undefined);
     resources.ledger.close();
-  }
-
-  private async hydratePersistedState(
-    ctx: PipelineContext,
-    options?: { readonly stageOverride?: number },
-  ): Promise<void> {
-    const planDir = join(this.stateDir, 'plan');
-    const proposalPath = join(planDir, 'architecture-proposal.json');
-    const patternsPath = join(planDir, 'patterns.md');
-    const charterPath = join(planDir, 'charter.md');
-    const frozenPlanPath = join(planDir, 'frozen-plan.json');
-
-    if (await fileExists(proposalPath)) {
-      ctx.proposal = await readJson<ArchitectureProposal>(proposalPath);
-    }
-    if (await fileExists(patternsPath)) {
-      ctx.patternsMd = await readFile(patternsPath, 'utf-8');
-    }
-    if (await fileExists(charterPath)) {
-      ctx.charterMd = await readFile(charterPath, 'utf-8');
-    }
-    if (await fileExists(frozenPlanPath)) {
-      ctx.frozenPlan = await readJson<FrozenPlan>(frozenPlanPath);
-      ctx.progress.setPlanSummary(ctx.frozenPlan);
-    }
-    if (ctx.frozenPlan) {
-      registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
-        charterMd: ctx.charterMd,
-        patternsMd: ctx.patternsMd,
-        fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
-      });
-    }
-
-    // Hydrate cumulative spend, run start time, safe points, and active unit/task
-    // status from the authoritative SQLite ledger before any resumed stage runs.
-    ctx.progress.hydrateFromLedger(
-      ctx.ledger,
-      options?.stageOverride !== undefined ? { stage: options.stageOverride } : undefined,
-    );
-    this.hydrateCumulativeMergeMetrics(ctx);
-
-    // Also reflect verified WIP-checkpointed tasks for pending units immediately on resume.
-    if (ctx.frozenPlan) {
-      const generation = ctx.getGeneration();
-      const planHash = ctx.getRunPlanHash();
-      const planTaskIds = new Set(ctx.frozenPlan.tasks.map((t) => t.id));
-      for (const unit of ctx.frozenPlan.units) {
-        const unitRow = ctx.ledger.getUnit(unit.id);
-        if (unitRow?.cert && (unitRow.status === 'certified' || unitRow.status === 'provisional')) {
-          continue;
-        }
-        const wip = await ctx.gitRepo
-          .loadUnitWip(unit.id, { generation, planHash })
-          .catch(() => undefined);
-        if (!wip) continue;
-        for (const completedId of wip.state.completedTaskIds) {
-          if (planTaskIds.has(completedId)) {
-            ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
-            ctx.progress.onTaskCompleted(completedId, unit.id);
-          }
-        }
-      }
-    }
-
-    await ctx.progress.writeSnapshot(ctx.stateDir);
-
-    const oracleDir = join(this.stateDir, 'oracle-baseline');
-    if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
-      ctx.oracleBaselineDir = oracleDir;
-      if (ctx.sandbox instanceof SandboxService) {
-        ctx.sandbox.freezeOracleBaseline(oracleDir);
-      }
-    }
-
-    // Reload source index if Stage 0 already completed so Stage 1/2/3 have full graph access
-    if (!ctx.sourceIndex && (ctx.ledger.getSafePoint('init') || ctx.proposal || ctx.frozenPlan)) {
-      const idxService =
-        ctx.sourceIndexService
-        ?? new SourceIndexService({ stateDir: this.stateDir, logger: this.logger });
-      const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
-      ctx.sourceIndex = sourceIndex;
-      if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
-        const integrity = await verifyBaselineIntegrity(oracleDir, {
-          sourceRoot: ctx.spec.source.path, sourceFingerprint: sourceIndex.fingerprint,
-        });
-        if (!integrity.valid) throw new Error(`Cannot resume with an invalid oracle baseline: ${integrity.reasons.join('; ')}`);
-      }
-      if (sourceIndex.mcpUrl && ctx.sandbox instanceof SandboxService) {
-        try {
-          const parsed = new URL(sourceIndex.mcpUrl);
-          if (parsed.port) ctx.sandbox.addAllowedLoopbackPort(Number(parsed.port));
-        } catch {
-          // Ignore non-URL MCP strings
-        }
-      }
-    }
   }
 
   private async resolveAdoptPatch(
