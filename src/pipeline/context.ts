@@ -19,6 +19,21 @@ import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../s
 import type { ObligationLedger, OracleRunner } from '../verification/index.js';
 import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../workspace/index.js';
 import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './types.js';
+import type { VerificationService } from '../verification/workspace-gates.js';
+
+export interface Stage1Input { readonly sourceIndex: SourceIndexResult }
+export interface Stage2Input extends Stage1Input { readonly proposal: ArchitectureProposal }
+export interface Stage3Input { readonly plan: FrozenPlan }
+export interface IntegrationInput { readonly commitOid: string; readonly treeOid: string }
+export interface WorkspaceStageInput { readonly integration: IntegrationInput; readonly plan?: FrozenPlan }
+
+/** Hydrated state is only a resume fallback; the flow passes these inputs explicitly. */
+export function stageInput<T>(input: T | undefined, fallback: T | undefined, stage: string): T {
+  if (input !== undefined) return input;
+  if (fallback !== undefined) return fallback;
+  throw new Error(`${stage} requires its explicit upstream input`);
+}
+
 export interface RunServices {
   readonly spec: MigrationSpec;
   readonly gitRepo: WorkspaceGitRepo;
@@ -33,6 +48,7 @@ export interface RunServices {
   readonly obligationLedger: ObligationLedger;
   readonly progress: ProgressReporter;
   readonly logger: Logger;
+  readonly verification?: VerificationService;
   readonly targetIndex?: TargetIndexService;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
   readonly excludeMatcher: ExcludeMatcher;
@@ -55,7 +71,6 @@ export interface RunServices {
     },
     fn: (spanId: string) => Promise<T>,
   ) => Promise<T>;
-
 }
 
 export interface PipelineStageState {

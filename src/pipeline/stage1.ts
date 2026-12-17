@@ -209,7 +209,6 @@ function prepareArchitectInputCache(
   if (!sourceIndex) {
     throw new Error('Stage 1 requires Stage 0 sourceIndex');
   }
-
   const summaryJson = JSON.stringify(
     {
       totalFiles: sourceIndex.summary.totalFiles,
@@ -844,23 +843,24 @@ async function runOptionalSchedulingRefinement(
  *    `scheduling-refinement.json`, and validated proposal to state artifacts +
  *    Git baseline ref, and records restart safe point `plan`.
  */
-export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
-  if (!ctx.sourceIndex) {
+export async function runStage1(ctx: PipelineContext, input?: import('./context.js').Stage1Input): Promise<Stage1Output> {
+  const sourceIndex = input?.sourceIndex ?? ctx.sourceIndex;
+  if (!sourceIndex) {
     throw new Error('Stage 1 requires Stage 0 sourceIndex');
   }
+  if (input) ctx.sourceIndex = sourceIndex;
 
   return runWithSpan(
     ctx,
     { stage: 1, kind: 'stage', label: 'Stage 1: Architect & Propose' },
     async (stageSpanId) => {
-      const sourceIndex = ctx.sourceIndex!;
       ctx.progress.setStage(1, 'Stage 1: Architect & Propose');
       ctx.logger.info('Starting Stage 1: Architecture proposal and deterministic validation');
 
       const generation = ctx.getGeneration();
       const fileGraph = buildDirectedFileCallGraph(sourceIndex.graph);
       const repoHints = analyzeConsumerClusters(fileGraph, fileGraph.files);
-      const inputCache = prepareArchitectInputCache(ctx, fileGraph, repoHints);
+      const inputCache = prepareArchitectInputCache({ ...ctx, sourceIndex }, fileGraph, repoHints);
 
       let diagnosticPack: PromptDiagnosticPack | undefined;
       let validatedTuple: ValidatedStage1Tuple | undefined;

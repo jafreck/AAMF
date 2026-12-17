@@ -34,7 +34,7 @@ import {
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../verification/workspace-diagnostics.js';
-import { buildWorkspaceDeterministicGateSteps } from '../verification/workspace-gates.js';
+import { verificationService } from '../verification/workspace-gates.js';
 import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import { runConvergenceGates } from './convergence-policy.js';
 import { authoredDeltaFromDiffs, runWithSpan, type PipelineContext } from './types.js';
@@ -495,7 +495,7 @@ export async function runVerificationInLease(
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
 
-  const steps: BoundGateStep[] = buildWorkspaceDeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv, { waiverScope: options?.stage === 5 ? 'stage5' : 'stage4' });
+  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope: options?.stage === 5 ? 'stage5' : 'stage4' });
 
   if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');

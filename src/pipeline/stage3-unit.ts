@@ -52,13 +52,12 @@ import {
   runAndMergeStepBLeaf,
 } from './stage3-task.js';
 import { runUnitDeterministicGates, runUnitGateOnBranch } from './stage3-certification.js';
-import { UnitBranchCheckpoint } from './unit-branch.js';
+import { UnitBranch } from './unit-branch.js';
+import { UnitRepairEngine } from './unit-repair.js';
 import {
   readTargetApiSignaturesForPrefixes,
   formatDiagnosticExcerpt,
   recordGateResultsToLedger,
-  launchUnitResolver,
-  runBoundedUnitResolver,
 } from './stage3-shared.js';
 
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;
@@ -215,8 +214,7 @@ async function verifyAndRepairWipUnitImpl(input: WipHealthInput): Promise<{ read
       : {}),
   };
 
-  const repairedPureTreeOid = await runBoundedUnitResolver({
-    ctx,
+  const repairedPureTreeOid = await new UnitRepairEngine(ctx).bounded({
     unit,
     label: 'WIP health repair',
     gatePrefix: 'wip-health',
@@ -312,8 +310,7 @@ async function evolveWideUnitSpineBatchImpl(input: SpineEvolutionInput): Promise
           });
           const wiredTreeOid = await ctx.gitRepo.writeTreeFromDir(tempLease.path, ctx.excludeMatcher);
 
-          const evolvedPureTreeOid = await runBoundedUnitResolver({
-            ctx,
+          const evolvedPureTreeOid = await new UnitRepairEngine(ctx).bounded({
             unit,
             label: 'Intra-unit spine evolution',
             gatePrefix: 'spine-evo',
@@ -483,7 +480,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
   const unitTaskIdSet = new Set(unitTasks.map((t) => t.id));
   const modeDecision = unitScheduleInfo.modeDecision;
 
-  const effectiveMode = loadedWip ? loadedWip.state.mode : modeDecision.mode;
+  const effectiveMode = UnitBranch.resolveMode(modeDecision.mode, loadedWip?.state.mode);
   const effectiveZeroSpine =
     effectiveMode === 'wide-unit'
     && modeDecision.mode === 'wide-unit'
@@ -494,9 +491,10 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
   let pinnedDependencyVersions: Record<string, string> = {};
   let currentUnitCommit = loadedWip ? loadedWip.commitOid : '';
   let currentUnitTreeOid = loadedWip ? loadedWip.treeOid : '';
-  const checkpoint = new UnitBranchCheckpoint(ctx.gitRepo, loadedWip?.commitOid);
+  const branch = new UnitBranch(ctx.gitRepo, unit.id, effectiveMode, loadedWip);
+  const checkpoint = branch.checkpoint;
 
-  const completedTaskSet = new Set<string>(loadedWip?.state.completedTaskIds ?? []);
+  const completedTaskSet = branch.completedTaskIds;
   let spineDone = loadedWip ? loadedWip.state.spineDone : effectiveZeroSpine;
   let integrateDone = loadedWip?.state.integrateDone ?? false;
   const collectedLeafWiringEntries: UnitWipWiringEntry[] = [...(loadedWip?.state.wiringDeltas ?? [])];
@@ -901,7 +899,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
             auditedFileBlobs: candidateAuditedBlobs,
           },
         );
-        completedTaskSet.add(task.id);
+        branch.completeTask(task.id);
         for (const obId of taskRes.dischargedObligationIds) dischargedObligationSet.add(obId);
         if (taskRes.auditedFileBlobs) Object.assign(auditedFileBlobsMap, taskRes.auditedFileBlobs);
         currentUnitTreeOid = taskRes.treeOid;
@@ -1181,7 +1179,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
                         },
                       );
 
-                      completedTaskSet.add(task.id);
+                      branch.completeTask(task.id);
                       if (leafRes.wiringDelta) {
                         collectedLeafWiringEntries.push({ taskId: task.id, delta: leafRes.wiringDelta });
                       }
@@ -1533,8 +1531,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
             findings: pack.findings,
           },
         });
-        const resolved = await launchUnitResolver({
-          ctx,
+        const resolved = await new UnitRepairEngine(ctx).launch({
           unitId: unit.id,
           generation,
           prompt,

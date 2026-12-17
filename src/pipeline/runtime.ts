@@ -88,7 +88,7 @@ import {
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
 import { completedStageIndexForSafePoint, hydrateCumulativeMergeMetrics, hydratePersistedState, prepareOrdinaryResumeCheckpoint, stageIndexForSafePoint } from './run-recovery.js';
-import { buildWorkspaceDeterministicGateSteps } from '../verification/workspace-gates.js';
+import { VerificationService, verificationService } from '../verification/workspace-gates.js';
 import {
   authoredDeltaFromDiffs,
   createLanguageExcludeMatcher,
@@ -1094,7 +1094,7 @@ export class AamfRuntime {
           ),
         ];
 
-        steps.push(...buildWorkspaceDeterministicGateSteps(resources.ctx, lease, adoptedTree, 'adopt', lease.env, {
+        steps.push(...verificationService(resources.ctx).workspace(lease, adoptedTree, 'adopt', lease.env, {
           waiverScope: 'adopt',
           tiers: { build: 1, lint: 2, test: 2 },
         }));
@@ -1572,6 +1572,7 @@ export class AamfRuntime {
       promptAssembler,
       launcher,
       languagePack,
+      verification: new VerificationService({ spec, sandbox, languagePack, signal: runOpts.signal }),
       oracleRunner,
       obligationLedger,
       progress,

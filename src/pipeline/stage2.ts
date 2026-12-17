@@ -57,8 +57,10 @@ function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnit
  *    persists frozen units, tasks, and intra-unit cycle stub obligations, promotes
  *    the baseline commit, and records restart safe point `skeleton`.
  */
-export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
-  if (!ctx.sourceIndex || !ctx.proposal) {
+export async function runStage2(ctx: PipelineContext, input?: import('./context.js').Stage2Input): Promise<Stage2Output> {
+  const sourceIndex = input?.sourceIndex ?? ctx.sourceIndex;
+  const proposal = input?.proposal ?? ctx.proposal;
+  if (!sourceIndex || !proposal) {
     throw new Error('Stage 2 requires Stage 0 sourceIndex and Stage 1 proposal');
   }
 
@@ -66,9 +68,6 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
     ctx,
     { stage: 2, kind: 'stage', label: 'Stage 2: Scaffold & Freeze DAG' },
     async (stageSpanId) => {
-      const sourceIndex = ctx.sourceIndex!;
-      const proposal = ctx.proposal!;
-
       ctx.progress.setStage(2, 'Stage 2: Scaffold & Freeze DAG');
       ctx.logger.info('Starting Stage 2: Deterministic target scaffolding and DAG freeze');
 

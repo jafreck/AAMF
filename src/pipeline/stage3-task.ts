@@ -1,3 +1,5 @@
+import { UnitRepairEngine } from './unit-repair.js';
+import { verificationService } from '../verification/workspace-gates.js';
 import { randomUUID } from 'node:crypto';
 import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
@@ -61,16 +63,14 @@ import {
 } from './types.js';
 import {
   buildUnitStructuralGuidance,
-  runBoundedUnitResolver,
+  formatDiagnosticExcerpt,
   normPath,
   GENERIC_INDEX_BASENAMES,
   readTargetApiSignaturesForPrefixes,
-  formatDiagnosticExcerpt,
   applyOffline,
   readFilesFromWorktree,
   readManifestFiles,
   recordGateResultsToLedger,
-  validateUnitScopedDiffs,
 } from './stage3-shared.js';
 
 const MAX_NON_SEMANTIC_SCHEMA_RETRIES = 2;
@@ -840,7 +840,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     const candidateTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
     const diffs = await ctx.gitRepo.diffTrees(checkpointTreeOid, candidateTreeOid);
 
-    const pathViolation = validateUnitScopedDiffs(unit, diffs, allowedWritePaths);
+    const pathViolation = new UnitRepairEngine(ctx).validate(unit, diffs, allowedWritePaths);
     if (pathViolation) {
       lastError = pathViolation;
       ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} path violation: ${pathViolation}`);
@@ -957,26 +957,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
 
     const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
     if (buildTpl) {
-      steps.push(
-        bindGate(
-          createCommandGate({
-            name: `task-build:${task.id}`,
-            tier: 1,
-            kind: 'build',
-            command: applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg)),
-            cwd: worktreePath,
-            sandbox: ctx.sandbox,
-            env,
-            writableRoots,
-            timeoutMs: ctx.spec.verification.commandTimeoutMs,
-            signal: ctx.signal,
-            targetLanguage: ctx.spec.target.language,
-            customPacks: ctx.spec.languages,
-          }),
-          { treeOid: candidateTreeOid },
-          { gateKind: 'build' },
-        ),
-      );
+      const build = verificationService(ctx).command({
+        scope: { kind: 'task', unit, taskId: task.id }, kind: 'build', name: `task-build:${task.id}`,
+        tier: 1, treeOid: candidateTreeOid, worktreePath, env, cacheDir, command: buildTpl, packageName: unitPkg,
+      });
+      if (build) steps.push(build);
     }
 
     const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
@@ -997,13 +982,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         customPacks: ctx.spec.languages,
       });
     if (expandedTestCmd) {
-      steps.push(
-        bindGate(
-          createTaskTestGate(`task-test:${task.id}`, expandedTestCmd),
-          { treeOid: candidateTreeOid },
-          { gateKind: 'test', waiverScope: task.id },
-        ),
-      );
+      const test = verificationService(ctx).command({
+        scope: { kind: 'task', unit, taskId: task.id }, kind: 'test', name: `task-test:${task.id}`,
+        tier: 1, treeOid: candidateTreeOid, worktreePath, env, cacheDir, command: expandedTestCmd, packageName: unitPkg,
+      });
+      if (test) steps.push(test);
     }
 
     // Run scoped unit lint at task time when the language pack supports unit-scoped linting
@@ -1807,8 +1790,8 @@ export async function runAndMergeStepBLeaf(input: {
           await ctx.gitRepo.materializeTreeToDir(base.treeOid, leafLease.path);
           await applyTemporaryUnitWiring({ ctx, worktreePath: leafLease.path, unitTargetPath: unit.targetPath, treeOid: base.treeOid, wiringDeltas: getPriorLeafWiringDeltas(), options: wiringOptions });
           const wired = await ctx.gitRepo.writeTreeFromDir(leafLease.path, ctx.excludeMatcher);
-          const repaired = await runBoundedUnitResolver({
-            ctx, unit, label: 'Shared baseline repair', gatePrefix: 'baseline-repair', worktreePath: leafLease.path,
+          const repaired = await new UnitRepairEngine(ctx).bounded({
+            unit, label: 'Shared baseline repair', gatePrefix: 'baseline-repair', worktreePath: leafLease.path,
             env: leafLease.env, cacheDir: leafLease.cacheDir, pureTreeOid: base.treeOid, wiredTreeOid: wired,
             extraSections: { 'Shared Baseline': 'Repair only the attributed owning task or shared seam; do not modify the innocent leaf.' },
             initialReason: `Shared baseline failure: ${buildDiagnosticPack([result]).summary}`, initialCommandOutput: buildDiagnosticPack([result]).commandOutput ?? '',

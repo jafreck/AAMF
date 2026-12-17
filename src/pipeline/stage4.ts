@@ -252,11 +252,11 @@ function collectOracleRemediationFindings(
 /**
  * Execute Stage 4: Functional & Oracle Convergence (`safe/oracle`).
  */
-export async function runStage4(ctx: PipelineContext): Promise<Stage4Output> {
+export async function runStage4(ctx: PipelineContext, input?: import('./context.js').WorkspaceStageInput): Promise<Stage4Output> {
   return runWithSpan(
     ctx,
     { stage: 4, kind: 'stage', label: 'Stage 4: Functional & Oracle Convergence' },
-    (stageSpanId) => runStage4Impl(ctx, stageSpanId),
+    (stageSpanId) => runStage4Impl(ctx, stageSpanId, input),
   );
 }
 
@@ -264,7 +264,8 @@ function createDefaultStage4FlowState(): Stage4FlowState {
   return Stage4FlowStateSchema.parse({});
 }
 
-async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise<Stage4Output> {
+async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: import('./context.js').WorkspaceStageInput): Promise<Stage4Output> {
+  if (input?.plan) ctx.frozenPlan = input.plan;
   ctx.progress.setStage(4, 'Stage 4: Functional & Oracle Convergence');
   await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
   ctx.logger.info('Starting Stage 4: Functional & Oracle Convergence (safe/oracle)');
@@ -331,7 +332,9 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             checkpointState(execCtx);
             return { materialized: 0 };
           }
-          const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+          const { activeCommit, activeTree } = input?.integration
+            ? { activeCommit: input.integration.commitOid, activeTree: input.integration.treeOid }
+            : await readIntegrationTip(ctx);
           const existingEntries = await ctx.gitRepo.readTreeEntries(activeTree);
           const hasMissingAsset = targetAssets.some((a) => {
             const norm = a.targetPath!.replaceAll('\\', '/').replace(/^\.\//, '');

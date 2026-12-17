@@ -1347,15 +1347,16 @@ async function runFinalizationRoleImpl(
  * Execute Stage 5: Cross-Unit Parity Audit, Certification & Finalization
  * (`safe/verified` → `safe/final`).
  */
-export async function runStage5(ctx: PipelineContext): Promise<Stage5Output> {
+export async function runStage5(ctx: PipelineContext, input?: import('./context.js').WorkspaceStageInput): Promise<Stage5Output> {
   return runWithSpan(
     ctx,
     { stage: 5, kind: 'stage', label: 'Stage 5: Cross-Unit Parity Audit & Finalization' },
-    (stageSpanId) => runStage5Impl(ctx, stageSpanId),
+    (stageSpanId) => runStage5Impl(ctx, stageSpanId, input),
   );
 }
 
-async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise<Stage5Output> {
+async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: import('./context.js').WorkspaceStageInput): Promise<Stage5Output> {
+  if (input?.plan) ctx.frozenPlan = input.plan;
   ctx.progress.setStage(5, 'Stage 5: Cross-Unit Parity Audit & Finalization');
   await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
   ctx.logger.info('Starting Stage 5: Cross-Unit Parity Audit, Certification & Finalization');
@@ -1363,7 +1364,9 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
   const generation = ctx.getGeneration();
   const boundary = parseStopBoundary(ctx.until);
 
-  let { activeCommit: verifiedCommit, activeTree: verifiedTree } = await readIntegrationTip(ctx);
+  let { activeCommit: verifiedCommit, activeTree: verifiedTree } = input?.integration
+    ? { activeCommit: input.integration.commitOid, activeTree: input.integration.treeOid }
+    : await readIntegrationTip(ctx);
 
   const existingVerifiedSp = ctx.ledger.getSafePoint('verified');
   const rewoundToVerified =

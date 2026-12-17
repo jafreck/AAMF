@@ -1,3 +1,4 @@
+import { UnitRepairEngine } from './unit-repair.js';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -40,6 +41,7 @@ import {
   type ChangedDiffInfo,
 } from '../verification/index.js';
 import { type WorktreeLease } from '../workspace/index.js';
+import { verificationService } from '../verification/workspace-gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from './api-evolution.js';
 import {
   launchStageAgent,
@@ -55,13 +57,10 @@ import {
 import {
   buildUnitStructuralGuidance,
   normPath,
-  finalizeScopedUnitEdit,
-  isPreservablePartialResolver,
   applyOffline,
   readFilesFromWorktree,
   readManifestFiles,
   recordGateResultsToLedger,
-  launchUnitResolver,
 } from './stage3-shared.js';
 
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
@@ -279,26 +278,11 @@ async function runUnitDeterministicGatesImpl(
 
   const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
   if (testTpl) {
-    steps.push(
-      bindGate(
-        createCommandGate({
-          name: `unit-test:${unit.id}`,
-          tier: 2,
-          kind: 'test',
-          command: applyOffline(ctx, expandUnitCommand(testTpl, unitPkg)),
-          cwd: worktreePath,
-          sandbox: ctx.sandbox,
-          env,
-          writableRoots,
-          timeoutMs: ctx.spec.verification.commandTimeoutMs,
-          signal: ctx.signal,
-          targetLanguage: ctx.spec.target.language,
-          customPacks: ctx.spec.languages,
-        }),
-        { treeOid },
-        { gateKind: 'test', waiverScope: unit.id },
-      ),
-    );
+    const test = verificationService(ctx).command({
+      scope: { kind: 'unit', unit }, kind: 'test', name: `unit-test:${unit.id}`, tier: 2, treeOid, worktreePath, env, cacheDir,
+      command: testTpl, packageName: unitPkg, waiverScope: unit.id,
+    });
+    if (test) steps.push(test);
   }
 
   if (ctx.spec.target.commands.lint) {
@@ -1038,8 +1022,7 @@ export async function runUnitGateOnBranch(input: {
           findings: pack.findings,
         },
       });
-      const resolved = await launchUnitResolver({
-        ctx,
+      const resolved = await new UnitRepairEngine(ctx).launch({
         unitId: unit.id,
         generation,
         prompt: resolverPrompt,
@@ -1054,7 +1037,7 @@ export async function runUnitGateOnBranch(input: {
       if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
         throw new Error(`Unit "${unit.id}" resolver cancelled: ${resolved.error}`);
       }
-      const canPreservePartial = isPreservablePartialResolver(resolved);
+      const canPreservePartial = new UnitRepairEngine(ctx).preservable(resolved);
       if (!resolved.ok && !canPreservePartial) {
         lastDetError = resolved.error;
         await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resolverLease.path);
@@ -1062,8 +1045,7 @@ export async function runUnitGateOnBranch(input: {
       }
 
       const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-      const finalized = await finalizeScopedUnitEdit({
-        ctx,
+      const finalized = await new UnitRepairEngine(ctx).finalize({
         unit,
         worktreePath: resolverLease.path,
         baseTreeOid: activeTreeOid,
@@ -1269,8 +1251,7 @@ export async function runUnitGateOnBranch(input: {
         findings: chunkFindings,
       },
     });
-    const resolved = await launchUnitResolver({
-      ctx,
+    const resolved = await new UnitRepairEngine(ctx).launch({
       unitId: unit.id,
       generation,
       prompt: resolverPrompt,
@@ -1301,8 +1282,7 @@ export async function runUnitGateOnBranch(input: {
     }
 
     const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-    let finalized = await finalizeScopedUnitEdit({
-      ctx,
+    let finalized = await new UnitRepairEngine(ctx).finalize({
       unit,
       worktreePath: chunkLease.path,
       baseTreeOid,
@@ -1452,8 +1432,7 @@ export async function runUnitGateOnBranch(input: {
           findings: failPack.findings,
         },
       });
-      const repaired = await launchUnitResolver({
-        ctx,
+      const repaired = await new UnitRepairEngine(ctx).launch({
         unitId: unit.id,
         generation,
         prompt: repairPrompt,
@@ -1468,14 +1447,13 @@ export async function runUnitGateOnBranch(input: {
       if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
         throw new Error(`Unit "${unit.id}" deterministic repair cancelled: ${repaired.error}`);
       }
-      const canPreservePartialRepair = isPreservablePartialResolver(repaired);
+      const canPreservePartialRepair = new UnitRepairEngine(ctx).preservable(repaired);
       if (!repaired.ok && !canPreservePartialRepair) {
         await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, repairLease.path);
         continue;
       }
       const repairOut = repaired.ok ? repaired.output : repaired.output!;
-      const repairedFinalized = await finalizeScopedUnitEdit({
-        ctx,
+      const repairedFinalized = await new UnitRepairEngine(ctx).finalize({
         unit,
         worktreePath: repairLease.path,
         baseTreeOid,

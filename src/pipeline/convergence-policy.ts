@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { WorktreeLease } from '../workspace/index.js';
-import { buildWorkspaceDeterministicGateSteps } from '../verification/workspace-gates.js';
+import { verificationService } from '../verification/workspace-gates.js';
 import type { GateFinding, GateResult } from '../spec/contracts.js';
 import { resolvePolicySpec } from '../spec/schema.js';
 import {
@@ -131,7 +131,7 @@ export async function runWarmDeterministicGates(
   changedManifestPaths?: readonly string[],
 ): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
-  const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv, {
+  const steps = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, {
     waiverScope: scopeLabel.startsWith('stage5') ? 'stage5' : 'stage4',
   });
   return runConvergenceGates(ctx, treeOid, steps, { changedManifestPaths, failFast: true });

@@ -6,10 +6,11 @@ import { Logger } from '../../src/logging/logger.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
-import { buildWorkspaceDeterministicGateSteps } from '../../src/verification/workspace-gates.js';
+import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace-gates.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
 import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/workspace/run-ledger.js';
-import { UnitBranchCheckpoint } from '../../src/pipeline/unit-branch.js';
+import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/unit-branch.js';
+import { stageInput } from '../../src/pipeline/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
 
 describe('shared workspace services', () => {
@@ -43,6 +44,28 @@ describe('shared workspace services', () => {
     expect(convergenceSpanKinds(5)).toContain('stage5-audit-shard');
   });
 
+  it('binds explicit upstream stage inputs and scopes verification commands by task, unit and workspace', () => {
+    const explicit = { plan: 'explicit' };
+    expect(stageInput(explicit, { plan: 'hydrated' }, 'Stage 3')).toBe(explicit);
+    expect(stageInput(undefined, explicit, 'Stage 3')).toBe(explicit);
+    expect(() => stageInput(undefined, undefined, 'Stage 3')).toThrow('Stage 3 requires its explicit upstream input');
+    const spec = parseMigrationSpec({
+      projectName: 'verification-service', source: { path: '/source', language: 'c' },
+      target: { outputPath: '/target', language: 'rust', commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitTest: 'mock-unit {unit}' } },
+    });
+    const sandbox = { confined: true, exec: vi.fn(async () => ({ exitCode: 0, stdout: 'test result: ok. 1 passed', stderr: '', durationMs: 0, timedOut: false })) };
+    const service = new VerificationService({ spec, sandbox, languagePack: resolveTargetLanguagePack('rust') });
+    const unit = { id: 'u', name: 'Unit', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] };
+    const common = { kind: 'test' as const, tier: 2 as const, treeOid: 'tree', worktreePath: '/target', packageName: 'actual-package' };
+    const task = service.command({ ...common, scope: { kind: 'task', unit, taskId: 'task' }, name: 'task' });
+    const unitGate = service.command({ ...common, scope: { kind: 'unit', unit }, name: 'unit' });
+    const workspace = service.command({ ...common, scope: { kind: 'workspace', operation: 'adopt' }, name: 'adopt' });
+    expect(task?.waiverScope).toBe('task');
+    expect(unitGate?.waiverScope).toBe('u');
+    expect(workspace?.waiverScope).toBe('adopt');
+    expect(service.command({ ...common, scope: { kind: 'unit', unit }, name: 'explicit', waiverScope: 'override' })?.waiverScope).toBe('override');
+  });
+
   it('fences successive unit WIP saves against the prior ref and copies checkpoint overrides', async () => {
     const state: UnitWipState = {
       version: 1, runId: 'run', generation: 1, planHash: 'plan', unitId: 'unit', mode: 'wide-unit',
@@ -53,6 +76,11 @@ describe('shared workspace services', () => {
       commitOid: `commit-${input.treeOid}`, treeOid: input.treeOid, state: input.state,
     }));
     const checkpoint = new UnitBranchCheckpoint({ saveUnitWip });
+    const branch = new UnitBranch({ saveUnitWip }, 'unit', 'wide-unit', { commitOid: 'initial', state });
+    branch.completeTask('first');
+    expect(branch.completedTaskIds).toEqual(new Set(['first']));
+    expect(branch.mode).toBe('wide-unit');
+    expect(branch.commit).toBe('initial');
     const completed = ['a'];
     await checkpoint.save('first', 'first', state, { completedTaskIds: completed });
     completed.push('b');

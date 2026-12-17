@@ -6,6 +6,24 @@ export type UnitCheckpointOverrides = Partial<{ [K in keyof Pick<UnitWipState,
   'wiringDeltas' | 'dischargedObligationIds' | 'auditedFileBlobs' | 'parallelTestRaceNotes' | 'auditWip'
 >]: Readonly<UnitWipState[K]> }>;
 
+/** Per-unit execution state, independent of stage orchestration and merge publication. */
+export class UnitBranch {
+  readonly checkpoint: UnitBranchCheckpoint;
+  readonly completedTaskIds: Set<string>;
+
+  constructor(gitRepo: Pick<WorkspaceGitRepo, 'saveUnitWip'>, readonly unitId: string, readonly mode: UnitWipState['mode'], loaded?: { readonly commitOid: string; readonly state: UnitWipState }) {
+    this.checkpoint = new UnitBranchCheckpoint(gitRepo, loaded?.commitOid);
+    this.completedTaskIds = new Set(loaded?.state.completedTaskIds ?? []);
+  }
+
+  get commit(): string | undefined { return this.checkpoint.commit; }
+  completeTask(taskId: string): void { this.completedTaskIds.add(taskId); }
+
+  static resolveMode(scheduled: UnitWipState['mode'], loaded?: UnitWipState['mode']): UnitWipState['mode'] {
+    return loaded ?? scheduled;
+  }
+}
+
 /** Serializes unit WIP and fences each checkpoint against the previous Git ref. */
 export class UnitBranchCheckpoint {
   private refCommit?: string;

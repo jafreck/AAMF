@@ -69,8 +69,8 @@ function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): Frozen
  * scheduler (`runUnitDagStage3`) with unit-scoped Git branches, two-tier
  * concurrency, per-unit API evolution, and sharded causal unit certification.
  */
-export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
-  const plan = ctx.frozenPlan;
+export async function runStage3(ctx: PipelineContext, input?: import('./context.js').Stage3Input): Promise<Stage3Output> {
+  const plan = input?.plan ?? ctx.frozenPlan;
   if (!plan) throw new Error('Stage 3 requires Stage 2 frozenPlan');
   return runWithSpan(
     ctx,
