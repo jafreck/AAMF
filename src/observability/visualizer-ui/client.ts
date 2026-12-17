@@ -199,6 +199,7 @@ export function renderVisualizerClientScript(): string {
         : '';
       return [
         s.runStatus || '',
+        s.ledgerDegradation ? s.ledgerDegradation.state + ':' + s.ledgerDegradation.message : '',
         s.currentStage != null ? s.currentStage : '',
         s.tasksCompleted || 0,
         s.tasksRunning || 0,
@@ -422,6 +423,15 @@ export function renderVisualizerClientScript(): string {
           (isRunActive && liveCount > 0 ? '<span class="live-dot"></span>' : '<span>○</span>')
           + '<span class="kpi-pill-val">' + esc(cap) + '</span>'
           + '<span class="kpi-pill-sub">active</span>';
+      }
+
+      const ledgerBanner = $('ledger-degradation-banner');
+      if (ledgerBanner) {
+        const degradation = s.ledgerDegradation;
+        ledgerBanner.classList.toggle('hidden', !degradation);
+        const headline = ledgerBanner.querySelector('strong');
+        if (headline) headline.textContent = degradation ? 'Run ledger ' + degradation.state : '';
+        if ($('ledger-degradation-message')) $('ledger-degradation-message').textContent = degradation ? degradation.message : '';
       }
 
       // Run status banner

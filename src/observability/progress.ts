@@ -306,6 +306,11 @@ export interface Stage4ProgressView {
   readonly finalizationInvocations?: readonly Stage4InvocationSummary[];
 }
 
+export interface LedgerDegradation {
+  readonly state: 'uninitialized' | 'unreadable' | 'unsupported';
+  readonly message: string;
+}
+
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
@@ -313,6 +318,7 @@ export interface ProgressSnapshot {
   readonly runStatus?: RunProcessStatus;
   readonly runStatusReason?: string;
   readonly runPid?: number;
+  readonly ledgerDegradation?: LedgerDegradation;
   readonly currentStage: number;
   readonly stageLabel: string;
   readonly startedAt: string;
