@@ -47,6 +47,7 @@ import {
   projectRunStateWithAvailability,
   type HistoryPayload,
   type PlanPreviewFile,
+  type PlanWideUnitOptions,
   type TimelinePayload,
 } from './run-state-projector.js';
 import { UnreadableLedgerError } from './ledger-availability.js';
@@ -134,6 +135,7 @@ export interface MigrationVisualizerServerOptions {
   /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
   readonly maxConvergenceRounds?: number;
   readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   /** Bind host (defaults to loopback `127.0.0.1`). */
   readonly host?: string;
   /** Bind port (`0` selects an available OS port; defaults to `4173`). */
@@ -150,6 +152,7 @@ export interface LoadSnapshotOptions extends InspectRunLockOptions {
   /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
   readonly maxConvergenceRounds?: number;
   readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   /** Optional clock override for deterministic tests. */
   readonly now?: () => number;
 }
@@ -266,7 +269,7 @@ export function normalizeSnapshotWithPlan(
 export async function loadSnapshotFromPlanFile(
   planPath: string,
   projectName = 'migration',
-  wideUnitThresholds?: WideUnitModeThresholds,
+  wideUnitThresholds?: PlanWideUnitOptions,
 ): Promise<ProgressSnapshot> {
   const resolvedPath = resolve(planPath);
   const raw = await readJson<PlanPreviewFile>(resolvedPath);
@@ -458,7 +461,7 @@ export class MigrationVisualizerServer {
     this.projectName = options.projectName ?? 'migration';
     this.maxWorkers = options.maxWorkers;
     this.maxConvergenceRounds = options.maxConvergenceRounds;
-    this.wideUnitThresholds = options.wideUnitThresholds;
+    this.wideUnitThresholds = options.wideUnitThresholds ?? options.wideUnit;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
     this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
@@ -739,20 +742,8 @@ export class MigrationVisualizerServer {
         : result.degradation || this.currentSnapshot.ledgerDegradation ? createWaitingSnapshot(this.projectName) : undefined);
       if (next) {
         const degraded = result.degradation ? { ...next, ledgerDegradation: result.degradation } : next;
-        const nextActiveIds = (next.activeAgents ?? [])
-          .map((a) => a.id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0);
-        if (
-          nextActiveIds.length !== activeIds.length
-          || nextActiveIds.some((id, i) => id !== activeIds[i])
-        ) {
-          const [baseAfterProjection, nextFingerprint] = await Promise.all([
-            computeStateDirFingerprint(dir, activeIds),
-            computeStateDirFingerprint(dir, nextActiveIds),
-          ]);
-          // A file can change while projecting; do not mark it as observed when it was not in the snapshot.
-          if (baseAfterProjection === fingerprint) this.lastDiskFingerprint = nextFingerprint;
-        }
+        // Keep the pre-read fingerprint: active IDs can change during projection, and
+        // the next poll must re-read their metadata rather than acknowledge unseen writes.
         this.broadcast(degraded);
       }
     } finally {

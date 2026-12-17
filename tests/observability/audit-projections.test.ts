@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Script } from 'node:vm';
@@ -8,17 +8,19 @@ import { classifyUnitExecutionMode, projectUnitExecutionModes } from '../../src/
 import { convergenceGatePredicate } from '../../src/observability/convergence/projection.js';
 import { gateBelongsToStage, inferGateStage } from '../../src/observability/gate-attribution.js';
 import { computeTaskGraphLayout, computeUnitGraphLayout } from '../../src/observability/graph-layout.js';
-import { loadEntityInspection } from '../../src/observability/node-inspector.js';
+import { clearAgentMetaCache, loadEntityInspection, readAgentMetaById } from '../../src/observability/node-inspector.js';
 import { ReportGenerator } from '../../src/observability/report.js';
 import { projectRunState } from '../../src/observability/run-state-projector.js';
 import { createWaitingSnapshot } from '../../src/observability/visualizer-server.js';
 import { renderMigrationVisualizerHtml } from '../../src/observability/visualizer-html.js';
 import { formatCostUsd } from '../../src/observability/node-inspector.js';
 import { escapeHtml, formatCompactDuration, formatDuration, truncateText } from '../../src/observability/visualizer-ui/svg.js';
-import type { Stage4ProgressView, TaskProgressEntry } from '../../src/observability/progress.js';
-import { computeObligationClosure, ObligationLedger } from '../../src/verification/obligation-ledger.js';
+import { ProgressReporter, type Stage4ProgressView, type TaskProgressEntry } from '../../src/observability/progress.js';
+import { computeObligationClosure, ObligationLedger, openAuditDebtUnits } from '../../src/verification/obligation-ledger.js';
+import type { UnitCertificate } from '../../src/spec/contracts.js';
 import { RunLedger } from '../../src/workspace/run-ledger.js';
-import { writeJson } from '../../src/util/fs.js';
+import { readJson, writeJson } from '../../src/util/fs.js';
+import { loadSnapshotFromPlanFile } from '../../src/observability/visualizer-server.js';
 
 const scratch = join(process.cwd(), 'tmp', 'observability-tests', 'audit-projections');
 const dirs: string[] = [];
@@ -52,6 +54,51 @@ describe('audit observability projections', () => {
     expect(projectUnitExecutionModes(toScheduler(disjoint), ['u'], { ...thresholds, minEstimatedLines: 3_000 }).get('u')?.mode).toBe('wide-unit');
   });
 
+  it('persists and projects the public wideUnit option in reporter, plan and state snapshots', async () => {
+    const dir = await temp();
+    const wideUnit = { minParallelWidth: 4, minEstimatedLines: 8_000 };
+    const reporter = new ProgressReporter({ projectName: 'p', runId: 'r', wideUnit });
+    expect(reporter.getSnapshot().wideUnit).toEqual(wideUnit);
+    expect(reporter.getSnapshot().wideUnitThresholds).toEqual(wideUnit);
+    await reporter.writeJsonSnapshot(dir);
+    expect((await readJson<{ wideUnit: typeof wideUnit }>(join(dir, 'progress.json'))).wideUnit).toEqual(wideUnit);
+    expect((await projectRunState(dir))?.wideUnitThresholds).toEqual(wideUnit);
+    expect((await projectRunState(dir))?.wideUnit).toEqual(wideUnit);
+    expect((await projectRunState(dir, { wideUnit: { minParallelWidth: 5 } }))?.wideUnitThresholds).toEqual({ minParallelWidth: 5 });
+    await writeJson(join(dir, 'plan.json'), { units: [], tasks: [] });
+    expect((await loadSnapshotFromPlanFile(join(dir, 'plan.json'), 'p', { wideUnit }))?.wideUnitThresholds).toEqual(wideUnit);
+    expect((await loadSnapshotFromPlanFile(join(dir, 'plan.json'), 'p', { wideUnit }))?.wideUnit).toEqual(wideUnit);
+  });
+
+  it('renders spine and integration only when the configured scheduler width and size qualify', async () => {
+    const tasks = ['a', 'b', 'c'].map((id) => ({
+      taskId: id, unitId: 'u', name: id, dependsOn: [], estimatedLines: 4000, ownedPaths: [`u/${id}.rs`], status: 'pending' as const,
+    }));
+    const units = [{ unitId: 'u', name: 'Unit', dependsOn: [], status: 'pending' as const, totalTasks: 3, completedTasks: 0 }];
+    const base = { ...createWaitingSnapshot(), units, tasks };
+    const defaultLayout = await computeTaskGraphLayout(base);
+    expect(defaultLayout.nodes.map((n) => n.taskId)).toEqual(expect.arrayContaining(['spine:u', 'integrate:u']));
+    const strict = await computeTaskGraphLayout({ ...base, wideUnitThresholds: { minParallelWidth: 5, minEstimatedLines: 15_000 } });
+    expect(strict.nodes.map((n) => n.taskId).sort((a, b) => a.localeCompare(b))).toEqual(['a', 'b', 'c']);
+    const html = await renderMigrationVisualizerHtml({ ...base, wideUnit: { minParallelWidth: 5, minEstimatedLines: 15_000 } });
+    expect(html).not.toContain('data-node-id="spine:u"');
+    expect(html).not.toContain('data-node-id="integrate:u"');
+  });
+
+  it('invalidates parsed agent metadata when an atomic replacement keeps the same mtime', async () => {
+    clearAgentMetaCache();
+    const dir = await temp();
+    const path = join(dir, 'audit.meta.json');
+    const timestamp = new Date('2026-12-14T10:00:00.000Z');
+    const meta = { id: 'audit', stage: 5, role: 'auditor', model: 'm', attempt: 1, status: 'running', startedAt: timestamp.toISOString() };
+    await writeJson(path, meta);
+    await utimes(path, timestamp, timestamp);
+    expect((await readAgentMetaById(dir, 'audit'))?.meta.status).toBe('running');
+    await writeJson(path, { ...meta, status: 'ok' });
+    await utimes(path, timestamp, timestamp);
+    expect((await readAgentMetaById(dir, 'audit'))?.meta.status).toBe('ok');
+  });
+
   it('attributes legacy and prefixed gates identically in JS, SQL, projector and inspector', async () => {
     const dir = await temp();
     const ledger = new RunLedger(join(dir, 'run.db'));
@@ -62,6 +109,10 @@ describe('audit observability projections', () => {
       { id: 'legacy', scopeKind: 'stage', scopeId: 'stage4', gateName: 'test', stage: 5 },
       { id: 'legacy-final', scopeKind: 'stage', scopeId: 'final-extra', gateName: 'audit', stage: 5 },
       { id: 'legacy-stage2', scopeKind: 'stage', scopeId: 'stage2', gateName: 'build', stage: 2 },
+      { id: 'stage4:legacy', scopeKind: 'stage', scopeId: 'stage4:legacy', gateName: 'build', stage: 4 },
+      { id: 'stage2:legacy', scopeKind: 'stage', scopeId: 'stage2:legacy', gateName: 'build', stage: 2 },
+      { id: 'legacy-scope4', scopeKind: 'stage', scopeId: 'stage4:legacy', gateName: 'build', stage: 4 },
+      { id: 'legacy-scope2', scopeKind: 'stage', scopeId: 'stage2:legacy', gateName: 'build', stage: 2 },
     ];
     try {
       ledger.initRun({ runId: 'attribution', planHash: 'p', activeCommit: 'c', status: 'running' });
@@ -79,8 +130,8 @@ describe('audit observability projections', () => {
       expect(gateBelongsToStage(gate, gate.stage)).toBe(true);
     }
     const snapshot = await projectRunState(dir);
-    expect(snapshot?.stages?.find((s) => s.stage === 2)?.gateMs).toBe(10);
-    expect(snapshot?.stages?.find((s) => s.stage === 4)?.gateMs).toBe(20);
+    expect(snapshot?.stages?.find((s) => s.stage === 2)?.gateMs).toBe(30);
+    expect(snapshot?.stages?.find((s) => s.stage === 4)?.gateMs).toBe(40);
     expect(snapshot?.stages?.find((s) => s.stage === 5)?.gateMs).toBe(30);
     const stage4 = await loadEntityInspection(dir, 'stage', '4');
     const stage5 = await loadEntityInspection(dir, 'stage', '5');
@@ -131,6 +182,26 @@ describe('audit observability projections', () => {
       expect(computeObligationClosure(obligations.list(), 'final', new Map([['u', 'current']]), new Map([['wrong', 'u']])).closed).toBe(true);
       expect(computeObligationClosure(obligations.list(), 'final', new Map(), new Map([['wrong', 'u']])).closed).toBe(false);
     } finally { ledger.close(); }
+  });
+
+  it('retires task-deferred audit debt at its unit certificate without reopening it on a different final tree', () => {
+    const cert: UnitCertificate = {
+      unitId: 'u', generation: 1, planHash: 'p', treeOid: 'certificate', commitOid: 'commit', status: 'certified',
+      unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {}, checks: [], certifiedAt: 'now',
+    };
+    const ledger = new ObligationLedger();
+    ledger.seed([
+      { id: 'audit-debt:u:task:t:f', kind: 'audit-debt', subject: 'deferred', unitId: 'u', ownerTaskId: 't' },
+      { id: 'audit-debt:u:genuine', kind: 'audit-debt', subject: 'genuine', unitId: 'u' },
+    ]);
+    ledger.discharge('audit-debt:u:task:t:f', 'certificate');
+    ledger.discharge('audit-debt:u:genuine', 'certificate');
+    const retired = ledger.list().filter((r) => r.id.includes(':task:'));
+    expect(computeObligationClosure(retired, 'final', [cert]).closed).toBe(true);
+    expect(ledger.assertClosed('final', [cert]).mismatchedTreeIds).toEqual(['audit-debt:u:genuine']);
+    expect(openAuditDebtUnits([cert], retired, 'final')).toEqual([]);
+    expect(openAuditDebtUnits([cert], ledger.list(), 'final')).toEqual(['u']);
+    expect(computeObligationClosure(retired, 'final', new Map([['u', 'wrong']])).closed).toBe(false);
   });
 
   it('renders the same escaped convergence panel in static HTML and the offline browser script', async () => {

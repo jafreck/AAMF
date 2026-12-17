@@ -289,13 +289,13 @@ const STAGE_TITLES: Readonly<Record<number, string>> = Object.freeze({
 });
 
 interface CachedDirListing {
-  readonly dirMtimeMs: number;
+  readonly token: string;
   readonly fileCount: number;
   readonly recentFiles: readonly string[];
 }
 
 interface CachedParsedMeta {
-  readonly mtimeMs: number;
+  readonly token: string;
   readonly entry: AgentMetaFileEntry;
 }
 
@@ -616,25 +616,26 @@ async function readParsedMetaFile(
 ): Promise<AgentMetaFileEntry | undefined> {
   let st;
   try {
-    st = await stat(metaPath);
+    st = await stat(metaPath, { bigint: true });
   } catch {
     parsedMetaFileCache.delete(metaPath);
     return undefined;
   }
+  const token = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   const cached = parsedMetaFileCache.get(metaPath);
-  if (cached && cached.mtimeMs === st.mtimeMs) {
+  if (cached && cached.token === token) {
     return cached.entry;
   }
   try {
     const parsed = JSON.parse(await readFile(metaPath, 'utf-8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const entry = parseMetaObject(parsed as Record<string, unknown>, metaPath, agentsDir, st.mtimeMs);
+    const entry = parseMetaObject(parsed as Record<string, unknown>, metaPath, agentsDir, Number(st.mtimeMs));
     if (!entry) return undefined;
     if (parsedMetaFileCache.size >= 512) {
       const oldest = parsedMetaFileCache.keys().next().value;
       if (oldest !== undefined) parsedMetaFileCache.delete(oldest);
     }
-    parsedMetaFileCache.set(metaPath, { mtimeMs: st.mtimeMs, entry });
+    parsedMetaFileCache.set(metaPath, { token, entry });
     return entry;
   } catch {
     return undefined;
@@ -665,15 +666,16 @@ export async function readRecentAgentMetaFiles(
 ): Promise<readonly AgentMetaFileEntry[]> {
   let dirStat;
   try {
-    dirStat = await stat(agentsDir);
+    dirStat = await stat(agentsDir, { bigint: true });
   } catch {
     recentDirListingCache.delete(agentsDir);
     return [];
   }
 
+  const token = `${dirStat.ino}:${dirStat.mtimeNs}:${dirStat.ctimeNs}`;
   let recentNames: readonly string[];
   const cachedListing = recentDirListingCache.get(agentsDir);
-  if (cachedListing && cachedListing.dirMtimeMs === dirStat.mtimeMs && cachedListing.recentFiles.length >= Math.min(maxFiles, cachedListing.fileCount)) {
+  if (cachedListing && cachedListing.token === token && cachedListing.recentFiles.length >= Math.min(maxFiles, cachedListing.fileCount)) {
     recentNames = cachedListing.recentFiles.slice(0, maxFiles);
   } else {
     let names: string[];
@@ -684,7 +686,7 @@ export async function readRecentAgentMetaFiles(
     }
     if (names.length === 0) {
       recentDirListingCache.set(agentsDir, {
-        dirMtimeMs: dirStat.mtimeMs,
+        token,
         fileCount: 0,
         recentFiles: [],
       });
@@ -710,7 +712,7 @@ export async function readRecentAgentMetaFiles(
       if (oldest !== undefined) recentDirListingCache.delete(oldest);
     }
     recentDirListingCache.set(agentsDir, {
-      dirMtimeMs: dirStat.mtimeMs,
+      token,
       fileCount: names.length,
       recentFiles: topNames,
     });

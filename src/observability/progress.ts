@@ -364,6 +364,7 @@ export interface ProgressSnapshot {
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
   readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
   readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
   readonly stage4?: Stage4ProgressView;
@@ -380,6 +381,7 @@ export interface ProgressReporterOptions {
   readonly maxWorkers?: number;
   readonly maxConvergenceRounds?: number;
   readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   readonly now?: () => number;
   readonly startedAt?: string | number;
 }
@@ -427,6 +429,7 @@ export class ProgressReporter {
   private readonly maxWorkers?: number;
   private readonly maxConvergenceRounds?: number;
   private readonly wideUnitThresholds?: WideUnitModeThresholds;
+  private readonly wideUnit?: WideUnitModeThresholds;
   private readonly nowFn: () => number;
   private startedAtMs: number;
   private startedAtIso: string;
@@ -467,7 +470,8 @@ export class ProgressReporter {
     this.runId = options.runId;
     this.maxWorkers = options.maxWorkers;
     this.maxConvergenceRounds = options.maxConvergenceRounds;
-    this.wideUnitThresholds = options.wideUnitThresholds;
+    this.wideUnitThresholds = options.wideUnitThresholds ?? options.wideUnit;
+    this.wideUnit = options.wideUnit;
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
@@ -963,6 +967,7 @@ export class ProgressReporter {
       activeWorkers: this.activeWorkers,
       ...(this.maxWorkers !== undefined ? { maxWorkers: this.maxWorkers } : {}),
       ...(this.wideUnitThresholds !== undefined ? { wideUnitThresholds: this.wideUnitThresholds } : {}),
+      ...(this.wideUnit !== undefined ? { wideUnit: this.wideUnit } : {}),
       tasksTotal: tasks.length,
       tasksCompleted,
       tasksFailed,
