@@ -1,18 +1,16 @@
 /**
- * Comprehensive tests for Stage 1 UTF-8 prompt budgeting, optional rollback-guarded
- * $0 scheduling refinement, Stage 1 / Stage 2 projection parity, and end-to-end
- * cross-unit cycleBreaks propagation through Stage 3 & resume.
+ * Stage 1 architect, UTF-8 prompt budgeting, and cross-unit cycleBreaks
+ * propagation through Stage 3 & resume.
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { findStronglyConnectedComponents } from '@jafreck/lore';
 import {
   buildInitialObligations,
-  estimateUnitDagCriticalPath,
   type SourceGraphSnapshot,
   type SourceIndexResult,
   type SourceIndexService,
@@ -33,10 +31,10 @@ import {
   type SandboxExecResult,
   type SandboxExecutor,
 } from '../../../src/spec/index.js';
-import { AamfRuntime, type SchedulingRefinementRecord } from '../../../src/pipeline/index.js';
+import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage1-refinement');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage1-architect');
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
@@ -298,15 +296,7 @@ function createInMemorySourceIndex(
   };
 }
 
-/**
- * Build a 22-file, >24k-line repo with a clear splittable middle-tier bottleneck:
- * - base: 3 files (400 lines each)
- * - big: 16 files (1,400 lines each = 22,400 lines; 4 core + 6 famA + 6 famB)
- *   In the unsplit plan, big is stateful-unit-branch (maxWidth=2 < 3) with 16 tasks (cost=16).
- *   Splitting famA and famB into parallel downstream units reduces CP from 20 to 14 (-30%).
- * - app: 3 files (400 lines each)
- */
-function buildSplittableBottleneckFixture() {
+function buildLargeArchitectureFixture() {
   const baseFiles = Array.from({ length: 3 }, (_, i) => `src/base_${i}.c`);
   const coreFiles = Array.from({ length: 4 }, (_, i) => `src/big_core_${i}.c`);
   const famAFiles = Array.from({ length: 6 }, (_, i) => `src/big_fama_${i}.c`);
@@ -350,9 +340,9 @@ function buildSplittableBottleneckFixture() {
   edges.push({ from: appFiles[1]!, to: appFiles[0]!, count: 4 });
   edges.push({ from: appFiles[2]!, to: appFiles[1]!, count: 4 });
 
-  const unsplitArchOutput = {
+  const architectOutput = {
     status: 'completed',
-    summary: 'Initial unsplit architecture',
+    summary: 'Initial architecture',
     outputFiles: [],
     units: [
       { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: baseFiles, dependsOn: [] },
@@ -365,24 +355,7 @@ function buildSplittableBottleneckFixture() {
     risks: [],
   };
 
-  const splitArchOutput = {
-    status: 'completed',
-    summary: 'Refined architecture splitting famA and famB into parallel units',
-    outputFiles: [],
-    units: [
-      { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: baseFiles, dependsOn: [] },
-      { id: 'big-core', name: 'Big Core', targetPath: 'crates/big-core', sourceFiles: coreFiles, dependsOn: ['base'] },
-      { id: 'big-fama', name: 'Big FamA', targetPath: 'crates/big-fama', sourceFiles: famAFiles, dependsOn: ['big-core'] },
-      { id: 'big-famb', name: 'Big FamB', targetPath: 'crates/big-famb', sourceFiles: famBFiles, dependsOn: ['big-core'] },
-      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: appFiles, dependsOn: ['big-fama', 'big-famb'] },
-    ],
-    patterns: '# Patterns\nClean modules.',
-    boundaryContracts: [{ unitId: 'big-core', contract: 'Shared core API', sharedTypes: ['CoreCtx'] }],
-    ownershipSketch: {},
-    risks: [],
-  };
-
-  return { files, edges, baseFiles, coreFiles, famAFiles, famBFiles, appFiles, unsplitArchOutput, splitArchOutput };
+  return { files, edges, baseFiles, coreFiles, famAFiles, famBFiles, appFiles, architectOutput };
 }
 
 afterAll(async () => {
@@ -392,194 +365,12 @@ afterAll(async () => {
   }
 });
 
-describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and cycleBreaks propagation', () => {
-  it('skips scheduling refinement with zero extra architect calls for small repos, concurrency=1, giant single-file dominance, unsplittable monoliths, and missing line metrics', async () => {
-    // (a) Small repo (4 files)
-    {
-      const root = await makeTempDir('ineligible-small');
-      const spec = parseMigrationSpec({
-        projectName: 'small-repo',
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      let archCalls = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        sourceIndexService: createInMemorySourceIndex(
-          spec.source.path,
-          [
-            { path: 'a.c', lines: 6000 },
-            { path: 'b.c', lines: 6000 },
-            { path: 'c.c', lines: 6000 },
-            { path: 'd.c', lines: 6000 },
-          ],
-          [],
-        ),
-        sandbox: createMockSandbox(async () => {
-          archCalls += 1;
-          return {
-            json: {
-              status: 'completed',
-              summary: 'small arch',
-              outputFiles: [],
-              units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['a.c', 'b.c', 'c.c', 'd.c'], dependsOn: [] }],
-              patterns: '# P',
-              boundaryContracts: [],
-              ownershipSketch: {},
-              risks: [],
-            },
-          };
-        }),
-      });
-      const res = await runtime.run({ until: 'plan' });
-      expect(archCalls).toBe(1);
-      expect(res.stage1?.schedulingRefinement?.decision).toBe('skipped');
-      expect(res.stage1?.schedulingRefinement?.reason).toContain('fewer-than-20');
-    }
-
-    // (b) concurrency === 1 on an otherwise splittable repo
-    {
-      const fx = buildSplittableBottleneckFixture();
-      const root = await makeTempDir('ineligible-c1');
-      const spec = parseMigrationSpec({
-        projectName: 'conc-one',
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      let archCalls = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
-        sandbox: createMockSandbox(async () => {
-          archCalls += 1;
-          return { json: fx.unsplitArchOutput };
-        }),
-      });
-      const res = await runtime.run({ until: 'plan' });
-      expect(archCalls).toBe(1);
-      expect(res.stage1?.schedulingRefinement?.decision).toBe('skipped');
-      expect(res.stage1?.schedulingRefinement?.reason).toBe('concurrency-lte-1');
-    }
-
-    // (c) Giant single-file dominance (<20% lines outside largest file)
-    {
-      const fx = buildSplittableBottleneckFixture();
-      const dominatedFiles = fx.files.map((f) =>
-        f.path === fx.coreFiles[0]
-          ? { ...f, lines: 100_000 }
-          : fx.coreFiles.includes(f.path) || fx.famAFiles.includes(f.path) || fx.famBFiles.includes(f.path)
-            ? { ...f, lines: 500 }
-            : f,
-      );
-      const root = await makeTempDir('ineligible-giant-file');
-      const spec = parseMigrationSpec({
-        projectName: 'giant-file',
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      let archCalls = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        sourceIndexService: createInMemorySourceIndex(spec.source.path, dominatedFiles, fx.edges),
-        sandbox: createMockSandbox(async () => {
-          archCalls += 1;
-          return { json: fx.unsplitArchOutput };
-        }),
-      });
-      const res = await runtime.run({ until: 'plan' });
-      expect(archCalls).toBe(1);
-      expect(res.stage1?.schedulingRefinement?.decision).toBe('skipped');
-      expect(res.stage1?.schedulingRefinement?.reason).toBe('no-eligible-bottleneck-unit');
-    }
-
-    // (d) Genuinely unsplittable monolith (all big files form a symmetric dense clique)
-    {
-      const fx = buildSplittableBottleneckFixture();
-      const bigAll = [...fx.coreFiles, ...fx.famAFiles, ...fx.famBFiles];
-      const denseEdges: SynthEdge[] = [];
-      for (let i = 0; i < bigAll.length; i++) {
-        for (let j = 0; j < bigAll.length; j++) {
-          if (i !== j) denseEdges.push({ from: bigAll[i]!, to: bigAll[j]!, count: 4 });
-        }
-      }
-      const root = await makeTempDir('ineligible-monolith');
-      const spec = parseMigrationSpec({
-        projectName: 'dense-monolith',
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      let archCalls = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, denseEdges),
-        sandbox: createMockSandbox(async () => {
-          archCalls += 1;
-          return { json: fx.unsplitArchOutput };
-        }),
-      });
-      const res = await runtime.run({ until: 'plan' });
-      expect(archCalls).toBe(1);
-      expect(res.stage1?.schedulingRefinement?.decision).toBe('skipped');
-      expect(res.stage1?.schedulingRefinement?.reason).toBe('no-eligible-bottleneck-unit');
-    }
-
-    // (e) Missing line metrics (<90% usable line proxies)
-    {
-      const fx = buildSplittableBottleneckFixture();
-      // Zero out 3 of 22 files => 19/22 = 86.4% < 90%
-      const missingLineFiles = fx.files.map((f, idx) => (idx < 3 ? { ...f, lines: 0 } : f));
-      const root = await makeTempDir('ineligible-missing-lines');
-      const spec = parseMigrationSpec({
-        projectName: 'missing-lines',
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      let archCalls = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        sourceIndexService: createInMemorySourceIndex(spec.source.path, missingLineFiles, fx.edges),
-        sandbox: createMockSandbox(async () => {
-          archCalls += 1;
-          return { json: fx.unsplitArchOutput };
-        }),
-      });
-      const res = await runtime.run({ until: 'plan' });
-      expect(archCalls).toBe(1);
-      expect(res.stage1?.schedulingRefinement?.decision).toBe('skipped');
-      expect(res.stage1?.schedulingRefinement?.reason).toContain('line-proxy-coverage');
-    }
-  });
-
-  it('accepts a valid >=10% critical-path improvement, verifies Stage 1 / Stage 2 projection parity, and persists scheduling-refinement.json', async () => {
-    const fx = buildSplittableBottleneckFixture();
-    const root = await makeTempDir('refine-accept');
+describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks propagation', () => {
+  it('keeps a valid large proposal without invoking an automatic scheduling refinement', async () => {
+    const fx = buildLargeArchitectureFixture();
+    const root = await makeTempDir('no-refinement');
     const spec = parseMigrationSpec({
-      projectName: 'refine-accept',
+      projectName: 'no-refinement',
       source: { path: join(root, 'src'), language: 'c' },
       target: { outputPath: join(root, 'out'), language: 'rust' },
       agents: { runtime: 'replay', concurrency: 4 },
@@ -595,159 +386,23 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
       sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
       sandbox: createMockSandbox(async (req) => {
         architectPrompts.push(req.prompt);
-        return { json: architectPrompts.length === 1 ? fx.unsplitArchOutput : fx.splitArchOutput };
+        return { json: fx.architectOutput };
       }),
     });
 
     const res = await runtime.run({ until: 'skeleton' });
-    expect(architectPrompts).toHaveLength(2);
-    expect(architectPrompts[1]).toContain('Optional $0 scheduling refinement');
-    expect(architectPrompts[1]).toContain('Candidate Consumer Clusters Inside `big`');
-
-    const record = JSON.parse(
-      await readFile(join(spec.pipeline.stateDir, 'plan', 'scheduling-refinement.json'), 'utf-8'),
-    ) as SchedulingRefinementRecord;
-    expect(record.decision).toBe('accepted');
-    expect(record.flaggedUnitId).toBe('big');
-    expect(record.refinedEstimate).toBeDefined();
-    expect(record.refinedEstimate!.totalEstimatedCost).toBeLessThanOrEqual(
-      record.originalEstimate.totalEstimatedCost * 0.9,
-    );
-    expect(res.stage1?.unitCount).toBe(5);
-
-    // Stage 1 dry-run projection parity with Stage 2 frozen-plan.json!
-    const stage2Plan = res.stage2!.plan;
-    const stage2Cp = estimateUnitDagCriticalPath(
-      stage2Plan,
-      spec.agents.concurrency,
-      spec.pipeline.wideUnit,
-    );
-    expect(stage2Plan.units.length).toBe(record.refinedEstimate!.unitCount);
-    expect(stage2Plan.tasks.length).toBe(record.refinedEstimate!.taskCount);
-    expect(stage2Cp.totalEstimatedCost).toBe(record.refinedEstimate!.totalEstimatedCost);
+    expect(architectPrompts).toHaveLength(1);
+    expect(res.stage1?.repairRounds).toBe(0);
+    expect(res.stage1?.unitCount).toBe(3);
+    expect(res.stage1).not.toHaveProperty('schedulingRefinement');
+    expect(res.stage2?.plan.units.map((u) => u.id)).toEqual(['base', 'big', 'app']);
+    expect(await readdir(join(spec.pipeline.stateDir, 'plan'))).not.toContain('scheduling-refinement.json');
   });
 
-  it('cleanly rolls back on invalid refined proposal, failed launch, <10% improvement, or excessive unit growth, and propagates cancellation', async () => {
-    const fx = buildSplittableBottleneckFixture();
-
-    const cases: {
-      readonly label: string;
-      readonly secondResponse: () => { json?: Record<string, unknown>; fail?: string };
-      readonly expectedReasonPart: string;
-    }[] = [
-      {
-        label: 'invalid-proposal',
-        secondResponse: () => ({
-          json: {
-            ...fx.splitArchOutput,
-            // Missing appFiles => invalid proposal
-            units: fx.splitArchOutput.units.filter((u) => u.id !== 'app'),
-          },
-        }),
-        expectedReasonPart: 'invalid-refined-proposal',
-      },
-      {
-        label: 'failed-launch',
-        secondResponse: () => ({ fail: 'transient provider error' }),
-        expectedReasonPart: 'launch-failed',
-      },
-      {
-        label: 'unchanged',
-        secondResponse: () => ({ json: fx.unsplitArchOutput }),
-        expectedReasonPart: 'insufficient-cp-improvement',
-      },
-      {
-        label: 'excessive-unit-growth',
-        secondResponse: () => ({
-          json: {
-            status: 'completed',
-            summary: 'Over-fragmented into +5 parallel units',
-            outputFiles: [],
-            units: [
-              { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: fx.baseFiles, dependsOn: [] },
-              { id: 'big-core', name: 'Core', targetPath: 'crates/big-core', sourceFiles: fx.coreFiles, dependsOn: ['base'] },
-              { id: 'fa1', name: 'FA1', targetPath: 'crates/fa1', sourceFiles: fx.famAFiles.slice(0, 2), dependsOn: ['big-core'] },
-              { id: 'fa2', name: 'FA2', targetPath: 'crates/fa2', sourceFiles: fx.famAFiles.slice(2, 4), dependsOn: ['big-core'] },
-              { id: 'fa3', name: 'FA3', targetPath: 'crates/fa3', sourceFiles: fx.famAFiles.slice(4, 6), dependsOn: ['big-core'] },
-              { id: 'fb1', name: 'FB1', targetPath: 'crates/fb1', sourceFiles: fx.famBFiles.slice(0, 3), dependsOn: ['big-core'] },
-              { id: 'fb2', name: 'FB2', targetPath: 'crates/fb2', sourceFiles: fx.famBFiles.slice(3, 6), dependsOn: ['big-core'] },
-              { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: fx.appFiles, dependsOn: ['fa1', 'fa2', 'fa3', 'fb1', 'fb2'] },
-            ],
-            patterns: '# P',
-            boundaryContracts: [],
-            ownershipSketch: {},
-            risks: [],
-          },
-        }),
-        expectedReasonPart: 'excessive-unit-growth',
-      },
-    ];
-
-    for (const tc of cases) {
-      const root = await makeTempDir(`rollback-${tc.label}`);
-      const spec = parseMigrationSpec({
-        projectName: `rb-${tc.label.replace(/[^a-z0-9]/g, '-')}`,
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      let callCount = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        maxTransportRetries: 0,
-        sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
-        sandbox: createMockSandbox(async () => {
-          callCount += 1;
-          return callCount === 1 ? { json: fx.unsplitArchOutput } : tc.secondResponse();
-        }),
-      });
-
-      const res = await runtime.run({ until: 'plan' });
-      expect(callCount).toBe(2);
-      expect(res.stage1?.unitCount).toBe(3); // Rolled back cleanly to original valid proposal!
-      expect(res.stage1?.schedulingRefinement?.decision).toBe('rolled-back');
-      expect(res.stage1?.schedulingRefinement?.reason).toContain(tc.expectedReasonPart);
-    }
-
-    // Cancellation during refinement MUST propagate (never silently roll back)
-    {
-      const root = await makeTempDir('refine-cancel');
-      const spec = parseMigrationSpec({
-        projectName: 'refine-cancel',
-        source: { path: join(root, 'src'), language: 'c' },
-        target: { outputPath: join(root, 'out'), language: 'rust' },
-        agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
-      });
-      await mkdir(spec.source.path, { recursive: true });
-      const ac = new AbortController();
-      let callCount = 0;
-      const runtime = new AamfRuntime(spec, {
-        ...fakeWs.runtimeOptions,
-        backend: new MockAdapter(),
-        enableTargetIndex: false,
-        maxTransportRetries: 0,
-        sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
-        sandbox: createMockSandbox(async () => {
-          callCount += 1;
-          if (callCount === 1) return { json: fx.unsplitArchOutput };
-          ac.abort();
-          return { cancelled: true };
-        }),
-      });
-      await expect(runtime.run({ until: 'plan', signal: ac.signal })).rejects.toThrow(/cancelled|abort/i);
-      expect(callCount).toBe(2);
-    }
-  });
-
-  it('keeps both correctness repair and scheduling refinement diagnostics 100% visible under UTF-8 budgeting on a 1,000+-file repository', async () => {
-    const fx = buildSplittableBottleneckFixture();
+  it('keeps correctness repair diagnostics visible under UTF-8 budgeting on a 1,000+-file repository', async () => {
+    const fx = buildLargeArchitectureFixture();
     // Add 1,040 independent small files split across 2 parallel wide-unit leaf units (520 each, 20 lines each)
-    // so raw file inventory exceeds 96 KiB while base -> big -> app remains the unique critical path (cost 22).
+    // so raw file inventory exceeds 96 KiB.
     const extraFiles1: SynthFile[] = Array.from({ length: 520 }, (_, i) => ({
       path: `src/extra1/module_${String(i).padStart(4, '0')}.c`,
       lines: 20,
@@ -770,24 +425,12 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
     });
     await mkdir(spec.source.path, { recursive: true });
 
-    const validUnsplit = {
-      ...fx.unsplitArchOutput,
+    const validProposal = {
+      ...fx.architectOutput,
       units: [
         { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: fx.baseFiles, dependsOn: [] },
         { id: 'big', name: 'Big', targetPath: 'crates/big', sourceFiles: [...fx.coreFiles, ...fx.famAFiles, ...fx.famBFiles], dependsOn: ['base'] },
         { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: fx.appFiles, dependsOn: ['big'] },
-        { id: 'extra-a', name: 'Extra A', targetPath: 'crates/extra-a', sourceFiles: extraPaths1, dependsOn: [] },
-        { id: 'extra-b', name: 'Extra B', targetPath: 'crates/extra-b', sourceFiles: extraPaths2, dependsOn: [] },
-      ],
-    };
-    const validSplit = {
-      ...fx.splitArchOutput,
-      units: [
-        { id: 'base', name: 'Base', targetPath: 'crates/base', sourceFiles: fx.baseFiles, dependsOn: [] },
-        { id: 'big-core', name: 'Big Core', targetPath: 'crates/big-core', sourceFiles: fx.coreFiles, dependsOn: ['base'] },
-        { id: 'big-fama', name: 'Big FamA', targetPath: 'crates/big-fama', sourceFiles: fx.famAFiles, dependsOn: ['big-core'] },
-        { id: 'big-famb', name: 'Big FamB', targetPath: 'crates/big-famb', sourceFiles: fx.famBFiles, dependsOn: ['big-core'] },
-        { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: fx.appFiles, dependsOn: ['big-fama', 'big-famb'] },
         { id: 'extra-a', name: 'Extra A', targetPath: 'crates/extra-a', sourceFiles: extraPaths1, dependsOn: [] },
         { id: 'extra-b', name: 'Extra B', targetPath: 'crates/extra-b', sourceFiles: extraPaths2, dependsOn: [] },
       ],
@@ -805,20 +448,18 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
           // Intentionally omit app files to trigger correctness repair diagnostic
           return {
             json: {
-              ...validUnsplit,
-              units: validUnsplit.units.filter((u) => u.id !== 'app'),
+              ...validProposal,
+              units: validProposal.units.filter((u) => u.id !== 'app'),
             },
           };
         }
-        if (capturedPrompts.length === 2) return { json: validUnsplit };
-        return { json: validSplit };
+        return { json: validProposal };
       }),
     });
 
     const res = await runtime.run({ until: 'plan' });
-    expect(capturedPrompts).toHaveLength(3);
+    expect(capturedPrompts).toHaveLength(2);
     expect(res.stage1?.repairRounds).toBe(1);
-    expect(res.stage1?.schedulingRefinement?.decision).toBe('accepted');
 
     // Attempt 1: file inventory was budgeted cleanly with explicit omitted marker
     expect(capturedPrompts[0]).toContain('omitted; full inventory available in moduleDocsDir');
@@ -827,11 +468,6 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
     expect(capturedPrompts[1]).toContain('uncovered-source-file');
     expect(capturedPrompts[1]).toContain('omitted; full inventory available in moduleDocsDir');
     expect(capturedPrompts[1]).not.toContain('truncated to stay within Layer 3 dynamic budget');
-    // Attempt 3 (scheduling refinement): scheduling diagnostics 100% intact and NOT truncated
-    expect(capturedPrompts[2]).toContain('Optional $0 scheduling refinement');
-    expect(capturedPrompts[2]).toContain('Candidate Consumer Clusters Inside `big`');
-    expect(capturedPrompts[2]).toContain('omitted; full inventory available in moduleDocsDir');
-    expect(capturedPrompts[2]).not.toContain('truncated to stay within Layer 3 dynamic budget');
     // Dynamic suffix budget respected on every attempt
     for (const p of capturedPrompts) {
       const dynamicPart = p.split('\n\n---\n\n').at(-1) ?? '';

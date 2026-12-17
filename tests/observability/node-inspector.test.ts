@@ -348,7 +348,6 @@ describe('observability/node-inspector', () => {
     await writeFile(join(stateDir, 'plan', 'patterns.md'), '# Patterns\n', 'utf-8');
     await writeFile(join(stateDir, 'plan', 'charter.md'), '# Charter\n', 'utf-8');
     await writeJson(join(stateDir, 'plan', 'boundary-review.json'), { units: plan.units });
-    await writeJson(join(stateDir, 'plan', 'scheduling-refinement.json'), { decision: 'skipped' });
     await writeJson(join(stateDir, 'plan', 'frozen-plan.json'), plan);
     await writeJson(join(stateDir, 'plan', 'parallel-width.json'), { effectiveParallelWidth: 1 });
     await writeJson(join(stateDir, 'reports', 'report.json'), { assuranceLevel: 'verified' });
@@ -626,7 +625,6 @@ describe('observability/node-inspector', () => {
       expect(stage1Insp.artifacts?.find((a) => a.name === 'patterns.md')?.exists).toBe(true);
       expect(stage1Insp.artifacts?.find((a) => a.name === 'charter.md')?.exists).toBe(true);
       expect(stage1Insp.artifacts?.find((a) => a.name === 'boundary-review.json')?.exists).toBe(true);
-      expect(stage1Insp.artifacts?.find((a) => a.name === 'scheduling-refinement.json')?.exists).toBe(true);
       const stage2Insp = await loadEntityInspection(stateDir, 'stage', '2', inspectOpts);
       expect(stage2Insp.artifacts?.find((a) => a.name === 'frozen-plan.json')?.summary).toMatchObject({ units: 1, tasks: 2 });
       expect(stage2Insp.artifacts?.find((a) => a.name === 'parallel-width.json')?.summary).toMatchObject({ effectiveParallelWidth: 1 });
