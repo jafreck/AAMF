@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyOfflineVerifyFlag,
   relaxDeadCodeLintCommand,
   relaxRustDeadCodeLintCommand,
   resolveTargetLanguagePack,
@@ -8,6 +9,25 @@ import {
 } from '../../src/languages/index.js';
 
 describe('Language Pack lint policy', () => {
+  it('rewrites offline Cargo lists quote-aware without modifying quoted separators or passthrough args', () => {
+    const command = `RUSTFLAGS="value && other; still | here" cargo +nightly test --workspace -- --nocapture "literal && cargo check" && echo "cargo build; cargo test" || cargo clippy --workspace -- -D warnings; cargo check`;
+    expect(applyOfflineVerifyFlag('rust', command, true)).toBe(
+      `RUSTFLAGS="value && other; still | here" cargo +nightly test --workspace --offline -- --nocapture "literal && cargo check" && echo "cargo build; cargo test" || cargo clippy --workspace --offline -- -D warnings; cargo check --offline`,
+    );
+    expect(applyOfflineVerifyFlag('rust', "cargo test -- --offline 'quoted && separator' && cargo build --offline; cargo check --offline -- --offline", true)).toBe(
+      "cargo test --offline -- --offline 'quoted && separator' && cargo build --offline; cargo check --offline -- --offline",
+    );
+    expect(applyOfflineVerifyFlag('rust', 'cargo build --manifest-path "dir && name/Cargo.toml" | cargo test -- --flag="a;b" # cargo check && ignored\ncargo check', true)).toBe(
+      'cargo build --manifest-path "dir && name/Cargo.toml" --offline | cargo test --offline -- --flag="a;b" # cargo check && ignored\ncargo check --offline',
+    );
+    expect(applyOfflineVerifyFlag('rust', 'cargo test\\;literal && cargo check', true)).toBe('cargo test\\;literal && cargo check --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo test --message "first\nsecond && cargo check" && cargo build', true)).toBe(
+      'cargo test --message "first\nsecond && cargo check" --offline && cargo build --offline',
+    );
+    expect(applyOfflineVerifyFlag('rust', 'cargo test && echo done', false)).toBe('cargo test && echo done');
+    expect(applyOfflineVerifyFlag('go', 'cargo test && cargo check', true)).toBe('cargo test && cargo check');
+  });
+
   describe('relaxRustDeadCodeLintCommand', () => {
     it('appends -A dead_code after -- for cargo clippy commands', () => {
       expect(

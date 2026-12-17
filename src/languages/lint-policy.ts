@@ -18,8 +18,67 @@ export interface ShellToken {
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const CARGO_TOOLCHAIN_RE = /^\+[A-Za-z0-9._-]+$/;
-const FORBIDDEN_UNCONDITIONAL_RE = /[`\r\n\0]|\$\(/;
+const FORBIDDEN_UNCONDITIONAL_RE = /[`\r\0]|\$\(/;
 const UNQUOTED_COMPOUND_OR_REDIRECT_RE = /[;|&<>()]/;
+
+export interface ShellCommandSegment {
+  readonly text: string;
+  readonly separator: string;
+}
+
+/** Split shell lists/pipelines without interpreting quoted, escaped, or commented separators. */
+export function splitShellCommandSegments(command: string): ShellCommandSegment[] {
+  const segments: ShellCommandSegment[] = [];
+  let start = 0;
+  let quote: '\'' | '"' | null = null;
+  let tokenStart = true;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === '\\' && quote !== '\'') {
+      if (command[i + 1] === '\n') {
+        i++;
+        continue;
+      }
+      if (i + 1 < command.length) i++;
+      tokenStart = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      tokenStart = false;
+      continue;
+    }
+    if (ch === '#' && tokenStart) {
+      const end = command.indexOf('\n', i);
+      if (end < 0) {
+        segments.push({ text: command.slice(start, i), separator: command.slice(i) });
+        return segments;
+      }
+      segments.push({ text: command.slice(start, i), separator: command.slice(i, end + 1) });
+      start = end + 1;
+      i = end;
+      tokenStart = true;
+      continue;
+    }
+    const sep = (ch === '&' || ch === '|') && command[i + 1] === ch
+      ? ch + ch
+      : /[;|&\n]/.test(ch) ? ch : undefined;
+    if (sep) {
+      segments.push({ text: command.slice(start, i), separator: sep });
+      i += sep.length - 1;
+      start = i + 1;
+      tokenStart = true;
+      continue;
+    }
+    tokenStart = /\s/.test(ch);
+  }
+  segments.push({ text: command.slice(start), separator: '' });
+  return segments;
+}
 
 /**
  * Parse a single simple shell command into tokens with source offsets.
@@ -51,7 +110,7 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
     while (i < len) {
       const ch = command[i]!;
       if (escaped) {
-        value += ch;
+        if (ch !== '\n') value += ch;
         escaped = false;
         i++;
         continue;
@@ -67,9 +126,16 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
       }
       if (quote === '"') {
         if (ch === '\\') {
-          escaped = true;
-          i++;
-          continue;
+          const next = command[i + 1];
+          if (next !== undefined && /[$`"\\\n]/.test(next)) {
+            if (next === '\n') {
+              i += 2;
+              continue;
+            }
+            escaped = true;
+            i++;
+            continue;
+          }
         }
         if (ch === '"') {
           quote = null;
@@ -82,6 +148,7 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
       }
 
       if (/\s/.test(ch)) {
+        if (ch === '\n') return undefined;
         break;
       }
       if (UNQUOTED_COMPOUND_OR_REDIRECT_RE.test(ch) || (ch === '#' && i === start)) {

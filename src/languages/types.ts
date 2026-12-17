@@ -12,6 +12,7 @@
 
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
+import type { SandboxExecutor } from '../spec/contracts.js';
 
 export interface LanguageBuildMarker {
   /** Directory name that represents build output when a sibling marker file exists (e.g. `target`). */
@@ -85,8 +86,13 @@ export interface ScaffoldOptions {
   buildCommand?: string;
   /** Optional custom or overridden language packs from `migration.config.json`. */
   customPacks?: LanguagePackOverrides;
-  /** Optional path to the serialized `compilation-units.json` file (passed to `scaffoldCommand`). */
+  /** Optional path to the serialized units; defaults to `.aamf/compilation-units.json` inside the output. An explicit path is also appended when no placeholder is used. */
   compilationUnitsFile?: string;
+  /** Host-owned confinement executor; required when a scaffoldCommand is configured. */
+  sandbox?: SandboxExecutor;
+  /** Environment and extra writable roots (e.g. the CoW build cache) for a scaffoldCommand. */
+  env?: Readonly<Record<string, string | undefined>>;
+  writableRoots?: readonly string[];
   /** Optional PATH override for external `scaffoldCommand` execution. */
   resolvedPath?: string;
   /** Optional timeout in ms for external `scaffoldCommand` execution. */
@@ -251,7 +257,7 @@ export interface LanguagePackMetadata {
   readonly targetIndexExcludeGlobs: readonly string[];
   /** Language-specific `.gitignore` block (without the shared OS/editor footer). */
   readonly gitignoreSection?: string;
-  /** Optional external scaffold command executed in `target.outputPath` instead of built-in scaffolding. */
+  /** External shell command run once per scaffold input instead of built-in scaffolding. Supports `{compilationUnitsFile}` and `AAMF_COMPILATION_UNITS_FILE`. */
   readonly scaffoldCommand?: string;
   /** Concise prompt hints injected for this target language when compiled into scenario prompts. */
   readonly promptHints?: LanguagePromptHints;

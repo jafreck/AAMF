@@ -6,11 +6,13 @@
  * @module languages/scaffolders
  */
 
-import { basename, join, posix, relative } from 'node:path';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, posix, relative, resolve } from 'node:path';
+import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
-import { fileExists } from '../util/fs.js';
+import { fileExists, isPathInsideRoot } from '../util/fs.js';
+import { resolveLanguageMetadata } from './metadata.js';
 import type { LanguageScaffoldFn, ScaffoldOptions, ScaffoldResult } from './types.js';
 
 const BASE_TS_COMPILER_OPTIONS = {
@@ -22,6 +24,197 @@ const BASE_TS_COMPILER_OPTIONS = {
   esModuleInterop: true,
   skipLibCheck: true,
 } as const;
+
+/** Prefer a configured command; unconfigured built-ins (or generic fallback) retain their idempotent behavior. */
+export function withScaffoldCommand(command: string | undefined, fallback: LanguageScaffoldFn): LanguageScaffoldFn {
+  if (command === undefined) {
+    return (options, result, logger) => {
+      const override = options.customPacks && resolveLanguageMetadata(options.targetLanguage, options.customPacks).scaffoldCommand;
+      return override === undefined ? fallback(options, result, logger) : withScaffoldCommand(override, fallback)(options, result, logger);
+    };
+  }
+  return async (options, result, logger) => {
+    if (!command.trim()) throw new Error('Language Pack scaffoldCommand must not be blank');
+    if (!options.sandbox) throw new Error('Language Pack scaffoldCommand requires a host sandbox');
+    validateScaffoldCommand(command);
+    const output = await realpath(options.outputPath);
+    const stateDir = join(output, '.aamf');
+    const unitsFile = options.compilationUnitsFile
+      ? resolve(output, options.compilationUnitsFile)
+      : join(stateDir, 'compilation-units.json');
+    if (!isPathInsideRoot(output, unitsFile)) throw new Error(`Scaffold compilation units outside the target worktree: ${unitsFile}`);
+    await ensureScaffoldParent(output, dirname(unitsFile));
+    await ensureScaffoldFile(output, unitsFile);
+    const key = createHash('sha256').update(JSON.stringify([
+      command, options.targetLanguage, options.targetFramework, options.projectName, options.compilationUnits,
+    ])).digest('hex');
+    const marker = join(stateDir, `scaffold-${key}`);
+    await ensureScaffoldParent(output, stateDir);
+    await ensureScaffoldFile(output, marker);
+    if (await fileExists(marker)) {
+      result.filesSkipped++;
+      return;
+    }
+
+    const before = await scaffoldTree(output);
+    await mkdir(dirname(unitsFile), { recursive: true });
+    const unitsJson = `${JSON.stringify(options.compilationUnits, null, 2)}\n`;
+    if (!await fileExists(unitsFile) || await readFile(unitsFile, 'utf-8') !== unitsJson) {
+      await writeFile(unitsFile, unitsJson, 'utf-8');
+    }
+    const values: Record<string, string> = {
+      compilationUnitsFile: unitsFile,
+      compilationUnits: unitsFile,
+      unitsFile,
+      units: unitsFile,
+      outputPath: output,
+      projectName: options.projectName,
+      targetLanguage: options.targetLanguage,
+      targetFramework: options.targetFramework ?? '',
+    };
+    const env = {
+      ...options.env,
+      ...(options.resolvedPath !== undefined ? { PATH: options.resolvedPath } : {}),
+      AAMF_COMPILATION_UNITS_FILE: unitsFile,
+      AAMF_OUTPUT_PATH: output,
+      AAMF_PROJECT_NAME: options.projectName,
+      AAMF_TARGET_LANGUAGE: options.targetLanguage,
+      ...(options.targetFramework ? { AAMF_TARGET_FRAMEWORK: options.targetFramework } : {}),
+    };
+    const expanded = expandScaffoldCommand(command, values);
+    const res = await options.sandbox.exec({
+      command: options.compilationUnitsFile && expanded === command && !command.includes('AAMF_COMPILATION_UNITS_FILE')
+        ? `${expanded} '${unitsFile.replaceAll("'", "'\\''")}'`
+        : expanded,
+      shell: true,
+      cwd: output,
+      profile: 'offline-verify',
+      env,
+      writableRoots: [output, ...(options.writableRoots ?? [])],
+      timeoutMs: options.commandTimeoutMs,
+      signal: options.signal,
+    });
+    if (res.timedOut || res.cancelled || res.exitCode !== 0) {
+      const reason = res.timedOut ? `timed out (${res.durationMs}ms)` : res.cancelled ? 'cancelled' : `exited ${res.exitCode}`;
+      throw new Error(`Language Pack scaffoldCommand ${reason}: ${[res.stderr.trim(), res.stdout.trim()].filter(Boolean).join('\n')}`);
+    }
+    const after = await scaffoldTree(output);
+    before.delete(unitsFile);
+    after.delete(unitsFile);
+    for (const [path, kind] of after) {
+      if (before.has(path)) continue;
+      if (kind === 'file') result.filesCreated++;
+      else result.dirsCreated++;
+    }
+    await ensureScaffoldParent(output, stateDir);
+    await ensureScaffoldFile(output, marker);
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(marker, `${key}\n`, 'utf-8');
+    logger.debug(`Executed Language Pack scaffoldCommand for ${options.targetLanguage}`);
+  };
+}
+
+function validateScaffoldCommand(command: string): void {
+  let quote: '\'' | '"' | null = null;
+  let tokenStart = true;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === '\0') throw new Error('Language Pack scaffoldCommand contains a NUL character');
+    if (ch === '\\' && quote !== '\'') {
+      if (i + 1 === command.length) throw new Error('Language Pack scaffoldCommand ends with an unfinished escape');
+      i++;
+      tokenStart = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '\'' || ch === '"') {
+      quote = ch;
+      tokenStart = false;
+    } else if (ch === '#' && tokenStart) {
+      const end = command.indexOf('\n', i);
+      if (end < 0) break;
+      i = end;
+      tokenStart = true;
+    } else tokenStart = /\s/.test(ch) || /[;|&()]/.test(ch);
+  }
+  if (quote) throw new Error('Language Pack scaffoldCommand contains an unterminated quote');
+}
+
+function expandScaffoldCommand(command: string, values: Readonly<Record<string, string>>): string {
+  let quote: '\'' | '"' | null = null;
+  let result = '';
+  for (let i = 0; i < command.length;) {
+    const ch = command[i]!;
+    if (ch === '\\' && quote !== '\'' && i + 1 < command.length) {
+      result += command.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (quote === '\'' && ch === '\'') { quote = null; result += ch; i++; continue; }
+    if (quote === '"' && ch === '"') { quote = null; result += ch; i++; continue; }
+    if (!quote && (ch === '\'' || ch === '"')) { quote = ch; result += ch; i++; continue; }
+    if (ch === '{') {
+      const end = command.indexOf('}', i + 1);
+      const value = end >= 0 ? values[command.slice(i + 1, end)] : undefined;
+      if (value !== undefined) {
+        if (quote === '"') result += value.replace(/["\\$`]/g, '\\$&');
+        else if (quote === '\'') result += value.replaceAll("'", "'\\''");
+        else result += `'${value.replaceAll("'", "'\\''")}'`;
+        i = end + 1;
+        continue;
+      }
+    }
+    result += ch;
+    i++;
+  }
+  return result;
+}
+
+async function ensureScaffoldParent(root: string, dir: string): Promise<void> {
+  if (!isPathInsideRoot(root, dir)) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
+  let current = dir;
+  while (true) {
+    if (await fileExists(current)) {
+      if (!isPathInsideRoot(root, await realpath(current))) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
+      return;
+    }
+    const parent = dirname(current);
+    if (parent === current) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
+    current = parent;
+  }
+}
+
+async function ensureScaffoldFile(root: string, file: string): Promise<void> {
+  if (!isPathInsideRoot(root, file)) throw new Error(`Scaffold path outside the target worktree: ${file}`);
+  await ensureScaffoldParent(root, dirname(file));
+  try {
+    const info = await lstat(file);
+    if (info.isSymbolicLink() || !isPathInsideRoot(root, await realpath(file))) {
+      throw new Error(`Scaffold path outside the target worktree: ${file}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function scaffoldTree(root: string): Promise<Map<string, 'file' | 'dir'>> {
+  const tree = new Map<string, 'file' | 'dir'>();
+  const visit = async (dir: string): Promise<void> => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === '.aamf') continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        tree.set(path, 'dir');
+        await visit(path);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        tree.set(path, 'file');
+      }
+    }
+  };
+  await visit(root);
+  return tree;
+}
 
 export async function scaffoldRust(
   options: ScaffoldOptions,
@@ -377,6 +570,60 @@ export async function scaffoldTypeScript(
   }
 }
 
+export async function scaffoldJavaScript(
+  options: ScaffoldOptions,
+  result: ScaffoldResult,
+  logger: Logger,
+): Promise<void> {
+  const { outputPath, compilationUnits, projectName } = options;
+  const names = buildNpmPackageNameMap(compilationUnits, projectName);
+  const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
+  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+  if (subUnits.length === 0 && rootUnits.length === 0) return;
+  const workspaces = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
+  const rootUnit = rootUnits[0];
+  const workspaceBuild = 'npm run build --workspaces --if-present';
+  const rootPkg = {
+    name: rootUnit ? names.get(rootUnit.id) ?? sanitizeNpmNameSegment(projectName, 'project') : sanitizeNpmNameSegment(projectName, 'project'),
+    version: '0.1.0',
+    private: true,
+    type: 'module',
+    ...(rootUnit ? { main: 'src/index.js', exports: './src/index.js' } : {}),
+    ...(workspaces.length ? { workspaces } : {}),
+    scripts: {
+      build: rootUnit ? `node --check src/index.js${workspaces.length ? ` && ${workspaceBuild}` : ''}` : workspaceBuild,
+      test: 'node --test',
+    },
+  };
+  await writeFileSafe(join(outputPath, 'package.json'), `${JSON.stringify(rootPkg, null, 2)}\n`, result);
+  if (rootUnit) {
+    await mkdirSafe(join(outputPath, 'src'), result);
+    await writeFileSafe(join(outputPath, 'src', 'index.js'), '', result);
+  }
+  for (const unit of subUnits) {
+    const path = normalizeTargetPath(unit.targetPath);
+    const pkgPath = join(outputPath, path);
+    await mkdirSafe(pkgPath, result);
+    await mkdirSafe(join(pkgPath, 'src'), result);
+    const dependencies = Object.fromEntries(unit.dependsOn
+      .map(id => compilationUnits.find(dep => dep.id === id))
+      .filter((dep): dep is CompilationUnitSpec => dep !== undefined && dep.id !== unit.id && !isRootTargetPath(dep.targetPath))
+      .map(dep => [names.get(dep.id) ?? resolveNpmPackageName(dep, projectName), 'workspace:*']));
+    const pkg = {
+      name: names.get(unit.id) ?? resolveNpmPackageName(unit, projectName),
+      version: '0.1.0',
+      type: 'module',
+      main: 'src/index.js',
+      exports: './src/index.js',
+      scripts: { build: 'node --check src/index.js', test: 'node --test' },
+      dependencies,
+    };
+    await writeFileSafe(join(pkgPath, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, result);
+    await writeFileSafe(join(pkgPath, 'src', 'index.js'), '', result);
+    logger.debug(`Scaffolded JavaScript package: ${path} (${unit.name})`);
+  }
+}
+
 export async function scaffoldPython(
   options: ScaffoldOptions,
   result: ScaffoldResult,
@@ -446,7 +693,7 @@ export const BUILT_IN_SCAFFOLDERS: Readonly<Record<string, LanguageScaffoldFn>> 
   csharp: scaffoldCSharp,
   go: scaffoldGo,
   typescript: scaffoldTypeScript,
-  javascript: scaffoldTypeScript,
+  javascript: scaffoldJavaScript,
   python: scaffoldPython,
 };
 
@@ -455,6 +702,9 @@ export const BUILT_IN_SCAFFOLDERS: Readonly<Record<string, LanguageScaffoldFn>> 
 function normalizeTargetPath(targetPath: string): string {
   const cleaned = targetPath.replace(/\\/g, '/').trim();
   const normalized = posix.normalize(cleaned).replace(/\/+$/, '');
+  if (posix.isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) {
+    throw new Error(`Scaffold target path outside the target worktree: ${targetPath}`);
+  }
   return normalized === '' ? '.' : normalized;
 }
 

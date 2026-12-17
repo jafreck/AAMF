@@ -23,7 +23,9 @@ import {
   type ScaffoldResult,
 } from '../../src/languages/index.js';
 import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
+import type { SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
 import { Logger } from '../../src/logging/logger.js';
+import { spawnWithTimeout } from '../../src/util/process.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'languages-tests', 'language-packs');
 
@@ -241,6 +243,138 @@ describe('Declarative Language Pack Registry', () => {
       logger,
     );
     expect(await readFile(join(genDir, 'packages/cli/README.md'), 'utf-8')).toContain('- core');
+  });
+
+  it('runs a configured scaffold command under confinement and keeps it idempotent', async () => {
+    const outputPath = join(tempDir, 'custom target');
+    const cache = join(tempDir, 'cache');
+    await mkdir(outputPath);
+    await mkdir(cache);
+    const calls: SandboxExecRequest[] = [];
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(request) {
+        calls.push(request);
+        const res = await spawnWithTimeout('/bin/sh', ['-c', request.command], {
+          cwd: request.cwd,
+          env: { ...process.env, ...request.env },
+          timeout: request.timeoutMs,
+          signal: request.signal,
+        });
+        return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, durationMs: res.duration, timedOut: res.killed && !res.cancelled, cancelled: res.cancelled };
+      },
+    };
+    const command = `printf '%s' "$AAMF_PROJECT_NAME" > generated.txt && cat "{compilationUnitsFile}" > units.json`;
+    const pack = resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: command } });
+    const opts = {
+      outputPath, targetLanguage: 'rust', projectName: 'name with spaces', compilationUnits: [{ id: 'core', name: 'Core', targetPath: '.', sourceFiles: [], dependsOn: [] }],
+      compilationUnitsFile: join(outputPath, 'input units.json'), resolvedPath: '/custom/bin:/bin', sandbox, writableRoots: [cache], commandTimeoutMs: 5000,
+    };
+    const first = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+    await pack.scaffold!(opts, first, logger);
+    expect(first.filesCreated).toBe(2);
+    expect(await readFile(join(outputPath, 'generated.txt'), 'utf-8')).toBe('name with spaces');
+    expect(JSON.parse(await readFile(join(outputPath, 'units.json'), 'utf-8'))).toEqual(opts.compilationUnits);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ shell: true, cwd: outputPath, profile: 'offline-verify', writableRoots: [outputPath, cache], timeoutMs: 5000, env: { PATH: '/custom/bin:/bin', AAMF_COMPILATION_UNITS_FILE: opts.compilationUnitsFile } });
+    await expect(readFile(join(outputPath, 'Cargo.toml'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await writeFile(join(outputPath, 'generated.txt'), 'preserved');
+    const second = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+    await pack.scaffold!(opts, second, logger);
+    expect(second).toEqual({ filesCreated: 0, dirsCreated: 0, filesSkipped: 1 });
+    expect(await readFile(join(outputPath, 'generated.txt'), 'utf-8')).toBe('preserved');
+    expect(calls).toHaveLength(1);
+
+    const generic = resolveTargetLanguagePack('custom', { custom: { scaffoldCommand: 'printf generic > generic.txt' } });
+    await generic.scaffold!({ ...opts, targetLanguage: 'custom', compilationUnitsFile: undefined }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(await readFile(join(outputPath, 'generic.txt'), 'utf-8')).toBe('generic');
+
+    const positional = resolveTargetLanguagePack('positional', { positional: { scaffoldCommand: 'cat > positional.json' } });
+    await positional.scaffold!({ ...opts, targetLanguage: 'positional' }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(JSON.parse(await readFile(join(outputPath, 'positional.json'), 'utf-8'))).toEqual(opts.compilationUnits);
+  });
+
+  it('fails closed for missing confinement, unsafe unit paths, and failed custom commands without fallback', async () => {
+    const opts = { outputPath: tempDir, targetLanguage: 'rust', projectName: 'demo', compilationUnits: [{ id: 'core', name: 'Core', targetPath: '.', sourceFiles: [], dependsOn: [] }] };
+    const result = () => ({ filesCreated: 0, dirsCreated: 0, filesSkipped: 0 });
+    const failing = resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: 'exit 7' } });
+    await expect(failing.scaffold!(opts, result(), logger)).rejects.toThrow(/requires a host sandbox/);
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      exec: async () => ({ exitCode: 7, stdout: '', stderr: 'hook failure', timedOut: false, durationMs: 1 }),
+    };
+    await expect(failing.scaffold!({ ...opts, sandbox }, result(), logger)).rejects.toThrow(/exited 7: hook failure/);
+    await expect(readFile(join(tempDir, 'Cargo.toml'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(failing.scaffold!({ ...opts, sandbox, compilationUnitsFile: join(tempDir, '..', 'outside.json') }, result(), logger)).rejects.toThrow(/outside the target worktree/);
+    await expect(resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: 'echo "unterminated' } }).scaffold!({ ...opts, sandbox }, result(), logger)).rejects.toThrow(/unterminated quote/);
+    await expect(resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: '  ' } }).scaffold!({ ...opts, sandbox }, result(), logger)).rejects.toThrow(/must not be blank/);
+    await expect(resolveTargetLanguagePack('rust').scaffold!({ ...opts, compilationUnits: [{ ...opts.compilationUnits[0]!, targetPath: '../outside' }] }, result(), logger)).rejects.toThrow(/outside the target worktree/);
+    await expect(resolveTargetLanguagePack('custom').scaffold!({ ...opts, targetLanguage: 'custom' }, result(), logger)).resolves.toBeUndefined();
+    expect(await readFile(join(tempDir, 'README.md'), 'utf-8')).toContain('Core');
+  });
+
+  it('scaffolds JavaScript separately from TypeScript with ESM entrypoints and no TypeScript manifests', async () => {
+    const jsDir = join(tempDir, 'js');
+    const tsDir = join(tempDir, 'ts');
+    await mkdir(jsDir);
+    await mkdir(tsDir);
+    const units = [
+      { id: 'root', name: 'Root', targetPath: '.', sourceFiles: [], dependsOn: [] },
+      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: [], dependsOn: [] },
+      { id: 'cli', name: 'CLI', targetPath: 'packages/cli', sourceFiles: [], dependsOn: ['core'] },
+    ];
+    for (const [language, path] of [['javascript', jsDir], ['typescript', tsDir]]) {
+      const opts = { outputPath: path!, targetLanguage: language!, projectName: 'demo', compilationUnits: units };
+      const pack = resolveTargetLanguagePack(language!);
+      const result = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+      await pack.scaffold!(opts, result, logger);
+      const next = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
+      await pack.scaffold!(opts, next, logger);
+      expect(next.filesCreated).toBe(0);
+      expect(next.filesSkipped).toBeGreaterThan(0);
+    }
+    const root = JSON.parse(await readFile(join(jsDir, 'package.json'), 'utf-8'));
+    expect(root).toMatchObject({ type: 'module', main: 'src/index.js', exports: './src/index.js', workspaces: ['packages/core', 'packages/cli'] });
+    expect(root.scripts.build).toContain('node --check');
+    expect(JSON.parse(await readFile(join(jsDir, 'packages/cli/package.json'), 'utf-8'))).toMatchObject({ main: 'src/index.js', dependencies: { '@demo/core': 'workspace:*' } });
+    expect(await readFile(join(jsDir, 'packages/core/src/index.js'), 'utf-8')).toBe('');
+    await expect(readFile(join(jsDir, 'tsconfig.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(join(jsDir, 'packages/core/tsconfig.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await readFile(join(tsDir, 'tsconfig.json'), 'utf-8')).compilerOptions.strict).toBe(true);
+
+    const single = join(tempDir, 'js-single');
+    await mkdir(single);
+    await resolveTargetLanguagePack('js').scaffold!({ outputPath: single, targetLanguage: 'js', projectName: 'single', compilationUnits: [units[0]!] }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(JSON.parse(await readFile(join(single, 'package.json'), 'utf-8'))).toMatchObject({ name: 'single', scripts: { build: 'node --check src/index.js' } });
+    expect(await readFile(join(single, 'src/index.js'), 'utf-8')).toBe('');
+  });
+
+  it('shares Rust lexical and top-level scans without letting raw strings, chars, or nested comments suppress modules', async () => {
+    await mkdir(join(tempDir, 'src'));
+    await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
+    const root = join(tempDir, 'src', 'lib.rs');
+    await writeFile(root, [
+      'const R: &str = r##"mod raw; pub mod raw; mod false_alias;"##;',
+      'const B: &[u8] = br#"mod bytes;"#;',
+      'const C: &str = cr##"mod cstr;"##;',
+      'const Q: char = \'"\'; const C: char = \'}\'; const U: char = \'\\u{1F600}\';',
+      '/* outer /* inner */ mod commented; */',
+      'fn nested() { mod nested; use thing as false_alias; }',
+      'pub mod real;',
+      'pub use existing::{Thing as aliased};',
+    ].join('\n'));
+    for (const name of ['raw', 'bytes', 'cstr', 'commented', 'nested', 'false_alias', 'real', 'aliased']) {
+      await writeFile(join(tempDir, 'src', `${name}.rs`), '');
+    }
+    const opts = { onlyFiles: ['raw', 'bytes', 'cstr', 'commented', 'nested', 'false_alias', 'real', 'aliased'].map(name => join(tempDir, 'src', `${name}.rs`)) };
+    const first = await syncTargetModuleTree('rust', tempDir, logger, opts);
+    expect(first.declarationsAdded).toBe(6);
+    const content = await readFile(root, 'utf-8');
+    for (const name of ['raw', 'bytes', 'cstr', 'commented', 'nested', 'false_alias']) expect(content).toContain(`pub mod ${name};`);
+    expect(content.match(/pub mod real;/g)).toHaveLength(1);
+    expect(content).not.toContain('pub mod aliased;');
+    expect((await syncTargetModuleTree('rust', tempDir, logger, opts)).declarationsAdded).toBe(0);
   });
 
   it('dispatches syncTargetModuleTree through the Language Pack hook', async () => {
