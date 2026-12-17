@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
 import {
   COMMON_GITIGNORE,
   getBuildOutputMarkers,
@@ -27,6 +29,7 @@ import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
 import { Logger } from '../../src/logging/logger.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'languages-tests', 'language-packs');
+const execFileAsync = promisify(execFile);
 
 describe('Declarative Language Pack Registry', () => {
   let tempDir: string;
@@ -47,17 +50,39 @@ describe('Declarative Language Pack Registry', () => {
     const scaffold = resolveTargetLanguagePack('js').scaffold!;
     const options = { outputPath: tempDir, targetLanguage: 'js', projectName: 'demo', compilationUnits };
     await scaffold(options, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
-    expect(JSON.parse(await readFile(join(tempDir, 'package.json'), 'utf8'))).toMatchObject({
+    const rootPackagePath = join(tempDir, 'package.json');
+    const rootPackage = JSON.parse(await readFile(rootPackagePath, 'utf8'));
+    expect(rootPackage).toMatchObject({
       type: 'module', exports: './src/index.js', workspaces: ['packages/core', 'packages/cli'],
-      scripts: { build: 'node --check src/index.js && npm run build --workspaces --if-present', test: 'node --test' },
+      scripts: {
+        build: 'node --check src/index.js && npm run build --workspaces --if-present',
+        lint: 'node --check src/index.js && npm run lint --workspaces --if-present',
+        test: 'node --test',
+      },
     });
-    expect(JSON.parse(await readFile(join(tempDir, 'packages/cli/package.json'), 'utf8'))).toMatchObject({
-      exports: './src/index.js', dependencies: { '@demo/core': '*' },
+    const unitPackagePath = join(tempDir, 'packages/cli/package.json');
+    const unitPackage = JSON.parse(await readFile(unitPackagePath, 'utf8'));
+    expect(unitPackage).toMatchObject({
+      exports: './src/index.js',
+      scripts: { lint: 'node --check src/index.js' },
+      dependencies: { '@demo/core': '*' },
     });
+
+    await expect(execFileAsync('npm', ['run', 'lint'], { cwd: tempDir })).resolves.toBeTruthy();
+    await expect(
+      execFileAsync('npm', ['run', 'lint', '--workspace=packages/cli'], { cwd: tempDir }),
+    ).resolves.toBeTruthy();
+
     const entry = join(tempDir, 'packages/core/src/index.js');
     await writeFile(entry, 'export const core = 1;\n');
+    rootPackage.customData = { preserved: true };
+    unitPackage.customData = { preserved: true };
+    await writeFile(rootPackagePath, `${JSON.stringify(rootPackage, null, 2)}\n`);
+    await writeFile(unitPackagePath, `${JSON.stringify(unitPackage, null, 2)}\n`);
     await scaffold(options, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
     expect(await readFile(entry, 'utf8')).toBe('export const core = 1;\n');
+    expect(JSON.parse(await readFile(rootPackagePath, 'utf8')).customData).toEqual({ preserved: true });
+    expect(JSON.parse(await readFile(unitPackagePath, 'utf8')).customData).toEqual({ preserved: true });
     await expect(stat(join(tempDir, 'tsconfig.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 

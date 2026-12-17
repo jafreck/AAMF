@@ -393,6 +393,8 @@ async function scaffoldJavaScript(
   const checkEntry = 'node --check src/index.js';
   const workspaceBuild = 'npm run build --workspaces --if-present';
   const build = [rootUnit ? checkEntry : '', workspaces.length ? workspaceBuild : ''].filter(Boolean).join(' && ');
+  const workspaceLint = 'npm run lint --workspaces --if-present';
+  const lint = [rootUnit ? checkEntry : '', workspaces.length ? workspaceLint : ''].filter(Boolean).join(' && ');
   const writePackage = async (dir: string, pkg: object): Promise<void> => {
     await writeFileSafe(join(dir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, result);
   };
@@ -407,7 +409,7 @@ async function scaffoldJavaScript(
     private: true,
     ...(rootUnit ? entrypoint : {}),
     ...(workspaces.length ? { workspaces } : {}),
-    scripts: { build, test: 'node --test' },
+    scripts: { build, lint, test: 'node --test' },
   });
   if (rootUnit) await writeEntry(outputPath);
 
@@ -423,7 +425,7 @@ async function scaffoldJavaScript(
       name: names.get(unit.id) ?? resolveNpmPackageName(unit, projectName),
       ...defaults,
       ...entrypoint,
-      scripts: { build: checkEntry, test: 'node --test' },
+      scripts: { build: checkEntry, lint: checkEntry, test: 'node --test' },
       dependencies,
     });
     logger.debug(`Scaffolded JavaScript package: ${path} (${unit.name})`);
