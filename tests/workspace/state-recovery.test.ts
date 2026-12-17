@@ -130,6 +130,10 @@ describe('durable state recovery', () => {
         pinnedDependencyVersions: { dep: h.init.commitOid },
         getCurrentUpstreamTips: async (): Promise<Record<string, string>> => { const tip = await h.repo.getUnitTip('dep'); return tip ? { dep: tip } : {}; },
       })).rejects.toThrow(/missing \[dep\]/);
+      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'],
+        pinnedDependencyVersions: { dep: h.init.commitOid }, getCurrentUpstreamTips: async () => ({ dep: h.init.commitOid }),
+      })).rejects.toThrow(/Dependency ref disappeared: dep/);
     } finally { h.ledger.close(); }
   });
 
