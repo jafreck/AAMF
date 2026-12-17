@@ -950,7 +950,7 @@ export class RunLedger {
     return this.withImmediateTx(undefined, () => {
       const existing = this.getRecovery();
       if (existing && existing.state !== 'done') {
-        if (existing.id !== input.id) throw new Error(`Another recovery is already pending: ${existing.id}`);
+        if (existing.kind !== input.kind || existing.target !== input.target) throw new Error(`Another recovery is already pending: ${existing.id}`);
         return existing;
       }
       if (existing?.id === input.id && existing.state === 'done') return existing;

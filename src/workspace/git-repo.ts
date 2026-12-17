@@ -912,13 +912,20 @@ export class GitWorkspaceRepo {
   private async repairPublicationRefs(ledger: RunLedger): Promise<void> {
     const commands: string[] = [];
     for (const unit of ledger.listUnits()) {
-      const unitCommit = unit.unitCommit ?? unit.cert?.commitOid;
-      if (unitCommit && !(await this.getRef(this.unitRef(unit.unitId)))) commands.push(`update ${this.unitRef(unit.unitId)} ${unitCommit}`);
+      const unitCommit = unit.unitCommit ?? unit.cert?.commitOid ?? unit.certCommit;
+      const unitRef = this.unitRef(unit.unitId);
+      const currentUnit = await this.getRef(unitRef);
+      if (unitCommit && currentUnit !== unitCommit) commands.push(`update ${unitRef} ${unitCommit}`);
+      else if (!unitCommit && currentUnit) commands.push(`delete ${unitRef}`);
+      const certCommit = unit.cert?.commitOid ?? unit.certCommit;
+      const certRef = this.unitCertRef(unit.unitId);
+      const currentCert = await this.getRef(certRef);
+      if (certCommit && currentCert !== certCommit) commands.push(`update ${certRef} ${certCommit}`);
+      else if (!certCommit && currentCert) commands.push(`delete ${certRef}`);
       if (unit.cert) {
-        if (!(await this.getRef(this.unitCertRef(unit.unitId)))) commands.push(`update ${this.unitCertRef(unit.unitId)} ${unit.cert.commitOid}`);
         commands.push(...(await this.versionRefCommands(unit.unitId, unit.cert.unitVersion, unit.cert.commitOid)));
-      } else if (unit.unitCommit && unit.unitVersion > 0) {
-        commands.push(...(await this.versionRefCommands(unit.unitId, unit.unitVersion, unit.unitCommit)));
+      } else if (unitCommit && unit.unitVersion > 0) {
+        commands.push(...(await this.versionRefCommands(unit.unitId, unit.unitVersion, unitCommit)));
       }
     }
     for (const sp of ledger.listSafePoints()) {
@@ -1334,7 +1341,7 @@ export class GitWorkspaceRepo {
         const promoted = await this.promote(ledger, {
           opId: `${recovery.id}:task:${task.taskId}`, generation: recovery.generation!, planHash: meta.planHash,
           kind: 'task', taskId: task.taskId, unitId: task.unitId, expectedParentCommit: current,
-          resultTreeOid: recovery.treeOid, prerequisiteReceipts: [recovery.commitOid!],
+          candidateTreeOid: recovery.treeOid, resultTreeOid: recovery.treeOid, prerequisiteReceipts: [recovery.commitOid!],
           subject: `aamf: preserve reusable task ${task.taskId}`,
           onProject: ({ commitOid }) => ledger.upsertTask(recovery.generation!, {
             ...task, status: 'integrated', integratedCommit: commitOid, authoredTree: recovery.treeOid,

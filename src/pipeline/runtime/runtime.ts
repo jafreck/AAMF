@@ -572,6 +572,10 @@ export class AamfRuntime {
       const invalidatedUnits = invalidation.units;
       const receiptTouchesInvalidated = invalidation.touches;
       const firstBadIdx = invalidation.firstBadIndex;
+      const recovery = resources.ledger.getRecovery();
+      const durableInvalidatedUnits = recovery?.kind === 'retry' && recovery.target === targetId
+        && recovery.generation === resources.ctx.getGeneration() ? new Set(recovery.invalidatedUnits ?? []) : new Set<string>();
+      if (durableInvalidatedUnits.size > 0) this.cleanupRetryObligations(resources.ctx, durableInvalidatedUnits);
 
       const safePoints = resources.ledger.listSafePoints();
       const nearestSafePoint = policy.retry.nearestSafePoint(safePoints);
@@ -580,7 +584,7 @@ export class AamfRuntime {
         // Target was never integrated; clear any unpublished WIP refs & reopen
         // placeholder obligations for invalidated units so retry + guidance always execute.
         const currentGen = resources.ctx.getGeneration();
-        for (const uid of invalidatedUnits) {
+        for (const uid of new Set([...invalidatedUnits, ...durableInvalidatedUnits])) {
           await resources.gitRepo.clearUnitWip(uid, currentGen).catch(() => undefined);
           for (const ob of resources.ctx.obligationLedger.list({ kind: 'skeleton-placeholder', unitId: uid })) {
             if (ob.status !== 'open') {
@@ -718,6 +722,7 @@ export class AamfRuntime {
           taskId: preservedId,
           unitId: tSpec.unitId,
           expectedParentCommit: currentParent,
+          candidateTreeOid: reconstructedTree,
           resultTreeOid: reconstructedTree,
           prerequisiteReceipts: [rewindPromoted.commitOid],
           subject: `aamf: preserve reusable task ${preservedId}`,
@@ -729,6 +734,7 @@ export class AamfRuntime {
               dependsOn: tSpec.dependsOn,
               status: 'integrated',
               integratedCommit: commitOid,
+              authoredTree: reconstructedTree,
             });
           },
         });
