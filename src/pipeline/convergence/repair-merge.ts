@@ -83,6 +83,7 @@ export class RepairPromotionCoordinator {
       expectedParentCommit: input.baseCommit,
       resultTreeOid: input.resultTree,
       authoredDelta: authoredDeltaFromDiffs(diffs),
+      ...(input.recordGates && input.verification ? { gateEvidence: [...input.verification.results] } : {}),
       subject: input.subject,
     });
     if (input.recordGates && input.verification && input.stage && input.scopeLabel) {
@@ -342,6 +343,21 @@ export async function mergeCandidateWithResolution(
   const candidateAuthoredPaths = (await ctx.gitRepo.diffTrees(baseTree, candidateTree)).map(
     (d) => d.path,
   );
+  const earlierDiffs = mergedTree === baseTree ? [] : await ctx.gitRepo.diffTrees(baseTree, mergedTree);
+  const candidatePaths = new Set(candidateAuthoredPaths);
+  const earlierPaths = new Set(earlierDiffs.map((d) => d.path));
+  const assertPreservedEdits = async (resultTree: string): Promise<string | undefined> => {
+    if (earlierPaths.size === 0) return undefined;
+    const remaining = new Set((await ctx.gitRepo.diffTrees(baseTree, resultTree)).map((d) => d.path));
+    const reverted = [...earlierPaths].filter((path) => !remaining.has(path));
+    if (reverted.length > 0) return `Merge-resolution reverted earlier edits: ${reverted.join(', ')}`;
+    const conflicts = conflictedPaths.filter((path) => earlierPaths.has(path) && candidatePaths.has(path));
+    if (conflicts.length === 0) return undefined;
+    const earlierUnchanged = new Set((await ctx.gitRepo.diffTrees(mergedTree, resultTree)).map((d) => d.path));
+    const candidateUnchanged = new Set((await ctx.gitRepo.diffTrees(candidateTree, resultTree)).map((d) => d.path));
+    const chosen = conflicts.filter((path) => !earlierUnchanged.has(path) || !candidateUnchanged.has(path));
+    return chosen.length > 0 ? `Merge-resolution chose only one side of conflicted edits: ${chosen.join(', ')}` : undefined;
+  };
   const sourceContextSection = buildRemediationSourceContext(ctx, kind, {
     targetUnitIds,
     findings: assignedFindings,
@@ -516,9 +532,17 @@ export async function mergeCandidateWithResolution(
       if (snap.treeOid === mergedTree) {
         lastError = 'Merge-resolution agent produced zero promotable edits relative to mergedTree';
         ctx.logger.warn(
-          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) made zero edits; aborting reconciliation without corrupting integration`,
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) made zero edits; keeping earlier edits`,
         );
-        break;
+        continue;
+      }
+
+      const preservationError = await assertPreservedEdits(snap.treeOid);
+      if (preservationError) {
+        lastError = preservationError;
+        ctx.logger.warn(`Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) rejected: ${preservationError}`);
+        await ctx.gitRepo.materializeTreeToDir(proposedTree ?? mergedTree, checkLease!.path);
+        continue;
       }
 
       if (validateResolvedPaths) {

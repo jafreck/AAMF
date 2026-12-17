@@ -23,6 +23,7 @@ import {
   createStage5CrossUnitAuditState,
   hydrateStage5AuditState,
   partitionFindingsDeterministically,
+  recoverRemediationBatchFence,
   serializeStage5AuditState,
   stage5ScopeFlowId,
 } from '../../../src/pipeline/index.js';
@@ -32,6 +33,7 @@ import {
   parseMigrationSpec,
   type CompilationUnitSpec,
   type GateFinding,
+  type RemediationBatch,
 } from '../../../src/spec/index.js';
 import { detectProductionDiffHardRisk, isTestFilePath } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
@@ -215,6 +217,45 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
 });
 
 describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resolution runtime behavior', () => {
+  it('rejects mismatched commit/tree fences and non-batch receipts without trusting the tip alone', async () => {
+    const label = 'batch-fence-validation';
+    const ws = await harness.setupWorkspace({ label });
+    await ws.makeRuntime().run({ until: 'oracle' });
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const baseCommit = await repo.getTipCommit();
+    const baseTree = await repo.getCommitTree(baseCommit);
+    const planHash = ledger.getRunMeta()!.planHash;
+    const ctx = { gitRepo: repo, getGeneration: () => 0, getRunPlanHash: () => planHash, logger: { info: () => undefined } };
+    const batch: RemediationBatch = {
+      batchId: 'stage5-batch-verified-r1', sourceRound: 1, preBatchCommit: baseCommit, preBatchTree: baseTree,
+      lastPromotedCommit: baseCommit, lastPromotedTree: baseTree, findings: [],
+      packages: [{
+        id: 'wp-1', title: 'Fix', findingIds: ['finding'], targetUnits: [], affectedPaths: [], designBrief: 'Fix',
+        antiPatterns: [], verificationHint: '', status: 'pending',
+      }],
+    };
+    expect(await recoverRemediationBatchFence(ctx, batch, baseCommit, baseTree)).toMatchObject({ recoveredPackageIds: [] });
+    expect(await recoverRemediationBatchFence(ctx, batch, baseCommit, 'wrong-tree')).toBeUndefined();
+    expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedTree: 'wrong-tree' }, baseCommit, baseTree)).toBeUndefined();
+    expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedCommit: 'missing-commit' }, baseCommit, baseTree)).toBeUndefined();
+    const promoted = await repo.promote(ledger, {
+      generation: 0, planHash, kind: 'repair', opId: 'remediation:stage5-batch-verified-r1:package:wp-1',
+      expectedParentCommit: baseCommit, resultTreeOid: baseTree, subject: 'repair',
+    });
+    expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedTree: 'wrong-tree' }, promoted.commitOid, baseTree)).toBeUndefined();
+    expect(await recoverRemediationBatchFence({ ...ctx, getRunPlanHash: () => 'different-plan' }, batch, promoted.commitOid, baseTree)).toBeUndefined();
+    expect(await recoverRemediationBatchFence(ctx, batch, promoted.commitOid, 'wrong-tree')).toBeUndefined();
+    expect(await recoverRemediationBatchFence(ctx, batch, promoted.commitOid, baseTree)).toMatchObject({
+      recoveredPackageIds: ['wp-1'], batch: { packages: [{ status: 'promoted' }] },
+    });
+    const unrelated = await repo.promote(ledger, {
+      generation: 0, planHash, kind: 'stage', opId: 'unrelated', expectedParentCommit: promoted.commitOid, resultTreeOid: baseTree,
+    });
+    expect(await recoverRemediationBatchFence(ctx, batch, unrelated.commitOid, baseTree)).toBeUndefined();
+    ledger.close();
+  });
+
   it.each([1, 2])('recovers a Git promotion before batch checkpoint persistence without duplicate promotion (concurrency %i)', async (concurrency) => {
     const label = `promotion-checkpoint-crash-${concurrency}`;
     const ws = await harness.setupWorkspace({ label, concurrency, maxConvergenceRounds: 4 });
@@ -274,6 +315,8 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     const before = ledger.getCommittedReceipts().filter((r) => r.receipt.opId.startsWith('remediation:stage5-batch-verified-r'));
     expect(before).toHaveLength(1);
     expect(before[0]!.receipt.expectedParentCommit).toBe(oldFence);
+    expect(before[0]!.receipt.gateEvidence.filter((gate) => gate.evidence?.['gateKind'] === 'oracle')).toHaveLength(1);
+    expect(ledger.listGateResults({ generation: 0, scopeKind: 'stage', scopeId: 'verified', treeOid: before[0]!.receipt.resultTreeOid })).toHaveLength(0);
     ledger.close();
 
     const resumed = await ws.makeRuntime({ auditor: audit, resolver }).resume({ until: 'verified' });
@@ -285,7 +328,78 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(receipts).toHaveLength(concurrency === 1 ? 2 : 1);
     expect(receipts[0]!.receipt.opId).toContain(concurrency === 1 ? ':package:wp-1' : ':wave:wp-1,wp-2');
     if (concurrency === 1) expect(receipts[1]!.receipt.opId).toContain(':package:wp-2');
+    for (const { receipt } of receipts) {
+      const oracle = receipt.gateEvidence.find((gate) => gate.evidence?.['gateKind'] === 'oracle')!;
+      expect(oracle.passed).toBe(true);
+      expect(afterLedger.listGateResults({ generation: 0, scopeKind: 'stage', scopeId: 'verified', treeOid: receipt.resultTreeOid })
+        .filter((gate) => gate.gateName === oracle.gateName && gate.evidence?.['verificationRunId'] === oracle.evidence?.['verificationRunId'])).toHaveLength(1);
+    }
     afterLedger.close();
+  });
+
+  it.each([1, 2])('recovers a Stage 4 package receipt without rerunning a promoted resolver (width %i)', async (width) => {
+    const label = `stage4-promotion-crash-${width}`;
+    const ws = await harness.setupWorkspace({
+      label, units: SIMPLE_TWO_UNITS, stage4ParallelWidth: width, concurrency: width, maxConvergenceRounds: 4,
+    });
+    const calls = { u1: 0, u2: 0 };
+    const resolver = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      const unit = req.prompt.includes('crates/u1/src/impl_u1.rs') ? 'u1' : 'u2';
+      if (unit === 'u2') expect(req.prompt).toContain('crates/u2/src/impl_u2.rs');
+      calls[unit] += 1;
+      await writeTargetFile(req.cwd, `crates/${unit}/src/impl_${unit}.rs`, `pub fn run_${unit}() -> i32 { /* ${unit.toUpperCase()}_OK */ 1 }\n`);
+      return makeResolverOk(`Fixed ${unit}`);
+    };
+    const oracle = async (req: Parameters<NonNullable<Parameters<typeof ws.makeRuntime>[1]>>[0]) => {
+      if (req.command !== 'verify-oracle') return undefined;
+      const failures: string[] = [];
+      for (const unit of ['u1', 'u2']) {
+        const file = await readFile(join(req.cwd, `crates/${unit}/src/impl_${unit}.rs`), 'utf8').catch(() => '');
+        if (!file.includes(`${unit.toUpperCase()}_OK`)) failures.push(`test crates/${unit}/src/impl_${unit}.rs ... FAILED: ${unit} mismatch`);
+      }
+      return failures.length > 0
+        ? { exitCode: 1, stdout: `${failures.join('\n')}\n`, stderr: '', durationMs: 2, timedOut: false }
+        : undefined;
+    };
+    const createGitRepo = harness.fakeWs.runtimeOptions.createGitRepo;
+    let crashed = false;
+    const spy = vi.spyOn(harness.fakeWs.runtimeOptions, 'createGitRepo').mockImplementation((options) => {
+      const repo = createGitRepo(options);
+      const promote = repo.promote.bind(repo);
+      repo.promote = async (ledger, request) => {
+        const result = await promote(ledger, request);
+        if (!crashed && request.opId?.startsWith('remediation:stage4-batch-oracle-r')) {
+          crashed = true;
+          throw new Error('simulated Stage 4 crash after Git promotion');
+        }
+        return result;
+      };
+      return repo;
+    });
+    try {
+      await expect(ws.makeRuntime({ resolver }, oracle).run({ until: 'oracle' })).rejects.toThrow('simulated Stage 4 crash');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(crashed).toBe(true);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const before = ledger.getCommittedReceipts().filter((row) => row.receipt.opId.startsWith('remediation:stage4-batch-oracle-r'));
+    expect(before).toHaveLength(1);
+    const snapshot = ledger.getFlowSnapshot(STAGE4_FLOW_ID);
+    const checkpoint = Stage4FlowStateSchema.parse((snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE4_STATE_METADATA_KEY]);
+    expect(checkpoint.activeBatch?.packages.map((pkg) => pkg.status), `checkpoint: ${JSON.stringify(checkpoint.activeBatch)}`).toEqual(['pending', 'pending']);
+    ledger.close();
+
+    const resumed = await ws.makeRuntime({ resolver }, oracle).resume({ until: 'oracle' });
+    expect(resumed.stage4?.operatorOraclePassed).toBe(true);
+    expect(calls).toEqual({ u1: 1, u2: width === 1 ? 1 : 2 });
+    const after = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    const receipts = after.getCommittedReceipts().filter((row) => row.receipt.opId.startsWith('remediation:stage4-batch-oracle-r'));
+    expect(receipts.map(({ receipt }) => receipt.opId)).toEqual([
+      'remediation:stage4-batch-oracle-r1:package:wp-1',
+      'remediation:stage4-batch-oracle-r1:package:wp-2',
+    ]);
+    after.close();
   });
 
   it('blocks a prohibited serial manifest repair before build while preserving targeted lockfile updates', async () => {
@@ -549,6 +663,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
             const curShared = await readFile(join(req.cwd, 'shared_registry.txt'), 'utf-8');
             expect(curShared).toContain('U1_ENTRY');
             expect(curShared).not.toContain('<<<<<<<');
+            if (conflictMergeResolveCalls === 1) {
+              await writeTargetFile(req.cwd, 'shared_registry.txt', 'U2_ENTRY\n');
+              return makeResolverOk('Dropped earlier registration');
+            }
             // Reconcile BOTH workers' edits!
             await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_DONE */ 2 }\n');
             await writeTargetFile(req.cwd, 'shared_registry.txt', 'U1_ENTRY\nU2_ENTRY\n');
@@ -571,7 +689,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       .run();
 
     expect(conflictRes.stage5?.assuranceLevel).toBe('differentially-verified');
-    expect(conflictMergeResolveCalls).toBe(1);
+    expect(conflictMergeResolveCalls).toBe(2);
     const conflictLedger = new RunLedger(join(wsConflict.stateDir, 'run.db'), { readOnly: true });
     expect(
       conflictLedger.listSpans({ stage: 5 }).some((s) => s.kind === 'stage5-merge-resolve' && s.status === 'ok'),

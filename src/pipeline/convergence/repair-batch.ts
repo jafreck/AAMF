@@ -1,10 +1,10 @@
 import { runWithSpan, type PipelineContext } from '../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map, step } from '@cadre-dev/framework/flow';
-import type { GateFinding, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
+import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
-import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
-import { resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
+import { ReceiptValidationError, type TreeDiffEntry, type WorktreeLease } from '../../workspace/index.js';
+import { recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../types.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
@@ -30,6 +30,15 @@ export async function resumeRemediationBatch(
     );
     return undefined;
   }
+  if (stage === 5 && recovered.gateEvidence.length > 0) {
+    const existing = ctx.ledger.listGateResults({ generation: ctx.getGeneration(), scopeKind: 'stage', scopeId: scopeLabel });
+    const missing = recovered.gateEvidence.filter((result) => !existing.some((row) => {
+      const runId = result.evidence?.['verificationRunId'];
+      return row.gateName === result.gateName && row.treeOid === result.treeOid && row.passed === result.passed
+        && (runId === undefined || row.evidence?.['verificationRunId'] === runId);
+    }));
+    if (missing.length > 0) recordStageGates(ctx, stage, ctx.getGeneration(), scopeLabel, missing);
+  }
   const pending = recovered.batch.packages.filter((pkg) => pkg.status === 'pending').length;
   ctx.logger.info(
     `Stage ${stage} (${scopeLabel}): resuming active ${kind} remediation batch ${batch.batchId} (${pending} pending item(s) on tree ${treeOid.slice(0, 12)})`,
@@ -42,25 +51,36 @@ export function remediationPackageOpId(batchId: string, packageId: string): stri
 }
 
 function remediationWaveOpId(batchId: string, packageIds: readonly string[]): string {
-  return `remediation:${batchId}:wave:${packageIds.join(',')}`;
+  return `remediation:${batchId}:wave:${[...packageIds].sort().join(',')}`;
 }
 
 /** Git is authoritative: recognize only this batch's own promotions beyond its checkpoint fence. */
 export async function recoverRemediationBatchFence(
-  ctx: PipelineContext,
+  ctx: Pick<PipelineContext, 'gitRepo' | 'getGeneration' | 'getRunPlanHash'>
+    & { readonly logger: Pick<PipelineContext['logger'], 'info'> },
   batch: RemediationBatch,
   commitOid: string,
   treeOid: string,
-): Promise<{ batch: RemediationBatch; recoveredPackageIds: string[] } | undefined> {
-  if (batch.lastPromotedCommit === commitOid && batch.lastPromotedTree === treeOid) return { batch, recoveredPackageIds: [] };
-  if (batch.lastPromotedCommit === commitOid || !await ctx.gitRepo.isAncestor(batch.lastPromotedCommit, commitOid)) return undefined;
-  const receipts = await ctx.gitRepo.listReceiptsSince(batch.lastPromotedCommit, commitOid);
+): Promise<{ batch: RemediationBatch; recoveredPackageIds: string[]; gateEvidence: GateResult[] } | undefined> {
+  if (batch.lastPromotedCommit === commitOid && batch.lastPromotedTree !== treeOid) return undefined;
+  if (batch.lastPromotedCommit !== commitOid && !await ctx.gitRepo.isAncestor(batch.lastPromotedCommit, commitOid)) return undefined;
+  if (await ctx.gitRepo.getCommitTree(batch.lastPromotedCommit) !== batch.lastPromotedTree) return undefined;
+  if (batch.lastPromotedCommit === commitOid) return { batch, recoveredPackageIds: [], gateEvidence: [] };
+  let receipts: Awaited<ReturnType<PipelineContext['gitRepo']['listReceiptsSince']>>;
+  try {
+    receipts = await ctx.gitRepo.listReceiptsSince(batch.lastPromotedCommit, commitOid);
+  } catch (err) {
+    if (err instanceof ReceiptValidationError) return undefined;
+    throw err;
+  }
   if (receipts.length === 0) return undefined;
   const packages = [...batch.packages];
   let parent = batch.lastPromotedCommit;
   const recoveredPackageIds: string[] = [];
+  const gateEvidence: GateResult[] = [];
   for (const { commitOid: landedCommit, receipt } of receipts) {
     if (receipt.kind !== 'repair' || receipt.generation !== ctx.getGeneration()
+      || receipt.planHash !== ctx.getRunPlanHash()
       || receipt.expectedParentCommit !== parent
       || await ctx.gitRepo.getCommitTree(landedCommit) !== receipt.resultTreeOid) return undefined;
     const pending = packages.filter((p) => p.status === 'pending');
@@ -75,11 +95,12 @@ export async function recoverRemediationBatchFence(
       packages[packages.indexOf(pkg)] = { ...pkg, status: 'promoted', commitOid: landedCommit, modifiedFiles };
       recoveredPackageIds.push(pkg.id);
     }
+    gateEvidence.push(...receipt.gateEvidence);
     parent = landedCommit;
   }
   if (parent !== commitOid || await ctx.gitRepo.getCommitTree(commitOid) !== treeOid) return undefined;
   ctx.logger.info(`Recovered ${recoveredPackageIds.length} committed remediation package(s) for ${batch.batchId} beyond the checkpoint fence`);
-  return { batch: { ...batch, packages, lastPromotedCommit: commitOid, lastPromotedTree: treeOid }, recoveredPackageIds };
+  return { batch: { ...batch, packages, lastPromotedCommit: commitOid, lastPromotedTree: treeOid }, recoveredPackageIds, gateEvidence };
 }
 
 export interface ExecuteRemediationBatchResult {
