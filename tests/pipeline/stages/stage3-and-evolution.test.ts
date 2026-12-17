@@ -1815,8 +1815,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     try {
       const tip = await gitRepo.getTipCommit();
       const tipTree = await gitRepo.getCommitTree(tip);
-      const evoDir = join(root, 'evo-tmp');
-      await mkdir(evoDir, { recursive: true });
+      const evoDir = join(gitRepo.workspaceRoot, 'evo-tmp');
       await gitRepo.materializeTreeToDir(tipTree, evoDir);
       await writeTargetFile(
         evoDir,
@@ -7461,8 +7460,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       const resumedTask = ledger.listTasks().find((t) => t.unitId === 'resumed')!;
       const forkCommit = await gitRepo.getTipCommit();
       const forkTreeOid = await gitRepo.getCommitTree(forkCommit);
-      const seedDir = join(root, 'seed-wip');
-      await mkdir(seedDir, { recursive: true });
+      const seedDir = join(gitRepo.workspaceRoot, 'seed-wip');
       await gitRepo.materializeTreeToDir(forkTreeOid, seedDir);
       await writeTargetFile(
         seedDir,
@@ -7690,8 +7688,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       // Verify the final published integration tree contains the adapted `resumed` code
       const finalTip = await gitRepo.getTipCommit();
       const finalTree = await gitRepo.getCommitTree(finalTip);
-      const verifyDir = join(root, 'verify-final');
-      await mkdir(verifyDir, { recursive: true });
+      const verifyDir = join(gitRepo.workspaceRoot, 'verify-final');
       await gitRepo.materializeTreeToDir(finalTree, verifyDir);
       const publishedR1 = await readFile(join(verifyDir, 'crates/resumed/src/r1.rs'), 'utf-8');
       expect(publishedR1).toContain('adapted_for_v2');
