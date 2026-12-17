@@ -429,40 +429,23 @@ export function filterCausalReauditFindings(
       continue;
     }
 
-    if (matchesFileLink) {
-      if (hasDiffLineEvidence) {
-        const hasLinkQualifier = link.includes('::') || link.includes('#') || /:\d+/.test(link);
-        const ranges = finding.filePath !== undefined
-          ? changedLinesByFile.get(normalizeRelPath(finding.filePath))
-          : undefined;
-        if (ranges && ranges.length > 0) {
-          if (finding.line !== undefined) {
-            if (lineNearChangedHunk(finding.line, ranges)) {
-              retainedFindings.push(finding);
-            } else {
-              droppedUnlinkedFindings.push(finding);
-            }
-            continue;
-          }
-          if (hasLinkQualifier) {
-            retainedFindings.push(finding);
-          } else {
-            droppedUnlinkedFindings.push(finding);
-          }
-          continue;
-        }
-        // Cross-file or unlocated finding with diff evidence still requires a symbol/hunk qualifier
-        if (hasLinkQualifier) {
-          retainedFindings.push(finding);
-        } else {
-          droppedUnlinkedFindings.push(finding);
-        }
-        continue;
-      }
-      retainedFindings.push(finding);
-    } else {
+    if (!matchesFileLink) {
       droppedUnlinkedFindings.push(finding);
+      continue;
     }
+    if (!hasDiffLineEvidence) {
+      retainedFindings.push(finding);
+      continue;
+    }
+
+    const ranges = finding.filePath !== undefined
+      ? changedLinesByFile.get(normalizeRelPath(finding.filePath))
+      : undefined;
+    // Cross-file or unlocated findings with diff evidence still require a symbol/hunk qualifier.
+    const linkedToChange = ranges && ranges.length > 0 && finding.line !== undefined
+      ? lineNearChangedHunk(finding.line, ranges)
+      : link.includes('::') || link.includes('#') || /:\d+/.test(link);
+    (linkedToChange ? retainedFindings : droppedUnlinkedFindings).push(finding);
   }
 
   return { retainedFindings, droppedUnlinkedFindings };
