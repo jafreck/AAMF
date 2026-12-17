@@ -77,6 +77,7 @@ function makeUnitCert(
   planHash: string,
   commitOid: string,
   treeOid: string,
+  unitVersion = 1,
 ): UnitCertificate {
   return {
     unitId,
@@ -85,7 +86,7 @@ function makeUnitCert(
     commitOid,
     treeOid,
     status: 'certified',
-    unitVersion: 1,
+    unitVersion,
     dependencyVersions: {},
     evidenceClass: 'unit-tests-only',
     prerequisiteContracts: {},
@@ -501,11 +502,12 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     const aGen1Tree = await stack.repo.writeTreeFromDir(aGen1Lease.path);
     await aGen1Lease.release();
 
+    const aGen1Version = await stack.repo.nextUnitVersion('unit-a');
     const aGen1Res = await stack.queue.submitUnitBranch({
       generation: 1,
       planHash,
       unitId: 'unit-a',
-      unitVersion: 1,
+      unitVersion: aGen1Version,
       baseCommit: tipGen1,
       authoredTreeOid: aGen1Tree,
       ownedUnitPaths: ['src/unit_a'],
@@ -513,7 +515,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       getCurrentUpstreamTips: async () => ({}),
       initialGateResults: [okGate(aGen1Tree, 'verify-a')],
       onProject: ({ commitOid, treeOid }) => {
-        stack.ledger.recordUnitCertificate(1, makeUnitCert('unit-a', 1, planHash, commitOid, treeOid));
+        stack.ledger.recordUnitCertificate(1, makeUnitCert('unit-a', 1, planHash, commitOid, treeOid, aGen1Version));
       },
     });
     expect(aGen1Res.status).toBe('merged');
@@ -521,7 +523,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     // Certify Unit A and record safe/cut-unit-a
     const finalTip = await stack.repo.getTipCommit();
     const finalTreeOid = await stack.repo.getCommitTree(finalTip);
-    const certA = makeUnitCert('unit-a', 1, planHash, finalTip, finalTreeOid);
+    const certA = makeUnitCert('unit-a', 1, planHash, finalTip, finalTreeOid, aGen1Version);
     await stack.repo.recordUnitCertificate(stack.ledger, { generation: 1, cert: certA });
     await stack.repo.recordSafePoint(stack.ledger, {
       generation: 1,

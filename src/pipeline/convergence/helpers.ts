@@ -39,7 +39,7 @@ import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
-import { verificationService } from '../../verification/workspace/gates.js';
+import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
@@ -70,7 +70,7 @@ export function verificationProfileId(spec: MigrationSpec): string {
   const { build, lint, test } = spec.target.commands;
   const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
   return createHash('sha256').update(JSON.stringify([
-    build, lint, test, spec.verification.offlineVerify, spec.policy,
+    'deliverable-tree-guard-v2', build, lint, test, spec.verification.offlineVerify, spec.policy,
     captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand,
   ])).digest('hex');
 }
@@ -489,6 +489,7 @@ export async function runVerificationInLease(
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
+  const assertTreeUnchanged = workspaceTreeGuard(ctx, lease, treeOid);
 
   const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
 
@@ -510,6 +511,7 @@ export async function runVerificationInLease(
             mutationWorkspace: { leaseRoot: lease.leaseRoot, gitRepo: ctx.gitRepo, excludeMatcher: ctx.excludeMatcher },
             ...(gateEnv ? { env: gateEnv } : {}),
             ...(lease.cacheDir ? { writableRoots } : {}),
+            onCommandComplete: async () => assertTreeUnchanged(`${scopeLabel}-oracle`),
             signal: ctx.signal,
           });
         const first = await runOracle();
@@ -539,6 +541,7 @@ export async function runVerificationInLease(
   const summary = await runConvergenceGates(ctx, treeOid, steps, {
     failFast: false,
     changedManifestPaths: options?.changedManifestPaths,
+    assertTreeUnchanged,
   });
   const coldCertified = options?.freshCheckout === true && !warmCache && summary.passed;
   const verificationRunId = randomUUID();

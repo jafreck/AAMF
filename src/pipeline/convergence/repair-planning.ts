@@ -448,21 +448,9 @@ export function partitionFindingsDeterministically(
 
       for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
         const bucket = buckets[bIdx]!;
-        let affinity = 0;
-        for (const d of item.dirs) {
-          if (bucket.dirs.has(d)) {
-            affinity = 2;
-            break;
-          }
-        }
-        if (affinity === 0) {
-          for (const u of item.targetUnits) {
-            if (bucket.targetUnits.has(u)) {
-              affinity = 1;
-              break;
-            }
-          }
-        }
+        const affinity = [...item.dirs].some((d) => bucket.dirs.has(d))
+          ? 2
+          : [...item.targetUnits].some((u) => bucket.targetUnits.has(u)) ? 1 : 0;
         const size = bucket.findings.length;
         if (size < bestSize || (size === bestSize && affinity > bestScore)) {
           bestScore = affinity;

@@ -776,6 +776,16 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     return this.getRef(this.unitRef(unitId));
   }
 
+  async nextUnitVersion(unitId: string, currentVersion = 0): Promise<number> {
+    const prefix = this.unitVersionRef(unitId, 1).slice(0, -1);
+    for (const ref of this.store.refs.keys()) {
+      if (ref.startsWith(prefix) && /^[1-9]\d*$/.test(ref.slice(prefix.length))) {
+        currentVersion = Math.max(currentVersion, Number(ref.slice(prefix.length)));
+      }
+    }
+    return currentVersion + 1;
+  }
+
   async updateUnitRef(
     unitId: string,
     commitOid: string,
@@ -1012,7 +1022,6 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
 
     const prefixes = [
       `refs/aamf/runs/${this.runId}/units/`,
-      `refs/aamf/runs/${this.runId}/unit-versions/`,
       `refs/aamf/runs/${this.runId}/certs/`,
     ];
     for (const key of [...this.store.refs.keys()]) {

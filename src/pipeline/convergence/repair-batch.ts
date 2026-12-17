@@ -653,22 +653,21 @@ async function executeRemediationBatch(
           if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
             throw new Error(`Stage ${stage} post-wave repair (${scopeLabel}) cancelled: ${repaired.error}`);
           }
-          if (repaired.ok || (repaired.errorKind === 'semantic' && repaired.output)) {
-            const snap = await snapshotRepairCandidate(ctx, batchBaseTree, waveLease, {
-              expectedPaths: mergedAffectedPaths,
-              findings: [...mergedFindings, ...accumulatedWaveVerifyFindings],
-            });
-            finalWaveTree = snap.treeOid;
-            finalWaveManifests = snap.changedManifestPaths;
-            if (finalWaveTree === batchBaseTree) break;
-            waveVerify = await runWaveOracleVerify(
-              finalWaveTree,
-              finalWaveManifests,
-              `-retry${retryIdx + 1}`,
-            );
-            if (ctx.signal?.aborted) {
-              throw new Error(`Stage ${stage} post-wave repair verification (${scopeLabel}) cancelled`);
-            }
+          if (!repaired.ok && (repaired.errorKind !== 'semantic' || !repaired.output)) continue;
+          const snap = await snapshotRepairCandidate(ctx, batchBaseTree, waveLease, {
+            expectedPaths: mergedAffectedPaths,
+            findings: [...mergedFindings, ...accumulatedWaveVerifyFindings],
+          });
+          finalWaveTree = snap.treeOid;
+          finalWaveManifests = snap.changedManifestPaths;
+          if (finalWaveTree === batchBaseTree) break;
+          waveVerify = await runWaveOracleVerify(
+            finalWaveTree,
+            finalWaveManifests,
+            `-retry${retryIdx + 1}`,
+          );
+          if (ctx.signal?.aborted) {
+            throw new Error(`Stage ${stage} post-wave repair verification (${scopeLabel}) cancelled`);
           }
         }
 
