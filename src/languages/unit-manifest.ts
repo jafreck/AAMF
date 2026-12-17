@@ -256,11 +256,12 @@ export async function resolveUnitPackageName(
   pack: LanguagePack,
   worktreeRoot: string,
   unit: CompilationUnitSpec,
+  readUnitFile?: UnitManifestReader['readUnitFile'],
 ): Promise<string> {
   if (pack.resolveUnitPackageName) {
     const unitDir = join(worktreeRoot, unit.targetPath);
     const resolved = await pack.resolveUnitPackageName({
-      readUnitFile: async (relativePath: string) => {
+      readUnitFile: readUnitFile ?? (async (relativePath: string) => {
         const clean = posix.normalize(relativePath.replaceAll('\\', '/'));
         if (clean.startsWith('..') || clean.startsWith('/')) return undefined;
         try {
@@ -268,7 +269,7 @@ export async function resolveUnitPackageName(
         } catch {
           return undefined;
         }
-      },
+      }),
     });
     if (resolved) return resolved;
   }

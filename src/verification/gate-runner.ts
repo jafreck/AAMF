@@ -24,6 +24,12 @@ export interface PositiveEvidencePolicy {
   readonly expectedCheckedFiles?: readonly string[];
 }
 
+/** Preserve the candidate subject; a wired tree is provenance, never the subject of a gate. */
+export function withVerificationTree(result: GateResult, verificationTreeOid: string | undefined): GateResult {
+  if (!verificationTreeOid || verificationTreeOid === result.treeOid) return result;
+  return { ...result, evidence: { ...result.evidence, verificationTreeOid } };
+}
+
 function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string, scopes: readonly string[] = []): boolean {
   if (!waivers || waivers.length === 0) return false;
   const accepted = new Set<string>(['*', 'zero-tests:*', `zero-tests:${gateName}`]);

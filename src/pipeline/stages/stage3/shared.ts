@@ -1,11 +1,11 @@
 import type { PipelineContext } from '../../runtime/context.js';
-import { readFile } from 'node:fs/promises';
-import { basename, extname, join, posix } from 'node:path';
+import { basename, posix } from 'node:path';
 import { extractTargetApiSignatures } from '../../../analysis/index.js';
 import { applyOfflineVerifyFlag } from '../../../languages/index.js';
 import { type CompilationUnitSpec } from '../../../spec/index.js';
 import {
-  type AuthoredFileContent, type ManifestFileContent, } from '../../../verification/index.js';
+  type AuthoredFileContent, type BoundGateStep, withVerificationTree, } from '../../../verification/index.js';
+import { CandidateWorkspace } from '../../../workspace/index.js';
 import {
   isPathInsidePrefix } from '../../types.js';
 
@@ -43,7 +43,8 @@ export async function readTargetApiSignaturesForPrefixes(
   } = {},
 ): Promise<string | undefined> {
   if (prefixes.length === 0) return undefined;
-  const entries = await ctx.gitRepo.readTreeEntries(treeOid);
+  const candidate = new CandidateWorkspace(ctx.gitRepo, '', ctx.excludeMatcher, treeOid);
+  const entries = await candidate.entries();
   const exclude = (options.excludePrefixes ?? []).map(normPath);
   const unitBarrels = new Set(ctx.languagePack.unitRootBarrels.map(normPath));
 
@@ -89,17 +90,10 @@ export async function readTargetApiSignaturesForPrefixes(
   }
 
   if (candidatePaths.length === 0) return undefined;
-  // Read strictly from Git blobs at `treeOid` (never dirty worktree files on disk!)
   const files: AuthoredFileContent[] = [];
   for (const relPath of candidatePaths) {
-    const entry = entries.get(relPath);
-    if (!entry) continue;
-    try {
-      const content = await ctx.gitRepo.readBlob(entry.oid);
-      files.push({ path: relPath, content });
-    } catch {
-      // Skip unreadable/binary blobs
-    }
+    const content = await candidate.read(relPath, 'pure', { skipBinary: true });
+    if (content !== undefined) files.push({ path: relPath, content });
   }
   const rendered = extractTargetApiSignatures(files, {
     maxBytes: options.maxBytes,
@@ -117,43 +111,11 @@ export function applyOffline(ctx: PipelineContext, command: string): string {
   );
 }
 
-export async function readFilesFromWorktree(
-  worktreePath: string,
-  relPaths: readonly string[],
-): Promise<AuthoredFileContent[]> {
-  const files: AuthoredFileContent[] = [];
-  for (const relPath of relPaths) {
-    try {
-      const content = await readFile(join(worktreePath, relPath), 'utf-8');
-      files.push({ path: relPath, content });
-    } catch {
-      // Binary or deleted file; skip
-    }
-  }
-  return files;
+export function withCandidateVerificationTree(step: BoundGateStep, treeOid: string | undefined): BoundGateStep {
+  return { ...step, run: async () => withVerificationTree(await step.run(), treeOid) };
 }
 
-export async function readManifestFiles(
-  ctx: PipelineContext,
-  worktreePath: string,
-  treeOid: string,
-): Promise<ManifestFileContent[]> {
-  const entries = await ctx.gitRepo.readTreeEntries(treeOid);
-  const manifests: ManifestFileContent[] = [];
-  for (const relPath of entries.keys()) {
-    const base = basename(relPath);
-    const ext = extname(base);
-    if (
-      ctx.languagePack.manifestNames.includes(base)
-      || (ext.length > 0 && ctx.languagePack.manifestExtensions.includes(ext))
-    ) {
-      try {
-        const content = await readFile(join(worktreePath, relPath), 'utf-8');
-        manifests.push({ path: relPath, content });
-      } catch {
-        // Unreadable manifest; skip
-      }
-    }
-  }
-  return manifests;
+export function candidateTextReadOptions(ctx: PipelineContext, path: string): { readonly skipBinary: boolean } {
+  const sourceExtension = ctx.languagePack.sourceExtension;
+  return { skipBinary: !sourceExtension || !path.endsWith(sourceExtension) };
 }

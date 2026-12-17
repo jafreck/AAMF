@@ -1,7 +1,6 @@
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
-import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
@@ -11,7 +10,7 @@ import {
   resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../../../spec/index.js';
 import {
   GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, createCommandGate, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
-import { type WorktreeLease } from '../../../workspace/index.js';
+import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
 import {
@@ -20,8 +19,7 @@ import {
   buildUnitStructuralGuidance,
   normPath,
   applyOffline,
-  readFilesFromWorktree,
-  readManifestFiles,
+  candidateTextReadOptions,
 } from './shared.js';
 
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
@@ -49,18 +47,15 @@ async function collectUnitAuditFiles(
   worktreePath: string,
   treeOid: string,
 ): Promise<AuditFileInfo[]> {
-  const entries = await ctx.gitRepo.readTreeEntries(treeOid);
+  const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
+  const entries = await candidate.entries();
   const files: AuditFileInfo[] = [];
   for (const relPath of [...entries.keys()].sort()) {
     if (!isPathInsidePrefix(relPath, unit.targetPath)) continue;
     const base = basename(relPath);
     if (ctx.languagePack.manifestNames.includes(base)) continue;
-    try {
-      const text = await readFile(join(worktreePath, relPath), 'utf-8');
-      files.push({ path: relPath, estimatedLines: text.split(/\r?\n/).length });
-    } catch {
-      // Binary file; skip
-    }
+    const text = await candidate.read(relPath, 'pure', candidateTextReadOptions(ctx, relPath));
+    if (text !== undefined) files.push({ path: relPath, estimatedLines: text.split(/\r?\n/).length });
   }
   return files;
 }
@@ -98,14 +93,18 @@ async function runUnitDeterministicGatesImpl(
   workspacePackageNames: readonly string[],
 ): Promise<UnitGateResults> {
   const policy = resolvePolicySpec(ctx.spec.policy);
-  const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
+  const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
+  const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit, (p) => candidate.readUnitFile(unit.targetPath, p));
   const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
-  const manifests = await readManifestFiles(ctx, worktreePath, treeOid);
+  const manifests = await candidate.readManifests(ctx.languagePack);
 
   // Collect unit source files for stub/FFI check
-  const entries = await ctx.gitRepo.readTreeEntries(treeOid);
+  const entries = await candidate.entries();
   const unitFilePaths = [...entries.keys()].filter((p) => isPathInsidePrefix(p, unit.targetPath));
-  const unitFiles = await readFilesFromWorktree(worktreePath, unitFilePaths);
+  const unitFiles = (await Promise.all(unitFilePaths.map(async (path) => {
+    const content = await candidate.read(path, 'pure', candidateTextReadOptions(ctx, path));
+    return content === undefined ? [] : [{ path, content }];
+  }))).flat();
 
   const steps: BoundGateStep[] = [
     // Zero unresolved intra-unit placeholder obligations check
