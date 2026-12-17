@@ -38,6 +38,7 @@ describe('CandidateWorkspace', () => {
       await set('src/lib.rs', 'wired');
       await set('src/root.rs', 'temporary');
     });
+
     expect(wired.applied).toBe(true);
     expect(wired.treeOid).not.toBe(pure);
     expect(await candidate.read('src/lib.rs', 'pure')).toBe('authored');
@@ -52,6 +53,30 @@ describe('CandidateWorkspace', () => {
     expect(await readFile(join(path, 'src/lib.rs'), 'utf8')).toBe('authored');
     expect(await candidate.read('src/root.rs', 'wired')).toBe('temporary');
     await expect(candidate.read('src/root.rs')).rejects.toThrow('Missing required candidate file');
+  });
+
+  it('wires a freshly snapshotted worktree without deleting excluded dependencies', async () => {
+    const { git, path, set } = await setup();
+    const candidate = new CandidateWorkspace(git, path, (entry) => entry === 'node_modules');
+    await set('src/index.ts', 'authored');
+    await set('node_modules/dependency/index.js', 'installed');
+    await candidate.snapshot();
+    await candidate.snapshotVerificationView(async () => {
+      expect(await readFile(join(path, 'node_modules/dependency/index.js'), 'utf8')).toBe('installed');
+      await set('src/wiring.ts', 'temporary');
+    }, { worktreeIsPure: true });
+    expect(await candidate.read('src/wiring.ts', 'wired')).toBe('temporary');
+    expect((await candidate.entries('wired')).has('node_modules/dependency/index.js')).toBe(false);
+  });
+
+  it('distinguishes authored replacement characters from invalid UTF-8 bytes', async () => {
+    const { candidate, path, set } = await setup();
+    const source = '// \uFFFD\nfn main() {}\n';
+    await set('source.rs', source);
+    await writeFile(join(path, 'invalid.bin'), Buffer.from([0xff]));
+    await candidate.snapshot();
+    expect(await candidate.read('source.rs')).toBe(source);
+    expect(await candidate.read('invalid.bin', 'pure', { skipBinary: true })).toBeUndefined();
   });
 
   it('overlays only scoped pure edits onto a fresh base and never overlays a wired tree', async () => {
@@ -90,7 +115,7 @@ describe('CandidateWorkspace', () => {
     expect(await candidate.read('crates/a/missing.rs', 'pure', { optional: true })).toBeUndefined();
     await expect(candidate.read('crates/a/asset.bin')).rejects.toThrow('Cannot read binary candidate file');
     expect(await candidate.read('crates/a/asset.bin', 'pure', { skipBinary: true })).toBeUndefined();
-    vi.spyOn(git, 'readBlob').mockRejectedValueOnce(new Error('blob unavailable'));
+    vi.spyOn(git, 'readBlobBytes').mockRejectedValueOnce(new Error('blob unavailable'));
     await expect(candidate.readManifests(rust)).rejects.toThrow('Cannot read required candidate file crates/a/Cargo.toml');
     await expect(candidate.read('../escape')).rejects.toThrow('Invalid candidate path');
   });
