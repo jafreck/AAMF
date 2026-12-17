@@ -1,4 +1,6 @@
-import { posix } from 'node:path';
+import { basename, posix } from 'node:path';
+import type { LanguagePack } from '../languages/types.js';
+import type { ExcludeMatcher } from './git-repo.js';
 import type { AuthoredDelta, CompilationUnitSpec } from '../spec/contracts.js';
 import type { TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
 
@@ -116,4 +118,35 @@ export function isPathUnderPrefix(filePath: string, prefix: string): boolean {
 
 export function pathsOverlapHierarchy(a: string, b: string): boolean {
   return isPathUnderPrefix(a, b) || isPathUnderPrefix(b, a);
+}
+
+const OS_METADATA_EXCLUDES: ReadonlySet<string> = new Set([
+  '.DS_Store',
+  'Thumbs.db',
+  'Desktop.ini',
+]);
+
+/**
+ * Create a deterministic `ExcludeMatcher` for `GitWorkspaceRepo.writeTreeFromDir`
+ * excluding `.git`, OS metadata junk (`.DS_Store`, `Thumbs.db`, `Desktop.ini`,
+ * AppleDouble `._*`), language pack `excludedDirs`, and `buildOutputMarkers`.
+ */
+export function createLanguageExcludeMatcher(pack: LanguagePack): ExcludeMatcher {
+  const excludedSet = new Set<string>([
+    '.git',
+    ...pack.excludedDirs.map((d) => d.replace(/\/+$/, '')),
+    ...pack.buildOutputMarkers.map((m) => m.dir.replace(/\/+$/, '')),
+  ]);
+  return (relPosixPath: string, isDir: boolean): boolean => {
+    const segments = relPosixPath.split('/');
+    for (const seg of segments) {
+      if (excludedSet.has(seg)) return true;
+    }
+    const base = basename(relPosixPath);
+    if (!isDir && (OS_METADATA_EXCLUDES.has(base) || base.startsWith('._'))) {
+      return true;
+    }
+    if (isDir && excludedSet.has(base)) return true;
+    return false;
+  };
 }

@@ -8,19 +8,19 @@
  */
 
 import { defineFlow, step, type FlowDefinition } from '@cadre-dev/framework/flow';
-import { runStage0 } from './stage0.js';
-import { runStage1 } from './stage1.js';
-import { runStage2 } from './stage2.js';
-import { runStage3 } from './stage3.js';
-import { runStage4 } from './stage4.js';
-import { runStage5 } from './stage5.js';
-import type { PipelineContext } from './context.js';
-import { parseStopBoundary } from './contracts.js';
-import { STAGE_NODE_IDS } from './stage-ids.js';
-import { stageInput } from './context.js';
+import { runStage0 } from './stages/stage0/index.js';
+import { runStage1 } from './stages/stage1/index.js';
+import { runStage2 } from './stages/stage2/index.js';
+import { runStage3 } from './stages/stage3/index.js';
+import { runStage4 } from './stages/stage4/index.js';
+import { runStage5 } from './stages/stage5/index.js';
+import type { PipelineContext } from './runtime/context.js';
+import { parseStopBoundary } from './runtime/contracts.js';
+import { STAGE_NODE_IDS } from './stages/ids.js';
+import { stageInput } from './runtime/context.js';
 import type { Stage1Output, Stage2Output } from './types.js';
-import { readIntegrationTip } from './convergence-helpers.js';
-export { STAGE_NODE_IDS } from './stage-ids.js';
+import { readIntegrationTip } from './convergence/helpers.js';
+export { STAGE_NODE_IDS } from './stages/ids.js';
 
 export const DEFAULT_FLOW_ID = 'aamf-migration';
 

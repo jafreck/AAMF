@@ -6,11 +6,11 @@ import { Logger } from '../../src/logging/logger.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
-import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace-gates.js';
+import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace/gates.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
-import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence-projection.js';
-import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/unit-branch.js';
-import { IntegrationCursor, stageInput } from '../../src/pipeline/context.js';
+import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence/projection.js';
+import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
+import { IntegrationCursor, stageInput } from '../../src/pipeline/runtime/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
 
 describe('shared workspace services', () => {

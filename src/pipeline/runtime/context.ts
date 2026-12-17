@@ -1,0 +1,176 @@
+import type {
+  ArchitectureProposal,
+  ProposalBoundaryReview,
+  SourceIndexResult,
+  SourceIndexService,
+  TargetIndexService,
+} from '../../analysis/index.js';
+import type {
+  AgentLauncher,
+  ArchitectOutput,
+  LaunchAgentRequest,
+  McpServerConfig,
+  PromptAssembler,
+} from '../../agents/index.js';
+import type { LanguagePack } from '../../languages/types.js';
+import type { Logger } from '../../logging/logger.js';
+import type { ProgressReporter } from '../../observability/index.js';
+import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../../spec/index.js';
+import type { ObligationLedger, OracleRunner } from '../../verification/index.js';
+import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
+import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
+import type { VerificationService } from '../../verification/workspace/gates.js';
+
+export interface Stage1Input { readonly sourceIndex: SourceIndexResult }
+export interface Stage2Input extends Stage1Input { readonly proposal: ArchitectureProposal }
+export interface Stage3Input { readonly plan: FrozenPlan }
+export interface IntegrationInput { readonly commitOid: string; readonly treeOid: string }
+export interface WorkspaceStageInput { readonly integration: IntegrationInput; readonly plan?: FrozenPlan }
+
+/** Follows explicitly supplied integration; later promotions advance it without rereading a different tip. */
+export class IntegrationCursor {
+  private current?: IntegrationInput;
+  private readonly pinned: boolean;
+
+  constructor(private readonly readTip: () => Promise<IntegrationInput>, initial?: IntegrationInput) {
+    this.current = initial;
+    this.pinned = initial !== undefined;
+  }
+
+  async read(): Promise<IntegrationInput> {
+    if (this.pinned && this.current) return this.current;
+    return this.readTip();
+  }
+
+  advance(commitOid: string, treeOid: string): void {
+    this.current = { commitOid, treeOid };
+  }
+
+  async assertAuthoritative(): Promise<void> {
+    if (!this.pinned || !this.current) return;
+    const live = await this.readTip();
+    if (live.commitOid !== this.current.commitOid || live.treeOid !== this.current.treeOid) {
+      throw new Error(`Integration changed from supplied commit/tree ${this.current.commitOid}/${this.current.treeOid} to ${live.commitOid}/${live.treeOid}`);
+    }
+  }
+}
+
+/** Hydrated state is only a resume fallback; the flow passes these inputs explicitly. */
+export function stageInput<T>(input: T | undefined, fallback: T | undefined, stage: string): T {
+  if (input !== undefined) return input;
+  if (fallback !== undefined) return fallback;
+  throw new Error(`${stage} requires its explicit upstream input`);
+}
+
+export interface RunServices {
+  readonly spec: MigrationSpec;
+  readonly gitRepo: WorkspaceGitRepo;
+  readonly ledger: RunLedger;
+  readonly sandbox: SandboxExecutor;
+  readonly worktreePool: WorkspaceWorktreePool;
+  readonly mergeQueue: MergeQueue;
+  readonly promptAssembler: PromptAssembler;
+  readonly launcher: AgentLauncher;
+  readonly languagePack: LanguagePack;
+  readonly oracleRunner: OracleRunner;
+  readonly obligationLedger: ObligationLedger;
+  readonly progress: ProgressReporter;
+  readonly logger: Logger;
+  readonly verification?: VerificationService;
+  readonly targetIndex?: TargetIndexService;
+  readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
+  readonly excludeMatcher: ExcludeMatcher;
+  readonly until?: StopBoundary;
+  readonly dryRun?: boolean;
+  readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
+  readonly startSpan?: (
+    input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
+      readonly generation?: number;
+    },
+  ) => string;
+  readonly endSpan?: (
+    spanId: string,
+    status: Exclude<SpanStatus, 'running'>,
+    meta?: Record<string, unknown>,
+  ) => void;
+  readonly withSpan?: <T>(
+    input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
+      readonly generation?: number;
+    },
+    fn: (spanId: string) => Promise<T>,
+  ) => Promise<T>;
+}
+
+export interface PipelineStageState {
+  sourceIndex?: SourceIndexResult;
+  oracleBaselineDir?: string;
+  proposal?: ArchitectureProposal;
+  architectOutput?: ArchitectOutput;
+  patternsMd?: string;
+  charterMd?: string;
+  boundaryReview?: ProposalBoundaryReview;
+  frozenPlan?: FrozenPlan;
+  cacheKey?: string;
+  stage0?: Stage0Output;
+  stage1?: Stage1Output;
+  stage2?: Stage2Output;
+  stage3?: Stage3Output;
+  stage4?: Stage4Output;
+  stage5?: Stage5Output;
+}
+
+export interface RunIdentity {
+  readonly runId: string;
+  readonly stateDir: string;
+  readonly signal?: AbortSignal;
+  readonly sessionId?: string;
+  readonly fromSafePoint?: string;
+  getGeneration(): number;
+  getRunPlanHash(): string;
+  getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;
+}
+
+export interface PipelineContext extends RunServices, RunIdentity, PipelineStageState {}
+
+type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
+  'role' | 'stage' | 'generation' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
+> & {
+  readonly workspace: R extends 'architect' | 'auditor'
+    ? string
+    : { readonly path: string; readonly cacheDir?: string; readonly writablePaths?: readonly string[]; readonly env: Readonly<Record<string, string | undefined>> };
+};
+
+export function launchStageAgent<R extends AgentRole>(
+  ctx: PipelineContext,
+  { workspace, readOnlyDirs, ...request }: StageAgentRequest<R>,
+) {
+  return ctx.launcher.launch<R>({
+    ...request,
+    cwd: typeof workspace === 'string' ? workspace : workspace.path,
+    ...(typeof workspace === 'string' ? { writableDirs: [] } : {
+      writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
+      extraEnv: workspace.env,
+    }),
+    readOnlyDirs: [ctx.spec.source.path, ...(readOnlyDirs ?? [])],
+    mcpServers: ctx.getMcpServers(),
+    signal: ctx.signal,
+  });
+}
+
+/**
+ * Execute `fn` inside a structured telemetry activity span when `ctx.withSpan`
+ * is provided, falling back transparently to direct execution for minimal test
+ * contexts.
+ */
+export async function runWithSpan<T>(
+  ctx: Pick<PipelineContext, 'withSpan'>,
+  input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
+    readonly generation?: number;
+  },
+  fn: (spanId: string) => Promise<T>,
+): Promise<T> {
+  if (ctx.withSpan) {
+    return ctx.withSpan(input, fn);
+  }
+  return fn('');
+}

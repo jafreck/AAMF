@@ -66,7 +66,7 @@ import type {
   UnitProgressStatus,
 } from './progress.js';
 import { isSyntheticLifecycleTaskId, normalizeSnapshotMetering } from './progress.js';
-import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence-progress.js';
+import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence/progress.js';
 
 const PROGRESS_JSON_LOCK_GRACE_MS = 2_000;
 const PROGRESS_JSON_WIP_GRACE_MS = 5_000;

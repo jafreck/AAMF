@@ -55,7 +55,7 @@ import {
   type PlanPreviewFile,
   type TimelinePayload,
 } from './run-state-projector.js';
-import { reconcileConvergenceSnapshots } from './convergence-progress.js';
+import { reconcileConvergenceSnapshots } from './convergence/progress.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
