@@ -46,9 +46,9 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
 
   const subBar =
     '<div class="subtab-bar"><div class="subtab-pills">'
-    + `<button type="button" class="ctrl-btn ctrl-btn-sm${state.historySubTab === 'sessions' ? ' active' : ''}" data-hist-tab="sessions">Sessions &amp; Safe Points (${data.sessions.length} / ${data.safePoints.length})</button>`
-    + `<button type="button" class="ctrl-btn ctrl-btn-sm${state.historySubTab === 'invocations' ? ' active' : ''}" data-hist-tab="invocations">Invocations Explorer (${data.invocations.length})</button>`
-    + `<button type="button" class="ctrl-btn ctrl-btn-sm${state.historySubTab === 'obligations' ? ' active' : ''}" data-hist-tab="obligations">Obligations &amp; Failures (${data.obligations.counts.open} / ${data.failures.length})</button>`
+    + `<button type="button" class="ctrl-btn ctrl-btn-sm${state.historySubTab === 'sessions' ? ' active' : ''}" data-hist-tab="sessions">Sessions &amp; Safe Points (${data.totals?.sessions ?? data.sessions.length} / ${data.totals?.safePoints ?? data.safePoints.length})</button>`
+    + `<button type="button" class="ctrl-btn ctrl-btn-sm${state.historySubTab === 'invocations' ? ' active' : ''}" data-hist-tab="invocations">Invocations Explorer (${data.totals?.invocations ?? data.invocations.length})</button>`
+    + `<button type="button" class="ctrl-btn ctrl-btn-sm${state.historySubTab === 'obligations' ? ' active' : ''}" data-hist-tab="obligations">Obligations &amp; Failures (${data.obligations.counts.open} / ${data.totals?.failures ?? data.failures.length})</button>`
     + '</div></div>';
 
   let bodyHtml = '';
@@ -170,7 +170,6 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
       obs.length > 0
         ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>ID</th><th>Status</th><th>Kind</th><th>Unit</th><th>Subject</th></tr></thead><tbody>'
           + obs
-            .slice(0, 150)
             .map(
               (o) =>
                 `<tr><td class="mono">${esc(o.id)}</td><td><span class="mini-badge ${statusBadgeClass(o.status)}">${esc(o.status)}</span></td>`
@@ -186,7 +185,6 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
       data.failures.length > 0
         ? '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Kind</th><th>Target</th><th>Detail</th><th>Time</th></tr></thead><tbody>'
           + data.failures
-            .slice(0, 100)
             .map((f) => {
               const targetKind =
                 f.kind === 'task'
@@ -227,8 +225,8 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
     ? `<div class="panel-card"><div class="panel-card-head"><span>Generation changes</span></div><ul>${data.generations.map(row =>
       `<li>G${row.previousGeneration} → G${row.generation} · ${esc(row.reason ?? row.recoveryId ?? '—')} · ${esc(row.targetCommit)}</li>`,
     ).join('')}</ul></div>` : '';
-  const more = state.historySubTab === 'invocations' && data.nextOffset !== undefined
-    ? `<button type="button" class="ctrl-btn" data-history-offset="${data.nextOffset}">More invocations</button>` : '';
+  const more = data.nextOffset !== undefined
+    ? `<button type="button" class="ctrl-btn" data-history-offset="${data.nextOffset}">More history</button>` : '';
   el.innerHTML = subBar + bodyHtml + generations + recoveries + more;
   if (searchHadFocus) {
     const nextSearch = byId('hist-inv-search') as HTMLInputElement | null;
@@ -262,8 +260,16 @@ export async function loadAndRenderHistory(
         const next = await res.json() as HistoryPayload;
         if (request !== historyRequests.get(state) || !isCurrentView(state, next)) return;
         state.historyLedgerError = '';
-        state.historyData = offset > 0 && state.historyData
-          ? { ...next, invocations: [...state.historyData.invocations, ...next.invocations] } : next;
+        const previous = state.historyData;
+        state.historyData = offset > 0 && previous && previous.runId === next.runId && previous.revision === next.revision
+          ? {
+            ...next,
+            invocations: [...previous.invocations, ...next.invocations], failures: [...previous.failures, ...next.failures],
+            obligations: { counts: next.obligations.counts, items: [...previous.obligations.items, ...next.obligations.items] },
+            sessions: [...next.sessions, ...previous.sessions], safePoints: [...next.safePoints, ...previous.safePoints],
+            recoveries: [...(next.recoveries ?? []), ...(previous.recoveries ?? [])],
+            generations: [...(next.generations ?? []), ...(previous.generations ?? [])],
+          } : next;
       } else {
         state.historyLedgerError = await ledgerRequestError(res) ?? `History request failed (${res.status})`;
       }

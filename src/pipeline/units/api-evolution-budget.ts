@@ -9,8 +9,7 @@ import { randomUUID } from 'node:crypto';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
 import { buildUnitWiringDepConstraints } from '../../languages/wiring.js';
 import type { CompilationUnitSpec, FrozenPlan, UnitWipState } from '../../spec/contracts.js';
-import { withVerificationTree } from '../../verification/index.js';
-import { verificationService } from '../../verification/workspace/gates.js';
+import { runApiEvolutionUnitChecks } from './verification.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { overlayScopedDelta } from '../../workspace/paths.js';
 import type { ApiEvolutionContext } from '../runtime/capabilities.js';
@@ -234,7 +233,7 @@ export async function verifyWipDependents(
             options: buildUnitWiringDepConstraints(plan, depUnit),
           }));
         }
-        const check = await verificationService(ctx).unit({
+        return runApiEvolutionUnitChecks(ctx, {
           ctx,
           unit: depUnit,
           worktreePath: scratchLease.path,
@@ -245,12 +244,7 @@ export async function verifyWipDependents(
           namePrefix: 'api-evo',
           tier: 2,
           includeLint: false,
-        });
-        return {
-          ...check,
-          results: check.results.map((r) => withVerificationTree(r, candidate.wiredTreeOid)),
-          failedResults: check.failedResults.map((r) => withVerificationTree(r, candidate.wiredTreeOid)),
-        };
+        }, candidate.wiredTreeOid);
       };
 
       const candidateCheck = await runOverlayCheck(candidateTreeOid);

@@ -86,7 +86,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();
     const db = new DatabaseSync(path);
-    db.exec('PRAGMA user_version = 2');
+    db.exec('PRAGMA user_version = 4');
     db.close();
     for (const readOnly of [true, false]) {
       expect(() => new RunLedger(path, { readOnly })).toThrow(/Unsupported run ledger schema/);
@@ -290,7 +290,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ).toThrow(StaleGenerationError);
 
       expect(() =>
-        ledger.recordGateResult(staleGen, {
+        recordFixtureGate(ledger, staleGen, {
           id: 'g1',
           scopeKind: 'task',
           scopeId: 't1',
@@ -486,7 +486,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         evidenceTreeOid: t1,
         evidence: 'verified by test',
       });
-      ledger.recordGateResult(0, {
+      recordFixtureGate(ledger, 0, {
         id: 'gr-1',
         scopeKind: 'task',
         scopeId: 'T1',
@@ -809,8 +809,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         meta: { attempt: 1, audited: true },
       });
 
-      // Gate result duration_ms and session_id
-      ledger.recordGateResult(0, {
+      // Gate duration belongs to the unit execution.
+      recordFixtureGate(ledger, 0, {
         id: 'gate-dur-1',
         scopeKind: 'unit',
         scopeId: 'u1',
@@ -819,10 +819,11 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         passed: true,
         findings: [],
         durationMs: 412,
-        sessionId: 'sess-a',
+        stage: 3,
+        spanId: parentId,
       });
       const gateRow = ledger.listGateResults({ scopeKind: 'unit', scopeId: 'u1' })[0];
-      expect(gateRow).toMatchObject({ durationMs: 412, sessionId: 'sess-a' });
+      expect(gateRow).toMatchObject({ durationMs: 412, spanId: parentId });
 
       // Invocations do not backdate missing start records.
       ledger.recordInvocation({
@@ -1115,7 +1116,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       const t0 = '2'.repeat(40);
       ledger.initRun({ runId: 'run-lw', planHash: 'h'.repeat(64), activeCommit: c0, generation: 0 });
 
-      ledger.recordGateResult(0, {
+      recordFixtureGate(ledger, 0, {
         id: 'gate-pass',
         scopeKind: 'unit',
         scopeId: 'u1',
@@ -1125,9 +1126,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         findings: [],
         evidence: { stdout: 'x'.repeat(10_000) },
         durationMs: 250,
-        sessionId: 'sess-1',
       });
-      ledger.recordGateResult(0, {
+      recordFixtureGate(ledger, 0, {
         id: 'gate-fail',
         scopeKind: 'stage',
         scopeId: 'verified',
@@ -1140,7 +1140,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         ],
         evidence: { stderr: 'y'.repeat(10_000) },
         durationMs: 1200,
-        sessionId: 'sess-1',
       });
 
       const summaries = ledger.listGateResultSummaries();
@@ -1149,7 +1148,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         passed: true,
         findingCount: 0,
         durationMs: 250,
-        sessionId: 'sess-1',
       });
       expect(summaries.find((g) => g.id === 'gate-pass')?.firstFindingMessage).toBeUndefined();
       expect(summaries.find((g) => g.id === 'gate-fail')).toMatchObject({
@@ -1327,8 +1325,8 @@ describe('RunLedger schema validation on durable JSON columns', () => {
 
         // 4. gate_results.findings_json & evidence_json
         rawDb.prepare(
-          `INSERT INTO gate_results (id, generation, scope_kind, scope_id, gate_name, tree_oid, passed, findings_json, evidence_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO gate_results (id, generation, scope_kind, scope_id, gate_name, tree_oid, passed, findings_json, evidence_json, created_at, decision_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'assurance')`,
         ).run('gate-bad', 0, 'unit', 'u1', 'build', t0, 0, JSON.stringify([{ id: 'f1' }]), null, now);
         expect(() => ledger.listGateResults()).toThrow(LedgerValidationError);
         rawDb.prepare('UPDATE gate_results SET findings_json = ?, evidence_json = ? WHERE id = ?')
@@ -1397,3 +1395,4 @@ describe('RunLedger schema validation on durable JSON columns', () => {
     }
   });
 });
+import { recordFixtureGate } from '../helpers/gate-receipts.js';

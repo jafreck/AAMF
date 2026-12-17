@@ -185,7 +185,7 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         const runner = new GateRunner({ waivers: policy.waivers });
         const scopeId = options.safePointName ?? `adopted-${randomUUID()}`;
         const summary = await runRecordedGateExecution(resources.ctx, generation,
-          { kind: 'adopt', id: scopeId, treeOid: adoptedTree }, () => runner.runAll(adoptedTree, steps));
+          { stage: null, kind: 'adopt', id: scopeId, treeOid: adoptedTree }, () => runner.runAll(adoptedTree, steps));
 
         if (!summary.passed) {
           const reasons = summary.failedResults

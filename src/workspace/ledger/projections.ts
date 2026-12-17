@@ -205,13 +205,15 @@ export function getRecoveryRow(db: DatabaseSync): RecoveryIntent | undefined {
     : undefined;
 }
 
-export function listRecoveryRows(db: DatabaseSync): RecoveryIntent[] {
-  return db.prepare('SELECT data_json FROM recovery_intents ORDER BY rowid').all().map(row =>
+export function listRecoveryRows(db: DatabaseSync, page?: import('./types.js').LedgerPage): RecoveryIntent[] {
+  return db.prepare(`SELECT data_json FROM recovery_intents ORDER BY rowid ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
+    .all(...(page ? [page.limit, page.offset] : [])).map(row =>
     parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json'));
 }
 
-export function listGenerationChangesOp(db: DatabaseSync): GenerationChange[] {
-  return db.prepare('SELECT * FROM generation_changes ORDER BY generation').all().map(row => ({
+export function listGenerationChangesOp(db: DatabaseSync, page?: import('./types.js').LedgerPage): GenerationChange[] {
+  return db.prepare(`SELECT * FROM generation_changes ORDER BY generation ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
+    .all(...(page ? [page.limit, page.offset] : [])).map(row => ({
     generation: num(row['generation']), previousGeneration: num(row['previous_generation']),
     sessionId: optStr(row['session_id']), recoveryId: optStr(row['recovery_id']), reason: optStr(row['reason']),
     targetCommit: str(row['target_commit']), recordedAt: str(row['recorded_at']),

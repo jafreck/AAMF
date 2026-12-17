@@ -12,13 +12,14 @@ import {
   formatStage4StepperRoundLabel,
 } from '../../src/observability/visualizer-ui/convergence-format.js';
 import { renderStage4PanelContentHtml } from '../../src/observability/visualizer-ui/html/convergence-html.js';
-import { byId } from './dom.js';
+import { byId, isOnline } from './dom.js';
 import { isCurrentView, type ViewRevision } from './revision.js';
 import { restoreDetailsState } from './state.js';
 import type { Stage4ProgressView, VisualizerState } from './types.js';
 
 type RoundPage = Pick<Stage4ProgressView, 'rounds' | 'nextRoundOffset'> & ViewRevision;
 const olderRounds = new WeakMap<VisualizerState, Map<number, RoundPage>>();
+const requestedFirstPage = new WeakMap<VisualizerState, Map<number, string>>();
 
 export async function loadOlderRounds(state: VisualizerState, stage: 4 | 5, offset: number): Promise<void> {
   const button = byId('stage-convergence-more') as HTMLButtonElement | null;
@@ -73,7 +74,16 @@ export function renderStage4Workspace(state: VisualizerState): void {
   panel.innerHTML = renderStage4PanelContentHtml(s4, convStage, {
     unitFilter: state.stage4ObUnitFilter,
     kindFilter: state.stage4ObKindFilter,
-  }) + (s4.nextRoundOffset === undefined ? '' : `<button type="button" class="ctrl-btn" id="stage-convergence-more" data-stage="${convStage}" data-offset="${s4.nextRoundOffset}">Earlier rounds</button>`);
+  }) + (s4.nextRoundOffset === undefined ? '' : `<button type="button" class="ctrl-btn" id="stage-convergence-more" data-stage="${convStage}" data-offset="${s4.nextRoundOffset}">${s4.nextRoundOffset === 0 ? 'Load rounds' : 'Earlier rounds'}</button>`);
   restoreDetailsState(state, panel);
   panel.scrollTop = prevScrollTop;
+  if (isOnline(state.config) && s4.nextRoundOffset === 0) {
+    const requests = requestedFirstPage.get(state) ?? new Map<number, string>();
+    const revision = JSON.stringify([s.runId, s.revision]);
+    if (requests.get(convStage) !== revision) {
+      requests.set(convStage, revision);
+      requestedFirstPage.set(state, requests);
+      void loadOlderRounds(state, convStage, 0);
+    }
+  }
 }

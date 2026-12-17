@@ -1,14 +1,13 @@
 import { join, resolve } from 'node:path';
-import type { LedgerPage } from '../../workspace/ledger/types.js';
-import { readOwnedLedger, throwIfLedgerFailed } from '../ledger-availability.js';
+import { throwIfLedgerFailed, type LedgerAvailability } from '../ledger-availability.js';
 import { createWaitingSnapshot } from './plan-preview.js';
-import type { RunProcessStatus, TaskProgressEntry, UnitProgressEntry } from '../progress-types.js';
+import type { ProgressSnapshot, RunProcessStatus, TaskProgressEntry, UnitProgressEntry } from '../progress-types.js';
 import {
   STAGE_META,
   mapLedgerUnitStatus,
-  readLedgerDataset,
+  readLedgerSummary,
+  projectSafePoints,
   roundNum,
-  type InternalProjectRunStateResult,
   type ProjectRunStateOptions,
   type ProjectRunStateResult,
 } from './ledger-health.js';
@@ -19,8 +18,9 @@ import { projectRecordedConvergence, projectRecordedStages } from './recorded-st
 export async function projectRunStateWithAvailability(
   stateDir: string,
   options: ProjectRunStateOptions = {},
+  bootstrap = true,
 ): Promise<ProjectRunStateResult> {
-  const { ledger, snapshot } = await projectRunStateInternal(stateDir, options);
+  const { ledger, snapshot } = projectRunStateInternal(stateDir, options, bootstrap);
   if (ledger.state === 'unreadable' || ledger.state === 'unsupported') {
     return { ledger, degradation: { state: ledger.state, message: ledger.error.message } };
   }
@@ -33,30 +33,24 @@ export async function projectRunStateWithAvailability(
 }
 
 export async function projectRunState(stateDir: string, options: ProjectRunStateOptions = {}) {
-  const result = await projectRunStateWithAvailability(stateDir, options);
+  const result = await projectRunStateWithAvailability(stateDir, options, false);
   throwIfLedgerFailed(result.ledger);
   return result.snapshot;
 }
 
-export async function projectRunStateInternal(
+function projectRunStateInternal(
   stateDir: string,
   options: ProjectRunStateOptions = {},
-  invocationPage?: LedgerPage,
-): Promise<InternalProjectRunStateResult> {
+  bootstrap = true,
+): { ledger: LedgerAvailability; snapshot?: ProgressSnapshot } {
   const resolvedDir = resolve(stateDir);
   const dbPath = join(resolvedDir, 'run.db');
-  const { availability: ledger, dataset } = readLedgerDataset(dbPath, invocationPage);
+  const { availability: ledger, dataset, opening } = readLedgerSummary(dbPath, bootstrap);
   if (!dataset) {
-    if (ledger.state !== 'ready') return { ledger };
-    const opening = readOwnedLedger(dbPath, (reader, marker) => {
-      const ownerId = reader.getOwnerSessionId();
-      const owner = ownerId === undefined ? undefined : reader.getSession(ownerId);
-      return owner && { owner, ...marker };
-    });
-    if (!opening.data) return { ledger: opening.availability };
-    const { owner, runId, revision } = opening.data;
+    if (!opening) return { ledger };
+    const { owner, runId, revision } = opening;
     const base = createWaitingSnapshot(owner.configuration?.projectName ?? options.fallbackProjectName, () => Date.parse(owner.startedAt));
-    return { ledger: opening.availability, snapshot: {
+    return { ledger, snapshot: {
       ...base, runId, revision, generation: owner.generation,
       runStatus: owner.exitStatus === 'failed' ? 'failed' : 'unknown',
       runStatusReason: owner.exitReason ?? 'Started; no terminal record; liveness unknown',
@@ -64,15 +58,14 @@ export async function projectRunStateInternal(
     } };
   }
 
-  const { meta, plan, cost, cumulativeMerge } = dataset;
+  const { meta, plan, cost, cumulativeMerge, activity, owner } = dataset;
   const currentGeneration = meta.generation;
-  const owner = dataset.sessions.find(session => session.sessionId === dataset.ownerSessionId);
   const configuration = owner?.configuration;
   const projectName = configuration?.projectName ?? options.fallbackProjectName ?? 'migration';
-  const lifecycle = dataset.spans.filter(span => span.kind === 'stage');
   const currentStage = dataset.currentStage ?? 0;
-  const stageLabel = lifecycle.findLast(span => span.stage === currentStage)?.label
-    ?? (dataset.currentStage === undefined ? 'No stage entry recorded' : STAGE_META[currentStage]!.fullLabel);
+  const label = dataset.stage.latestEntries.find(span => span['stage'] === currentStage)?.['label'];
+  const stageLabel = typeof label === 'string' ? label
+    : dataset.currentStage === undefined ? 'No stage entry recorded' : STAGE_META[currentStage]!.fullLabel;
   const runStatus: RunProcessStatus = owner?.exitStatus === 'running' ? 'unknown'
     : meta.status === 'completed' || meta.status === 'failed' || meta.status === 'stopped'
       ? meta.status : meta.status === 'cancelled' ? 'stopped' : 'unknown';
@@ -80,16 +73,9 @@ export async function projectRunStateInternal(
 
   const unitBindings = new Map((plan?.units ?? dataset.proposedUnits)?.map(unit => [unit.id, unit]));
   const taskBindings = new Map(plan?.tasks.map(task => [task.id, task]));
-  const latestAttempts = new Map<string, typeof dataset.attempts[number]>();
-  const taskExecutions = new Map<string, typeof dataset.spans[number]>();
-  for (const span of dataset.spans) {
-    if (span.generation === currentGeneration && span.kind === 'task' && span.taskId !== undefined) {
-      taskExecutions.set(span.taskId, span);
-    }
-  }
-  for (const attempt of dataset.attempts) {
-    if (attempt.generation === currentGeneration) latestAttempts.set(attempt.taskId, attempt);
-  }
+  const latestAttempts = new Map<string, typeof activity.latestAttempts[number]>(activity.latestAttempts.map(attempt => [attempt.taskId, attempt]));
+  const taskExecutions = new Map(activity.latestSpans.flatMap(span => span.kind === 'task' && span.taskId !== undefined
+    ? [[span.taskId, span] as const] : []));
   const tasks: TaskProgressEntry[] = dataset.tasks.map(row => {
     const binding = taskBindings.get(row.taskId);
     const status = taskStatus(row, taskExecutions.get(row.taskId));
@@ -133,25 +119,22 @@ export async function projectRunStateInternal(
       dependsOn: binding.dependsOn, status: 'pending', totalTasks: 0, completedTasks: 0,
     });
   }
-  const safePoints = dataset.safePointHistory.map(({ point, id, activeLine }) => ({
-    id, name: point.name, kind: point.kind, recordedAt: point.createdAt, generation: point.generation,
-    commitOid: point.commitOid, treeOid: point.treeOid, activeLine,
-  }));
-  const sessionProj = projectSessions({
-    rawSessions: dataset.sessions, meta, invocations: dataset.invocations, gates: dataset.gates,
-    safePoints: dataset.safePoints,
-  });
-  const stage4 = projectRecordedConvergence(dataset, 4);
-  const stage5 = projectRecordedConvergence(dataset, 5);
-  const stages = projectRecordedStages(dataset);
-  const lifecycleTasks = projectLifecycleTaskStatuses(dataset);
-  const { unitTelemetry, taskTelemetry } = buildNodeTelemetry(dataset, tasks);
+  const safePoints = projectSafePoints(dataset.safePointHistory);
+  const sessionProj = projectSessions(meta, dataset.sessions);
+  const convergence = (stage: 4 | 5, facts: typeof dataset.stage4) => projectRecordedConvergence(
+    stage, currentGeneration, dataset.stage.entries.find(entry => entry.stage === stage), cost.byStage[stage],
+    facts.summary, facts.rounds, dataset.openObligations, dataset.obligationItems,
+  );
+  const stage4 = convergence(4, dataset.stage4);
+  const stage5 = convergence(5, dataset.stage5);
+  const stages = projectRecordedStages(dataset.stage, cost.byStage);
+  const lifecycleTasks = projectLifecycleTaskStatuses(activity.latestSpans);
+  const { unitTelemetry, taskTelemetry } = buildNodeTelemetry(activity, dataset.openObligations, tasks);
   const tasksPublished = tasks.filter(task => task.status === 'integrated' && !task.wipCompleted).length;
   const tasksWipCompleted = tasks.filter(task => task.status === 'integrated' && task.wipCompleted).length;
-  const pendingInvocations = dataset.invocations.filter(inv => inv.status === 'pending' && inv.generation === currentGeneration);
 
   return {
-    dataset, ledger, sessionProj,
+    ledger,
     snapshot: {
       projectName,
       runId: meta.runId,
@@ -168,13 +151,13 @@ export async function projectRunStateInternal(
       calendarSpanMs: sessionProj.calendarSpanMs,
       pausedTimeMs: sessionProj.pausedTimeMs,
       totalComputeMs: cost.durationMs,
-      totalGateMs: dataset.gates.reduce((ms, gate) => ms + gate.durationMs, 0),
-      sessionCount: sessionProj.sessions.length,
+      totalGateMs: dataset.stage.totalGateMs,
+      sessionCount: dataset.sessions.count,
       sessions: sessionProj.sessions,
       stages,
       activeWorkers: 0,
-      pendingInvocations: pendingInvocations.length,
-      activeAgents: pendingInvocations.slice(-32).map(inv => ({
+      pendingInvocations: activity.pendingCount,
+      activeAgents: activity.pending.map(inv => ({
         id: inv.id, stage: inv.stage, role: inv.role, unitId: inv.unitId, taskId: inv.taskId, attempt: inv.attempt,
         model: inv.model, startedAt: inv.dispatchedAt ?? inv.createdAt, label: `${inv.role} · no terminal record`,
         hasLogFile: inv.transcriptPath !== undefined, sessionId: inv.sessionId,

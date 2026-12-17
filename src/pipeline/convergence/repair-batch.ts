@@ -629,13 +629,11 @@ async function executeRemediationBatchImpl(
             },
           });
 
-          const repairTaskId = `${stageTag}-wave-oracle-repair-r${globalRound}-retry${retryIdx + 1}`;
           const repaired = await runWithSpan(
             ctx,
             {
               stage,
               kind: resolverSpanKind,
-              taskId: repairTaskId,
               ...(parentSpanId ? { parentSpanId } : {}),
               label: `Stage ${stage} post-wave oracle repair (${retryIdx + 1}/${MAX_WP_GATE_RETRIES})`,
               meta: {
@@ -653,7 +651,6 @@ async function executeRemediationBatchImpl(
                 role: 'resolver',
                 stage,
                 generation,
-                taskId: repairTaskId,
                 prompt: repairPrompt,
                 workspace: waveLease,
                 readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],

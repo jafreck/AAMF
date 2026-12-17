@@ -1,284 +1,165 @@
-/**
- * Dedicated Timeline and History view payload loaders backed by the read-only
- * run-state projector.
- *
- * @module observability/projector/history-projection
- */
+import { join } from 'node:path';
+import type { ActivitySpanRow, CostBreakdown, LedgerPage } from '../../workspace/ledger/types.js';
+import type { RunLedger } from '../../workspace/run-ledger.js';
+import type { ObligationRecord } from '../../spec/contracts.js';
+import { readOwnedLedger, throwIfLedgerFailed } from '../ledger-availability.js';
+import { mapLedgerInvocation } from '../inspector/invocations.js';
+import { mapLedgerUnitStatus, projectSafePoints, roundNum, SUBSTEP_LABELS, type ProjectRunStateOptions } from './ledger-health.js';
+import { projectRecordedConvergence, projectRecordedStages, projectRounds } from './recorded-stages.js';
+import { projectSessions } from './session-projection.js';
+import type { HistoryPayload, TimelineBreakdownEntry, TimelinePayload, TimelineSpanEntry, TimelineUnitRow } from './types.js';
 
-import type { UnitCertificate } from "../../spec/contracts.js";
-import { evaluateObligationClosure } from "../../verification/index.js";
-import type { CostBreakdown, LedgerPage } from '../../workspace/ledger/types.js';
-import { throwIfLedgerFailed } from "../ledger-availability.js";
-import { projectRunStateInternal } from "./graph-projection.js";
-import {
-  SUBSTEP_LABELS,
-  roundNum,
-  type InternalProjectRunStateResult,
-  type ProjectRunStateOptions,
-} from "./ledger-health.js";
-import type {
-  HistoryFailureItem,
-  HistoryInvocationItem,
-  HistoryPayload,
-  TimelineBreakdownEntry,
-  TimelinePayload,
-  TimelineSpanEntry,
-  TimelineUnitRow,
-} from "./types.js";
+function readView<T>(
+  stateDir: string, read: (ledger: RunLedger, marker: { runId: string; revision: number }) => T,
+) {
+  const { availability, data } = readOwnedLedger(join(stateDir, 'run.db'), read);
+  throwIfLedgerFailed(availability);
+  return data;
+}
 
-function buildBreakdown(
-  buckets: Readonly<Record<string, CostBreakdown>>,
-  prefix = '',
-): readonly TimelineBreakdownEntry[] {
+function buildBreakdown(buckets: Readonly<Record<string, CostBreakdown>>, prefix = ''): readonly TimelineBreakdownEntry[] {
   return Object.entries(buckets)
-    .map(([key, b]) => ({
-      ...b,
-      key: `${prefix}${key}`,
-      durationMs: Math.round(b.durationMs),
-      costUsd: roundNum(b.costUsd, 6),
-    }))
+    .map(([key, b]) => ({ ...b, key: `${prefix}${key}`, durationMs: Math.round(b.durationMs), costUsd: roundNum(b.costUsd) }))
     .sort((a, b) => b.costUsd - a.costUsd || b.durationMs - a.durationMs || a.key.localeCompare(b.key));
 }
 
-/**
- * Load the read-only `TimelinePayload` (sessions, pause gaps, stage durations,
- * per-unit timeline spans, and role/model/stage cost+time breakdowns).
- */
+function timelineSpan(span: ActivitySpanRow): TimelineSpanEntry {
+  return {
+    spanId: span.spanId, parentSpanId: span.parentSpanId, kind: span.kind,
+    label: span.label ?? SUBSTEP_LABELS[span.kind] ?? span.kind,
+    stage: span.stage, unitId: span.unitId, taskId: span.taskId, sessionId: span.sessionId, generation: span.generation,
+    status: span.status === 'running' ? 'unknown' : span.status,
+    startedAt: span.startedAt, endedAt: span.endedAt, durationMs: span.durationMs,
+  };
+}
+
+export async function loadTimelineUnitSpans(stateDir: string, unitId: string, page: LedgerPage) {
+  return readView(stateDir, (ledger, marker) => {
+    const spans = ledger.listSpans({ unitId, ascending: true, page: { ...page, limit: page.limit + 1 } });
+    return {
+      ...marker, unitId, spans: spans.slice(0, page.limit).map(timelineSpan),
+      nextOffset: spans.length > page.limit ? page.offset + page.limit : undefined,
+    };
+  }) ?? { runId: 'waiting', revision: undefined, unitId, spans: [], nextOffset: undefined };
+}
+
 export async function loadTimelinePayload(
-  stateDir: string,
-  options: ProjectRunStateOptions = {},
-  page?: LedgerPage,
+  stateDir: string, _options: ProjectRunStateOptions = {}, page?: LedgerPage,
 ): Promise<TimelinePayload> {
-  return projectTimeline(await projectRunStateInternal(stateDir, options), page);
-}
-
-export function projectTimeline({ snapshot, dataset, ledger, sessionProj }: InternalProjectRunStateResult, page?: LedgerPage): TimelinePayload {
-  throwIfLedgerFailed(ledger);
-
-  if (!dataset || !sessionProj) {
+  const data = readView(stateDir, (ledger, marker) => {
+    const meta = ledger.getRunMeta();
+    if (!meta) return { marker };
+    const unitCount = ledger.countUnits();
+    const plan = ledger.getActivePlan();
+    const bindings = plan?.units ?? ledger.getProposedUnits() ?? [];
+    const useProposal = unitCount === 0 && plan === undefined;
+    const remaining = page ? page.offset + page.limit : undefined;
+    const rows = ledger.listUnits(page);
+    const bindingNames = new Map(bindings.map(unit => [unit.id, unit.name]));
+    const unitRows = useProposal
+      ? bindings.slice(page?.offset ?? 0, remaining).map(unit => ({ unitId: unit.id, name: unit.name, status: 'pending' as const }))
+      : rows.map(row => ({ unitId: row.unitId, name: bindingNames.get(row.unitId) ?? row.packageName ?? row.unitId,
+        status: mapLedgerUnitStatus(row.status, row.cert?.status) }));
+    const spansLimit = 200;
+    const units = unitRows.map(row => ({
+      ...row, metrics: ledger.getTimelineUnitMetrics(row.unitId, meta.generation),
+      spans: ledger.listSpans({ unitId: row.unitId, ascending: true, page: page ? { offset: 0, limit: spansLimit + 1 } : undefined }),
+    }));
     return {
-      runId: snapshot?.runId ?? 'waiting',
-      generation: snapshot?.generation ?? 0,
-      activeWallTimeMs: snapshot?.activeWallTimeMs ?? 0,
-      calendarSpanMs: snapshot?.calendarSpanMs ?? 0,
-      pausedTimeMs: snapshot?.pausedTimeMs ?? 0,
-      totalComputeMs: snapshot?.totalComputeMs ?? 0,
-      totalGateMs: snapshot?.totalGateMs ?? 0,
-      sessions: snapshot?.sessions ?? [],
-      pauseGaps: [],
-      stages: snapshot?.stages ?? [],
-      units: [],
-      breakdownByRole: [],
-      breakdownByModel: [],
-      breakdownByStage: [],
-    };
-  }
-
-  const allUnits = snapshot?.units ?? [];
-  const units: TimelineUnitRow[] = (page ? allUnits.slice(page.offset, page.offset + page.limit) : allUnits).map((u) => {
-    const tel = snapshot?.unitTelemetry?.[u.unitId];
-    const uSpans: TimelineSpanEntry[] = dataset.spans
-      .filter((sp) => sp.unitId === u.unitId)
-      .map((sp) => {
-        return {
-          spanId: sp.spanId,
-          ...(sp.parentSpanId !== undefined ? { parentSpanId: sp.parentSpanId } : {}),
-          kind: sp.kind,
-          label: sp.label ?? SUBSTEP_LABELS[sp.kind] ?? sp.kind,
-          stage: sp.stage,
-          ...(sp.unitId !== undefined ? { unitId: sp.unitId } : {}),
-          ...(sp.taskId !== undefined ? { taskId: sp.taskId } : {}),
-          ...(sp.sessionId !== undefined ? { sessionId: sp.sessionId } : {}),
-          generation: sp.generation,
-          status: sp.status === 'running' ? 'unknown' : sp.status,
-          startedAt: sp.startedAt,
-          ...(sp.endedAt !== undefined ? { endedAt: sp.endedAt } : {}),
-          durationMs: sp.durationMs,
-        };
-      });
-
-    return {
-      unitId: u.unitId,
-      name: u.name,
-      status: u.status,
-      activeWallMs: tel?.activeWallMs ?? 0,
-      computeMs: tel?.computeMs ?? 0,
-      gateMs: tel?.gateMs ?? 0,
-      costUsd: tel?.costUsd ?? 0,
-      invocations: tel?.invocations ?? 0,
-      spans: uSpans,
+      marker, meta, units, spansLimit, totals: { units: useProposal ? bindings.length : unitCount, sessions: 0 },
+      sessions: ledger.getSessionRollup(page), costs: ledger.getCostSummary(), stage: ledger.getStageRollup(meta.generation),
     };
   });
-
+  if (!data?.meta) {
+    return {
+      runId: data?.marker.runId ?? 'waiting', revision: data?.marker.revision, generation: 0, activeWallTimeMs: 0,
+      calendarSpanMs: 0, pausedTimeMs: 0, totalComputeMs: 0, totalGateMs: 0, sessions: [], pauseGaps: [], stages: [], units: [],
+      breakdownByRole: [], breakdownByModel: [], breakdownByStage: [],
+    };
+  }
+  const { meta, marker, costs, sessions, stage, spansLimit } = data;
+  const sessionProj = projectSessions(meta, sessions);
+  const totals = { ...data.totals, sessions: sessions.count };
+  const units: TimelineUnitRow[] = data.units.map(({ metrics, spans, ...row }) => ({
+    ...row, ...metrics, costUsd: roundNum(metrics.costUsd),
+    spans: (page ? spans.slice(0, spansLimit) : spans).map(timelineSpan),
+    nextSpanOffset: page && spans.length > spansLimit ? spansLimit : undefined,
+  }));
   return {
-    runId: dataset.meta.runId,
-    revision: dataset.revision,
-    nextOffset: page && page.offset + page.limit < allUnits.length ? page.offset + page.limit : undefined,
-    generation: dataset.meta.generation,
-    activeWallTimeMs: sessionProj.activeWallTimeMs,
-    calendarSpanMs: sessionProj.calendarSpanMs,
-    pausedTimeMs: sessionProj.pausedTimeMs,
-    totalComputeMs: snapshot?.totalComputeMs ?? 0,
-    totalGateMs: snapshot?.totalGateMs ?? 0,
-    sessions: sessionProj.sessions,
-    pauseGaps: sessionProj.pauseGaps,
-    stages: snapshot?.stages ?? [],
-    units,
-    breakdownByRole: buildBreakdown(dataset.cost.byRole),
-    breakdownByModel: buildBreakdown(dataset.cost.byModel),
-    breakdownByStage: buildBreakdown(dataset.cost.byStage, 'Stage '),
+    ...marker, generation: meta.generation, ...sessionProj, totals, units,
+    nextOffset: page && page.offset + page.limit < Math.max(totals.units, totals.sessions) ? page.offset + page.limit : undefined,
+    totalComputeMs: costs.durationMs, totalGateMs: stage.totalGateMs, stages: projectRecordedStages(stage, costs.byStage),
+    breakdownByRole: buildBreakdown(costs.byRole), breakdownByModel: buildBreakdown(costs.byModel),
+    breakdownByStage: buildBreakdown(costs.byStage, 'Stage '),
   };
 }
 
-/**
- * Load the read-only `HistoryPayload` (all sessions, all-generation safe points
- * tagged with `activeLine`, newest-first invocations with O(1) log presence,
- * obligations inventory, and chronological failures).
- */
 export async function loadHistoryPayload(
-  stateDir: string,
-  options: ProjectRunStateOptions = {},
-  page?: LedgerPage,
+  stateDir: string, _options: ProjectRunStateOptions = {}, page?: LedgerPage,
 ): Promise<HistoryPayload> {
-  return projectHistory(await projectRunStateInternal(stateDir, options, page && { ...page, limit: page.limit + 1 }), page);
+  const data = readView(stateDir, (ledger, marker) => {
+    const meta = ledger.getRunMeta();
+    if (!meta) return { marker };
+    return {
+      marker, meta,
+      sessions: ledger.getSessionRollup(page, Boolean(page)),
+      totals: ledger.getHistoryCounts(),
+      safePoints: ledger.listSafePointHistory({ page, newest: Boolean(page) }),
+      invocations: ledger.listInvocations({ page, chronological: true }),
+      recoveries: ledger.listRecoveries(page), generations: ledger.listGenerationChanges(page),
+      obligations: { counts: ledger.getObligationCounts(), items: ledger.listObligations({ page }) },
+      failures: ledger.listHistoryFailures(page),
+    };
+  });
+  if (!data?.meta) return {
+    runId: data?.marker.runId ?? 'waiting', revision: data?.marker.revision, generation: 0, sessions: [], safePoints: [],
+    invocations: [], obligations: { counts: { open: 0, discharged: 0, waived: 0, unverified: 0, total: 0 }, items: [] }, failures: [],
+  };
+  const totals = { ...data.totals, sessions: data.sessions.count };
+  return {
+    ...data.marker, generation: data.meta.generation, totals,
+    nextOffset: page && page.offset + page.limit < Math.max(data.obligations.counts.total, ...Object.values(totals))
+      ? page.offset + page.limit : undefined,
+    sessions: projectSessions(data.meta, data.sessions).sessions,
+    safePoints: projectSafePoints(page ? data.safePoints.reverse() : data.safePoints),
+    invocations: data.invocations.map(inv => ({
+      ...mapLedgerInvocation(inv), stage: inv.stage, generation: inv.generation, sessionId: inv.sessionId,
+      dispatchedAt: inv.dispatchedAt, startedAt: inv.startedAt, pending: inv.pending,
+    })),
+    recoveries: page ? data.recoveries.reverse() : data.recoveries,
+    generations: page ? data.generations.reverse() : data.generations,
+    obligations: data.obligations,
+    failures: data.failures,
+  };
 }
 
-export function projectHistory({ snapshot, dataset, ledger }: InternalProjectRunStateResult, page?: LedgerPage): HistoryPayload {
-  throwIfLedgerFailed(ledger);
-  if (!dataset) {
-    return {
-      runId: snapshot?.runId ?? 'waiting',
-      generation: snapshot?.generation ?? 0,
-      sessions: snapshot?.sessions ?? [],
-      safePoints: snapshot?.safePoints ?? [],
-      invocations: [],
-      obligations: {
-        counts: { open: 0, discharged: 0, waived: 0, unverified: 0, total: 0 },
-        items: [],
-      },
-      failures: [],
-    };
-  }
-
-  const sortedInvs = dataset.invocationPage ?? [...dataset.invocations].sort(
-    (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
-  );
-
-  const invocations: HistoryInvocationItem[] =
-    (page ? sortedInvs.slice(0, page.limit) : sortedInvs).map((inv): HistoryInvocationItem => {
-      return {
-        id: inv.id,
-        generation: inv.generation,
-        ...(inv.sessionId !== undefined ? { sessionId: inv.sessionId } : {}),
-        stage: inv.stage,
-        role: inv.role,
-        ...(inv.unitId !== undefined ? { unitId: inv.unitId } : {}),
-        ...(inv.taskId !== undefined ? { taskId: inv.taskId } : {}),
-        model: inv.model,
-        attempt: inv.attempt,
-        status: inv.status === 'pending' ? 'unsettled' : inv.status,
-        startedAt: inv.startedAt,
-        dispatchedAt: inv.dispatchedAt,
-        createdAt: inv.createdAt,
-        ...(inv.pending ? { pending: true } : inv.durationMs === undefined ? {} : { durationMs: inv.durationMs }),
-        requestedModel: inv.requestedModel,
-        usageStatus: inv.usageStatus,
-        usageByModel: inv.usageByModel,
-        cacheWriteTokens: inv.cacheWriteTokens,
-        inputTokens: inv.inputTokens,
-        cachedTokens: inv.cachedTokens,
-        outputTokens: inv.outputTokens,
-        costUsd: inv.costUsd,
-        ...(!inv.pending && inv.error !== undefined ? { error: inv.error } : {}),
-        hasLogFile: inv.transcriptPath !== undefined,
-      };
-    });
-
-  const unitCertificates: UnitCertificate[] = dataset.units
-    .map((u) => u.cert)
-    .filter((c): c is UnitCertificate => c !== undefined);
-  const finalSp =
-    dataset.safePointHistory.find(({ point, activeLine }) => activeLine && point.name === 'final')?.point
-    ?? dataset.safePointHistory.find(({ point, activeLine }) => activeLine && point.name === 'verified')?.point;
-  const obligationClosure = evaluateObligationClosure({
-    obligations: dataset.obligations,
-    ...(finalSp?.treeOid ? { expectedTreeOid: finalSp.treeOid } : {}),
-    unitCertificates,
-    safePoints: dataset.safePointHistory.filter(entry => entry.activeLine).map(entry => entry.point),
-  });
-  const counts = {
-    open: obligationClosure.open,
-    discharged: obligationClosure.discharged,
-    waived: obligationClosure.waived,
-    unverified: obligationClosure.unverified,
-    total: obligationClosure.total,
-  };
-
-  const failures: HistoryFailureItem[] = [];
-  for (const attempt of dataset.attempts) {
-    if (attempt.status === 'failed') {
-      const task = dataset.tasks.find(t => t.taskId === attempt.taskId);
-      const summary = attempt.diagnostic?.['summary'];
-      failures.push({
-        kind: 'task',
-        id: attempt.attemptId,
-        timestamp: attempt.endedAt ?? attempt.createdAt,
-        generation: attempt.generation,
-        stage: 3,
-        unitId: task?.unitId,
-        taskId: attempt.taskId,
-        title: `Task ${attempt.taskId} attempt failed`,
-        ...(typeof summary === 'string' ? { detail: summary } : {}),
-      });
-    }
-  }
-  for (const g of dataset.gates) {
-    if (!g.passed) {
-      const firstMsg = g.firstFindingMessage;
-      failures.push({
-        kind: 'gate',
-        id: g.id,
-        timestamp: g.createdAt,
-        generation: g.generation,
-        stage: g.stage,
-        ...(g.scopeKind === 'unit' ? { unitId: g.scopeId } : g.scopeKind === 'task' ? { taskId: g.scopeId } : {}),
-        title: `Gate ${g.gateName} failed (${g.findingCount} finding${g.findingCount === 1 ? '' : 's'})`,
-        ...(firstMsg !== undefined ? { detail: firstMsg } : {}),
-      });
-    }
-  }
-  for (const inv of dataset.invocations) {
-    if (!inv.pending && (inv.status === 'failed' || inv.status === 'cancelled')) {
-      failures.push({
-        kind: 'invocation',
-        id: inv.id,
-        timestamp: inv.createdAt,
-        generation: inv.generation,
-        stage: inv.stage,
-        ...(inv.unitId !== undefined ? { unitId: inv.unitId } : {}),
-        ...(inv.taskId !== undefined ? { taskId: inv.taskId } : {}),
-        title: `${inv.role} attempt #${inv.attempt} ${inv.status}`,
-        ...(inv.error !== undefined ? { detail: inv.error } : {}),
-      });
-    }
-  }
-  failures.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.id.localeCompare(b.id));
-
+export async function loadConvergencePayload(stateDir: string, stage: 4 | 5, page: LedgerPage) {
+  const data = readView(stateDir, (ledger, marker) => ({
+    marker, generation: ledger.getRunMeta()?.generation, count: ledger.countConvergenceRounds(stage),
+    rows: ledger.getConvergenceRounds(stage, page),
+  }));
+  if (!data || data.generation === undefined) return { ...data?.marker, rounds: [], totalRounds: 0, nextRoundOffset: undefined };
+  const preceding = Math.max(0, data.count - page.offset - page.limit);
   return {
-    runId: dataset.meta.runId,
-    revision: dataset.revision,
-    nextOffset: page && sortedInvs.length > page.limit ? page.offset + page.limit : undefined,
-    generation: dataset.meta.generation,
-    recoveries: dataset.recoveries,
-    generations: dataset.generations,
-    sessions: snapshot?.sessions ?? [],
-    safePoints: snapshot?.safePoints ?? [],
-    invocations,
-    obligations: {
-      counts,
-      closure: obligationClosure,
-      items: dataset.obligations,
-    },
-    failures,
+    ...data.marker, totalRounds: data.count, rounds: projectRounds(data.rows, stage, data.generation, preceding),
+    nextRoundOffset: preceding > 0 ? page.offset + page.limit : undefined,
+  };
+}
+
+export async function loadConvergenceExportOverview(stateDir: string, stage: 4 | 5, obligations: readonly ObligationRecord[]) {
+  const data = readView(stateDir, (ledger, marker) => {
+    const meta = ledger.getRunMeta();
+    if (!meta) return { marker };
+    return {
+      marker, generation: meta.generation,
+      lifecycle: ledger.listSpans({ stage, kind: 'stage', generation: meta.generation, page: { offset: 0, limit: 1 } })[0],
+      cost: ledger.getCostSummary(false).byStage[stage], summary: ledger.getConvergenceSummary(stage, meta.generation, true),
+      open: ledger.getOpenObligationCounts(),
+    };
+  });
+  return {
+    ...data?.marker, view: data?.summary && projectRecordedConvergence(
+      stage, data.generation, data.lifecycle, data.cost, data.summary, undefined, data.open, obligations,
+    ),
   };
 }

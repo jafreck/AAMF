@@ -25,8 +25,8 @@ import type { LedgerPage } from '../workspace/ledger/types.js';
 import {
   loadHistoryPayload,
   loadTimelinePayload,
-  projectRunState,
 } from './run-state-projector.js';
+import { loadConvergencePayload, loadTimelineUnitSpans } from './projector/history-projection.js';
 import { buildTelemetryFromSnapshot, writeSseFrame } from './server-sse.js';
 import { renderVisualizerPayloadHtml, type VisualizerPayload } from './visualizer-html.js';
 
@@ -200,9 +200,10 @@ export function handleVisualizerRequest(
 
   if (path === '/api/timeline' || path === '/api/history') {
     const page = pageFromQuery(query);
+    const unitId = query?.get('unitId');
     if (!page) sendJson(res, 400, { error: 'Invalid page' });
     else serveRecordedView(ctx, res, dir => path === '/api/timeline'
-      ? loadTimelinePayload(dir, {}, page) : loadHistoryPayload(dir, {}, page));
+      ? unitId ? loadTimelineUnitSpans(dir, unitId, page) : loadTimelinePayload(dir, {}, page) : loadHistoryPayload(dir, {}, page));
     return;
   }
 
@@ -218,18 +219,7 @@ export function handleVisualizerRequest(
       sendJson(res, page ? 404 : 400, { error: page ? 'No run is configured' : 'Invalid page' });
       return;
     }
-    void projectRunState(ctx.stateDir).then(snapshot => {
-      const view = convergence[1] === '4' ? snapshot?.stage4 : snapshot?.stage5;
-      const rounds = view?.rounds ?? [];
-      const to = Math.max(0, rounds.length - page.offset);
-      const from = Math.max(0, to - page.limit);
-      sendJson(res, 200, {
-        runId: snapshot?.runId, revision: snapshot?.revision, rounds: rounds.slice(from, to),
-        nextRoundOffset: from > 0 ? page.offset + page.limit : undefined,
-      });
-    }).catch((error: unknown) => {
-      if (!sendLedgerError(res, error)) sendJson(res, 500, { error: String(error) });
-    });
+    serveRecordedView(ctx, res, dir => loadConvergencePayload(dir, convergence[1] === '4' ? 4 : 5, page));
     return;
   }
 

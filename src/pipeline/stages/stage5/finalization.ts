@@ -228,7 +228,6 @@ async function runFinalizationRoleImpl(
             role: 'resolver',
             stage: 5,
             generation,
-            taskId: `stage5-${scopeLabel}-repair-a${attempt}`,
             prompt,
             workspace: repairLease,
             attempt,

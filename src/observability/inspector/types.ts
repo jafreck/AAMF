@@ -61,6 +61,8 @@ export interface NodeGateDetail {
   readonly id?: string;
   readonly spanId?: string;
   readonly verificationId?: string;
+  readonly sourceGateId?: string;
+  readonly decisionKind?: 'deferral' | 'assurance';
   readonly deferred?: boolean;
   readonly deferralReason?: string;
   readonly gateName: string;

@@ -86,7 +86,7 @@ function seedLedgerWithGates(
   });
 
   if (options.includeTest !== false) {
-    ledger.recordGateResult(0, {
+    recordFixtureGate(ledger, 0, {
       id: 'g-test',
       scopeKind: 'stage',
       scopeId: 'final',
@@ -98,7 +98,7 @@ function seedLedgerWithGates(
     });
   }
   if (options.includeAudit !== false) {
-    ledger.recordGateResult(0, {
+    recordFixtureGate(ledger, 0, {
       id: 'g-audit',
       scopeKind: 'stage',
       scopeId: 'final',
@@ -110,7 +110,7 @@ function seedLedgerWithGates(
     });
   }
   if (options.includeOperatorOracle) {
-    ledger.recordGateResult(0, {
+    recordFixtureGate(ledger, 0, {
       id: 'g-oracle',
       scopeKind: 'stage',
       scopeId: 'final',
@@ -399,3 +399,4 @@ describe('ledger-backed reports', () => {
     }
   });
 });
+import { recordFixtureGate } from '../helpers/gate-receipts.js';

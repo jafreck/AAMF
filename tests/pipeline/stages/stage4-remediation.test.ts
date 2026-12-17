@@ -328,10 +328,12 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       return makeStage5AuditResponse(req, findings);
     };
     const resolver = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
-      calls.push(req.taskId ?? '');
+      expect(req.taskId).toBeUndefined();
       if (req.prompt.includes('`parity:core:promotion`')) {
+        calls.push('core');
         await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* PROMOTION_CORE */ 1 }\n');
       } else {
+        calls.push('app');
         expect(req.prompt).toContain('`parity:app:promotion`');
         await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* PROMOTION_APP */ 1 }\n');
       }
@@ -388,8 +390,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
 
     const resumed = await ws.makeRuntime({ auditor: audit, resolver }).resume({ until: 'verified' });
     expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
-    expect(calls.filter((id) => id.includes('wp-1'))).toHaveLength(1);
-    expect(calls.filter((id) => id.includes('wp-2'))).toHaveLength(1);
+    expect(calls.sort()).toEqual(['app', 'core']);
     const afterLedger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
     const receipts = afterLedger.getCommittedReceipts().filter((r) => r.receipt.opId.startsWith('remediation:stage5-batch-verified-r'));
     expect(receipts).toHaveLength(concurrency === 1 ? 2 : 1);

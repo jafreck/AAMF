@@ -58,7 +58,7 @@ The import-boundary tests parse TypeScript so type imports, re-exports, import a
 
 ## Run State
 
-Writers and read-only tools use version 4 of the SQLite layout for `run.db`. The version covers serialized checkpoints as well as tables. Only an empty database is initialized; older or malformed schemas are rejected without an in-place upgrade. To keep an older run, preserve its state directory and use the AAMF revision that created it. Use a fresh `pipeline.stateDir` for new runs. Resuming reuses cold verification only when the tree and verification configuration match.
+Writers and read-only tools use version 5 of the SQLite layout for `run.db`. The version covers serialized checkpoints as well as tables. Only an empty database is initialized; older or malformed schemas are rejected without an in-place upgrade. To keep an older run, preserve its state directory and use the AAMF revision that created it. Use a fresh `pipeline.stateDir` for new runs. Resuming reuses cold verification only when the tree and verification configuration match.
 
 Surgical retry records obligation cleanup in the same ledger transaction as the obligation updates. Ordinary resume finishes interrupted cleanup before running stages but does not repeat completed cleanup; an explicit retry can invalidate the same obligations again.
 
@@ -67,6 +67,10 @@ The runtime acquires the run and canonical target locks before claiming ownershi
 The [run-state projector](../src/observability/run-state-projector.ts) distinguishes absent, uninitialized, ready, unreadable and unsupported ledgers without writing to them. The summary uses the recorded run status, frozen plan binding, stage entries, sessions, and verification relationships; it does not load a progress or plan sidecar as a substitute for a ledger. A run with a start but no terminal record does not establish process liveness. `--plan` is a separate preview of unexecuted work. AAMF does not write automatic `progress.json`, `progress.md`, or `progress.html` files.
 
 Ledger fact writes advance a revision in the same transaction as the mutation. SSE advertises revisions and availability, not rows or full snapshots. Clients request replacement summaries; Cadre's operational checkpoint writes and WAL checkpoints do not invalidate the UI. A Stage 5 report records the revision it observed and can legitimately precede the terminal run outcome.
+
+Live summaries materialize the current graph, bounded recent activity, and SQL rollups for exact totals. Scoped timeline, history, convergence, and inspector pages carry the revision they read. Offline export deliberately traverses those recorded views, rejecting mixed revisions and oversized output.
+
+Actual gate work reserves a verification execution before dispatch. Gate outcomes link to that execution, which owns the candidate tree, actual verification tree (including temporary wiring), scope, session, generation, and applicable activity span. A policy decision (for example deferral or synthesized audit assurance) is a separate receipt referencing the original result or naming its decision context; it does not add execution time or certify that a verifier ran. Lifecycle work uses its recorded unit/span or convergence scope, not a fabricated DAG task. Schema v5 requires a fresh state directory; older ledgers are rejected by readers and writers.
 
 Verification receipts link each gate to its actual execution and the execution to the activity that owns its round or wave. Only a passing cold execution on the recorded tree and verification profile supports reuse. A verified rewind records the source safe point as an explicit evidence relationship; it does not clone prior gate rows or count a second execution. Task attempts and physical agent dispatches have separate durable IDs, so transport retries don't masquerade as semantic attempts. Dispatch time is not a process-start timestamp.
 

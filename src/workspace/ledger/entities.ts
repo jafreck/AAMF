@@ -29,6 +29,7 @@ import type {
   ListSafePointsFilter,
   RecordAttemptInput,
   ListAttemptsFilter,
+  LedgerPage,
   RunMetaRow,
   TaskRow,
   UnitRow,
@@ -356,10 +357,11 @@ export function getSafePointRow(db: DatabaseSync, name: string): SafePointRecord
   return row ? mapSafePoint(row) : undefined;
 }
 
-export function listUnitRows(db: DatabaseSync): UnitRow[] {
+export function listUnitRows(db: DatabaseSync, page?: import('./types.js').LedgerPage): UnitRow[] {
   const rows = db
-    .prepare('SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units ORDER BY unit_id ASC')
-    .all() as RawRow[];
+    .prepare(`SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json
+      FROM units ORDER BY unit_id ASC ${page ? 'LIMIT ? OFFSET ?' : ''}`)
+    .all(...(page ? [page.limit, page.offset] : [])) as RawRow[];
   return rows.map((row) => mapUnit(row));
 }
 
@@ -438,7 +440,7 @@ export function getLatestAttemptRow(db: DatabaseSync, taskId: string, generation
 
 export function listObligationRows(
   db: DatabaseSync,
-  filter?: { readonly status?: ObligationStatus; readonly unitId?: string },
+  filter?: { readonly status?: ObligationStatus; readonly unitId?: string; readonly page?: LedgerPage },
 ): ObligationRecord[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
@@ -451,11 +453,12 @@ export function listObligationRows(
     params.push(filter.unitId);
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  if (filter?.page) params.push(filter.page.limit, filter.page.offset);
   const rows = db
     .prepare(
       `SELECT obligation_id, kind, subject, owner_task_id, unit_id, status,
               evidence_tree, evidence_json, waiver_reason
-       FROM obligations ${where} ORDER BY obligation_id ASC`,
+       FROM obligations ${where} ORDER BY obligation_id ASC ${filter?.page ? 'LIMIT ? OFFSET ?' : ''}`,
     )
     .all(...params) as RawRow[];
   return rows.map((row) => mapObligation(row));

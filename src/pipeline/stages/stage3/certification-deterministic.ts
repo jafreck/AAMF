@@ -13,7 +13,7 @@ import type {
   GateResult,
   UnitAuditWip,
 } from '../../../spec/index.js';
-import { buildDiagnosticPack, recordGateResultsToLedger } from '../../../verification/index.js';
+import { buildDiagnosticPack } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
@@ -123,11 +123,10 @@ export async function dispatchUnitGateApiEvolution(
 }
 
 export async function verifyRetainedTree(runtime: UnitGateRuntime, tree: string): Promise<void> {
-  const { ctx, unit, generation, ensureLease, runDeterministicGates } = runtime;
+  const { ctx, unit, ensureLease, runDeterministicGates } = runtime;
   const lease = await ensureLease(tree);
   await ctx.gitRepo.materializeTreeToDir(tree, lease.path);
   const det = await runDeterministicGates(lease.path, tree, lease.env, lease.cacheDir);
-  recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
   if (!det.passed) {
     throw new Error(`Unit "${unit.id}" failed verification after API rebase: ${buildDiagnosticPack(det.failedResults).summary}`);
   }
@@ -183,7 +182,6 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
     const det = await runDeterministicGates(detLease.path, runtime.activeTreeOid, detLease.env, detLease.cacheDir);
     runtime.detResults = det.results;
     runtime.evidenceClass = det.evidenceClass;
-    recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
 
     if (det.passed) {
       detPassed = true;
@@ -281,7 +279,6 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
           const recheckDet = await runDeterministicGates(
             postEvoLease.path, finalized.treeOid, postEvoLease.env, postEvoLease.cacheDir,
           );
-          recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
           if (recheckDet.passed) {
             runtime.activeTreeOid = finalized.treeOid;
             runtime.detResults = recheckDet.results;

@@ -8,7 +8,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 4;
+export const RUN_LEDGER_SCHEMA_VERSION = 5;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -160,23 +160,30 @@ CREATE TABLE IF NOT EXISTS gate_results (
   stage INTEGER CHECK(stage BETWEEN 0 AND 5),
   span_id TEXT REFERENCES activity_spans(span_id),
   verification_id TEXT REFERENCES verification_runs(id),
-  scope_kind TEXT NOT NULL,
-  scope_id TEXT NOT NULL,
+  source_gate_id TEXT REFERENCES gate_results(id),
+  decision_kind TEXT CHECK(decision_kind IN ('deferral', 'assurance')),
+  scope_kind TEXT NOT NULL CHECK(scope_kind IN ('stage','task','unit','spine','integrate','adopt')),
+  scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
   unit_id TEXT,
   gate_name TEXT NOT NULL,
-  tree_oid TEXT NOT NULL,
+  tree_oid TEXT NOT NULL CHECK(length(tree_oid) > 0),
   passed INTEGER NOT NULL,
   findings_json TEXT NOT NULL,
   evidence_json TEXT,
   deferred INTEGER NOT NULL DEFAULT 0,
   deferral_reason TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
-  session_id TEXT,
-  created_at TEXT NOT NULL
+  session_id TEXT REFERENCES run_sessions(session_id),
+  created_at TEXT NOT NULL,
+  CHECK((verification_id IS NOT NULL AND span_id IS NULL AND decision_kind IS NULL AND source_gate_id IS NULL)
+     OR (verification_id IS NULL AND decision_kind IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_gate_results_created_at ON gate_results(created_at);
 CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid);
 CREATE INDEX IF NOT EXISTS idx_gate_results_scope ON gate_results(scope_kind, scope_id, generation);
+CREATE INDEX IF NOT EXISTS idx_gate_results_verification ON gate_results(verification_id);
+CREATE INDEX IF NOT EXISTS idx_gate_results_span ON gate_results(span_id);
+CREATE INDEX IF NOT EXISTS idx_gate_results_stage ON gate_results(stage, generation, scope_id, gate_name);
 
 CREATE TABLE IF NOT EXISTS verification_runs (
   id TEXT PRIMARY KEY,
@@ -184,9 +191,10 @@ CREATE TABLE IF NOT EXISTS verification_runs (
   session_id TEXT REFERENCES run_sessions(session_id),
   span_id TEXT REFERENCES activity_spans(span_id),
   stage INTEGER CHECK(stage BETWEEN 0 AND 5),
-  scope_kind TEXT NOT NULL,
-  scope_id TEXT NOT NULL,
-  tree_oid TEXT NOT NULL,
+  scope_kind TEXT NOT NULL CHECK(scope_kind IN ('stage','task','unit','spine','integrate','adopt')),
+  scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
+  tree_oid TEXT NOT NULL CHECK(length(tree_oid) > 0),
+  verification_tree_oid TEXT NOT NULL CHECK(length(verification_tree_oid) > 0),
   profile_id TEXT,
   cold INTEGER NOT NULL CHECK(cold IN (0, 1)),
   status TEXT NOT NULL CHECK(status IN ('started','passed','failed','interrupted')),
@@ -194,6 +202,7 @@ CREATE TABLE IF NOT EXISTS verification_runs (
   ended_at TEXT,
   interrupted_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_verification_runs_span ON verification_runs(span_id);
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,
@@ -287,6 +296,11 @@ CREATE TABLE IF NOT EXISTS activity_spans (
 );
 CREATE INDEX IF NOT EXISTS idx_activity_spans_gen_stage ON activity_spans(generation, stage);
 CREATE INDEX IF NOT EXISTS idx_activity_spans_status ON activity_spans(status);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_stage_kind ON activity_spans(stage, kind);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_parent ON activity_spans(parent_span_id);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_previous ON activity_spans(previous_span_id);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_unit ON activity_spans(unit_id, generation);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_task ON activity_spans(task_id, generation);
 `;
 
 export class UnsupportedLedgerSchemaError extends Error {}

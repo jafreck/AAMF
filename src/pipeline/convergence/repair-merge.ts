@@ -19,7 +19,7 @@ import { bestEffortCleanup, formatErrorMessage } from '../../util/error-policy.j
 import { buildDiagnosticPack } from '../../verification/index.js';
 import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
 import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
-import { recordStageGates, runVerificationInLease } from './helpers.js';
+import { runVerificationInLease } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
@@ -111,9 +111,6 @@ export class RepairPromotionCoordinator {
       ...(input.recordGates ? { gateEvidence: [...input.verification.results] } : {}),
       subject: input.subject,
     });
-    if (input.recordGates && input.stage && input.scopeLabel) {
-      recordStageGates(this.ctx, input.stage, this.ctx.getGeneration(), input.scopeLabel, input.verification.results);
-    }
     return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
   }
 }
@@ -520,7 +517,6 @@ export async function mergeCandidateWithResolution(
             role: 'resolver',
             stage,
             generation,
-            taskId: `${stageTag}-merge-resolve-${candidateId}-r${round}-a${mergeAttempt}`,
             prompt,
             workspace: checkLease!,
             readOnlyDirs: [

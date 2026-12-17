@@ -6,7 +6,6 @@
  */
 
 import type { ObligationRecord } from "../../spec/contracts.js";
-import type { ClosureReport } from "../../verification/obligation-ledger.js";
 import type { CostBreakdown, InvocationMetering } from "../../workspace/ledger/types.js";
 import type {
   ProgressWideUnitThresholds,
@@ -52,6 +51,7 @@ export interface TimelineUnitRow {
   readonly costUsd: number;
   readonly invocations: number;
   readonly spans: readonly TimelineSpanEntry[];
+  readonly nextSpanOffset?: number;
 }
 
 export interface TimelineBreakdownEntry extends CostBreakdown {
@@ -62,6 +62,7 @@ export interface TimelinePayload {
   readonly runId: string;
   readonly revision?: number;
   readonly nextOffset?: number;
+  readonly totals?: { readonly units: number; readonly sessions: number };
   readonly generation: number;
   readonly activeWallTimeMs: number;
   readonly calendarSpanMs: number;
@@ -116,6 +117,10 @@ export interface HistoryPayload {
   readonly runId: string;
   readonly revision?: number;
   readonly nextOffset?: number;
+  readonly totals?: {
+    readonly sessions: number; readonly safePoints: number; readonly invocations: number;
+    readonly failures: number; readonly recoveries: number; readonly generations: number;
+  };
   readonly recoveries?: readonly RecoveryIntent[];
   readonly generations?: readonly GenerationChange[];
   readonly generation: number;
@@ -130,7 +135,6 @@ export interface HistoryPayload {
       readonly unverified: number;
       readonly total: number;
     };
-    readonly closure?: ClosureReport;
     readonly items: readonly ObligationRecord[];
   };
   readonly failures: readonly HistoryFailureItem[];

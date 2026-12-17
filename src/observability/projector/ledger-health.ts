@@ -1,37 +1,17 @@
 /**
- * Read-only ledger dataset loading, run-lock liveness resolution, stage
- * inference, and shared projector constants.
+ * Read-only ledger dataset loading and shared projector constants.
  *
  * @module observability/projector/ledger-health
  */
 
 import type { WideUnitModeThresholds } from "../../analysis/index.js";
-import type { CompilationUnitSpec, FrozenPlan, ObligationRecord, SafePointRecord } from "../../spec/contracts.js";
-import {
-  summarizeInvocationCosts,
-  type ActivitySpanRow,
-  type AttemptRow,
-  type CostSummary,
-  type GateResultRow,
-  type GateResultSummaryRow,
-  type InvocationLedgerRow,
-  type MergeMetricsSnapshot,
-  type RunMetaRow,
-  type RecoveryIntent,
-  type RunSessionRow,
-  type TaskRow,
-  type UnitRow,
-  type VerificationExecution,
-} from "../../workspace/run-ledger.js";
-import type { LedgerPage } from '../../workspace/ledger/types.js';
-import type { GenerationChange } from '../../workspace/ledger/types.js';
-import { readRunLedger, type LedgerAvailability } from "../ledger-availability.js";
+import type { RunLedger } from '../../workspace/run-ledger.js';
+import { readOwnedLedger, type LedgerAvailability } from "../ledger-availability.js";
 import type {
   LedgerDegradation,
   ProgressSnapshot,
   UnitProgressStatus,
 } from "../progress-types.js";
-import type { projectSessions } from "./session-projection.js";
 
 export const STAGE_META: readonly { readonly stage: number; readonly shortLabel: string; readonly title: string; readonly fullLabel: string }[] = Object.freeze([
   { stage: 0, shortLabel: 'Stage 0', title: 'Index & Baseline', fullLabel: 'Stage 0: Index & Baseline' },
@@ -88,33 +68,6 @@ export type ProjectRunStateResult =
   | { readonly ledger: Extract<LedgerAvailability, { state: 'unreadable' | 'unsupported' }>; readonly snapshot?: never; readonly degradation: LedgerDegradation };
 
 
-export interface LedgerDataset {
-  readonly meta: RunMetaRow;
-  readonly revision?: number;
-  readonly ownerSessionId?: string;
-  readonly currentStage?: number;
-  readonly plan?: FrozenPlan;
-  readonly proposedUnits?: readonly CompilationUnitSpec[];
-  readonly units: readonly UnitRow[];
-  readonly tasks: readonly TaskRow[];
-  readonly attempts: readonly AttemptRow[];
-  readonly safePoints: readonly SafePointRecord[];
-  readonly safePointHistory: readonly { readonly id: string; readonly activeLine: boolean; readonly point: SafePointRecord }[];
-  readonly recoveries: readonly RecoveryIntent[];
-  readonly generations: readonly GenerationChange[];
-  readonly invocations: readonly InvocationLedgerRow[];
-  readonly invocationPage?: readonly InvocationLedgerRow[];
-  readonly cost: CostSummary;
-  readonly gates: readonly GateResultSummaryRow[];
-  readonly gateDetails: readonly GateResultRow[];
-  readonly verifications: readonly VerificationExecution[];
-  readonly obligations: readonly ObligationRecord[];
-  readonly sessions: readonly RunSessionRow[];
-  readonly spans: readonly ActivitySpanRow[];
-  readonly cumulativeMerge: MergeMetricsSnapshot;
-}
-
-
 export function roundNum(value: number, decimals = 6): number {
   const factor = Math.pow(10, decimals);
   return Math.round(value * factor) / factor;
@@ -128,46 +81,44 @@ export function mapLedgerUnitStatus(status: string, certStatus?: string): UnitPr
   return 'pending';
 }
 
-export function readLedgerDataset(dbPath: string, invocationPage?: LedgerPage): { readonly availability: LedgerAvailability; readonly dataset?: LedgerDataset } {
-  const { availability, data } = readRunLedger(dbPath, (ledger, meta) => {
-    const invocations = ledger.listInvocations();
-    return {
+export function projectSafePoints(rows: ReturnType<RunLedger['listSafePointHistory']>) {
+  return rows.map(({ point, id, activeLine }) => ({
+    id, name: point.name, kind: point.kind, recordedAt: point.createdAt, generation: point.generation,
+    commitOid: point.commitOid, treeOid: point.treeOid, activeLine,
+  }));
+}
+
+export function readLedgerSummary(dbPath: string, bootstrap: boolean) {
+  const { availability, data } = readOwnedLedger(dbPath, (ledger, marker) => {
+    const meta = ledger.getRunMeta();
+    const ownerId = ledger.getOwnerSessionId();
+    const owner = ownerId === undefined ? undefined : ledger.getSession(ownerId);
+    if (!meta) return { opening: owner && { owner, ...marker } };
+    const stage = ledger.getStageRollup(meta.generation);
+    const cost = ledger.getCostSummary(false);
+    const convergence = (number: 4 | 5) => ({
+      summary: ledger.getConvergenceSummary(number, meta.generation, !bootstrap),
+      rounds: bootstrap ? undefined : ledger.getConvergenceRounds(number),
+    });
+    return { dataset: {
       meta,
-      revision: ledger.getRevision()?.revision,
-      ownerSessionId: ledger.getOwnerSessionId(),
+      revision: marker.revision,
+      owner,
       currentStage: ledger.getCurrentStage(),
       plan: ledger.getActivePlan(),
       proposedUnits: ledger.getProposedUnits(),
       units: ledger.listUnits(),
       tasks: ledger.listTasks(),
-      attempts: ledger.listAttempts(),
-      safePoints: ledger.listSafePoints(),
-      safePointHistory: ledger.listSafePointHistory(),
-      recoveries: ledger.listRecoveries(),
-      generations: ledger.listGenerationChanges(),
-      invocations,
-      invocationPage: invocationPage && ledger.listInvocations({ page: invocationPage }),
-      cost: summarizeInvocationCosts(invocations),
-      gates: ledger.listGateResultSummaries(),
-      gateDetails: ledger.listGateResults(),
-      verifications: ledger.listVerifications(),
-      obligations: ledger.listObligations(),
-      sessions: ledger.listSessions(),
-      spans: ledger.listSpans(),
+      activity: ledger.getGraphActivity(meta.generation),
+      safePointHistory: bootstrap ? ledger.listSafePointHistory({ page: { offset: 0, limit: 20 }, newest: true }).reverse() : ledger.listSafePointHistory(),
+      cost, stage,
+      stage4: convergence(4),
+      stage5: convergence(5),
+      openObligations: ledger.getOpenObligationCounts(),
+      obligationItems: bootstrap ? undefined : ledger.listObligations(),
+      sessions: ledger.getSessionRollup(bootstrap ? { offset: 0, limit: 20 } : undefined, bootstrap),
       cumulativeMerge: ledger.getCumulativeMergeMetrics(),
-    };
+    } };
   });
-  return { availability, ...(data ? { dataset: data } : {}) };
+  return { availability, dataset: data?.dataset, opening: data?.opening };
 }
-
-export interface InternalProjectRunStateResult {
-  readonly snapshot?: ProgressSnapshot;
-  readonly dataset?: LedgerDataset;
-  readonly ledger: LedgerAvailability;
-  readonly sessionProj?: ReturnType<typeof projectSessions>;
-}
-
-/**
- * Project state and report ledger availability explicitly, including failures.
- * Uninitialized ledgers may use other state files; failed ledgers supply no snapshot.
- */

@@ -331,17 +331,21 @@ export function mapGateResult(row: RawRow): GateResultRow {
   const sessionId = optStr(row['session_id']);
   const profileId = optStr(row['execution_profile_id']);
   const verificationStatus = optStr(row['execution_status']);
+  const verificationTree = optStr(row['execution_tree_oid']);
   const evidence = {
     ...(evidenceRaw !== undefined ? parseJsonWithSchema(evidenceRaw, JsonRecordSchema, `gate_results.evidence_json (${id})`) : {}),
     ...(profileId !== undefined ? { verificationProfileId: profileId } : {}),
     ...(verificationStatus !== undefined ? { runPassed: verificationStatus === 'passed' } : {}),
+    ...(verificationTree !== undefined && verificationTree !== row['tree_oid'] ? { verificationTreeOid: verificationTree } : {}),
   };
   return {
     id,
     generation: num(row['generation']),
     stage: optNum(row['stage']),
-    spanId: optStr(row['span_id']),
+    spanId: optStr(row['execution_span_id']),
     verificationId: optStr(row['verification_id']),
+    sourceGateId: optStr(row['source_gate_id']),
+    decisionKind: row['decision_kind'] === 'deferral' || row['decision_kind'] === 'assurance' ? row['decision_kind'] : undefined,
     scopeKind: str(row['scope_kind']),
     scopeId: str(row['scope_id']),
     gateName: str(row['gate_name']),
@@ -373,6 +377,7 @@ export function mapVerification(row: RawRow): VerificationExecution {
     scopeKind: str(row['scope_kind']),
     scopeId: str(row['scope_id']),
     treeOid: str(row['tree_oid']),
+    verificationTreeOid: str(row['verification_tree_oid']),
     profileId: optStr(row['profile_id']),
     cold: row['cold'] === 1,
     status: VerificationStatusSchema.parse(row['status']),

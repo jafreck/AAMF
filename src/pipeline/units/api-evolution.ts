@@ -15,7 +15,7 @@
 
 import { launchStageAgent } from '../runtime/context.js';
 import type { ApiEvolutionContext } from '../runtime/capabilities.js';
-import { verificationService } from '../../verification/workspace/gates.js';
+import { runApiEvolutionUnitChecks } from './verification.js';
 import { createHash, randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
@@ -218,7 +218,7 @@ export class ApiEvolutionCoordinator {
             });
 
             // Step (a): Verify unitBuild(U) + unitTest(U) + unitLint(U)
-            const unitCheck = await verificationService(this.ctx).unit({
+            const unitCheck = await runApiEvolutionUnitChecks(this.ctx, {
               ctx: this.ctx,
               unit: targetUnit,
               worktreePath: lease.path,
@@ -295,7 +295,7 @@ export class ApiEvolutionCoordinator {
 
           for (const depUnit of activeDependents) {
             const candidate = new CandidateWorkspace(this.ctx.gitRepo, lease.path, this.ctx.excludeMatcher, candidateTreeOid);
-            const depCheck = await verificationService(this.ctx).unit({
+            const depCheck = await runApiEvolutionUnitChecks(this.ctx, {
               ctx: this.ctx,
               unit: depUnit,
               worktreePath: lease.path,
@@ -335,7 +335,7 @@ export class ApiEvolutionCoordinator {
               const failures: string[] = [];
               const results: GateResult[] = [];
               for (const checkUnit of units) {
-                const checkRes = await verificationService(this.ctx).unit({
+                const checkRes = await runApiEvolutionUnitChecks(this.ctx, {
                   ctx: this.ctx,
                   unit: checkUnit,
                   worktreePath: lease.path,
@@ -490,7 +490,7 @@ export class ApiEvolutionCoordinator {
               const results: GateResult[] = [];
               for (const checkUnit of [targetUnit, ...activeDependents]) {
                 const candidate = new CandidateWorkspace(this.ctx.gitRepo, rebaseCtx.worktreePath, this.ctx.excludeMatcher, rebaseCtx.treeOid);
-                const checkRes = await verificationService(this.ctx).unit({
+                const checkRes = await runApiEvolutionUnitChecks(this.ctx, {
                   ctx: this.ctx,
                   unit: checkUnit,
                   worktreePath: rebaseCtx.worktreePath,

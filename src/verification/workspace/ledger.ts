@@ -3,29 +3,27 @@ import type { GateResult } from '../../spec/contracts.js';
 import type { RecordGateResultInput, RunLedger } from '../../workspace/run-ledger.js';
 import type { GateRunSummary } from '../gate-runner.js';
 
-export type GateResultRecorder = Pick<RunLedger, 'recordGateResult' | 'getGateResult' | 'beginVerification' | 'endVerification'>;
+export type GateResultRecorder = Pick<RunLedger, 'recordGateDisposition' | 'getGateResult' | 'beginVerification' | 'endVerification'>;
 
 export interface GateResultLedgerContext {
   readonly ledger: GateResultRecorder;
   readonly sessionId?: string;
-  getActivity?(): { readonly spanId: string; readonly stage: number } | undefined;
+  getActivity?(): { readonly spanId: string; readonly stage: number; readonly lifecycle?: 'spine' | 'integrate' } | undefined;
 }
 
-export function gateReceiptInputs(
+function gateReceiptInput(
   ctx: GateResultLedgerContext,
   scopeKind: string,
   scopeId: string,
-  results: readonly GateResult[],
-  options?: { readonly idPrefix?: string; readonly stage?: number },
-): RecordGateResultInput[] {
-  const activity = ctx.getActivity?.();
-  const stage = options?.stage ?? activity?.stage;
-  return results.map(result => {
-    return {
-      id: `${options?.idPrefix ?? scopeKind}:${scopeId}:${result.gateName}:${randomUUID().slice(0, 8)}`,
+  result: GateResult,
+  id: string,
+  stage: number | undefined,
+  spanId: string | undefined,
+): RecordGateResultInput {
+  return {
+      id,
       stage,
-      ...(stage === activity?.stage ? { spanId: activity?.spanId } : {}),
-      ...(result.verificationId !== undefined ? { verificationId: result.verificationId } : {}),
+      spanId,
       scopeKind,
       scopeId,
       gateName: result.gateName,
@@ -37,8 +35,24 @@ export function gateReceiptInputs(
       deferralReason: result.deferralReason,
       durationMs: result.durationMs,
       sessionId: ctx.sessionId,
-    };
-  });
+  };
+}
+
+export function taskVerificationScope(ctx: GateResultLedgerContext, unitId: string, taskId: string) {
+  const lifecycle = ctx.getActivity?.()?.lifecycle;
+  return { stage: 3, kind: lifecycle ?? 'task', id: lifecycle ? unitId : taskId };
+}
+
+export function recordGateDispositionToLedger(
+  ctx: GateResultLedgerContext, generation: number, scopeKind: string, scopeId: string, result: GateResult,
+  decisionKind: 'deferral' | 'assurance', decisionContext: string, stage?: number,
+): void {
+  const activity = ctx.getActivity?.();
+  const selectedStage = stage ?? activity?.stage;
+  const input = gateReceiptInput(ctx, scopeKind, scopeId, {
+    ...result, evidence: { ...result.evidence, decisionContext },
+  }, randomUUID(), selectedStage, activity?.stage === selectedStage ? activity?.spanId : undefined);
+  ctx.ledger.recordGateDisposition(generation, { ...input, decisionKind, sourceGateId: null });
 }
 
 export function recordGateResultsToLedger(
@@ -47,44 +61,54 @@ export function recordGateResultsToLedger(
   scopeKind: string,
   scopeId: string,
   results: readonly GateResult[],
-  options?: { readonly idPrefix?: string; readonly stage?: number },
 ): void {
-  const decisions = results.filter(result => {
-    if (result.gateReceiptId === undefined) return true;
-    const recorded = ctx.ledger.getGateResult(result.gateReceiptId);
-    if (!recorded || recorded.verificationId !== result.verificationId || recorded.treeOid !== result.treeOid) {
-      throw new Error(`Missing or mismatched gate receipt ${result.gateReceiptId}`);
+  for (const result of results) {
+    const recorded = result.gateReceiptId === undefined ? undefined : ctx.ledger.getGateResult(result.gateReceiptId);
+    if (!recorded?.verificationId || recorded.verificationId !== result.verificationId || recorded.treeOid !== result.treeOid
+      || recorded.gateName !== result.gateName || recorded.scopeKind !== scopeKind || recorded.scopeId !== scopeId
+      || recorded.generation !== generation || recorded.sessionId !== ctx.sessionId) {
+      throw new Error(`Missing or mismatched execution receipt for gate ${result.gateName}`);
     }
-    return recorded.passed !== result.passed || recorded.deferred !== (result.deferred ?? false);
-  });
-  for (const input of gateReceiptInputs(ctx, scopeKind, scopeId, decisions.map(result => ({
-    ...result,
-    // A caller can record a new policy disposition without rewriting the gate's actual outcome.
-    verificationId: undefined,
-    evidence: { ...result.evidence, ...(result.gateReceiptId ? { gateReceiptId: result.gateReceiptId } : {}) },
-  })), options)) {
-    ctx.ledger.recordGateResult(generation, input);
+    if (recorded.passed === result.passed && recorded.deferred === (result.deferred ?? false)) continue;
+    const activity = ctx.getActivity?.();
+    const input = gateReceiptInput(ctx, scopeKind, scopeId, result, randomUUID(), recorded.stage,
+      activity?.stage === recorded.stage ? activity?.spanId : undefined);
+    ctx.ledger.recordGateDisposition(generation, { ...input, decisionKind: result.deferred ? 'deferral' : 'assurance', sourceGateId: recorded.id });
   }
 }
 
-export async function runRecordedGateExecution(
+export async function runRecordedGate(
+  ctx: GateResultLedgerContext, generation: number, scope: ExecutionScope, run: () => Promise<GateResult>,
+): Promise<GateResult> {
+  const summary = await runRecordedGateExecution(ctx, generation, scope, async () => {
+    const result = await run();
+    return { passed: result.passed, results: [result] };
+  });
+  return summary.results[0]!;
+}
+
+type ExecutionScope = {
+  readonly kind: string; readonly id: string; readonly treeOid: string; readonly stage: number | null;
+  readonly verificationTreeOid?: string;
+  readonly profileId?: string; readonly cold?: boolean;
+};
+
+export async function runRecordedGateExecution<T extends Pick<GateRunSummary, 'passed' | 'results'>>(
   ctx: GateResultLedgerContext,
   generation: number,
-  scope: {
-    readonly kind: string; readonly id: string; readonly treeOid: string; readonly stage?: number;
-    readonly profileId?: string; readonly cold?: boolean;
-  },
-  run: () => Promise<Pick<GateRunSummary, 'passed' | 'results'>>,
+  scope: ExecutionScope,
+  run: () => Promise<T>,
   decorate?: (summary: Pick<GateRunSummary, 'passed' | 'results'>, id: string) => readonly GateResult[],
-): Promise<GateRunSummary> {
+): Promise<T & GateRunSummary> {
   const activity = ctx.getActivity?.();
-  const stage = scope.stage ?? activity?.stage;
+  const stage = scope.stage ?? undefined;
   const spanId = activity?.stage === stage ? activity?.spanId : undefined;
   const id = ctx.ledger.beginVerification(generation, {
-    stage, scopeKind: scope.kind, scopeId: scope.id, treeOid: scope.treeOid, spanId,
+    stage: scope.stage, scopeKind: scope.kind, scopeId: scope.id, treeOid: scope.treeOid, spanId: spanId ?? null,
+    verificationTreeOid: scope.verificationTreeOid,
     profileId: scope.profileId, cold: scope.cold,
   });
-  let summary: Pick<GateRunSummary, 'passed' | 'results'>;
+  let summary: T;
   try {
     summary = await run();
   } catch (error) {
@@ -94,9 +118,8 @@ export async function runRecordedGateExecution(
   const results = (decorate?.(summary, id) ?? summary.results).map((result, index) => ({
     ...result, verificationId: id, gateReceiptId: `${id}:${index}`,
   }));
-  const inputs = gateReceiptInputs(ctx, scope.kind, scope.id, results, { stage });
   ctx.ledger.endVerification(generation, id, summary.passed,
-    inputs.map((input, index) => ({ ...input, id: results[index]!.gateReceiptId })));
+    results.map(result => gateReceiptInput(ctx, scope.kind, scope.id, result, result.gateReceiptId, stage, spanId)));
   return {
     ...summary, treeOid: scope.treeOid, results, failedResults: results.filter(result => !result.passed),
     totalDurationMs: results.reduce((duration, result) => duration + result.durationMs, 0),

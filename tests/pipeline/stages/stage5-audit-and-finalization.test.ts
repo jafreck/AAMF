@@ -378,7 +378,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     const tree = 'b'.repeat(40);
     const record = (checks: readonly [string, boolean][]) => {
       const id = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: tree,
-        cold: true, profileId: verificationProfileId(ws.spec) });
+        cold: true, profileId: verificationProfileId(ws.spec), spanId: null });
       ledger.endVerification(0, id, checks.every(([, passed]) => passed), checks.map(([kind, passed]) => ({
         id: `${id}:${kind}`, stage: 4, scopeKind: 'stage', scopeId: 'oracle', gateName: `oracle-${kind}`,
         treeOid: tree, passed, findings: [], evidence: { gateKind: kind }, durationMs: 1,
@@ -465,7 +465,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
         }] : []);
       },
       resolver: async (req) => {
-        if (req.taskId?.includes('cold-repair')) {
+        if (req.prompt.includes('Stage 5 Cold-Cache Certification Repair')) {
           await writeTargetFile(req.cwd, file, 'pub fn run_core() -> i32 { /* COLD_REGRESSION */ 0 }\n');
           await writeTargetFile(req.cwd, 'target/resolver-only', 'dirty cache');
         } else {
@@ -504,7 +504,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     const fixes: string[] = [];
     const result = await ws.makeRuntime({
       resolver: async (req) => {
-        const version = req.taskId?.includes('cold-repair') ? 'cold' : 'docs';
+        const version = req.prompt.includes('Stage 5 Cold-Cache Certification Repair') ? 'cold' : 'docs';
         fixes.push(version);
         await writeTargetFile(req.cwd, 'Cargo.lock', version);
         return makeResolverOk('Reconciled Cargo.lock');
@@ -1003,7 +1003,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
     const passingAuditRows = ledger
       .listGateResults({ generation: 0, treeOid: result.stage5!.verifiedTree })
-      .filter((r) => r.gateName === 'verified-cross-unit-audit' && r.passed);
+      .filter((r) => r.gateName === 'verified-cross-unit-audit' && r.passed && r.decisionKind === 'assurance');
     expect(passingAuditRows).toHaveLength(1);
     const checkedFiles = passingAuditRows[0]!.evidence?.['checkedFiles'] as string[];
     expect(checkedFiles).toContain('crates/core/src/impl_core.rs');
@@ -1100,7 +1100,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
             return makeStage5AuditResponse(req, remaining);
           },
           resolver: async (req) => {
-            if (req.taskId?.startsWith('stage5-cold-repair-')) {
+            if (req.prompt.includes('Stage 5 Cold-Cache Certification Repair')) {
               coldRepairCalls += 1;
               expect(req.prompt).toContain('Stage 5 Cold-Cache Certification Repair');
               await writeTargetFile(
@@ -1160,7 +1160,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
               return makeStage5AuditResponse(req, remaining);
             },
             resolver: async (req) => {
-              if (req.taskId?.startsWith('stage5-cold-repair-')) {
+              if (req.prompt.includes('Stage 5 Cold-Cache Certification Repair')) {
                 failedColdRepairCalls += 1;
                 await writeTargetFile(
                   req.cwd,
@@ -1251,7 +1251,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
           },
           resolver: async (req) => {
             wpCalls += 1;
-            if (req.taskId?.includes('wp-1')) {
+            if (req.prompt.includes('`parity:core:m1`')) {
               await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* M1_DONE */ 1 }\n');
               return makeResolverOk('Fixed m1', { resolvedFindingIds: ['parity:core:m1'] });
             }
@@ -1273,7 +1273,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     ledgerCheck.close();
 
     // Run 2: Resume drains ONLY wp-2 (never re-runs wp-1) and completes cleanly!
-    const resumedTaskIds: string[] = [];
+    const resumedPrompts: string[] = [];
     const resumed = await ws
       .makeRuntime({
         auditor: async (req) => {
@@ -1289,7 +1289,8 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
           return makeStage5AuditResponse(req, remaining);
         },
         resolver: async (req) => {
-          resumedTaskIds.push(req.taskId ?? '');
+          expect(req.taskId).toBeUndefined();
+          resumedPrompts.push(req.prompt);
           await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* M2_DONE */ 1 }\n');
           return makeResolverOk('Fixed m2 on resume', { resolvedFindingIds: ['parity:app:m2'] });
         },
@@ -1298,8 +1299,8 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
 
     expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(wpCalls).toBe(2);
-    expect(resumedTaskIds).toHaveLength(1);
-    expect(resumedTaskIds[0]).toContain('wp-2');
+    expect(resumedPrompts).toHaveLength(1);
+    expect(resumedPrompts[0]).toContain('`parity:app:m2`');
 
     // Also verify corrupt flow_snapshots row logs warning and recovers cleanly
     const wsCorrupt = await harness.setupWorkspace({ label: 'stage5-corrupt-snapshot', maxConvergenceRounds: 4 });

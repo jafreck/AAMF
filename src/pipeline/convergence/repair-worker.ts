@@ -68,7 +68,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
   const blockingFindingsById = new Map(batch.findings.map((f) => [f.id, f]));
   const totalPackages = batch.packages.length;
   const pkg = batch.packages[wpIdx]!;
-  const taskId = `${stageTag}-wp-${pkg.id}-r${globalRound}`;
   if (ctx.signal?.aborted) {
     throw new Error(
       `Stage ${stage} remediation batch (${scopeLabel}) cancelled before ${pkg.id}`,
@@ -80,7 +79,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
     {
       stage,
       kind: resolverSpanKind,
-      taskId,
       ...(parentSpanId ? { parentSpanId } : {}),
       label: `Stage ${stage} WP ${wpIdx + 1}/${totalPackages}: ${pkg.title}`,
       meta: {
@@ -193,7 +191,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           role: 'resolver',
           stage,
           generation,
-          taskId,
           prompt,
           workspace: lease,
           readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
@@ -320,7 +317,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
             role: 'resolver',
             stage,
             generation,
-            taskId: `${stageTag}-wp-${pkg.id}-r${globalRound}-retry${retryIdx + 1}`,
             prompt: retryPrompt,
             workspace: lease,
             readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],

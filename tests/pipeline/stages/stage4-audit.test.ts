@@ -957,12 +957,11 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       const auditGates = ledger
         .listGateResults({ generation, scopeId: 'verified' })
         .filter((g) => g.gateName === 'verified-cross-unit-audit');
-      expect(auditGates).toHaveLength(2);
-      expect(auditGates[0]!.passed).toBe(false);
-      expect(auditGates[1]!.passed).toBe(true);
-      expect(auditGates[1]!.treeOid).toBe(res.stage5?.verifiedTree);
+      expect(auditGates.filter(g => g.verificationId)).toMatchObject([{ passed: false }, { passed: true }]);
+      const finalGate = auditGates.find(g => g.decisionKind === 'assurance' && g.passed)!;
+      expect(finalGate.treeOid).toBe(res.stage5?.verifiedTree);
 
-      const finalShards = auditGates[1]!.evidence?.['shards'] as Array<Record<string, unknown>>;
+      const finalShards = finalGate.evidence?.['shards'] as Array<Record<string, unknown>>;
       expect(finalShards.map((s) => `${String(s['id'])}:${String(s['passed'])}`)).toEqual([
         'public-boundary:public-api:true',
         'integrator:engine:true',
@@ -1186,6 +1185,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
   // ─── 3. Direct Unit/Integration Regression Tests for Edge Cases ───────────
 
+  const directAuditLedgers: RunLedger[] = [];
+  afterAll(() => directAuditLedgers.forEach(ledger => ledger.close()));
   function makeDirectAuditContext(options: {
     readonly spec: MigrationSpec;
     readonly signal?: AbortSignal;
@@ -1205,8 +1206,12 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     readonly onLogInfo?: (msg: string) => void;
   }): PipelineContext {
     let spanCounter = 0;
+    const ledger = new RunLedger(':memory:');
+    ledger.initRun({ runId: 'direct-audit', planHash: 'plan', activeCommit: 'commit' });
+    directAuditLedgers.push(ledger);
     return {
       spec: options.spec,
+      ledger,
       getGeneration: () => 0,
       ...(options.signal ? { signal: options.signal } : {}),
       logger: {

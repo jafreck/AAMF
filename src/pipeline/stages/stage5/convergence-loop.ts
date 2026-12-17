@@ -34,8 +34,8 @@ import {
   hasBehavioralOracleOnTree,
   prepareStageCheckpointForResume,
   readIntegrationTip,
-  recordStageGates,
 } from '../../convergence/helpers.js';
+import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
 import {
   recoverRemediationBatchFence,
   resumeRemediationBatch,
@@ -402,7 +402,6 @@ export async function runStage5AuditConvergenceLoop(
                         : {}),
                       ...(auditSpanId ? { auditSpanId } : {}),
                     });
-                    if (!out.passed) recordStageGates(ctx, 5, generation, scopeLabel, [out]);
                     return out;
                   },
                 );
@@ -622,7 +621,10 @@ export async function runStage5AuditConvergenceLoop(
                     if (openFindings.length > 0) {
                       const failedGate = makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings);
                       auditResult = failedGate;
-                      recordStageGates(ctx, 5, generation, scopeLabel, [failedGate]);
+                      recordGateDispositionToLedger(ctx, generation, 'stage', scopeLabel, {
+                        ...failedGate, evidence: { ...failedGate.evidence, confirmationGateReceiptId: confirmRes.gateReceiptId },
+                      },
+                        'assurance', 'Cross-unit audit confirmation left unresolved findings', 5);
                     } else {
                       for (const st of auditState.shardStates.values()) {
                         if (st.pendingConfirmation) {

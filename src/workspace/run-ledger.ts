@@ -47,8 +47,11 @@ import {
   upsertUnitOp,
 } from './ledger/entities.js';
 import {
+  beginVerificationOp,
   clearStage4PendingHandoffOp,
   deleteFlowSnapshotOp,
+  endVerificationOp,
+  getGateResultRow,
   getFlowSnapshotRow,
   getLatestFlowStatusRow,
   getStageOutputsMap,
@@ -56,12 +59,14 @@ import {
   listGateResultRows,
   listGateResultSummaryRows,
   loadStage4PendingHandoffRow,
-  recordGateResultOp,
+  recordGateDispositionOp,
   saveFlowSnapshotOp,
   saveStage4PendingHandoffOp,
 } from './ledger/gates-and-flows.js';
-import { decodeInvocationMetering, mapGateResult, mapInvocation, mapSafePoint, mapSession, mapVerification, type RawRow } from './ledger/mappers.js';
-import {  } from './ledger/mappers.js';
+import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification, type RawRow } from './ledger/mappers.js';
+import { readConvergenceRoundCount, readConvergenceRows, readConvergenceSummary, readCostRollup, readGraphActivity,
+  readHistoricalUnitEvidence, readHistoryCounts, readHistoryFailures, readObligationCounts, readOpenObligations, readSessionRollup, readStageRollup,
+  readTimelineUnitMetrics, readUnitBreakdown } from './ledger/view-queries.js';
 import {
   abortIntentOp,
   beginRecoveryOp,
@@ -132,10 +137,12 @@ import {
   type ListInvocationsFilter,
   type ListAttemptsFilter,
   type ListGateResultsFilter,
+  type LedgerPage,
   type MergeMetricsSnapshot,
   type PendingIntentInput,
   type PromotionCut,
   type RecordAttemptInput,
+  type RecordGateDispositionInput,
   type RecordGateResultInput,
   type RecordInvocationInput,
   type RecoveryIntent,
@@ -192,6 +199,7 @@ export type {
   PendingIntentInput,
   PromotionCut,
   RecordAttemptInput,
+  RecordGateDispositionInput,
   RecordGateResultInput,
   RecordInvocationInput,
   RecoveryIntent,
@@ -364,12 +372,12 @@ export class RunLedger {
     return getRecoveryRow(this.db);
   }
 
-  listRecoveries(): RecoveryIntent[] {
-    return listRecoveryRows(this.db);
+  listRecoveries(page?: LedgerPage): RecoveryIntent[] {
+    return listRecoveryRows(this.db, page);
   }
 
-  listGenerationChanges(): GenerationChange[] {
-    return listGenerationChangesOp(this.db);
+  listGenerationChanges(page?: LedgerPage): GenerationChange[] {
+    return listGenerationChangesOp(this.db, page);
   }
 
   beginRecovery(input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>): RecoveryIntent {
@@ -497,75 +505,28 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => deleteObligationOp(this.db, obligationId));
   }
 
-  recordGateResult(expectedGeneration: number, input: RecordGateResultInput): void {
-    this.withImmediateTx(expectedGeneration, () => this.writeGateResult(expectedGeneration, input));
+  recordGateDisposition(expectedGeneration: number, input: RecordGateDispositionInput): void {
+    this.withImmediateTx(expectedGeneration, () => {
+      this.requireExecutionSession(input.sessionId);
+      recordGateDispositionOp(this.db, expectedGeneration, input);
+    });
   }
 
   getGateResult(id: string): GateResultRow | undefined {
-    const row = this.db.prepare(`SELECT g.*, v.profile_id AS execution_profile_id, v.status AS execution_status
-      FROM gate_results g LEFT JOIN verification_runs v ON g.verification_id = v.id WHERE g.id = ?`).get(id);
-    return row && mapGateResult(row);
+    return getGateResultRow(this.db, id);
   }
 
-  beginVerification(generation: number, input: {
-    readonly stage?: number;
-    readonly scopeKind: string;
-    readonly scopeId: string;
-    readonly treeOid: string;
-    readonly spanId?: string;
-    readonly profileId?: string;
-    readonly cold?: boolean;
-  }): string {
-    return this.withImmediateTx(generation, () => {
-      if (this.sessionId !== undefined && input.stage !== undefined && input.spanId === undefined) {
-        throw new LedgerFactError('Verification execution requires an activity span');
-      }
-      this.assertScopedSpan(generation, input.stage, input.spanId);
-      const id = randomUUID();
-      this.db.prepare(`INSERT INTO verification_runs
-        (id, generation, session_id, span_id, stage, scope_kind, scope_id, tree_oid, profile_id, cold, status, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', ?)`)
-        .run(id, generation, this.sessionId ?? null, input.spanId ?? null, input.stage ?? null, input.scopeKind, input.scopeId,
-          input.treeOid, input.profileId ?? null, input.cold === true ? 1 : 0, new Date().toISOString());
-      return id;
-    });
+  beginVerification(generation: number, input: Parameters<typeof beginVerificationOp>[3]): string {
+    return this.withImmediateTx(generation, () => beginVerificationOp(this.db, generation, this.sessionId, input));
   }
 
   endVerification(generation: number, id: string, passed: boolean, gates: readonly RecordGateResultInput[]): void {
-    this.withImmediateTx(generation, () => {
-      const result = this.db.prepare(`UPDATE verification_runs SET status = ?, ended_at = ?
-        WHERE id = ? AND session_id IS ? AND generation = ? AND status = 'started'`)
-        .run(passed ? 'passed' : 'failed', new Date().toISOString(), id, this.sessionId ?? null, generation);
-      if (result.changes !== 1) throw new LedgerFactError(`No matching open verification execution: ${id}`);
-      for (const gate of gates) this.writeGateResult(generation, { ...gate, verificationId: id });
-    });
+    this.withImmediateTx(generation, () => endVerificationOp(this.db, generation, this.sessionId, id, passed, gates));
   }
 
   listVerifications(generation?: number, treeOid?: string): VerificationExecution[] {
     return this.db.prepare('SELECT * FROM verification_runs WHERE (? IS NULL OR generation = ?) AND (? IS NULL OR tree_oid = ?) ORDER BY rowid')
       .all(generation ?? null, generation ?? null, treeOid ?? null, treeOid ?? null).map(mapVerification);
-  }
-
-  private writeGateResult(generation: number, input: RecordGateResultInput): void {
-    if (this.sessionId !== undefined) this.requireExecutionSession(input.sessionId);
-    this.assertScopedSpan(generation, input.stage, input.spanId);
-    if (input.verificationId !== undefined && !this.db.prepare(`SELECT 1 FROM verification_runs
-      WHERE id = ? AND generation = ? AND session_id IS ? AND stage IS ? AND scope_kind = ? AND scope_id = ? AND tree_oid = ?
-        AND status IN ('passed','failed')`).get(input.verificationId, generation, input.sessionId ?? null,
-      input.stage ?? null, input.scopeKind, input.scopeId, input.treeOid)) {
-      throw new LedgerFactError(`Gate ${input.id} has a mismatched verification execution: ${input.verificationId}`);
-    }
-    const unitId = input.scopeKind === 'unit' ? input.scopeId
-      : input.scopeKind === 'task' ? this.getTask(input.scopeId)?.unitId : input.unitId;
-    recordGateResultOp(this.db, generation, { ...input, unitId });
-  }
-
-  private assertScopedSpan(generation: number, stage?: number, spanId?: string): void {
-    if (spanId !== undefined && !this.db.prepare(`SELECT 1 FROM activity_spans
-      WHERE span_id = ? AND generation = ? AND stage IS ? AND session_id IS ?`)
-      .get(spanId, generation, stage ?? null, this.sessionId ?? null)) {
-      throw new LedgerFactError(`Mismatched activity span: ${spanId}`);
-    }
   }
 
   saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void {
@@ -599,8 +560,10 @@ export class RunLedger {
     return listSafePointRows(this.db, filter);
   }
 
-  listSafePointHistory(): { readonly id: string; readonly activeLine: boolean; readonly point: SafePointRecord }[] {
-    return this.db.prepare('SELECT rowid AS id, * FROM safe_points ORDER BY rowid').all().map(row => ({
+  listSafePointHistory(options?: { page?: LedgerPage; newest?: boolean; activeLine?: boolean }): { readonly id: string; readonly activeLine: boolean; readonly point: SafePointRecord }[] {
+    const { page, newest, activeLine } = options ?? {};
+    return this.db.prepare(`SELECT rowid AS id, * FROM safe_points ${activeLine ? 'WHERE active_line = 1' : ''}
+      ORDER BY rowid ${newest ? 'DESC' : 'ASC'} ${page ? 'LIMIT ? OFFSET ?' : ''}`).all(...(page ? [page.limit, page.offset] : [])).map(row => ({
       id: String(row['id']), activeLine: row['active_line'] === 1, point: mapSafePoint(row),
     }));
   }
@@ -620,15 +583,15 @@ export class RunLedger {
 
   listEffectiveGateResults(generation: number, treeOid: string): GateResultRow[] {
     return this.getVerificationSourceGenerations(generation, treeOid).flatMap(source =>
-      this.listGateResults({ generation: source, treeOid }).filter(gate => source === generation || gate.passed));
+      this.listGateResults({ generation: source, treeOid, passed: source === generation ? undefined : true }));
   }
 
   getSafePoint(name: string): SafePointRecord | undefined {
     return getSafePointRow(this.db, name);
   }
 
-  listUnits(): UnitRow[] {
-    return listUnitRows(this.db);
+  listUnits(page?: LedgerPage): UnitRow[] {
+    return listUnitRows(this.db, page);
   }
 
   getUnit(unitId: string): UnitRow | undefined {
@@ -651,7 +614,7 @@ export class RunLedger {
     return getLatestAttemptRow(this.db, taskId, generation);
   }
 
-  listObligations(filter?: { readonly status?: ObligationStatus; readonly unitId?: string }): ObligationRecord[] {
+  listObligations(filter?: { readonly status?: ObligationStatus; readonly unitId?: string; readonly page?: LedgerPage }): ObligationRecord[] {
     return listObligationRows(this.db, filter);
   }
 
@@ -729,8 +692,31 @@ export class RunLedger {
     return getTokenBudgetUsageRow(this.db);
   }
 
-  getCostSummary(): CostSummary {
-    return summarizeInvocationCosts(this.listInvocations());
+  getCostSummary(breakdowns = true): CostSummary {
+    return readCostRollup(this.db, breakdowns);
+  }
+
+  getStageRollup(generation: number) { return readStageRollup(this.db, generation); }
+  getSessionRollup(page?: LedgerPage, newest = false) { return readSessionRollup(this.db, page, newest); }
+  getGraphActivity(generation: number) { return readGraphActivity(this.db, generation); }
+  getConvergenceSummary(stage: 4 | 5, generation: number, full = false) {
+    return readConvergenceSummary(this.db, stage, generation, full);
+  }
+  getConvergenceRounds(stage: 4 | 5, page?: LedgerPage) {
+    return readConvergenceRows(this.db, stage, page);
+  }
+  countConvergenceRounds(stage: 4 | 5): number { return readConvergenceRoundCount(this.db, stage); }
+  getOpenObligationCounts() { return readOpenObligations(this.db); }
+  getHistoryCounts() { return readHistoryCounts(this.db); }
+  getObligationCounts() { return readObligationCounts(this.db); }
+  listHistoryFailures(page?: LedgerPage) { return readHistoryFailures(this.db, page); }
+  getHistoricalUnitEvidence() { return readHistoricalUnitEvidence(this.db); }
+  getTimelineUnitMetrics(unitId: string, generation: number) { return readTimelineUnitMetrics(this.db, unitId, generation); }
+  getUnitBreakdown(unitId: string, generation?: number) { return readUnitBreakdown(this.db, unitId, generation); }
+  countUnits() { return Number(this.db.prepare('SELECT COUNT(*) AS count FROM units').get()!['count']); }
+  getActiveLineSafePoint(name: string) {
+    const row = this.db.prepare('SELECT * FROM safe_points WHERE name = ? AND active_line = 1 ORDER BY rowid LIMIT 1').get(name);
+    return row && mapSafePoint(row);
   }
 
   getFailures(generation?: number): FailureSummary {

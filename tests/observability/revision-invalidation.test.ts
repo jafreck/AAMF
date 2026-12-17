@@ -61,6 +61,8 @@ it('keeps bounded transcript tails independent of invocation facts and excludes 
       expect(html).toContain('opaque-id');
       expect(html).not.toContain('RAW-EVIDENCE-NOT-EXPORTED');
       expect(html).not.toContain('Grown transcript');
+      ledger.endSpan(spanId, { status: 'failed' });
+      await expect(exportRecordedVisualization(snapshot!, run)).rejects.toThrow(/Run changed while exporting/);
     } finally {
       ledger.close();
       await rm(dir, { recursive: true, force: true });

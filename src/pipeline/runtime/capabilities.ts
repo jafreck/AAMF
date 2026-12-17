@@ -192,6 +192,7 @@ export interface UnitRepairContext
 export interface ApiEvolutionContext
   extends WorktreeExecutionContext,
     AgentDispatchContext,
+    SpanLifecycleContext,
     VerificationContext,
     LedgerContext,
     MergeQueueContext,

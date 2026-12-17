@@ -4,7 +4,7 @@ import type {
   ActivitySpanRow, LedgerPage, ListAttemptsFilter, ListGateResultsFilter, ListInvocationsFilter, ListSpansFilter, RunMetaRow,
 } from '../../workspace/ledger/types.js';
 import { evaluateRunAssurance } from '../../verification/assurance.js';
-import { readRunLedger, throwIfLedgerFailed } from '../ledger-availability.js';
+import { readOwnedLedger, throwIfLedgerFailed } from '../ledger-availability.js';
 import { STAGE_META } from '../projector/ledger-health.js';
 import { taskStatus } from '../projector/stage-projection.js';
 import { computeUnitBreakdown, loadDiagnosticEvidence } from './artifacts.js';
@@ -34,7 +34,9 @@ function entityScope(kind: InspectionEntityKind, id: string): Scope {
       return { invocations: { unitId: id }, attempts: { unitId: id }, gates: { unitId: id }, spans: { unitId: id }, logs: { unitId: id } };
     case 'task': {
       const lifecycle = /^(spine|integrate):(.+)$/.exec(id);
-      if (lifecycle) return { spans: { kind: lifecycle[1], unitId: lifecycle[2] } };
+      if (lifecycle) return { spans: { kind: lifecycle[1], unitId: lifecycle[2] },
+        invocations: { lifecycle: { kind: lifecycle[1]!, unitId: lifecycle[2]! } },
+        gates: { scopeKind: lifecycle[1], scopeId: lifecycle[2] } };
       return { invocations: { taskId: id }, attempts: { taskId: id }, gates: { scopeKind: 'task', scopeId: id },
         spans: { taskId: id }, logs: { taskId: id } };
     }
@@ -82,8 +84,8 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
       const stage = scope.spans?.stage ?? 0;
       const latest = ledger.listSpans({ stage, kind: 'stage', generation: meta.generation, page: { offset: 0, limit: 1 } })[0];
       if (stage !== 5) return { title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest) };
-      const final = ledger.listSafePointHistory().find(({ activeLine, point }) => activeLine && point.name === 'final')?.point;
-      const verified = ledger.listSafePointHistory().find(({ activeLine, point }) => activeLine && point.name === 'verified')?.point;
+      const final = ledger.getActiveLineSafePoint('final');
+      const verified = ledger.getActiveLineSafePoint('verified');
       const finalTreeOid = (final ?? verified)?.treeOid ?? '';
       const sessionId = ledger.getOwnerSessionId();
       const assurance = evaluateRunAssurance({
@@ -92,7 +94,7 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
         gateResults: finalTreeOid ? ledger.listEffectiveGateResults(meta.generation, finalTreeOid).map(gate => ({ ...gate, tier: 3 })) : [],
         obligations: ledger.listObligations(),
         unitCertificates: ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []),
-        safePoints: ledger.listSafePointHistory().filter(entry => entry.activeLine).map(entry => entry.point),
+        historicalUnitEvidence: ledger.getHistoricalUnitEvidence(),
       });
       return {
         title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest),
@@ -120,14 +122,15 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
 
 function selectRows(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEntityKind, id: string, scope: Scope, options: EntityInspectionOptions, page?: LedgerPage) {
   const generation = options.includePriorGenerations === false ? meta.generation : undefined;
-  const invocation = kind === 'invocation' ? ledger.getInvocation(id) : undefined;
+  const invocation = kind === 'invocation' && (!page || page.offset === 0)
+    ? ledger.listInvocations({ id, generation })[0] : undefined;
   const point = kind === 'safe-point' ? ledger.getHistoricalSafePoint(id) : undefined;
   const spans = invocation?.spanId ? ledger.listSpans({ spanId: invocation.spanId })
     : scope.spans ? ledger.listSpans({ ...scope.spans, generation, page }) : [];
-  const invocations = invocation ? [invocation] : scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, page })
-    : kind === 'task' ? spans.flatMap(span => ledger.listInvocations({ spanId: span.spanId, page })) : [];
+  const invocations = invocation ? [invocation] : scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, page }) : [];
   const attempts = scope.attempts ? ledger.listAttempts({ ...scope.attempts, generation, page }) : [];
-  const gates = point ? ledger.listGateResults({ treeOid: point.treeOid, generation: point.generation, page })
+  const gates = point ? (generation === undefined || generation === point.generation
+    ? ledger.listGateResults({ treeOid: point.treeOid, generation: point.generation, page }) : [])
     : scope.gates ? ledger.listGateResults({ ...scope.gates, generation, page }) : [];
   return { invocations, attempts, gates, spans };
 }
@@ -135,38 +138,33 @@ function selectRows(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEntityK
 export async function loadEntityInspection(
   stateDir: string, kind: InspectionEntityKind, id: string, options: EntityInspectionOptions = {},
 ): Promise<EntityInspectionPayload> {
-  return loadInspection(stateDir, kind, id, options, false);
-}
-
-export async function loadExportInspection(stateDir: string, kind: InspectionEntityKind, id: string): Promise<EntityInspectionPayload> {
-  return loadInspection(stateDir, kind, id, { includeEvidence: false }, true);
-}
-
-async function loadInspection(
-  stateDir: string, kind: InspectionEntityKind, id: string, options: EntityInspectionOptions, all: boolean,
-): Promise<EntityInspectionPayload> {
   const scope = entityScope(kind, id);
   const limit = Math.max(1, Math.min(200, options.limit ?? 50));
   const offset = Math.max(0, options.offset ?? 0);
-  const page = all ? undefined : { limit: limit + 1, offset };
-  const { availability, data } = readRunLedger(join(stateDir, 'run.db'), (ledger, meta) => {
+  const page = { limit: limit + 1, offset };
+  const { availability, data } = readOwnedLedger(join(stateDir, 'run.db'), (ledger, marker) => {
+    const meta = ledger.getRunMeta();
+    if (!meta) return { marker };
     const raw = selectRows(ledger, meta, kind, id, scope, options, page);
-    const trim = <T>(list: readonly T[]) => all ? list : list.slice(0, limit);
+    const trim = <T>(list: readonly T[]) => list.slice(0, limit);
     const invocations = trim(raw.invocations).map(mapLedgerInvocation);
     const attempts = trim(raw.attempts).map(mapLedgerAttempt);
     const spans = trim(raw.spans);
     const gates = trim(raw.gates).map(mapLedgerGate);
     const selected = options.invocationId ?? (kind === 'invocation' ? id : invocations[0]?.id);
-    const locator = selected === undefined ? undefined : raw.invocations.find(row => row.id === selected)?.transcriptPath;
+    const generation = options.includePriorGenerations === false ? meta.generation : undefined;
+    const locator = selected === undefined ? undefined
+      : raw.invocations.find(row => row.id === selected)?.transcriptPath
+        ?? (scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, id: selected })[0]?.transcriptPath : undefined);
     const facts: Facts = {
-      kind, id, title: `${kind} ${id}`, runId: meta.runId, revision: ledger.getRevision()?.revision, currentGeneration: meta.generation,
+      kind, id, title: `${kind} ${id}`, ...marker, currentGeneration: meta.generation,
       ...describeEntity(ledger, meta, kind, id, scope),
       invocations, attempts, gates, spans, selectedInvocationId: selected,
-      breakdown: kind === 'unit' ? computeUnitBreakdown(invocations, gates, spans) : undefined,
-      nextOffset: !all && Object.values(raw).some(list => list.length > limit) ? offset + limit : undefined,
+      breakdown: kind === 'unit' ? computeUnitBreakdown(ledger.getUnitBreakdown(id, generation)) : undefined,
+      nextOffset: Object.values(raw).some(list => list.length > limit) ? offset + limit : undefined,
       trace: buildChronologicalTrace({ invocations, attempts, gates, spans }),
     };
-    return { facts, locator };
+    return { facts, locator, marker };
   });
   throwIfLedgerFailed(availability);
   const include = options.includeEvidence !== false;
@@ -175,7 +173,7 @@ async function loadInspection(
     include && scope.logs ? loadDiagnosticEvidence(stateDir, 80, scope.logs) : { logs: [] },
   ]);
   return {
-    ...(data?.facts ?? { kind, id, title: `${kind} ${id}`, invocations: [], attempts: [], gates: [], spans: [], trace: [] }),
+    ...(data?.facts ?? { ...data?.marker, kind, id, title: `${kind} ${id}`, invocations: [], attempts: [], gates: [], spans: [], trace: [] }),
     ...diagnostics, evidenceState: tail.state, outputRaw: tail.state === 'available' ? tail.raw : '',
     outputFormatted: tail.state === 'available' ? tail.formatted : '', outputTruncated: tail.state === 'available' && tail.truncated,
   };

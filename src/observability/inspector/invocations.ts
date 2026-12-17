@@ -24,9 +24,9 @@ export function mapLedgerAttempt(row: AttemptRow): NodeAttemptDetail {
 }
 
 export function mapLedgerGate(row: GateResultRow): NodeGateDetail {
-  const { id, spanId, verificationId, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
+  const { id, spanId, verificationId, sourceGateId, decisionKind, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
     sessionId, treeOid, findings, deferred, deferralReason } = row;
-  return { id, spanId, verificationId, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
+  return { id, spanId, verificationId, sourceGateId, decisionKind, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
     sessionId, treeOid, findings, deferred, deferralReason };
 }
 

@@ -1,45 +1,39 @@
-import type { ActivitySpanRow, InvocationLedgerRow } from '../../workspace/ledger/types.js';
+import type { ActivitySpanRow, CostSummary, GateResultRow, InvocationLedgerRow } from '../../workspace/ledger/types.js';
+import type { RunLedger } from '../../workspace/run-ledger.js';
+import type { ObligationRecord } from '../../spec/contracts.js';
 import { z } from 'zod';
 import type {
   Stage4InvocationSummary, Stage4ProgressView, Stage4RoundView, Stage4WaveSummary, Stage4WaveWorkerStatus,
   Stage4GateStatus, Stage5WorkPackageBatchSummary, Stage5WorkPackageSummary, StageProgressSummary,
 } from '../progress-types.js';
-import { STAGE_META, SUBSTEP_LABELS, type LedgerDataset } from './ledger-health.js';
+import { STAGE_META, SUBSTEP_LABELS } from './ledger-health.js';
 
 function sum<T>(rows: readonly T[], metric: (row: T) => number): number {
   return rows.reduce((total, row) => total + metric(row), 0);
 }
 
-export function projectRecordedStages(dataset: LedgerDataset): readonly StageProgressSummary[] {
+export function projectRecordedStages(rollup: ReturnType<RunLedger['getStageRollup']>, costs: CostSummary['byStage']): readonly StageProgressSummary[] {
   return STAGE_META.map(({ stage, shortLabel, title }): StageProgressSummary => {
-    const spans = dataset.spans.filter(span => span.stage === stage);
-    const entries = spans.filter(span => span.kind === 'stage');
-    const current = entries.findLast(span => span.generation === dataset.meta.generation);
+    const spans = rollup.spans.filter(span => span.stage === stage);
+    const current = rollup.entries.find(span => span.stage === stage);
     const status = current?.status === 'ok' ? 'done'
       : current?.status === 'cancelled' ? 'stopped'
         : current?.status === 'running' ? 'unknown' : current?.status ?? 'pending';
-    const substeps = new Map<string, { label: string; status: string; durationMs: number; count: number }>();
-    for (const span of spans) {
-      if (span.kind === 'stage') continue;
-      const step = substeps.get(span.kind) ?? {
-        label: SUBSTEP_LABELS[span.kind] ?? span.label ?? span.kind, status: span.status, durationMs: 0, count: 0,
-      };
-      step.durationMs += span.durationMs ?? 0;
-      step.count++;
-      step.status = span.status === 'running' ? 'unknown' : span.status === 'ok' ? 'done' : span.status;
-      substeps.set(span.kind, step);
-    }
-    const cost = dataset.cost.byStage[stage];
+    const cost = costs[stage];
     return {
       stage, shortLabel, title, status,
       startedAt: current?.startedAt,
       endedAt: current?.endedAt,
-      activeDurationMs: sum(entries, entry => entry.durationMs ?? 0),
+      activeDurationMs: spans.find(span => span.kind === 'stage')?.durationMs ?? 0,
       computeMs: cost?.durationMs ?? 0,
-      gateMs: sum(dataset.gates.filter(gate => gate.stage === stage), gate => gate.durationMs),
+      gateMs: rollup.gateMsByStage[stage] ?? 0,
       costUsd: cost?.costUsd ?? 0,
       invocations: cost?.invocations ?? 0,
-      substeps: [...substeps].map(([kind, step]) => ({ kind, ...step })),
+      substeps: spans.filter(span => span.kind !== 'stage').map(span => ({
+        kind: span.kind, label: SUBSTEP_LABELS[span.kind] ?? span.label ?? span.kind,
+        status: span.status === 'running' ? 'unknown' : span.status === 'ok' ? 'done' : span.status,
+        durationMs: span.durationMs, count: span.count,
+      })),
     };
   });
 }
@@ -121,26 +115,17 @@ function workPackageBatch(wave: ActivitySpanRow, spans: readonly ActivitySpanRow
   return { id: wave.spanId, previousId: wave.previousSpanId, attempt: numberField(wave, 'round') ?? 0, workPackages };
 }
 
-function projectRounds(dataset: LedgerDataset, stage: 4 | 5, spans: readonly ActivitySpanRow[]): Stage4RoundView[] {
-  const byId = new Map(spans.map(span => [span.spanId, span]));
+export function projectRounds(
+  dataset: ReturnType<RunLedger['getConvergenceRounds']>, stage: 4 | 5, generation: number, preceding = 0,
+): Stage4RoundView[] {
+  const { spans } = dataset;
   const roundKind = `stage${stage}-round`;
-  const owningRound = (spanId?: string): string | undefined => {
-    let span = spanId === undefined ? undefined : byId.get(spanId);
-    while (span) {
-      if (span.kind === roundKind) return span.spanId;
-      if (span.previousSpanId !== undefined) {
-        const previousRound = owningRound(span.previousSpanId);
-        if (previousRound !== undefined) return previousRound;
-      }
-      span = span.parentSpanId === undefined ? undefined : byId.get(span.parentSpanId);
-    }
-    return undefined;
-  };
+  const owningRound = (spanId?: string) => spanId === undefined ? undefined : dataset.roundBySpan.get(spanId);
   const stageInvocations = dataset.invocations.filter(inv => inv.stage === stage);
   return spans.filter(span => span.kind === roundKind).map((round, index) => {
     const verifications = dataset.verifications.filter(v => v.stage === stage && owningRound(v.spanId) === round.spanId);
     const verificationIds = new Set(verifications.map(v => v.id));
-    const verification = verifications.at(-1);
+    const verification = verifications.findLast(v => v.profileId !== undefined) ?? verifications.at(-1);
     const gates = dataset.gateDetails.filter(gate => gate.stage === stage &&
       (gate.verificationId === undefined ? owningRound(gate.spanId) === round.spanId : verificationIds.has(gate.verificationId)));
     const resolvers = stageInvocations.filter(inv => inv.role === 'resolver' && owningRound(inv.spanId) === round.spanId);
@@ -151,8 +136,8 @@ function projectRounds(dataset: LedgerDataset, stage: 4 | 5, spans: readonly Act
       id: round.spanId,
       verificationIds: [...verificationIds],
       generation: round.generation,
-      superseded: round.generation !== dataset.meta.generation,
-      round: numberField(round, 'round') ?? index + 1,
+      superseded: round.generation !== generation,
+      round: numberField(round, 'round') ?? preceding + index + 1,
       scopeId: verification?.scopeId ?? stringField(round, 'scopeLabel') ?? '',
       treeOid: verification?.treeOid ?? '',
       startedAt: round.startedAt,
@@ -170,38 +155,37 @@ function projectRounds(dataset: LedgerDataset, stage: 4 | 5, spans: readonly Act
   });
 }
 
-function gateView(gate: LedgerDataset['gateDetails'][number]): Stage4GateStatus {
+function gateView(gate: GateResultRow): Stage4GateStatus {
   return {
     id: gate.id, verificationId: gate.verificationId, gateName: gate.gateName, scopeId: gate.scopeId,
+    sourceGateId: gate.sourceGateId, decisionKind: gate.decisionKind,
     passed: gate.passed, deferred: gate.deferred, deferralReason: gate.deferralReason,
     treeOid: gate.treeOid, createdAt: gate.createdAt, findings: gate.findings,
     findingCount: gate.findings.length,
   };
 }
 
-export function projectRecordedConvergence(dataset: LedgerDataset, stage: 4 | 5): Stage4ProgressView | undefined {
-  const spans = dataset.spans.filter(span => span.stage === stage);
-  const lifecycle = spans.findLast(span => span.kind === 'stage' && span.generation === dataset.meta.generation);
-  const rounds = projectRounds(dataset, stage, spans);
-  const gates = dataset.gateDetails.filter(gate => gate.stage === stage && gate.generation === dataset.meta.generation);
-  if (!lifecycle && rounds.length === 0 && gates.length === 0) return undefined;
-  const latestGates = new Map(gates.map(gate => [JSON.stringify([gate.scopeId, gate.gateName]), gate]));
-  const open = dataset.obligations.filter(row => row.status === 'open' || row.status === 'unverified');
+export function projectRecordedConvergence(
+  stage: 4 | 5, generation: number, lifecycle: ActivitySpanRow | undefined, cost: CostSummary['byStage'][number] | undefined,
+  summary: ReturnType<RunLedger['getConvergenceSummary']>, rows: ReturnType<RunLedger['getConvergenceRounds']> | undefined,
+  open: ReturnType<RunLedger['getOpenObligationCounts']>, obligationItems?: readonly ObligationRecord[],
+): Stage4ProgressView | undefined {
+  const rounds = rows ? projectRounds(rows, stage, generation) : [];
+  if (!lifecycle && summary.count === 0 && summary.gates.length === 0) return undefined;
   const byKind: Record<string, number> = {};
   const byUnit = new Map<string, { unitId: string; count: number; byKind: Record<string, number> }>();
   for (const row of open) {
     const unitId = row.unitId ?? '(unassigned)';
     const bucket = byUnit.get(unitId) ?? { unitId, count: 0, byKind: {} };
-    bucket.count++;
-    bucket.byKind[row.kind] = (bucket.byKind[row.kind] ?? 0) + 1;
-    byKind[row.kind] = (byKind[row.kind] ?? 0) + 1;
+    bucket.count += row.count;
+    bucket.byKind[row.kind] = (bucket.byKind[row.kind] ?? 0) + row.count;
+    byKind[row.kind] = (byKind[row.kind] ?? 0) + row.count;
     byUnit.set(unitId, bucket);
   }
-  const cost = dataset.cost.byStage[stage];
-  const lastRound = spans.findLast(span => span.kind === `stage${stage}-round` && span.generation === dataset.meta.generation);
+  const lastRound = summary.currentRound;
   return {
     status: lifecycle?.status === 'ok' ? 'passed' : lifecycle?.status === 'failed' ? 'failed' : 'unknown',
-    currentRound: rounds.findLast(round => !round.superseded)?.round ?? 0,
+    currentRound: lastRound ? numberField(lastRound, 'round') ?? summary.currentOrdinal : 0,
     currentSessionRound: lastRound ? numberField(lastRound, 'sessionAttempt') : undefined,
     maxRounds: lastRound ? numberField(lastRound, 'maxAttempts') : undefined,
     totalCostUsd: cost?.costUsd ?? 0,
@@ -209,15 +193,17 @@ export function projectRecordedConvergence(dataset: LedgerDataset, stage: 4 | 5)
     elapsedMs: lifecycle?.durationMs ?? 0,
     startedAt: lifecycle?.startedAt,
     updatedAt: lifecycle?.endedAt,
-    latestGates: [...latestGates.values()].map(gateView),
+    latestGates: summary.gates.map(gateView),
+    latestGateCount: summary.gateCount,
     rounds,
+    nextRoundOffset: !rows && summary.count > 0 ? 0 : undefined,
     activeInvocations: [],
     openObligations: {
-      total: open.length, byUnit: [...byUnit.values()], byKind,
-      items: open.map(row => ({ id: row.id, kind: row.kind, unitId: row.unitId ?? '(unassigned)', subject: row.subject })),
+      total: sum(open, row => row.count), byUnit: [...byUnit.values()], byKind,
+      items: obligationItems?.filter(row => row.status === 'open' || row.status === 'unverified')
+        .map(row => ({ id: row.id, kind: row.kind, unitId: row.unitId ?? '(unassigned)', subject: row.subject })),
     },
-    finalizationInvocations: stage === 5 ? dataset.invocations.filter(inv =>
-      inv.stage === 5 && inv.generation === dataset.meta.generation && (inv.role === 'doc-writer' || inv.role === 'e2e-tester'))
-      .map(invocationSummary) : undefined,
+    finalizationInvocations: stage === 5 ? summary.finalizations.map(invocationSummary) : undefined,
+    finalizationInvocationCount: stage === 5 ? summary.finalizationCount : undefined,
   };
 }

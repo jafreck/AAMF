@@ -104,18 +104,22 @@ export function listInvocationRows(db: DatabaseSync, filter: ListInvocationsFilt
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
   for (const [column, value] of [
-    ['generation', filter.generation], ['stage', filter.stage], ['unit_id', filter.unitId],
+    ['id', filter.id], ['generation', filter.generation], ['stage', filter.stage], ['unit_id', filter.unitId],
     ['task_id', filter.taskId], ['session_id', filter.sessionId], ['span_id', filter.spanId],
   ] as const) {
     if (value !== undefined) {
       clauses.push(`${column} = ?`);
       params.push(value);
     }
+    if (filter.lifecycle) {
+      clauses.push('span_id IN (SELECT span_id FROM activity_spans WHERE kind = ? AND unit_id = ? AND task_id IS NULL)');
+      params.push(filter.lifecycle.kind, filter.lifecycle.unitId);
+    }
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const order = filter.page ? 'DESC' : 'ASC';
+  const order = filter.chronological ? 'created_at DESC, id DESC' : filter.page ? 'rowid DESC' : 'rowid ASC';
   if (filter.page) params.push(filter.page.limit, filter.page.offset);
-  const rows = db.prepare(`SELECT * FROM invocations ${where} ORDER BY rowid ${order}
+  const rows = db.prepare(`SELECT * FROM invocations ${where} ORDER BY ${order}
     ${filter.page ? 'LIMIT ? OFFSET ?' : ''}`).all(...params);
   return rows.map((row) => mapInvocation(row));
 }
@@ -401,7 +405,7 @@ export function listSpanRows(db: DatabaseSync, filter?: ListSpansFilter): Activi
     .prepare(
       `SELECT *
        FROM activity_spans ${where}
-       ORDER BY rowid ${filter?.page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`,
+       ORDER BY rowid ${filter?.page && !filter.ascending ? 'DESC' : 'ASC'} ${filter?.page ? 'LIMIT ? OFFSET ?' : ''}`,
     )
     .all(...params) as RawRow[];
   return rows.map((row) => mapSpan(row));

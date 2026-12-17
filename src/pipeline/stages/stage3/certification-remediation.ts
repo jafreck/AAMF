@@ -5,7 +5,6 @@ import {
   determineUnitCertificationStatus,
   getStructuralBlockingAuditFindings,
   partitionUnitAuditRepairs,
-  recordGateResultsToLedger,
 } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
@@ -41,7 +40,7 @@ export async function runAuditRemediationRound(params: {
     remainingFindings, latestAuditResults, landedFindingIds,
   } = params;
   const {
-    ctx, unit, generation, ensureLease, releaseLease, acquireOrYieldSlot,
+    ctx, unit, ensureLease, releaseLease, acquireOrYieldSlot,
     workerPool, schedulePriorities, runDeterministicGates,
   } = runtime;
 
@@ -173,7 +172,6 @@ export async function runAuditRemediationRound(params: {
           const lease = await ensureLease(candidate);
           await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
           const det = await runDeterministicGates(lease.path, candidate, lease.env, lease.cacheDir);
-          recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
           if (det.passed) {
             overlayPassed = true;
             runtime.activeTreeOid = candidate;
@@ -239,7 +237,6 @@ export async function runAuditRemediationRound(params: {
         const lease = await ensureLease(mergedTree);
         await ctx.gitRepo.materializeTreeToDir(mergedTree, lease.path);
         const mergedDet = await runDeterministicGates(lease.path, mergedTree, lease.env, lease.cacheDir);
-        recordGateResultsToLedger(ctx, generation, 'unit', unit.id, mergedDet.results);
         if (!mergedDet.passed) {
           ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} regressed combined verification; preserving candidate ${outcome.treeOid}`);
           auditWip = {

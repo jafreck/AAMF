@@ -181,7 +181,9 @@ Run `aamf visualize -c <config>` in a separate terminal before or during `run`/`
 
 Before `run.db` exists, the visualizer waits for a run; it does not treat `progress.json` as a run or automatically preview a plan. An uninitialized ledger is distinct from an unreadable or unsupported ledger. The dashboard can reconnect after ledger availability changes. A browser connection proves only that the visualizer is reachable, not that the migration process is alive. Static `--output` exports fail for unreadable and unsupported ledgers.
 
-`--output` embeds structured graph, timeline, history and inspector data in one HTML file, checked against one committed revision. It omits migration-log records and transcript contents. Export fails if the run changes while data is collected or if the HTML would exceed 50 MiB; retry when the run is paused or complete, or use the live visualizer.
+Live bootstrap reads the current graph and SQL rollups, not the full execution history. Timeline, history, rounds, and inspector activity load scoped pages at a committed revision; all-run totals are independent of page size. Select an entity to inspect the recorded details.
+
+`--output` embeds structured graph, convergence, timeline, history and inspector data in one HTML file, collecting scoped pages at one committed revision. It omits migration-log records and transcript contents. Export fails if the run changes while data is collected or if the HTML would exceed 50 MiB; retry when the run is paused or complete, or use the live visualizer.
 
 Planning files and the Stage 0 source summary remain available on disk as intentional outputs. The visualizer no longer scans those files or claims that a stage or verification passed based on file presence.
 

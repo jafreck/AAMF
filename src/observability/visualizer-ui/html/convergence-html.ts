@@ -37,6 +37,7 @@ function invocationCard(inv: Stage4InvocationSummary): string {
 function gateCard(gate: Stage4GateStatus): string {
   return `<div class="stage4-gate-card"><div class="stage4-gate-top"><strong>${escapeHtml(gate.gateName)}</strong>`
     + badge(gate.deferred ? 'Deferred' : gate.passed ? 'Pass' : 'Fail', gate.deferred ? undefined : gate.passed)
+    + (gate.decisionKind ? badge('Policy decision') : '')
     + `</div><div class="card-meta">${escapeHtml(gate.scopeId)} · ${escapeHtml(gate.treeOid)} · ${gate.findingCount} findings</div>`
     + (gate.deferralReason ? `<p>${escapeHtml(gate.deferralReason)}</p>` : '')
     + (gate.findings.length ? `<ul>${gate.findings.map(finding =>
@@ -86,9 +87,16 @@ export function renderStage4PanelContentHtml(
     + `<span class="pill" id="stage4-status-pill">${escapeHtml(phase)}</span>`
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(formatStage4RoundPillLabel(view))}</span></div>`
     + `<div class="stage4-head-right">Recorded elapsed: ${escapeHtml(formatDuration(view.elapsedMs))} · Estimate: ${escapeHtml(formatCostUsd(view.totalCostUsd))}</div></div>`
-    + `<section class="panel-card"><div class="panel-card-head"><span>Latest recorded gates</span></div><div class="stage4-gates-grid">${view.latestGates.map(gateCard).join('')}</div></section>`
-    + (view.rounds.length ? [...view.rounds].reverse().map(formatRound).join('') : '<p class="muted">No rounds recorded.</p>')
-    + (view.finalizationInvocations?.length ? `<section class="panel-card"><h3>Finalization invocations</h3>${view.finalizationInvocations.map(invocationCard).join('')}</section>` : '')
+    + `<section class="panel-card"><div class="panel-card-head"><span>Latest recorded gates</span></div>`
+    + ((view.latestGateCount ?? 0) > view.latestGates.length
+      ? `<p class="muted">Showing ${view.latestGates.length} of ${view.latestGateCount} latest gates. <button type="button" class="ctrl-btn" data-inspect-kind="stage" data-inspect-id="${stage}">Inspect stage</button></p>` : '')
+    + `<div class="stage4-gates-grid">${view.latestGates.map(gateCard).join('')}</div></section>`
+    + (view.rounds.length ? [...view.rounds].reverse().map(formatRound).join('')
+      : `<p class="muted">${view.nextRoundOffset === 0 ? 'Loading recorded rounds on demand.' : 'No rounds recorded.'}</p>`)
+    + (view.finalizationInvocations?.length ? `<section class="panel-card"><h3>Finalization invocations</h3>`
+      + ((view.finalizationInvocationCount ?? 0) > view.finalizationInvocations.length
+        ? `<p class="muted">Showing ${view.finalizationInvocations.length} of ${view.finalizationInvocationCount} finalization invocations. <button type="button" class="ctrl-btn" data-inspect-kind="stage" data-inspect-id="${stage}">Inspect stage</button></p>` : '')
+      + `${view.finalizationInvocations.map(invocationCard).join('')}</section>` : '')
     + `<section class="panel-card"><div class="panel-card-head"><span>Open or unverified obligations (${openObligations.total})</span></div>`
     + `<div class="card-meta">${openObligations.byUnit.map(unit => `${escapeHtml(unit.unitId)}: ${unit.count}`).join(' · ')}</div>`
     + (obligations?.length ? `<ul>${obligations.map(row => `<li>${escapeHtml(row.kind)} · ${escapeHtml(row.subject)}</li>`).join('')}</ul>` : '')

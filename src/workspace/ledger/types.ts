@@ -178,6 +178,7 @@ export interface ListSpansFilter {
   readonly status?: SpanStatus;
   readonly sessionId?: string;
   readonly page?: LedgerPage;
+  readonly ascending?: boolean;
 }
 
 export interface LedgerPage {
@@ -186,6 +187,7 @@ export interface LedgerPage {
 }
 
 export interface ListInvocationsFilter {
+  readonly id?: string;
   readonly generation?: number;
   readonly stage?: number;
   readonly unitId?: string;
@@ -193,6 +195,8 @@ export interface ListInvocationsFilter {
   readonly sessionId?: string;
   readonly spanId?: string;
   readonly page?: LedgerPage;
+  readonly chronological?: boolean;
+  readonly lifecycle?: { readonly kind: string; readonly unitId: string };
 }
 
 export interface ListSafePointsFilter {
@@ -241,6 +245,7 @@ export interface ListGateResultsFilter {
   readonly spanId?: string;
   readonly unitId?: string;
   readonly page?: LedgerPage;
+  readonly passed?: boolean;
 }
 
 export interface ListAttemptsFilter {
@@ -256,6 +261,8 @@ export interface GateResultRow {
   readonly stage?: number;
   readonly spanId?: string;
   readonly verificationId?: string;
+  readonly sourceGateId?: string;
+  readonly decisionKind?: 'deferral' | 'assurance';
   readonly generation: number;
   readonly scopeKind: string;
   readonly scopeId: string;
@@ -300,6 +307,7 @@ export interface VerificationExecution {
   readonly scopeKind: string;
   readonly scopeId: string;
   readonly treeOid: string;
+  readonly verificationTreeOid: string;
   readonly profileId?: string;
   readonly cold: boolean;
   readonly status: 'started' | 'passed' | 'failed' | 'interrupted';
@@ -493,7 +501,6 @@ export interface RecordGateResultInput {
   readonly stage?: number;
   readonly spanId?: string;
   readonly unitId?: string;
-  readonly verificationId?: string;
   readonly scopeKind: string;
   readonly scopeId: string;
   readonly gateName: string;
@@ -507,6 +514,11 @@ export interface RecordGateResultInput {
   readonly sessionId?: string;
   readonly createdAt?: string;
 }
+
+export type RecordGateDispositionInput = RecordGateResultInput & {
+  readonly decisionKind: 'deferral' | 'assurance';
+  readonly sourceGateId: string | null;
+};
 
 export interface RecordInvocationInput extends Omit<InvocationRecord, 'createdAt'> {
   readonly createdAt?: string;

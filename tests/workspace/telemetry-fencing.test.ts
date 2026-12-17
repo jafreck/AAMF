@@ -97,13 +97,23 @@ describe('owned telemetry writes', () => {
       old.initRun({ runId: 'owned', activeCommit: 'commit', planHash: 'plan' });
       old.startSpan({ spanId: 'old', sessionId: 'original', generation: 0, stage: 3, kind: 'unit' });
       old.beginInvocation({ ...invocation, spanId: 'old' });
+      const oldVerification = old.beginVerification(0, { stage: 3, spanId: 'old', scopeKind: 'stage', scopeId: 'verify', treeOid: 'tree' });
       next.startSession({ ...startSession, sessionId: 'next', command: 'resume' });
+      next.startSpan({ spanId: 'next-span', sessionId: 'next', generation: 0, stage: 3, kind: 'stage' });
+      const nextVerification = next.beginVerification(0, { stage: 3, spanId: 'next-span', scopeKind: 'stage', scopeId: 'verify', treeOid: 'tree' });
       const generation = next.bumpGeneration('rewind', 'test');
       const before = next.getRevision();
       expect(() => old.recordInvocation({ ...invocation, spanId: 'old' })).toThrow(/Stale run ledger owner/);
       expect(() => old.endSession('original', { status: 'completed' })).toThrow(/Stale run ledger owner/);
+      expect(() => old.endVerification(0, oldVerification, true, [])).toThrow(/Stale run ledger owner/);
+      expect(() => next.endVerification(0, nextVerification, true, [])).toThrow(/generation/i);
       expect(() => next.beginInvocation({ ...invocation, id: 'old-generation', sessionId: 'next' })).toThrow(/generation/i);
       expect(next.getRevision()).toEqual(before);
+      expect(next.listVerifications()).toMatchObject([
+        { id: oldVerification, status: 'interrupted', sessionId: 'original' },
+        { id: nextVerification, status: 'interrupted', sessionId: 'next' },
+      ]);
+      expect(next.listGateResults()).toEqual([]);
       next.endSession('next', { status: 'completed', runStatus: 'completed' });
       expect(next.getRunMeta()).toMatchObject({ status: 'completed', generation });
       expect(next.getRevision()?.revision).toBe((before?.revision ?? -1) + 1);
@@ -178,17 +188,21 @@ describe('owned telemetry writes', () => {
         treeOid: 'same-tree', gateName: 'build', passed: true, findings: [],
         createdAt: '2026-01-01T00:00:01.000Z',
       } as const;
-      ledger.endVerification(0, secondVerify, true, [{ ...gate, id: 'second-gate' }]);
-      ledger.endVerification(0, firstVerify, false, [{ ...gate, id: 'first-gate', passed: false }]);
+      ledger.endVerification(0, secondVerify, true, [{ ...gate, id: 'second-gate', spanId: second }]);
+      ledger.endVerification(0, firstVerify, false, [{ ...gate, id: 'first-gate', spanId: first, passed: false }]);
       expect((await projectRunState(stateDir))?.stage4?.rounds).toMatchObject([
         { id: first, round: 1, verificationIds: [firstVerify], passed: false, gates: [{ id: 'first-gate' }] },
         { id: second, round: 1, verificationIds: [secondVerify], passed: true, gates: [{ id: 'second-gate' }] },
       ]);
       const badVerify = verify(first);
       const before = ledger.getRevision();
-      expect(() => ledger.endVerification(0, badVerify, false, [{ ...gate, treeOid: 'wrong-tree' }])).toThrow(/mismatched/);
+      expect(() => ledger.endVerification(0, badVerify, false, [
+        { ...gate, id: 'would-be-valid', spanId: first },
+        { ...gate, id: 'wrong-parent', spanId: second },
+      ])).toThrow(/mismatched/);
       expect(ledger.getRevision()).toEqual(before);
       expect(ledger.listVerifications(0).at(-1)?.status).toBe('started');
+      expect(ledger.getGateResult('would-be-valid')).toBeUndefined();
     } finally {
       ledger.close();
     }

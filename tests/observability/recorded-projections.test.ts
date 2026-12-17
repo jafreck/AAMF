@@ -1,10 +1,14 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
-import { RunLedger } from '../../src/workspace/run-ledger.js';
-import { loadEntityInspection, loadHistoryPayload, projectRunState } from '../../src/observability/index.js';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { expect, it, vi } from 'vitest';
+import { RunLedger, summarizeInvocationCosts } from '../../src/workspace/run-ledger.js';
+import { loadEntityInspection, loadHistoryPayload, loadTimelinePayload, projectRunState, projectRunStateWithAvailability } from '../../src/observability/index.js';
+import { loadConvergencePayload, loadTimelineUnitSpans } from '../../src/observability/projector/history-projection.js';
+import { recordFixtureGate } from '../helpers/gate-receipts.js';
 import { buildVisualizerPayload } from '../../src/observability/visualizer-html.js';
+import { exportRecordedVisualization } from '../../src/observability/visualizer-export.js';
 import { getLayoutComputationCount } from '../../src/observability/layout/elk-graph.js';
 import { renderStage4PanelContentHtml } from '../../src/observability/visualizer-ui/html/convergence-html.js';
 import type { FrozenPlan } from '../../src/spec/contracts.js';
@@ -16,6 +20,156 @@ const plan: FrozenPlan = {
     difficulty: 'low', estimatedLines: 5, acceptanceCriteria: [] }],
   serializationRatio: 1, effectiveParallelWidth: 1, createdAt: '2026-01-01T00:00:00.000Z',
 };
+
+it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at the same revision', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-history-heavy-'));
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  const db = new DatabaseSync(':memory:');
+  const statement: StatementSync = db.prepare('SELECT 1');
+  const prototype = Object.getPrototypeOf(statement) as StatementSync;
+  const nativeAll = Object.getOwnPropertyDescriptor(prototype, 'all')?.value as StatementSync['all'];
+  const materialized = { invocations: 0, spans: 0, gates: 0, obligations: 0 };
+  const meter = vi.spyOn(prototype, 'all').mockImplementation(function (this: StatementSync, ...args: Parameters<StatementSync['all']>) {
+    const rows = Reflect.apply(nativeAll, this, args) as ReturnType<StatementSync['all']>;
+    for (const row of rows) {
+      if ('transport_retries' in row) materialized.invocations++;
+      if ('meta_json' in row && 'parent_span_id' in row) materialized.spans++;
+      if ('findings_json' in row) materialized.gates++;
+      if ('obligation_id' in row) materialized.obligations++;
+    }
+    return rows;
+  });
+  try {
+    ledger.initRun({ runId: 'history', activeCommit: 'commit', planHash: 'hash' });
+    ledger.bindFrozenPlan(0, plan);
+    ledger.upsertUnit(0, { unitId: 'other', targetPath: 'other', status: 'pending' });
+    const stillOpen = ledger.startSpan({ generation: 0, stage: 4, kind: 'stage' });
+    const roundIds: string[] = [];
+    const total = 330;
+    for (let i = 0; i < total; i++) {
+      const stage = i < 50 ? 4 : 3;
+      const spanId = ledger.startSpan(stage === 4
+        ? { generation: 0, stage, kind: 'stage4-round', parentSpanId: stillOpen }
+        : { generation: 0, stage, kind: 'task', unitId: 'unit', taskId: 'task' });
+      if (stage === 4) roundIds.push(spanId);
+      recordFixtureGate(ledger, 0, {
+        id: `gate-${i}`, stage, spanId, scopeKind: stage === 4 ? 'stage' : 'task', scopeId: stage === 4 ? 'oracle' : 'task',
+        gateName: 'build', passed: true, treeOid: 'tree', durationMs: 2, findings: [],
+      });
+      ledger.recordInvocation({
+        id: `historical-${i}`, generation: 0, stage, spanId, role: 'resolver',
+        ...(stage === 3 ? { unitId: 'unit', taskId: 'task' } : {}),
+        model: 'mixed', attempt: 1, inputTokens: 7, cachedTokens: 1, outputTokens: 5, cacheWriteTokens: 2,
+        usageStatus: 'complete', usageByModel: {
+          one: { input: 2, output: 3, costUsd: 0.125 },
+          two: { input: 5, cachedInput: 1, cacheWriteInput: 2, output: 2, costUsd: 0.125 },
+        },
+        costUsd: 0.25, durationMs: 5, transportRetries: 0, status: i % 2 === 0 ? 'failed' : 'ok',
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, total - i)).toISOString(),
+      });
+      ledger.endSpan(spanId, { status: 'ok' });
+    }
+    const baseCost = summarizeInvocationCosts(ledger.listInvocations());
+    expect(ledger.getCostSummary()).toEqual(baseCost);
+    ledger.bumpGeneration('restored', 'rewind');
+    for (let i = 0; i < total + 5; i++) {
+      ledger.upsertObligation(1, {
+        id: `obligation-${String(i).padStart(3, '0')}`, kind: 'source-file', subject: `unit/file-${i}`,
+        unitId: 'unit', status: i < total ? 'open' : 'unverified',
+      });
+    }
+    const spine = ledger.startSpan({ generation: 1, stage: 3, kind: 'spine', unitId: 'unit' });
+    ledger.recordInvocation({
+      id: 'spine-call', generation: 1, stage: 3, spanId: spine, unitId: 'unit', role: 'implementer',
+      model: 'single', attempt: 1, inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 4,
+      transportRetries: 0, status: 'ok', createdAt: '2026-01-02T00:00:00.000Z',
+    });
+    const revision = ledger.getRevision()!.revision;
+      const reset = () => Object.assign(materialized, { invocations: 0, spans: 0, gates: 0, obligations: 0 });
+    reset();
+    const { snapshot } = await projectRunStateWithAvailability(dir);
+    expect(snapshot).toMatchObject({
+      runId: 'history', revision, generation: 1, invocations: total + 1, inputTokens: total * 7,
+      totalComputeMs: total * 5 + 4, totalGateMs: total * 2,
+      stage4: { rounds: [], nextRoundOffset: 0 }, taskTelemetry: { 'spine:unit': { invocations: 1, computeMs: 4 } },
+    });
+    expect(materialized).toEqual({ invocations: 0, spans: 1, gates: 0, obligations: 0 });
+
+    reset();
+    const history = await loadHistoryPayload(dir, {}, { limit: 3, offset: 1 });
+    expect(history).toMatchObject({
+      runId: 'history', revision, nextOffset: 4, totals: { invocations: total + 1, failures: total / 2 },
+      invocations: [{ id: 'historical-0' }, { id: 'historical-1' }, { id: 'historical-2' }],
+      obligations: {
+        counts: { total: total + 5, open: total, unverified: 5 },
+        items: [{ id: 'obligation-001' }, { id: 'obligation-002' }, { id: 'obligation-003' }],
+      },
+    });
+    expect(materialized).toEqual({ invocations: 3, spans: 0, gates: 0, obligations: 3 });
+    expect(await loadHistoryPayload(dir, {}, { limit: 3, offset: total + 1 })).toMatchObject({
+      revision, invocations: [], nextOffset: total + 4, obligations: { items: [
+        { id: 'obligation-331' }, { id: 'obligation-332' }, { id: 'obligation-333' },
+      ] },
+    });
+
+    reset();
+    const rounds = await loadConvergencePayload(dir, 4, { limit: 2, offset: 2 });
+    expect(rounds).toMatchObject({ revision, totalRounds: 50, nextRoundOffset: 4, rounds: [
+      { id: roundIds[46], round: 47, gates: [{ id: 'gate-46' }] }, { id: roundIds[47], round: 48, gates: [{ id: 'gate-47' }] },
+    ] });
+    expect(materialized).toEqual({ invocations: 2, spans: 2, gates: 2, obligations: 0 });
+
+    reset();
+    const timeline = await loadTimelinePayload(dir, {}, { limit: 1, offset: 1 });
+    expect(timeline).toMatchObject({ revision, totals: { units: 2 }, units: [{ unitId: 'unit', invocations: 1, nextSpanOffset: 200 }] });
+    expect(materialized).toEqual({ invocations: 0, spans: 201, gates: 0, obligations: 0 });
+    const remaining = await loadTimelineUnitSpans(dir, 'unit', { offset: 200, limit: 100 });
+    expect(remaining).toMatchObject({ revision, unitId: 'unit' });
+    expect(remaining?.spans.at(-1)?.spanId).toBe(spine);
+
+    const detail = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, offset: 5 });
+    const first = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2 });
+    const current = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, includePriorGenerations: false });
+    expect(detail).toMatchObject({ revision, nextOffset: 7 });
+    expect(detail.breakdown).toEqual(first.breakdown);
+    expect(current).toMatchObject({ revision, invocations: [{ id: 'spine-call' }], gates: [] });
+    expect(current.breakdown).toEqual([{ kind: 'spine', label: 'JIT Unit Spine', count: 1, durationMs: 4, costUsd: 0 }]);
+    const exported = await exportRecordedVisualization(snapshot!, dir);
+    expect(exported).toContain('"id":"historical-329"');
+    expect(exported).toContain('"id":"obligation-334"');
+    expect(exported).toContain(`"id":"${roundIds[0]}"`);
+    expect(exported).toContain(`"parentSpanId":"${roundIds[0]}"`);
+    expect(exported).not.toContain('"nextSpanOffset"');
+
+    for (let i = 0; i < 53; i++) {
+      recordFixtureGate(ledger, 1, {
+        id: `final-gate-${i}`, stage: 5, scopeKind: 'stage', scopeId: 'final', gateName: `check-${i}`,
+        passed: true, treeOid: 'final-tree', findings: [],
+      });
+      ledger.recordInvocation({
+        id: `docs-${i}`, generation: 1, stage: 5, role: 'doc-writer', model: 'single',
+        attempt: 1, inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 1,
+        transportRetries: 0, status: 'ok',
+      });
+    }
+    recordFixtureGate(ledger, 1, {
+      id: 'unit-final-gate', stage: 5, scopeKind: 'unit', scopeId: 'final', gateName: 'check-52',
+      passed: true, treeOid: 'final-tree', findings: [],
+    });
+    reset();
+    const updated = (await projectRunStateWithAvailability(dir)).snapshot!;
+    expect(updated).toMatchObject({ revision: ledger.getRevision()!.revision, stage5: {
+      latestGateCount: 54, finalizationInvocationCount: 53,
+    } });
+    expect(materialized).toEqual({ invocations: 50, spans: 1, gates: 50, obligations: 0 });
+    expect(renderStage4PanelContentHtml(updated.stage5!, 5)).toContain('Showing 50 of 53 finalization invocations');
+  } finally {
+    meter.mockRestore();
+    db.close();
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('binds multiple physical retries to one task attempt while rejecting mismatched associations', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'aamf-recorded-joins-'));
@@ -109,9 +263,14 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     ledger.endSpan(wave, { status: 'ok' });
     const verification = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree', spanId: round });
     ledger.endVerification(0, verification, true, [{
-      id: 'gate', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree',
-      gateName: 'oracle', passed: true, deferred: true, deferralReason: '<not available>', findings: [],
+        id: 'gate-execution', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree',
+        spanId: round, gateName: 'oracle', passed: true, findings: [],
     }]);
+      ledger.recordGateDisposition(0, {
+        id: 'gate', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree', spanId: round,
+        sourceGateId: 'gate-execution', decisionKind: 'deferral',
+        gateName: 'oracle', passed: true, deferred: true, deferralReason: '<not available>', findings: [],
+      });
     ledger.endSpan(round, { status: 'ok' });
     ledger.endSpan(stage4, { status: 'ok' });
     ledger.bumpGeneration('restored', 'verified rewind');
@@ -123,7 +282,8 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     ledger.endSpan(batch, { status: 'ok' });
     const snapshot = (await projectRunState(dir))!;
     expect(snapshot.stage4?.rounds).toMatchObject([{
-      id: round, superseded: true, verificationIds: [verification], gates: [{ id: 'gate', deferred: true }],
+      id: round, superseded: true, verificationIds: [verification],
+      gates: [{ id: 'gate-execution', deferred: false }, { id: 'gate', deferred: true }],
       wave: { id: wave, workers: [{ invocationId: 'wave-dispatch', clusterId: 'cluster', status: 'merged' }] },
     }]);
     expect(snapshot.stage5?.rounds).toMatchObject([{ id: audit, workPackageBatches: [{ id: batch, workPackages: [{ workPackageId: 'wp', status: 'failed' }] }] }]);

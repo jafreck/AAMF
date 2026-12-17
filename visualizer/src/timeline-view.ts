@@ -156,8 +156,8 @@ export function renderTimelineView(state: VisualizerState, data: TimelinePayload
       ? `<select class="ctrl-select" id="tl-sort-select"><option value="start"${state.timelineSort === 'start' ? ' selected' : ''}>Sort: Unit Order</option><option value="duration"${state.timelineSort === 'duration' ? ' selected' : ''}>Sort: Longest Duration</option><option value="cost"${state.timelineSort === 'cost' ? ' selected' : ''}>Sort: Highest Cost</option></select>`
       : '')
     + `</div></div><div class="gantt-list">${ganttRowsHtml}</div></div>`
-    + (state.timelineGranularity === 'units' && data.nextOffset !== undefined
-      ? `<button type="button" class="ctrl-btn" data-timeline-offset="${data.nextOffset}">More units</button>` : '');
+    + (data.nextOffset !== undefined
+      ? `<button type="button" class="ctrl-btn" data-timeline-offset="${data.nextOffset}">More timeline entries</button>` : '');
 }
 
 const timelineRequests = new WeakMap<VisualizerState, number>();
@@ -177,8 +177,10 @@ export async function loadAndRenderTimeline(
         const next = await res.json() as TimelinePayload;
         if (request !== timelineRequests.get(state) || !isCurrentView(state, next)) return;
         state.timelineLedgerError = '';
-        state.timelineData = offset > 0 && state.timelineData
-          ? { ...next, units: [...state.timelineData.units, ...next.units] } : next;
+        const previous = state.timelineData;
+        state.timelineData = offset > 0 && previous && previous.runId === next.runId && previous.revision === next.revision
+          ? { ...next, units: [...previous.units, ...next.units], sessions: [...previous.sessions, ...next.sessions],
+            pauseGaps: [...previous.pauseGaps, ...next.pauseGaps] } : next;
       } else {
         state.timelineLedgerError = await ledgerRequestError(res) ?? `Timeline request failed (${res.status})`;
       }

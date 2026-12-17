@@ -7,7 +7,7 @@
  *   - Unwrapped Cadre `FlowRunner` execution (`runCadreFlowUnwrapped`)
  *   - Shared verification, cold certification, gate recording, and rollback
  *     (`runVerificationInLease`, `runFullVerification`, `hasColdCertificationOnTree`,
- *      `recordStageGates`, `rollbackIntegrationToTree`)
+ *      `rollbackIntegrationToTree`)
  *
  * @module pipeline/convergence/helpers
  */
@@ -34,7 +34,7 @@ import {
 import type { ConvergenceFailureSignature, GateResult } from '../../spec/contracts.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import {
-  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
+  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
@@ -446,16 +446,6 @@ export async function runCadreFlowUnwrapped<TCtx extends SignalContext>(
  * Record stage-scoped gate results into the ledger with explicit `stage4:` or
  * `stage5:` ID prefixes for accurate observability attribution.
  */
-export function recordStageGates(
-  ctx: GateResultLedgerContext,
-  stage: 4 | 5,
-  generation: number,
-  scopeId: string,
-  results: readonly GateResult[],
-): void {
-  recordGateResultsToLedger(ctx, generation, 'stage', scopeId, results, { idPrefix: `stage${stage}`, stage });
-}
-
 /**
  * Execute ALL workspace verification gates (optional extra static policy steps,
  * build, strict lint, full tests, and oracle) inside an already-acquired worktree

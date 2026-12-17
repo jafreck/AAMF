@@ -7,13 +7,11 @@
 
 import { join, resolve } from "node:path";
 import { readDiagnosticTail } from '../../logging/diagnostic-file.js';
-import type { ActivitySpanRow } from "../../workspace/run-ledger.js";
+import type { RunLedger } from "../../workspace/run-ledger.js";
 import {
   type MigrationLogFilter,
   type EntityInspectionPayload,
   type MigrationLogItem,
-  type NodeGateDetail,
-  type NodeInvocationDetail,
   type UnitActivityBreakdown,
 } from "./types.js";
 
@@ -66,47 +64,21 @@ function classifyUnitActivityKind(
 
 
 export function computeUnitBreakdown(
-  invocations: readonly NodeInvocationDetail[],
-  gates: readonly NodeGateDetail[],
-  spans: readonly ActivitySpanRow[],
+  rows: ReturnType<RunLedger['getUnitBreakdown']>,
 ): readonly UnitActivityBreakdown[] {
   const buckets = new Map<string, { label: string; count: number; durationMs: number; costUsd: number }>();
-  const add = (kind: string, label: string, durationMs: number, costUsd: number): void => {
+  for (const row of rows) {
+    const { kind, label } = row.category === 'spine' || row.category === 'integrate'
+      ? classifyUnitActivityKind({ spanKind: row.category })
+      : row.category === 'invocation' || row.category === 'span'
+      ? classifyUnitActivityKind({ role: row.role, taskId: row.taskScoped ? 'task' : undefined, spanKind: row.spanKind })
+      : row.category === 'unit' ? { kind: 'unit-gate-det', label: 'Unit Deterministic Gates' }
+        : { kind: 'task-gate', label: 'Task Verification Gates' };
     const existing = buckets.get(kind) ?? { label, count: 0, durationMs: 0, costUsd: 0 };
-    existing.count += 1;
-    existing.durationMs += Math.max(0, durationMs);
-    existing.costUsd += Math.max(0, costUsd);
+    existing.count += row.count;
+    existing.durationMs += row.durationMs;
+    existing.costUsd += row.costUsd;
     buckets.set(kind, existing);
-  };
-
-  const spanKind = new Map(spans.map(span => [span.spanId, span.kind]));
-  const accounted = new Set<string>();
-  for (const inv of invocations) {
-    if (inv.spanId !== undefined) accounted.add(inv.spanId);
-    const { kind, label } = classifyUnitActivityKind({
-      role: inv.role, taskId: inv.taskId, spanKind: inv.spanId === undefined ? undefined : spanKind.get(inv.spanId),
-    });
-    add(kind, label, inv.durationMs ?? 0, inv.costUsd);
-  }
-
-  for (const gate of gates) {
-    if ((gate.durationMs ?? 0) > 0) {
-      if (gate.spanId !== undefined) accounted.add(gate.spanId);
-      const isUnitGate = gate.scopeKind === 'unit';
-      add(
-        isUnitGate ? 'unit-gate-det' : 'task-gate',
-        isUnitGate ? 'Unit Deterministic Gates' : 'Task Verification Gates',
-        gate.durationMs ?? 0,
-        0,
-      );
-    }
-  }
-
-  // Include non-invocation spans that have recorded durations (e.g. unit-wip-health, api-evolution, unit-publish)
-  for (const span of spans) {
-    if (accounted.has(span.spanId) || span.durationMs === undefined || span.kind === 'unit' || span.kind === 'stage') continue;
-    const { kind, label } = classifyUnitActivityKind({ spanKind: span.kind });
-    add(kind, label, span.durationMs ?? 0, 0);
   }
 
   return [...buckets.entries()]

@@ -131,17 +131,7 @@ export class MigrationVisualizerServer {
   }
 
   private async applyPayload(snapshot: ProgressSnapshot): Promise<void> {
-    const recorded = (stage: ProgressSnapshot['stage4']): ProgressSnapshot['stage4'] => stage && ({
-      ...stage, rounds: stage.rounds.slice(-30), latestGates: stage.latestGates.slice(-50),
-      nextRoundOffset: stage.rounds.length > 30 ? 30 : undefined,
-      openObligations: { ...stage.openObligations, items: undefined },
-    });
-    const normalized = this.withMaxWorkers({
-      ...snapshot,
-      sessions: snapshot.sessions?.slice(-20),
-      stage4: recorded(snapshot.stage4),
-      stage5: recorded(snapshot.stage5),
-    });
+    const normalized = this.withMaxWorkers(snapshot);
     const payload = await buildVisualizerPayload(normalized);
     const payloadJson = JSON.stringify(payload);
     if (payloadJson === this.lastPayloadJson) return;

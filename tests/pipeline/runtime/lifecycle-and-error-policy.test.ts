@@ -188,7 +188,6 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
         getLatestAttempt: vi.fn(() => undefined),
         listAttempts: vi.fn(() => []),
         recordAttempt: vi.fn(),
-        recordGateResult: vi.fn(),
       },
       promptAssembler: {
         assemble: vi.fn(async () => ({
@@ -361,7 +360,6 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
         getLatestAttempt: vi.fn(() => undefined),
         listAttempts: vi.fn(() => []),
         recordAttempt: vi.fn(),
-        recordGateResult: vi.fn(),
       },
       promptAssembler: {
         assemble: vi.fn(async () => ({

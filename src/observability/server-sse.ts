@@ -4,7 +4,8 @@ import type { WideUnitModeThresholds } from '../analysis/index.js';
 import { readJson } from '../util/fs.js';
 import type { GraphLayoutTelemetry } from './graph-layout.js';
 import type { ProgressSnapshot } from './progress-types.js';
-import { buildPlanPreviewSnapshot, projectRunState, type PlanPreviewFile, type PlanWideUnitOptions } from './run-state-projector.js';
+import { buildPlanPreviewSnapshot, projectRunStateWithAvailability, type PlanPreviewFile, type PlanWideUnitOptions } from './run-state-projector.js';
+import { throwIfLedgerFailed } from './ledger-availability.js';
 
 export interface LoadSnapshotOptions {
   readonly maxConvergenceRounds?: number;
@@ -26,17 +27,19 @@ export async function loadSnapshotFromPlanFile(
 
 /**
  * Load the latest authoritative `ProgressSnapshot` from an AAMF state directory
- * via `projectRunState` (strictly read-only).
+ * as the starting revision for an export (strictly read-only).
  */
 export async function loadSnapshotFromStateDir(
   stateDir: string,
   fallbackProjectName = 'migration',
   options: LoadSnapshotOptions = {},
 ): Promise<ProgressSnapshot | undefined> {
-  return projectRunState(stateDir, {
+  const result = await projectRunStateWithAvailability(stateDir, {
     ...options,
     fallbackProjectName,
   });
+  throwIfLedgerFailed(result.ledger);
+  return result.snapshot;
 }
 
 /**

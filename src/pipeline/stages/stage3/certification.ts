@@ -17,7 +17,6 @@ import {
   GateRunner,
   bindGate,
   extractChangedDiffInfo,
-  recordGateResultsToLedger,
   stubAndFfiPolicyGate,
   type BoundGateStep,
 } from '../../../verification/index.js';
@@ -259,7 +258,7 @@ async function runPostRepairUnitReaudit(params: {
   readonly sweep1Shards: AuditSweepResult['shards'];
 }): Promise<{ readonly reaudit: AuditSweepResult; readonly nextAuditWip: UnitAuditWip }> {
   const { runtime, auditWip, round, frozenQueue, remainingFindings, sweep1Shards } = params;
-  const { ctx, plan, unit, generation, acquireOrYieldSlot, releaseLease, ensureLease, workerPool, schedulePriorities, releaseSlot } = runtime;
+  const { ctx, plan, unit, acquireOrYieldSlot, releaseLease, ensureLease, workerPool, schedulePriorities, releaseSlot } = runtime;
   const base = auditWip.waveBaseTree;
   const changedFiles = (await ctx.gitRepo.diffTrees(base, runtime.activeTreeOid))
     .map((d) => d.path)
@@ -285,7 +284,6 @@ async function runPostRepairUnitReaudit(params: {
       formatAuditResult: auditorOutputToGateResult,
     },
   );
-  recordGateResultsToLedger(ctx, generation, 'unit', unit.id, reaudit.gateResults);
   let nextAuditWip: UnitAuditWip = {
     ...auditWip,
     checkpointTree: runtime.activeTreeOid,
@@ -337,7 +335,6 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
           formatAuditResult: auditorOutputToGateResult,
         },
       );
-  if (!auditWip) recordGateResultsToLedger(ctx, runtime.generation, 'unit', unit.id, sweep1.gateResults);
   let latestAuditResults = sweep1.gateResults;
   let remainingFindings = sweep1.inUnitBlockingFindings;
   const frozenQueue = auditWip?.frozenFindings ?? remainingFindings;
