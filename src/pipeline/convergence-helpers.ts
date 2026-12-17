@@ -1,6 +1,6 @@
 /**
  * Shared Stage 4 & Stage 5 convergence helpers:
- *   - Prior round counting (`countPriorStageRounds`)
+ *   - Session budgets, prior round counting and span lifecycle (`ConvergenceRounds`)
  *   - Cadre `flow_snapshots` checkpoint hydration/resume/flush
  *     (`hydrateStageFlowState`, `prepareStageCheckpointForResume`, `flushStageCheckpointMetadata`)
  *   - Shared failure-signature stall evaluation (`evaluateFailureSignatureProgress`)
@@ -28,11 +28,13 @@ import { countConvergenceRounds } from '../observability/convergence-progress.js
 import type { ConvergenceFailureSignature, GateResult } from '../spec/contracts.js';
 import {
   buildDiagnosticPack,
+  isOracleGateName,
   isPassingBehavioralOracle,
   validateSynthesizedOracle,
   type BoundGateStep,
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
+import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import { runConvergenceGates } from './convergence-policy.js';
 import {
   buildStage4DeterministicGateSteps,
@@ -53,15 +55,6 @@ export interface FullVerifyOutcome {
 
 export function resolveConvergenceCacheKey(ctx: PipelineContext): string {
   return ctx.cacheKey ?? 'stage4-verify';
-}
-
-export function isOracleGateName(gateName: string): boolean {
-  return (
-    gateName === 'oracle-verify'
-    || gateName === 'oracle'
-    || gateName.endsWith('-oracle')
-    || gateName.endsWith('-synthesized-oracle')
-  );
 }
 
 export function isOracleGateRow(row: {
@@ -109,64 +102,104 @@ function hasConfiguredSynthesizedOracle(ctx: PipelineContext): boolean {
  * Count prior convergence rounds across both gate history and recorded spans
  * so resumed Stage 4 / Stage 5 sessions preserve continuous round numbering.
  */
-export function countPriorStageRounds(input: {
-  readonly ctx: PipelineContext;
-  readonly stage: 4 | 5;
-  readonly generation: number;
-  readonly scopeLabel: string;
-  readonly excludeSpanId?: string;
-  readonly roundSpanKind: string;
-  readonly actionSpanKinds: ReadonlySet<string>;
-  readonly filterActionScope?: boolean;
-}): number {
-  const {
-    ctx,
-    stage,
-    generation,
-    scopeLabel,
-    excludeSpanId,
-    roundSpanKind,
-    actionSpanKinds,
-    filterActionScope = false,
-  } = input;
-
-  const priorGateRounds = countConvergenceRounds(
+function countPriorStageRounds(ctx: PipelineContext, stage: 4 | 5, scopeLabel: string): number {
+  const generation = ctx.getGeneration();
+  let prior = countConvergenceRounds(
     ctx.ledger.listGateResults({ generation, scopeId: scopeLabel }),
     scopeLabel,
   );
-  const priorSpans = ctx.ledger
-    .listSpans({ generation, stage })
-    .filter((span) => span.spanId !== excludeSpanId);
+  const kinds = new Set([`stage${stage}-round`, `stage${stage}-resolver`, `stage${stage}-merge-resolve`]);
+  if (stage === 4) kinds.add('stage4-wave');
+  for (const span of ctx.ledger.listSpans({ generation, stage })) {
+    if (!kinds.has(span.kind)) continue;
+    const scope = span.meta?.['scopeLabel'];
+    if (stage === 5 && scope !== undefined && scope !== scopeLabel) continue;
+    const round = span.meta?.['round'] ?? span.meta?.['attempt'];
+    if (typeof round === 'number' && Number.isFinite(round)) prior = Math.max(prior, Math.floor(round));
+  }
+  return prior;
+}
 
-  let maxPriorRoundSpan = 0;
-  let maxPriorActionSpan = 0;
-  for (const span of priorSpans) {
-    if (span.kind === roundSpanKind) {
-      const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
-      if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorRoundSpan) {
-        maxPriorRoundSpan = Math.floor(rawRound);
-      }
-    } else if (
-      actionSpanKinds.has(span.kind)
-      && (!filterActionScope
-        || span.meta?.['scopeLabel'] === undefined
-        || span.meta?.['scopeLabel'] === scopeLabel)
-    ) {
-      const rawAttempt = span.meta?.['round'] ?? span.meta?.['attempt'];
-      if (typeof rawAttempt === 'number' && Number.isFinite(rawAttempt) && rawAttempt > maxPriorActionSpan) {
-        maxPriorActionSpan = Math.floor(rawAttempt);
-      }
+export async function readIntegrationTip(ctx: PipelineContext) {
+  const activeCommit = await ctx.gitRepo.getTipCommit();
+  return { activeCommit, activeTree: await ctx.gitRepo.getCommitTree(activeCommit) };
+}
+
+/** Session-local budgets, durable round numbers and spans for checkpointed convergence. */
+export class ConvergenceRounds {
+  readonly maxAttempts: number;
+  readonly priorRounds: number;
+  private readonly stage: 4 | 5;
+  private attempts = 0;
+  private activeSpan?: string;
+
+  constructor(
+    private readonly ctx: PipelineContext,
+    private readonly scope: 'oracle' | 'verified' | 'final',
+    private readonly parentSpanId?: string,
+  ) {
+    this.stage = scope === 'oracle' ? 4 : 5;
+    this.maxAttempts = ctx.spec.verification.maxConvergenceRounds;
+    // Finalization is nested under Stage 5, not another verified round.
+    this.priorRounds = scope === 'final' ? 0 : countPriorStageRounds(ctx, this.stage, scope);
+    if (this.priorRounds > 0) {
+      ctx.logger.info(`Stage ${this.stage} resuming after ${this.priorRounds} prior round(s); per-invocation budget is ${this.maxAttempts} round(s)`);
     }
   }
 
-  return Math.max(priorGateRounds, maxPriorRoundSpan, maxPriorActionSpan);
+  get sessionAttempt(): number { return this.attempts; }
+  get globalRound(): number { return this.priorRounds + this.attempts; }
+  get spanId(): string | undefined { return this.scope === 'final' ? this.parentSpanId : this.activeSpan; }
+
+  get label(): string {
+    return this.priorRounds > 0
+      ? `round ${this.globalRound} (session ${this.attempts}/${this.maxAttempts})`
+      : `round ${this.globalRound}/${this.maxAttempts}`;
+  }
+
+  begin(discoveryPass?: 1 | 2): void {
+    // Pass 2 checks invalidated seams in the current round, not a new repair attempt.
+    if (discoveryPass !== 2) this.attempts++;
+    if (this.scope === 'final') return;
+    this.activeSpan = this.ctx.startSpan?.({
+      stage: this.stage,
+      kind: `stage${this.stage}-round`,
+      parentSpanId: this.parentSpanId,
+      label: discoveryPass
+        ? `Stage ${this.stage} discovery pass ${discoveryPass} (${this.label})`
+        : `Stage ${this.stage} ${this.label}`,
+      meta: {
+        round: this.globalRound, attempt: this.globalRound, sessionAttempt: this.attempts,
+        maxAttempts: this.maxAttempts, scopeLabel: this.scope, ...(discoveryPass && { discoveryPass }),
+      },
+    });
+  }
+
+  end(status: 'ok' | 'failed' | 'cancelled', error?: string): void {
+    if (!this.activeSpan) return;
+    this.ctx.endSpan?.(this.activeSpan, status, error ? { error } : undefined);
+    this.activeSpan = undefined;
+  }
+
+  async run(flow: FlowDefinition<PipelineContext>, cancelMessage: string): Promise<void> {
+    const { ctx } = this;
+    const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+      ledger: ctx.ledger, gitRepo: ctx.gitRepo, getExpectedGeneration: () => ctx.getGeneration(),
+    });
+    try {
+      await runCadreFlowUnwrapped(flow, ctx, { checkpoint, cancelMessage });
+    } catch (err) {
+      this.end(ctx.signal?.aborted ? 'cancelled' : 'failed', err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  }
 }
 
 /**
  * Validate raw persisted stage checkpoint state against `schema`, logging a
  * warning and returning `createDefault()` when corrupt/incompatible.
  */
-export function hydrateStageFlowState<T>(
+function hydrateStageFlowState<T>(
   schema: z.ZodType<T>,
   raw: unknown,
   createDefault: () => T,
@@ -669,21 +702,21 @@ export async function runFullVerification(
   commitOid: string,
   treeOid: string,
   scopeLabel: string,
-  options?: {
-    readonly stage?: 4 | 5;
+  options: {
+    readonly stage: 4 | 5;
     readonly warmCache?: boolean;
     readonly parentSpanId?: string;
     readonly recordInLedger?: boolean;
   },
 ): Promise<FullVerifyOutcome> {
-  const stage = options?.stage ?? 4;
-  const warmCache = options?.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
-  return runWithSpan(
+  const { stage, parentSpanId, recordInLedger = true } = options;
+  const warmCache = options.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
+  const outcome = await runWithSpan(
     ctx,
     {
       stage,
-      kind: stage === 4 ? 'stage4-verify' : 'stage5-verify',
-      ...(options?.parentSpanId ? { parentSpanId: options.parentSpanId } : {}),
+      kind: `stage${stage}-verify`,
+      parentSpanId,
       label: `${warmCache ? 'Warm' : 'Cold'} full verification (${scopeLabel})`,
       meta: { scopeLabel, warmCache },
     },
@@ -698,7 +731,7 @@ export async function runFullVerification(
           stage,
           warmCache,
           freshCheckout: !warmCache,
-          recordInLedger: options?.recordInLedger,
+          recordInLedger,
           promoteCacheSeed: true,
         });
       } finally {
@@ -706,6 +739,13 @@ export async function runFullVerification(
       }
     },
   );
+  if (recordInLedger) {
+    await ctx.progress.writeSnapshot(ctx.stateDir).catch((error: unknown) => {
+      ctx.logger.warn(`Stage ${stage} verification progress write failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+  if (ctx.signal?.aborted) throw new Error(`Stage ${stage} verification (${scopeLabel}) cancelled`);
+  return outcome;
 }
 
 /**

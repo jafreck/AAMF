@@ -100,7 +100,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       maxLinesPerTask: 1500,
       coalesceSmallTasks: true,
       wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
-      polish: { enabled: false },
       confinement: { enabled: true },
     });
 
@@ -220,7 +219,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       },
       pipeline: {
         stateDir: './state-dir',
-        polish: { enabled: true },
         confinement: { enabled: false },
       },
       guidance: 'Preserve exact wire-format frame headers.',
@@ -267,7 +265,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(spec.agents.tokenBudget).toBe(2_000_000);
 
     expect(spec.pipeline.stateDir).toBe(resolve(workDir, './state-dir'));
-    expect(spec.pipeline.polish.enabled).toBe(true);
     expect(spec.pipeline.confinement.enabled).toBe(false);
     expect(spec.guidance).toEqual(['Preserve exact wire-format frame headers.']);
   });
@@ -375,8 +372,10 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       // Out-of-range numeric fields
       { ...minimalConfig, verification: { sampleRate: 1.5 } },
       { ...minimalConfig, verification: { maxAuditRounds: 0 } },
-      { ...minimalConfig, verification: { maxStage4Rounds: 0 } },
-      { ...minimalConfig, verification: { maxStage4Rounds: 51 } },
+      { ...minimalConfig, pipeline: { polish: { enabled: true } } },
+      { ...minimalConfig, agents: { byRole: { refactorer: { tier: 'fast' } } } },
+      { ...minimalConfig, verification: { maxConvergenceRounds: 0 } },
+      { ...minimalConfig, verification: { maxConvergenceRounds: 51 } },
       { ...minimalConfig, verification: { stage4ParallelWidth: 0 } },
       { ...minimalConfig, verification: { stage4ParallelWidth: 9 } },
       { ...minimalConfig, verification: { maxApiEvolutionsPerUnit: 0 } },
@@ -406,22 +405,15 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       'python3 check_exports.py --unit {unit}',
     );
 
-    // Explicit maxFinalRetries (including 0) MUST control maxConvergenceRounds when maxConvergenceRounds is omitted
+    // Finalization retries never shorten an oracle or parity convergence loop.
     const zeroRetries = parseMigrationSpec(
       { ...minimalConfig, verification: { maxFinalRetries: 0 } },
       workDir,
     );
     expect(zeroRetries.verification.maxFinalRetries).toBe(0);
-    expect(zeroRetries.verification.maxConvergenceRounds).toBe(1);
+    expect(zeroRetries.verification.maxConvergenceRounds).toBe(15);
+    expect(customVerification.verification.maxFinalRetries).toBe(3);
 
-    const twoRetries = parseMigrationSpec(
-      { ...minimalConfig, verification: { maxFinalRetries: 2 } },
-      workDir,
-    );
-    expect(twoRetries.verification.maxFinalRetries).toBe(2);
-    expect(twoRetries.verification.maxConvergenceRounds).toBe(3);
-
-    // Explicit maxConvergenceRounds takes precedence when both are configured
     const bothSet = parseMigrationSpec(
       { ...minimalConfig, verification: { maxFinalRetries: 0, maxConvergenceRounds: 8 } },
       workDir,

@@ -25,6 +25,7 @@ import { ensureDir, writeJson } from '../util/fs.js';
 import { bindGate, createCommandGate, GateRunner } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
 import {
+  authoredDeltaFromDiffs,
   materializeDeclaredAssets,
   registerUnitPrefixesForPlan,
   runWithSpan,
@@ -287,11 +288,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
       await ctx.gitRepo.storeBaseline('frozen-plan', frozenPlanTreeOid);
 
       const diffs = await ctx.gitRepo.diffTrees(baseTreeOid, baselineTreeOid);
-      const authoredDelta = {
-        added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-        modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-        deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-      };
+      const authoredDelta = authoredDeltaFromDiffs(diffs);
 
       const promoted = await ctx.gitRepo.promote(ctx.ledger, {
         generation,

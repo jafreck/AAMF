@@ -203,9 +203,6 @@ export const AuditModeSchema = z.enum(['risk-gated', 'every-task']);
 
 export type AuditMode = z.infer<typeof AuditModeSchema>;
 
-const DEFAULT_MAX_FINAL_RETRIES = 3;
-const DEFAULT_MAX_CONVERGENCE_ROUNDS = 15;
-
 export const VerificationSpecSchema = z.object({
   auditMode: AuditModeSchema.default('risk-gated'),
   sampleRate: z.number().min(0).max(1).default(0.15),
@@ -213,9 +210,10 @@ export const VerificationSpecSchema = z.object({
   maxUnitRetries: z.number().int().min(0).max(20).default(2),
   /** Maximum focused resolver rounds on the frozen unit audit finding queue F_0. */
   maxAuditRounds: z.number().int().min(1).max(10).default(2),
-  maxFinalRetries: z.number().int().min(0).max(20).optional(),
-  /** Maximum iterative full-workspace convergence rounds shared by Stage 4 and Stage 5 (defaults to `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set, otherwise 15). */
-  maxConvergenceRounds: z.number().int().min(1).max(50).optional(),
+  /** Retries for each Stage 5 finalization role and its post-edit verification. */
+  maxFinalRetries: z.number().int().min(0).max(20).default(3),
+  /** Round limit for each Stage 4 oracle and Stage 5 audit convergence loop. */
+  maxConvergenceRounds: z.number().int().min(1).max(50).default(15),
   /** Maximum concurrent resolvers in a Stage 4 parallel convergence wave (1 disables parallel waves). */
   stage4ParallelWidth: z.number().int().min(1).max(8).default(3),
   /** Optional explicit safety ceiling for cross-unit API evolutions per unit. */
@@ -223,13 +221,7 @@ export const VerificationSpecSchema = z.object({
   /** Pass offline flags (e.g. Cargo `--offline`) during verification builds/tests/lints. */
   offlineVerify: z.boolean().default(false),
   commandTimeoutMs: z.number().int().min(1).default(300_000),
-}).strict().transform((v) => ({
-  ...v,
-  maxFinalRetries: v.maxFinalRetries ?? DEFAULT_MAX_FINAL_RETRIES,
-  maxConvergenceRounds:
-    v.maxConvergenceRounds
-    ?? (v.maxFinalRetries !== undefined ? 1 + v.maxFinalRetries : DEFAULT_MAX_CONVERGENCE_ROUNDS),
-}));
+}).strict();
 
 export type VerificationSpec = z.infer<typeof VerificationSpecSchema>;
 
@@ -347,9 +339,6 @@ export const PipelineSpecSchema = z.object({
   coalesceSmallTasks: z.boolean().default(true),
   /** Thresholds for automatically selecting wide-unit JIT-spine + parallel leaf mode. */
   wideUnit: WideUnitThresholdsSchema.prefault({}),
-  polish: z.object({
-    enabled: z.boolean().default(false),
-  }).strict().prefault({}),
   confinement: z.object({
     enabled: z.boolean().default(true),
   }).strict().prefault({}),

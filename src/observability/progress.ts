@@ -385,7 +385,7 @@ interface InternalTaskState {
   readonly lastError?: string;
 }
 
-function isSyntheticLifecycleTaskId(taskId: string): boolean {
+export function isSyntheticLifecycleTaskId(taskId: string): boolean {
   return taskId.startsWith('spine:') || taskId.startsWith('integrate:');
 }
 

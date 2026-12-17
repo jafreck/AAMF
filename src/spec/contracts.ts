@@ -18,7 +18,6 @@ export const AgentRoleSchema = z.enum([
   'resolver',
   'e2e-tester',
   'doc-writer',
-  'refactorer',
 ]);
 
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
@@ -277,7 +276,7 @@ export const RemediationBatchSchema = z.object({
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),
-  findings: z.array(GateFindingSchema).optional(),
+  findings: z.array(GateFindingSchema),
 }).strict();
 
 export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
@@ -576,7 +575,7 @@ export type InvocationStatus = z.infer<typeof InvocationStatusSchema>;
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
-  stage: z.string().min(1),
+  stage: z.number().int().nonnegative(),
   role: AgentRoleSchema,
   taskId: z.string().min(1).optional(),
   unitId: z.string().min(1).optional(),

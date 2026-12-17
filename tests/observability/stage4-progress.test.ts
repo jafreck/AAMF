@@ -524,7 +524,6 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         'obligations',
         'e2e',
         'docs',
-        'polish',
         'final',
       ]);
     } finally {
@@ -1731,7 +1730,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         ],
       });
       // 2-hour pause (10:15 -> 12:15)
-      // Session 2: 12:15 -> 12:30 (Round 2 passes + auditor + e2e-tester + doc-writer + refactorer)
+      // Session 2: 12:15 -> 12:30 (Round 2 passes + auditor + e2e-tester + doc-writer)
       recordVerificationPass(ledger, 0, {
         treeOid: '2222222222222222222222222222222222222222',
         createdAt: '2026-12-14T12:16:00.000Z',
@@ -1753,7 +1752,6 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
         ['inv-aud', 'auditor', '2026-12-14T12:17:00.000Z'],
         ['inv-e2e', 'e2e-tester', '2026-12-14T12:20:00.000Z'],
         ['inv-doc', 'doc-writer', '2026-12-14T12:23:00.000Z'],
-        ['inv-ref', 'refactorer', '2026-12-14T12:26:00.000Z'],
       ] as const) {
         ledger.recordInvocation({
           id,
@@ -1823,7 +1821,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
           sessionId: 'ses-2', index: 2, generation: 0, pid: 12345, hostname: 'h1', command: 'resume',
           startedAt: '2026-12-14T12:15:00.000Z', lastHeartbeatAt: '2026-12-14T12:26:00.000Z',
           durationMs: 11 * 60_000, exitStatus: 'running', pauseBeforeMs: 2 * 60 * 60_000,
-          invocations: 4, costUsd: 0.4,
+          invocations: 3, costUsd: 0.3,
         },
       ],
     });
@@ -1864,7 +1862,7 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
           sessionId: 'ses-2', index: 2, generation: 0, pid: 12345, hostname: 'h1', command: 'resume',
           startedAt: '2026-12-14T12:15:00.000Z', lastHeartbeatAt: '2026-12-14T12:26:00.000Z',
           durationMs: 11 * 60_000, exitStatus: 'running', pauseBeforeMs: 2 * 60 * 60_000,
-          invocations: 4, costUsd: 0.4,
+          invocations: 3, costUsd: 0.3,
         },
       ],
     });
@@ -1874,7 +1872,6 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       'auditor',
       'e2e-tester',
       'doc-writer',
-      'refactorer',
     ]);
     expect(view!.finalizationInvocations?.find((i) => i.id === 'inv-aud')?.contextLabel).toBe(
       'verified · workspace-seam · pass 1 · audit attempt 2',
@@ -1882,7 +1879,6 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     expect(view!.finalizationInvocations?.find((i) => i.id === 'inv-e2e')?.hasLogFile).toBe(true);
     expect(view!.substeps?.find((s) => s.key === 'e2e')?.status).toBe('done');
     expect(view!.substeps?.find((s) => s.key === 'docs')?.status).toBe('done');
-    expect(view!.substeps?.find((s) => s.key === 'polish')?.status).toBe('done');
     const auditHtml = await renderMigrationVisualizerHtml({
       ...createWaitingSnapshot('audit-shard-context-ui'),
       runId: 'run-s4-ses',
@@ -1921,7 +1917,6 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       for (const [id, role, ts] of [
         ['f-e2e', 'e2e-tester', '2026-12-14T12:00:00.000Z'],
         ['f-doc', 'doc-writer', '2026-12-14T12:01:00.000Z'],
-        ['f-ref', 'refactorer', '2026-12-14T12:02:00.000Z'],
       ] as const) {
         failLedger.recordInvocation({
           id,
@@ -1953,7 +1948,6 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
     });
     expect(failView?.substeps?.find((s) => s.key === 'e2e')?.status).toBe('failed');
     expect(failView?.substeps?.find((s) => s.key === 'docs')?.status).toBe('failed');
-    expect(failView?.substeps?.find((s) => s.key === 'polish')?.status).toBe('failed');
     expect(failView?.substeps?.find((s) => s.key === 'final')?.status).toBe('failed');
   });
 

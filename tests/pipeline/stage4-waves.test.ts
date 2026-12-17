@@ -2320,7 +2320,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 2, stage4ParallelWidth: 1 },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
     });

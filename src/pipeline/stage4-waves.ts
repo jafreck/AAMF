@@ -36,6 +36,7 @@ import {
   mergeCandidateWithResolution,
 } from './remediation-batch.js';
 import {
+  launchStageAgent,
   buildStage4WorkspaceUnitPrefix,
   runWithSpan,
   type PipelineContext,
@@ -2049,18 +2050,14 @@ export async function runStage4ParallelWave(
               });
 
               ctx.progress.notify();
-              const resolved = await ctx.launcher.launch({
+              const resolved = await launchStageAgent(ctx, {
                 role: 'resolver',
-                stage: 'stage4',
+                stage: 4,
                 generation,
                 prompt,
-                cwd: lease.path,
-                writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-                readOnlyDirs: [ctx.spec.source.path, input.roundDiagDir],
+                workspace: lease,
+                readOnlyDirs: [input.roundDiagDir],
                 attempt,
-                mcpServers: ctx.getMcpServers(),
-                signal: ctx.signal,
-                extraEnv: lease.env,
               });
 
               const invocationId = resolved.invocation.id;

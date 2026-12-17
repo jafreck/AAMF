@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { RateLimitGate } from '@cadre-dev/framework/runtime';
+import { AgentLauncher as CadreAgentLauncher, RateLimitGate } from '@cadre-dev/framework/runtime';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ClaudeCodeBackendAdapter,
@@ -233,7 +233,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     });
     const res = await launcher.launch({
       role: 'implementer',
-      stage: 'stage3',
+      stage: 3,
       generation: 0,
       prompt: await makePrompt('implementer'),
       cwd: process.cwd(),
@@ -378,7 +378,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
       const res = await launcher.launch({
         role: 'implementer',
-        stage: 'stage-3',
+        stage: 3,
         generation: 1,
         prompt,
         cwd: process.cwd(),
@@ -409,6 +409,46 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 });
 
 describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
+  it('rejects a role outside its registered stages before dispatch', async () => {
+    const exec = vi.fn();
+    const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec } });
+    await expect(launcher.launch({
+      role: 'implementer', stage: 1, generation: 0, cwd: '/work', prompt: await makePrompt('implementer'),
+    })).rejects.toThrow('Role "implementer" cannot run in stage 1');
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it.each(['copilot', 'claude-code', 'replay'])('dispatches each %s attempt through Cadre with the same worktree policy', async runtime => {
+    const dispatch = vi.spyOn(CadreAgentLauncher.prototype, 'launchAgent');
+    try {
+      const exec = vi.fn(async () => ({
+        exitCode: 1, stdout: '', stderr: 'connection reset', durationMs: 1, timedOut: false,
+      }));
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime, ...(runtime === 'replay' ? { replayDir: '/fixtures' } : {}) }),
+        sandbox: { confined: true, exec },
+        maxTransportRetries: 1,
+        sleep: async () => {},
+      });
+      const result = await launcher.launch({
+        role: 'implementer', taskId: 't1', stage: 3, generation: 0,
+        cwd: '/work', writableDirs: ['/work', '/cache'], readOnlyDirs: ['/source'],
+        prompt: await makePrompt('implementer'),
+      });
+      expect(result).toMatchObject({ ok: false, errorKind: 'transport', transportRetries: 1 });
+      expect(exec).toHaveBeenCalledTimes(2);
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      for (const [invocation, cwd, options] of dispatch.mock.calls) {
+        expect(invocation).toMatchObject({ agent: 'implementer', phase: 3, workItemId: 't1' });
+        expect(cwd).toBe('/work');
+        expect(options?.writableRoots).toEqual(['/work', '/cache']);
+        expect(options?.readableRoots).toContain('/source');
+      }
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('confines receipt writes, retries without incrementing the semantic attempt, and records each attempt separately', async () => {
     const spec = makeSpec({
       runtime: 'copilot',
@@ -524,7 +564,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     const prompt = await makePrompt('auditor');
     const result = await launcher.launch({
       role: 'auditor',
-      stage: 'stage-3-audit',
+      stage: 3,
       generation: 2,
       prompt,
       cwd: '/work/target',
@@ -557,7 +597,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     expect(invocations[2]).toMatchObject({
       id: 'inv-fixed-3',
       generation: 2,
-      stage: 'stage-3-audit',
+      stage: 3,
       role: 'auditor',
       taskId: 'task-1',
       unitId: 'core',
@@ -583,7 +623,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       });
       const exec = vi.fn(), onInvocationStart = vi.fn();
       const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec }, rateLimitGate, onInvocationStart });
-      const result = await launcher.launch({ role: 'auditor', generation: 1, stage: 'stage3', cwd: '/work',
+      const result = await launcher.launch({ role: 'auditor', generation: 1, stage: 3, cwd: '/work',
         signal: controller.signal, prompt: await makePrompt('auditor') });
       expect(result).toMatchObject({ ok: false, errorKind: 'cancelled', invocation: { usageStatus: 'complete', inputTokens: 0 } });
       expect(onInvocationStart).not.toHaveBeenCalled();
@@ -604,7 +644,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         } },
         onInvocation: r => { rows.push(r); },
       });
-      await expect(launcher.launch({ role: 'auditor', stage: 'stage3', generation: 0, cwd: '/work', prompt: await makePrompt('auditor') }))
+      await expect(launcher.launch({ role: 'auditor', stage: 3, generation: 0, cwd: '/work', prompt: await makePrompt('auditor') }))
         .rejects.toThrow('subprocess collection failed');
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ model: 'mixed', status: 'failed', inputTokens: 2_000_000, costUsd: 6, usageStatus: 'complete',
@@ -625,7 +665,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         sandbox: { confined: true, exec }, initialTokenUsage: { totalTokens: 60, incompleteInvocations: 0 },
         onInvocation: record => { records.push(record); },
       });
-      const req = { role: 'auditor' as const, generation: 1, stage: 'stage3', cwd: '/work', prompt: await makePrompt('auditor') };
+      const req = { role: 'auditor' as const, generation: 1, stage: 3 as const, cwd: '/work', prompt: await makePrompt('auditor') };
       const out = await launcher.launch(req);
       expect(out).toMatchObject({ ok: false, errorKind: end });
       expect(records).toHaveLength(1);
@@ -639,7 +679,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
 
     it('settles each transport failure before deciding whether a retry fits the token budget', async () => {
-      const req = { role: 'auditor' as const, generation: 0, stage: 'stage3', cwd: '/work', prompt: await makePrompt('auditor') };
+      const req = { role: 'auditor' as const, generation: 0, stage: 3 as const, cwd: '/work', prompt: await makePrompt('auditor') };
       const exec = vi.fn(async () => ({
         stdout: JSON.stringify({ type: 'result', usage: { input_tokens: 80, output_tokens: 20 }, is_error: true, result: '503 connection reset' }),
         stderr: '503 connection reset', exitCode: 1, durationMs: 1, timedOut: false,
@@ -678,7 +718,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
           onInvocation: r => { order.push(`settle ${r.id}`); rows.push(r); },
         });
         await expect(launcher.launch({
-          role: 'auditor', generation: 0, stage: 'stage3', cwd: '/work',
+          role: 'auditor', generation: 0, stage: 3, cwd: '/work',
           prompt: await makePrompt('auditor'), sessionId: 'request-session', pid: 123,
         })).rejects.toThrow('sandbox interrupted');
         expect(order).toEqual(['start dispatch-1', 'exec', 'settle dispatch-1', 'start dispatch-2', 'exec', 'settle dispatch-2']);
@@ -734,7 +774,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
     const schemaRes = await launcher1.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -788,7 +828,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
     const semRes = await launcher2.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -827,7 +867,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const timeoutRes = await timeoutLauncher.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -849,7 +889,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const cancelRes = await cancelLauncher.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -878,7 +918,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const cliRes = await cliLauncher.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -913,7 +953,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const transportRes = await transportLauncher.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -948,7 +988,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const abortedDuringSleep = await slowAbortLauncher.launch({
       role: 'implementer',
-      stage: 'stage-3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -1102,7 +1142,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       Array.from({ length: 6 }, (_, i) =>
         launcher.launch({
           role: 'auditor',
-          stage: 'stage3',
+          stage: 3,
           generation: 1,
           prompt,
           cwd: '/work/target',
@@ -1124,7 +1164,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     preAborted.abort();
     const preAbortRes = await launcher.launch({
       role: 'auditor',
-      stage: 'stage3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -1169,7 +1209,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
     const slot1 = queuedLauncher.launch({
       role: 'auditor',
-      stage: 'stage3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -1177,7 +1217,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const slot2 = queuedLauncher.launch({
       role: 'auditor',
-      stage: 'stage3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -1188,7 +1228,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     const queuedAbort = new AbortController();
     const slot3 = queuedLauncher.launch({
       role: 'auditor',
-      stage: 'stage3',
+      stage: 3,
       generation: 1,
       prompt,
       cwd: '/work/target',
@@ -1252,7 +1292,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
       const res = await launcher.launch({
         role: 'implementer',
-        stage: 'stage3',
+        stage: 3,
         generation: 0,
         prompt,
         cwd: '/work/target',
@@ -1293,7 +1333,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       await expect(
         launcher.launch({
           role: 'implementer',
-          stage: 'stage3',
+          stage: 3,
           generation: 0,
           prompt,
           cwd: '/work/target',
@@ -1375,7 +1415,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
       const res = await launcher.launch({
         role: 'implementer',
-        stage: 'stage3',
+        stage: 3,
         generation: 2,
         prompt,
         cwd: '/work/target',
@@ -1497,7 +1537,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       });
       const badLogRes = await badLogLauncher.launch({
         role: 'implementer',
-        stage: 'stage3',
+        stage: 3,
         generation: 0,
         prompt,
         cwd: '/work/target',

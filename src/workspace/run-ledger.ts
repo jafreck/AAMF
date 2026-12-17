@@ -253,8 +253,7 @@ export interface GateResultSummaryRow {
   readonly createdAt: string;
 }
 
-export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'stage'> & {
-  stage: number;
+export type InvocationLedgerRow = Readonly<InvocationRecord & {
   pending?: true;
   sessionId?: string;
   startedAt?: string;
@@ -563,8 +562,14 @@ CREATE TABLE IF NOT EXISTS invocations (
   error TEXT,
   session_id TEXT,
   started_at TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  requested_model TEXT,
+  cache_write_tokens INTEGER,
+  usage_status TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable')),
+  usage_by_model_json TEXT,
+  pending INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations(input_tokens, output_tokens, usage_status);
 
 CREATE TABLE IF NOT EXISTS flow_snapshots (
   flow_id TEXT PRIMARY KEY,
@@ -620,21 +625,32 @@ CREATE INDEX IF NOT EXISTS idx_activity_spans_gen_stage ON activity_spans(genera
 CREATE INDEX IF NOT EXISTS idx_activity_spans_status ON activity_spans(status);
 `;
 
-const SCHEMA_COLUMN_MIGRATIONS: ReadonlyArray<readonly [table: string, column: string, definition: string]> = [
-  ['gate_results', 'duration_ms', 'INTEGER NOT NULL DEFAULT 0'],
-  ['gate_results', 'session_id', 'TEXT'],
-  ['invocations', 'session_id', 'TEXT'],
-  ['invocations', 'started_at', 'TEXT'],
-  // Nullable metering columns leave pre-metering rows with unknown coverage.
-  ['invocations', 'requested_model', 'TEXT'],
-  ['invocations', 'cache_write_tokens', 'INTEGER'],
-  ['invocations', 'usage_status', "TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable'))"],
-  ['invocations', 'usage_by_model_json', 'TEXT'],
-  ['invocations', 'pending', 'INTEGER NOT NULL DEFAULT 0'],
-  ['tasks', 'wip_completed', 'INTEGER NOT NULL DEFAULT 0'],
-  ['obligations', 'generation', 'INTEGER NOT NULL DEFAULT 0'],
-  ['obligations', 'updated_at', 'TEXT'],
-];
+const SCHEMA_VERSION = 2;
+
+export class UnsupportedLedgerSchemaError extends Error {}
+
+export function openLedgerDatabase(dbPath: string, readOnly: boolean): DatabaseSync {
+  if (!readOnly && dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath, { readOnly });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const version = db.prepare('PRAGMA user_version').get()!['user_version'];
+    const fresh = !readOnly && version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+    // The handoff table was added without a version bump. Never silently upgrade those runs.
+    if (!fresh && (version !== SCHEMA_VERSION ||
+      !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'stage4_pending_handoffs'").get())) {
+      throw new UnsupportedLedgerSchemaError(`Unsupported run ledger schema at ${dbPath}. Start a new run in a fresh state directory.`);
+    }
+    if (!readOnly) {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
+      if (fresh) db.exec(`BEGIN IMMEDIATE; ${SCHEMA_SQL} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`);
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
 
 type RawRow = Record<string, unknown>;
 
@@ -694,8 +710,6 @@ export class RunLedger {
   private readonly onWarn?: (message: string) => void;
   private closed = false;
   private txDepth = 0;
-  private readonly tablePresenceCache = new Map<string, boolean>();
-  private readonly tableColumnsCache = new Map<string, ReadonlySet<string>>();
 
   constructor(
     dbPath: string,
@@ -706,61 +720,7 @@ export class RunLedger {
   ) {
     this.dbPath = dbPath;
     this.onWarn = options?.onWarn;
-    if (options?.readOnly) {
-      this.db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      this.db.exec('PRAGMA busy_timeout = 5000;');
-      return;
-    }
-    if (dbPath !== ':memory:') {
-      mkdirSync(dirname(dbPath), { recursive: true });
-    }
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = FULL;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec(SCHEMA_SQL);
-    this.withImmediateTx(undefined, () => this.migrateSchema());
-  }
-
-  private migrateSchema(): void {
-    for (const [table, column, definition] of SCHEMA_COLUMN_MIGRATIONS) {
-      if (!this.hasTable(table)) continue;
-      if (!this.hasColumn(table, column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-        this.tableColumnsCache.delete(table);
-      }
-    }
-    this.db.exec('CREATE INDEX IF NOT EXISTS invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status)');
-    if (this.hasTable('gate_results')) {
-      this.db.exec('CREATE INDEX IF NOT EXISTS idx_gate_results_gen_tree ON gate_results(generation, tree_oid)');
-    }
-    if (Number(this.getPragma('user_version')) < 2) this.db.exec('PRAGMA user_version = 2');
-  }
-
-  private hasTable(tableName: string): boolean {
-    const cached = this.tablePresenceCache.get(tableName);
-    if (cached !== undefined) return cached;
-    const row = this.db
-      .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`)
-      .get(tableName) as RawRow | undefined;
-    const exists = row !== undefined;
-    this.tablePresenceCache.set(tableName, exists);
-    return exists;
-  }
-
-  private hasColumn(tableName: string, columnName: string): boolean {
-    let cols = this.tableColumnsCache.get(tableName);
-    if (!cols) {
-      if (!this.hasTable(tableName)) {
-        cols = new Set<string>();
-      } else {
-        const rows = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as RawRow[];
-        cols = new Set<string>(rows.map((r) => str(r['name'])));
-      }
-      this.tableColumnsCache.set(tableName, cols);
-    }
-    return cols.has(columnName);
+    this.db = openLedgerDatabase(dbPath, options?.readOnly ?? false);
   }
 
   close(): void {
@@ -1719,33 +1679,25 @@ export class RunLedger {
           .run(input.status, input.reason ?? null, endedAt, endedAt, sessionId);
       }
 
-      if (this.hasTable('activity_spans')) {
-        const openSpans = this.db
-          .prepare(
-            `SELECT span_id, started_at
-             FROM activity_spans
-             WHERE session_id = ? AND status = 'running'`,
-          )
-          .all(sessionId) as RawRow[];
-        const interruptSpanStmt = this.db.prepare(
-          `UPDATE activity_spans
-           SET status = 'interrupted',
-               ended_at = ?,
-               duration_ms = ?
-           WHERE span_id = ?`,
-        );
-        for (const span of openSpans) {
-          const spanId = str(span['span_id']);
-          const startedAt = str(span['started_at']);
-          const spanEndedAt = endedAt >= startedAt ? endedAt : startedAt;
-          interruptSpanStmt.run(spanEndedAt, computeDurationMs(startedAt, spanEndedAt), spanId);
-        }
-      }
+      this.interruptSpans('session_id = ?', sessionId, endedAt);
     });
   }
 
+  private interruptSpans(filter: 'session_id = ?' | 'generation < ?', value: string | number, endedAt: string): void {
+    const spans = this.db.prepare(
+      `SELECT span_id, started_at FROM activity_spans WHERE status = 'running' AND ${filter}`,
+    ).all(value);
+    const interrupt = this.db.prepare(
+      `UPDATE activity_spans SET status = 'interrupted', ended_at = ?, duration_ms = ? WHERE span_id = ?`,
+    );
+    for (const span of spans) {
+      const start = str(span['started_at']);
+      const end = endedAt >= start ? endedAt : start;
+      interrupt.run(end, computeDurationMs(start, end), str(span['span_id']));
+    }
+  }
+
   reconcileDeadSessions(opts?: ReconcileDeadSessionsOptions): number {
-    if (!this.hasTable('run_sessions')) return 0;
     const localHost = opts?.localHostname ?? osHostname();
     const checkPidAlive = opts?.isPidAlive ?? isPidAlive;
     return this.withImmediateTx(undefined, () => {
@@ -1764,24 +1716,6 @@ export class RunLedger {
              exit_reason = 'Process exited unexpectedly'
          WHERE session_id = ?`,
       );
-      const hasSpans = this.hasTable('activity_spans');
-      const selectSpansStmt = hasSpans
-        ? this.db.prepare(
-            `SELECT span_id, started_at
-             FROM activity_spans
-             WHERE session_id = ? AND status = 'running'`,
-          )
-        : undefined;
-      const updateSpanStmt = hasSpans
-        ? this.db.prepare(
-            `UPDATE activity_spans
-             SET status = 'interrupted',
-                 ended_at = ?,
-                 duration_ms = ?
-             WHERE span_id = ?`,
-          )
-        : undefined;
-
       let reconciled = 0;
       for (const row of runningRows) {
         const sid = str(row['session_id']);
@@ -1799,15 +1733,7 @@ export class RunLedger {
         const endedAt = str(row['last_heartbeat_at']);
         updateSessionStmt.run(endedAt, sid);
 
-        if (selectSpansStmt && updateSpanStmt) {
-          const openSpans = selectSpansStmt.all(sid) as RawRow[];
-          for (const span of openSpans) {
-            const spanId = str(span['span_id']);
-            const startedAt = str(span['started_at']);
-            const spanEndedAt = endedAt >= startedAt ? endedAt : startedAt;
-            updateSpanStmt.run(spanEndedAt, computeDurationMs(startedAt, spanEndedAt), spanId);
-          }
-        }
+        this.interruptSpans('session_id = ?', sid, endedAt);
         reconciled += 1;
       }
       return reconciled;
@@ -1815,7 +1741,6 @@ export class RunLedger {
   }
 
   listSessions(): RunSessionRow[] {
-    if (!this.hasTable('run_sessions')) return [];
     const rows = this.db
       .prepare(
         `SELECT session_id, generation, pid, hostname, command, from_safe_point,
@@ -1829,9 +1754,6 @@ export class RunLedger {
   }
 
   getCumulativeMergeMetrics(): MergeMetricsSnapshot {
-    if (!this.hasTable('run_sessions')) {
-      return { mergeQueueWaitMs: 0, rebaseRetries: 0, discardedCandidates: 0 };
-    }
     const row = this.db
       .prepare(
         `SELECT COALESCE(SUM(merge_wait_ms), 0) AS merge_wait_ms,
@@ -1908,7 +1830,6 @@ export class RunLedger {
   }
 
   listSpans(filter?: ListSpansFilter): ActivitySpanRow[] {
-    if (!this.hasTable('activity_spans')) return [];
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
     if (filter?.generation !== undefined) {
@@ -2030,26 +1951,7 @@ export class RunLedger {
         }
       }
 
-      // Mark any still-running spans from older generations as interrupted.
-      if (this.hasTable('activity_spans')) {
-        const staleSpans = this.db
-          .prepare(
-            `SELECT span_id, started_at
-             FROM activity_spans
-             WHERE status = 'running' AND generation < ?`,
-          )
-          .all(nextGeneration) as RawRow[];
-        const interruptSpanStmt = this.db.prepare(
-          `UPDATE activity_spans
-           SET status = 'interrupted', ended_at = ?, duration_ms = ?
-           WHERE span_id = ?`,
-        );
-        for (const span of staleSpans) {
-          const spanId = str(span['span_id']);
-          const startedAt = str(span['started_at']);
-          interruptSpanStmt.run(now, computeDurationMs(startedAt, now), spanId);
-        }
-      }
+      this.interruptSpans('generation < ?', nextGeneration, now);
 
       return nextGeneration;
     });
@@ -2120,11 +2022,10 @@ export class RunLedger {
       params.push(filter.status);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const wipCol = this.hasColumn('tasks', 'wip_completed') ? 'wip_completed' : '0 AS wip_completed';
     const rows = this.db
       .prepare(
         `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-                status, integrated_commit, authored_tree, last_attempt_id, ${wipCol}
+                status, integrated_commit, authored_tree, last_attempt_id, wip_completed
          FROM tasks ${where} ORDER BY task_id ASC`,
       )
       .all(...params) as RawRow[];
@@ -2132,11 +2033,10 @@ export class RunLedger {
   }
 
   getTask(taskId: string): TaskRow | undefined {
-    const wipCol = this.hasColumn('tasks', 'wip_completed') ? 'wip_completed' : '0 AS wip_completed';
     const row = this.db
       .prepare(
         `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-                status, integrated_commit, authored_tree, last_attempt_id, ${wipCol}
+                status, integrated_commit, authored_tree, last_attempt_id, wip_completed
          FROM tasks WHERE task_id = ?`,
       )
       .get(taskId) as RawRow | undefined;
@@ -2222,17 +2122,11 @@ export class RunLedger {
       params.push(filter.treeOid);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const durationCol = this.hasColumn('gate_results', 'duration_ms')
-      ? 'duration_ms'
-      : '0 AS duration_ms';
-    const sessionCol = this.hasColumn('gate_results', 'session_id')
-      ? 'session_id'
-      : 'NULL AS session_id';
     const rows = this.db
       .prepare(
         `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
                 passed, findings_json, evidence_json, deferred, deferral_reason,
-                ${durationCol}, ${sessionCol}, created_at
+                duration_ms, session_id, created_at
          FROM gate_results ${where} ORDER BY rowid ASC`,
       )
       .all(...params) as RawRow[];
@@ -2265,17 +2159,11 @@ export class RunLedger {
       params.push(filter.generation);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const durationCol = this.hasColumn('gate_results', 'duration_ms')
-      ? 'duration_ms'
-      : '0 AS duration_ms';
-    const sessionCol = this.hasColumn('gate_results', 'session_id')
-      ? 'session_id'
-      : 'NULL AS session_id';
     const rows = this.db
       .prepare(
         `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
                 passed, deferred, deferral_reason,
-                ${durationCol}, ${sessionCol}, created_at,
+                duration_ms, session_id, created_at,
                 CASE WHEN passed = 0 AND json_valid(findings_json)
                   THEN COALESCE(json_array_length(findings_json), 0)
                   ELSE 0
@@ -2338,7 +2226,6 @@ export class RunLedger {
     generation: number,
     scopeLabel: string,
   ): Stage4PendingSerialHandoff | undefined {
-    if (!this.hasTable('stage4_pending_handoffs')) return undefined;
     const row = this.db
       .prepare(
         `SELECT handoff_json
@@ -2423,9 +2310,8 @@ export class RunLedger {
   }
 
   getTokenBudgetUsage(): { totalTokens: number; incompleteInvocations: number } {
-    const filter = this.hasColumn('invocations', 'usage_status') ? " FILTER (WHERE usage_status IS NOT 'complete')" : '';
     const row = this.db.prepare(`SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS total_tokens,
-      COUNT(*)${filter} AS incomplete_invocations FROM invocations`).get()!;
+      COUNT(*) FILTER (WHERE usage_status IS NOT 'complete') AS incomplete_invocations FROM invocations`).get()!;
     return { totalTokens: num(row['total_tokens']), incompleteInvocations: num(row['incomplete_invocations']) };
   }
 

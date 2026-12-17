@@ -110,7 +110,6 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
   },
   "pipeline": {
     "stateDir": ".aamf",
-    "polish": { "enabled": false },
     "confinement": { "enabled": true }
   }
 }
@@ -123,16 +122,17 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `source` | `path`, `language`, optional `languages`, `branch` (`"main"`), `include` (`["**/*"]`), `exclude`, `entryPoints`, `buildProfiles`, `assets` (with explicit `role`: `deliverable` \| `fixture` \| `schema` \| `reference`) |
 | `target` | `outputPath`, `language`, optional `framework`, `commands.{build,test,unitBuild,unitTest,unitBoundaryCheck,lint,format}` (hydrated from Language Pack), mandatory `git.{authorName,authorEmail,autoInit}` |
 | `policy` | `style` (`native-rewrite` \| `idiomatic-redesign` \| `safe-bindings` \| `incremental-strangler` \| `framework-upgrade`), `ffi` (`forbid` \| `allow-internal` \| `allow`), `apiCompatibility` (`idiomatic` \| `strict` \| `contract-defined`), `prohibitedDependencies`, `allowedDependencies`, `allowExternalDependencies` (`true`), `nonFunctionalRequirements`, `waivers`, `strictDeadCodeLint` (`true`) |
-| `verification` | `auditMode` (`risk-gated` \| `every-task`), `sampleRate` (`0.15`), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3`), `maxConvergenceRounds` (`15`, or `1 + maxFinalRetries` when `maxFinalRetries` is explicitly set; shared by Stages 4 & 5), `stage4ParallelWidth` (`3`), optional `maxApiEvolutionsPerUnit`, `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
+| `verification` | `auditMode` (`risk-gated` \| `every-task`), `sampleRate` (`0.15`), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3` retries per Stage 5 finalization role and its post-edit checks), `maxConvergenceRounds` (`15` rounds per oracle or parity loop, including the first round; independent of finalization retries), `stage4ParallelWidth` (`3`), optional `maxApiEvolutionsPerUnit`, `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
 | `oracle` | Optional `captureCommand`, `verifyCommand`, `differentialCommand`, `unitCommand`, `sliceCommands` (per-unit progressive slices), `policyCommand`, `synthesize` (`false`), `timeoutMs` |
 | `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000`), optional `inactivityTimeoutMs` / `progressTimeoutMs` / `totalBudgetTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `tokenBudget`, `replayDir` |
-| `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `polish.enabled` (`false`), `confinement.enabled` (`true`) |
+| `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `confinement.enabled` (`true`) |
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
 ### Convergence and certification
 
-- `maxConvergenceRounds` is a per-stage, per-invocation limit for Stage 4 and the Stage 5 verification loop. A plain resume preserves committed repairs and pending work. Stage 4 starts a fresh stall window; `stage4ParallelWidth: 1` serializes both waves and repair batches.
+- `maxConvergenceRounds` applies independently to Stage 4 oracle convergence and the Stage 5 `verified` and `final` audit loops. Set it to `1` for an initial pass without a repair round. A plain resume preserves committed repairs and pending work but starts a new round budget. Stage 4 starts a fresh stall window; `stage4ParallelWidth: 1` serializes both waves and repair batches.
+- `maxFinalRetries: 0` allows one attempt each for E2E and documentation, with no retry or post-edit repair. It does not disable parity repairs. If you previously relied on `maxFinalRetries` to set the round limit, set `maxConvergenceRounds` explicitly. Remove `pipeline.polish` and any `agents.byRole.refactorer` override; neither is supported.
 - Stage 5 runs at most two discovery passes before `safe/verified`. A split unit has one reviewer for dependency-wide changes; other shards also watch files they inspected. New files and manifests cannot fall between shards. Failed invocations remain unresolved even if another shard's repairs pass confirmation.
 - Within a discovery pass, progress means a new low for the number of blockers, or fewer critical findings at the same best blocker count. Three rounds without improvement stop the loop. A failed audit after cold repair must be resolved on that tree before certification. Rewinding to `oracle` reopens provisional and routed debt for review.
 - A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without an operator oracle.

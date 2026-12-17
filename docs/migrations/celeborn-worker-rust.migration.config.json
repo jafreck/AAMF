@@ -81,6 +81,7 @@
     "maxUnitRetries": 2,
     "maxAuditRounds": 3,
     "maxFinalRetries": 5,
+    "maxConvergenceRounds": 6,
     "offlineVerify": true,
     "commandTimeoutMs": 1800000
   },
@@ -110,7 +111,6 @@
   "pipeline": {
     "stateDir": ".aamf",
     "maxLinesPerTask": 1200,
-    "polish": { "enabled": true },
     "confinement": { "enabled": true }
   }
 }

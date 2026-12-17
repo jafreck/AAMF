@@ -144,7 +144,8 @@ describe('observability/run-state-projector', () => {
       expect.objectContaining({ key: 'beta', inputTokens: 20, cacheWriteTokens: 10, costUsd: 0.1, durationMs: 0 }),
       expect.objectContaining({ key: 'auto', invocations: 2, costUsd: 0 }),
     ]);
-    expect(timeline.units[0]?.spans.find((s) => s.invocationId === 'interrupted')?.endedAt).toBeUndefined();
+    expect(timeline.sessions).toEqual([]);
+    expect(timeline.units[0]?.spans).toEqual([]);
     const history = await loadHistoryPayload(dir);
     expect(history.invocations).toMatchObject([
       { id: 'in-flight', status: 'running', pending: true },
@@ -419,156 +420,12 @@ describe('observability/run-state-projector', () => {
     expect(history.failures.map((f) => f.kind).sort()).toEqual(['gate', 'invocation', 'task']);
   });
 
-  it('synthesizes pseudo-sessions from legacy run.db without run_sessions and bridges >20m single invocations', async () => {
-    const dir = await makeTempDir('legacy-db');
-    const dbPath = join(dir, 'run.db');
-    const db = new DatabaseSync(dbPath);
-    try {
-      db.exec(`
-        CREATE TABLE run_meta (
-          run_id TEXT PRIMARY KEY,
-          generation INTEGER NOT NULL,
-          plan_hash TEXT NOT NULL,
-          status TEXT NOT NULL,
-          active_commit TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE units (
-          unit_id TEXT PRIMARY KEY,
-          generation INTEGER NOT NULL,
-          package_name TEXT,
-          target_path TEXT NOT NULL,
-          status TEXT NOT NULL,
-          unit_version INTEGER NOT NULL DEFAULT 0,
-          unit_commit TEXT,
-          cert_commit TEXT,
-          cert_tree TEXT,
-          cert_json TEXT
-        );
-        CREATE TABLE tasks (
-          task_id TEXT PRIMARY KEY,
-          unit_id TEXT NOT NULL,
-          generation INTEGER NOT NULL,
-          owned_paths_json TEXT NOT NULL,
-          depends_on_json TEXT NOT NULL,
-          status TEXT NOT NULL,
-          integrated_commit TEXT,
-          authored_tree TEXT,
-          last_attempt_id TEXT
-        );
-        CREATE TABLE attempts (
-          attempt_id TEXT PRIMARY KEY,
-          task_id TEXT NOT NULL,
-          generation INTEGER NOT NULL,
-          base_commit TEXT NOT NULL,
-          authored_tree TEXT,
-          status TEXT NOT NULL,
-          diagnostic_json TEXT,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE safe_points (
-          name TEXT PRIMARY KEY,
-          generation INTEGER NOT NULL,
-          kind TEXT NOT NULL,
-          commit_oid TEXT NOT NULL,
-          tree_oid TEXT NOT NULL,
-          unit_certs_json TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE obligations (
-          obligation_id TEXT PRIMARY KEY,
-          kind TEXT NOT NULL,
-          subject TEXT NOT NULL,
-          owner_task_id TEXT,
-          unit_id TEXT,
-          status TEXT NOT NULL,
-          evidence_tree TEXT,
-          evidence_json TEXT,
-          waiver_reason TEXT
-        );
-        CREATE TABLE gate_results (
-          id TEXT PRIMARY KEY,
-          generation INTEGER NOT NULL,
-          scope_kind TEXT NOT NULL,
-          scope_id TEXT NOT NULL,
-          gate_name TEXT NOT NULL,
-          tree_oid TEXT NOT NULL,
-          passed INTEGER NOT NULL,
-          findings_json TEXT NOT NULL,
-          evidence_json TEXT,
-          deferred INTEGER NOT NULL DEFAULT 0,
-          deferral_reason TEXT,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE flow_snapshots (
-          flow_id TEXT PRIMARY KEY,
-          generation INTEGER NOT NULL,
-          snapshot_json TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE invocations (
-          id TEXT PRIMARY KEY,
-          generation INTEGER NOT NULL,
-          stage INTEGER NOT NULL,
-          role TEXT NOT NULL,
-          task_id TEXT,
-          unit_id TEXT,
-          model TEXT NOT NULL,
-          attempt INTEGER NOT NULL,
-          input_tokens INTEGER NOT NULL,
-          cached_tokens INTEGER NOT NULL,
-          output_tokens INTEGER NOT NULL,
-          cost_usd REAL NOT NULL,
-          duration_ms INTEGER NOT NULL,
-          transport_retries INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          error TEXT,
-          created_at TEXT NOT NULL
-        );
-      `);
-      db.prepare(`INSERT INTO run_meta VALUES (?, 0, ?, 'running', ?, ?, ?)`).run(
-        'run-legacy',
-        'p'.repeat(64),
-        'a'.repeat(40),
-        '2026-12-14T08:00:00.000Z',
-        '2026-12-14T11:10:00.000Z',
-      );
-      db.prepare(`INSERT INTO units VALUES ('core', 0, 'core', 'crates/core', 'in-progress', 0, NULL, NULL, NULL, NULL)`).run();
-      db.prepare(`INSERT INTO tasks VALUES ('t1', 'core', 0, '[]', '[]', 'integrated', ?, NULL, NULL)`).run('a'.repeat(40));
-
-      // Burst 1: 08:00 -> 08:35 (single 35-minute invocation must NOT split into a pause!)
-      db.prepare(
-        `INSERT INTO invocations VALUES ('leg-1', 0, 3, 'implementer', 't1', 'core', 'm1', 1, 1000, 500, 200, 0.5, 2100000, 0, 'ok', NULL, '2026-12-14T08:35:00.000Z')`,
-      ).run();
-      // 90-minute pause (08:35 -> 10:05)
-      // Burst 2: 10:05 -> 10:15 (10m)
-      db.prepare(
-        `INSERT INTO invocations VALUES ('leg-2', 0, 3, 'auditor', 't1', 'core', 'm1', 1, 1000, 500, 200, 0.2, 600000, 0, 'ok', NULL, '2026-12-14T10:15:00.000Z')`,
-      ).run();
-    } finally {
-      db.close();
-    }
-
-    const snap = await projectRunState(dir, {
-      fallbackProjectName: 'legacy-proj',
-      now: () => Date.parse('2026-12-14T11:10:00.000Z'),
-    });
-    expect(snap).toBeDefined();
-    expect(snap!.sessionCount).toBe(2);
-    expect(snap!.sessions![0]?.durationMs).toBe(35 * 60 * 1000);
-    expect(snap!.sessions![1]?.durationMs).toBe(10 * 60 * 1000);
-    expect(snap!.sessions![1]?.pauseBeforeMs).toBe(90 * 60 * 1000);
-    expect(snap!.activeWallTimeMs).toBe(45 * 60 * 1000);
-    expect(snap!.pausedTimeMs).toBeGreaterThanOrEqual(90 * 60 * 1000);
-
-    // Timeline synthesizes unit spans from legacy invocations
-    const timeline = await loadTimelinePayload(dir, {
-      fallbackProjectName: 'legacy-proj',
-      now: () => Date.parse('2026-12-14T11:10:00.000Z'),
-    });
-    expect(timeline.units[0]?.spans).toHaveLength(2);
-    expect(timeline.pauseGaps).toHaveLength(1);
+  it('reports an incompatible ledger instead of fabricating progress from other artifacts', async () => {
+    const dir = await makeTempDir('incompatible');
+    const db = new DatabaseSync(join(dir, 'run.db'));
+    db.exec('CREATE TABLE invocations (id TEXT)');
+    db.close();
+    await expect(projectRunState(dir)).rejects.toThrow(/Unsupported run ledger schema/);
   });
 
   it('filters orphaned .meta.json files and exposes authentic active agents + activePhase across all stages', async () => {
@@ -871,6 +728,7 @@ describe('observability/run-state-projector', () => {
       runStatus: 'running',
       currentStage: 3,
       wallTimeMs: 42_000,
+      lifecycleTasks: { 'integrate:app': 'running' },
       tasks: [
         { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'integrated' },
         { taskId: 'spine:app', unitId: 'app', name: 'Spine', dependsOn: [], status: 'running' },
@@ -893,6 +751,7 @@ describe('observability/run-state-projector', () => {
       expect(snap).toBeDefined();
       // Synthetic spine:app stripped, stale pre-lock running t2 reset to pending
       expect(snap!.tasks.some((t) => t.taskId === 'spine:app')).toBe(false);
+      expect(snap!.lifecycleTasks).toEqual({ 'integrate:app': 'pending' });
       expect(snap!.tasksRunning).toBe(0);
       expect(snap!.activeWorkers).toBe(0);
       expect(snap!.tasksPublished).toBe(1);
@@ -1602,7 +1461,7 @@ describe('observability/run-state-projector', () => {
         ledger.upsertTask(0, { taskId: id, unitId: u, ownedPaths: [], dependsOn: [], status: 'pending' });
         ledger.markTaskWipCompleted(0, id, u, true);
       }
-      // wide-u finished integrate:wide-u and entered Unit Gate audit (no activity_spans, legacy DB signal)
+      // wide-u finished integration and entered Unit Gate audit before a span was recorded.
       ledger.recordInvocation({
         id: 'inv-int-1',
         generation: 0,

@@ -16,6 +16,10 @@ import type { ClosureReport } from './obligation-ledger.js';
 
 export const BASELINE_MANIFEST_FILENAME = '.aamf-baseline-manifest.json';
 
+export function isOracleGateName(name: string): boolean {
+  return name === 'oracle-verify' || name === 'oracle' || name.endsWith('-oracle');
+}
+
 export interface BaselineManifest {
   readonly version: 1;
   readonly sourceRoot: string;

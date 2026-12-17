@@ -19,6 +19,7 @@ import type {
 import type {
   AgentLauncher,
   ArchitectOutput,
+  LaunchAgentRequest,
   McpServerConfig,
   PromptAssembler,
   UnitPrefixInput,
@@ -29,6 +30,7 @@ import type { Logger } from '../logging/logger.js';
 import type { ObservabilityReport, ProgressReporter } from '../observability/index.js';
 import {
   resolveSourceAssetRole,
+  type AgentRole,
   type AssuranceLevel,
   type AuthoredDelta,
   type BoundaryContract,
@@ -38,7 +40,6 @@ import {
   type FrozenPlan,
   type GateResult,
   type MigrationSpec,
-  type PromotionReceipt,
   type SandboxExecutor,
   type SourceAsset,
   type UnitCertificate,
@@ -153,16 +154,6 @@ export interface Stage2Output {
   readonly cacheSeedPromoted: boolean;
 }
 
-export interface TaskExecutionOutput {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly receipt: PromotionReceipt;
-  readonly attempts: number;
-  readonly audited: boolean;
-}
-
 export interface Stage3Output {
   readonly integratedTasks: readonly string[];
   readonly certifiedUnits: readonly UnitCertificate[];
@@ -260,6 +251,31 @@ export interface PipelineContext {
   getGeneration(): number;
   getRunPlanHash(): string;
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;
+}
+
+type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
+  'role' | 'stage' | 'generation' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
+> & {
+  readonly workspace: R extends 'architect' | 'auditor'
+    ? string
+    : { readonly path: string; readonly cacheDir?: string; readonly env: Readonly<Record<string, string | undefined>> };
+};
+
+export function launchStageAgent<R extends AgentRole>(
+  ctx: PipelineContext,
+  { workspace, readOnlyDirs, ...request }: StageAgentRequest<R>,
+) {
+  return ctx.launcher.launch<R>({
+    ...request,
+    cwd: typeof workspace === 'string' ? workspace : workspace.path,
+    ...(typeof workspace === 'string' ? { writableDirs: [] } : {
+      writableDirs: workspace.cacheDir ? [workspace.path, workspace.cacheDir] : [workspace.path],
+      extraEnv: workspace.env,
+    }),
+    readOnlyDirs: [ctx.spec.source.path, ...(readOnlyDirs ?? [])],
+    mcpServers: ctx.getMcpServers(),
+    signal: ctx.signal,
+  });
 }
 
 /**

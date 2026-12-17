@@ -444,6 +444,10 @@ export function auditFindingToWaiverTarget(
   };
 }
 
+export function isBlockingFinding(finding: GateFinding): boolean {
+  return finding.severity === 'critical' || finding.severity === 'major';
+}
+
 /**
  * Return unwaived critical/major findings whose category belongs to
  * `STRUCTURAL_BLOCKING_AUDIT_CATEGORIES`.
@@ -455,7 +459,7 @@ export function getStructuralBlockingAuditFindings(
 ): readonly GateFinding[] {
   return findings.filter(
     (f) =>
-      (f.severity === 'critical' || f.severity === 'major')
+      isBlockingFinding(f)
       && STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has(f.category)
       && findMatchingObligationWaiver(waivers, auditFindingToWaiverTarget(f, unitId)) === undefined,
   );
@@ -483,9 +487,7 @@ export function determineUnitCertificationStatus(input: {
   if (!input.deterministicPassed) {
     return 'blocked';
   }
-  const blockingAudit = input.remainingAuditFindings.filter(
-    (f) => f.severity === 'critical' || f.severity === 'major',
-  );
+  const blockingAudit = input.remainingAuditFindings.filter(isBlockingFinding);
   if (blockingAudit.length === 0) {
     return 'certified';
   }

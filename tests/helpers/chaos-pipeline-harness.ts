@@ -346,17 +346,6 @@ export function makeStandardAgentHandler(
         },
       };
     }
-    if (req.role === 'refactorer') {
-      await writeTargetFile(req.cwd, 'POLISH.md', '# Idiomatic polish applied\n');
-      return {
-        json: {
-          status: 'completed',
-          summary: 'Idiomatic polish complete',
-          refactoredFiles: ['POLISH.md'],
-          improvements: ['Cleaned idioms'],
-        },
-      };
-    }
     return {
       json: {
         status: 'completed',

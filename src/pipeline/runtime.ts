@@ -91,6 +91,7 @@ import {
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
 import {
+  authoredDeltaFromDiffs,
   createLanguageExcludeMatcher,
   registerUnitPrefixesForPlan,
   type PipelineContext,
@@ -256,11 +257,6 @@ function stageIndexForSafePoint(name: string): number {
 function completedStageIndexForSafePoint(name: string): number {
   if (name.startsWith('cut-')) return 2;
   return stageIndexForSafePoint(name);
-}
-
-function parseStageNumber(stage: string): number {
-  const m = /(\d+)/.exec(stage);
-  return m ? Number(m[1]) : 0;
 }
 
 function applyModelOverrideToSpec(spec: MigrationSpec, model?: string): MigrationSpec {
@@ -1109,11 +1105,7 @@ export class AamfRuntime {
           resources.ctx.excludeMatcher,
         );
         const diffs = await resources.gitRepo.diffTrees(tipTree, adoptedTree);
-        const authoredDelta: AuthoredDelta = {
-          added: diffs.filter((d) => d.status === 'A').map((d) => d.path),
-          modified: diffs.filter((d) => d.status === 'M' || d.status === 'T').map((d) => d.path),
-          deleted: diffs.filter((d) => d.status === 'D').map((d) => d.path),
-        };
+        const authoredDelta = authoredDeltaFromDiffs(diffs);
 
         // Run Tier 0–2 gates on the resulting tree before promoting
         const policy = resolvePolicySpec(this.spec.policy);
@@ -1610,15 +1602,13 @@ export class AamfRuntime {
     const launcher = new AgentLauncher({
       spec,
       sandbox,
+      logger: this.logger,
       backend: this.options.backend,
       agentLogDir: join(this.stateDir, 'logs', 'agents'),
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
       maxTransportRetries: this.options.maxTransportRetries,
       initialTokenUsage: spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
-      onInvocationStart: record => ledger.beginInvocation({
-        ...record,
-        stage: parseStageNumber(record.stage),
-      }),
+      onInvocationStart: record => ledger.beginInvocation(record),
       onActiveCountChange: async (count) => {
         progress.setActiveWorkers(count);
         await progress.writeJsonSnapshot(this.stateDir).catch(() => undefined);
@@ -1626,7 +1616,6 @@ export class AamfRuntime {
       onInvocation: (record) => {
         ledger.recordInvocation({
           ...record,
-          stage: parseStageNumber(record.stage),
           durationMs: Math.round(record.durationMs),
         });
         progress.recordInvocation(record);

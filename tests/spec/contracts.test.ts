@@ -182,7 +182,7 @@ describe('AAMF v2 Domain Contracts & PromotionReceiptSchema', () => {
     const invocation = InvocationRecordSchema.parse({
       id: 'inv-1',
       generation: 1,
-      stage: 'stage-3',
+      stage: 3,
       role: 'implementer',
       taskId: task.id,
       unitId: unit.id,

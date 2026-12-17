@@ -206,7 +206,6 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
 
     const complex = evaluateTaskRisk(makeLowRiskInput({
       task: { ...makeLowRiskInput().task, maxCyclomatic: 160, estimatedLines: 2500 },
-      maxLinesPerTask: 1500,
     }));
     expect(complex.requiresImmediateAudit).toBe(false);
 

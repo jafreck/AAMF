@@ -37,6 +37,7 @@ import {
 import type { GateFinding } from '../spec/contracts.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import {
+  launchStageAgent,
   runWithSpan,
   type PipelineContext,
   type SchedulingRefinementPlanSnapshot,
@@ -717,16 +718,14 @@ async function runOptionalSchedulingRefinement(
     diagnosticPack: schedulingDiag,
   });
 
-  const launched = await ctx.launcher.launch({
+  const launched = await launchStageAgent(ctx, {
     role: 'architect',
-    stage: 'stage1',
+    stage: 1,
     generation,
     prompt,
-    cwd: ctx.spec.source.path,
-    readOnlyDirs: [ctx.spec.source.path, ctx.sourceIndex!.moduleDocsDir],
+    workspace: ctx.spec.source.path,
+    readOnlyDirs: [ctx.sourceIndex!.moduleDocsDir],
     attempt: nextAttempt,
-    mcpServers: ctx.getMcpServers(),
-    signal: ctx.signal,
   });
 
   // Always propagate cancellation — never silently swallow aborted runs
@@ -888,16 +887,14 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
               diagnosticPack,
             });
 
-            return ctx.launcher.launch({
+            return launchStageAgent(ctx, {
               role: 'architect',
-              stage: 'stage1',
+              stage: 1,
               generation,
               prompt,
-              cwd: ctx.spec.source.path,
-              readOnlyDirs: [ctx.spec.source.path, sourceIndex.moduleDocsDir],
+              workspace: ctx.spec.source.path,
+              readOnlyDirs: [sourceIndex.moduleDocsDir],
               attempt,
-              mcpServers: ctx.getMcpServers(),
-              signal: ctx.signal,
             });
           },
         );

@@ -1,8 +1,8 @@
 /**
  * AAMF Agent Launcher.
  *
- * Orchestrates single-role invocations exclusively through the host-owned
- * `SandboxExecutor` (`profile: 'online-agent'`), separating transport /
+ * Routes every physical attempt through Cadre's AgentLauncher and the
+ * host-owned SandboxExecutor (`profile: 'online-agent'`), separating transport /
  * rate-limit retries (via Cadre's `RateLimitGate`) from caller-owned semantic
  * retries, computing estimated USD cost from metered tokens, and emitting
  * `InvocationRecord` accounting events.
@@ -15,7 +15,15 @@ import { readdir, stat } from 'node:fs/promises';
 import { hostname as osHostname } from 'node:os';
 import { join } from 'node:path';
 import pLimit from 'p-limit';
-import { AgentLogStreamWriter, RateLimitGate, withCopilotUsageReceipt, type CopilotUsageReceipt } from '@cadre-dev/framework/runtime';
+import {
+  AgentLauncher as CadreAgentLauncher,
+  AgentLogStreamWriter,
+  RateLimitGate,
+  withCopilotUsageReceipt,
+  type AgentBackend,
+  type CopilotUsageReceipt,
+  type LoggerLike,
+} from '@cadre-dev/framework/runtime';
 import {
   InvocationRecordSchema,
   type AgentRole,
@@ -29,8 +37,9 @@ import {
 import type { MigrationSpec } from '../spec/schema.js';
 import { createCostEstimatorFromSpec, type CostEstimator } from '../budget/cost-estimator.js';
 import { fileExists, readJson, writeJson } from '../util/fs.js';
+import { abortableSleep } from '../util/process.js';
 import { isPidAlive } from '../workspace/run-lock.js';
-import { getRoleDefinition } from './roles.js';
+import { getRoleDefinition, type PipelineStage } from './roles.js';
 import {
   parseRoleOutput,
   type RoleOutputMap,
@@ -180,6 +189,7 @@ export type InvocationEvent = InvocationRecord & {
 export interface AgentLauncherOptions {
   readonly spec: MigrationSpec;
   readonly sandbox: SandboxExecutor;
+  readonly logger?: LoggerLike;
   readonly rateLimitGate?: RateLimitGate;
   readonly costEstimator?: CostEstimator;
   readonly backend?: AgentBackendAdapter;
@@ -213,7 +223,7 @@ export interface AgentLauncherOptions {
 
 export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
   readonly role: R;
-  readonly stage: string;
+  readonly stage: PipelineStage;
   readonly generation: number;
   readonly prompt: AssembledPrompt;
   readonly cwd: string;
@@ -271,25 +281,6 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
       readonly transportRetries: number;
     };
 
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('Aborted'));
-      return;
-    }
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(new Error('Aborted'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 function dedupeStrings(values: readonly (string | undefined)[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -322,6 +313,7 @@ function buildReframedPrompt(prompt: AssembledPrompt): AssembledPrompt {
 export class AgentLauncher {
   private readonly spec: MigrationSpec;
   private readonly sandbox: SandboxExecutor;
+  private readonly logger: LoggerLike;
   private readonly rateLimitGate: RateLimitGate;
   private readonly costEstimator: CostEstimator;
   private readonly backend: AgentBackendAdapter;
@@ -346,7 +338,8 @@ export class AgentLauncher {
   constructor(options: AgentLauncherOptions) {
     this.spec = options.spec;
     this.sandbox = options.sandbox;
-    this.sleepFn = options.sleep ?? defaultSleep;
+    this.logger = options.logger ?? console;
+    this.sleepFn = options.sleep ?? abortableSleep;
     this.nowFn = options.now ?? (() => Date.now());
     this.rateLimitGate = options.rateLimitGate
       ?? new RateLimitGate({ now: this.nowFn, sleep: this.sleepFn });
@@ -477,6 +470,9 @@ export class AgentLauncher {
     req: LaunchAgentRequest<R>,
   ): Promise<LaunchAgentResult<R>> {
     const roleDef = getRoleDefinition(req.role);
+    if (!roleDef.stages.includes(req.stage)) {
+      throw new Error(`Role "${req.role}" cannot run in stage ${req.stage}`);
+    }
     const semanticAttempt = req.attempt ?? 1;
     const model = resolveAgentModel(this.spec, req.role, {
       difficulty: req.difficulty,
@@ -518,21 +514,6 @@ export class AgentLauncher {
     semanticAttempt: number,
   ): Promise<LaunchAgentResult<R>> {
     let activePrompt = req.prompt;
-    let cmdSpec = this.backend.buildCommand({
-      role: req.role,
-      capabilities: roleDef.capabilities,
-      prompt: activePrompt,
-      model,
-      cliCommand: this.spec.agents.cliCommand,
-      mcpServers: req.mcpServers,
-      cwd: req.cwd,
-      taskId: req.taskId,
-      unitId: req.unitId,
-      attempt: semanticAttempt,
-      replayDir: this.spec.agents.replayDir,
-      extraEnv: req.extraEnv,
-    });
-
     const writableRoots: readonly string[] = roleDef.readOnly
       ? []
       : dedupeStrings(req.writableDirs ?? [req.cwd]);
@@ -542,8 +523,13 @@ export class AgentLauncher {
 
     const effectiveTotalTimeoutMs =
       req.totalTimeoutMs ?? req.timeoutMs ?? this.spec.agents.totalBudgetTimeoutMs ?? this.spec.agents.timeoutMs;
-    const effectiveInactivityTimeoutMs = req.inactivityTimeoutMs ?? this.spec.agents.inactivityTimeoutMs;
-    const effectiveProgressTimeoutMs = req.progressTimeoutMs ?? this.spec.agents.progressTimeoutMs;
+    const dispatchOptions = {
+      writableRoots,
+      readableRoots,
+      signal: req.signal,
+      inactivityTimeoutMs: req.inactivityTimeoutMs ?? this.spec.agents.inactivityTimeoutMs,
+      progressTimeoutMs: req.progressTimeoutMs ?? this.spec.agents.progressTimeoutMs,
+    };
 
     let transportRetries = 0;
     let safetyRetries = 0;
@@ -596,23 +582,31 @@ export class AgentLauncher {
       }
     };
 
-    try {
-      while (true) {
-        if (req.signal?.aborted) {
-          return this.emitCancelledResult(req, model, transportRetries);
-        }
-
-        try {
-          await this.rateLimitGate.waitIfPaused(req.signal);
-        } catch (error) {
-          if (!req.signal?.aborted) throw error;
-          return this.emitCancelledResult(req, model, transportRetries);
-        }
-
-        this.checkTokenBudget();
-
+    // Scope the backend to this request: concurrent launches must never share
+    // a lease environment, a receipt or the metadata of an in-flight attempt.
+    const backend: AgentBackend = {
+      name: this.backend.name,
+      init: async () => {},
+      invoke: async (invocation, cwd, options) => {
+        const sandbox = options?.sandbox;
+        if (!sandbox || !options.writableRoots) throw new Error('Agent dispatch requires a host sandbox and explicit write policy');
+        const roots = options.writableRoots;
+        const cmdSpec = this.backend.buildCommand({
+          role: req.role,
+          capabilities: roleDef.capabilities,
+          prompt: activePrompt,
+          model,
+          cliCommand: this.spec.agents.cliCommand,
+          mcpServers: req.mcpServers,
+          cwd,
+          taskId: req.taskId,
+          unitId: req.unitId,
+          attempt: semanticAttempt,
+          replayDir: this.spec.agents.replayDir,
+          extraEnv: req.extraEnv,
+        });
         const execute = async (receipt?: CopilotUsageReceipt) => {
-          if (req.signal?.aborted) return undefined;
+          options.signal?.throwIfAborted();
           this.checkTokenBudget();
           invocationId = this.idGenerator();
           durationMs = 0;
@@ -623,7 +617,7 @@ export class AgentLauncher {
           const writer = this.agentLogDir ? new AgentLogStreamWriter({
             logDir: this.agentLogDir, invocationId,
             meta: {
-              generation: req.generation, stage: req.stage, role: req.role, taskId: req.taskId, unitId: req.unitId,
+              generation: req.generation, stage: `stage${req.stage}`, role: req.role, taskId: req.taskId, unitId: req.unitId,
               model: model.model, attempt: semanticAttempt, startedAt,
             },
           }) : undefined;
@@ -631,18 +625,18 @@ export class AgentLauncher {
           const request: SandboxExecRequest = {
             command: cmdSpec.command,
             args: receipt ? [...cmdSpec.args, '--usage-output-file', receipt.path] : cmdSpec.args,
-            cwd: req.cwd,
+            cwd,
             profile: roleDef.sandboxProfile,
             env: cmdSpec.env,
-            writableRoots: receipt ? [...writableRoots, receipt.writableRoot] : writableRoots,
-            readableRoots,
+            writableRoots: receipt ? [...roots, receipt.writableRoot] : roots,
+            readableRoots: options.readableRoots,
             stdin: cmdSpec.stdin,
-            timeoutMs: effectiveTotalTimeoutMs,
-            inactivityTimeoutMs: effectiveInactivityTimeoutMs,
-            progressTimeoutMs: effectiveProgressTimeoutMs,
-            totalTimeoutMs: effectiveTotalTimeoutMs,
+            timeoutMs: invocation.timeout,
+            inactivityTimeoutMs: options.inactivityTimeoutMs,
+            progressTimeoutMs: options.progressTimeoutMs,
+            totalTimeoutMs: invocation.timeout,
             onOutputChunk: writer ? (chunk, stream) => writer.append(chunk, stream) : undefined,
-            signal: req.signal,
+            signal: options.signal,
           };
           this.onInvocationStart?.({ ...provisional, startedAt, sessionId });
           dispatched = true;
@@ -650,7 +644,7 @@ export class AgentLauncher {
             patchAgentMetaFile(writer.metaPath, { ...extraMeta, transportRetries }));
           let result: SandboxExecResult;
           try {
-            result = await this.sandbox.exec(request);
+            result = await sandbox.exec(request);
           } catch (error) {
             durationMs = Math.max(0, this.nowFn() - Date.parse(startedAt));
             const text = await receipt?.read();
@@ -664,14 +658,63 @@ export class AgentLauncher {
           }
           const parsed = this.backend.parseOutput(result.stdout, result.stderr, result.exitCode, await receipt?.read());
           usage = parsed;
-          return { result, parsed };
+          const completed = !result.timedOut && !result.cancelled && !options.signal?.aborted;
+          return {
+            agent: invocation.agent,
+            success: completed && parsed.success,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            timeoutAxis: result.timeoutAxis,
+            cancelled: result.cancelled,
+            duration: durationMs,
+            stdout: parsed.textContent,
+            stderr: result.stderr,
+            outputPath: invocation.outputPath,
+            outputExists: false,
+            tokenUsage: parsed.usageStatus === 'unavailable' ? null : {
+              input: parsed.usage.inputTokens,
+              output: parsed.usage.outputTokens,
+              cachedInput: parsed.usage.cachedTokens,
+              cacheWriteInput: parsed.usage.cacheWriteTokens,
+              model: parsed.model ?? model.model,
+              status: parsed.usageStatus,
+              byModel: parsed.usageByModel,
+            },
+            error: parsed.error,
+            failureKind: completed && (parsed.failureKind === 'rate-limit' || parsed.failureKind === 'transport')
+              ? parsed.failureKind : undefined,
+            retryAfterMs: parsed.retryAfterMs,
+          };
         };
-        const attempt = this.backend.name === 'copilot'
-          ? await withCopilotUsageReceipt(execute)
-          : await execute();
-        if (!attempt) return this.emitCancelledResult(req, model, transportRetries);
-        const { result: execResult, parsed } = attempt;
-        finalRawText = parsed.textContent;
+        return this.backend.name === 'copilot' ? withCopilotUsageReceipt(execute) : execute();
+      },
+    };
+    const cadre = new CadreAgentLauncher(
+      { agent: { backend: backend.name }, environment: { extraPath: [] } },
+      this.logger,
+      { backend, sandbox: this.sandbox, rateLimitGate: this.rateLimitGate, now: this.nowFn },
+    );
+    try {
+      while (true) {
+        if (req.signal?.aborted) return this.emitCancelledResult(req, model, transportRetries);
+        const execResult = await cadre.launchAgent({
+          agent: req.role,
+          phase: req.stage,
+          workItemId: req.taskId ?? req.unitId ?? `stage${req.stage}`,
+          sessionId,
+          modelOverride: model.model,
+          prompt: activePrompt.combinedPrompt,
+          contextPath: '',
+          outputPath: '',
+          timeout: effectiveTotalTimeoutMs,
+        }, req.cwd, dispatchOptions).catch((error: unknown) => {
+          if (!dispatched && req.signal?.aborted) return undefined;
+          throw error;
+        });
+        if (!execResult) return this.emitCancelledResult(req, model, transportRetries);
+        const parsed = usage;
+        if (!parsed) throw new Error('Agent backend returned without a parsed result');
+        finalRawText = execResult.stdout;
 
         if (execResult.cancelled || req.signal?.aborted) {
           failureKind = 'cancelled';
@@ -682,14 +725,11 @@ export class AgentLauncher {
         if (execResult.timedOut) {
           failureKind = 'timeout';
           const axisLabel = execResult.timeoutAxis ? ` (${execResult.timeoutAxis} axis)` : '';
-          failureError = `Agent invocation timed out${axisLabel} after ${execResult.durationMs || effectiveTotalTimeoutMs}ms`;
+          failureError = `Agent invocation timed out${axisLabel} after ${execResult.duration || effectiveTotalTimeoutMs}ms`;
           break;
         }
 
-        if (parsed.success) {
-          this.rateLimitGate.recordSuccess();
-          break;
-        }
+        if (execResult.success) break;
 
         // HTTP 422 safety/cybersecurity refusal: neutral reframing retry at launcher level
         // (never counted as a code defect or sent to resolver).
@@ -699,20 +739,6 @@ export class AgentLauncher {
             safetyRetries += 1;
             transportRetries += 1;
             activePrompt = buildReframedPrompt(req.prompt);
-            cmdSpec = this.backend.buildCommand({
-              role: req.role,
-              capabilities: roleDef.capabilities,
-              prompt: activePrompt,
-              model,
-              cliCommand: this.spec.agents.cliCommand,
-              mcpServers: req.mcpServers,
-              cwd: req.cwd,
-              taskId: req.taskId,
-              unitId: req.unitId,
-              attempt: semanticAttempt,
-              replayDir: this.spec.agents.replayDir,
-              extraEnv: req.extraEnv,
-            });
             continue;
           }
           failureKind = 'safety-refusal';
@@ -727,15 +753,12 @@ export class AgentLauncher {
           break;
         }
 
-        if (parsed.failureKind === 'rate-limit' || parsed.failureKind === 'transport') {
-          const appliedGateDelay = parsed.failureKind === 'rate-limit'
-            ? this.rateLimitGate.recordRateLimit(parsed.retryAfterMs)
-            : this.rateLimitGate.recordTransportFailure(parsed.retryAfterMs);
-
+        if (execResult.failureKind) {
+          const paused = this.rateLimitGate.isPaused();
           if (transportRetries < this.maxTransportRetries) {
             await emitRecord('failed', parsed.error);
             transportRetries++;
-            if (appliedGateDelay === 0) {
+            if (!paused) {
               const localDelay = Math.min(
                 this.baseTransportBackoffMs * Math.pow(2, transportRetries - 1),
                 this.maxTransportBackoffMs,

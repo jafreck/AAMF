@@ -1,5 +1,5 @@
 /**
- * Slice 5 Full-Pipeline Chaos Suite — Stage 4 Polish, Assurance Labels & Convergence.
+ * Full-Pipeline Chaos Suite — Assurance Labels & Convergence.
  *
  * Uses 100% real GitWorkspaceRepo and real Cadre WorktreePool (`auto` CoW mode)
  * matching production migrations.
@@ -41,10 +41,10 @@ afterEach(async () => {
   }
 });
 
-describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & iterative convergence)', () => {
-  it('5a. Stage 4 optional refactorer polish with operator oracle -> differentially-verified on exact finalTree', async () => {
+describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergence)', () => {
+  it('5a. Stage 5 rechecks the exact post-documentation tree with the operator oracle', async () => {
     {
-      const root = await makeTempDir('polish-diff');
+      const root = await makeTempDir('docs-diff');
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
       const stateDir = join(root, 'state');
@@ -52,7 +52,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
       await writeFile(join(sourceDir, 'src/m.c'), 'int m(int x) { return x + 1; }\n');
 
       const spec = parseMigrationSpec({
-        projectName: 'chaos-polish-diff',
+        projectName: 'chaos-docs-diff',
         source: { path: sourceDir, language: 'c' },
         target: {
           outputPath: targetDir,
@@ -64,7 +64,6 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: {
           stateDir,
-          polish: { enabled: true },
           confinement: { enabled: false },
         },
       });
@@ -72,34 +71,16 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
       const units: CompilationUnitSpec[] = [
         { id: 'u1', name: 'M', targetPath: 'crates/u1', sourceFiles: ['src/m.c'], dependsOn: [] },
       ];
-      let refactorerCalls = 0;
-      const postRefactorChecks: string[] = [];
-
-      const handler = makeStandardAgentHandler(units, {
-        refactorer: async (req) => {
-          refactorerCalls += 1;
-          await writeTargetFile(req.cwd, 'crates/u1/src/polished.rs', '// POLISHED_PASS\npub fn helper() -> i32 { 7 }\n');
-          return {
-            json: {
-              status: 'completed',
-              summary: 'Refactored idioms',
-              refactoredFiles: ['crates/u1/src/polished.rs'],
-              improvements: ['Extracted helper'],
-            },
-          };
-        },
-      });
-
-      const sandbox = createMockSandbox(handler, async (req) => {
-        const hasPolished = await access(join(req.cwd, 'crates/u1/src/polished.rs')).then(() => true, () => false);
-        if (hasPolished) {
-          postRefactorChecks.push(req.command);
+      const postDocsChecks: string[] = [];
+      const sandbox = createMockSandbox(makeStandardAgentHandler(units), async (req) => {
+        if (await access(join(req.cwd, 'MIGRATION.md')).then(() => true, () => false)) {
+          postDocsChecks.push(req.command);
         }
         return undefined;
       });
 
       const runtime = new AamfRuntime(spec, {
-        runId: 'run-polish-diff',
+        runId: 'run-docs-diff',
         sandbox,
         backend: new MockBackendAdapter(),
         sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/m.c', symbolName: 'm' }]),
@@ -107,11 +88,9 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
 
       const res = await runtime.run();
       expect(res.status).toBe('completed');
-      expect(refactorerCalls).toBe(1);
       expect(res.stage5?.finalTree).not.toBe(res.stage5?.verifiedTree);
       expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
-      // Build, lint, test, AND oracle all re-ran on the post-refactorer tree!
-      expect(postRefactorChecks).toEqual(
+      expect(postDocsChecks).toEqual(
         expect.arrayContaining(['mock-build', 'mock-lint', 'mock-test', 'verify-oracle']),
       );
     }
@@ -222,9 +201,9 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
     }
   });
 
-  it('5d. Stage 4 rejects refactorer polish that breaks tests', async () => {
+  it('5d. Stage 5 rejects documentation changes that break tests', async () => {
     {
-      const root = await makeTempDir('polish-broken');
+      const root = await makeTempDir('docs-broken');
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
       const stateDir = join(root, 'state');
@@ -232,7 +211,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
       await writeFile(join(sourceDir, 'src/p.c'), 'int p(int x) { return x + 1; }\n');
 
       const spec = parseMigrationSpec({
-        projectName: 'chaos-polish-broken',
+        projectName: 'chaos-docs-broken',
         source: { path: sourceDir, language: 'c' },
         target: {
           outputPath: targetDir,
@@ -243,7 +222,6 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: {
           stateDir,
-          polish: { enabled: true },
           confinement: { enabled: false },
         },
       });
@@ -253,14 +231,13 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
       ];
 
       const handler = makeStandardAgentHandler(units, {
-        refactorer: async (req) => {
+        'doc-writer': async (req) => {
           await writeTargetFile(req.cwd, 'crates/u1/src/REGRESSION', 'broken\n');
           return {
             json: {
               status: 'completed',
               summary: 'Introduced regression',
-              refactoredFiles: ['crates/u1/src/REGRESSION'],
-              improvements: [],
+              documents: [],
             },
           };
         },
@@ -270,20 +247,20 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
         if (req.command === 'mock-test') {
           const broken = await access(join(req.cwd, 'crates/u1/src/REGRESSION')).then(() => true, () => false);
           if (broken) {
-            return { exitCode: 1, stdout: '', stderr: 'regression detected after refactorer', durationMs: 1, timedOut: false };
+            return { exitCode: 1, stdout: '', stderr: 'regression detected after doc-writer', durationMs: 1, timedOut: false };
           }
         }
         return undefined;
       });
 
       const runtime = new AamfRuntime(spec, {
-        runId: 'run-polish-broken',
+        runId: 'run-docs-broken',
         sandbox,
         backend: new MockBackendAdapter(),
         sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/p.c', symbolName: 'p' }]),
       });
 
-      await expect(runtime.run()).rejects.toThrow(/post-refactorer verification failed/);
+      await expect(runtime.run()).rejects.toThrow(/post-doc-writer verification failed/);
     }
   });
 
@@ -688,8 +665,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
     }
 
     // 6d: Multi-step cross-crate repairs where 3 consecutive tree-changing rounds see the EXACT same
-    // oracle failure signature MUST NOT falsely abort as stalled (succeeds on round 4!), while
-    // explicit `maxFinalRetries: 0` honors 0 retries (1 verification attempt, 0 resolver calls).
+    // oracle failure signature MUST NOT falsely abort as stalled (succeeds on round 4!).
     {
       const root = await makeTempDir('stage4-multistep-same-sig');
       const sourceDir = join(root, 'source');
@@ -828,7 +804,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
     }
   });
 
-  it('6e. Stage 4 explicit maxFinalRetries=0 runs 1 verification attempt and 0 resolver calls', async () => {
+  it('6e. Stage 4 maxConvergenceRounds=1 runs one verification and no resolver calls', async () => {
     {
       const root = await makeTempDir('stage4-zero-retries');
       const sourceDir = join(root, 'source');
@@ -846,7 +822,7 @@ describe('pipeline/chaos-pipeline-stage4 (Stage 4 polish, assurance labels & ite
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 0 },
+        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 1 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir, confinement: { enabled: false } },
       });

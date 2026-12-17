@@ -18,7 +18,7 @@ import {
 import type { AgentRole } from '../../src/spec/contracts.js';
 
 describe('roles, templates, and schemas', () => {
-  it('registers all 7 roles with expected stages, tiers, read-only flags, and sandbox profiles', () => {
+  it('registers all roles with expected stages, tiers, read-only flags, and sandbox profiles', () => {
     expect(AGENT_ROLES).toEqual([
       'architect',
       'implementer',
@@ -26,7 +26,6 @@ describe('roles, templates, and schemas', () => {
       'resolver',
       'e2e-tester',
       'doc-writer',
-      'refactorer',
     ]);
 
     expect(ROLE_REGISTRY.architect).toMatchObject({
@@ -72,13 +71,6 @@ describe('roles, templates, and schemas', () => {
       readOnly: false,
       sandboxProfile: 'online-agent',
     });
-    expect(ROLE_REGISTRY.refactorer).toMatchObject({
-      stage: 5,
-      stages: [5],
-      defaultTier: 'balanced',
-      readOnly: false,
-      sandboxProfile: 'online-agent',
-    });
 
     // Read-only roles never hold write or execute capabilities
     for (const role of AGENT_ROLES) {
@@ -91,7 +83,7 @@ describe('roles, templates, and schemas', () => {
     }
   });
 
-  it('ships exactly 7 concise templates in agents/templates/ with no front matter, manual schemas, or forbidden instructions', async () => {
+  it('ships one concise template per role with no front matter, manual schemas, or forbidden instructions', async () => {
     const files = (await readdir(defaultTemplateRoot())).filter((f) => f.endsWith('.md')).sort();
     expect(files).toEqual(AGENT_ROLES.map((r) => `${r}.md`).sort());
 

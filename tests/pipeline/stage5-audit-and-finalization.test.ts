@@ -1283,6 +1283,39 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     expect(warnings.some((m) => m.includes('Discarding invalid Stage 5 checkpoint state'))).toBe(true);
   });
 
+  it('allows final parity remediation when finalization role retries are disabled', async () => {
+    const ws = await harness.setupWorkspace({
+      label: 'independent-final-audit', maxFinalRetries: 0, maxConvergenceRounds: 2,
+    });
+    const path = 'crates/app/src/impl_app.rs';
+    const id = 'parity:app:final';
+    let repairs = 0;
+    const result = await ws.makeRuntime({
+      'e2e-tester': async (req) => {
+        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 0 }\n');
+        return { json: { status: 'completed', summary: 'Updated app', outputFiles: [path], suites: [] } };
+      },
+      auditor: async (req) => {
+        if (!isStage5AuditRequest(req)) return makePassingAudit();
+        if (isStage5ConfirmationRequest(req)) {
+          expect(await readFile(join(req.cwd, path), 'utf-8')).toContain('{ 1 }');
+          return makeConfirmAudit([{ findingId: id, status: 'confirmed-fixed', evidence: `${path}::run_app returns 1` }]);
+        }
+        if (req.unitId === 'app' && (await readFile(join(req.cwd, path), 'utf-8')).includes('{ 0 }')) {
+          return makeFailingAudit([{ id, severity: 'major', category: 'parity', filePath: path, message: 'Expected 1' }]);
+        }
+        return makePassingAudit();
+      },
+      resolver: async (req) => {
+        repairs++;
+        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 1 }\n');
+        return makeResolverOk('Restored app behavior', { resolvedFindingIds: [id], modifiedFiles: [path] });
+      },
+    }).run();
+    expect(result.status).toBe('completed');
+    expect(repairs).toBe(1);
+  });
+
   it('resets invalidated shards on verified -> final while skipping clean shards, handles finalization cold-repair, and rolls back integration to safe/verified on finalization failure', async () => {
     // Part A: verified -> final resets invalidated app shard to Sweep 1 discovery while untouched core shard stays skipped!
     const wsFinal = await harness.setupWorkspace({ label: 'final-shard-reset', maxFinalRetries: 2 });

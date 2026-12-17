@@ -80,7 +80,7 @@ Stage 0 freezes the source/fixtures and runs the indexing and baseline qualifica
 2. **Worker lifecycle**, **storage policy**, and **security/transport** can proceed over those contracts. Freeze storage durability/visibility, credential lifetimes, recovery metadata transactions and per-backend retry contracts before splitting the local, HDFS, S3 and OSS units.
 3. **Crash recovery**, **push/replication** and **fetch/streams** consume the state and storage APIs. Prototype persistent commit and same-directory restart early, then integrate the map/credit and reduce/chunk paths. The service binary owns listener lifecycle, resource limits, drain, HTTP/metrics and integration. Schedule JVM interop, recovery, remote backends and load testing as owned work with dependencies, not cleanup tasks.
 
-Add Stage 3 slices using the frozen unit IDs and operator fixtures; partial slices never stand in for full parity. Stages 4–5 run full offline differential checks and close critical obligations. Tie the independent live cluster gate to the exact final commit and binary, after any documentation or polish changes; AAMF's assurance label by itself is not a release signal.
+Add Stage 3 slices using the frozen unit IDs and operator fixtures; partial slices never stand in for full parity. Stages 4–5 run full offline differential checks and close critical obligations. Tie the independent live cluster gate to the exact final commit and binary, after any documentation changes; AAMF's assurance label by itself is not a release signal.
 
 ### AAMF configuration
 
