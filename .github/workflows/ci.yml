@@ -49,6 +49,9 @@ jobs:
       - name: Static lint (type-aware)
         run: npm run lint:static
 
+      - name: Architecture import boundaries
+        run: npm run lint:architecture
+
       - name: Build and CLI smoke check
         run: npm run build && node dist/index.js --help
 

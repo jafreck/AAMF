@@ -1,16 +1,11 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { dirname, join, posix, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { GateRawStream, Stage4FailureItem } from '../../src/pipeline/index.js';
 import type { GateRawStream as VerificationGateRawStream, Stage4FailureItem as VerificationStage4FailureItem } from '../../src/verification/workspace/diagnostics.js';
+import { boundaryViolations, moduleReferences } from '../../scripts/check-import-boundaries.js';
 
 const src = resolve(import.meta.dirname, '../../src');
-
-interface ModuleReference {
-  readonly target: string;
-  readonly names: readonly string[];
-  readonly kind: 'import' | 'export';
-}
 
 async function sourceFiles(directory: string): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -21,43 +16,12 @@ async function sourceFiles(directory: string): Promise<string[]> {
   return files.flat().sort();
 }
 
-function references(path: string, text: string): ModuleReference[] {
-  const result: ModuleReference[] = [];
-  const add = (specifier: string, kind: ModuleReference['kind'], clause?: string): void => {
-    const target = specifier.startsWith('.')
-      ? posix.normalize(relative(src, resolve(dirname(path), specifier)).replaceAll('\\', '/')).replace(/\.js$/, '.ts')
-      : specifier;
-    const names: string[] = [];
-    const bindings = clause?.match(/\{([^}]+)\}/)?.[1];
-    if (bindings) {
-      names.push(...bindings.split(',').map((binding) => binding.trim().replace(/^type\s+/, '').split(/\s+as\s+/).at(-1)!).filter(Boolean));
-    }
-    result.push({ target, names, kind });
-  };
-  const declarations = /^\s*(import|export)\s+(?:type\s+)?(?:([^;]*?)\s+from\s+)?(['"])([^'"]+)\3/gm;
-  for (const match of text.matchAll(declarations)) add(match[4]!, match[1] === 'export' ? 'export' : 'import', match[2]);
-  const expressions = /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g;
-  for (const match of text.matchAll(expressions)) add(match[2]!, 'import');
-  return result;
-}
-
-const facades = new Set(['pipeline/index.ts', 'pipeline/types.ts']);
-const isFacade = (target: string): boolean => facades.has(target) || target === 'pipeline' || target === 'pipeline/index' || target === 'pipeline/types';
-const isStage = (target: string): boolean => target === 'pipeline/stages' || target.startsWith('pipeline/stages/');
-
 describe('capability import boundaries', () => {
   it('keeps runtime, stages, units and convergence off the public pipeline facades', async () => {
     const files = await sourceFiles(join(src, 'pipeline'));
     const violations: string[] = [];
     for (const path of files) {
-      const source = relative(src, path);
-      const text = await readFile(path, 'utf8');
-      if (/\bPick\s*<\s*PipelineContext\s*,/.test(text)) violations.push(`${source}: Pick<PipelineContext>`);
-      for (const ref of references(path, text)) {
-        if (facades.has(source) ? ref.kind !== 'export' : isFacade(ref.target)) {
-          violations.push(`${source}: ${ref.target}`);
-        }
-      }
+      violations.push(...boundaryViolations(path, await readFile(path, 'utf8')));
     }
     expect(violations).toEqual([]);
   });
@@ -89,12 +53,7 @@ describe('capability import boundaries', () => {
     const files = (await Promise.all(['verification', 'workspace'].map((dir) => sourceFiles(join(src, dir))))).flat();
     const violations: string[] = [];
     for (const path of files) {
-      const source = relative(src, path);
-      for (const ref of references(path, await readFile(path, 'utf8'))) {
-        if (isStage(ref.target) || isFacade(ref.target)) {
-          violations.push(`${source}: ${ref.target}`);
-        }
-      }
+      violations.push(...boundaryViolations(path, await readFile(path, 'utf8')));
     }
     expect(violations).toEqual([]);
   });
@@ -103,7 +62,7 @@ describe('capability import boundaries', () => {
     const stage4 = join(src, 'pipeline/stages/stage4');
     const stage3 = join(src, 'pipeline/stages/stage3');
     const stage5 = join(src, 'pipeline/stages/stage5');
-    const read = async (path: string): Promise<ModuleReference[]> => references(path, await readFile(path, 'utf8'));
+    const read = async (path: string) => moduleReferences(path, await readFile(path, 'utf8'));
     const stage4Refs = await read(join(stage4, 'index.ts'));
     const waveRefs = await read(join(stage4, 'waves.ts'));
     const diagnostics = 'verification/workspace/diagnostics.ts';
@@ -113,5 +72,28 @@ describe('capability import boundaries', () => {
     for (const path of [join(stage3, 'task.ts'), join(stage3, 'certification.ts'), join(stage5, 'audit.ts')]) {
       expect(await read(path)).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['auditorOutputToGateResult']) }));
     }
+  });
+
+  it('catches type-only imports, re-exports, and literal dynamic imports to facades', () => {
+    const path = join(src, 'pipeline/runtime/boundary-fixture.ts');
+    const source = [
+      "import type { PipelineContext } from '../index.js';",
+      "export type { PipelineContext } from '../types.js';",
+      "type Context = import('../index.js').PipelineContext;",
+      "const facade = import('../index.js');",
+    ].join('\n');
+
+    expect(boundaryViolations(path, source)).toEqual([
+      'pipeline/runtime/boundary-fixture.ts: pipeline/index.ts',
+      'pipeline/runtime/boundary-fixture.ts: pipeline/types.ts',
+      'pipeline/runtime/boundary-fixture.ts: pipeline/index.ts',
+      'pipeline/runtime/boundary-fixture.ts: pipeline/index.ts',
+    ]);
+  });
+
+  it('resolves directory barrels and .js specifiers to their TypeScript source', () => {
+    const path = join(src, 'pipeline/runtime/boundary-fixture.ts');
+    const refs = moduleReferences(path, "import type { PipelineContext } from '../';");
+    expect(refs).toContainEqual(expect.objectContaining({ target: 'pipeline/index.ts', kind: 'import' }));
   });
 });

@@ -77,6 +77,11 @@ describe('CI workflow (.github/workflows/ci.yml)', () => {
     expect(text.indexOf('npm run typecheck:test')).toBeLessThan(text.indexOf('npx vitest run --coverage'));
   });
 
+  it('should run the architecture import boundary check', async () => {
+    const text = await loadContent();
+    expect(text).toContain('npm run lint:architecture');
+  });
+
   it('should run unit tests with npx vitest run', async () => {
     const text = await loadContent();
     expect(text).toContain('npx vitest run');

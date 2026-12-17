@@ -38,7 +38,7 @@ tests/pipeline/
   stages/                         stage-specific and cross-stage tests
 ```
 
-Workspace-scoped verification is grouped under `src/verification/workspace/`; Stage 4/5 observability is grouped under `src/observability/convergence/`. Existing public barrels remain the preferred imports for callers outside a capability; internal pipeline code imports the owning capability module directly. [Architecture tests](../tests/meta/import-boundaries.test.ts) enforce these import directions.
+Workspace-scoped verification is grouped under `src/verification/workspace/`; Stage 4/5 observability is grouped under `src/observability/convergence/`. Existing public barrels remain the preferred imports for callers outside a capability; internal pipeline code imports the owning capability module directly. The TypeScript-AST-based [architecture import check](../scripts/check-import-boundaries.ts) blocks internal pipeline imports of public facades and imports of pipeline stages or facades from shared verification and workspace modules. It covers type-only imports, re-exports, literal dynamic imports, and resolution of relative `.js` specifiers and directory barrels to TypeScript source; CI runs it as a blocking step. [Architecture tests](../tests/meta/import-boundaries.test.ts) cover these boundaries and preserve the public exports.
 
 ## Run State
 

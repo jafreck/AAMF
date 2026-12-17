@@ -16,8 +16,9 @@
     "typecheck:prod": "tsc --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "typecheck": "npm run typecheck:prod && npm run typecheck:test",
-    "lint:static": "oxlint --type-aware src tests",
-    "lint": "npm run typecheck && npm run lint:static",
+    "lint:static": "oxlint --type-aware src tests scripts/check-import-boundaries.ts",
+    "lint:architecture": "tsx scripts/check-import-boundaries.ts",
+    "lint": "npm run typecheck && npm run lint:static && npm run lint:architecture",
     "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
     "demo:generate": "node scripts/generate-demo.mjs"
   },
@@ -32,6 +33,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@babel/parser": "^7.29.20",
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
     "memfs": "^4.80.1",
