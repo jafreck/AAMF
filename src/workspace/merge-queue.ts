@@ -11,6 +11,7 @@
  */
 
 import { basename, extname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type {
   AuthoredDelta,
@@ -230,8 +231,16 @@ function findStaleUpstreams(
   pinned: Readonly<Record<string, string>>,
   current: Readonly<Record<string, string>>,
 ): string[] {
+  const expected = Object.keys(pinned).sort();
+  const actual = Object.keys(current).sort();
+  if (expected.length !== actual.length || expected.some((key, index) => key !== actual[index])) {
+    const missing = expected.filter((key) => !Object.hasOwn(current, key));
+    const extra = actual.filter((key) => !Object.hasOwn(pinned, key));
+    throw new Error(`Dependency ref key set mismatch: missing [${missing.join(', ')}], unexpected [${extra.join(', ')}]`);
+  }
   const stale: string[] = [];
   for (const [unitId, currentOid] of Object.entries(current)) {
+    if (!currentOid || !pinned[unitId]) throw new Error(`Dependency ref disappeared: ${unitId}`);
     if (pinned[unitId] !== currentOid) {
       stale.push(unitId);
     }
@@ -556,6 +565,8 @@ export class MergeQueue {
     let verifiedDeps: Record<string, string> = { ...candidate.pinnedDependencyVersions };
     let rebasedOnUpstreamEvolution = false;
     let allGateResults: GateResult[] = [...(candidate.initialGateResults ?? [])];
+    const opId = randomUUID();
+    let cutName: string | undefined;
 
     for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
       this.assertGenerationCurrent(candidate.generation, `unit-branch:${candidate.unitId}:a${attempt}`);
@@ -661,13 +672,20 @@ export class MergeQueue {
             dependencyVersions: verifiedDeps,
             resultTreeOid,
           });
+          if (candidate.recordSafeCut && !cutName) {
+            cutName = candidate.recordSafeCut.nextCutName();
+            while (this.ledger.listPromotionCuts(candidate.generation).some((cut) => cut.name === cutName)
+              || this.ledger.getSafePoint(cutName)) cutName = candidate.recordSafeCut.nextCutName();
+            this.ledger.reservePromotionCut(candidate.generation, opId, cutName, this.ledger.listUnits().flatMap((unit) => unit.cert ? [unit.cert] : []));
+          }
           const promoted = await this.gitRepo.promote(this.ledger, {
+            opId,
             generation: candidate.generation,
             planHash: candidate.planHash,
             kind,
             unitId: candidate.unitId,
             expectedParentCommit: tipCommit,
-            candidateTreeOid: workingAuthoredTree,
+            candidateTreeOid: candidate.authoredTreeOid,
             resultTreeOid,
             prerequisiteReceipts: candidate.prerequisiteReceipts,
             authoredDelta,
@@ -709,8 +727,7 @@ export class MergeQueue {
             }
           }
 
-          if (candidate.recordSafeCut) {
-            const cutName = candidate.recordSafeCut.nextCutName();
+          if (candidate.recordSafeCut && cutName) {
             const allCerts: UnitCertificate[] = this.ledger
               .listUnits()
               .map((u) => u.cert)
@@ -724,12 +741,14 @@ export class MergeQueue {
               unitCerts: allCerts,
             });
             candidate.recordSafeCut.onRecorded?.(sp);
+            this.ledger.finishPromotionCut(candidate.generation, opId);
           }
 
           this.mergedCount += 1;
           return { retry: false as const, promoted };
         } catch (err) {
           if (err instanceof CasConflictError) {
+            this.ledger.discardPromotionCut(candidate.generation, opId);
             this.rebaseRetries += 1;
             this.discardedCandidates += 1;
             return { retry: true as const };

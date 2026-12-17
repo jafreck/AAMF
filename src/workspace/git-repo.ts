@@ -27,7 +27,7 @@ import {
   type UnitWipState,
 } from '../spec/contracts.js';
 import { ensureDir } from '../util/fs.js';
-import type { RunLedger } from './run-ledger.js';
+import type { RecoveryIntent, RunLedger } from './run-ledger.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -177,7 +177,16 @@ export class ReceiptValidationError extends Error {
   }
 }
 
+export class ImmutableRefConflictError extends Error {
+  constructor(ref: string, expected: string, actual: string) {
+    super(`Immutable Git ref ${ref} is already ${actual}, cannot replace it with ${expected}`);
+    this.name = 'ImmutableRefConflictError';
+  }
+}
+
 export interface FaultInjector {
+  afterRecoveryIntent?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry' }) => Promise<void> | void;
+  afterFence?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry'; readonly generation: number }) => Promise<void> | void;
   afterIntent?: (ctx: {
     readonly opId: string;
     readonly generation: number;
@@ -293,6 +302,11 @@ function encodeRefSegment(raw: string): string {
   const prefix = sanitizeRefSegment(raw).slice(0, 48);
   const digest = createHash('sha256').update(raw).digest('hex').slice(0, 12);
   return `${prefix}-${digest}`;
+}
+
+function refSegment(raw: string): string {
+  if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(raw) && !raw.startsWith('id-') && !raw.endsWith('.lock')) return raw;
+  return `id-${createHash('sha256').update(raw).digest('hex')}`;
 }
 
 function canonicalJson(value: unknown): string {
@@ -416,7 +430,7 @@ export type WorkspaceGitRepo = Pick<
   | 'diffTreesPatch'
   | 'readBlob'
   | 'mergeTrees'
->;
+> & Partial<Pick<GitWorkspaceRepo, 'beginRecovery' | 'finishRecovery'>>;
 
 export class GitWorkspaceRepo {
   readonly targetRoot: string;
@@ -450,38 +464,39 @@ export class GitWorkspaceRepo {
   }
 
   get integrationRef(): string {
-    return `refs/aamf/runs/${this.runId}/integration`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/integration`;
   }
 
   safePointRef(name: string): string {
-    return `refs/aamf/runs/${this.runId}/safe/${name}`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/safe/${refSegment(name)}`;
   }
 
   unitCertRef(unitId: string): string {
-    return `refs/aamf/runs/${this.runId}/certs/${unitId}`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/certs/${refSegment(unitId)}`;
   }
 
   /** Authoritative latest ref for compilation unit `unitId` (`refs/aamf/runs/<runId>/units/<unitId>`). */
   unitRef(unitId: string): string {
-    return `refs/aamf/runs/${this.runId}/units/${sanitizeRefSegment(unitId)}`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/units/${refSegment(unitId)}`;
   }
 
   /** Immutable versioned ref for compilation unit `unitId` (`U@v1`, `U@v2`, ...). */
   unitVersionRef(unitId: string, version: number): string {
-    return `refs/aamf/runs/${this.runId}/unit-versions/${sanitizeRefSegment(unitId)}/v${version}`;
+    if (!Number.isInteger(version) || version < 1) throw new Error(`Invalid unit version: ${version}`);
+    return `refs/aamf/runs/${refSegment(this.runId)}/unit-versions/${refSegment(unitId)}/v${version}`;
   }
 
   baselineRef(name: string): string {
-    return `refs/aamf/runs/${this.runId}/baselines/${name}`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/baselines/${refSegment(name)}`;
   }
 
   attemptRef(taskId: string): string {
-    return `refs/aamf/runs/${this.runId}/attempts/${sanitizeRefSegment(taskId)}`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/attempts/${refSegment(taskId)}`;
   }
 
   /** Generation-scoped, collision-free GC-safe ref for an in-flight unit WIP branch. */
   unitWipRef(unitId: string, generation: number): string {
-    return `refs/aamf/runs/${this.runId}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
+    return `refs/aamf/runs/${refSegment(this.runId)}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
   }
 
   /**
@@ -574,13 +589,17 @@ export class GitWorkspaceRepo {
 
   async getRef(ref: string): Promise<string | undefined> {
     await this.ensureRepository();
+    await this.runGit(['check-ref-format', ref]);
     try {
-      const out = await this.runGit(['rev-parse', '--verify', '--quiet', ref]);
-      const oid = out.trim();
-      return oid.length > 0 ? oid : undefined;
-    } catch {
-      return undefined;
+      await this.runGit(['show-ref', '--verify', '--quiet', ref]);
+    } catch (err) {
+      const exec = err as { code?: number | string; stderr?: string };
+      if (exec.code === 1 && !(exec.stderr ?? '').trim()) return undefined;
+      throw err;
     }
+    const oid = (await this.runGit(['rev-parse', '--verify', ref])).trim();
+    if (!oid) throw new Error(`Git returned an empty OID for existing ref ${ref}`);
+    return oid;
   }
 
   async getTipCommit(): Promise<string> {
@@ -614,8 +633,9 @@ export class GitWorkspaceRepo {
     try {
       await this.runGit(['merge-base', '--is-ancestor', ancestorCommit, descendantCommit]);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if ((err as { code?: number | string }).code === 1) return false;
+      throw err;
     }
   }
 
@@ -629,7 +649,19 @@ export class GitWorkspaceRepo {
   async promote(ledger: RunLedger, request: PromoteRequest): Promise<PromoteResult> {
     await this.ensureRepository();
     const opId = request.opId ?? randomUUID();
-    const timestamp = new Date().toISOString();
+    const existing = ledger.getIntent(opId);
+    if (existing?.state === 'committed' && existing.commitOid) {
+      if (existing.receipt.generation !== request.generation || existing.receipt.expectedParentCommit !== request.expectedParentCommit || existing.receipt.resultTreeOid !== request.resultTreeOid) {
+        throw new Error(`Promotion operation ${opId} was already committed with a different request`);
+      }
+      const tip = await this.getTipCommit();
+      if (tip !== existing.commitOid) throw new Error(`Promotion operation ${opId} is committed but integration is at ${tip}`);
+      return { commitOid: existing.commitOid, treeOid: existing.resultTree, receipt: existing.receipt };
+    }
+    if (existing && (existing.state !== 'pending' || existing.generation !== request.generation || existing.kind !== request.kind || existing.expectedParent !== request.expectedParentCommit || existing.resultTree !== request.resultTreeOid || existing.taskId !== request.taskId || existing.unitId !== request.unitId)) {
+      throw new Error(`Promotion operation ${opId} already exists (${existing.state}) with a different request`);
+    }
+    const timestamp = existing?.receipt.timestamp ?? new Date().toISOString();
     const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
       version: 1,
       opId,
@@ -650,7 +682,7 @@ export class GitWorkspaceRepo {
     });
 
     // Step 1: Write pending intent to SQLite (enforces generation fencing).
-    ledger.recordPendingIntent(request.generation, {
+    if (!existing) ledger.recordPendingIntent(request.generation, {
       opId,
       kind: request.kind,
       taskId: request.taskId,
@@ -739,6 +771,11 @@ export class GitWorkspaceRepo {
     if (!meta) {
       throw new Error('Cannot reconcile uninitialized RunLedger');
     }
+    const recovery = ledger.getRecovery();
+    if (recovery && recovery.state !== 'done') {
+      await this.finishRecovery(ledger, recovery);
+      return { status: 'replayed', tipCommit: await this.getTipCommit(), replayedCommits: [], abortedIntents: [] };
+    }
     const gitTip = await this.getTipCommit();
 
     if (gitTip === meta.activeCommit) {
@@ -750,6 +787,8 @@ export class GitWorkspaceRepo {
           abortedIntents.push(intent.opId);
         }
       }
+      await this.repairPublicationRefs(ledger);
+      await this.finishPromotionCuts(ledger);
       return { status: 'clean', tipCommit: gitTip, replayedCommits: [], abortedIntents };
     }
 
@@ -827,7 +866,7 @@ export class GitWorkspaceRepo {
         const ver = receipt.unitMeta?.unitVersion ?? Math.max(1, ledger.getUnit(receipt.unitId)?.unitVersion ?? 1);
         refUpdates.push(
           `update ${this.unitRef(receipt.unitId)} ${commitOid}`,
-          `update ${this.unitVersionRef(receipt.unitId, ver)} ${commitOid}`,
+          ...(await this.versionRefCommands(receipt.unitId, ver, commitOid)),
           `update ${this.unitCertRef(receipt.unitId)} ${commitOid}`,
         );
         for (const dep of receipt.unitMeta?.upgradedDependents ?? []) {
@@ -835,7 +874,7 @@ export class GitWorkspaceRepo {
             const depVer = dep.unitVersion ?? Math.max(1, ledger.getUnit(dep.unitId)?.unitVersion ?? 1);
             refUpdates.push(
               `update ${this.unitRef(dep.unitId)} ${commitOid}`,
-              `update ${this.unitVersionRef(dep.unitId, depVer)} ${commitOid}`,
+                ...(await this.versionRefCommands(dep.unitId, depVer, commitOid)),
               `update ${this.unitCertRef(dep.unitId)} ${commitOid}`,
             );
           }
@@ -854,8 +893,74 @@ export class GitWorkspaceRepo {
       ledger.abortIntent(refreshed.generation, intent.opId);
       abortedIntents.push(intent.opId);
     }
+    await this.repairPublicationRefs(ledger);
+    await this.finishPromotionCuts(ledger);
 
     return { status: 'replayed', tipCommit: gitTip, replayedCommits, abortedIntents };
+  }
+
+  private async versionRefCommands(unitId: string, version: number, commitOid: string): Promise<string[]> {
+    const ref = this.unitVersionRef(unitId, version);
+    const existing = await this.getRef(ref);
+    if (existing === commitOid) return [];
+    if (existing) throw new ImmutableRefConflictError(ref, commitOid, existing);
+    return [`create ${ref} ${commitOid}`];
+  }
+
+  private async repairPublicationRefs(ledger: RunLedger): Promise<void> {
+    const commands: string[] = [];
+    for (const unit of ledger.listUnits()) {
+      const unitCommit = unit.unitCommit ?? unit.cert?.commitOid;
+      if (unitCommit && !(await this.getRef(this.unitRef(unit.unitId)))) commands.push(`update ${this.unitRef(unit.unitId)} ${unitCommit}`);
+      if (unit.cert) {
+        if (!(await this.getRef(this.unitCertRef(unit.unitId)))) commands.push(`update ${this.unitCertRef(unit.unitId)} ${unit.cert.commitOid}`);
+        commands.push(...(await this.versionRefCommands(unit.unitId, unit.cert.unitVersion, unit.cert.commitOid)));
+      } else if (unit.unitCommit && unit.unitVersion > 0) {
+        commands.push(...(await this.versionRefCommands(unit.unitId, unit.unitVersion, unit.unitCommit)));
+      }
+    }
+    for (const sp of ledger.listSafePoints()) {
+      if (!(await this.getRef(this.safePointRef(sp.name)))) commands.push(`update ${this.safePointRef(sp.name)} ${sp.commitOid}`);
+    }
+    await this.updateRefsBatch(commands);
+  }
+
+  private async finishPromotionCuts(ledger: RunLedger): Promise<void> {
+    const meta = ledger.getRunMeta();
+    if (!meta) return;
+    for (const cut of ledger.listPromotionCuts(meta.generation)) {
+      if (cut.state === 'done') continue;
+      const intent = ledger.getIntent(cut.opId);
+      if (!intent || intent.state === 'aborted') {
+        ledger.discardPromotionCut(meta.generation, cut.opId);
+        continue;
+      }
+      if (intent.state !== 'committed' || !intent.commitOid) continue;
+      const certs = new Map(cut.unitCerts.map((cert) => [cert.unitId, cert]));
+      if (intent.receipt.unitId && intent.receipt.unitMeta) {
+        const unit = intent.receipt.unitMeta;
+        certs.set(intent.receipt.unitId, {
+          unitId: intent.receipt.unitId, generation: intent.generation, planHash: intent.receipt.planHash,
+          commitOid: intent.commitOid, treeOid: intent.resultTree, status: unit.status, unitVersion: unit.unitVersion,
+          dependencyVersions: unit.dependencyVersions, evidenceClass: unit.evidenceClass,
+          ...(unit.profileFingerprint !== undefined ? { profileFingerprint: unit.profileFingerprint } : {}),
+          ...(unit.openAuditDebt !== undefined ? { openAuditDebt: unit.openAuditDebt } : {}),
+          prerequisiteContracts: unit.prerequisiteContracts, checks: [...intent.receipt.gateEvidence], certifiedAt: intent.receipt.timestamp,
+        });
+      } else if (intent.receipt.unitId) {
+        const unit = ledger.getUnit(intent.receipt.unitId);
+        if (unit?.cert?.commitOid === intent.commitOid) certs.set(unit.unitId, unit.cert);
+      }
+      const existing = ledger.getSafePoint(cut.name);
+      if (existing && (existing.commitOid !== intent.commitOid || existing.treeOid !== intent.resultTree)) {
+        throw new Error(`Safe cut ${cut.name} conflicts with promotion ${intent.commitOid}`);
+      }
+      if (!existing) await this.recordSafePoint(ledger, {
+        generation: meta.generation, name: cut.name, kind: 'cut', commitOid: intent.commitOid,
+        treeOid: intent.resultTree, unitCerts: [...certs.values()],
+      });
+      ledger.finishPromotionCut(meta.generation, cut.opId);
+    }
   }
 
   // ─── Safe Points, Certificates, Baselines & Rewind ────────────────────────
@@ -873,6 +978,10 @@ export class GitWorkspaceRepo {
     },
   ): Promise<SafePointRecord> {
     await this.ensureRepository();
+    const previous = ledger.getSafePoint(input.name);
+    if (previous && input.kind === 'cut' && (previous.commitOid !== input.commitOid || previous.treeOid !== input.treeOid)) {
+      throw new Error(`Safe cut ${input.name} is already recorded at ${previous.commitOid}`);
+    }
     const actualTree = await this.getCommitTree(input.commitOid);
     if (actualTree !== input.treeOid) {
       throw new Error(
@@ -888,7 +997,8 @@ export class GitWorkspaceRepo {
       unitCerts: [...input.unitCerts],
       createdAt: input.createdAt ?? new Date().toISOString(),
     };
-    await this.runGit(['update-ref', this.safePointRef(input.name), input.commitOid]);
+    const ref = this.safePointRef(input.name);
+    if (await this.getRef(ref) !== input.commitOid) await this.runGit(['update-ref', ref, input.commitOid]);
     ledger.recordSafePoint(input.generation, record);
     return record;
   }
@@ -910,16 +1020,16 @@ export class GitWorkspaceRepo {
   ): Promise<void> {
     await this.ensureRepository();
     const uRef = this.unitRef(unitId);
-    const vRef = this.unitVersionRef(unitId, version);
+    const versionCommands = await this.versionRefCommands(unitId, version, commitOid);
     if (expectedOldOid !== undefined) {
       const oldArg = expectedOldOid.length > 0 ? expectedOldOid : ZERO_OID_SHA1;
       try {
         await this.updateRefsBatch([
           `update ${uRef} ${commitOid} ${oldArg}`,
-          `update ${vRef} ${commitOid}`,
+          ...versionCommands,
         ]);
       } catch (err) {
-        const actualTip = await this.getRef(uRef).catch(() => undefined);
+        const actualTip = await this.getRef(uRef);
         const stderr = (err as { stderr?: string }).stderr ?? (err as Error).message;
         if (
           stderr.includes('cannot lock ref') ||
@@ -935,7 +1045,7 @@ export class GitWorkspaceRepo {
     }
     await this.updateRefsBatch([
       `update ${uRef} ${commitOid}`,
-      `update ${vRef} ${commitOid}`,
+      ...versionCommands,
     ]);
   }
 
@@ -960,7 +1070,7 @@ export class GitWorkspaceRepo {
     await this.updateRefsBatch([
       `update ${this.unitCertRef(input.cert.unitId)} ${input.cert.commitOid}`,
       `update ${this.unitRef(input.cert.unitId)} ${input.cert.commitOid}`,
-      `update ${this.unitVersionRef(input.cert.unitId, input.cert.unitVersion)} ${input.cert.commitOid}`,
+      ...(await this.versionRefCommands(input.cert.unitId, input.cert.unitVersion, input.cert.commitOid)),
     ]);
     ledger.recordUnitCertificate(input.generation, input.cert);
   }
@@ -1006,7 +1116,7 @@ export class GitWorkspaceRepo {
   /** Delete all run-scoped pinned attempt refs (e.g., on safe-point rewind). */
   async clearAllAttemptRefs(): Promise<void> {
     await this.ensureRepository();
-    const prefix = `refs/aamf/runs/${this.runId}/attempts`;
+    const prefix = `refs/aamf/runs/${refSegment(this.runId)}/attempts`;
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
     if (!raw) return;
     const deletes = raw
@@ -1109,7 +1219,7 @@ export class GitWorkspaceRepo {
   /** Delete all generation-scoped unit WIP refs for this run (e.g., on rewind). */
   async clearAllUnitWipRefs(): Promise<void> {
     await this.ensureRepository();
-    const prefix = `refs/aamf/runs/${this.runId}`;
+    const prefix = `refs/aamf/runs/${refSegment(this.runId)}`;
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
     if (!raw) return;
     const deletes = raw
@@ -1159,31 +1269,85 @@ export class GitWorkspaceRepo {
     }
     const tipCommit = await this.getTipCommit();
 
-    // Fence old generation BEFORE promoting rewind commit so stale workers cannot slip in.
-    const nextGeneration = ledger.bumpGeneration(tipCommit, reason, {
+    const recovery = await this.beginRecovery(ledger, {
+      id: `rewind:${safePointName}:${meta.generation}:${tipCommit}`,
+      kind: 'rewind', target: safePointName, reason, oldTip: tipCommit, oldGeneration: meta.generation,
+      targetCommit: safePoint.commitOid, treeOid: safePoint.treeOid,
       preservedUnitCerts: safePoint.unitCerts,
+      preservedTasks: [],
     });
-
-    const promoted = await this.promote(ledger, {
-      generation: nextGeneration,
-      planHash: meta.planHash,
-      kind: 'rewind',
-      expectedParentCommit: tipCommit,
-      resultTreeOid: safePoint.treeOid,
-      prerequisiteReceipts: [safePoint.commitOid],
-      subject: `aamf: rewind to ${safePointName}`,
-    });
-
-    await this.clearAllAttemptRefs();
-    await this.clearAllUnitWipRefs();
-    await this.resetUnitAndCertRefsForSafePoint(safePoint.unitCerts);
-
+    const finished = await this.finishRecovery(ledger, recovery);
     return {
-      generation: nextGeneration,
-      commitOid: promoted.commitOid,
-      treeOid: promoted.treeOid,
+      generation: finished.generation!,
+      commitOid: finished.commitOid!,
+      treeOid: finished.treeOid,
       safePoint,
     };
+  }
+
+  async beginRecovery(ledger: RunLedger, input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>): Promise<RecoveryIntent> {
+    const recovery = ledger.beginRecovery(input);
+    if (recovery.state === 'pending') await this.faultInjector?.afterRecoveryIntent?.({ id: recovery.id, kind: recovery.kind });
+    return recovery;
+  }
+
+  async finishRecovery(ledger: RunLedger, initial: RecoveryIntent): Promise<RecoveryIntent> {
+    let recovery = initial;
+    if (recovery.state === 'done') return recovery;
+    if (recovery.state === 'pending') {
+      recovery = ledger.fenceRecovery(recovery.id);
+      await this.faultInjector?.afterFence?.({ id: recovery.id, kind: recovery.kind, generation: recovery.generation! });
+    }
+    const meta = ledger.getRunMeta();
+    if (!meta) throw new Error('Cannot recover uninitialized RunLedger');
+    const tip = await this.getTipCommit();
+    if (recovery.state === 'fenced' && tip === recovery.oldTip) {
+      const promoted = await this.promote(ledger, {
+        opId: recovery.id, generation: recovery.generation!, planHash: meta.planHash, kind: 'rewind',
+        expectedParentCommit: recovery.oldTip, resultTreeOid: recovery.treeOid, prerequisiteReceipts: [recovery.targetCommit],
+        subject: recovery.kind === 'rewind' ? `aamf: rewind to ${recovery.target}` : `aamf: surgical retry baseline for ${recovery.target}`,
+      });
+      recovery = ledger.updateRecovery(recovery.id, { state: 'promoted', commitOid: promoted.commitOid });
+    } else if (recovery.state === 'fenced') {
+      const receipt = await this.readReceipt(tip);
+      if (receipt.opId !== recovery.id || receipt.generation !== recovery.generation || receipt.expectedParentCommit !== recovery.oldTip) {
+        throw new LedgerDivergenceError(`Git integration (${tip}) does not match recovery ${recovery.id}`, tip, meta.activeCommit);
+      }
+      if (meta.activeCommit !== tip) ledger.replayCommittedReceipt(receipt, tip);
+      recovery = ledger.updateRecovery(recovery.id, { state: 'promoted', commitOid: tip });
+    }
+    if (recovery.kind === 'retry') {
+      let current = recovery.commitOid!;
+      const tipNow = await this.getTipCommit();
+      if (tipNow !== current && !(await this.isAncestor(current, tipNow))) {
+        throw new LedgerDivergenceError(`Retry recovery diverged from ${current}`, tipNow, current);
+      }
+      const entries = tipNow === current ? [] : await this.listReceiptsSince(current, tipNow);
+      for (const task of recovery.preservedTasks) {
+        const existing = entries.find((entry) => entry.receipt.opId === `${recovery.id}:task:${task.taskId}`);
+        if (existing) {
+          if (ledger.getRunMeta()?.activeCommit !== existing.commitOid) ledger.replayCommittedReceipt(existing.receipt, existing.commitOid);
+          current = existing.commitOid; continue;
+        }
+        const promoted = await this.promote(ledger, {
+          opId: `${recovery.id}:task:${task.taskId}`, generation: recovery.generation!, planHash: meta.planHash,
+          kind: 'task', taskId: task.taskId, unitId: task.unitId, expectedParentCommit: current,
+          resultTreeOid: recovery.treeOid, prerequisiteReceipts: [recovery.commitOid!],
+          subject: `aamf: preserve reusable task ${task.taskId}`,
+          onProject: ({ commitOid }) => ledger.upsertTask(recovery.generation!, {
+            ...task, status: 'integrated', integratedCommit: commitOid, authoredTree: recovery.treeOid,
+          }),
+        });
+        current = promoted.commitOid;
+      }
+      if (tipNow !== current && entries.length > recovery.preservedTasks.length) {
+        throw new LedgerDivergenceError(`Unexpected Git commits after retry recovery ${recovery.id}`, tipNow, current);
+      }
+    }
+    await this.clearAllAttemptRefs();
+    await this.clearAllUnitWipRefs();
+    await this.resetUnitAndCertRefsForSafePoint(recovery.preservedUnitCerts);
+    return ledger.updateRecovery(recovery.id, { state: 'done' });
   }
 
   /**
@@ -1195,9 +1359,9 @@ export class GitWorkspaceRepo {
     preservedUnitCerts: readonly UnitCertificate[],
   ): Promise<void> {
     const prefixes = [
-      `refs/aamf/runs/${this.runId}/units`,
-      `refs/aamf/runs/${this.runId}/unit-versions`,
-      `refs/aamf/runs/${this.runId}/certs`,
+      `refs/aamf/runs/${refSegment(this.runId)}/units`,
+      `refs/aamf/runs/${refSegment(this.runId)}/unit-versions`,
+      `refs/aamf/runs/${refSegment(this.runId)}/certs`,
     ];
     const raw = (await this.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim();
     const commands: string[] = [];
@@ -1215,7 +1379,13 @@ export class GitWorkspaceRepo {
       }
     }
     for (const [ref, oid] of preserved) {
-      commands.push(`update ${ref} ${oid}`);
+      if (ref.startsWith(`refs/aamf/runs/${refSegment(this.runId)}/unit-versions/`)) {
+        const existing = await this.getRef(ref);
+        if (existing && existing !== oid) throw new ImmutableRefConflictError(ref, oid, existing);
+        if (!existing) commands.push(`create ${ref} ${oid}`);
+      } else {
+        commands.push(`update ${ref} ${oid}`);
+      }
     }
     await this.updateRefsBatch(commands);
   }
@@ -1541,7 +1711,7 @@ export class GitWorkspaceRepo {
     try {
       await this.runGit(['update-ref', ref, newOid, expectedOldOid]);
     } catch (err) {
-      const actualTip = await this.getRef(ref).catch(() => undefined);
+      const actualTip = await this.getRef(ref);
       const stderr = (err as { stderr?: string }).stderr ?? (err as Error).message;
       if (
         stderr.includes('cannot lock ref') ||

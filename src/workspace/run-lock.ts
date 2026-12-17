@@ -10,15 +10,18 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
-import { link, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { Logger } from '../logging/logger.js';
 import { ensureDir } from '../util/fs.js';
 
 const CORRUPT_LOCK_GRACE_MS = 50;
 const MAX_ACQUIRE_ATTEMPTS = 3;
+const execFileAsync = promisify(execFile);
 
 export interface RunLockMetadata {
   readonly version: 1;
@@ -165,10 +168,22 @@ export async function resolveCanonicalTargetLockPath(
   lockRootDir?: string,
 ): Promise<{ canonicalTargetPath: string; lockPath: string }> {
   const canonicalTargetPath = await canonicalizeTargetPath(targetPath);
+  let repositoryRoot = canonicalTargetPath;
+  try {
+    await lstat(join(canonicalTargetPath, '.git'));
+    const { stdout } = await execFileAsync('git', ['-C', canonicalTargetPath, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    });
+    const common = stdout.trim();
+    if (common.endsWith('/.git') || common.endsWith('\\.git')) repositoryRoot = dirname(common);
+    else repositoryRoot = await realpath(common);
+  } catch {
+    // The target may not exist yet; canonicalize its deepest existing ancestor instead.
+  }
   const root = lockRootDir
     ?? process.env['AAMF_TARGET_LOCK_DIR']
     ?? join(tmpdir(), 'aamf-target-locks');
-  const hash = createHash('sha256').update(canonicalTargetPath).digest('hex').slice(0, 32);
+  const hash = createHash('sha256').update(repositoryRoot).digest('hex').slice(0, 32);
   return {
     canonicalTargetPath,
     lockPath: join(root, `${hash}.lock`),
