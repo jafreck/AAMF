@@ -190,6 +190,8 @@ npm run benchmark:quality  # run the deterministic migration quality benchmark c
 npm run ci:local           # lint + build + CLI help smoke + vitest --coverage
 ```
 
+Static lint fails locally and in CI when code exceeds the configured limit of five nested blocks.
+
 For in-process pipeline orchestration tests, use `createKeyedFakeWorkspace()` for Git and `newMemoryWorkspaceRoot()` for fixture files and pipeline state. The virtual root keeps atomic writes, plans, progress snapshots, and mock-agent logs off disk. Vitest routes `run.db` under a virtual root to a named in-memory SQLite database so separate runtime sessions can reopen the same ledger. Mock source indexes can build their synthetic graph with Lore's `openDb(':memory:')` and close it once the graph is extracted.
 
 Use real temporary directories (outside the checkout) for subprocesses, native filesystem watchers, and tests of SQLite file availability, corruption, on-disk recovery, or durability. The virtual SQLite marker supports existence and size probes but is not a SQLite file. The workspace conformance suite exercises both backends, and end-to-end, chaos, and confinement tests retain real Git and worktrees.
