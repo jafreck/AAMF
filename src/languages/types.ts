@@ -223,6 +223,13 @@ export type LanguageBuildScopedTestFn = (
   unitTargetPath: string,
 ) => string | undefined;
 
+export type LanguageAuthoredTestAttributionFn = (
+  diff: string,
+  testFiles: readonly string[],
+  unitTargetPath: string,
+  passedTestNames: readonly string[],
+) => boolean;
+
 export interface ModulePathCandidates {
   readonly exact: readonly string[];
   readonly dirs: readonly string[];
@@ -311,6 +318,7 @@ export interface LanguagePack extends LanguagePackMetadata {
   readonly mergeManifestWiring?: LanguageManifestWiringFn;
   readonly buildSerialTestCommand?: LanguageBuildSerialTestFn;
   readonly buildScopedTestCommand?: LanguageBuildScopedTestFn;
+  readonly hasPassingAuthoredTest?: LanguageAuthoredTestAttributionFn;
   readonly resolveModuleCandidates?: LanguageModuleCandidatesFn;
   readonly applyOfflineVerifyFlag?: LanguageOfflineVerifyFlagFn;
 }

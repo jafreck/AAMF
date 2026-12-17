@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-api-evolution-budgets');
 
@@ -612,7 +612,9 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
             return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
           }
           if (req.role === 'auditor') {
-            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')) {
+            if (req.taskId) return passingTaskAudit;
+            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')
+              && !req.prompt.includes('Cross-Task Integration & Seam Audit')) {
               appAuditSweeps += 1;
               if (appAuditSweeps === 1) {
                 return {
@@ -748,7 +750,9 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
             return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
           }
           if (req.role === 'auditor') {
-            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')) {
+            if (req.taskId) return passingTaskAudit;
+            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')
+              && !req.prompt.includes('Cross-Task Integration & Seam Audit')) {
               appAuditSweeps += 1;
               if (appAuditSweeps === 1) {
                 return {

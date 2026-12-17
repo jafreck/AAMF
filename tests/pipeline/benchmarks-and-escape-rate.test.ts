@@ -25,7 +25,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
@@ -272,9 +273,20 @@ function createBenchmarkSandbox(
       }
 
       if (req.command.includes('mock-test') || /\b(?:cargo\s+test|vitest)\b/.test(req.command)) {
+        const unit = / -p ([\w-]+)/.exec(req.command)?.[1];
+        const src = unit ? join(req.cwd, 'crates', unit, 'src') : undefined;
+        const names: string[] = [];
+        if (runner === 'cargo' && src && existsSync(src)) {
+          for (const file of await readdir(src)) {
+            if (!file.endsWith('.rs')) continue;
+            if ((await readFile(join(src, file), 'utf-8')).includes('#[test] fn ok()')) {
+              names.push(`test ${file.slice(0, -3)}::tests::ok ... ok\n`);
+            }
+          }
+        }
         const stdout = runner === 'vitest'
           ? ' Tests  3 passed (3)\n'
-          : 'running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured;\n';
+          : `${names.join('')}test result: ok. ${names.length || 3} passed; 0 failed; 0 ignored; 0 measured;\n`;
         return { exitCode: 0, stdout, stderr: '', durationMs: 2, timedOut: false };
       }
 

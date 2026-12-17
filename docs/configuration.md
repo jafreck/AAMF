@@ -130,12 +130,15 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 
 JavaScript targets scaffold ESM packages with `src/index.js`, Node syntax-check builds, and `node --test`. TypeScript targets retain their compiler manifests.
 
+Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Set `agents.allowGenericReplayFallback` to `true` to also try role, attempt, and prompt-hash fixtures for a task. A fixture that reports another task ID is rejected.
+
 Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
 
 ### Convergence and certification
 
 - `maxConvergenceRounds` applies independently to Stage 4 oracle convergence and the Stage 5 `verified` and `final` audit loops. Set it to `1` for an initial pass without a repair round. A plain resume preserves committed repairs and pending work but starts a new round budget. Stage 4 starts a fresh stall window; `stage4ParallelWidth: 1` serializes both waves and repair batches.
 - `maxFinalRetries: 0` allows one attempt each for E2E and documentation, with no retry or post-edit repair. It does not disable parity repairs. If you previously relied on `maxFinalRetries` to set the round limit, set `maxConvergenceRounds` explicitly. Remove `pipeline.polish` and any `agents.byRole.refactorer` override; neither is supported.
+- If Stage 5 finalization and its rollback both fail, the run reports both errors and does not record `safe/final`.
 - Stage 5 runs at most two discovery passes before `safe/verified`. A split unit has one reviewer for dependency-wide changes; other shards also watch files they inspected. New files and manifests cannot fall between shards. Failed invocations remain unresolved even if another shard's repairs pass confirmation.
 - Within a discovery pass, progress means a new low for the number of blockers, or fewer critical findings at the same best blocker count. Three rounds without improvement stop the loop. A failed audit after cold repair must be resolved on that tree before certification. Rewinding to `oracle` reopens provisional and routed debt for review.
 - A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without a behavioral oracle.
