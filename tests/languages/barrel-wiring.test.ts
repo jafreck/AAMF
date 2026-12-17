@@ -1,5 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -16,9 +17,7 @@ import { Logger } from '../../src/logging/logger.js';
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
-  const base = join(process.cwd(), '.test-tmp-barrel-wiring');
-  mkdirSync(base, { recursive: true });
-  const dir = await mkdtemp(join(base, `${prefix}-`));
+  const dir = await mkdtemp(join(tmpdir(), `aamf-barrel-wiring-${prefix}-`));
   tempDirs.push(dir);
   return dir;
 }
@@ -28,7 +27,6 @@ afterEach(async () => {
     const dir = tempDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
-  await rm(join(process.cwd(), '.test-tmp-barrel-wiring'), { recursive: true, force: true }).catch(() => undefined);
 });
 
 describe('LanguagePack.mergeBarrelWiring registry wiring', () => {

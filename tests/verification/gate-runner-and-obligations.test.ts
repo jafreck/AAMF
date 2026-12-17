@@ -1,4 +1,5 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GateResult, SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
@@ -316,7 +317,7 @@ describe('parseTestCounts & createCommandGate', () => {
 });
 
 describe('createContractWitnessGate', () => {
-  const scratchDir = join(process.cwd(), 'tests', 'verification', `.tmp-witness-${process.pid}`);
+  const scratchDir = join(tmpdir(), 'aamf-tests', 'verification', `witness-${process.pid}`);
 
   afterEach(async () => {
     await rm(scratchDir, { recursive: true, force: true });
