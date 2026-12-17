@@ -757,7 +757,7 @@ export class ApiEvolutionCoordinator {
 
           const candidate: Parameters<PipelineContext['mergeQueue']['submitUnitBranch']>[0] & {
             readonly opId: string;
-            readonly validateBeforePublication?: () => Promise<{ readonly ok: true } | { readonly ok: false; readonly retryable?: boolean; readonly reason: string }>;
+            readonly validateBeforePublication: () => Promise<{ readonly ok: true } | { readonly ok: false; readonly retryable?: boolean; readonly reason: string }>;
           } = {
             generation,
             planHash: runPlanHash,
@@ -804,7 +804,9 @@ export class ApiEvolutionCoordinator {
               return { passed: true, gateResults: markOperation(results, operationId, targetUnit.id, rebaseCtx.treeOid) };
             },
             validateBeforePublication: async () => {
-              await refreshWip();
+              if (!await wipUnchanged()) {
+                return { ok: false as const, retryable: false, reason: `wip-dependents-changed:${targetUnit.id}` };
+              }
               return { ok: true as const };
             },
             validateUnderWriterLock: () => {
@@ -904,9 +906,10 @@ export class ApiEvolutionCoordinator {
           try {
             publish = await this.ctx.mergeQueue.submitUnitBranch(candidate);
           } catch (error) {
-            if (!(error instanceof WipDependentsChangedError)) throw error;
+            if (!(error instanceof WipDependentsChangedError)
+              && !(error instanceof Error && error.message.startsWith('wip-dependents-changed:'))) throw error;
             if (outerAttempt < maxOuterCompatRetries) continue;
-            return { merged: false, targetUnit: targetUnit.id, error: error.message };
+            return { merged: false, targetUnit: targetUnit.id, error: (error as Error).message };
           }
 
           if (publish.status !== 'merged') {

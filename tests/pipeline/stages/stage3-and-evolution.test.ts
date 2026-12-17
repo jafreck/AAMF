@@ -3041,7 +3041,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     const runScenario = async (opts: {
       readonly label: string;
-      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip' | 'new-wip' | 'queued-wip';
+      readonly mode: 'refine-compat' | 'exhaust-fail' | 'preexisting-broken-wip' | 'new-wip' | 'queued-wip' | 'intent-wip';
     }) => {
       const sRoot = join(root, opts.label);
       const sTarget = join(sRoot, 'target');
@@ -3053,7 +3053,24 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
       const pack = resolveTargetLanguagePack('rust');
       const excludeMatcher = createLanguageExcludeMatcher(pack);
-      const gitRepo = fakeWs.createGitRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
+      let publicationHook: (() => Promise<{ readonly ok: boolean; readonly reason?: string }>) | undefined;
+      let changedAtIntent = false;
+      let intentHookRejected = false;
+      const gitRepo = fakeWs.createGitRepo({
+        targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}`,
+        faultInjector: { afterIntent: async ({ kind }) => {
+          if (opts.mode !== 'intent-wip' || kind !== 'api-evolution' || changedAtIntent) return;
+          changedAtIntent = true;
+          const current = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash: 'plan-wip-evo' });
+          await gitRepo.saveUnitWip({
+            state: { ...current!.state, completedTaskIds: [...current!.state.completedTaskIds, 'fts5-intent'], updatedAt: new Date().toISOString() },
+            treeOid: current!.treeOid, expectedOldCommit: current!.commitOid, subject: 'aamf: fts5 changed after intent',
+          });
+          const validation = await publicationHook?.();
+          intentHookRejected = validation?.ok === false;
+          if (intentHookRejected) throw new Error(`wip-dependents-changed:core`);
+        } },
+      });
       const init = await gitRepo.initIntegration({ planHash: 'plan-wip-evo' });
       const ledger = new RunLedger(join(sState, 'run.db'));
       ledger.initRun({ runId: `run-${opts.label}`, planHash: 'plan-wip-evo', activeCommit: init.commitOid });
@@ -3156,7 +3173,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 treeOid: coreBase.treeOid, expectedOldCommit: '', subject: 'aamf: new vtab WIP',
               });
             }
-            if (opts.mode === 'preexisting-broken-wip' || opts.mode === 'new-wip' || opts.mode === 'queued-wip') {
+            if (opts.mode === 'preexisting-broken-wip' || opts.mode === 'new-wip' || opts.mode === 'queued-wip' || opts.mode === 'intent-wip') {
               await writeTargetFile(
                 req.cwd,
                 'crates/core/src/lib.rs',
@@ -3249,24 +3266,41 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           getMcpServers: () => undefined,
         };
 
-        if (opts.mode === 'queued-wip') {
-          const submit = mergeQueue.submitUnitBranch.bind(mergeQueue);
-          let checks = 0;
-          mergeQueue.submitUnitBranch = async (candidate) => submit({
+        const submit = mergeQueue.submitUnitBranch.bind(mergeQueue);
+        const candidateIds = new Set<string>();
+        let hookProvided = false;
+        let hookInvokedByQueue = false;
+        let checks = 0;
+        mergeQueue.submitUnitBranch = async (candidate) => {
+          const stageCandidate = candidate as typeof candidate & {
+            readonly opId?: string;
+            readonly validateBeforePublication?: () => Promise<{ readonly ok: boolean; readonly reason?: string }>;
+          };
+          if (stageCandidate.opId) candidateIds.add(stageCandidate.opId);
+          hookProvided = typeof stageCandidate.validateBeforePublication === 'function';
+          publicationHook = stageCandidate.validateBeforePublication;
+          return submit({
             ...candidate,
             getCurrentUpstreamTips: async () => {
+              const tips = await candidate.getCurrentUpstreamTips();
               checks++;
-              if (checks === 2) {
+              if (opts.mode === 'queued-wip' && checks === 1) {
                 const current = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash: 'plan-wip-evo' });
                 await gitRepo.saveUnitWip({
                   state: { ...current!.state, completedTaskIds: [...current!.state.completedTaskIds, 'fts5-t2'], updatedAt: new Date().toISOString() },
                   treeOid: current!.treeOid, expectedOldCommit: current!.commitOid, subject: 'aamf: fts5 changed while queued',
                 });
+                expect((await publicationHook?.())?.ok).toBe(false);
+                await candidate.getCurrentUpstreamTips();
               }
-              return candidate.getCurrentUpstreamTips();
+              return tips;
             },
+            ...(stageCandidate.validateBeforePublication ? { validateBeforePublication: async () => {
+              hookInvokedByQueue = true;
+              return stageCandidate.validateBeforePublication!();
+            } } : {}),
           });
-        }
+        };
         const coordinator = new ApiEvolutionCoordinator(ctx, plan, 2);
         const result = await coordinator.evolve('vtab', {
           targetUnit: 'core',
@@ -3277,6 +3311,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
         const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
         const tipEntries = await gitRepo.readTreeEntries(tipTree);
+        const publication = result.commitOid ? await gitRepo.readReceipt(result.commitOid) : undefined;
+        const operationId = [...candidateIds][0];
+        if (publication && operationId) {
+          expect(publication.gateEvidence.some((gate) => gate.evidence?.['operationId'] === operationId)).toBe(true);
+          if (hookInvokedByQueue) expect(publication.opId).toBe(operationId);
+        }
         return {
           result,
           resolverCalls,
@@ -3286,6 +3326,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           fts5LeakedToIntegration: tipEntries.has('crates/fts5/src/index_mod.rs'),
           fts5RootLibInIntegration: await gitRepo.readBlob(tipEntries.get('crates/fts5/src/lib.rs')!.oid),
           coreLibInIntegration: await gitRepo.readBlob(tipEntries.get('crates/core/src/lib.rs')!.oid),
+          candidateIds, hookProvided, hookInvokedByQueue, intentHookRejected,
         };
       } finally {
         ledger.close();
@@ -3325,6 +3366,15 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const queuedWip = await runScenario({ label: 'queued-wip', mode: 'queued-wip' });
     expect(queuedWip.result.merged).toBe(true);
     expect(queuedWip.resolverCalls).toBe(2);
+    expect(queuedWip.hookProvided).toBe(true);
+    expect(queuedWip.candidateIds.size).toBe(1);
+
+    const intentWip = await runScenario({ label: 'intent-wip', mode: 'intent-wip' });
+    expect(intentWip.result.merged).toBe(true);
+    expect(intentWip.resolverCalls).toBe(2);
+    expect(intentWip.intentHookRejected).toBe(true);
+    expect(intentWip.hookProvided).toBe(true);
+    expect(intentWip.candidateIds.size).toBe(1);
   });
 
   it.concurrent('Wide-Unit Step B handles concurrent StaleUnitEpochError via $0-LLM auto-pass AND bounded re-adaptation after unit-wide rebase', async () => {
