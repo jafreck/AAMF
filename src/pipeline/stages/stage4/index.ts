@@ -24,6 +24,7 @@ import {
   Stage4FlowStateSchema, type CompilationUnitSpec, type GateFinding, type GateResult, type Stage4FlowState, type Stage4OwnershipBlockedFinding, type Stage4PendingSerialHandoff, type UnitCertificate, } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { ensureDir } from '../../../util/fs.js';
+import { normalizeRepoRelativePath } from '../../../workspace/paths.js';
 import {
   buildDiagnosticPack, computeFindingId, normalizeDiagnosticMessage, } from '../../../verification/index.js';
 import {
@@ -81,13 +82,14 @@ export function reconcileStage4PendingHandoff(
     allActiveFindingIds.add(id);
   };
   const addGateSubject = (gateName: string, subject: string): void => {
+    const normalized = normalizeRepoRelativePath(subject) ?? subject;
     let set = activeSubjectsByGate.get(gateName);
     if (!set) {
       set = new Set<string>();
       activeSubjectsByGate.set(gateName, set);
     }
-    set.add(subject);
-    allActiveSubjects.add(subject);
+    set.add(normalized);
+    allActiveSubjects.add(normalized);
   };
 
   for (const gate of failedGatesByName.values()) {
@@ -139,7 +141,7 @@ export function reconcileStage4PendingHandoff(
     const subjectMatch =
       b.rawFindingId === undefined
       && b.subject !== undefined
-      && Boolean(gateSubjects?.has(b.subject));
+      && Boolean(gateSubjects?.has(normalizeRepoRelativePath(b.subject) ?? b.subject));
     const coarseGateMatch = Boolean(
       failedGate
       && failedGate.findings.length === 0

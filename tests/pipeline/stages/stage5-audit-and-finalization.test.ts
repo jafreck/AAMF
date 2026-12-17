@@ -291,6 +291,24 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     expect(result.remainingOpenFindings).toEqual([{ ...regression, id: 'regression:F1' }]);
   });
 
+  it('normalizes changed-file evidence and explicit workspace-root repair prefixes for new regressions', () => {
+    const finding = (id: string, filePath: string, repairPaths?: string[]): GateFinding => ({
+      id, filePath, severity: 'major', category: 'parity', message: id, ...(repairPaths ? { repairPaths } : {}),
+    });
+    const guarded = applyStage5DiffConfirmationGuardrails({
+      openFindings: [],
+      changedFiles: new Set(['./src/a.rs']),
+      auditorOutput: { findings: [
+        finding('same', 'src\\a.rs'),
+        finding('ancestor', 'src/symptom.rs', ['./src/']),
+        finding('root', 'elsewhere.rs', ['.']),
+        finding('unrelated', 'src-other/a.rs'),
+      ] },
+    });
+    expect(guarded.newlyAddedRegressions.map((f) => f.id)).toEqual(['same', 'ancestor', 'root']);
+    expect(guarded.droppedUnlinkedNewFindings.map((f) => f.id)).toEqual(['unrelated']);
+  });
+
   it('tracks net burn-down over (openBlockingCount, openCriticalCount) and catches 5->5->5 churn after 3 consecutive zero-burn-down rounds', () => {
     expect(MAX_STAGE5_ZERO_BURNDOWN_ROUNDS).toBe(3);
     const makeFindings = (crit: number, maj: number): GateFinding[] => [
