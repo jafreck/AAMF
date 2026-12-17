@@ -92,6 +92,11 @@ export interface MockReq {
   readonly prompt: string;
 }
 
+export const passingTaskAudit = {
+  status: 'completed', summary: 'task audit passed', outputFiles: [],
+  passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] }, findings: [],
+};
+
 export function createMockSandbox(
   onAgent: (req: MockReq) => Promise<Record<string, unknown>>,
   onExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
