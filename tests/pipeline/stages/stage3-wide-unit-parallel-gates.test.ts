@@ -8,7 +8,7 @@ import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { FakeWorktreePool } from '../../helpers/fake-git-workspace.js';
-import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, runWideUnitScenario, cleanup } = createStage3Harness('stage3-wide-unit-parallel-gates');
 
@@ -302,6 +302,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                 modifiedFiles: ['crates/wide/src/spine.rs'],
               };
             }
+            if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
             return { status: 'completed', summary: 'ok', outputFiles: [] };
           },
           async (req) => {

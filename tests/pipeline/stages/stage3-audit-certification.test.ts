@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-certification');
 
@@ -388,6 +388,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
           };
         }
         if (req.role === 'auditor') {
+          if (req.taskId) return passingTaskAudit;
           const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
           const shardNum = match ? Number(match[1]) : 1;
 
@@ -576,6 +577,9 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             }
 
             if (role === 'auditor') {
+              if (taskId) {
+                return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(passingTaskAudit)}\n\`\`\``, stderr: '', durationMs: 5, timedOut: false };
+              }
               const match = prompt.match(/\((\d+)\/(\d+)\)/);
               const shardNum = match ? Number(match[1]) : 1;
 

@@ -368,8 +368,18 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
       if (config.kind === 'test') {
         const counts = parseTestCounts(res.stdout, res.stderr, config.testRunner ?? 'auto');
         Object.assign(evidence, { testRunner: counts.runner, testsDiscovered: counts.testsDiscovered, testsPassed: counts.testsPassed, testsFailed: counts.testsFailed, testsSkipped: counts.testsSkipped });
-        const testNames = [...new Set([res.stdout, res.stderr].flatMap((text) => [...text.matchAll(/^\s*test\s+([^\s]+)\s+\.\.\.\s+(?:ok|FAILED)/gm)].map((m) => m[1]!)))];
-        if (testNames.length > 0) evidence['testNames'] = testNames;
+        if (counts.runner === 'cargo') {
+          const outcomes = [...res.stdout.matchAll(/^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)(?=\s|$)/gm)];
+          const seen = new Set<string>();
+          const passing = new Set<string>();
+          for (const [, name, outcome] of outcomes) {
+            if (!name) continue;
+            if (seen.has(name)) passing.delete(name);
+            else if (outcome === 'ok') passing.add(name);
+            seen.add(name);
+          }
+          if (passing.size > 0) evidence['passedTestNames'] = [...passing];
+        }
       }
       return { gateName: config.name, tier: config.tier, passed: ok, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence };
     },
