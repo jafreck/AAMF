@@ -1,5 +1,5 @@
 /**
- * In-memory `WorkspaceGitRepo` and directory-backed `WorkspaceWorktreePool`
+ * In-memory `WorkspaceGitRepo` and `WorkspaceWorktreePool`
  * test doubles for fast, deterministic pipeline orchestration tests.
  *
  * Parity with real `GitWorkspaceRepo` and Cadre `WorktreePool` is continuously
@@ -7,20 +7,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  chmod,
-  cp,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import {
   PromotionReceiptSchema,
@@ -31,6 +18,7 @@ import {
   type UnitCertificate,
   type UnitWipState,
 } from '../../src/spec/contracts.js';
+import { isPathInsideRoot } from '../../src/util/fs.js';
 import {
   CasConflictError,
   LedgerDivergenceError,
@@ -53,7 +41,9 @@ import {
   type WorktreeLease,
   type WorktreePoolOptions,
 } from '../../src/workspace/index.js';
+import { newMemoryWorkspaceRoot, workspaceFs } from './memory-workspace-fs.js';
 
+const mem = workspaceFs.promises;
 const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const ZERO_OID_SHA1 = '0'.repeat(40);
 const RECEIPT_BEGIN = '---AAMF-RECEIPT-BEGIN---';
@@ -69,12 +59,37 @@ interface FakeCommit {
 }
 
 export class FakeGitStore {
+  readonly workspaceRoot = newMemoryWorkspaceRoot();
+  readonly gitDir = join(this.workspaceRoot, '.git');
   initialized = false;
   readonly blobs = new Map<string, Buffer>();
   readonly trees = new Map<string, Map<string, TreeEntry>>([[EMPTY_TREE_OID, new Map()]]);
   readonly commits = new Map<string, FakeCommit>();
   readonly refs = new Map<string, string>();
   readonly cacheSeeds = new Map<string, string>();
+
+  async materializeTree(treeOid: string, dir: string): Promise<void> {
+    if (dir === this.workspaceRoot || !isPathInsideRoot(this.workspaceRoot, dir)) {
+      throw new Error(`Fake Git can only materialize trees inside its in-memory workspace: ${dir}`);
+    }
+    const entries = this.trees.get(treeOid);
+    if (!entries) throw new Error(`Unknown tree OID: ${treeOid}`);
+    await mem.mkdir(dir, { recursive: true });
+    for (const name of await readdir(dir)) {
+      if (name !== '.git') await mem.rm(join(dir, name), { recursive: true, force: true });
+    }
+    for (const [path, entry] of entries) {
+      const file = join(dir, path);
+      const buf = this.blobs.get(entry.oid);
+      if (!buf) throw new Error(`Unknown blob OID: ${entry.oid}`);
+      await mem.mkdir(dirname(file), { recursive: true });
+      if (entry.mode === '120000') {
+        await mem.symlink(buf.toString('utf-8'), file);
+      } else {
+        await mem.writeFile(file, buf, { mode: entry.mode === '100755' ? 0o755 : 0o644 });
+      }
+    }
+  }
 
   putBlob(buf: Buffer): string {
     const header = Buffer.from(`blob ${buf.length}\0`);
@@ -348,7 +363,6 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   readonly authorEmail: string;
   readonly autoInit: boolean;
   private faultInjector?: FaultInjector;
-  private resolvedGitDir?: string;
   private readonly store: FakeGitStore;
 
   constructor(options: GitWorkspaceRepoOptions, store: FakeGitStore) {
@@ -360,6 +374,10 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     this.autoInit = options.autoInit ?? true;
     this.faultInjector = options.faultInjector;
     this.store = store;
+  }
+
+  get workspaceRoot(): string {
+    return this.store.workspaceRoot;
   }
 
   setFaultInjector(injector?: FaultInjector): void {
@@ -399,24 +417,14 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   }
 
   async ensureRepository(): Promise<string> {
-    if (this.resolvedGitDir) return this.resolvedGitDir;
-    await mkdir(this.targetRoot, { recursive: true });
-    await mkdir(join(this.stateDir, 'git-tmp'), { recursive: true });
-    const dotGit = join(this.targetRoot, '.git');
     if (!this.store.initialized) {
-      const existsOnDisk = await lstat(dotGit).then(() => true, () => false);
-      if (!existsOnDisk) {
-        if (!this.autoInit) {
-          throw new Error(`Target path is not a Git repository and autoInit is false: ${this.targetRoot}`);
-        }
-        await mkdir(dotGit, { recursive: true });
+      if (!this.autoInit) {
+        throw new Error(`Target path is not a Git repository and autoInit is false: ${this.targetRoot}`);
       }
+      await mem.mkdir(this.store.gitDir, { recursive: true });
       this.store.initialized = true;
-    } else {
-      await mkdir(dotGit, { recursive: true });
     }
-    this.resolvedGitDir = await realpath(dotGit);
-    return this.resolvedGitDir;
+    return this.store.gitDir;
   }
 
   async getGitDir(): Promise<string> {
@@ -1094,43 +1102,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
 
   async materializeTreeToDir(treeOid: string, dir: string): Promise<void> {
     await this.ensureRepository();
-    const absDir = resolve(dir);
-    await mkdir(absDir, { recursive: true });
-
-    const existing = await readdir(absDir);
-    await Promise.all(
-      existing
-        .filter((e) => e !== '.git')
-        .map((e) => rm(join(absDir, e), { recursive: true, force: true })),
-    );
-
-    if (treeOid === EMPTY_TREE_OID) return;
-
-    const entries = await this.readTreeEntries(treeOid);
-    const parentDirs = new Set<string>();
-    for (const relPath of entries.keys()) {
-      const parent = dirname(join(absDir, relPath));
-      if (parent !== absDir) parentDirs.add(parent);
-    }
-    await Promise.all([...parentDirs].map((d) => mkdir(d, { recursive: true })));
-
-    await Promise.all(
-      [...entries.entries()].map(async ([relPath, entry]) => {
-        const fullPath = join(absDir, relPath);
-        const buf = this.store.blobs.get(entry.oid);
-        if (!buf) {
-          throw new Error(`Unknown blob OID: ${entry.oid}`);
-        }
-        if (entry.mode === '120000') {
-          await symlink(buf.toString('utf-8'), fullPath);
-        } else {
-          await writeFile(fullPath, buf);
-          if (entry.mode === '100755') {
-            await chmod(fullPath, 0o755);
-          }
-        }
-      }),
-    );
+    await this.store.materializeTree(treeOid, resolve(dir));
   }
 
   async diffTrees(baseTree: string, targetTree: string): Promise<TreeDiffEntry[]> {
@@ -1326,67 +1298,44 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     this.gitDir = resolve(options.gitDir);
     this.stateDir = resolve(options.stateDir);
     this.runId = options.runId;
-    this.runWorktreesDir = join(this.stateDir, 'worktrees', this.runId);
-    this.cacheSeedsDir = join(this.stateDir, 'cache-seeds');
+    this.runWorktreesDir = join(store.workspaceRoot, 'worktrees', this.runId);
+    this.cacheSeedsDir = join(store.workspaceRoot, 'cache-seeds');
     this.store = store;
   }
 
   async acquire(baseCommit: string, options?: AcquireWorktreeOptions): Promise<WorktreeLease> {
     const leaseId = options?.leaseId ?? `lease-${randomUUID().slice(0, 12)}`;
-    if (!/^[A-Za-z0-9._-]+$/.test(leaseId)) {
+    if (!/^[A-Za-z0-9._-]+$/.test(leaseId) || leaseId === '.' || leaseId === '..') {
       throw new Error(`Invalid worktree leaseId: ${leaseId}`);
+    }
+    if (this.activeLeases.has(leaseId)) {
+      throw new Error(`Worktree lease already active: ${leaseId}`);
     }
     const commit = this.store.commits.get(baseCommit);
     if (!commit) {
       throw new Error(`Unknown commit for worktree acquire: ${baseCommit}`);
     }
 
-    await mkdir(this.runWorktreesDir, { recursive: true, mode: 0o700 });
     const leaseRoot = join(this.runWorktreesDir, leaseId);
     const checkoutPath = join(leaseRoot, `wt-${leaseId}`);
-    await mkdir(checkoutPath, { recursive: true, mode: 0o700 });
     this.activeLeases.add(leaseId);
 
     try {
-      // Materialize commit tree into checkoutPath
-      await writeFile(join(checkoutPath, '.git'), `gitdir: ${join(this.gitDir, 'worktrees', leaseId)}\n`, 'utf-8');
-      const entries = this.store.trees.get(commit.treeOid);
-      if (entries && entries.size > 0) {
-        const parentDirs = new Set<string>();
-        for (const relPath of entries.keys()) {
-          const parent = dirname(join(checkoutPath, relPath));
-          if (parent !== checkoutPath) parentDirs.add(parent);
-        }
-        await Promise.all([...parentDirs].map((d) => mkdir(d, { recursive: true })));
-        await Promise.all(
-          [...entries.entries()].map(async ([relPath, entry]) => {
-            const fullPath = join(checkoutPath, relPath);
-            const buf = this.store.blobs.get(entry.oid);
-            if (!buf) throw new Error(`Unknown blob OID: ${entry.oid}`);
-            if (entry.mode === '120000') {
-              await symlink(buf.toString('utf-8'), fullPath);
-            } else {
-              await writeFile(fullPath, buf);
-              if (entry.mode === '100755') {
-                await chmod(fullPath, 0o755);
-              }
-            }
-          }),
-        );
-      }
+      await this.store.materializeTree(commit.treeOid, checkoutPath);
+      await mem.writeFile(join(checkoutPath, '.git'), `gitdir: ${join(this.gitDir, 'worktrees', leaseId)}\n`);
 
       const env: Record<string, string> = {};
       let cacheDir: string | undefined;
       if (options?.cacheSeed) {
         cacheDir = join(leaseRoot, 'cache', options.cacheSeed.seedSubdir);
-        await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+        await mem.mkdir(cacheDir, { recursive: true, mode: 0o700 });
         if (options.cacheKey) {
           const seedKey = `${options.cacheSeed.seedSubdir}:${options.cacheKey}`;
           const seedDir = this.store.cacheSeeds.get(seedKey);
           if (seedDir) {
-            await cp(seedDir, cacheDir, { recursive: true, force: true }).catch(() => undefined);
+            await mem.cp(seedDir, cacheDir, { recursive: true, force: true });
             for (const strip of options.cacheSeed.stripPaths ?? []) {
-              await rm(join(cacheDir, strip), { recursive: true, force: true }).catch(() => undefined);
+              await mem.rm(join(cacheDir, strip), { recursive: true, force: true });
             }
           }
         }
@@ -1398,7 +1347,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
         if (released) return;
         released = true;
         try {
-          await rm(leaseRoot, { recursive: true, force: true }).catch(() => undefined);
+          await mem.rm(leaseRoot, { recursive: true, force: true });
         } finally {
           this.activeLeases.delete(leaseId);
         }
@@ -1416,7 +1365,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
       };
     } catch (err) {
       this.activeLeases.delete(leaseId);
-      await rm(leaseRoot, { recursive: true, force: true }).catch(() => undefined);
+      await mem.rm(leaseRoot, { recursive: true, force: true });
       throw err;
     }
   }
@@ -1438,14 +1387,14 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     try {
       const dest = join(this.cacheSeedsDir, cacheSeed.seedSubdir, cacheKey);
       const parent = dirname(dest);
-      await mkdir(parent, { recursive: true, mode: 0o700 });
+      await mem.mkdir(parent, { recursive: true, mode: 0o700 });
       const staging = join(parent, `${cacheKey}.staging-${randomUUID().slice(0, 8)}`);
-      await cp(sourceCacheDir, staging, { recursive: true, force: true });
+      await mem.cp(sourceCacheDir, staging, { recursive: true, force: true });
       for (const strip of cacheSeed.stripPaths ?? []) {
-        await rm(join(staging, strip), { recursive: true, force: true }).catch(() => undefined);
+        await mem.rm(join(staging, strip), { recursive: true, force: true });
       }
-      await rm(dest, { recursive: true, force: true }).catch(() => undefined);
-      await rename(staging, dest);
+      await mem.rm(dest, { recursive: true, force: true });
+      await mem.rename(staging, dest);
       this.store.cacheSeeds.set(seedKey, dest);
       return true;
     } finally {
@@ -1458,37 +1407,17 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
 
   async cleanupOrphans(): Promise<number> {
     let removed = 0;
-    const entries = await readdir(this.runWorktreesDir).catch(() => []);
+    const entries = await readdir(this.runWorktreesDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
     for (const leaseId of entries) {
       if (this.activeLeases.has(leaseId)) continue;
-      await rm(join(this.runWorktreesDir, leaseId), { recursive: true, force: true }).catch(() => undefined);
+      await mem.rm(join(this.runWorktreesDir, leaseId), { recursive: true, force: true });
       removed += 1;
     }
     return removed;
   }
-}
-
-export interface FakeWorkspaceHarness {
-  readonly store: FakeGitStore;
-  readonly createGitRepo: (options: GitWorkspaceRepoOptions) => FakeGitWorkspaceRepo;
-  readonly createWorktreePool: (options: WorktreePoolOptions) => FakeWorktreePool;
-  readonly runtimeOptions: {
-    readonly createGitRepo: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
-    readonly createWorktreePool: (options: WorktreePoolOptions) => WorkspaceWorktreePool;
-  };
-}
-
-export function createFakeWorkspace(store = new FakeGitStore()): FakeWorkspaceHarness {
-  const createGitRepo = (options: GitWorkspaceRepoOptions): FakeGitWorkspaceRepo =>
-    new FakeGitWorkspaceRepo(options, store);
-  const createWorktreePool = (options: WorktreePoolOptions): FakeWorktreePool =>
-    new FakeWorktreePool(options, store);
-  return {
-    store,
-    createGitRepo,
-    createWorktreePool,
-    runtimeOptions: { createGitRepo, createWorktreePool },
-  };
 }
 
 export interface KeyedFakeWorkspace {
@@ -1503,42 +1432,28 @@ export interface KeyedFakeWorkspace {
 
 /**
  * Keyed fake workspace registry that shares one `FakeGitStore` per `targetRoot`
- * (and its resolved `.git` directory), so `run()` -> `resume()` -> `retry()` ->
+ * (and its virtual `.git` directory), so `run()` -> `resume()` -> `retry()` ->
  * `inspect()` and post-run repo queries seamlessly observe the same state.
  */
 export function createKeyedFakeWorkspace(): KeyedFakeWorkspace {
   const byTargetRoot = new Map<string, FakeGitStore>();
   const byGitDir = new Map<string, FakeGitStore>();
 
-  const storeForTarget = (targetRoot: string): FakeGitStore => {
-    const key = resolve(targetRoot);
+  const createGitRepo = (options: GitWorkspaceRepoOptions): FakeGitWorkspaceRepo => {
+    const key = resolve(options.targetRoot);
     let store = byTargetRoot.get(key);
     if (!store) {
       store = new FakeGitStore();
       byTargetRoot.set(key, store);
+      byGitDir.set(store.gitDir, store);
     }
-    byGitDir.set(join(key, '.git'), store);
-    return store;
-  };
-
-  const createGitRepo = (options: GitWorkspaceRepoOptions): FakeGitWorkspaceRepo => {
-    const store = storeForTarget(options.targetRoot);
-    const repo = new FakeGitWorkspaceRepo(options, store);
-    const origEnsure = repo.ensureRepository.bind(repo);
-    repo.ensureRepository = async (): Promise<string> => {
-      const resolved = await origEnsure();
-      byGitDir.set(resolved, store);
-      return resolved;
-    };
-    return repo;
+    return new FakeGitWorkspaceRepo(options, store);
   };
 
   const createWorktreePool = (options: WorktreePoolOptions): FakeWorktreePool => {
     const absGitDir = resolve(options.gitDir);
-    const store =
-      byGitDir.get(absGitDir)
-      ?? byTargetRoot.get(dirname(absGitDir))
-      ?? storeForTarget(dirname(absGitDir));
+    const store = byGitDir.get(absGitDir);
+    if (!store) throw new Error(`Unknown fake Git directory: ${absGitDir}`);
     return new FakeWorktreePool(options, store);
   };
 
@@ -1547,6 +1462,9 @@ export function createKeyedFakeWorkspace(): KeyedFakeWorkspace {
     createWorktreePool,
     runtimeOptions: { createGitRepo, createWorktreePool },
     clear(): void {
+      for (const store of byTargetRoot.values()) {
+        workspaceFs.rmSync(store.workspaceRoot, { recursive: true, force: true });
+      }
       byTargetRoot.clear();
       byGitDir.clear();
     },

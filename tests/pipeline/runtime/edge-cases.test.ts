@@ -1165,7 +1165,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     }
     expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeDefined();
 
-    // Run 2 (resume): verify owned file from persisted tree is materialized on disk BEFORE implementer writes,
+    // Run 2 (resume): verify owned file from persisted tree is materialized before the implementer writes,
     // INFO log reports resuming from persisted failed attempt tree, and pinned ref is cleared on merge!
     failTest = false;
     const infoLogs: string[] = [];

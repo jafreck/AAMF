@@ -184,6 +184,8 @@ npm test           # vitest run
 npm run ci:local   # lint + build + CLI help smoke + vitest --coverage
 ```
 
+Pipeline orchestration tests can inject `createKeyedFakeWorkspace()` to keep Git objects, refs, worktree files, and build-cache seeds in memory. Those virtual paths are for in-process test code and mock agents only; native tools and subprocesses need real paths. The SQLite run ledger and source fixtures still use disk. The workspace conformance suite exercises both backends, and end-to-end, chaos, and confinement tests retain real Git and worktrees.
+
 ### Coverage
 
 Vitest (`v8` provider) enforces global coverage floors (**90% lines / 76% branches / 90% functions / 89% statements**) plus per-module thresholds across `src/index.ts`, `src/spec/`, `src/workspace/`, `src/analysis/`, `src/verification/`, `src/agents/`, `src/languages/`, `src/observability/`, and `src/pipeline/` in `vitest.config.ts`.
