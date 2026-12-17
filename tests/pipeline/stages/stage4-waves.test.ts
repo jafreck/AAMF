@@ -3005,7 +3005,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
     const literalUnits = [
       { ...sampleUnits[0]!, targetPath: 'crates/engine' },
-      { ...sampleUnits[1]!, targetPath: ' crates/engine' },
+      { ...sampleUnits[1]!, targetPath: ' crates\\engine' },
     ];
     const literalBounds = resolveClusterPathBoundaries(
       part.clusters.map((cluster) => ({ ...cluster, items: [] })),
