@@ -10,10 +10,12 @@
  * @module languages/metadata
  */
 
+import { posix } from 'node:path';
 import type {
   LanguageBuildMarker,
   LanguageCacheSeed,
   LanguageDefaultCommands,
+  LanguageManifestFormat,
   LanguagePackMetadata,
   LanguagePackOverride,
   LanguagePackOverrides,
@@ -91,6 +93,20 @@ export const BUILT_IN_LANGUAGE_METADATA: readonly LanguagePackMetadata[] = [
   ...MANAGED_LANGUAGE_PACKS,
   ...SCRIPTING_LANGUAGE_PACKS,
 ];
+
+const builtInManifestFormats = [...new Set(BUILT_IN_LANGUAGE_METADATA.flatMap((pack) => pack.manifestFormats ?? []))];
+
+export function resolveManifestFormat(
+  path: string, pack?: Pick<LanguagePackMetadata, 'manifestFormats'>,
+): LanguageManifestFormat | undefined {
+  const base = posix.basename(path.replaceAll('\\', '/')).toLowerCase();
+  const matches = (format: LanguageManifestFormat) => format.name.toLowerCase() === base;
+  return pack?.manifestFormats?.find(matches) ?? builtInManifestFormats.find(matches);
+}
+
+export function generatedLockfileNames(pack?: Pick<LanguagePackMetadata, 'manifestFormats'>): readonly string[] {
+  return [...new Set([...builtInManifestFormats, ...(pack?.manifestFormats ?? [])].flatMap((format) => format.generatedLockfiles ?? []))];
+}
 
 const BUILT_IN_BY_KEY = new Map<string, LanguagePackMetadata>();
 for (const pack of BUILT_IN_LANGUAGE_METADATA) {
@@ -227,16 +243,19 @@ export function resolveLanguageMetadata(
   );
 
   return {
+    ...base,
     id: base.id,
     aliases: mergeUnique(base.aliases, override.aliases),
     sourceExtension: override.sourceExtension !== undefined
       ? normalizeExtension(override.sourceExtension)
       : base.sourceExtension,
+    sourceExtensions: mergeUnique(base.sourceExtensions ?? [], override.sourceExtensions?.map(normalizeExtension)),
     usesSrcSubdir: override.usesSrcSubdir ?? base.usesSrcSubdir,
     estimatedLinesPerStub: override.estimatedLinesPerStub ?? base.estimatedLinesPerStub,
     manifestNames: mergeUnique(base.manifestNames, override.manifestNames),
     manifestExtensions: mergeUnique(base.manifestExtensions, override.manifestExtensions),
     unitRootBarrels: mergeUnique(base.unitRootBarrels, override.unitRootBarrels),
+    moduleEntryNames: mergeUnique(base.moduleEntryNames ?? [], override.moduleEntryNames),
     excludedDirs: mergeUnique(base.excludedDirs, override.excludedDirs),
     buildOutputMarkers: override.buildOutputMarkers
       ? [...base.buildOutputMarkers, ...override.buildOutputMarkers]
@@ -279,6 +298,37 @@ function collectAllPacks(customPacks?: LanguagePackOverrides): LanguagePackMetad
     }
   }
   return packs;
+}
+
+export type SourceFilePack = Partial<Pick<LanguagePackMetadata, 'sourceExtension' | 'sourceExtensions'>>;
+
+export function isPackSourceFile(pack: SourceFilePack, path: string): boolean {
+  const lower = path.toLowerCase();
+  return [pack.sourceExtension, ...(pack.sourceExtensions ?? [])].some((ext) => ext && lower.endsWith(ext.toLowerCase()));
+}
+
+export function getSourceFilePacks(path: string): readonly LanguagePackMetadata[] {
+  const lower = path.toLowerCase();
+  return BUILT_IN_LANGUAGE_METADATA.filter((pack) => isPackSourceFile(pack, lower)
+    || pack.sharedDefinitionSuffixes?.some((suffix) => lower.endsWith(suffix)));
+}
+
+export function isModuleEntryFile(path: string, pack?: Pick<LanguagePackMetadata, 'unitRootBarrels' | 'moduleEntryNames'>): boolean {
+  const base = posix.basename(path);
+  return (pack ? [pack] : BUILT_IN_LANGUAGE_METADATA).some((candidate) =>
+    candidate.moduleEntryNames?.includes(base) || candidate.unitRootBarrels.some((entry) => posix.basename(entry) === base),
+  );
+}
+
+export function isSharedDefinitionFile(path: string): boolean {
+  const lower = path.toLowerCase();
+  return BUILT_IN_LANGUAGE_METADATA.some((pack) =>
+    pack.sharedDefinitionSuffixes?.some((suffix) => lower.endsWith(suffix)),
+  );
+}
+
+export function getDefaultSourceExcludes(): string[] {
+  return [...new Set(['.git', 'dist', 'build', ...BUILT_IN_LANGUAGE_METADATA.flatMap((pack) => pack.defaultSourceExcludes ?? [])])];
 }
 
 /** Exact filenames recognized as protected / root build manifests across all packs. */

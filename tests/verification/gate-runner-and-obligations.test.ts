@@ -2,6 +2,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
 import type { GateResult, SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
 import {
   bindGate,
@@ -190,6 +191,21 @@ describe('parseTestCounts & createCommandGate', () => {
     });
   });
 
+  it('uses the instrumented Node report before other test summaries from the selected pack', async () => {
+    const { sandbox } = makeMockSandbox(() => ({
+      exitCode: 0,
+      stdout: 'TAP version 13\nAAMF_NODE_TESTS 4 3 0 0\nAAMF_NODE_TESTS 2 1 0 1\nTests: 8 passed, 8 total\n',
+    }));
+    const gate = createCommandGate({
+      name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
+      languagePack: resolveLanguageMetadata('javascript'),
+    });
+    const result = await gate.run({ treeOid: TREE_OID });
+    expect(result.evidence).toMatchObject({
+      testRunner: 'node', testsDiscovered: 2, testsPassed: 1, testsFailed: 0, testsSkipped: 1,
+    });
+  });
+
   it('records failure findings when command exits non-zero or times out', async () => {
     const { sandbox } = makeMockSandbox((req) =>
       req.command.includes('hang')
@@ -212,7 +228,7 @@ describe('parseTestCounts & createCommandGate', () => {
     const { sandbox } = makeMockSandbox(() => ({
       exitCode: 0,
       stdout: [
-        'test codec::tests::ran ... ok',
+        'test codec::tests::ran ... \x1b[32mok\x1b[0m',
         'test codec::tests::skipped ... ignored, needs fixtures',
         'test codec::tests::failed ... FAILED',
         'test codec::tests::ambiguous ... ok',
@@ -222,6 +238,46 @@ describe('parseTestCounts & createCommandGate', () => {
     }));
     const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'cargo test', cwd: '/w', sandbox });
     expect((await gate.run({ treeOid: TREE_OID })).evidence?.['passedTestNames']).toEqual(['codec::tests::ran']);
+  });
+
+  it('uses a supplied test reporter and recognizes diagnostics in its source files', async () => {
+    const { sandbox } = makeMockSandbox(() => ({
+      exitCode: 1,
+      stdout: 'FAIL compilation\nTOY OK alpha',
+      stderr: ' --> src/example.toy:2:7',
+    }));
+    const gate = createCommandGate({
+      name: 'test', tier: 1, kind: 'test', command: 'toy test', cwd: '/w', sandbox,
+      languagePack: {
+        testOutputs: [{
+          id: 'toy',
+          parseCounts: (out) => out.includes('TOY OK') ? {
+            testsDiscovered: 1, testsPassed: 1, testsFailed: 0, testsSkipped: 0,
+          } : undefined,
+          passingNames: (stdout) => [...stdout.matchAll(/^TOY OK (\w+)$/gm)].map((match) => match[1]!),
+        }],
+      },
+    });
+    const result = await gate.run({ treeOid: TREE_OID });
+    expect(result.passed).toBe(false);
+    expect(result.findings[0]?.repairPaths).toEqual(['src/example.toy']);
+    expect(result.evidence).toMatchObject({ testRunner: 'toy', testsDiscovered: 1, passedTestNames: ['alpha'] });
+    expect(parseTestCounts('FAIL sample.test.js\nTests: 1 failed, 5 passed, 6 total\n', '').runner).toBe('jest');
+  });
+
+  it('does not credit loose package output over a secondary runner reporting zero passing tests', async () => {
+    const { sandbox } = makeMockSandbox(() => ({
+      exitCode: 0,
+      stdout: 'ok  \texample.com/pkg\t0.001s\nTests: 1 skipped, 1 total\n',
+    }));
+    const gate = createCommandGate({
+      name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
+      languagePack: resolveLanguageMetadata('go'),
+    });
+    const result = await gate.run({ treeOid: TREE_OID });
+    expect(result.evidence).toMatchObject({ testRunner: 'jest', testsDiscovered: 1, testsPassed: 0, testsSkipped: 1 });
+    expect(parseTestCounts('ok  \texample.com/pkg\t(cached)\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
+    expect(parseTestCounts('ok setup complete\n', '')).toMatchObject({ runner: 'unknown', testsPassed: 0 });
   });
 
   it('executes constructed commands verbatim via SandboxExecutor with profile=offline-verify', async () => {

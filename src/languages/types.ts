@@ -31,6 +31,67 @@ export interface LanguagePromptHints {
   readonly moduleLayoutNote?: string;
   /** Idiomatic compiling placeholder/stub syntax (e.g. `` `todo!()` / `unimplemented!()` ``). */
   readonly stubSyntax?: string;
+  /** Instructions for making shared spine APIs accessible to leaf modules. */
+  readonly spineVisibility?: string;
+  /** How to serialize process-global state in tests when the serial probe passes. */
+  readonly testRaceRepair?: string;
+}
+
+export interface LanguageApiSyntax {
+  readonly declaration: RegExp;
+  readonly lineComment?: string;
+  readonly apostropheIdentifiers?: boolean;
+  readonly backtickStrings?: boolean;
+  readonly packageInternal?: RegExp;
+  readonly testModule?: RegExp;
+  readonly annotation?: RegExp;
+  readonly returnTypeContinuation?: string;
+}
+
+export interface LanguageRiskSyntax {
+  readonly externalAbi?: RegExp;
+  readonly abiRepresentation?: RegExp;
+  readonly ffiContext?: RegExp;
+  readonly concurrencyUnsafeOrPlatform?: RegExp;
+}
+
+export interface LanguageManifestFormat {
+  readonly name: string;
+  readonly generatedLockfiles?: readonly string[];
+  readonly declaresExternalTarget?: (content: string) => boolean;
+  readonly externalDependencies?: (content: string) => readonly ManifestDependency[];
+  /** False rules out a dependency; undefined leaves malformed input to the conservative text scan. */
+  readonly declaresDependency?: (content: string, name: string) => boolean | undefined;
+}
+
+export interface ManifestDependency {
+  readonly name: string;
+  readonly line?: number;
+  readonly detail: string;
+}
+
+export interface TestCounts {
+  readonly testsDiscovered: number;
+  readonly testsPassed: number;
+  readonly testsFailed: number;
+  readonly testsSkipped: number;
+}
+
+export interface TestFailure {
+  readonly subject: string;
+  readonly reason: string;
+}
+
+export interface LanguageTestOutput {
+  readonly id: string;
+  /** Detect explicitly marked or reserved output before pack-preferred reporters. */
+  readonly detectFirst?: boolean;
+  readonly parseCounts: (combinedOutput: string) => TestCounts | undefined;
+  /** Less-specific summaries, considered only when no structured report matched. */
+  readonly parseFallbackCounts?: (combinedOutput: string) => TestCounts | undefined;
+  readonly passingNames?: (stdout: string) => readonly string[];
+  readonly parseFailure?: (line: string) => TestFailure | undefined;
+  readonly isSummary?: (line: string) => boolean;
 }
 
 export interface LanguageDefaultCommands {
@@ -271,6 +332,24 @@ export interface LanguagePackMetadata {
   readonly manifestExtensions: readonly string[];
   /** Relative paths inside a compilation unit that represent shared root/barrel files. */
   readonly unitRootBarrels: readonly string[];
+  /** Additional module entry basenames, including nested directory entry files. */
+  readonly moduleEntryNames?: readonly string[];
+  /** Secondary source file extensions recognized by this pack. */
+  readonly sourceExtensions?: readonly string[];
+  /** Source files that supply shared definitions across compilation units. */
+  readonly sharedDefinitionSuffixes?: readonly string[];
+  readonly buildProfileDirective?: RegExp;
+  readonly defaultSourceExcludes?: readonly string[];
+  readonly apiSyntax?: LanguageApiSyntax;
+  readonly riskSyntax?: LanguageRiskSyntax;
+  readonly manifestFormats?: readonly LanguageManifestFormat[];
+  readonly testOutputs?: readonly LanguageTestOutput[];
+  readonly testPathPatterns?: readonly RegExp[];
+  readonly lintSuppression?: RegExp;
+  readonly pureModuleDeclaration?: RegExp;
+  readonly moduleReferencePattern?: (escapedStem: string) => RegExp;
+  /** Home-relative directories searched after PATH for missing toolchain binaries. */
+  readonly toolchainBinDirs?: readonly string[];
   /** Heavy dependency/build/cache directory names excluded from workspace tree snapshots. */
   readonly excludedDirs: readonly string[];
   /** Conditional build output directories recognized by sibling marker files (e.g. `target/` next to `Cargo.toml`). */
@@ -330,11 +409,13 @@ export interface LanguagePack extends LanguagePackMetadata {
 export interface LanguagePackOverride {
   readonly aliases?: readonly string[];
   readonly sourceExtension?: string;
+  readonly sourceExtensions?: readonly string[];
   readonly usesSrcSubdir?: boolean;
   readonly estimatedLinesPerStub?: number;
   readonly manifestNames?: readonly string[];
   readonly manifestExtensions?: readonly string[];
   readonly unitRootBarrels?: readonly string[];
+  readonly moduleEntryNames?: readonly string[];
   readonly excludedDirs?: readonly string[];
   readonly buildOutputMarkers?: readonly LanguageBuildMarker[];
   readonly targetIndexExcludeGlobs?: readonly string[];

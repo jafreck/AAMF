@@ -37,8 +37,9 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
       ...leafOwnershipLines,
       '',
       'Spine contract rules:',
-      '1. **Package/unit-internal visibility**: Expose all shared spine types, state fields/accessors, traits/interfaces, and helper functions at package/crate-internal visibility (e.g., `pub(crate)` in Rust, exported in TypeScript/Python/Go) so Step B leaves located in ANY of the planned `ownedPaths` subdirectories can access them without visibility errors.',
-      '2. **No path collisions with planned leaf files**: Do NOT pre-create conflicting sibling or directory module structures that collide with leaf `ownedPaths` (e.g., never create `<dir>/mod.rs` when a leaf owns `<dir>.rs`, and do not place stub handler implementations in a different directory than the planned leaf paths).',
+      '1. **Package/unit-internal visibility**: Expose shared spine types, accessors, interfaces, and helper functions so Step B leaves in any planned `ownedPaths` subdirectory can access them.',
+      ...(ctx.languagePack.promptHints?.spineVisibility ? [ctx.languagePack.promptHints.spineVisibility] : []),
+      '2. **No path collisions with planned leaf files**: Do not create conflicting sibling or directory module structures or put stub handlers in a different directory than the planned leaf paths.',
       '3. **Minimal compiling spine**: Keep shared spine definitions minimal and compiling so Step B leaves can implement their owned modules concurrently.',
       '4. **Defer source-level dead-code hard-errors to Step C / Unit Gate**: Do NOT place source-level dead-code-as-error pragmas or attributes in the unit root during Step A, because Step B leaves implement unit-internal handlers whose callers are wired in Step C; the host Unit Gate lint enforces dead-code policy on the completed unit.',
     ].join('\n'),
@@ -422,7 +423,8 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
       ? {
           'Deferred Cross-Module Parallel Test Races': [
             'One or more Step B leaf tasks encountered a cross-module parallel `task-test` race (passing serially with single-threaded execution and passing in leaf-scoped parallel execution, while failing under full parallel unit tests).',
-            'Locate and serialize all unguarded process-global state mutations in this unit\'s tests (including `src/lib.rs` / spine tests and sibling leaf tests, e.g. via a shared `Mutex` test guard) so full parallel unit tests pass reliably at Step C and Unit Gate:',
+            'Locate and serialize all unguarded process-global state mutations in this unit\'s tests so the full parallel suite passes reliably at Step C and Unit Gate:',
+            ...(ctx.languagePack.promptHints?.testRaceRepair ? [ctx.languagePack.promptHints.testRaceRepair] : []),
             ...branch.parallelTestRaceNotes.map((note) => `- ${note}`),
           ].join('\n'),
         }

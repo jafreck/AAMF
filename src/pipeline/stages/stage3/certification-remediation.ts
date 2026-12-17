@@ -44,7 +44,7 @@ export async function runAuditRemediationRound(params: {
     workerPool, schedulePriorities, runDeterministicGates,
   } = runtime;
 
-  const findingChunks = partitionUnitAuditRepairs(activeBatch, unit.targetPath);
+  const findingChunks = partitionUnitAuditRepairs(activeBatch, unit.targetPath, ctx.languagePack);
   let triggeredApiEvoRebase = false;
   let landedAnyChunk = landedFindingIds.size > 0;
   const waveBase = runtime.activeTreeOid;

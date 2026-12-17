@@ -310,6 +310,29 @@ describe('CandidateWorkspace', () => {
     expect(await readFile(join(path, 'crates/a/Cargo.lock'), 'utf8')).toBe('explicitly owned');
   });
 
+  it('keeps only generated locks coupled to an edited manifest declared by a new pack', async () => {
+    const { git, path, candidate, set } = await setup();
+    const pack = {
+      manifestNames: ['project.toy'],
+      manifestExtensions: [],
+      manifestFormats: [{ name: 'project.toy', generatedLockfiles: ['resolved.toy'] }],
+    };
+    await set('project.toy', 'base manifest');
+    await set('resolved.toy', 'base lock');
+    await set('plugin/project.toy', 'plugin manifest');
+    await set('plugin/resolved.toy', 'plugin lock');
+    const base = await candidate.snapshot();
+    await set('project.toy', 'edited manifest');
+    await set('resolved.toy', 'coupled lock');
+    await set('plugin/resolved.toy', 'incidental lock');
+
+    expect(await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: pack }, base, path)).toMatchObject({
+      changedManifestPaths: ['project.toy'], revertedLockfiles: ['plugin/resolved.toy'],
+    });
+    expect(await readFile(join(path, 'resolved.toy'), 'utf8')).toBe('coupled lock');
+    expect(await readFile(join(path, 'plugin/resolved.toy'), 'utf8')).toBe('plugin lock');
+  });
+
   it('records wired provenance without replacing the subject or weakening GateRunner exact-tree enforcement', async () => {
     const { candidate, set } = await setup();
     await set('src/lib.rs', 'pure');

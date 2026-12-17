@@ -18,6 +18,10 @@
 
 import { basename, dirname } from 'node:path';
 import type { AuditorOutput } from '../agents/role-schemas.js';
+import { extractDeclarationSymbol } from '../languages/diff-syntax.js';
+import { isModuleEntryFile, isProtectedManifestFilename } from '../languages/metadata.js';
+import type { LanguagePackMetadata } from '../languages/types.js';
+import { isManifestPath, type ManifestPack } from '../workspace/manifests.js';
 import type {
   CompilationUnitSpec,
   GateFinding,
@@ -30,7 +34,7 @@ import {
   type ObligationWaiverTarget,
 } from './obligation-ledger.js';
 import { FindingIndex } from './finding-index.js';
-import { computeDeterministicSampleValue, isCommentOnlyLine } from './risk-gate.js';
+import { computeDeterministicSampleValue } from './risk-gate.js';
 import {
   buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit,
   normalizeRelPath, normalizeUnitTargetPath, pathsOverlapHierarchy,
@@ -110,8 +114,12 @@ export function reconcileAuditVerdicts(
   return [...remaining.values()];
 }
 
-export function partitionUnitAuditRepairs(findings: readonly GateFinding[], unitPath: string): GateFinding[][] {
-  const barrier = (path: string): boolean => /(?:^|\/)(?:lib|mod|index|__init__)\.[^/]+$|(?:^|\/)(?:Cargo\.toml|package\.json|go\.mod|pyproject\.toml)$/.test(path);
+export function partitionUnitAuditRepairs(
+  findings: readonly GateFinding[], unitPath: string,
+  pack?: ManifestPack & Pick<LanguagePackMetadata, 'unitRootBarrels' | 'moduleEntryNames'>,
+): GateFinding[][] {
+  const barrier = (path: string) => isModuleEntryFile(path, pack)
+    || (pack ? isManifestPath(path, pack) : isProtectedManifestFilename(basename(path)));
   const unscoped: GateFinding[] = [];
   const scoped: GateFinding[] = [];
   for (const finding of [...findings].sort((a, b) => a.id.localeCompare(b.id))) {
@@ -136,34 +144,7 @@ export interface ChangedDiffInfo {
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
 }
 
-const DECL_SYMBOL_RE =
-  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
-const CONST_OR_STATIC_SYMBOL_RE =
-  /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/;
-const IMPL_SYMBOL_RE =
-  /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+?\s+for\s+)?(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\b/;
 const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
-const IGNORED_SYMBOL_KEYWORDS: ReadonlySet<string> = new Set([
-  'fn', 'mut', 'pub', 'const', 'static', 'type', 'struct', 'enum', 'trait', 'impl',
-  'mod', 'use', 'let', 'var', 'def', 'class', 'func', 'function', 'interface', 'unsafe',
-  'async', 'extern', 'return', 'if', 'else', 'for', 'while', 'match', 'self', 'Self',
-  'crate', 'super', 'std', 'core', 'alloc',
-  'of', 'in', 'as', 'is', 'to', 'by', 'the', 'and', 'or', 'new',
-]);
-
-function extractDeclarationSymbol(body: string): string | undefined {
-  if (isCommentOnlyLine(body)) return undefined;
-  const stripped = body.trim().startsWith('/*')
-    ? body.replace(/^\s*\/\*[\s\S]*?\*\/\s*/, '')
-    : body;
-  const match =
-    DECL_SYMBOL_RE.exec(stripped)
-    ?? CONST_OR_STATIC_SYMBOL_RE.exec(stripped)
-    ?? IMPL_SYMBOL_RE.exec(stripped);
-  const sym = match?.[1];
-  if (!sym || sym.length < 2 || IGNORED_SYMBOL_KEYWORDS.has(sym)) return undefined;
-  return sym;
-}
 
 /**
  * Deterministically parse a unified git diff patch into changed files,
@@ -587,7 +568,7 @@ export function partitionSinglePassUnitAuditFiles(input: {
     const auditedBlob = auditedFileBlobs[nf];
     const relInUnit = nf.startsWith(`${normTarget}/`) ? nf.slice(normTarget.length + 1) : nf;
     const base = basename(nf);
-    const isRootOrSpine = rootBarrels.has(relInUnit) || base === 'spine.rs' || base.startsWith('spine.');
+    const isRootOrSpine = rootBarrels.has(relInUnit) || base.startsWith('spine.');
     const hasOpenDebt = debtSubjects.some((s) => s.includes(nf) || s.includes(base));
     const sampledForRecall =
       computeDeterministicSampleValue(planHash, `unit-recall:${unit.id}:${nf}`) < recallSampleRate;

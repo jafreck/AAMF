@@ -115,7 +115,7 @@ export async function handleImplementerApiChangeRequest(
   const policyEngine = getMigrationPolicy(ctx);
   const selfRefError =
     !sourceCtx.ownsFullUnit && req.targetUnit === unit.id
-      ? isUnmergedLeafSelfReference(req, allowedWritePaths)
+      ? isUnmergedLeafSelfReference(req, allowedWritePaths, ctx.languagePack)
       : undefined;
   const budgetCheck = selfRefError
     ? { allowed: false, reason: selfRefError }
@@ -219,7 +219,7 @@ export async function evaluateAndRunTaskAudit(params: {
   const policyEngine = getMigrationPolicy(ctx);
   const recordedScope = taskVerificationScope(ctx, unit.id, task.id);
 
-  const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
+  const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests, ctx.languagePack);
   const risk = evaluateTaskRisk({
     planHash: plan.planHash,
     treeOid: candidateTreeOid,
@@ -368,7 +368,7 @@ export async function evaluateAndRunTaskAudit(params: {
   const auditorApiReq = auditRes.ok ? auditRes.output.apiChangeRequest : undefined;
   const auditorSelfRefErr =
     auditorApiReq && !sourceCtx.ownsFullUnit && auditorApiReq.targetUnit === unit.id
-      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths)
+      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths, ctx.languagePack)
       : undefined;
   const auditorApiDecision = policyEngine.task.decideAuditorApiRequest({
     ...(auditorApiReq ? { request: auditorApiReq } : {}),

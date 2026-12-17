@@ -55,7 +55,7 @@ async function isExecutable(filePath: string): Promise<boolean> {
   }
 }
 
-async function defaultWhich(binary: string, extraDirs: readonly string[] = []): Promise<string | undefined> {
+async function defaultWhich(binary: string, extraDirs: readonly string[], toolchainDirs: readonly string[]): Promise<string | undefined> {
   if (!binary.trim()) return undefined;
   if (isAbsolute(binary)) {
     return (await isExecutable(binary)) ? binary : undefined;
@@ -63,7 +63,7 @@ async function defaultWhich(binary: string, extraDirs: readonly string[] = []): 
   const pathDirs = [
     ...extraDirs,
     ...(process.env['PATH'] ?? '').split(delimiter),
-    join(homedir(), '.cargo', 'bin'),
+    ...toolchainDirs,
     '/opt/homebrew/bin',
   ].filter(Boolean);
   for (const dir of new Set(pathDirs)) {
@@ -101,7 +101,11 @@ export async function runPreflight(
   spec: MigrationSpec,
   options: PreflightOptions = {},
 ): Promise<PreflightReport> {
-  const which = options.whichFn ?? defaultWhich;
+  const configuredLanguages = [...(spec.source.languages ?? [spec.source.language]), spec.target.language];
+  const toolchainDirs = configuredLanguages.flatMap((lang) =>
+    (resolveLanguageMetadata(lang, spec.languages).toolchainBinDirs ?? []).map((dir) => join(homedir(), dir)),
+  );
+  const which = options.whichFn ?? ((binary: string) => defaultWhich(binary, [], toolchainDirs));
   const checks: PreflightCheckResult[] = [];
 
   // 1. Source path check
@@ -245,7 +249,7 @@ export async function runPreflight(
       let resolvedBin: string | undefined;
       const scipDirs = options.whichFn ? [] : [...collectHoistedBinDirs(), join(homedir(), '.lore', 'bin')];
       for (const bin of candidates) {
-        resolvedBin = options.whichFn ? await which(bin) : await defaultWhich(bin, scipDirs);
+        resolvedBin = options.whichFn ? await which(bin) : await defaultWhich(bin, scipDirs, toolchainDirs);
         if (resolvedBin) break;
       }
       if (resolvedBin) {

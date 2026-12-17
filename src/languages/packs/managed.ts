@@ -1,9 +1,20 @@
 import type { LanguagePackMetadata } from '../types.js';
+import { managedApiSyntax, preprocessorDirective } from '../api-syntax.js';
+import { dotnetTestOutput } from '../test-reporters.js';
 
 /** Managed-runtime and functional built-in Language Pack metadata (C#, Java, Kotlin, Scala, Elixir, Haskell, Dart). */
 export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'csharp',
+    apiSyntax: managedApiSyntax,
+    buildProfileDirective: preprocessorDirective,
+    testOutputs: [dotnetTestOutput],
+    testPathPatterns: [/Tests?\.cs$/],
+    lintSuppression: /^\s*#pragma\s+warning\s+disable\b/i,
+    riskSyntax: {
+      ffiContext: /\b(?:HRESULT|GUID|IUnknown)\b/,
+      concurrencyUnsafeOrPlatform: /\b(?:unsafe\b|DllImport\b|LibraryImport\b|Marshal\.)/,
+    },
     aliases: ['c#', 'cs'],
     sourceExtension: '.cs',
     usesSrcSubdir: false,
@@ -80,6 +91,8 @@ publish/`,
   },
   {
     id: 'java',
+    apiSyntax: managedApiSyntax,
+    testPathPatterns: [/Tests?\.java$/],
     aliases: [],
     sourceExtension: '.java',
     usesSrcSubdir: false,

@@ -1,6 +1,7 @@
 import type { LanguagePackContext, UnitTargetSignatureContext } from '../../runtime/capabilities.js';
 import { basename } from 'node:path';
 import { extractTargetApiSignatures } from '../../../analysis/index.js';
+import { isModuleEntryFile, isPackSourceFile } from '../../../languages/metadata.js';
 import { type CompilationUnitSpec } from '../../../spec/index.js';
 import {
   type AuthoredFileContent, type BoundGateStep, withVerificationTree, } from '../../../verification/index.js';
@@ -27,10 +28,6 @@ export function buildUnitStructuralGuidance(
 
 export const normPath = normalizeRelPath;
 
-export const GENERIC_INDEX_BASENAMES: ReadonlySet<string> = new Set([
-  'mod.rs', 'lib.rs', 'main.rs', 'index.ts', 'index.js', 'index.mjs', '__init__.py',
-]);
-
 export async function readTargetApiSignaturesForPrefixes(
   ctx: UnitTargetSignatureContext,
   treeOid: string,
@@ -41,7 +38,7 @@ export async function readTargetApiSignaturesForPrefixes(
     readonly excludePrefixes?: readonly string[];
   } = {},
 ): Promise<string | undefined> {
-  if (prefixes.length === 0) return undefined;
+  if (prefixes.length === 0 || !ctx.languagePack.apiSyntax) return undefined;
   const candidate = new CandidateWorkspace(ctx.gitRepo, '', ctx.excludeMatcher, treeOid);
   const entries = await candidate.entries();
   const exclude = (options.excludePrefixes ?? []).map(normPath);
@@ -58,10 +55,10 @@ export async function readTargetApiSignaturesForPrefixes(
       if (exclude.some((ex) => isPathInsidePrefix(relPath, ex))) continue;
       const base = basename(relPath);
       if (ctx.languagePack.manifestNames.includes(base)) continue;
-      if (ctx.languagePack.sourceExtension && !relPath.endsWith(ctx.languagePack.sourceExtension)) continue;
+      if (!isPackSourceFile(ctx.languagePack, relPath)) continue;
       const nf = normPath(relPath);
       const relInPref = nf.startsWith(`${normPref}/`) ? nf.slice(normPref.length + 1) : nf;
-      if (unitBarrels.has(relInPref) || GENERIC_INDEX_BASENAMES.has(base)) {
+      if (unitBarrels.has(relInPref) || isModuleEntryFile(relPath, ctx.languagePack)) {
         barrelPaths.push(relPath);
       } else {
         otherPaths.push(relPath);
@@ -97,6 +94,7 @@ export async function readTargetApiSignaturesForPrefixes(
   const rendered = extractTargetApiSignatures(files, {
     maxBytes: options.maxBytes,
     includePackageInternal: options.includePackageInternal,
+    languagePack: ctx.languagePack,
   });
   return rendered.length > 0 ? rendered : undefined;
 }
@@ -106,6 +104,5 @@ export function withCandidateVerificationTree(step: BoundGateStep, treeOid: stri
 }
 
 export function candidateTextReadOptions(ctx: LanguagePackContext, path: string): { readonly skipBinary: boolean } {
-  const sourceExtension = ctx.languagePack.sourceExtension;
-  return { skipBinary: !sourceExtension || !path.endsWith(sourceExtension) };
+  return { skipBinary: !isPackSourceFile(ctx.languagePack, path) };
 }

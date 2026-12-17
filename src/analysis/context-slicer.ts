@@ -9,7 +9,10 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { join } from 'node:path';
+import { scanApiDeclarations } from '../languages/index.js';
+import { BUILT_IN_LANGUAGE_METADATA, getSourceFilePacks, isPackSourceFile, resolveLanguageMetadata } from '../languages/metadata.js';
+import type { LanguagePackMetadata, LanguagePackOverrides } from '../languages/types.js';
 import type { SymbolRow } from '@jafreck/lore';
 import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
@@ -55,7 +58,7 @@ export interface PreprocessorProfileHint {
 
 export interface ContextSlicerOptions {
   readonly sourceRoot?: string;
-  readonly spec?: Pick<MigrationSpec, 'source'>;
+  readonly spec?: Pick<MigrationSpec, 'source' | 'languages'>;
   readonly buildProfiles?: readonly SourceBuildProfile[];
   readonly maxBytes?: number;
   readonly assignedInlineBytes?: number;
@@ -90,9 +93,6 @@ interface DeclaredToken {
   readonly profiles: readonly string[];
   readonly defines: readonly string[];
 }
-
-const PREPROCESSOR_RE =
-  /^\s*(?:#\s*(?:if|ifdef|ifndef|elif|define|undef)\b.*|#\[\s*cfg\s*\(.*\)\]|\/\/\s*(?:go:build|\+build)\b.*)/;
 
 const GENERIC_PROFILES = new Set([
   'all', 'base', 'build', 'ci', 'common', 'core', 'debug', 'default', 'dev',
@@ -134,13 +134,20 @@ function extractDeclaredTokens(profiles?: readonly SourceBuildProfile[]): Declar
 
 function extractPreprocessorHints(
   filePath: string, content: string, declared: readonly DeclaredToken[],
+  indexedLanguage: string | undefined, customPacks?: LanguagePackOverrides,
 ): PreprocessorProfileHint[] {
   if (declared.length === 0) return [];
+  const indexedDirective = indexedLanguage
+    ? resolveLanguageMetadata(indexedLanguage, customPacks).buildProfileDirective
+    : undefined;
+  const directives = indexedDirective ? [indexedDirective] : getSourceFilePacks(filePath)
+    .flatMap((pack) => pack.buildProfileDirective ? [pack.buildProfileDirective] : []);
+  if (directives.length === 0) return [];
   const hints: PreprocessorProfileHint[] = [];
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
-    if (!PREPROCESSOR_RE.test(raw)) continue;
+    if (!directives.some((directive) => directive.test(raw))) continue;
     const trimmed = raw.trim();
     const tokens = new Set((trimmed.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []).map((t) => t.toLowerCase()));
     const profiles = new Set<string>();
@@ -294,7 +301,9 @@ export function sliceTaskContext(
     const spans = buildSpans(fp, assigned, content, ranges);
     sourceSpans.push(...spans.map((span) => indexUnavailable ? { ...span, indexUnavailable: true } : span));
     if (content !== undefined && declaredProfiles.length > 0) {
-      buildProfileHints.push(...extractPreprocessorHints(fp, content, declaredProfiles));
+      buildProfileHints.push(...extractPreprocessorHints(
+        fp, content, declaredProfiles, graph.fileByPath.get(fp)?.language, options.spec?.languages,
+      ));
     }
   }
 
@@ -440,85 +449,14 @@ export interface TargetApiSignatureFile {
 export interface ExtractTargetApiSignaturesOptions {
   readonly maxBytes?: number;
   readonly includePackageInternal?: boolean;
+  readonly languagePack?: LanguagePackMetadata;
 }
 
-const RUST_PUBLIC_DECL_RE =
-  /^\s*pub(?:\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\))?\s+(?:(?:async|unsafe|const)\s+)*(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static|mod|use)\b/;
-const TS_JS_PUBLIC_DECL_RE =
-  /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let)\b/;
-const GO_PUBLIC_DECL_RE =
-  /^\s*(?:func\s+(?:\([^)]*\)\s+)?[A-Z][A-Za-z0-9_]*\b|type\s+[A-Z][A-Za-z0-9_]*\s+(?:struct|interface)\b)/;
-const PY_PUBLIC_DECL_RE = /^\s*(?:async\s+)?(?:def|class)\s+[A-Za-z][A-Za-z0-9_]*\b/;
-const CSHARP_JAVA_PUBLIC_DECL_RE =
-  /^\s*(?:public|protected)\s+(?:static\s+|abstract\s+|final\s+|sealed\s+|async\s+|readonly\s+|virtual\s+|override\s+)*(?:class|interface|struct|enum|record|void|[A-Za-z_][A-Za-z0-9_<>,?[\]\s]*\s+[A-Za-z_][A-Za-z0-9_]*\s*\()/;
-const PACKAGE_INTERNAL_RE = /^\s*pub\s*\(\s*(?:crate|super|in\s+[^)]+)\s*\)/;
-const TEST_ATTR_RE = /^\s*#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]/;
-
-function selectPublicDeclRegex(filePath: string): RegExp {
-  switch (extname(filePath).toLowerCase()) {
-    case '.rs': return RUST_PUBLIC_DECL_RE;
-    case '.ts':
-    case '.tsx':
-    case '.js':
-    case '.jsx':
-    case '.mjs': return TS_JS_PUBLIC_DECL_RE;
-    case '.go': return GO_PUBLIC_DECL_RE;
-    case '.py': return PY_PUBLIC_DECL_RE;
-    case '.cs':
-    case '.java': return CSHARP_JAVA_PUBLIC_DECL_RE;
-    default: return RUST_PUBLIC_DECL_RE;
-  }
-}
-
-function stripInlineLineComment(line: string): string {
-  let quote: string | undefined;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
-    if (quote) {
-      if (ch === '\\') { i += 1; continue; }
-      if (ch === quote) quote = undefined;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      // Avoid treating Rust lifetime `'a` as a char literal
-      if (ch === "'" && line[i + 2] !== "'" && line[i + 1] !== '\\') continue;
-      quote = ch;
-      continue;
-    }
-    if (ch === '/' && line[i + 1] === '/') {
-      return line.slice(0, i);
-    }
-  }
-  return line;
-}
-
-function countCodeBraces(line: string): { readonly hasOpenBrace: boolean; readonly delta: number } {
-  const code = stripInlineLineComment(line);
-  let quote: string | undefined;
-  let hasOpenBrace = false;
-  let delta = 0;
-  for (let i = 0; i < code.length; i++) {
-    const ch = code[i]!;
-    if (quote) {
-      if (ch === '\\') { i += 1; continue; }
-      if (ch === quote) quote = undefined;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (ch === "'" && code[i + 2] !== "'" && code[i + 1] !== '\\') continue;
-      quote = ch;
-      continue;
-    }
-    if (ch === '/' && code[i + 1] === '*') {
-      const end = code.indexOf('*/', i + 2);
-      if (end === -1) break;
-      i = end + 1;
-      continue;
-    }
-    if (ch === '{') { hasOpenBrace = true; delta += 1; }
-    else if (ch === '}') { delta -= 1; }
-  }
-  return { hasOpenBrace, delta };
+function inlineCode(text: string): string {
+  const runs = [...text.matchAll(/`+/g)];
+  if (!runs.length) return `\`${text}\``;
+  const fence = '`'.repeat(1 + Math.max(...runs.map((run) => run[0].length)));
+  return `${fence} ${text} ${fence}`;
 }
 
 /**
@@ -536,62 +474,14 @@ export function extractTargetApiSignatures(
   const sections: string[] = [];
   let totalBytes = 0;
 
+  const packs = options.languagePack ? [options.languagePack] : BUILT_IN_LANGUAGE_METADATA;
   for (const file of sorted) {
-    const declRe = selectPublicDeclRegex(file.path);
-    const lines = file.content.split(/\r?\n/);
-    const decls: string[] = [];
-    let cfgTestPending = false;
-    let cfgTestBraceDepth = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const raw = lines[i]!;
-      const trimmed = raw.trim();
-      if (cfgTestBraceDepth > 0) {
-        cfgTestBraceDepth = Math.max(0, cfgTestBraceDepth + countCodeBraces(raw).delta);
-        continue;
-      }
-      if (TEST_ATTR_RE.test(raw)) {
-        if (/cfg\s*\(\s*test\s*\)/.test(raw)) cfgTestPending = true;
-        continue;
-      }
-      if (cfgTestPending) {
-        if (!trimmed || trimmed.startsWith('#[') || trimmed.startsWith('//')) continue;
-        const braces = countCodeBraces(raw);
-        if (braces.hasOpenBrace) {
-          cfgTestPending = false;
-          cfgTestBraceDepth = Math.max(0, braces.delta);
-        } else if (stripInlineLineComment(raw).trim().endsWith(';')) {
-          cfgTestPending = false;
-        }
-        continue;
-      }
-      if (!declRe.test(raw)) continue;
-      if (!includeInternal && PACKAGE_INTERNAL_RE.test(raw)) continue;
-      let joined = stripInlineLineComment(raw).trim();
-      let parenDelta = (joined.match(/\(/g)?.length ?? 0) - (joined.match(/\)/g)?.length ?? 0);
-      let extra = 0;
-      while (parenDelta > 0 && extra < 8 && i + 1 < lines.length && !joined.endsWith('{') && !joined.endsWith(';')) {
-        i += 1;
-        extra += 1;
-        const nextCode = stripInlineLineComment(lines[i]!).trim();
-        if (!nextCode) continue;
-        joined = `${joined} ${nextCode}`;
-        parenDelta += (nextCode.match(/\(/g)?.length ?? 0) - (nextCode.match(/\)/g)?.length ?? 0);
-      }
-      // Join a trailing return-type line (`-> ...`) placed immediately after the closing `)`
-      if (i + 1 < lines.length && !joined.endsWith('{') && !joined.endsWith(';')) {
-        const nextCode = stripInlineLineComment(lines[i + 1]!).trim();
-        if (nextCode.startsWith('->')) {
-          i += 1;
-          joined = `${joined} ${nextCode}`;
-        }
-      }
-      const cleaned = joined.replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ').trim();
-      if (cleaned.length > 0) {
-        decls.push(cleaned.length <= 240 ? cleaned : `${cleaned.slice(0, 237)}...`);
-      }
-    }
+    const syntax = packs.find((pack) => isPackSourceFile(pack, file.path))?.apiSyntax;
+    if (!syntax) continue;
+    const decls = scanApiDeclarations(file.content, syntax, includeInternal)
+      .map((declaration) => declaration.length <= 240 ? declaration : `${declaration.slice(0, 237)}...`);
     if (decls.length === 0) continue;
-    const block = `### \`${file.path}\`\n${decls.map((d) => `- \`${d}\``).join('\n')}`;
+    const block = `### ${inlineCode(file.path)}\n${decls.map((d) => `- ${inlineCode(d)}`).join('\n')}`;
     const blockBytes = Buffer.byteLength(block, 'utf-8') + 2;
     if (totalBytes + blockBytes > maxBytes) {
       if (sections.length === 0) {

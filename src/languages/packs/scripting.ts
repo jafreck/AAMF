@@ -1,14 +1,36 @@
 import type { LanguagePackMetadata } from '../types.js';
+import { goApiSyntax, jsApiSyntax, pythonApiSyntax } from '../api-syntax.js';
+import { goTestOutput, jestOutput, pytestOutput, vitestOutput } from '../test-reporters.js';
+import { goManifest, packageJsonManifest, pythonManifest } from '../manifest-formats.js';
+import { nodeTestOutput } from '../node-test-reporter.js';
+
+const jsSyntax = {
+  apiSyntax: jsApiSyntax,
+  testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
+  manifestFormats: [packageJsonManifest],
+  defaultSourceExcludes: ['node_modules'],
+  riskSyntax: { concurrencyUnsafeOrPlatform: /\bprocess\.dlopen\b/ },
+  lintSuppression: /^\s*(?:\/\/\s*(?:eslint-disable|@ts-ignore|@ts-expect-error)|\/\*\s*eslint-disable)/i,
+  pureModuleDeclaration: /^\s*export\s+\*\s+from\s+['"][^'"]+['"]\s*;?$/,
+  moduleReferencePattern: (stem: string) => new RegExp(`\\bimport\\b[^\\n]{0,40}['"\`][^'"\`]*\\b${stem}(?:\\.[A-Za-z]+)?['"\`]`),
+} satisfies Partial<LanguagePackMetadata>;
 
 /** Scripting, web, and application built-in Language Pack metadata (Go, TypeScript, JavaScript, Python, Swift, Ruby, PHP, Lua, R). */
 export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'go',
+    apiSyntax: goApiSyntax,
+    testOutputs: [goTestOutput],
+    testPathPatterns: [/_test\.go$/i],
+    lintSuppression: /^\s*\/\/\s*nolint\b/i,
+    buildProfileDirective: /^\s*\/\/\s*(?:go:build|\+build)\b/,
+    riskSyntax: { concurrencyUnsafeOrPlatform: /\b(?:sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b)/ },
     aliases: ['golang'],
     sourceExtension: '.go',
     usesSrcSubdir: false,
     estimatedLinesPerStub: 3,
     manifestNames: ['go.mod', 'go.sum', 'go.work'],
+    manifestFormats: [goManifest],
     manifestExtensions: [],
     unitRootBarrels: [],
     excludedDirs: [],
@@ -66,6 +88,9 @@ coverage.html`,
   },
   {
     id: 'typescript',
+    ...jsSyntax,
+    sourceExtensions: ['.tsx', '.js', '.jsx', '.mjs'],
+    sharedDefinitionSuffixes: ['.d.ts'],
     aliases: ['ts'],
     sourceExtension: '.ts',
     usesSrcSubdir: true,
@@ -135,6 +160,9 @@ coverage/
   },
   {
     id: 'javascript',
+    ...jsSyntax,
+    sourceExtensions: ['.jsx', '.mjs'],
+    moduleEntryNames: ['index.mjs'],
     aliases: ['js'],
     sourceExtension: '.js',
     usesSrcSubdir: true,
@@ -197,11 +225,19 @@ coverage/
   },
   {
     id: 'python',
+    apiSyntax: pythonApiSyntax,
+    testOutputs: [pytestOutput],
+    testPathPatterns: [/(?:^|\/)test_[^/]+\.py$/i],
+    lintSuppression: /^\s*#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)/i,
+    pureModuleDeclaration: /^\s*from\s+\.[A-Za-z0-9_.]+\s+import\s+[A-Za-z0-9_,\s*]+$/,
+    defaultSourceExcludes: ['__pycache__'],
+    riskSyntax: { concurrencyUnsafeOrPlatform: /\b(?:ctypes|cffi)\b/ },
     aliases: ['py'],
     sourceExtension: '.py',
     usesSrcSubdir: false,
     estimatedLinesPerStub: 4,
     manifestNames: ['pyproject.toml', 'setup.py', 'setup.cfg'],
+    manifestFormats: [pythonManifest],
     manifestExtensions: [],
     unitRootBarrels: ['__init__.py', 'src/__init__.py'],
     excludedDirs: ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox'],
