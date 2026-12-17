@@ -8,7 +8,7 @@
  */
 
 import { posix } from 'node:path';
-import { planDag, type DagPlan } from '@cadre-dev/framework/flow';
+import { FlowCycleError, planDag, type DagPlan } from '@cadre-dev/framework/flow';
 import type { FrozenPlan, TaskSpec } from '../spec/index.js';
 
 export interface ParallelWidthReport {
@@ -39,6 +39,14 @@ export interface WideUnitModeThresholds {
   readonly minParallelWidth?: number;
   readonly minEstimatedLines?: number;
   readonly zeroSpineMinEstimatedLines?: number;
+}
+
+interface UnitExecutionTask {
+  readonly id: string;
+  readonly unitId: string;
+  readonly dependsOn: readonly string[];
+  readonly estimatedLines?: number;
+  readonly ownedPaths?: readonly string[];
 }
 
 export interface UnitPriorityInfo {
@@ -176,7 +184,7 @@ export function topologicalOrderOrThrow(
  *   ranging cleanly from `0` (fully parallel, `criticalPathLength === 1`) to `1`
  *   (fully serial chain, `criticalPathLength === totalTasks`).
  */
-export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): ParallelWidthReport {
+export function computeEffectiveParallelWidth(tasks: readonly Pick<TaskSpec, 'id' | 'dependsOn'>[]): ParallelWidthReport {
   const plan = planDag({ label: 'Task DAG', nodes: tasks.map((task) => ({ id: task.id, dependsOn: task.dependsOn })) });
   return {
     totalTasks: tasks.length,
@@ -196,35 +204,35 @@ export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): Paral
  * `totalEstimatedLines >= minEstimatedLines`).
  */
 export function classifyUnitExecutionMode(
-  unitTasks: readonly TaskSpec[],
+  unitTasks: readonly UnitExecutionTask[],
   thresholds: WideUnitModeThresholds = {},
 ): UnitExecutionModeDecision {
-  return classifyUnitFromDag(unitTasks, thresholds, planUnitTasks(unitTasks));
+  return classifyUnitFromDag(unitTasks, thresholds);
 }
 
 function classifyUnitFromDag(
-  unitTasks: readonly TaskSpec[],
+  unitTasks: readonly UnitExecutionTask[],
   thresholds: WideUnitModeThresholds,
-  dag: DagPlan,
+  existingDag?: DagPlan,
 ): UnitExecutionModeDecision {
   const minParallelWidth = thresholds.minParallelWidth ?? 3;
   const minEstimatedLines = thresholds.minEstimatedLines ?? 10_000;
   const zeroSpineMinLines = thresholds.zeroSpineMinEstimatedLines ?? 3_000;
   const unitTaskIds = new Set(unitTasks.map((t) => t.id));
-  const totalEstimatedLines = unitTasks.reduce((sum, t) => sum + t.estimatedLines, 0);
+  const nodes = unitTasks.map((task) => ({
+    id: task.id,
+    dependsOn: task.dependsOn.filter((id) => unitTaskIds.has(id)),
+  }));
+  const dag = existingDag ?? planDag({ label: 'Task DAG', nodes });
+  const totalEstimatedLines = unitTasks.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0);
 
-  let rootCount = 0;
-  let intraEdgeCount = 0;
-  for (const task of unitTasks) {
-    const edges = task.dependsOn.filter((id) => unitTaskIds.has(id)).length;
-    if (edges === 0) rootCount++;
-    intraEdgeCount += edges;
-  }
+  const rootCount = nodes.filter((node) => node.dependsOn.length === 0).length;
+  const intraEdgeCount = nodes.reduce((sum, node) => sum + node.dependsOn.length, 0);
   const ownedByTask: Array<{ readonly taskIdx: number; readonly path: string }> = [];
   let hasDisjointOwnedPaths = unitTasks.length > 0;
   for (let i = 0; i < unitTasks.length; i++) {
     const t = unitTasks[i]!;
-    if (t.ownedPaths.length === 0) {
+    if (!t.ownedPaths?.length) {
       hasDisjointOwnedPaths = false;
       break;
     }
@@ -588,6 +596,37 @@ export function computeStage3SchedulePriorities(
  * Compute execution-aware, priority-inversion-free unit priorities derived
  * directly from `computeStage3SchedulePriorities`.
  */
+/** Project migration policy decisions with persisted lifecycle rows as wide-unit overrides. */
+export function projectUnitExecutionModes(
+  tasks: readonly UnitExecutionTask[],
+  unitIds: readonly string[],
+  thresholds: WideUnitModeThresholds = {},
+): ReadonlyMap<string, UnitExecutionModeDecision> {
+  const byUnit = new Map<string, UnitExecutionTask[]>(unitIds.map((id) => [id, []]));
+  const explicitWide = new Set<string>();
+  for (const task of tasks) {
+    if (task.id.startsWith('spine:') || task.id.startsWith('integrate:')) {
+      explicitWide.add(task.unitId);
+      continue;
+    }
+    const list = byUnit.get(task.unitId);
+    if (list) list.push(task);
+    else byUnit.set(task.unitId, [task]);
+  }
+  return new Map([...byUnit].map(([id, leaves]) => {
+    let decision: UnitExecutionModeDecision;
+    try {
+      decision = classifyUnitExecutionMode(leaves, thresholds);
+    } catch (error) {
+      if (!(error instanceof FlowCycleError)) throw error;
+      decision = { mode: 'stateful-unit-branch', maxParallelWidth: 0,
+        totalEstimatedLines: leaves.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0), taskCount: leaves.length };
+    }
+    return [id, explicitWide.has(id) && decision.mode !== 'wide-unit'
+      ? { ...decision, mode: 'wide-unit' as const } : decision];
+  }));
+}
+
 export function computeUnitPriorities(
   plan: FrozenPlan,
   wideUnitThresholds?: WideUnitModeThresholds,

@@ -241,7 +241,7 @@ export class AamfRuntime {
       signal: opts.signal,
       freezeExistingBaseline: false,
       sessionId,
-    });
+    }).catch(async (error: unknown) => { await locks.release(); throw error; });
 
     let session: ActiveSessionHandle | undefined;
     try {
@@ -366,7 +366,7 @@ export class AamfRuntime {
       signal: opts.signal,
       sessionId,
       ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
-    });
+    }).catch(async (error: unknown) => { await locks.release(); throw error; });
 
     let session: ActiveSessionHandle | undefined;
     try {
@@ -394,14 +394,22 @@ export class AamfRuntime {
           .map((id) => `${this.recipe.id}/${id}`);
 
         const now = new Date().toISOString();
+        const saved = resources.ledger.getStageOutputs(this.recipe.id, resources.ctx.getGeneration());
+        const outputs = Object.fromEntries(completedIds.flatMap((id) => {
+          const key = id.slice(this.recipe.id.length + 1);
+          return saved[key] === undefined ? [] : [[key, saved[key]]];
+        }));
         const seededSnapshot: FlowCheckpointSnapshot<PipelineContext> = {
           flowId: this.recipe.id,
           status: 'running',
           startedAt: now,
           updatedAt: now,
           completedExecutionIds: completedIds,
-          outputs: {},
-          executionOutputs: {},
+          outputs,
+          executionOutputs: Object.fromEntries(completedIds.flatMap((id) => {
+            const key = id.slice(this.recipe.id.length + 1);
+            return saved[key] === undefined ? [] : [[id, saved[key]]];
+          })),
         };
         resources.ledger.saveFlowSnapshot(
           resources.ctx.getGeneration(),
@@ -420,9 +428,18 @@ export class AamfRuntime {
       });
 
       // Reload persisted Stage 0/1/2 artifacts so resumed stages have full context
+      const recovery = resources.ledger.getRecovery();
+      const recoveryLimit = recovery && recovery.kind === 'rewind' && recovery.generation === resources.ctx.getGeneration()
+        && (recovery.state !== 'done' || !resources.ledger.getFlowSnapshot(this.recipe.id))
+        ? completedStageIndexForSafePoint(recovery.target) : undefined;
       await hydratePersistedState(resources.ctx, {
         ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
+        ...(opts.fromSafePoint ? { completedStageLimit: completedStageIndexForSafePoint(opts.fromSafePoint) } : recoveryLimit !== undefined ? { completedStageLimit: recoveryLimit } : {}),
+        flowId: this.recipe.id,
       });
+      if (recovery?.kind === 'retry' && recovery.generation === resources.ctx.getGeneration() && recovery.invalidatedUnits && resources.ctx.frozenPlan) {
+        this.cleanupRetryObligations(resources.ctx, new Set(recovery.invalidatedUnits));
+      }
       resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
       resources.ctx.progress.setRunStatus('running');
 
@@ -531,7 +548,7 @@ export class AamfRuntime {
       signal: opts.signal,
       taskGuidanceOverrides: opts.guidance ? { [targetId]: opts.guidance } : undefined,
       sessionId,
-    });
+    }).catch(async (error: unknown) => { await locks.release(); throw error; });
 
     let session: ActiveSessionHandle | undefined;
     try {
@@ -539,7 +556,7 @@ export class AamfRuntime {
       await resources.gitRepo.reconcile(resources.ledger);
       await resources.worktreePool.cleanupOrphans();
       session = this.beginSession(resources, { sessionId, command: 'retry' });
-      await hydratePersistedState(resources.ctx);
+      await hydratePersistedState(resources.ctx, { flowId: this.recipe.id });
 
       const plan = resources.ctx.frozenPlan;
       if (!plan) {
@@ -555,6 +572,10 @@ export class AamfRuntime {
       const invalidatedUnits = invalidation.units;
       const receiptTouchesInvalidated = invalidation.touches;
       const firstBadIdx = invalidation.firstBadIndex;
+      const recovery = resources.ledger.getRecovery();
+      const durableInvalidatedUnits = recovery?.kind === 'retry' && recovery.target === targetId
+        && recovery.generation === resources.ctx.getGeneration() ? new Set(recovery.invalidatedUnits ?? []) : new Set<string>();
+      if (durableInvalidatedUnits.size > 0) this.cleanupRetryObligations(resources.ctx, durableInvalidatedUnits);
 
       const safePoints = resources.ledger.listSafePoints();
       const nearestSafePoint = policy.retry.nearestSafePoint(safePoints);
@@ -563,7 +584,7 @@ export class AamfRuntime {
         // Target was never integrated; clear any unpublished WIP refs & reopen
         // placeholder obligations for invalidated units so retry + guidance always execute.
         const currentGen = resources.ctx.getGeneration();
-        for (const uid of invalidatedUnits) {
+        for (const uid of new Set([...invalidatedUnits, ...durableInvalidatedUnits])) {
           await resources.gitRepo.clearUnitWip(uid, currentGen).catch(() => undefined);
           for (const ob of resources.ctx.obligationLedger.list({ kind: 'skeleton-placeholder', unitId: uid })) {
             if (ob.status !== 'open') {
@@ -650,27 +671,35 @@ export class AamfRuntime {
         .map((u) => u.cert!);
 
       const tipCommit = await resources.gitRepo.getTipCommit();
-      const nextGen = resources.ledger.bumpGeneration(tipCommit, `surgical retry of ${targetId}`, {
-        preservedUnitCerts,
-        preservedTaskIds: preservedTasks,
-      });
-      await resources.gitRepo.clearAllUnitWipRefs().catch(() => undefined);
-
-      // Reopen source-file obligations and retire stale audit-debt obligations for invalidated units (Issue 12)
-      const invalidatedSourceFiles = policy.retry.sourceFiles(plan, invalidatedUnits);
-      for (const ob of resources.ctx.obligationLedger.list()) {
-        const action = policy.retry.obligationAction(ob, invalidatedUnits, invalidatedSourceFiles);
-        if (action === 'retire') {
-          resources.ctx.obligationLedger.remove(ob.id);
-          resources.ledger.deleteObligation(nextGen, ob.id);
-        } else if (action === 'reopen') {
-          const reopened = resources.ctx.obligationLedger.reopen(ob.id);
-          resources.ledger.upsertObligation(nextGen, reopened);
-        }
+      let nextGen: number;
+      let rewindCommit: string | undefined;
+      if (resources.gitRepo.beginRecovery && resources.gitRepo.finishRecovery) {
+        const recovery = await resources.gitRepo.beginRecovery(resources.ledger, {
+          id: `retry:${targetId}:${resources.ctx.getGeneration()}:${tipCommit}`,
+          kind: 'retry', target: targetId, reason: `surgical retry of ${targetId}`,
+          oldTip: tipCommit, oldGeneration: resources.ctx.getGeneration(), targetCommit: cleanAncestor,
+          treeOid: reconstructedTree, preservedUnitCerts, invalidatedUnits: [...invalidatedUnits],
+          preservedTasks: [...preservedTasks].sort().flatMap((taskId) => {
+            const task = taskById.get(taskId);
+            return task ? [{ taskId, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn }] : [];
+          }),
+        });
+        const finished = await resources.gitRepo.finishRecovery(resources.ledger, recovery);
+        nextGen = finished.generation!;
+        rewindCommit = finished.commitOid;
+      } else {
+        nextGen = resources.ledger.bumpGeneration(tipCommit, `surgical retry of ${targetId}`, {
+          preservedUnitCerts,
+          preservedTaskIds: preservedTasks,
+        });
+        await resources.gitRepo.clearAllUnitWipRefs().catch(() => undefined);
       }
 
+      // Reopen source-file obligations and retire stale audit-debt obligations for invalidated units (Issue 12)
+      this.cleanupRetryObligations(resources.ctx, invalidatedUnits);
+
       // Promote clean rewind commit onto integration
-      const rewindPromoted = await resources.gitRepo.promote(resources.ledger, {
+      const rewindPromoted = rewindCommit ? { commitOid: rewindCommit } : await resources.gitRepo.promote(resources.ledger, {
         generation: nextGen,
         planHash: resources.ctx.getRunPlanHash(),
         kind: 'rewind',
@@ -683,7 +712,7 @@ export class AamfRuntime {
       // Re-record lightweight task receipts for preserved tasks on the new generation line
       // so Git-receipt-derived Stage 3 resume skips already-reusable tasks
       let currentParent = rewindPromoted.commitOid;
-      for (const preservedId of [...preservedTasks].sort()) {
+      for (const preservedId of rewindCommit ? [] : [...preservedTasks].sort()) {
         const tSpec = taskById.get(preservedId);
         if (!tSpec) continue;
         const promotedPreserved = await resources.gitRepo.promote(resources.ledger, {
@@ -693,6 +722,7 @@ export class AamfRuntime {
           taskId: preservedId,
           unitId: tSpec.unitId,
           expectedParentCommit: currentParent,
+          candidateTreeOid: reconstructedTree,
           resultTreeOid: reconstructedTree,
           prerequisiteReceipts: [rewindPromoted.commitOid],
           subject: `aamf: preserve reusable task ${preservedId}`,
@@ -704,6 +734,7 @@ export class AamfRuntime {
               dependsOn: tSpec.dependsOn,
               status: 'integrated',
               integratedCommit: commitOid,
+              authoredTree: reconstructedTree,
             });
           },
         });
@@ -755,7 +786,7 @@ export class AamfRuntime {
     const resources = await this.openResources(runId, this.spec, {
       signal: opts.signal,
       sessionId,
-    });
+    }).catch(async (error: unknown) => { await locks.release(); throw error; });
 
     let session: ActiveSessionHandle | undefined;
     try {
@@ -1022,9 +1053,25 @@ export class AamfRuntime {
       targetPath: this.spec.target.outputPath,
       projectName: this.spec.projectName,
       runId,
-      targetLockDir: this.options.targetLockDir ?? join(this.stateDir, 'locks'),
+      targetLockDir: this.options.targetLockDir,
       logger: this.logger,
     });
+  }
+
+  private cleanupRetryObligations(ctx: PipelineContext, invalidatedUnits: ReadonlySet<string>): void {
+    if (!ctx.frozenPlan) return;
+    const policy = getMigrationPolicy(ctx);
+    const sourceFiles = policy.retry.sourceFiles(ctx.frozenPlan, invalidatedUnits);
+    for (const ob of ctx.obligationLedger.list()) {
+      const action = policy.retry.obligationAction(ob, invalidatedUnits, sourceFiles);
+      if (action === 'retire') {
+        ctx.obligationLedger.remove(ob.id);
+        ctx.ledger.deleteObligation(ctx.getGeneration(), ob.id);
+      } else if (action === 'reopen') {
+        const reopened = ctx.obligationLedger.reopen(ob.id);
+        ctx.ledger.upsertObligation(ctx.getGeneration(), reopened);
+      }
+    }
   }
 
   private async reconcilePriorTelemetry(
@@ -1133,6 +1180,8 @@ export class AamfRuntime {
     const ledger = new RunLedger(this.dbPath, {
       onWarn: (msg) => this.logger.warn(msg),
     });
+    let targetIndex: TargetIndexService | undefined;
+    try {
     const worktreePoolOpts: WorktreePoolOptions = {
       gitDir,
       stateDir: this.stateDir,
@@ -1160,12 +1209,14 @@ export class AamfRuntime {
         scratchBaseDir: join(this.stateDir, 'sandbox-scratch'),
       });
 
-    const progress = new ProgressReporter({
+    const progressOptions = {
       projectName: spec.projectName,
       runId,
       maxWorkers: spec.agents.concurrency,
       maxConvergenceRounds: spec.verification.maxConvergenceRounds,
-    });
+      wideUnit: spec.pipeline.wideUnit,
+    };
+    const progress = new ProgressReporter(progressOptions);
 
     const promptAssembler = new PromptAssembler(spec, {
       templateRoot: this.options.templateRoot,
@@ -1228,7 +1279,6 @@ export class AamfRuntime {
 
     const enableTargetIndex =
       this.options.enableTargetIndex ?? (spec.agents.runtime !== 'replay');
-    let targetIndex: TargetIndexService | undefined;
     if (enableTargetIndex) {
       const userOnServerStarted = this.options.targetIndexOptions?.onServerStarted;
       targetIndex = new TargetIndexService({
@@ -1326,6 +1376,11 @@ export class AamfRuntime {
     };
 
     return { gitRepo, ledger, worktreePool, targetIndex, ctx };
+    } catch (error) {
+      await targetIndex?.close().catch(() => undefined);
+      ledger.close();
+      throw error;
+    }
   }
 
   private async closeResources(resources: {

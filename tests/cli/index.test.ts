@@ -3,7 +3,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   VALID_INSPECT_VIEWS,
   createCli,
@@ -14,17 +14,19 @@ import {
   waitForProcessSignal,
   type CliRuntimeHandle,
   type CliVisualizerHandle,
+  type InspectResultByView,
 } from '../../src/index.js';
 import type {
   AdoptResult,
-  InspectResult,
   InspectView,
   OverviewInspectResult,
   PreflightReport,
   RetryResult,
   RuntimeRunResult,
 } from '../../src/pipeline/index.js';
+import * as visualizer from '../../src/observability/visualizer-server.js';
 import { parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
+import type { CostSummary } from '../../src/workspace/index.js';
 
 function makeSpec(): MigrationSpec {
   return parseMigrationSpec({
@@ -378,6 +380,69 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     }
   });
 
+  it('forwards configured wide-unit thresholds to plan previews, state loading, and the live visualizer', async () => {
+    const root = join(process.cwd(), 'tmp', 'cli-vis-thresholds', randomUUID().slice(0, 8));
+    const stateDir = join(root, 'state');
+    const planPath = join(root, 'frozen-plan.json');
+    const thresholds = { minParallelWidth: 5, minEstimatedLines: 15_000 };
+    const spec = parseMigrationSpec({
+      projectName: 'wide-cli',
+      source: { path: './src', language: 'c' },
+      target: { outputPath: './out', language: 'rust' },
+      pipeline: { stateDir, wideUnit: thresholds },
+    });
+    const planLoader = vi.spyOn(visualizer, 'loadSnapshotFromPlanFile');
+    const stateLoader = vi.spyOn(visualizer, 'loadSnapshotFromStateDir');
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(planPath, JSON.stringify({
+      units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', dependsOn: [] }],
+      tasks: [{ id: 't1', unitId: 'core', name: 'Task 1', dependsOn: [] }],
+    }), 'utf-8');
+    try {
+      const configured = () => makeHarness({ loadSpec: vi.fn(async () => spec) });
+      const plan = configured();
+      const planOutput = join(root, 'plan.html');
+      await plan.cli.parseAsync(['visualize', '-c', 'cfg.json', '--plan', planPath, '--output', planOutput], { from: 'user' });
+      expect(planLoader).toHaveBeenCalledWith(planPath, 'wide-cli', thresholds);
+      expect(plan.exitCodes).toEqual([]);
+      expect(await readFile(planOutput, 'utf8')).toContain('"wideUnitThresholds"');
+
+      const state = configured();
+      const stateOutput = join(root, 'state.html');
+      await state.cli.parseAsync(['visualize', '-c', 'cfg.json', '--output', stateOutput], { from: 'user' });
+      expect(stateLoader).toHaveBeenCalledWith(stateDir, 'wide-cli', {
+        maxConvergenceRounds: spec.verification.maxConvergenceRounds,
+        wideUnitThresholds: thresholds,
+      });
+      expect(state.exitCodes).toEqual([]);
+      expect(await readFile(stateOutput, 'utf8')).toContain('"wideUnitThresholds"');
+
+      const live = configured();
+      await live.cli.parseAsync(['visualize', '-c', 'cfg.json', '--plan', planPath], { from: 'user' });
+      expect(live.createVisualizer).toHaveBeenCalledWith(expect.objectContaining({ wideUnitThresholds: thresholds }));
+      expect(live.exitCodes).toEqual([]);
+
+      const liveState = configured();
+      await liveState.cli.parseAsync(['visualize', '-c', 'cfg.json'], { from: 'user' });
+      expect(liveState.createVisualizer).toHaveBeenCalledWith(expect.objectContaining({ stateDir, wideUnitThresholds: thresholds }));
+      expect(liveState.exitCodes).toEqual([]);
+
+      planLoader.mockClear();
+      const withoutConfig = makeHarness();
+      const defaultOutput = join(root, 'default.html');
+      await withoutConfig.cli.parseAsync(['visualize', '--plan', planPath, '--output', defaultOutput], { from: 'user' });
+      expect(planLoader).toHaveBeenCalledWith(planPath, 'migration-plan');
+      expect(await readFile(defaultOutput, 'utf8')).not.toContain('"wideUnitThresholds"');
+      await withoutConfig.cli.parseAsync(['visualize', '--plan', planPath], { from: 'user' });
+      expect(withoutConfig.createVisualizer).toHaveBeenCalledWith(expect.not.objectContaining({ wideUnitThresholds: expect.anything() }));
+      expect(withoutConfig.exitCodes).toEqual([]);
+    } finally {
+      planLoader.mockRestore();
+      stateLoader.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('dispatches retry with --guidance and --model and handles requires-rewind with exit code 1', async () => {
     const ok = makeHarness();
     await ok.cli.parseAsync(
@@ -433,7 +498,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
   });
 
   it('dispatches inspect for all 7 views (formatted and --json) and defaults to overview', async () => {
-    const viewFixtures: Record<InspectView, InspectResult> = {
+    const viewFixtures: InspectResultByView = {
       overview: {
         meta: {
           runId: 'run-1',
@@ -563,6 +628,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(formatInspectResult('units', [])).toContain('No compilation units');
     expect(formatInspectResult('tasks', [])).toContain('No tasks');
     expect(formatInspectResult('obligations', [])).toContain('No obligations');
+    expectTypeOf<Parameters<typeof formatInspectResult<'cost'>>[1]>().toEqualTypeOf<CostSummary>();
   });
 
   it('exits non-zero on invalid inspect view, invalid --until, invalid --log-level, and missing config', async () => {

@@ -11,6 +11,7 @@
  */
 
 import { basename, extname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type {
   AuthoredDelta,
@@ -132,7 +133,10 @@ export interface UnitRebaseVerifyResult {
   readonly resolvedTreeOid?: string;
 }
 
+type PublicationValidation = { readonly ok: true } | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
+
 export interface UnitBranchMergeCandidate {
+  readonly opId?: string;
   readonly generation: number;
   readonly planHash: string;
   readonly kind?: 'unit-publish' | 'api-evolution';
@@ -153,13 +157,13 @@ export interface UnitBranchMergeCandidate {
   readonly reverifyAfterRebase?: (ctx: UnitRebaseVerifyContext) => Promise<UnitRebaseVerifyResult>;
   /** Additional unit refs to advance atomically alongside `unitId` (used by co-evolution). */
   readonly additionalUnitRefUpdates?: readonly { readonly unitId: string; readonly version: number }[];
+  /** Optional asynchronous validation outside `writerLock`, after queued writers have had a turn. */
+  readonly validateBeforePublication?: () => void | PublicationValidation | Promise<void | PublicationValidation>;
   /**
-   * Optional fast (<1ms) invariant validator run inside `writerLock` right before CAS
+   * Optional fast invariant validator run inside `writerLock` right before CAS
    * (e.g., verifying active-dependent set has not grown since empirical verification).
    */
-  readonly validateUnderWriterLock?: () =>
-    | { readonly ok: true }
-    | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
+  readonly validateUnderWriterLock?: () => PublicationValidation | Promise<PublicationValidation>;
   /**
    * Optional crash-recovery metadata embedded on the Git promotion receipt so
    * `reconcile()` replays `unit-publish` / `api-evolution` faithfully.
@@ -230,13 +234,34 @@ function findStaleUpstreams(
   pinned: Readonly<Record<string, string>>,
   current: Readonly<Record<string, string>>,
 ): string[] {
+  const expected = Object.keys(pinned).sort();
+  const actual = Object.keys(current).sort();
+  if (expected.length !== actual.length || expected.some((key, index) => key !== actual[index])) {
+    const missing = expected.filter((key) => !Object.hasOwn(current, key));
+    const extra = actual.filter((key) => !Object.hasOwn(pinned, key));
+    throw new Error(`Dependency ref key set mismatch: missing [${missing.join(', ')}], unexpected [${extra.join(', ')}]`);
+  }
   const stale: string[] = [];
   for (const [unitId, currentOid] of Object.entries(current)) {
+    if (!currentOid || !pinned[unitId]) throw new Error(`Dependency ref disappeared: ${unitId}`);
     if (pinned[unitId] !== currentOid) {
       stale.push(unitId);
     }
   }
   return stale.sort();
+}
+
+async function readCurrentUpstreams(
+  gitRepo: WorkspaceGitRepo,
+  getter: () => Promise<Readonly<Record<string, string>>>,
+): Promise<Readonly<Record<string, string>>> {
+  const current = await getter();
+  for (const [unitId, oid] of Object.entries(current)) {
+    const actual = await gitRepo.getUnitTip(unitId);
+    if (!actual) throw new Error(`Dependency ref disappeared: ${unitId}`);
+    if (actual !== oid) throw new Error(`Dependency ref changed while reading ${unitId}: expected ${oid}, found ${actual}`);
+  }
+  return current;
 }
 
 /**
@@ -556,6 +581,9 @@ export class MergeQueue {
     let verifiedDeps: Record<string, string> = { ...candidate.pinnedDependencyVersions };
     let rebasedOnUpstreamEvolution = false;
     let allGateResults: GateResult[] = [...(candidate.initialGateResults ?? [])];
+    const opId = candidate.opId ?? randomUUID();
+    let cutName: string | undefined;
+    let wipRevisionReason: string | undefined;
 
     for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
       this.assertGenerationCurrent(candidate.generation, `unit-branch:${candidate.unitId}:a${attempt}`);
@@ -567,7 +595,7 @@ export class MergeQueue {
 
       const tipCommit = await this.gitRepo.getTipCommit();
       const tipTreeOid = await this.gitRepo.getCommitTree(tipCommit);
-      const currentUpstreamTips = await candidate.getCurrentUpstreamTips();
+      const currentUpstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
       const staleUpstreams = findStaleUpstreams(verifiedDeps, currentUpstreamTips);
 
       // Compose unit's owned-path delta onto current integration tip (OUTSIDE writerLock).
@@ -626,6 +654,38 @@ export class MergeQueue {
         verifiedDeps = freshDeps;
       }
 
+      if (candidate.validateBeforePublication) {
+        const ready = await this.writerLock(async () => {
+          if (await this.gitRepo.getTipCommit() !== tipCommit) return false;
+          const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
+          return findStaleUpstreams(verifiedDeps, liveUpstreams).length === 0;
+        });
+        if (!ready) {
+          this.rebaseRetries += 1;
+          this.discardedCandidates += 1;
+          continue;
+        }
+        let check: void | PublicationValidation;
+        try {
+          check = await candidate.validateBeforePublication();
+        } catch (error) {
+          if (!(error instanceof Error) || (error.name !== 'WipDependentsChangedError' && !error.message.startsWith('wip-dependents-changed:'))) throw error;
+          wipRevisionReason = error.message.startsWith('wip-dependents-changed:') ? error.message : `wip-dependents-changed:${error.message}`;
+          check = { ok: false, retryable: true, reason: wipRevisionReason };
+        }
+        if (check && !check.ok) {
+          this.discardedCandidates += 1;
+          if (check.retryable) {
+            this.rebaseRetries += 1;
+            if (wipRevisionReason && attempt === this.maxRebaseAttempts) {
+              return { status: 'rejected', reason: wipRevisionReason, gateResults: allGateResults, rebaseAttempts: attempt - 1 };
+            }
+            continue;
+          }
+          return { status: 'rejected', reason: check.reason, gateResults: allGateResults, rebaseAttempts: attempt - 1 };
+        }
+      }
+
       // Fast tip + dependency-vector check + Git CAS + SQLite projection ONLY inside writerLock.
       const waitStart = Date.now();
       const publishOutcome = await this.writerLock(async () => {
@@ -637,14 +697,14 @@ export class MergeQueue {
           this.discardedCandidates += 1;
           return { retry: true as const };
         }
-        const liveUpstreams = await candidate.getCurrentUpstreamTips();
+        const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
         if (findStaleUpstreams(verifiedDeps, liveUpstreams).length > 0) {
           this.rebaseRetries += 1;
           this.discardedCandidates += 1;
           return { retry: true as const };
         }
         if (candidate.validateUnderWriterLock) {
-          const check = candidate.validateUnderWriterLock();
+          const check = await candidate.validateUnderWriterLock();
           if (!check.ok) {
             this.discardedCandidates += 1;
             if (check.retryable) {
@@ -661,13 +721,20 @@ export class MergeQueue {
             dependencyVersions: verifiedDeps,
             resultTreeOid,
           });
+          if (candidate.recordSafeCut && !cutName) {
+            cutName = candidate.recordSafeCut.nextCutName();
+            while (this.ledger.listPromotionCuts(candidate.generation).some((cut) => cut.name === cutName)
+              || this.ledger.getSafePoint(cutName)) cutName = candidate.recordSafeCut.nextCutName();
+            this.ledger.reservePromotionCut(candidate.generation, opId, cutName, this.ledger.listUnits().flatMap((unit) => unit.cert ? [unit.cert] : []));
+          }
           const promoted = await this.gitRepo.promote(this.ledger, {
+            opId,
             generation: candidate.generation,
             planHash: candidate.planHash,
             kind,
             unitId: candidate.unitId,
             expectedParentCommit: tipCommit,
-            candidateTreeOid: workingAuthoredTree,
+            candidateTreeOid: candidate.authoredTreeOid,
             resultTreeOid,
             prerequisiteReceipts: candidate.prerequisiteReceipts,
             authoredDelta,
@@ -709,8 +776,7 @@ export class MergeQueue {
             }
           }
 
-          if (candidate.recordSafeCut) {
-            const cutName = candidate.recordSafeCut.nextCutName();
+          if (candidate.recordSafeCut && cutName) {
             const allCerts: UnitCertificate[] = this.ledger
               .listUnits()
               .map((u) => u.cert)
@@ -724,12 +790,15 @@ export class MergeQueue {
               unitCerts: allCerts,
             });
             candidate.recordSafeCut.onRecorded?.(sp);
+            this.ledger.finishPromotionCut(candidate.generation, opId);
           }
 
           this.mergedCount += 1;
           return { retry: false as const, promoted };
         } catch (err) {
           if (err instanceof CasConflictError) {
+            this.ledger.discardPromotionCut(candidate.generation, opId);
+            cutName = undefined;
             this.rebaseRetries += 1;
             this.discardedCandidates += 1;
             return { retry: true as const };

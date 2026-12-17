@@ -67,6 +67,9 @@ import type {
 } from './progress.js';
 import { isSyntheticLifecycleTaskId, normalizeSnapshotMetering } from './progress.js';
 import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence/progress.js';
+import { resolveLifecycleStatus, unitEnteredGateAfterIntegration, latestIntegrationInvocationAt } from './lifecycle.js';
+import type { WideUnitModeThresholds } from '../analysis/index.js';
+import { inferGateStage } from './gate-attribution.js';
 
 export { UnreadableLedgerError, type LedgerAvailability } from './ledger-availability.js';
 
@@ -135,6 +138,8 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
 export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly fallbackProjectName?: string;
   readonly maxConvergenceRounds?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   readonly now?: () => number;
 }
 
@@ -268,11 +273,19 @@ export interface PlanPreviewFile {
     readonly dependsOn?: readonly string[];
     readonly difficulty?: TaskProgressEntry['difficulty'];
     readonly estimatedLines?: number;
+    readonly ownedPaths?: readonly string[];
   }[];
   readonly effectiveParallelWidth?: number;
   readonly serializationRatio?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   readonly createdAt?: string;
 }
+
+export type PlanWideUnitOptions = WideUnitModeThresholds & {
+  readonly wideUnit?: WideUnitModeThresholds;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+};
 
 interface LedgerDataset {
   readonly meta: RunMetaRow;
@@ -293,6 +306,14 @@ interface LedgerDataset {
 function roundNum(value: number, decimals = 6): number {
   const factor = Math.pow(10, decimals);
   return Math.round(value * factor) / factor;
+}
+
+async function readConfiguredWideUnitThresholds(stateDir: string): Promise<WideUnitModeThresholds | undefined> {
+  for (const file of [join(stateDir, 'migration.config.json'), resolve(stateDir, '..', 'migration.config.json')]) {
+    const raw = await readOptionalJson<{ readonly pipeline?: { readonly wideUnit?: WideUnitModeThresholds } }>(file);
+    if (raw?.pipeline?.wideUnit) return raw.pipeline.wideUnit;
+  }
+  return undefined;
 }
 
 function maxIsoTimestamp(a: string, b?: string): string {
@@ -759,27 +780,6 @@ async function projectActiveAgents(params: {
     (a, b) => a.stage - b.stage || a.startedAt.localeCompare(b.startedAt) || a.label.localeCompare(b.label),
   );
   return { activeAgents, liveSpans };
-}
-
-function inferGateStage(gate: GateResultSummaryRow): number {
-  if (
-    gate.id.startsWith('stage5:')
-    || (gate.scopeKind === 'stage' && (gate.scopeId === 'verified' || gate.scopeId === 'final' || gate.scopeId.startsWith('final-')))
-  ) {
-    return 5;
-  }
-  if (
-    gate.id.startsWith('stage4:')
-    || gate.scopeKind === 'workspace'
-    || (gate.scopeKind === 'stage' && gate.scopeId === 'oracle')
-  ) {
-    return 4;
-  }
-  if (gate.scopeKind === 'task' || gate.scopeKind === 'unit' || gate.scopeId === 'stage3') {
-    return 3;
-  }
-  const match = /^stage(\d)/.exec(gate.scopeId) ?? /^stage(\d)/.exec(gate.id) ?? /^stage(\d)/.exec(gate.gateName);
-  return match?.[1] !== undefined ? Number(match[1]) : 3;
 }
 
 function computeActiveOverlapMs(
@@ -1406,52 +1406,15 @@ function projectLifecycleTaskStatuses(params: {
 
   // Current-generation unit-gate / unit-audit signals indicating Step C (`integrate:<unit>`) already completed
   const unitsInOrPastUnitGate = new Set<string>();
-  const latestIntegrateInvAtByUnit = new Map<string, string>();
-  for (const inv of invocations) {
-    if (inv.generation !== currentGeneration) continue;
-    if (inv.taskId?.startsWith('integrate:')) {
-      const uid = inv.taskId.slice('integrate:'.length);
-      const prev = latestIntegrateInvAtByUnit.get(uid);
-      if (!prev || inv.createdAt > prev) {
-        latestIntegrateInvAtByUnit.set(uid, inv.createdAt);
-      }
-    }
-  }
-  for (const g of gates) {
-    if (g.generation !== currentGeneration) continue;
-    if (g.scopeKind === 'unit') {
-      const integrateAt = latestIntegrateInvAtByUnit.get(g.scopeId);
-      if (!integrateAt || g.createdAt >= integrateAt) {
-        unitsInOrPastUnitGate.add(g.scopeId);
-      }
-    }
-  }
-  for (const inv of invocations) {
-    if (inv.generation !== currentGeneration) continue;
-    if (inv.unitId && !inv.taskId && (inv.role === 'auditor' || inv.role === 'resolver')) {
-      const integrateAt = latestIntegrateInvAtByUnit.get(inv.unitId);
-      if (integrateAt && inv.createdAt >= integrateAt) {
-        unitsInOrPastUnitGate.add(inv.unitId);
-      }
-    }
-  }
-  for (const sp of spans) {
-    if (sp.generation !== currentGeneration || !sp.unitId) continue;
-    if (
-      sp.kind === 'unit-gate-det'
-      || sp.kind === 'unit-gate-audit'
-      || sp.kind === 'unit-audit-shard'
-      || sp.kind === 'unit-publish'
-    ) {
-      unitsInOrPastUnitGate.add(sp.unitId);
-    }
-  }
-  for (const a of activeAgents) {
-    if (a.unitId && !a.taskId && (a.role === 'auditor' || a.role === 'resolver')) {
-      const integrateAt = latestIntegrateInvAtByUnit.get(a.unitId);
-      if (integrateAt && a.startedAt >= integrateAt) {
-        unitsInOrPastUnitGate.add(a.unitId);
-      }
+  const currentGates = gates.filter((g) => g.generation === currentGeneration);
+  const currentInvocations = invocations.filter((i) => i.generation === currentGeneration);
+  const currentSpans = spans.filter((s) => s.generation === currentGeneration);
+  for (const u of units) {
+    const latest = latestIntegrationInvocationAt(u.unitId, currentInvocations);
+    if (unitEnteredGateAfterIntegration(u.unitId, latest, currentGates, currentInvocations, currentSpans)
+      || (latest !== undefined && activeAgents.some((a) => a.unitId === u.unitId && !a.taskId
+        && (a.role === 'auditor' || a.role === 'resolver') && a.startedAt >= latest))) {
+      unitsInOrPastUnitGate.add(u.unitId);
     }
   }
 
@@ -1471,31 +1434,17 @@ function projectLifecycleTaskStatuses(params: {
     for (const prefix of ['spine:', 'integrate:'] as const) {
       const lcId = `${prefix}${u.unitId}`;
       const isSpine = prefix === 'spine:';
-      let resolved: TaskProgressStatus | undefined;
-
-      if (unitDone) {
-        resolved = 'integrated';
-      } else if (liveAgentIds.has(lcId) || liveSpanIds.has(lcId)) {
-        resolved = 'running';
-      } else {
-        const lcSpans = genSpansByLifecycle.get(lcId) ?? [];
-        if (lcSpans.some((s) => s.status === 'ok')) {
-          resolved = 'integrated';
-        } else {
-          const progStatus = progressLifecycle?.[lcId];
-          if (progStatus === 'integrated') {
-            resolved = 'integrated';
-          } else if (!isSpine && allLeavesIntegrated && unitsInOrPastUnitGate.has(u.unitId)) {
-            resolved = 'integrated';
-          } else if (isSpine && anyLeafStarted) {
-            resolved = 'integrated';
-          } else if (progStatus === 'running' && canTrustProgressRunning) {
-            resolved = 'running';
-          } else if (progStatus === 'failed' || lcSpans[lcSpans.length - 1]?.status === 'failed') {
-            resolved = 'failed';
-          }
-        }
-      }
+      const resolved = resolveLifecycleStatus({
+        kind: isSpine ? 'spine' : 'integrate',
+        unitDone,
+        live: liveAgentIds.has(lcId) || liveSpanIds.has(lcId),
+        spans: genSpansByLifecycle.get(lcId) ?? [],
+        progressStatus: progressLifecycle?.[lcId],
+        trustProgressRunning: canTrustProgressRunning,
+        anyLeafStarted,
+        allLeavesIntegrated,
+        enteredUnitGate: unitsInOrPastUnitGate.has(u.unitId),
+      });
 
       if (resolved !== undefined) {
         result[lcId] = resolved;
@@ -1677,7 +1626,10 @@ export function buildPlanPreviewSnapshot(
   planObj: PlanPreviewFile,
   projectName: string,
   nowIso: string = new Date().toISOString(),
+  wideUnitOptions?: PlanWideUnitOptions,
 ): ProgressSnapshot {
+  const wideUnitThresholds = wideUnitOptions?.wideUnitThresholds ?? wideUnitOptions?.wideUnit ?? wideUnitOptions;
+  const wideUnit = wideUnitOptions?.wideUnit ?? planObj.wideUnit;
   const rawUnits = Array.isArray(planObj.units) ? planObj.units : [];
   const rawTasks = (Array.isArray(planObj.tasks) ? planObj.tasks : []).filter(
     (t) => !isSyntheticLifecycleTaskId(t.id),
@@ -1694,6 +1646,7 @@ export function buildPlanPreviewSnapshot(
         dependsOn: Array.isArray(t.dependsOn) ? [...t.dependsOn] : [],
         ...(t.difficulty !== undefined ? { difficulty: t.difficulty } : {}),
         ...(t.estimatedLines !== undefined ? { estimatedLines: t.estimatedLines } : {}),
+        ...(t.ownedPaths !== undefined ? { ownedPaths: t.ownedPaths } : {}),
         status: 'pending' as const,
       };
     })
@@ -1743,6 +1696,9 @@ export function buildPlanPreviewSnapshot(
     unitsProvisional: 0,
     effectiveParallelWidth: planObj.effectiveParallelWidth ?? 0,
     serializationRatio: planObj.serializationRatio ?? 0,
+    ...((wideUnitThresholds ?? planObj.wideUnitThresholds ?? planObj.wideUnit)
+      ? { wideUnitThresholds: wideUnitThresholds ?? planObj.wideUnitThresholds ?? planObj.wideUnit } : {}),
+    ...(wideUnit ? { wideUnit } : {}),
     invocations: 0,
     ...normalizeSnapshotMetering({ invocations: 0 }),
     inputTokens: 0,
@@ -1836,6 +1792,10 @@ async function projectRunStateInternal(
   if (ledger.state === 'unreadable' || ledger.state === 'unsupported') {
     return { ledger, lock, nowMs };
   }
+  const configuredThresholds = options.wideUnitThresholds ?? options.wideUnit ?? (await readConfiguredWideUnitThresholds(resolvedDir));
+  const wideUnitThresholds = configuredThresholds ?? progressJson?.wideUnitThresholds ?? progressJson?.wideUnit
+    ?? (plan as PlanPreviewFile | undefined)?.wideUnitThresholds ?? (plan as PlanPreviewFile | undefined)?.wideUnit;
+  const wideUnit = options.wideUnit ?? progressJson?.wideUnit ?? (plan as PlanPreviewFile | undefined)?.wideUnit;
 
   if (dataset) {
     const { meta } = dataset;
@@ -2004,6 +1964,7 @@ async function projectRunStateInternal(
 
         const difficulty = pt?.difficulty ?? pTask?.difficulty;
         const estimatedLines = pt?.estimatedLines ?? pTask?.estimatedLines;
+        const ownedPaths = pt?.ownedPaths ?? pTask?.ownedPaths ?? taskRowById.get(taskId)?.ownedPaths;
         const lastError = status === 'failed' ? pTask?.lastError : undefined;
 
         return {
@@ -2013,6 +1974,7 @@ async function projectRunStateInternal(
           dependsOn: [...(pt?.dependsOn ?? row?.dependsOn ?? pTask?.dependsOn ?? [])],
           ...(difficulty !== undefined ? { difficulty } : {}),
           ...(estimatedLines !== undefined ? { estimatedLines } : {}),
+          ...(ownedPaths?.length ? { ownedPaths } : {}),
           status,
           ...(wipCompleted ? { wipCompleted: true } : {}),
           ...(lastError !== undefined ? { lastError } : {}),
@@ -2278,6 +2240,8 @@ async function projectRunStateInternal(
         unitsProvisional,
         effectiveParallelWidth: plan?.effectiveParallelWidth ?? progressJson?.effectiveParallelWidth ?? 0,
         serializationRatio: plan?.serializationRatio ?? progressJson?.serializationRatio ?? 0,
+        ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
+        ...(wideUnit ? { wideUnit } : {}),
         invocations: dataset.cost.invocations,
         cacheWriteTokens: dataset.cost.cacheWriteTokens,
         usageCoverage: dataset.cost.usageCoverage,
@@ -2319,7 +2283,7 @@ async function projectRunStateInternal(
     if (rawUnits.length === 0 && rawTasks.length === 0) {
       const previewSource = plan ?? proposal;
       if (previewSource) {
-        const preview = buildPlanPreviewSnapshot(previewSource, progressJson.projectName, nowIso);
+        const preview = buildPlanPreviewSnapshot(previewSource, progressJson.projectName, nowIso, wideUnitThresholds);
         rawUnits = preview.units;
         rawTasks = preview.tasks;
       }
@@ -2340,6 +2304,7 @@ async function projectRunStateInternal(
       const pt = planTaskById.get(t.taskId);
       const difficulty = t.difficulty ?? pt?.difficulty;
       const estimatedLines = t.estimatedLines ?? pt?.estimatedLines;
+      const ownedPaths = t.ownedPaths ?? pt?.ownedPaths;
       const status: TaskProgressStatus =
         t.status === 'running' && !canTrustRunning ? 'pending' : t.status;
       return {
@@ -2349,6 +2314,7 @@ async function projectRunStateInternal(
         dependsOn: Array.isArray(t.dependsOn) && t.dependsOn.length > 0 ? [...t.dependsOn] : [...(pt?.dependsOn ?? [])],
         ...(difficulty !== undefined ? { difficulty } : {}),
         ...(estimatedLines !== undefined ? { estimatedLines } : {}),
+        ...(ownedPaths?.length ? { ownedPaths } : {}),
         status,
         ...(t.wipCompleted !== undefined ? { wipCompleted: t.wipCompleted } : {}),
         ...(t.lastError !== undefined ? { lastError: t.lastError } : {}),
@@ -2452,6 +2418,7 @@ async function projectRunStateInternal(
         unitsProvisional,
         effectiveParallelWidth: plan?.effectiveParallelWidth || progressJson.effectiveParallelWidth,
         serializationRatio: plan?.serializationRatio || progressJson.serializationRatio,
+        ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
         units,
         tasks,
         lifecycleTasks: Object.keys(fallbackLifecycle).length > 0 ? fallbackLifecycle : undefined,
@@ -2464,7 +2431,7 @@ async function projectRunStateInternal(
 
   // Fallback 2: pre-execution plan artifacts
   if (plan) {
-    const preview = buildPlanPreviewSnapshot(plan, fallbackProjectName, nowIso);
+    const preview = buildPlanPreviewSnapshot(plan, fallbackProjectName, nowIso, wideUnitThresholds);
     const liveness = resolveRunLivenessStatus({
       lock,
       runId: preview.runId,
@@ -2486,7 +2453,7 @@ async function projectRunStateInternal(
   }
 
   if (proposal) {
-    const preview = buildPlanPreviewSnapshot(proposal, fallbackProjectName, nowIso);
+    const preview = buildPlanPreviewSnapshot(proposal, fallbackProjectName, nowIso, wideUnitThresholds);
     const liveness = resolveRunLivenessStatus({
       lock,
       runId: preview.runId,

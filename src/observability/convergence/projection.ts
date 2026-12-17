@@ -1,12 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { gateStageSql } from '../gate-attribution.js';
 
 type RawRow = Record<string, unknown>;
 
 /** Observability owns stage attribution; the workspace ledger only supplies database access. */
 export function convergenceGatePredicate(stage: 4 | 5): string {
-  return stage === 4
-    ? `(id LIKE 'stage4:%' OR (scope_kind = 'workspace' AND id NOT LIKE 'stage5:%') OR (scope_kind = 'stage' AND scope_id = 'oracle' AND id NOT LIKE 'stage5:%'))`
-    : `(id LIKE 'stage5:%' OR (scope_kind = 'stage' AND id NOT LIKE 'stage4:%' AND scope_id NOT IN ('stage0', 'stage1', 'stage2', 'stage3', 'oracle')))`;
+  return `(${gateStageSql()}) = ${stage}`;
 }
 
 export function convergenceSpanKinds(stage: 4 | 5): readonly string[] {
