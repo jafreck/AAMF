@@ -136,6 +136,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 - Within a discovery pass, progress means a new low for the number of blockers, or fewer critical findings at the same best blocker count. Three rounds without improvement stop the loop. A failed audit after cold repair must be resolved on that tree before certification. Rewinding to `oracle` reopens provisional and routed debt for review.
 - A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without a behavioral oracle.
 - Verification must leave the deliverable tree unchanged. Commit required lockfile updates as part of the repair. For Rust workspaces with a committed lockfile, `--locked` on Cargo verification commands catches drift early; `offlineVerify` alone does not prevent lockfile updates.
+- Unit build, test and boundary commands expand `{unit}` from the target manifest's package name, falling back to the unit's declared `packageName` and then its ID. `unitBoundaryCheck` runs only on public-boundary or external-contract units and receives `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE` and `AAMF_UNIT_PATH`. Task lint is opt-in when the Language Pack can scope it to a unit; workspace lint remains strict even when unit/task dead-code lint is relaxed.
 
 ### Optional oracle mutation check
 

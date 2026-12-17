@@ -8,16 +8,15 @@ import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../../../spec/index.js';
 import {
-  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, createCommandGate, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
+  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
 import {
-  launchStageAgent, auditorOutputToGateResult, buildUnitWiringDepConstraints, expandUnitCommand, isPathInsidePrefix, overlayScopedDelta, resolveUnitPackageName } from '../../types.js';
+  launchStageAgent, auditorOutputToGateResult, buildUnitWiringDepConstraints, isPathInsidePrefix, overlayScopedDelta } from '../../types.js';
 import {
   buildUnitStructuralGuidance,
   normPath,
-  applyOffline,
   candidateTextReadOptions,
 } from './shared.js';
 
@@ -93,8 +92,8 @@ async function runUnitDeterministicGatesImpl(
 ): Promise<UnitGateResults> {
   const policy = resolvePolicySpec(ctx.spec.policy);
   const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
-  const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit, (p) => candidate.readUnitFile(unit.targetPath, p));
-  const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
+  const verification = verificationService(ctx);
+  const unitPkg = await verification.resolvePackageName(unit, worktreePath, (p) => candidate.readUnitFile(unit.targetPath, p));
   const manifests = await candidate.readManifests(ctx.languagePack);
 
   // Collect unit source files for stub/FFI check
@@ -170,104 +169,16 @@ async function runUnitDeterministicGatesImpl(
     ),
   ];
 
-  const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
-  let unitBuildPassed = false;
-  let unitBoundaryCheckPassed = true;
-  const effectiveBuildCmd = buildTpl ? applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg)) : undefined;
-  if (effectiveBuildCmd) {
-    const unitBuildGate = createCommandGate({
-      name: `unit-build:${unit.id}`,
-      tier: 2,
-      kind: 'build',
-      command: effectiveBuildCmd,
-      cwd: worktreePath,
-      sandbox: ctx.sandbox,
-      env,
-      writableRoots,
-      timeoutMs: ctx.spec.verification.commandTimeoutMs,
-      signal: ctx.signal,
-      targetLanguage: ctx.spec.target.language,
-      customPacks: ctx.spec.languages,
-    });
-    steps.push({
-      name: unitBuildGate.name,
-      tier: 2,
-      gateKind: 'build',
-      run: async (): Promise<GateResult> => {
-        const res = await unitBuildGate.run({ treeOid });
-        unitBuildPassed = res.passed;
-        return res;
-      },
-    });
-  }
-
-  const boundaryCheckTpl = ctx.spec.target.commands.unitBoundaryCheck;
-  if (boundaryCheckTpl && (unit.isPublicBoundary || Boolean(unit.externalContract))) {
-    const boundaryCheckCmd = applyOffline(ctx, expandUnitCommand(boundaryCheckTpl, unitPkg));
-    const boundaryCheckGate = createCommandGate({
-      name: `unit-boundary-check:${unit.id}`,
-      tier: 2,
-      kind: 'build',
-      command: boundaryCheckCmd,
-      cwd: worktreePath,
-      sandbox: ctx.sandbox,
-      env: {
-        ...env,
-        AAMF_UNIT_ID: unit.id,
-        AAMF_UNIT_PACKAGE: unitPkg,
-        AAMF_UNIT_PATH: unit.targetPath,
-      },
-      writableRoots,
-      timeoutMs: ctx.spec.verification.commandTimeoutMs,
-      signal: ctx.signal,
-      targetLanguage: ctx.spec.target.language,
-      customPacks: ctx.spec.languages,
-    });
-    steps.push({
-      name: boundaryCheckGate.name,
-      tier: 2,
-      gateKind: 'contract-witness',
-      run: async (): Promise<GateResult> => {
-        const res = await boundaryCheckGate.run({ treeOid });
-        unitBoundaryCheckPassed = res.passed;
-        return res;
-      },
-    });
-  }
-
-  const testTpl = ctx.spec.target.commands.unitTest ?? ctx.spec.target.commands.test;
-  if (testTpl) {
-    const test = verificationService(ctx).command({
-      scope: { kind: 'unit', unit }, kind: 'test', name: `unit-test:${unit.id}`, tier: 2, treeOid, worktreePath, env, cacheDir,
-      command: testTpl, packageName: unitPkg, waiverScope: unit.id,
-    });
-    if (test) steps.push(test);
-  }
-
-  if (ctx.spec.target.commands.lint) {
-    steps.push(
-      bindGate(
-        createCommandGate({
-          name: `unit-lint:${unit.id}`,
-          tier: 2,
-          kind: 'lint',
-          command: applyOffline(ctx, ctx.spec.target.commands.lint),
-          cwd: worktreePath,
-          sandbox: ctx.sandbox,
-          env,
-          writableRoots,
-          timeoutMs: ctx.spec.verification.commandTimeoutMs,
-          signal: ctx.signal,
-          targetLanguage: ctx.spec.target.language,
-          customPacks: ctx.spec.languages,
-          unitPackageName: unitPkg,
-          relaxDeadCode: !policy.strictDeadCodeLint,
-        }),
-        { treeOid },
-        { gateKind: 'lint' },
-      ),
-    );
-  }
+  const common = { scope: { kind: 'unit', unit }, tier: 2, treeOid, worktreePath, env, cacheDir, packageName: unitPkg } as const;
+  const build = verification.command({ ...common, kind: 'build', name: `unit-build:${unit.id}` });
+  const boundaryCheck = verification.boundaryCheck({ unit, treeOid, worktreePath, env, cacheDir, packageName: unitPkg });
+  const witness = verification.publicBoundaryWitness({ unit, treeOid, build, boundaryCheck });
+  if (witness.build) steps.push(witness.build);
+  if (witness.boundaryCheck) steps.push(witness.boundaryCheck);
+  const test = verification.command({ ...common, kind: 'test', name: `unit-test:${unit.id}` });
+  if (test) steps.push(test);
+  const lint = verification.command({ ...common, kind: 'lint', name: `unit-lint:${unit.id}` });
+  if (lint) steps.push(lint);
 
   const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
   const hasSliceOracle = Boolean(ctx.spec.oracle.sliceCommands?.[unit.id]);
@@ -311,40 +222,7 @@ async function runUnitDeterministicGatesImpl(
     });
   }
 
-  if ((unit.externalContract || unit.isPublicBoundary) && effectiveBuildCmd) {
-    steps.push({
-      name: `contract-witness:${unit.id}`,
-      tier: 2,
-      gateKind: 'contract-witness',
-      run: async (): Promise<GateResult> => {
-        const witnessPassed = unitBuildPassed && unitBoundaryCheckPassed;
-        return {
-          gateName: `contract-witness:${unit.id}`,
-          tier: 2,
-          passed: witnessPassed,
-          treeOid,
-          durationMs: 0,
-          findings: witnessPassed
-            ? []
-            : [{
-                id: `contract-witness:${unit.id}:witness-failed`,
-                severity: 'critical',
-                category: 'contract-witness-failure',
-                message: !unitBuildPassed
-                  ? `Public boundary witness '${unit.id}' failed because unit-build did not pass`
-                  : `Public boundary witness '${unit.id}' failed because unit-boundary-check did not pass`,
-              }],
-          evidence: {
-            gateKind: 'contract-witness',
-            boundaryId: unit.id,
-            witnessCommand: effectiveBuildCmd,
-            reusedGate: `unit-build:${unit.id}`,
-            exitCode: witnessPassed ? 0 : 1,
-          },
-        };
-      },
-    });
-  }
+  if (witness.witness) steps.push(witness.witness);
 
   const runner = new GateRunner({ waivers: policy.waivers });
   const summary = await runner.runAll(treeOid, steps);
