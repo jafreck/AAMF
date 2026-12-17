@@ -73,6 +73,16 @@ export const VALID_LOG_LEVELS: readonly LogLevel[] = Object.freeze([
   'error',
 ]);
 
+export interface InspectResultByView {
+  overview: OverviewInspectResult;
+  'safe-points': SafePointRecord[];
+  units: UnitRow[];
+  tasks: TaskRow[];
+  obligations: ObligationRecord[];
+  cost: CostSummary;
+  failures: FailureSummary;
+}
+
 export interface CliRuntimeHandle {
   readonly run: (opts?: RunOptions) => Promise<RuntimeRunResult>;
   readonly resume: (opts?: ResumeOptions) => Promise<RuntimeRunResult>;
@@ -207,62 +217,41 @@ export function formatAdoptResult(result: AdoptResult): string {
   ].join('\n');
 }
 
-export function formatInspectResult(view: InspectView, result: InspectResult): string {
-  switch (view) {
-    case 'overview': {
-      const ov = result as OverviewInspectResult;
-      return [
-        `Run ID: ${ov.meta?.runId ?? 'unknown'}`,
-        `Status: ${ov.meta?.status ?? 'unknown'} (generation ${ov.meta?.generation ?? 0})`,
-        `Integration tip: ${ov.integrationTip ?? 'none'}`,
-        `Safe points: ${ov.safePointsCount}`,
-        `Units: ${ov.certifiedUnitsCount}/${ov.unitsCount} certified`,
-        `Tasks: ${ov.integratedTasksCount}/${ov.tasksCount} integrated`,
-        `Obligations: ${ov.obligationsOpen} open, ${ov.obligationsUnverified} unverified`,
-        `Estimated cost: $${ov.costUsd.toFixed(4)}`,
-      ].join('\n');
-    }
-    case 'safe-points': {
-      const sps = result as SafePointRecord[];
-      if (sps.length === 0) return 'No safe points recorded.';
-      return sps
-        .map((sp) => `${sp.name} [${sp.kind}] gen=${sp.generation} commit=${sp.commitOid.slice(0, 12)}`)
-        .join('\n');
-    }
-    case 'units': {
-      const units = result as UnitRow[];
-      if (units.length === 0) return 'No compilation units recorded.';
-      return units
-        .map((u) => `${u.unitId} (${u.targetPath}) status=${u.status} cert=${u.certCommit ? u.certCommit.slice(0, 12) : 'none'}`)
-        .join('\n');
-    }
-    case 'tasks': {
-      const tasks = result as TaskRow[];
-      if (tasks.length === 0) return 'No tasks recorded.';
-      return tasks
-        .map((t) => `${t.taskId} [unit=${t.unitId}] status=${t.status} commit=${t.integratedCommit ? t.integratedCommit.slice(0, 12) : 'none'}`)
-        .join('\n');
-    }
-    case 'obligations': {
-      const obligations = result as ObligationRecord[];
-      if (obligations.length === 0) return 'No obligations recorded.';
-      return obligations
-        .map((o) => `${o.id} [${o.kind}] status=${o.status} subject=${o.subject}`)
-        .join('\n');
-    }
-    case 'cost':
-      return formatInspectCost(result as CostSummary);
-    case 'failures': {
-      const failures = result as FailureSummary;
-      return [
-        `Failed tasks: ${failures.failedTasks.length}`,
-        `Failed attempts: ${failures.failedAttempts.length}`,
-        `Failed gates: ${failures.failedGates.length}`,
-        `Failed invocations: ${failures.failedInvocations.length}`,
-        `Unsettled invocations: ${failures.unsettledInvocations.length}`,
-      ].join('\n');
-    }
-  }
+const inspectFormatters: { [V in InspectView]: (result: InspectResultByView[V]) => string } = {
+  overview: (ov) => [
+    `Run ID: ${ov.meta?.runId ?? 'unknown'}`,
+    `Status: ${ov.meta?.status ?? 'unknown'} (generation ${ov.meta?.generation ?? 0})`,
+    `Integration tip: ${ov.integrationTip ?? 'none'}`,
+    `Safe points: ${ov.safePointsCount}`,
+    `Units: ${ov.certifiedUnitsCount}/${ov.unitsCount} certified`,
+    `Tasks: ${ov.integratedTasksCount}/${ov.tasksCount} integrated`,
+    `Obligations: ${ov.obligationsOpen} open, ${ov.obligationsUnverified} unverified`,
+    `Estimated cost: $${ov.costUsd.toFixed(4)}`,
+  ].join('\n'),
+  'safe-points': (sps) => sps.length === 0
+    ? 'No safe points recorded.'
+    : sps.map((sp) => `${sp.name} [${sp.kind}] gen=${sp.generation} commit=${sp.commitOid.slice(0, 12)}`).join('\n'),
+  units: (units) => units.length === 0
+    ? 'No compilation units recorded.'
+    : units.map((u) => `${u.unitId} (${u.targetPath}) status=${u.status} cert=${u.certCommit ? u.certCommit.slice(0, 12) : 'none'}`).join('\n'),
+  tasks: (tasks) => tasks.length === 0
+    ? 'No tasks recorded.'
+    : tasks.map((t) => `${t.taskId} [unit=${t.unitId}] status=${t.status} commit=${t.integratedCommit ? t.integratedCommit.slice(0, 12) : 'none'}`).join('\n'),
+  obligations: (obligations) => obligations.length === 0
+    ? 'No obligations recorded.'
+    : obligations.map((o) => `${o.id} [${o.kind}] status=${o.status} subject=${o.subject}`).join('\n'),
+  cost: formatInspectCost,
+  failures: (failures) => [
+    `Failed tasks: ${failures.failedTasks.length}`,
+    `Failed attempts: ${failures.failedAttempts.length}`,
+    `Failed gates: ${failures.failedGates.length}`,
+    `Failed invocations: ${failures.failedInvocations.length}`,
+    `Unsettled invocations: ${failures.unsettledInvocations.length}`,
+  ].join('\n'),
+};
+
+export function formatInspectResult<V extends InspectView>(view: V, result: InspectResultByView[NoInfer<V>]): string {
+  return inspectFormatters[view](result);
 }
 
 function buildLogger(spec: MigrationSpec, level: LogLevel, silentConsole = false): Logger {

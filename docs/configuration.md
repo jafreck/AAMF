@@ -128,6 +128,8 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
+Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
+
 ### Convergence and certification
 
 - `maxConvergenceRounds` applies independently to Stage 4 oracle convergence and the Stage 5 `verified` and `final` audit loops. Set it to `1` for an initial pass without a repair round. A plain resume preserves committed repairs and pending work but starts a new round budget. Stage 4 starts a fresh stall window; `stage4ParallelWidth: 1` serializes both waves and repair batches.

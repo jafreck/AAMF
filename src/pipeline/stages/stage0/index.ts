@@ -77,8 +77,10 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
 
       // Seed Stage 0 obligations into ObligationLedger + SQLite RunLedger
       let seededCount = 0;
+      const persistedIds = new Set(ctx.ledger.listObligations().map((ob) => ob.id));
       for (const ob of sourceIndex.obligations) {
-        if (!ctx.obligationLedger.get(ob.id)) {
+        const existing = ctx.obligationLedger.get(ob.id);
+        if (!existing && !persistedIds.has(ob.id)) {
           ctx.obligationLedger.seed([
             {
               id: ob.id,
@@ -90,9 +92,9 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
           ]);
           seededCount += 1;
         }
-        const existingRow = ctx.ledger.listObligations().find((r) => r.id === ob.id);
-        if (!existingRow) {
-          ctx.ledger.upsertObligation(generation, ob);
+        if (!persistedIds.has(ob.id)) {
+          ctx.ledger.upsertObligation(generation, existing ?? ob);
+          persistedIds.add(ob.id);
         }
       }
 
