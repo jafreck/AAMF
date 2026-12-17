@@ -408,6 +408,7 @@ const LanguagePolicyRegexSchema = z.string().min(1).refine((value) => {
 export const LanguagePolicyPatternsSchema = z.object({
   stubPatterns: z.array(LanguagePolicyRegexSchema).optional(),
   ffiPatterns: z.array(LanguagePolicyRegexSchema).optional(),
+  sourceConcurrencyPatterns: z.array(LanguagePolicyRegexSchema).optional(),
   prohibitedDepsManifestKey: z.string().min(1).optional(),
 }).strict();
 

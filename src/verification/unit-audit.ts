@@ -18,7 +18,7 @@
 
 import { basename, dirname } from 'node:path';
 import type { AuditorOutput } from '../agents/role-schemas.js';
-import { extractDeclarationSymbol } from '../languages/diff-syntax.js';
+import { declarationSymbolExtractor, type DeclarationSymbolPack } from '../languages/diff-syntax.js';
 import { isModuleEntryFile, isProtectedManifestFilename } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isManifestPath, type ManifestPack } from '../workspace/manifests.js';
@@ -37,7 +37,7 @@ import { FindingIndex } from './finding-index.js';
 import { computeDeterministicSampleValue } from './risk-gate.js';
 import {
   buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit,
-  normalizeRelPath, normalizeUnitTargetPath, pathsOverlapHierarchy,
+  normalizeGitPath, normalizeRelPath, normalizeUnitTargetPath, pathsOverlapHierarchy,
 } from '../workspace/paths.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
@@ -144,53 +144,95 @@ export interface ChangedDiffInfo {
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
 }
 
-const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const HUNK_HEADER_RE = /^@@\s+-\d+(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const GIT_PATH_ESCAPES: Readonly<Record<string, string>> = {
+  a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\',
+};
+
+function patchPath(raw: string, prefix: string): string | undefined {
+  const field = raw.split('\t', 1)[0]!;
+  let path = field;
+  if (field.startsWith('"') && field.endsWith('"')) {
+    const text = field.slice(1, -1);
+    const bytes: Buffer[] = [];
+    let start = 0;
+    for (const match of text.matchAll(/\\([0-3][0-7]{2}|[abtnvfr"\\])/g)) {
+      bytes.push(Buffer.from(text.slice(start, match.index)));
+      const escape = match[1]!;
+      bytes.push(escape.length === 3 ? Buffer.from([Number.parseInt(escape, 8)]) : Buffer.from(GIT_PATH_ESCAPES[escape]!));
+      start = match.index + match[0].length;
+    }
+    bytes.push(Buffer.from(text.slice(start)));
+    path = Buffer.concat(bytes).toString('utf8');
+  }
+  return path.startsWith(prefix) ? normalizeGitPath(path.slice(prefix.length)) : undefined;
+}
 
 /**
  * Deterministically parse a unified git diff patch into changed files,
  * changed symbol identifiers (from hunk headers and added/removed declarations),
  * and changed new-file line ranges `[startLine, endLine]` per file.
  */
-export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
+export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPack): ChangedDiffInfo {
   const changedFiles = new Set<string>();
   const changedSymbols = new Set<string>();
   const rangesMap = new Map<string, Array<readonly [number, number]>>();
-  let currentFile: string | undefined;
+  let oldFile: string | undefined;
+  let newFile: string | undefined;
+  let oldExtractor: DeclarationSymbolPack['extractDeclarationSymbol'];
+  let newExtractor: DeclarationSymbolPack['extractDeclarationSymbol'];
+  let remainingOld = 0;
+  let remainingNew = 0;
+  const recordSymbol = (symbol: string | undefined) => {
+    if (symbol) changedSymbols.add(symbol);
+  };
 
   for (const line of patch.split(/\r?\n/)) {
     if (line.startsWith('diff --git ')) {
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      if (m?.[2]) {
-        currentFile = normalizeRelPath(m[2]);
-        changedFiles.add(currentFile);
-      }
-      continue;
-    }
-    if (line.startsWith('+++ ')) {
-      const raw = line.slice(4).trim();
-      if (raw !== '/dev/null') {
-        currentFile = normalizeRelPath(raw.replace(/^b\//, ''));
-        changedFiles.add(currentFile);
-      }
+      const samePath = /^diff --git a\/(.+) b\/\1$/.exec(line)?.[1];
+      const sameQuotedPath = /^diff --git "a\/(.+)" "b\/\1"$/.exec(line)?.[1];
+      oldFile = newFile = samePath !== undefined ? patchPath(`b/${samePath}`, 'b/')
+        : sameQuotedPath !== undefined ? patchPath(`"b/${sameQuotedPath}"`, 'b/') : undefined;
+      if (newFile) changedFiles.add(newFile);
+      remainingOld = remainingNew = 0;
       continue;
     }
     const hunk = HUNK_HEADER_RE.exec(line);
-    if (hunk && currentFile) {
-      const start = Number.parseInt(hunk[1]!, 10);
-      const count = hunk[2] !== undefined ? Number.parseInt(hunk[2], 10) : 1;
-      const end = count > 0 ? start + count - 1 : start;
-      const list = rangesMap.get(currentFile);
-      if (list) list.push([start, end]);
-      else rangesMap.set(currentFile, [[start, end]]);
-      const ctx = hunk[3]?.trim() ?? '';
-      const sym = ctx ? extractDeclarationSymbol(ctx) : undefined;
-      if (sym) changedSymbols.add(sym);
+    if (hunk) {
+      remainingOld = Number(hunk[1] ?? 1);
+      remainingNew = Number(hunk[3] ?? 1);
+      oldExtractor = oldFile ? declarationSymbolExtractor(oldFile, pack) : undefined;
+      newExtractor = newFile ? declarationSymbolExtractor(newFile, pack) : undefined;
+      const currentFile = newFile ?? oldFile;
+      if (currentFile) {
+        const start = Number(hunk[2]);
+        const end = remainingNew > 0 ? start + remainingNew - 1 : start;
+        const list = rangesMap.get(currentFile);
+        if (list) list.push([start, end]);
+        else rangesMap.set(currentFile, [[start, end]]);
+      }
+      const contextExtractor = oldFile ? oldExtractor : newExtractor;
+      recordSymbol(contextExtractor?.(hunk[4]!.trim()));
       continue;
     }
-    if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) {
-      const sym = extractDeclarationSymbol(line.slice(1));
-      if (sym) changedSymbols.add(sym);
+    if (remainingOld > 0 || remainingNew > 0) {
+      if (line.startsWith('-') && remainingOld > 0) {
+        remainingOld--;
+        recordSymbol(oldExtractor?.(line.slice(1)));
+      } else if (line.startsWith('+') && remainingNew > 0) {
+        remainingNew--;
+        recordSymbol(newExtractor?.(line.slice(1)));
+      } else if (line.startsWith(' ')) {
+        remainingOld--;
+        remainingNew--;
+      }
+      continue;
     }
+    if (line.startsWith('--- ')) oldFile = patchPath(line.slice(4), 'a/');
+    else if (line.startsWith('+++ ')) newFile = patchPath(line.slice(4), 'b/');
+    else continue;
+    const file = newFile ?? oldFile;
+    if (file) changedFiles.add(file);
   }
 
   return { changedFiles, changedSymbols, changedLinesByFile: rangesMap };

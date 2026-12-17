@@ -7,6 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import { isModuleEntryFile } from '../../languages/metadata.js';
+import { createSourceConcurrencyMatcher } from '../../languages/source-symbol-policy.js';
 import {
   FrozenPlanSchema,
   type BoundaryContract,
@@ -34,8 +35,6 @@ import {
 } from './types.js';
 import { buildProvisionalWorkingGraph } from './working-graph.js';
 
-const CONCURRENCY_UNSAFE_RE =
-  /(?:^|[^a-z0-9]|_)(?:mutex|rwlock|spinlock|condvar|atomic|pthread|thread|semaphore|futex|channel|mpsc|async|await|spawn|unsafe|extern|asm|volatile|transmute|raw_ptr|mmap|ioctl|syscall|sigaction|lock_guard)(?:$|[^a-z0-9]|_)/i;
 const WIRE_FORMAT_RE =
   /(?:^|[^a-z0-9]|_)(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|get2byte|put2byte|get4byte|put4byte|checksum|cksum|crc\d*|serializ|deserializ|marshal|unmarshal|wire_?format|pack|unpack|bitstream|huffman|codec|frame_?hdr|page_?hdr|wal_?frame)(?:$|[^a-z0-9]|_)/i;
 
@@ -196,6 +195,9 @@ export function freezeExecutablePlan(
     throw new Error(`Invalid target ownership: ${targetViolations.map((v) => v.message).join('; ')}`);
   }
   const built = buildProvisionalWorkingGraph(proposal, graph, spec, options);
+  const matchesConcurrency = createSourceConcurrencyMatcher(spec.source.languages ?? [spec.source.language], spec.languages);
+  const hasConcurrencySignal = (text: string, path: string | null | undefined): boolean =>
+    matchesConcurrency(text, path, path ? graph.fileByPath.get(path)?.language : undefined);
   const {
     units,
     unitById,
@@ -255,7 +257,7 @@ export function freezeExecutablePlan(
   const crossUnitFanInByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
   const crossUnitFanOutByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
   const crossUnitExportedSymsByTask = new Map<string, Set<number>>(working.map((w) => [w.id, new Set()]));
-  const outgoingCallsByTask = new Map<string, { callerId: number; targetText: string }[]>(
+  const outgoingCallsByTask = new Map<string, number[]>(
     working.map((w) => [w.id, []]),
   );
 
@@ -270,10 +272,12 @@ export function freezeExecutablePlan(
         e.callee_id !== null ? `sym:${e.callee_id}` : `name:${e.callee_name}`,
       );
       const calleeSym = e.callee_id !== null ? graph.symbolById.get(e.callee_id) : undefined;
-      outgoingCallsByTask.get(callerTask.id)!.push({
-        callerId: e.caller_id,
-        targetText: calleeSym ? `${calleeSym.name} ${calleeSym.signature ?? ''}` : e.callee_name,
-      });
+      if (hasConcurrencySignal(
+        calleeSym ? `${calleeSym.name} ${calleeSym.signature ?? ''}` : e.callee_name,
+        calleeSym?.file_path || e.callee_file_path || e.caller_file_path,
+      )) {
+        outgoingCallsByTask.get(callerTask.id)!.push(e.caller_id);
+      }
     }
 
     if (callerUnit && calleeUnit && callerUnit !== calleeUnit && e.callee_id !== null) {
@@ -340,14 +344,9 @@ export function freezeExecutablePlan(
     });
     const execFnIds = new Set(execFns.map((s) => s.id));
     const concFns = execFns.filter((s) =>
-      CONCURRENCY_UNSAFE_RE.test(`${s.name} ${s.signature ?? ''}`),
+      hasConcurrencySignal(`${s.name} ${s.signature ?? ''}`, s.file_path),
     ).length;
-    let concCalls = 0;
-    for (const call of outgoingCallsByTask.get(w.id)!) {
-      if (execFnIds.has(call.callerId) && CONCURRENCY_UNSAFE_RE.test(call.targetText)) {
-        concCalls += 1;
-      }
-    }
+    const concCalls = outgoingCallsByTask.get(w.id)!.filter((callerId) => execFnIds.has(callerId)).length;
     const touchesConcurrencyOrUnsafe =
       concFns >= 2
       || (execFns.length > 0 && concFns >= 1 && concFns / execFns.length >= 0.25)

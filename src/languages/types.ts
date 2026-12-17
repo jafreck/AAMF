@@ -127,6 +127,8 @@ export interface LanguagePolicyPatterns {
   readonly stubPatterns?: readonly string[];
   /** Regex patterns detecting FFI or native library bindings in target code. */
   readonly ffiPatterns?: readonly string[];
+  /** Regex patterns matching source symbol names/signatures for concurrency and unsafe-code scoring. */
+  readonly sourceConcurrencyPatterns?: readonly string[];
   /** Manifest section/element key inspected when scanning for prohibited dependencies. */
   readonly prohibitedDepsManifestKey?: string;
 }
@@ -341,6 +343,8 @@ export interface LanguagePackMetadata {
   readonly buildProfileDirective?: RegExp;
   readonly defaultSourceExcludes?: readonly string[];
   readonly apiSyntax?: LanguageApiSyntax;
+  /** Recognize a declared symbol from one line of changed code or Git hunk context. */
+  readonly extractDeclarationSymbol?: (line: string) => string | undefined;
   readonly riskSyntax?: LanguageRiskSyntax;
   readonly manifestFormats?: readonly LanguageManifestFormat[];
   readonly testOutputs?: readonly LanguageTestOutput[];

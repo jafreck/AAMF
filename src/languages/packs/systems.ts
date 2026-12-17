@@ -2,9 +2,14 @@ import type { LanguagePackMetadata } from '../types.js';
 import { preprocessorDirective, rustApiSyntax } from '../api-syntax.js';
 import { cargoTestOutput } from '../test-reporters.js';
 import { cargoManifest } from '../manifest-formats.js';
+import { cFamilyDeclarationSymbol, rustDeclarationSymbol, sourceSymbolTerms } from '../symbol-patterns.js';
 
+const nativeConcurrency = sourceSymbolTerms('mutex', 'rwlock', 'spinlock', 'condvar', 'atomic', 'pthread',
+  'thread', 'semaphore', 'futex', 'asm', 'volatile', 'mmap', 'ioctl', 'syscall', 'sigaction', 'lock_guard');
 const cFamilySyntax = {
   buildProfileDirective: preprocessorDirective,
+  extractDeclarationSymbol: cFamilyDeclarationSymbol,
+  policyPatterns: { sourceConcurrencyPatterns: [nativeConcurrency] },
   riskSyntax: {
     externalAbi: /__declspec\s*\(\s*dllexport/i,
     ffiContext: /\b(?:c_void|c_char|c_int|HRESULT|GUID|IUnknown)\b/,
@@ -26,6 +31,7 @@ export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
     unitRootBarrels: ['lib.rs', 'main.rs', 'src/lib.rs', 'src/main.rs'],
     moduleEntryNames: ['mod.rs'],
     apiSyntax: rustApiSyntax,
+    extractDeclarationSymbol: rustDeclarationSymbol,
     buildProfileDirective: /^\s*#\[\s*cfg\s*\(.*\)\]/,
     riskSyntax: {
       externalAbi: /#\[repr\s*\([^)]*\b(?:C|packed|align)\b|\bpub\s+extern\b|#\[(?:no_mangle|export_name)\b/i,
@@ -87,6 +93,8 @@ target/
       stripPaths: ['.cargo-lock'],
     },
     policyPatterns: {
+      sourceConcurrencyPatterns: [nativeConcurrency, sourceSymbolTerms('Mutex', 'RwLock', 'Condvar', 'AtomicBool',
+        'AtomicUsize', 'channel', 'mpsc', 'async', 'await', 'spawn', 'unsafe', 'extern', 'transmute', 'raw_ptr')],
       stubPatterns: [
         '\\btodo!\\s*\\(',
         '\\bunimplemented!\\s*\\(',
@@ -235,6 +243,7 @@ zig-cache/
       lockfiles: ['build.zig.zon', 'build.zig'],
     },
     policyPatterns: {
+      sourceConcurrencyPatterns: [nativeConcurrency, sourceSymbolTerms('Mutex', 'Thread', 'async', 'await', 'extern')],
       stubPatterns: [
         '@panic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
       ],

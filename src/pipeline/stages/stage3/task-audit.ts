@@ -329,7 +329,7 @@ export async function evaluateAndRunTaskAudit(params: {
           );
         }
       }
-      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
+      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch, ctx.languagePack) : undefined;
       const retryChangedFiles = new Set<string>(
         retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
       );

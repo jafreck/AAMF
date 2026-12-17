@@ -141,6 +141,27 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     }
   });
 
+  it('uses the language of each patch path and never infers a symbol for an unrecognized file', () => {
+    const patch = [
+      'diff --git a/api.toy b/api.toy', '--- a/api.toy', '+++ b/api.toy',
+      '@@ -1 +1 @@ expose earlier', '-expose removed', '+expose added',
+      'diff --git "a/lib/caf\\303\\251.py" "b/lib/caf\\303\\251.py"',
+      '--- "a/lib/caf\\303\\251.py"', '+++ "b/lib/caf\\303\\251.py"',
+      '@@ -2,0 +3,3 @@ def caller():', '+async def handle():', '+fn wrong_syntax()', '+++ b/not_a_patch_header.toy',
+      'diff --git a/deleted.rs b/deleted.rs', '--- a/deleted.rs', '+++ /dev/null',
+      '@@ -1 +0,0 @@', '-pub fn old_code() {}',
+      'diff --git a/unknown.txt b/unknown.txt', '--- a/unknown.txt', '+++ b/unknown.txt',
+      '@@ -0,0 +1 @@', '+pub fn fabricated() {}',
+    ].join('\n');
+    const result = extractChangedDiffInfo(patch, {
+      sourceExtension: '.toy',
+      extractDeclarationSymbol: (line) => /^expose (\w+)/.exec(line)?.[1],
+    });
+    expect([...result.changedSymbols]).toEqual(['earlier', 'removed', 'added', 'caller', 'handle', 'old_code']);
+    expect([...result.changedFiles]).toEqual(['api.toy', 'lib/café.py', 'deleted.rs', 'unknown.txt']);
+    expect(result.changedLinesByFile.get('lib/café.py')).toEqual([[3, 5]]);
+  });
+
   it('routes out-of-unit audit findings away from the unit resolver and drops unlinked nitpicks on causal re-audit', () => {
     const allUnits = [
       { id: 'core', targetPath: 'crates/core' },
