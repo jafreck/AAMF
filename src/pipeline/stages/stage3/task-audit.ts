@@ -22,6 +22,7 @@ import { buildUnitStructuralGuidance } from './shared.js';
 import {
   StepBDrainStopError,
   isUnmergedLeafSelfReference,
+  taskRetryCheckpoint,
   type RunTaskOnBranchInput,
   type TaskAttemptState,
   type TaskSourceContext,
@@ -494,6 +495,7 @@ export async function evaluateAndRunTaskAudit(params: {
       ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
       ownedPaths: task.ownedPaths,
       findings: pack.findings,
+      taskRetryCheckpoint: taskRetryCheckpoint(state, attempt),
       ...(state.frozenTaskAuditQueue ? { frozenTaskAuditQueue: state.frozenTaskAuditQueue } : {}),
     },
   });

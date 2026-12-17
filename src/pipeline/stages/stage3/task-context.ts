@@ -1,5 +1,6 @@
 import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { z } from 'zod';
 import type { PipelineContext } from '../../runtime/context.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
@@ -104,6 +105,20 @@ export interface TaskAttemptState {
   readonly priorAttemptFiles: string[];
 }
 
+const TaskRetryCheckpointSchema = z.object({
+  attempt: z.number().int().positive(),
+  effectiveMaxAttempts: z.number().int().positive(),
+  nonSemanticRetriesUsed: z.number().int().nonnegative(),
+  lastFailureWasLocalized: z.boolean(),
+  taskAuditFailures: z.number().int().nonnegative(),
+  totalTaskAudits: z.number().int().nonnegative(),
+});
+
+export function taskRetryCheckpoint(state: TaskAttemptState, attempt: number): z.infer<typeof TaskRetryCheckpointSchema> {
+  const { effectiveMaxAttempts, nonSemanticRetriesUsed, lastFailureWasLocalized, taskAuditFailures, totalTaskAudits } = state;
+  return { attempt, effectiveMaxAttempts, nonSemanticRetriesUsed, lastFailureWasLocalized, taskAuditFailures, totalTaskAudits };
+}
+
 export interface TaskSourceContext {
   readonly sourceFiles: readonly SourceSnippet[];
   readonly sourceCoverage: NonNullable<TaskContextPacket['sourceCoverage']>;
@@ -168,13 +183,13 @@ export async function hydratePersistedFailedAttempt(
   input: RunTaskOnBranchInput,
   generation: number,
   state: TaskAttemptState,
-): Promise<void> {
+): Promise<number> {
   const { ctx, task, worktreePath, allowedWritePaths } = input;
   const latestAttempt = input.initialMaterialized
     ? undefined
     : ctx.ledger.getLatestAttempt(task.id, generation);
   if (!latestAttempt || latestAttempt.status !== 'failed' || !latestAttempt.authoredTree) {
-    return;
+    return 1;
   }
 
   try {
@@ -186,11 +201,13 @@ export async function hydratePersistedFailedAttempt(
       await writeFile(absPath, await ctx.gitRepo.readBlob(entry.oid), 'utf-8');
       state.priorAttemptFiles.push(relPath);
     }
-    if (state.priorAttemptFiles.length === 0) return;
+    if (state.priorAttemptFiles.length === 0) return 1;
 
     const hydratedTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
     state.lastValidAttemptTreeOid = hydratedTreeOid;
     const diag = latestAttempt.diagnostic;
+    const savedRetry = diag?.['taskRetryCheckpoint'];
+    const retry = savedRetry !== undefined ? TaskRetryCheckpointSchema.parse(savedRetry) : undefined;
     const reason =
       typeof diag?.['reason'] === 'string' && diag['reason'].length > 0
         ? diag['reason']
@@ -214,15 +231,13 @@ export async function hydratePersistedFailedAttempt(
     if (rawFrozen.length > 0) {
       state.frozenTaskAuditQueue = rawFrozen;
       state.lastAuditedTreeOid = hydratedTreeOid;
-      state.taskAuditFailures = 1;
     } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
       const blocking = rawFindings.filter(isBlockingFinding);
       state.frozenTaskAuditQueue = blocking.length > 0 ? blocking : rawFindings;
       state.lastAuditedTreeOid = hydratedTreeOid;
-      state.taskAuditFailures = 1;
     }
     state.diagnosticPack = {
-      attempt: 1,
+      attempt: retry?.attempt ?? 1,
       reason,
       ...(commandOutput !== undefined ? { commandOutput } : {}),
       ...(rawFindings.length > 0 ? { findings: rawFindings } : {}),
@@ -231,6 +246,15 @@ export async function hydratePersistedFailedAttempt(
       `Resuming task "${task.id}" from persisted failed attempt tree (${latestAttempt.authoredTree.slice(0, 12)})`
       + (state.frozenTaskAuditQueue ? ` with ${state.frozenTaskAuditQueue.length} frozen task-audit finding(s)` : ''),
     );
+    state.taskAuditFailures = Math.max(retry?.taskAuditFailures ?? 0, state.frozenTaskAuditQueue ? 1 : 0);
+    state.totalTaskAudits = Math.max(retry?.totalTaskAudits ?? 0, state.taskAuditFailures);
+    if (retry && retry.attempt < retry.effectiveMaxAttempts) {
+      state.effectiveMaxAttempts = retry.effectiveMaxAttempts;
+      state.nonSemanticRetriesUsed = retry.nonSemanticRetriesUsed;
+      state.lastFailureWasLocalized = retry.lastFailureWasLocalized;
+      return retry.attempt + 1;
+    }
+    return 1;
   } catch (hydrationErr) {
     state.priorAttemptFiles.length = 0;
     state.lastValidAttemptTreeOid = undefined;
@@ -244,6 +268,7 @@ export async function hydratePersistedFailedAttempt(
       () => ctx.gitRepo.materializeTreeToDir(state.checkpointTreeOid, worktreePath),
       { worktreePath, originalError: hydrationErr, logger: ctx.logger },
     );
+    return 1;
   }
 }
 

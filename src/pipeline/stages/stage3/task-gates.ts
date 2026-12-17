@@ -28,7 +28,7 @@ import { CandidateWorkspace, type TreeDiffEntry, type TreeEntry } from '../../..
 import { authoredDeltaFromDiffs, overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortObservability, requireWorkspaceRestore } from '../../../util/error-policy.js';
 import { candidateTextReadOptions, withCandidateVerificationTree } from './shared.js';
-import type { RunTaskOnBranchInput, TaskAttemptState, TaskSourceContext } from './task-context.js';
+import { taskRetryCheckpoint, type RunTaskOnBranchInput, type TaskAttemptState, type TaskSourceContext } from './task-context.js';
 import {
   diagnosticPaths,
   probeFailedTaskTest,
@@ -418,6 +418,7 @@ export async function runTaskDeterministicGates(params: {
       ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
       ownedPaths: task.ownedPaths,
       findings: pack.findings,
+      taskRetryCheckpoint: taskRetryCheckpoint(state, attempt),
       ...(state.frozenTaskAuditQueue ? { frozenTaskAuditQueue: state.frozenTaskAuditQueue } : {}),
     },
   });

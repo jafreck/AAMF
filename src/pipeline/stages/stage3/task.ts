@@ -103,10 +103,10 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
   );
 
   const state = createInitialTaskAttemptState(input);
-  await hydratePersistedFailedAttempt(input, generation, state);
+  const startAttempt = await hydratePersistedFailedAttempt(input, generation, state);
   const sourceCtx = prepareTaskSourceContext(input);
 
-  for (let attempt = 1; attempt <= state.effectiveMaxAttempts; attempt++) {
+  for (let attempt = startAttempt; attempt <= state.effectiveMaxAttempts; attempt++) {
     if (ctx.signal?.aborted) throw new Error(`Task "${task.id}" aborted`);
     if (
       policyEngine.unit.decideStepBDrain({

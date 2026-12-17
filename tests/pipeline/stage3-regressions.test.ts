@@ -14,6 +14,59 @@ afterAll(async () => {
 });
 
 describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
+  it('resumes the pending task attempt with its frozen audit findings after a crash', async () => {
+    const root = await makeTempDir('task-audit-resume');
+    const sourceDir = join(root, 'source');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(int x) { return x; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'task-audit-resume',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: join(root, 'target'), language: 'rust', commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
+      verification: { auditMode: 'every-task', maxAuditRounds: 1, maxTaskRetries: 3 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+    });
+    const file = 'crates/core/src/core.rs';
+    const coverage = { checkedFiles: [file], checkedSymbols: ['core_fn'] };
+    const attempts: number[] = [];
+    let crash = true;
+    let sawFrozenQueue = false;
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'task-audit-resume',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') return { json: {
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+        } };
+        if (req.role === 'implementer') {
+          attempts.push(req.attempt);
+          if (crash && req.attempt === 2) {
+            crash = false;
+            throw new Error('crash after task audit failure');
+          }
+          await writeTargetFile(req.cwd, file, 'pub fn core_fn(x: i32) -> i32 { x }\n');
+          return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: [file], testFiles: [], dischargedPlaceholders: [] } };
+        }
+        if (req.role === 'auditor' && req.taskId) {
+          sawFrozenQueue ||= req.prompt.includes('Prior Task Audit Findings (Frozen Queue F_0)');
+          return { json: {
+            status: 'completed', summary: 'contested', passed: false, coverage,
+            findings: [{ id: 'frozen', severity: 'major', category: 'parity', message: 'contested', filePath: file, repairPaths: [file] }],
+          } };
+        }
+        return { json: { status: 'completed', summary: 'clean', passed: true, coverage, findings: [] } };
+      }),
+    });
+
+    await expect(runtime().run({ until: 'unit:core' })).rejects.toThrow(/crash after task audit failure/);
+    await expect(runtime().resume({ until: 'unit:core' })).resolves.toMatchObject({ status: 'stopped' });
+    expect(attempts).toEqual([1, 2, 2]);
+    expect(sawFrozenQueue).toBe(true);
+  });
+
   it('Issue 1: re-audit launch error preserves frozenQueue as unresolved (never falsely certifies)', async () => {
     const root = await makeTempDir('issue1-reaudit-err');
     const sourceDir = join(root, 'source');
