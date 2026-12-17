@@ -95,6 +95,18 @@ describe('CandidateWorkspace', () => {
     await expect(candidate.read('../escape')).rejects.toThrow('Invalid candidate path');
   });
 
+  it('reads literal Git filenames without falling back to another blob', async () => {
+    const { candidate, set } = await setup();
+    await set(' api.rs', 'leading space');
+    await set('api.rs', 'plain');
+    await set('unit/api.rs ', 'trailing space');
+    await candidate.snapshot();
+    expect(await candidate.read(' api.rs')).toBe('leading space');
+    expect(await candidate.read('api.rs')).toBe('plain');
+    expect(await candidate.readUnitFile('unit', 'api.rs ')).toBe('trailing space');
+    expect(await candidate.readUnitFile('unit', 'api.rs')).toBeUndefined();
+  });
+
   it('restores a pure candidate when wiring fails without hiding the wiring error', async () => {
     const { path, candidate, set } = await setup();
     await set('src/lib.rs', 'authored');

@@ -19,6 +19,13 @@ export function normalizeRelPath(p: string): string {
   return posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
 }
 
+export function normalizeGitPath(path: string): string | undefined {
+  if (!path || path.includes('\0') || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.split('/').includes('..')) {
+    return undefined;
+  }
+  return posix.normalize(path).replace(/\/+$/, '') || '.';
+}
+
 export function isPathInsidePrefix(filePath: string, prefixPath: string): boolean {
   const file = normalizeRelPath(filePath);
   const owned = normalizeRelPath(prefixPath);

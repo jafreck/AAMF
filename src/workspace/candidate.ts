@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import type { ExcludeMatcher, TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
 import { isManifestPath, snapshotWithManifestAwareLockfiles } from './manifests.js';
-import { isPathInsidePrefix, normalizeRepoRelativePath } from './paths.js';
+import { isPathInsidePrefix, normalizeGitPath } from './paths.js';
 import type { SnapshotLockfileOptions } from './lockfiles.js';
 
 export type CandidateGit = Pick<WorkspaceGitRepo,
@@ -159,8 +159,8 @@ export class CandidateWorkspace {
   async read(path: string, view?: CandidateView, options?: { readonly optional?: false; readonly skipBinary?: false; readonly followSymlinks?: boolean }): Promise<string>;
   async read(path: string, view: CandidateView, options: CandidateReadOptions): Promise<string | undefined>;
   async read(path: string, view: CandidateView = 'pure', options: CandidateReadOptions = {}): Promise<string | undefined> {
-    const normalized = normalizeRepoRelativePath(path);
-    if (!normalized) throw new Error(`Invalid candidate path: ${path}`);
+    const normalized = normalizeGitPath(path);
+    if (!normalized || normalized === '.') throw new Error(`Invalid candidate path: ${path}`);
     const treeOid = view === 'pure' ? this.pureTreeOid : this.wiredTreeOid;
     const entries = await this.entryIndex(treeOid);
     const direct = entries.get(normalized);
@@ -231,8 +231,8 @@ export class CandidateWorkspace {
   }
 
   async readUnitFile(unitTargetPath: string, path: string, view: CandidateView = 'pure'): Promise<string | undefined> {
-    const normalized = normalizeRepoRelativePath(path);
-    if (!normalized) throw new Error(`Invalid candidate unit file path: ${path}`);
+    const normalized = normalizeGitPath(path);
+    if (!normalized || normalized === '.') throw new Error(`Invalid candidate unit file path: ${path}`);
     return this.read(posix.join(unitTargetPath, normalized), view, { optional: true, followSymlinks: true });
   }
 }
