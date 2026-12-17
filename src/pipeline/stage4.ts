@@ -13,68 +13,27 @@
  * @module pipeline/stage4
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  defineFlow,
-  loop,
-  step,
-  type FlowExecutionContext,
-} from '@cadre-dev/framework/flow';
+  defineFlow, loop, step, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
 import {
-  Stage4FlowStateSchema,
-  type CompilationUnitSpec,
-  type GateFinding,
-  type GateResult,
-  type Stage4FlowState,
-  type Stage4OwnershipBlockedFinding,
-  type Stage4PendingSerialHandoff,
-  type UnitCertificate,
-} from '../spec/contracts.js';
+  Stage4FlowStateSchema, type CompilationUnitSpec, type GateFinding, type GateResult, type Stage4FlowState, type Stage4OwnershipBlockedFinding, type Stage4PendingSerialHandoff, type UnitCertificate, } from '../spec/contracts.js';
 import { resolveSourceAssetRole } from '../spec/schema.js';
 import { ensureDir } from '../util/fs.js';
 import {
-  buildDiagnosticPack,
-  computeFindingId,
-  normalizeDiagnosticMessage,
-} from '../verification/index.js';
+  buildDiagnosticPack, computeFindingId, normalizeDiagnosticMessage, } from '../verification/index.js';
 import {
-  ConvergenceRounds,
-  readIntegrationTip,
-  evaluateFailureSignatureProgress,
-  flushStageCheckpointMetadata,
-  isOracleGateRow,
-  prepareStageCheckpointForResume,
-  resolveConvergenceCacheKey,
-  runFullVerification,
-  type FullVerifyOutcome,
-} from './convergence-helpers.js';
+  ConvergenceRounds, readIntegrationTip, evaluateFailureSignatureProgress, flushStageCheckpointMetadata, isOracleGateRow, prepareStageCheckpointForResume, resolveConvergenceCacheKey, runFullVerification, type FullVerifyOutcome, } from './convergence-helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from './convergence-policy.js';
 import {
-  buildSourceContextSection,
-  resumeRemediationBatch,
-  startRemediationBatch,
-} from './remediation-batch.js';
+  buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from './remediation-batch.js';
 import {
-  areDeterministicGatesPassing,
-  buildStage4FailureManifestJson,
-  extractStage4FailureItems,
-  formatFullStage4Diagnostics,
-  formatStage4FailureSummaryMarkdown,
-  mergeOwnershipBlockedFindings,
-  partitionStage4FailureClusters,
-  runStage4ParallelWave,
-} from './stage4-waves.js';
+  areDeterministicGatesPassing, buildStage4FailureManifestJson, extractStage4FailureItems, formatFullStage4Diagnostics, formatStage4FailureSummaryMarkdown, mergeOwnershipBlockedFindings, partitionStage4FailureClusters, runStage4ParallelWave, } from './stage4-waves.js';
 import {
-  launchStageAgent,
-  authoredDeltaFromDiffs,
-  buildStage4WorkspaceUnitPrefix,
-  materializeDeclaredAssets,
-  runWithSpan,
-  type PipelineContext,
-  type Stage4Output,
-} from './types.js';
+  launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, materializeDeclaredAssets, type Stage4Output } from './types.js';
 
 export const STAGE4_FLOW_ID = 'aamf-migration/stage4';
 export const STAGE4_STATE_METADATA_KEY = 'stage4State';

@@ -6,13 +6,14 @@
  * @module pipeline/stage0
  */
 
+import type { PipelineContext } from './context.js';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SourceIndexService } from '../analysis/index.js';
 import { ensureDir, fileExists, writeJson } from '../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../verification/index.js';
 import { SandboxService } from '../workspace/sandbox.js';
-import { runWithSpan, type PipelineContext, type Stage0Output } from './types.js';
+import { runWithSpan, type Stage0Output } from './types.js';
 
 function registerLoopbackMcpPort(sandbox: PipelineContext['sandbox'], mcpUrl: string | undefined): void {
   if (!mcpUrl || !(sandbox instanceof SandboxService)) return;

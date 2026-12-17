@@ -16,7 +16,8 @@ import { stripVTControlCharacters } from 'node:util';
 import { fileExists } from '../util/fs.js';
 import { isOracleGateName } from '../verification/oracle.js';
 import { inspectRunLock } from '../workspace/run-lock.js';
-import { convergenceGatePredicate, convergenceSpanKinds, openLedgerDatabase, UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
+import { openLedgerDatabase, UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
+import { ConvergenceProjection } from './convergence-projection.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
@@ -1585,37 +1586,10 @@ export async function loadConvergenceProgress(
     if (!metaRow) return minimalOrUndefined();
     generation = asNumber(metaRow['generation']);
 
-    const gateWhere = convergenceGatePredicate(stage);
-
-    const gateRows = db
-      .prepare(
-        `SELECT scope_id, gate_name, tree_oid, passed, findings_json, duration_ms, session_id, created_at
-         FROM gate_results
-         WHERE generation = ? AND ${gateWhere}
-         ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all(generation) as RawRow[];
-
-    const invRows = db
-      .prepare(
-        `SELECT id, task_id, pending, model, error, duration_ms, created_at, started_at,
-                role, attempt, status, session_id, cost_usd
-         FROM invocations
-         WHERE generation = ? AND stage = ?
-         ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all(generation, stage) as RawRow[];
-
-    const spanKinds = convergenceSpanKinds(stage).map((kind) => `'${kind}'`).join(', ');
-    const spanRows = db
-      .prepare(
-        `SELECT span_id, parent_span_id, kind, label, invocation_id, task_id, session_id,
-                status, started_at, ended_at, duration_ms, meta_json
-         FROM activity_spans
-         WHERE generation = ? AND stage = ? AND kind IN (${spanKinds})
-         ORDER BY started_at ASC, rowid ASC`,
-      )
-      .all(generation, stage) as RawRow[];
+    const projection = new ConvergenceProjection(db, stage).read(generation);
+    const gateRows = projection.gates;
+    const invRows = projection.invocations;
+    const spanRows = projection.spans;
 
     gateEntries = gateRows.map((row) => {
       const { findingCount, findings } = parseGateFindings(row['findings_json']);

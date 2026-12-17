@@ -17,46 +17,25 @@
  * @module pipeline/remediation-batch
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join, posix, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { defineFlow, map, step } from '@cadre-dev/framework/flow';
 import type {
-  CompilationUnitSpec,
-  FrozenPlan,
-  GateFinding,
-  GateResult,
-  RemediationBatch,
-  RemediationFindingAttempt,
-  RemediationFindingAttemptOutcome,
-  RemediationPackage,
-  Stage5ResolverFeedback,
-} from '../spec/contracts.js';
+  CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback, } from '../spec/contracts.js';
 import { ensureDir } from '../util/fs.js';
 import { buildDiagnosticPack } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../workspace/paths.js';
 import {
-  recordStageGates,
-  resolveConvergenceCacheKey,
-  runCadreFlowUnwrapped,
-  runVerificationInLease,
-} from './convergence-helpers.js';
+  recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped, runVerificationInLease, } from './convergence-helpers.js';
 import {
-  isEditableManifestPath,
-  runWarmDeterministicGates,
-  snapshotWithManifestAwareLockfiles,
-  type SnapshotLockfileOptions,
-} from './convergence-policy.js';
+  isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions, } from './convergence-policy.js';
 import { formatFullStage4Diagnostics } from '../verification/workspace-diagnostics.js';
 import {
-  launchStageAgent,
-  authoredDeltaFromDiffs,
-  buildStage4WorkspaceUnitPrefix,
-  runWithSpan,
-  type PipelineContext,
-} from './types.js';
+  launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix } from './types.js';
 
 export const MAX_WORK_PACKAGES_PER_BATCH = 5;
 export const MAX_WP_GATE_RETRIES = 2;
@@ -1527,6 +1506,7 @@ async function executeRemediationBatch(
       treeOid,
       `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`,
       changedManifestPaths,
+      `stage${stage}`,
     );
   };
 

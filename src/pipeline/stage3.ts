@@ -19,24 +19,13 @@
  * @module pipeline/stage3
  */
 
-import {
-  PriorityWorkerPool,
-  computeEffectiveParallelWidth,
-  computeStage3SchedulePriorities,
-  normalizeSourcePath,
-  runUnitDagStage3,
-  type UnitExecutionMode,
-} from '../analysis/index.js';
+import { runWithSpan, type PipelineContext } from './context.js';
+import { PriorityWorkerPool, computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, runUnitDagStage3, type UnitExecutionMode, } from '../analysis/index.js';
 import { type FrozenPlan, type UnitCertificate } from '../spec/index.js';
 import { SandboxService } from '../workspace/index.js';
 import { ApiEvolutionCoordinator } from './api-evolution.js';
 import {
-  parseStopBoundary,
-  registerUnitPrefixesForPlan,
-  runWithSpan,
-  type PipelineContext,
-  type Stage3Output,
-} from './types.js';
+  parseStopBoundary, registerUnitPrefixesForPlan, type Stage3Output } from './types.js';
 import { type LoadedUnitWip, executeUnitBranch } from './stage3-unit.js';
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {

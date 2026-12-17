@@ -311,7 +311,7 @@ export function buildWorkspaceDeterministicGateSteps(
           customPacks: ctx.spec.languages,
         }),
         { treeOid },
-        { gateKind: 'test', waiverScope: options?.waiverScope ?? 'stage4' },
+        { gateKind: 'test', waiverScope: options?.waiverScope },
       ),
     );
   }
@@ -320,4 +320,9 @@ export function buildWorkspaceDeterministicGateSteps(
 }
 
 
-export const buildStage4DeterministicGateSteps = buildWorkspaceDeterministicGateSteps;
+export function buildStage4DeterministicGateSteps(
+  ctx: VerificationContext, lease: WorktreeLease, treeOid: string, scopeLabel: string,
+  gateEnv?: Readonly<Record<string, string | undefined>>,
+): BoundGateStep[] {
+  return buildWorkspaceDeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv, { waiverScope: 'stage4' });
+}

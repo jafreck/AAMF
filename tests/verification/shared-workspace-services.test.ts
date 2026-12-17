@@ -8,7 +8,7 @@ import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
 import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace-gates.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
-import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/workspace/run-ledger.js';
+import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence-projection.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/unit-branch.js';
 import { stageInput } from '../../src/pipeline/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
@@ -38,6 +38,7 @@ describe('shared workspace services', () => {
       ['adopt-build', 1, undefined], ['adopt-lint', 2, undefined], ['adopt-test', 2, 'adopt'],
     ]);
     expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'final', undefined, { waiverScope: 'stage5' })[2]?.waiverScope).toBe('stage5');
+    expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'neutral')[2]?.waiverScope).toBeUndefined();
     expect(convergenceGatePredicate(4)).toContain("id LIKE 'stage4:%'");
     expect(convergenceGatePredicate(5)).toContain("id LIKE 'stage5:%'");
     expect(convergenceSpanKinds(4)).toContain('stage4-wave');

@@ -12,12 +12,10 @@
  * @module pipeline/stage2
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { join } from 'node:path';
 import {
-  buildFreezePlanOptions,
-  freezeExecutablePlan,
-  type ProposedUnit,
-} from '../analysis/index.js';
+  buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../analysis/index.js';
 import { applyOfflineVerifyFlag } from '../languages/registry.js';
 import type { ScaffoldResult } from '../languages/types.js';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
@@ -25,13 +23,7 @@ import { ensureDir, writeJson } from '../util/fs.js';
 import { bindGate, createCommandGate, GateRunner } from '../verification/index.js';
 import { computeCacheSeedKey, hashLockfiles } from '../workspace/index.js';
 import {
-  authoredDeltaFromDiffs,
-  materializeDeclaredAssets,
-  registerUnitPrefixesForPlan,
-  runWithSpan,
-  type PipelineContext,
-  type Stage2Output,
-} from './types.js';
+  authoredDeltaFromDiffs, materializeDeclaredAssets, registerUnitPrefixesForPlan, type Stage2Output } from './types.js';
 
 function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnitSpec[] {
   return units.map((u) => ({

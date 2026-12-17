@@ -1,3 +1,4 @@
+import type { PipelineContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, join, posix } from 'node:path';
@@ -5,14 +6,9 @@ import { extractTargetApiSignatures } from '../analysis/index.js';
 import { applyOfflineVerifyFlag } from '../languages/index.js';
 import { type CompilationUnitSpec, type GateResult } from '../spec/index.js';
 import {
-  type DiagnosticPack,
-  type AuthoredFileContent,
-  type ManifestFileContent,
-} from '../verification/index.js';
+  type DiagnosticPack, type AuthoredFileContent, type ManifestFileContent, } from '../verification/index.js';
 import {
-  isPathInsidePrefix,
-  type PipelineContext,
-} from './types.js';
+  isPathInsidePrefix } from './types.js';
 
 export function buildUnitStructuralGuidance(
   unit: Pick<CompilationUnitSpec, 'id' | 'dependsOn' | 'isPublicBoundary'>,

@@ -1,59 +1,19 @@
+import { runWithSpan, type PipelineContext } from './context.js';
 import { UnitRepairEngine } from './unit-repair.js';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
-  type PriorityWorkerPool,
-  type PriorityWorkerLease,
-  type Stage3SchedulePriorities,
-  type WorkPriorityKey,
-} from '../analysis/index.js';
+  type PriorityWorkerPool, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../analysis/index.js';
 import { type ApiChangeRequest } from '../agents/index.js';
 import {
-  resolvePolicySpec,
-  type CompilationUnitSpec,
-  type EvidenceClass,
-  type FrozenPlan,
-  type GateFinding,
-  type GateResult,
-  type UnitAuditWip,
-} from '../spec/index.js';
+  resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../spec/index.js';
 import {
-  GateRunner,
-  bindGate,
-  buildDiagnosticPack,
-  buildUnitAuditShards,
-  partitionUnitAuditRepairs,
-  reconcileAuditVerdicts,
-  type UnitAuditShard,
-  createCommandGate,
-  determineUnitCertificationStatus,
-  externalDepsGuardGate,
-  extractChangedDiffInfo,
-  filterCausalReauditFindings,
-  getStructuralBlockingAuditFindings,
-  isBlockingFinding,
-  partitionSinglePassUnitAuditFiles,
-  prohibitedDepsGate,
-  routeAuditFindings,
-  stubAndFfiPolicyGate,
-  type AuditFileInfo,
-  type BoundGateStep,
-  type ChangedDiffInfo,
-} from '../verification/index.js';
+  GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, createCommandGate, determineUnitCertificationStatus, externalDepsGuardGate, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, prohibitedDepsGate, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../verification/index.js';
 import { type WorktreeLease } from '../workspace/index.js';
 import { verificationService } from '../verification/workspace-gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from './api-evolution.js';
 import {
-  launchStageAgent,
-  auditorOutputToGateResult,
-  buildUnitWiringDepConstraints,
-  expandUnitCommand,
-  isPathInsidePrefix,
-  overlayScopedDelta,
-  resolveUnitPackageName,
-  runWithSpan,
-  type PipelineContext,
-} from './types.js';
+  launchStageAgent, auditorOutputToGateResult, buildUnitWiringDepConstraints, expandUnitCommand, isPathInsidePrefix, overlayScopedDelta, resolveUnitPackageName } from './types.js';
 import {
   buildUnitStructuralGuidance,
   normPath,

@@ -29,79 +29,26 @@
  * @module pipeline/stage5
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
-  FlowExecutionError,
-  FlowRunner,
-  catchError,
-  defineFlow,
-  loop,
-  step,
-  type FlowExecutionContext,
-} from '@cadre-dev/framework/flow';
+  FlowExecutionError, FlowRunner, catchError, defineFlow, loop, step, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
 import { ReportGenerator } from '../observability/report.js';
 import {
-  Stage5FlowStateSchema,
-  type GateFinding,
-  type GateResult,
-  type RemediationBatch,
-  type RemediationFindingAttempt,
-  type Stage5AuditShardSnapshot,
-  type Stage5FlowState,
-  type Stage5InvalidFinding,
-  type Stage5ResolverFeedback,
-  type UnitCertificate,
-} from '../spec/contracts.js';
+  Stage5FlowStateSchema, type GateFinding, type GateResult, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../spec/contracts.js';
 import {
-  buildDiagnosticPack,
-  findMatchingObligationWaiver,
-  isBlockingFinding,
-  openAuditDebtUnits,
-} from '../verification/index.js';
+  buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, openAuditDebtUnits, } from '../verification/index.js';
 import {
-  ConvergenceRounds,
-  readIntegrationTip,
-  hasBehavioralOracleOnTree,
-  flushStageCheckpointMetadata,
-  hasColdCertificationOnTree,
-  verificationProfileId,
-  prepareStageCheckpointForResume,
-  recordStageGates,
-  resolveConvergenceCacheKey,
-  rollbackIntegrationToTree,
-  runCadreFlowUnwrapped,
-  runFullVerification,
-  type FullVerifyOutcome,
-} from './convergence-helpers.js';
+  ConvergenceRounds, readIntegrationTip, hasBehavioralOracleOnTree, flushStageCheckpointMetadata, hasColdCertificationOnTree, verificationProfileId, prepareStageCheckpointForResume, recordStageGates, resolveConvergenceCacheKey, rollbackIntegrationToTree, runCadreFlowUnwrapped, runFullVerification, type FullVerifyOutcome, } from './convergence-helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from './convergence-policy.js';
 import {
-  buildSourceContextSection,
-  resumeRemediationBatch,
-  startRemediationBatch,
-} from './remediation-batch.js';
+  buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from './remediation-batch.js';
 import { formatFullStage4Diagnostics } from '../verification/workspace-diagnostics.js';
 import {
-  collectStage4DiffHotspotFiles,
-  collectStage5UnitAuditFiles,
-  createStage5CrossUnitAuditState,
-  didChangesInvalidateShard,
-  hydrateStage5AuditState,
-  runShardedCrossUnitAudit,
-  runStage5DiffConfirmation,
-  serializeStage5AuditState,
-  synthesizeStage5PassingAuditGateResult,
-  type Stage5CrossUnitAuditState,
-} from './stage5-audit.js';
+  collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './stage5-audit.js';
 import {
-  launchStageAgent,
-  authoredDeltaFromDiffs,
-  buildStage4WorkspaceUnitPrefix,
-  parseStopBoundary,
-  runWithSpan,
-  type PipelineContext,
-  type Stage5Output,
-} from './types.js';
+  launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, parseStopBoundary, type Stage5Output } from './types.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';

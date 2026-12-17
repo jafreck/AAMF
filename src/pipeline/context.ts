@@ -18,7 +18,7 @@ import type { ProgressReporter } from '../observability/index.js';
 import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../spec/index.js';
 import type { ObligationLedger, OracleRunner } from '../verification/index.js';
 import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../workspace/index.js';
-import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './types.js';
+import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../verification/workspace-gates.js';
 
 export interface Stage1Input { readonly sourceIndex: SourceIndexResult }

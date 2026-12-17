@@ -8,6 +8,7 @@
  * @module pipeline/runtime
  */
 
+import type { PipelineContext } from './context.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
@@ -16,91 +17,31 @@ import { basename, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { FlowRunner, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import {
-  SourceIndexService,
-  TargetIndexService,
-  type TargetIndexServiceOptions,
-} from '../analysis/index.js';
+  SourceIndexService, TargetIndexService, type TargetIndexServiceOptions, } from '../analysis/index.js';
 import {
-  AgentLauncher,
-  PromptAssembler,
-  reconcileOrphanedAgentMetaFiles,
-  type AgentBackendAdapter,
-  type McpServerConfig,
-} from '../agents/index.js';
+  AgentLauncher, PromptAssembler, reconcileOrphanedAgentMetaFiles, type AgentBackendAdapter, type McpServerConfig, } from '../agents/index.js';
 import { resolveTargetLanguagePack } from '../languages/registry.js';
 import { Logger } from '../logging/logger.js';
 import {
-  MigrationVisualizerServer,
-  ProgressReporter,
-} from '../observability/index.js';
+  MigrationVisualizerServer, ProgressReporter, } from '../observability/index.js';
 import type {
-  AuthoredDelta,
-  FrozenPlan,
-  GateResult,
-  MigrationSpec,
-  SafePointRecord,
-  SandboxExecutor,
-  UnitCertificate,
-} from '../spec/index.js';
+  AuthoredDelta, FrozenPlan, GateResult, MigrationSpec, SafePointRecord, SandboxExecutor, UnitCertificate, } from '../spec/index.js';
 import { resolvePolicySpec } from '../spec/schema.js';
 import {
-  BASELINE_MANIFEST_FILENAME,
-  GateRunner,
-  ObligationLedger,
-  OracleRunner,
-  bindGate,
-  prohibitedDepsGate,
-  stubAndFfiPolicyGate,
-  type AuthoredFileContent,
-  type ManifestFileContent,
-} from '../verification/index.js';
+  BASELINE_MANIFEST_FILENAME, GateRunner, ObligationLedger, OracleRunner, bindGate, prohibitedDepsGate, stubAndFfiPolicyGate, type AuthoredFileContent, type ManifestFileContent, } from '../verification/index.js';
 import {
-  GitWorkspaceRepo,
-  MergeQueue,
-  RunLedger,
-  RunLockSet,
-  SandboxService,
-  WorktreePool,
-  type CostSummary,
-  type FailureSummary,
-  type FaultInjector,
-  type GitWorkspaceRepoOptions,
-  type RunMetaRow,
-  type SessionCommand,
-  type SessionExitStatus,
-  type TaskRow,
-  type TreeEntry,
-  type UnitRow,
-  type WorkspaceGitRepo,
-  type WorkspaceWorktreePool,
-  type WorktreePoolOptions,
-} from '../workspace/index.js';
+  GitWorkspaceRepo, MergeQueue, RunLedger, RunLockSet, SandboxService, WorktreePool, type CostSummary, type FailureSummary, type FaultInjector, type GitWorkspaceRepoOptions, type RunMetaRow, type SessionCommand, type SessionExitStatus, type TaskRow, type TreeEntry, type UnitRow, type WorkspaceGitRepo, type WorkspaceWorktreePool, type WorktreePoolOptions, } from '../workspace/index.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../util/fs.js';
 import {
-  LedgerCheckpointAdapter,
-  collectActiveLineReceipts,
-} from './checkpoint-adapter.js';
+  LedgerCheckpointAdapter, collectActiveLineReceipts, } from './checkpoint-adapter.js';
 import {
-  DEFAULT_PIPELINE_RECIPE,
-  STAGE_NODE_IDS,
-  type PipelineRecipe,
-} from './flow.js';
+  DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe, } from './flow.js';
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
 import { completedStageIndexForSafePoint, hydrateCumulativeMergeMetrics, hydratePersistedState, prepareOrdinaryResumeCheckpoint, stageIndexForSafePoint } from './run-recovery.js';
 import { VerificationService, verificationService } from '../verification/workspace-gates.js';
 import {
-  authoredDeltaFromDiffs,
-  createLanguageExcludeMatcher,
-  type PipelineContext,
-  type Stage0Output,
-  type Stage1Output,
-  type Stage2Output,
-  type Stage3Output,
-  type Stage4Output,
-  type Stage5Output,
-  type StopBoundary,
-} from './types.js';
+  authoredDeltaFromDiffs, createLanguageExcludeMatcher, type Stage0Output, type Stage1Output, type Stage2Output, type Stage3Output, type Stage4Output, type Stage5Output, type StopBoundary } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const SESSION_HEARTBEAT_INTERVAL_MS = 10_000;

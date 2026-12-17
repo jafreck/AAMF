@@ -8,18 +8,13 @@
  * @module pipeline/stage4-waves
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import type { ResolverOutput } from '../agents/index.js';
 import type {
-  CompilationUnitSpec,
-  GateFinding,
-  GateResult,
-  Stage4OwnershipBlockedFinding,
-} from '../spec/contracts.js';
+  CompilationUnitSpec, GateFinding, GateResult, Stage4OwnershipBlockedFinding, } from '../spec/contracts.js';
 import {
-  type DiagnosticPack,
-  type NormalizedDiagnosticFinding,
-} from '../verification/index.js';
+  type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import { boundLine, extractStage4FailureItems, normalizeFailureReason, type Stage4FailureItem } from '../verification/workspace-diagnostics.js';
 export { deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../verification/workspace-diagnostics.js';
@@ -30,15 +25,9 @@ export { normalizeRepoRelativePath, matchPathToCompilationUnit } from '../worksp
 import type { SpanStatus } from '../workspace/run-ledger.js';
 import { runWarmDeterministicGates, snapshotWithManifestAwareLockfiles } from './convergence-policy.js';
 import {
-  buildSourceContextSection,
-  mergeCandidateWithResolution,
-} from './remediation-batch.js';
+  buildSourceContextSection, mergeCandidateWithResolution, } from './remediation-batch.js';
 import {
-  launchStageAgent,
-  buildStage4WorkspaceUnitPrefix,
-  runWithSpan,
-  type PipelineContext,
-} from './types.js';
+  launchStageAgent, buildStage4WorkspaceUnitPrefix } from './types.js';
 
 const MIN_PARALLEL_WAVE_ITEMS = 4;
 const DOMINANT_BLOCKER_THRESHOLD = 0.6;
@@ -1106,6 +1095,7 @@ export async function runStage4ParallelWave(
           treeOid,
           `wave-r${attempt}-${candidate.cluster.clusterId}${suffix}`,
           changedManifestPaths,
+          'stage4',
         );
       },
       lockfileOptions: {

@@ -12,32 +12,22 @@
  * @module pipeline/convergence-helpers
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import {
-  FlowExecutionError,
-  FlowRunner,
-  type FlowCheckpointSnapshot,
-  type FlowDefinition,
-  type FlowExecutionContext,
-  type FlowRunResult,
-  type FlowRunnerOptions,
-} from '@cadre-dev/framework/flow';
+  FlowExecutionError, FlowRunner, type FlowCheckpointSnapshot, type FlowDefinition, type FlowExecutionContext, type FlowRunResult, type FlowRunnerOptions, } from '@cadre-dev/framework/flow';
 import { countConvergenceRounds } from '../observability/convergence-progress.js';
 import type { ConvergenceFailureSignature, GateResult } from '../spec/contracts.js';
 import {
-  buildDiagnosticPack,
-  isOracleGateName,
-  isPassingBehavioralOracle,
-  type BoundGateStep,
-} from '../verification/index.js';
+  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../verification/workspace-diagnostics.js';
 import { verificationService } from '../verification/workspace-gates.js';
 import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import { runConvergenceGates } from './convergence-policy.js';
-import { authoredDeltaFromDiffs, runWithSpan, type PipelineContext } from './types.js';
+import { authoredDeltaFromDiffs } from './types.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
 
@@ -495,7 +485,7 @@ export async function runVerificationInLease(
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
 
-  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope: options?.stage === 5 ? 'stage5' : 'stage4' });
+  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope: `stage${stage}` });
 
   if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');

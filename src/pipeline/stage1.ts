@@ -9,41 +9,16 @@
  * @module pipeline/stage1
  */
 
+import { runWithSpan, type PipelineContext } from './context.js';
 import { join } from 'node:path';
 import {
-  analyzeConsumerClusters,
-  buildDirectedFileCallGraph,
-  buildFreezePlanOptions,
-  computePreProposalBoundarySummary,
-  computeProposalBoundaryReview,
-  estimateUnitDagCriticalPath,
-  freezeExecutablePlan,
-  normalizeSourcePath,
-  renderStructuralHintsMarkdown,
-  validateArchitectureProposal,
-  type ArchitectureProposal,
-  type ConsumerClusterHint,
-  type DirectedFileCallGraph,
-  type ProposalBoundaryReview,
-  type ProposalValidationResult,
-  type StructuralHintsReport,
-  type UnitDagCriticalPathReport,
-} from '../analysis/index.js';
+  analyzeConsumerClusters, buildDirectedFileCallGraph, buildFreezePlanOptions, computePreProposalBoundarySummary, computeProposalBoundaryReview, estimateUnitDagCriticalPath, freezeExecutablePlan, normalizeSourcePath, renderStructuralHintsMarkdown, validateArchitectureProposal, type ArchitectureProposal, type ConsumerClusterHint, type DirectedFileCallGraph, type ProposalBoundaryReview, type ProposalValidationResult, type StructuralHintsReport, type UnitDagCriticalPathReport, } from '../analysis/index.js';
 import {
-  DEFAULT_MAX_DYNAMIC_BYTES,
-  type ArchitectOutput,
-  type DiagnosticPack as PromptDiagnosticPack,
-} from '../agents/index.js';
+  DEFAULT_MAX_DYNAMIC_BYTES, type ArchitectOutput, type DiagnosticPack as PromptDiagnosticPack, } from '../agents/index.js';
 import type { GateFinding } from '../spec/contracts.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import {
-  launchStageAgent,
-  runWithSpan,
-  type PipelineContext,
-  type SchedulingRefinementPlanSnapshot,
-  type SchedulingRefinementRecord,
-  type Stage1Output,
-} from './types.js';
+  launchStageAgent, type SchedulingRefinementPlanSnapshot, type SchedulingRefinementRecord, type Stage1Output } from './types.js';
 
 const MAX_REPAIR_ROUNDS = 3;
 const DETERMINISTIC_PROJECTION_CREATED_AT = '1970-01-01T00:00:00.000Z';

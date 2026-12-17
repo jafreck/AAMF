@@ -8,7 +8,7 @@ import type { FrozenPlan } from '../spec/index.js';
 import { fileExists, readJson } from '../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../verification/index.js';
 import { SandboxService } from '../workspace/index.js';
-import { registerUnitPrefixesForPlan } from './types.js';
+import { registerUnitPrefixesForPlan } from '../agents/unit-prefix.js';
 import type { PipelineContext } from './context.js';
 
 export function hydrateCumulativeMergeMetrics(ctx: PipelineContext): void {
