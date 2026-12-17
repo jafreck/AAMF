@@ -91,7 +91,7 @@ function stage5TestLines(path: string, text: string, names: readonly string[]): 
   const go = ext === '.go';
   const result: TestLine[] = [];
   let depth = 0;
-  let testDepth: number | undefined;
+  const testScopes: number[] = [];
   let pending = false;
   let pythonIndent: number | undefined;
   let decorator = false;
@@ -122,10 +122,13 @@ function stage5TestLines(path: string, text: string, names: readonly string[]): 
       if (importTest) test = true;
     } else {
       if (marker || namedDeclaration || importTest) { test = true; pending = true; }
-      if (testDepth !== undefined) test = true;
-      if (pending && trim.includes('{')) { testDepth = depth; pending = false; test = true; }
+      if (testScopes.length > 0) test = true;
+      if (pending && trim.includes('{')) { testScopes.push(depth); pending = false; test = true; }
       const next = depth + braceDelta(line);
-      if (testDepth !== undefined && next <= testDepth) { test = true; testDepth = undefined; }
+      while (testScopes.length > 0 && next <= testScopes[testScopes.length - 1]!) {
+        test = true;
+        testScopes.pop();
+      }
       depth = next;
       if (pending && trim && !trim.startsWith('#[') && !trim.startsWith('@') && !trim.startsWith('[') && !trim.includes('{')) {
         if (marker || namedDeclaration || importTest) pending = false;
@@ -222,7 +225,8 @@ export async function filterStage5E2eTestEdits(
       else if (edit.kind === 'insert' && candidateLines[edit.candidate!]?.test) selected.push(edit.line);
       else if (edit.kind === 'delete' && !baseLines[edit.base!]?.test) selected.push(edit.line);
     }
-    const filtered = selected.join('\n');
+    let filtered = selected.join('\n');
+    if (baseText.endsWith('\n') && candidateText.endsWith('\n') && !filtered.endsWith('\n')) filtered += '\n';
     if (filtered === baseText) continue;
     const file = join(leasePath, diff.path);
     await mkdir(dirname(file), { recursive: true });

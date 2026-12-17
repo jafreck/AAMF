@@ -8,6 +8,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
@@ -1658,6 +1659,64 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     expect(receipts.some((item) => item.receipt.kind === 'repair' && item.receipt.taskId === 'stage5-final-e2e-tester')).toBe(false);
   });
 
+  it('guards checkpointed E2E tests against post-docs and final-audit resolver candidates', async () => {
+    for (const scope of ['docs', 'audit'] as const) {
+      const ws = await harness.setupWorkspace({ label: `stage5-${scope}-resolver-e2e-guard`, maxFinalRetries: 1, maxConvergenceRounds: 2 });
+      await ws.makeRuntime().run({ until: 'verified' });
+      const testPath = 'tests/e2e.rs';
+      const corePath = 'crates/core/src/impl_core.rs';
+      const docsPath = 'MIGRATION.md';
+      let resolverCalls = 0;
+      const finding: GateFinding = {
+        id: 'parity:core:guard-probe', severity: 'critical', category: 'parity',
+        filePath: corePath, repairPaths: [corePath], message: 'Core regression for guard probe',
+      };
+      const auditor = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+        if (scope === 'audit' && isStage5AuditRequest(req) && req.unitId === 'core' && req.cwd.includes('stage5-audit-final-')) {
+          return makeFailingAudit([finding]);
+        }
+        return makePassingAudit(['Cargo.toml', testPath, corePath, docsPath, 'crates/core/src/lib.rs', 'crates/app/src/impl_app.rs', 'crates/app/src/lib.rs']);
+      };
+      const result = ws.makeRuntime({
+        auditor,
+        'e2e-tester': async (req) => {
+          await writeTargetFile(req.cwd, testPath, '#[test] fn preserved_regression() {}\n');
+          if (scope === 'audit') await writeTargetFile(req.cwd, corePath, 'pub fn run_core() -> i32 { /* E2E_INVALIDATES_CORE */ 1 }\n');
+          return { json: { status: 'completed', summary: 'Wrote E2E regression', outputFiles: [testPath], suites: [] } };
+        },
+        'doc-writer': async (req) => {
+          if (scope === 'docs') await writeTargetFile(req.cwd, docsPath, '# DOCS_BREAK\n');
+          return { json: { status: 'completed', summary: 'Docs', outputFiles: scope === 'docs' ? [docsPath] : [], documents: [] } };
+        },
+        resolver: async (req) => {
+          resolverCalls++;
+          expect(await readFile(join(req.cwd, testPath), 'utf8')).toContain('preserved_regression');
+          await rm(join(req.cwd, testPath));
+          if (scope === 'docs') await writeTargetFile(req.cwd, docsPath, '# DOCS_FIXED\n');
+          else await writeTargetFile(req.cwd, corePath, 'pub fn run_core() -> i32 { /* AUDIT_FIXED */ 2 }\n');
+          return makeResolverOk('Fixed assigned issue but deleted preserved E2E');
+        },
+      }, async (req) => {
+        if (scope !== 'docs' || req.command !== 'mock-test' || !req.cwd.includes('stage5-final-doc-writer')) return undefined;
+        const docs = await readFile(join(req.cwd, docsPath), 'utf8').catch(() => '');
+        if (docs.includes('DOCS_BREAK')) return { exitCode: 1, stdout: '', stderr: 'docs regression', durationMs: 1, timedOut: false };
+        return undefined;
+      }).resume();
+      await expect(result).rejects.toThrow(/resolver deleted preserved E2E test path\(s\): tests\/e2e.rs/);
+      expect(resolverCalls).toBe(1);
+      const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+      const verified = ledger.getSafePoint('verified')!;
+      expect(ledger.getSafePoint('final')).toBeUndefined();
+      ledger.close();
+      const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-stage5-${scope}-resolver-e2e-guard` });
+      const tip = await repo.getTipCommit();
+      expect(await repo.getCommitTree(tip)).toBe(verified.treeOid);
+      const receipts = await repo.listReceiptsSince(verified.commitOid, tip);
+      expect(receipts.some((item) => item.receipt.kind === 'repair' && item.receipt.resultTreeOid !== verified.treeOid
+        && item.receipt.authoredDelta.deleted.includes(testPath))).toBe(false);
+    }
+  });
+
   it('verifies recovered resolver promotions before redispatch and only retries when verification still fails', async () => {
     for (const fixedFirst of [true, false]) {
       const ws = await harness.setupWorkspace({ label: `stage5-e2e-resolver-crash-${fixedFirst}`, maxFinalRetries: 1 });
@@ -1749,6 +1808,21 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     const suite = await repo.readBlob(entries.get(suitePath)!.oid);
     expect(suite).toContain('mod e2e_regression');
     expect(suite).not.toContain('unreported_production');
+    expect(suite).toMatch(/fn regression\(\) \{ assert!\(false\); \}\n\}\n/);
+    let balance = 0;
+    for (const char of suite.replace(/\/\/[^\n]*/g, '').replace(/"[^"]*"/g, '')) {
+      if (char === '{') balance++;
+      if (char === '}') balance--;
+      expect(balance).toBeGreaterThanOrEqual(0);
+    }
+    expect(balance).toBe(0);
+    const rustDir = await harness.makeTestDir('stage5-e2e-rust-syntax');
+    await repo.materializeTreeToDir(result.stage5!.finalTree, rustDir);
+    const rustc = spawnSync('rustc', ['--edition=2021', '--crate-type=lib', '--test', '--emit=metadata', '-o', join(rustDir, 'core.rmeta'), join(rustDir, suitePath)], { encoding: 'utf8' });
+    if (!rustc.error || !('code' in rustc.error) || rustc.error.code !== 'ENOENT') {
+      expect(rustc.error).toBeUndefined();
+      expect(rustc.status, rustc.stderr).toBe(0);
+    }
   });
 
   it('resumes a docs promotion committed before its checkpoint without replaying E2E or docs', async () => {

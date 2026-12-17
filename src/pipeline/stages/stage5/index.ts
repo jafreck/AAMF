@@ -1104,12 +1104,15 @@ const finalizationIntegrationSchema = z.object({
   treeOid: z.string().min(1),
 }).strict();
 
-const e2eEvidenceSchema = z.object({
+const e2eProtectionSchema = z.object({
+  testPaths: z.array(z.string().min(1)),
+  suites: z.array(E2eSuiteRecordSchema),
+}).strict();
+
+const e2eEvidenceSchema = e2eProtectionSchema.extend({
   status: z.enum(['failed', 'needs-review']),
   summary: z.string().min(1),
   notes: z.string().optional(),
-  testPaths: z.array(z.string().min(1)),
-  suites: z.array(E2eSuiteRecordSchema),
 }).strict();
 
 const finalizationRoleProgressSchema = finalizationIntegrationSchema.extend({
@@ -1123,6 +1126,7 @@ const finalizationProgressSchema = z.object({
   verifiedTree: z.string().min(1),
   verifiedAuditShards: z.array(Stage5AuditShardSnapshotSchema).optional(),
   e2eEvidence: e2eEvidenceSchema.optional(),
+  e2eProtection: e2eProtectionSchema.optional(),
   roles: z.object({
     'e2e-tester': finalizationRoleProgressSchema.optional(),
     'doc-writer': finalizationRoleProgressSchema.optional(),
@@ -1134,6 +1138,7 @@ const finalizationProgressSchema = z.object({
 type FinalizationProgress = z.infer<typeof finalizationProgressSchema>;
 type FinalizationIntegration = z.infer<typeof finalizationIntegrationSchema>;
 type E2eEvidence = z.infer<typeof e2eEvidenceSchema>;
+type E2eProtection = z.infer<typeof e2eProtectionSchema>;
 
 const finalizationRoleIds: Record<FinalizationRole, string> = {
   'e2e-tester': 'stage5-final-e2e-tester',
@@ -1144,8 +1149,7 @@ function finalizationRoleTaskId(role: FinalizationRole): string {
   return `stage5-final-${role}`;
 }
 
-function partialE2eEvidence(output: E2eTesterOutput): E2eEvidence | undefined {
-  if (output.status !== 'failed' && output.status !== 'needs-review') return undefined;
+function e2eProtection(output: E2eTesterOutput): E2eProtection {
   const paths = new Set<string>();
   const suitePaths = new Set<string>();
   for (const suite of output.suites) {
@@ -1157,15 +1161,66 @@ function partialE2eEvidence(output: E2eTesterOutput): E2eEvidence | undefined {
     if (normalized && stage5E2eTestPath(normalized)) paths.add(normalized);
   }
   return {
-    status: output.status,
-    summary: output.summary,
-    ...(output.notes ? { notes: output.notes } : {}),
     testPaths: [...paths].sort(),
     suites: output.suites.filter((suite) => {
       const path = normalizeRepoRelativePath(suite.filePath);
       return path !== undefined && suitePaths.has(path);
     }).map((suite) => ({ ...suite, filePath: normalizeRepoRelativePath(suite.filePath)! })),
   };
+}
+
+function partialE2eEvidence(output: E2eTesterOutput, protection: E2eProtection): E2eEvidence | undefined {
+  if (output.status !== 'failed' && output.status !== 'needs-review') return undefined;
+  return {
+    ...protection, status: output.status, summary: output.summary,
+    ...(output.notes ? { notes: output.notes } : {}),
+  };
+}
+
+function checkpointedE2eProtection(ctx: PipelineContext): E2eProtection | undefined {
+  const row = ctx.ledger.getFlowSnapshot(STAGE5_FINALIZATION_FLOW_ID);
+  if (row?.generation !== ctx.getGeneration()) return undefined;
+  const raw = (row.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_FINALIZATION_METADATA_KEY];
+  const parsed = finalizationProgressSchema.safeParse(raw);
+  return parsed.success
+    ? parsed.data.e2eProtection?.testPaths.length ? parsed.data.e2eProtection : parsed.data.e2eEvidence
+    : undefined;
+}
+
+/** Fence shared audit/remediation promotions as well as direct Stage 5 resolver repairs. */
+function guardedStage5Context(ctx: PipelineContext): PipelineContext {
+  const gitRepo = new Proxy(ctx.gitRepo, {
+    get(target, key) {
+      if (key === 'writeTreeFromDir') {
+        return async (...args: Parameters<typeof target.writeTreeFromDir>) => {
+          const tree = await target.writeTreeFromDir(...args);
+          const protection = checkpointedE2eProtection(ctx);
+          if (protection?.testPaths.length) {
+            // Shared remediation snapshots candidates before verification; reject there as well as at promotion.
+            const tip = await target.getTipCommit();
+            const baseTree = await target.getCommitTree(tip);
+            await assertStage5E2eTestPaths(ctx, baseTree, tree, protection);
+          }
+          return tree;
+        };
+      }
+      if (key === 'promote') {
+        return async (ledger: Parameters<typeof target.promote>[0], request: Parameters<typeof target.promote>[1]) => {
+          if (request.kind === 'repair' || (request.kind === 'stage' && request.taskId === finalizationRoleTaskId('doc-writer'))) {
+            const protection = checkpointedE2eProtection(ctx);
+            if (protection?.testPaths.length) {
+              const baseTree = await target.getCommitTree(request.expectedParentCommit);
+              await assertStage5E2eTestPaths(ctx, baseTree, request.resultTreeOid, protection);
+            }
+          }
+          return target.promote(ledger, request);
+        };
+      }
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return { ...ctx, gitRepo };
 }
 
 function e2eEvidenceFinding(evidence: E2eEvidence): GateFinding {
@@ -1347,7 +1402,7 @@ async function runFinalizationRole(
   onPromotion?: (integration: FinalizationIntegration, repair: boolean) => void,
   onFailure?: () => void,
   e2eEvidence?: E2eEvidence,
-  onE2eEvidence?: (evidence: E2eEvidence | undefined) => void,
+  onE2eEvidence?: (evidence: E2eEvidence | undefined, protection?: E2eProtection) => void,
 ) {
   return runWithSpan(
     ctx,
@@ -1370,7 +1425,7 @@ async function runFinalizationRoleImpl(
   onPromotion?: (integration: FinalizationIntegration, repair: boolean) => void,
   onFailure?: () => void,
   e2eEvidence?: E2eEvidence,
-  onE2eEvidence?: (evidence: E2eEvidence | undefined) => void,
+  onE2eEvidence?: (evidence: E2eEvidence | undefined, protection?: E2eProtection) => void,
 ): Promise<{
   readonly commitOid: string;
   readonly treeOid: string;
@@ -1423,8 +1478,9 @@ async function runFinalizationRoleImpl(
 
       const output = launched.output;
       if (role === 'e2e-tester' && output && 'suites' in output) {
-        e2eEvidence = partialE2eEvidence(output);
-        onE2eEvidence?.(e2eEvidence);
+        const protection = e2eProtection(output);
+        e2eEvidence = partialE2eEvidence(output, protection);
+        onE2eEvidence?.(e2eEvidence, protection.testPaths.length > 0 ? protection : undefined);
       }
       const partialE2e = role === 'e2e-tester' && e2eEvidence !== undefined;
       if (!launched.ok && !partialE2e) {
@@ -1620,7 +1676,8 @@ async function runFinalizationRoleImpl(
       const snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, repairLease.path, {
         findings: verifyRes.results.flatMap((g) => g.findings),
       });
-      if (e2eEvidence) await assertStage5E2eTestPaths(ctx, activeTree, snap.treeOid, e2eEvidence);
+      const protection = checkpointedE2eProtection(ctx);
+      if (protection?.testPaths.length) await assertStage5E2eTestPaths(ctx, activeTree, snap.treeOid, protection);
       if (snap.treeOid === activeTree) {
         throw verificationFailure(`Stage 5 post-${role} verification failed (resolver produced zero edits): ${pack.summary}`);
       }
@@ -1671,6 +1728,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
 
   const generation = ctx.getGeneration();
   const boundary = parseStopBoundary(ctx.until);
+  const guardedCtx = guardedStage5Context(ctx);
 
   let { activeCommit: verifiedCommit, activeTree: verifiedTree } = input?.integration
     ? { activeCommit: input.integration.commitOid, activeTree: input.integration.treeOid }
@@ -1771,7 +1829,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
           }
 
           const verifiedConvergence = await runStage5AuditConvergenceLoop({
-            ctx,
+            ctx: guardedCtx,
             scopeLabel: 'verified',
             initialCommit: verifiedCommit,
             initialTree: verifiedTree,
@@ -1910,7 +1968,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         return { commitOid: finalCommit, treeOid: finalTree };
                       }
                       if (prior?.retry) delete progress.roles[role];
-                      const result = await runFinalizationRole(ctx, role, description, stageSpanId,
+                      const result = await runFinalizationRole(guardedCtx, role, description, stageSpanId,
                         prior && !prior.completed && !prior.retry ? prior : undefined, (integration, repair) => {
                           progress.roles[role] = { ...integration, completed: false, repairPromoted: repair };
                           save(execCtx);
@@ -1919,10 +1977,11 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                             progress.roles[role] = { ...progress.roles[role]!, retry: true };
                             save(execCtx);
                           }
-                        }, role === 'e2e-tester' ? progress.e2eEvidence : undefined, (evidence) => {
+                        }, role === 'e2e-tester' ? progress.e2eEvidence : undefined, (evidence, protection) => {
                           if (role !== 'e2e-tester') return;
                           if (evidence) progress.e2eEvidence = evidence;
                           else delete progress.e2eEvidence;
+                          if (protection) progress.e2eProtection = protection;
                           save(execCtx);
                         });
                       finalCommit = result.commitOid;
@@ -1948,7 +2007,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                       }
                       if (finalTree !== verifiedTree) {
                         const finalConvergence = await runStage5AuditConvergenceLoop({
-                          ctx,
+                          ctx: guardedCtx,
                           scopeLabel: 'final',
                           initialCommit: finalCommit,
                           initialTree: finalTree,
