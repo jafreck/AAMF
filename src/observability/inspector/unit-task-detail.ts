@@ -201,6 +201,23 @@ export async function inspectUnitOrTaskEntity(
     let status: string | undefined;
     let summary: Record<string, unknown> | undefined;
 
+    const loadUnitPlan = async () => {
+      const frozenPath = join(resolvedDir, 'plan', 'frozen-plan.json');
+      const planTasksById = new Map<string, FrozenPlan['tasks'][number]>();
+      let unitName = id;
+      if (await fileExists(frozenPath)) {
+        try {
+          const fp = await readJson<FrozenPlan>(frozenPath);
+          const fpUnit = fp.units.find((u) => u.id === id);
+          if (fpUnit?.name) unitName = fpUnit.name;
+          for (const t of fp.tasks) planTasksById.set(t.id, t);
+        } catch {
+          // Ignore unreadable plan
+        }
+      }
+      return { planTasksById, unitName };
+    };
+
     if (await fileExists(dbPath)) {
       let ledger: RunLedger | undefined;
       try {
@@ -217,28 +234,16 @@ export async function inspectUnitOrTaskEntity(
           status = unitRow?.cert?.status ?? unitRow?.status;
           obligations = ledger.listObligations({ unitId: id });
           const unitTasks = ledger.listTasks({ unitId: id });
-          const frozenPath = join(resolvedDir, 'plan', 'frozen-plan.json');
-          const planTasksById = new Map<string, FrozenPlan['tasks'][number]>();
-          let unitName = id;
-          if (await fileExists(frozenPath)) {
-            try {
-              const fp = await readJson<FrozenPlan>(frozenPath);
-              const fpUnit = fp.units.find((u) => u.id === id);
-              if (fpUnit?.name) unitName = fpUnit.name;
-              for (const t of fp.tasks) planTasksById.set(t.id, t);
-            } catch {
-              // Ignore unreadable plan
-            }
-          }
+          const { planTasksById, unitName } = await loadUnitPlan();
 
           const unitPublished = status === 'certified' || status === 'provisional';
+          const progressJson = unitPublished
+            ? undefined
+            : await readTrustedProgressSnapshot(resolvedDir, runMeta, currentGeneration);
           const progressIntegratedTaskIds = new Set<string>();
-          if (!unitPublished) {
-            const progressJson = await readTrustedProgressSnapshot(resolvedDir, runMeta, currentGeneration);
-            for (const pt of progressJson?.tasks ?? []) {
-              if (pt.status === 'integrated') {
-                progressIntegratedTaskIds.add(pt.taskId);
-              }
+          for (const pt of progressJson?.tasks ?? []) {
+            if (pt.status === 'integrated') {
+              progressIntegratedTaskIds.add(pt.taskId);
             }
           }
 

@@ -327,6 +327,34 @@ export class ApiEvolutionCoordinator {
             let coEvoOk = false;
             let coEvoErr = brokenDiagnostics.join('\n\n');
 
+            const verifyCoEvolvedUnits = async (
+              units: readonly CompilationUnitSpec[],
+              candidate: CandidateWorkspace,
+              treeOid: string,
+            ): Promise<{ failures: string[]; results: GateResult[] }> => {
+              const failures: string[] = [];
+              const results: GateResult[] = [];
+              for (const checkUnit of units) {
+                const checkRes = await verificationService(this.ctx).unit({
+                  ctx: this.ctx,
+                  unit: checkUnit,
+                  worktreePath: lease.path,
+                  treeOid,
+                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
+                  env: lease.env,
+                  cacheDir: lease.cacheDir,
+                  namePrefix: 'api-evo',
+                  tier: 2,
+                  includeLint: checkUnit.id === targetUnit.id,
+                });
+                results.push(...checkRes.results);
+                if (!checkRes.passed) {
+                  failures.push(`Unit \`${checkUnit.id}\`: ${checkRes.summary}`);
+                }
+              }
+              return { failures, results };
+            };
+
             for (let round = 1; round <= this.maxMaintainerRounds; round++) {
               const preCoEvoTree = candidateTreeOid;
               const coPrompt = await this.ctx.promptAssembler.assemble({
@@ -381,41 +409,22 @@ export class ApiEvolutionCoordinator {
                 ? [targetUnit, ...activeDependents]
                 : [targetUnit, ...brokenDependents];
 
-              const failures: string[] = [];
-              const coEvoResults: GateResult[] = [];
-              for (const checkUnit of unitsToVerify) {
-                const checkRes = await verificationService(this.ctx).unit({
-                  ctx: this.ctx,
-                  unit: checkUnit,
-                  worktreePath: lease.path,
-                  treeOid: candidateTreeOid,
-                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
-                  env: lease.env,
-                  cacheDir: lease.cacheDir,
-                  namePrefix: 'api-evo',
-                  tier: 2,
-                  includeLint: checkUnit.id === targetUnit.id,
-                });
-                coEvoResults.push(...checkRes.results);
-                if (!checkRes.passed) {
-                  failures.push(`Unit \`${checkUnit.id}\`: ${checkRes.summary}`);
-                }
-              }
-              if (wipDependents.length > 0) {
-                const wipCheck = await verifyWipDependents(
+              const { failures, results: coEvoResults } = await verifyCoEvolvedUnits(unitsToVerify, candidate, candidateTreeOid);
+              const wipCheck = wipDependents.length > 0
+                ? await verifyWipDependents(
                   this.ctx,
                   this.plan,
                   baseCommit,
                   baseTreeOid,
                   candidateTreeOid,
                   wipDependents,
+                )
+                : undefined;
+              if (wipCheck && !wipCheck.passed) {
+                this.ctx.logger.info(
+                  `ApiEvolutionCoordinator("${targetUnit.id}") co-evolution round ${round}/${this.maxMaintainerRounds}: WIP dependent(s) regressed (${wipCheck.regressedUnits.join(', ')})`,
                 );
-                if (!wipCheck.passed) {
-                  this.ctx.logger.info(
-                    `ApiEvolutionCoordinator("${targetUnit.id}") co-evolution round ${round}/${this.maxMaintainerRounds}: WIP dependent(s) regressed (${wipCheck.regressedUnits.join(', ')})`,
-                  );
-                  failures.push(...wipCheck.diagnostics);
-                }
+                failures.push(...wipCheck.diagnostics);
               }
               if (failures.length === 0) {
                 maintainerResults = coEvoResults;

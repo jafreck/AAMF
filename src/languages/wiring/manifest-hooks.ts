@@ -161,36 +161,21 @@ function parseTomlInlineTable(raw: string): Map<string, TomlInlineValue> | undef
       i += 1;
       skipWs();
       const items: string[] = [];
-      let arrayClosed = false;
-      if (raw[i] === ']') {
-        i += 1;
-        arrayClosed = true;
-      } else {
-        while (i < len) {
-          const item = parseTomlStringToken(raw, i);
-          if (!item) return undefined;
-          items.push(item.value);
-          i = item.next;
+      while (i < len && raw[i] !== ']') {
+        const item = parseTomlStringToken(raw, i);
+        if (!item) return undefined;
+        items.push(item.value);
+        i = item.next;
+        skipWs();
+        if (raw[i] === ',') {
+          i += 1;
           skipWs();
-          if (raw[i] === ',') {
-            i += 1;
-            skipWs();
-            if (raw[i] === ']') {
-              i += 1;
-              arrayClosed = true;
-              break;
-            }
-            continue;
-          }
-          if (raw[i] === ']') {
-            i += 1;
-            arrayClosed = true;
-            break;
-          }
-          return undefined;
+          continue;
         }
+        if (raw[i] !== ']') return undefined;
       }
-      if (!arrayClosed) return undefined;
+      if (raw[i] !== ']') return undefined;
+      i += 1;
       value = items;
     } else {
       return undefined;
