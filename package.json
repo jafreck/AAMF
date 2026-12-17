@@ -24,7 +24,7 @@
     "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
-    "@cadre-dev/framework": "git+https://github.com/jafreck/CADRE.git#7c2b1cb2675feb9ab5594fe96cd38830d4149844",
+    "@cadre-dev/framework": "0.11.0",
     "@jafreck/lore": "0.8.0",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
