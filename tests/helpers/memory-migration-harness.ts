@@ -1,3 +1,5 @@
+export { takeBlockedNativeCalls } from './memory-migration-guard.js';
+
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';

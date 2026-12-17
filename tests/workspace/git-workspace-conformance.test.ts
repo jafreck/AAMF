@@ -480,6 +480,27 @@ for (const backend of BACKENDS) {
   });
 }
 
+it('rejects unsupported Git patch metadata before applying any text edits in a fake worktree', async () => {
+  const store = new FakeGitStore();
+  const root = store.workspaceRoot;
+  const worktree = join(root, 'worktree');
+  const repo = new FakeGitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId: 'mixed-patch' }, store);
+  try {
+    await mkdir(worktree, { recursive: true });
+    await writeFile(join(worktree, 'ordinary'), 'before\n');
+    const mixed = [
+      'diff --git a/ordinary b/ordinary', '--- a/ordinary', '+++ b/ordinary', '@@ -1 +1 @@', '-before', '+after',
+      'diff --git a/executable b/executable', 'new file mode 100755', '--- /dev/null', '+++ b/executable', '@@ -0,0 +1 @@', '+not an ordinary file',
+      '',
+    ].join('\n');
+    await expect(repo.applyPatch(worktree, mixed)).rejects.toThrow('mode patches');
+    expect(await readFile(join(worktree, 'ordinary'), 'utf8')).toBe('before\n');
+    await expect(lstat(join(worktree, 'executable'))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('keeps fake Git metadata, materialized trees, leases, and cache seeds off disk', async () => {
   const root = await makeTempDir('memory-only');
   const targetRoot = join(root, 'target');

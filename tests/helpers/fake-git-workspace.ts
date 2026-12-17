@@ -49,7 +49,7 @@ import {
 } from '../../src/workspace/git/reconcile.js';
 import type { RecoveryIntent } from '../../src/workspace/run-ledger.js';
 import { newMemoryWorkspaceRoot, workspaceFs } from './memory-workspace-fs.js';
-import { applyFakeWorkspacePatch } from './fake-workspace-patch.js';
+import { applyFakeWorkspacePatch, decodeFakePatchText } from './fake-workspace-patch.js';
 
 const mem = workspaceFs.promises;
 const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -907,11 +907,19 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     const before = parents[0] ? await this.getCommitTree(parents[0]) : await this.getEmptyTreeOid();
     const after = await this.getCommitTree(oid);
     const diffs = await this.diffTrees(before, after);
+    const oldEntries = await this.readTreeEntries(before);
+    const newEntries = await this.readTreeEntries(after);
+    for (const entry of diffs) {
+      const modes = [oldEntries.get(entry.path)?.mode, newEntries.get(entry.path)?.mode];
+      if (modes.some(mode => mode !== undefined && mode !== '100644')) {
+        throw new Error(`Fake workspace does not support patches for non-regular files: ${entry.path}`);
+      }
+    }
     return (await Promise.all(diffs.map(async entry => createTwoFilesPatch(
       entry.status === 'A' ? '/dev/null' : `a/${entry.path}`,
       entry.status === 'D' ? '/dev/null' : `b/${entry.path}`,
-      entry.status === 'A' ? '' : await this.readBlob(entry.oldOid),
-      entry.status === 'D' ? '' : await this.readBlob(entry.newOid),
+      entry.status === 'A' ? '' : decodeFakePatchText(await this.readBlobBytes(entry.oldOid)),
+      entry.status === 'D' ? '' : decodeFakePatchText(await this.readBlobBytes(entry.newOid)),
     )))).join('');
   }
 

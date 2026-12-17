@@ -1,46 +1,18 @@
+import { createMemoryMigrationHarness, takeBlockedNativeCalls, targetMcp } from '../../helpers/memory-migration-harness.js';
 import { execFileSync } from 'node:child_process';
-import { Server, Socket } from 'node:net';
+import { Socket } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createMemoryMigrationHarness, targetMcp } from '../../helpers/memory-migration-harness.js';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createMigrationFixture, sourceMcp, writeFixture } from '../../helpers/migration-fixture.js';
 import { barrier } from '../../helpers/scripted-migration-io.js';
-
-const guard = vi.hoisted(() => {
-  const violations: string[] = [];
-  const deny = (operation: string) => () => {
-    violations.push(operation);
-    throw new Error(`Native I/O forbidden in memory integration suite: ${operation}`);
-  };
-  return { violations, deny };
-});
-
-vi.mock('node:child_process', async importOriginal => {
-  const real = await importOriginal<typeof import('node:child_process')>();
-  const blocked = {
-    spawn: guard.deny('spawn'), spawnSync: guard.deny('spawnSync'),
-    exec: guard.deny('exec'), execSync: guard.deny('execSync'),
-    execFile: guard.deny('execFile'), execFileSync: guard.deny('execFileSync'), fork: guard.deny('fork'),
-  };
-  return { ...real, ...blocked, default: { ...real, ...blocked } };
-});
 
 type Harness = Awaited<ReturnType<typeof createMemoryMigrationHarness<Awaited<ReturnType<typeof createMigrationFixture>>>>>;
 let harness: Harness | undefined;
 
-beforeEach(() => {
-  guard.violations.length = 0;
-  vi.spyOn(Socket.prototype, 'connect').mockImplementation(guard.deny('net.connect'));
-  vi.spyOn(Server.prototype, 'listen').mockImplementation(guard.deny('net.listen'));
-  vi.spyOn(globalThis, 'fetch').mockImplementation(guard.deny('fetch'));
-});
-
 afterEach(async () => {
-  vi.restoreAllMocks();
   try {
     await harness?.close();
-    expect(guard.violations).toEqual([]);
   } finally {
     harness = undefined;
   }
@@ -72,7 +44,7 @@ describe('agent-free production migration', () => {
     expect(() => execFileSync(process.execPath, ['--version'])).toThrow('forbidden');
     expect(() => new Socket().connect(1, '127.0.0.1')).toThrow('forbidden');
     expect(() => fetch('http://127.0.0.1:1')).toThrow('forbidden');
-    expect(guard.violations.splice(0)).toEqual(['execFileSync', 'net.connect', 'fetch']);
+    expect(takeBlockedNativeCalls()).toEqual(['execFileSync', 'net.connect', 'fetch']);
   });
 
   it.each(['typescript', 'javascript'] as const)('runs Stages 0–5 with %s, scoped requests, and committed evidence', async language => {
