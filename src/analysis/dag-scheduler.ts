@@ -82,8 +82,6 @@ export interface UnitDagCriticalPathReport {
   readonly totalTasks: number;
   /** Exact intersection of units lying on ALL tied longest unit-DAG paths. */
   readonly unitsOnAllCriticalPaths: readonly string[];
-  /** Deterministic sample of tied longest unit-DAG paths (capped for safety on diamond chains). */
-  readonly criticalPaths: readonly (readonly string[])[];
   /** Per-unit breakdown sorted by `estimatedCost DESC, unitId ASC`. */
   readonly units: readonly UnitDagCriticalPathUnitEstimate[];
 }
@@ -354,8 +352,6 @@ export function classifyUnitExecutionMode(
   };
 }
 
-const MAX_ENUMERATED_CRITICAL_PATHS = 16;
-
 /**
  * Compute an execution-aware unit-DAG critical-path projection for a frozen plan.
  *
@@ -381,7 +377,6 @@ export function estimateUnitDagCriticalPath(
       totalEstimatedLines: 0,
       totalTasks: 0,
       unitsOnAllCriticalPaths: [],
-      criticalPaths: [],
       units: [],
     };
   }
@@ -442,7 +437,6 @@ export function estimateUnitDagCriticalPath(
   const dag = planDag({
     label: 'Unit DAG',
     nodes: unitIds.map((id) => ({ id, dependsOn: unitDeps.get(id), weight: metricsByUnit.get(id)!.estimatedCost })),
-    maxCriticalPaths: MAX_ENUMERATED_CRITICAL_PATHS,
   });
   const totalEstimatedCost = dag.criticalPathWeight;
   const units: UnitDagCriticalPathUnitEstimate[] = dag.topologicalOrder
@@ -468,7 +462,6 @@ export function estimateUnitDagCriticalPath(
     totalEstimatedLines,
     totalTasks,
     unitsOnAllCriticalPaths: dag.nodesOnAllCriticalPaths,
-    criticalPaths: dag.criticalPaths,
     units,
   };
 }
@@ -598,7 +591,6 @@ export function computeStage3SchedulePriorities(
       id: unit.id, dependsOn: unitDeps.get(unit.id),
       weight: internalByUnit.get(unit.id)!.unitSerializedCost,
     })),
-    maxCriticalPaths: 0,
   });
   const unitSerialDag = planDag({
     label: 'Unit DAG serial steps',
@@ -606,7 +598,6 @@ export function computeStage3SchedulePriorities(
       id: unit.id, dependsOn: unitDeps.get(unit.id),
       weight: internalByUnit.get(unit.id)!.unitSerialSteps,
     })),
-    maxCriticalPaths: 0,
   });
   const unitsById = new Map<string, Stage3UnitScheduleInfo>();
 
@@ -806,7 +797,6 @@ export async function runUnitDagStage3<TUnitOut>(
         label: 'Unit DAG',
         nodes: plan.units.map((unit) => ({ id: unit.id, dependsOn: unit.dependsOn })),
         completed: preCompleted,
-        maxCriticalPaths: 0,
       }).readyOrder)
     : undefined;
   const eligible = eligibleIds ? plan.units.filter((unit) => eligibleIds.has(unit.id)) : plan.units;

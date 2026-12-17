@@ -316,11 +316,7 @@ describe('analysis/dag-scheduler', () => {
     const report = estimateUnitDagCriticalPath(plan, 4);
     expect(report.totalEstimatedCost).toBe(12);
     expect(report.unitsOnAllCriticalPaths).toEqual(['app', 'core']);
-    expect(report.criticalPaths).toEqual([
-      ['core', 'left', 'app'],
-      ['core', 'right', 'app'],
-    ]);
-
+    expect(report).not.toHaveProperty('criticalPaths');
     const byId = new Map(report.units.map((u) => [u.unitId, u]));
     expect(byId.get('left')).toMatchObject({
       mode: 'wide-unit',
