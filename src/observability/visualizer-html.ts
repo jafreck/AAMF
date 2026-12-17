@@ -26,7 +26,7 @@ import {
   type TaskGraphLayout,
   type UnitGraphLayout,
 } from './graph-layout.js';
-import { formatCostUsd } from './node-inspector.js';
+import { formatCostUsd as formatCostUsdImpl } from './node-inspector.js';
 import { formatUsageCoverage } from './usage.js';
 import type {
   ProgressSnapshot,
@@ -41,17 +41,31 @@ import type {
   Stage4WaveWorkerSummary,
 } from './progress.js';
 import { renderVisualizerClientScript } from './visualizer-ui/client.js';
+import {
+  formatStage4RoundPillLabel as formatStage4RoundPillLabelImpl,
+  formatStage4StepperRoundLabel as formatStage4StepperRoundLabelImpl,
+  serializeConvergenceFunctions,
+} from './visualizer-ui/convergence-format.js';
 import { renderVisualizerStyles } from './visualizer-ui/styles.js';
 import {
   EDGE_COLORS,
-  escapeHtml,
-  formatCompactDuration,
-  formatDuration,
+  escapeHtml as escapeHtmlImpl,
+  formatCompactDuration as formatCompactDurationImpl,
+  formatDuration as formatDurationImpl,
   renderGraphSvg,
-  truncateText,
+  truncateText as truncateTextImpl,
 } from './visualizer-ui/svg.js';
 
+const escapeHtml = escapeHtmlImpl;
+const formatDuration = formatDurationImpl;
+const formatCompactDuration = formatCompactDurationImpl;
+const formatCostUsd = formatCostUsdImpl;
+const truncateText = truncateTextImpl;
+const formatStage4RoundPillLabel = formatStage4RoundPillLabelImpl;
+const formatStage4StepperRoundLabel = formatStage4StepperRoundLabelImpl;
+
 export { escapeHtml, renderGraphSvg };
+export { formatStage4RoundPillLabel, formatStage4StepperRoundLabel };
 
 export interface VisualizerRenderOptions {
   /** SSE endpoint path for live updates (omitted for static offline snapshots). */
@@ -78,10 +92,10 @@ export function computeTopologyHash(snapshot: ProgressSnapshot): string {
     .sort()
     .join('|');
   const taskSig = snapshot.tasks
-    .map((t) => `${t.taskId}@${t.unitId}:${[...t.dependsOn].sort().join(',')}:${t.estimatedLines ?? 0}`)
+    .map((t) => `${t.taskId}@${t.unitId}:${[...t.dependsOn].sort().join(',')}:${t.estimatedLines ?? 0}:${[...(t.ownedPaths ?? [])].sort().join(',')}`)
     .sort()
     .join('|');
-  return createHash('sha256').update(`${unitSig}#${taskSig}`).digest('hex').slice(0, 16);
+  return createHash('sha256').update(`${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? {})}`).digest('hex').slice(0, 16);
 }
 
 const DEFAULT_STAGES: readonly { readonly stage: number; readonly shortLabel: string; readonly title: string }[] =
@@ -572,80 +586,11 @@ function renderStage5WorkPackageRowHtml(round: Stage4RoundView, refMs: number): 
   }).join('');
 }
 
-export function formatStage4StepperRoundLabel(
-  s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
+function renderStage4PanelContentHtml(
+  s4: Stage4ProgressView,
+  stageNum: 4 | 5 = 4,
+  options: { readonly refMs?: number; readonly elapsedMs?: number; readonly unitFilter?: string; readonly kindFilter?: string } = {},
 ): string {
-  const currentRound = s4.currentRound;
-  if (currentRound <= 0) return 'init';
-
-  const maxRounds = s4.maxRounds;
-  const sessionRound = s4.currentSessionRound;
-
-  const sessionKeys = new Set<string | number>();
-  for (const r of s4.rounds ?? []) {
-    if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
-    if (r.sessionId) sessionKeys.add(r.sessionId);
-    else if (r.sessionIndex !== undefined) sessionKeys.add(r.sessionIndex);
-  }
-  const hasMultipleSessions = sessionKeys.size > 1;
-
-  if (maxRounds === undefined) {
-    if (sessionRound !== undefined && currentRound > sessionRound) {
-      return `R${currentRound} · S${sessionRound}`;
-    }
-    return `R${currentRound}`;
-  }
-
-  if (sessionRound !== undefined && currentRound > sessionRound) {
-    return `R${currentRound} · S${sessionRound}/${maxRounds}`;
-  }
-
-  if (hasMultipleSessions || currentRound > maxRounds) {
-    return sessionRound !== undefined && sessionRound <= maxRounds
-      ? `R${currentRound} · S${sessionRound}/${maxRounds}`
-      : `R${currentRound}`;
-  }
-
-  return `R${currentRound}/${maxRounds}`;
-}
-
-export function formatStage4RoundPillLabel(
-  s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
-): string {
-  const currentRound = s4.currentRound;
-  const maxRounds = s4.maxRounds;
-  const sessionRound = s4.currentSessionRound;
-
-  const sessionKeys = new Set<string | number>();
-  for (const r of s4.rounds ?? []) {
-    if (r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle') continue;
-    if (r.sessionId) sessionKeys.add(r.sessionId);
-    else if (r.sessionIndex !== undefined) sessionKeys.add(r.sessionIndex);
-  }
-  const hasMultipleSessions = sessionKeys.size > 1;
-
-  if (maxRounds === undefined) {
-    if (currentRound <= 0) return 'Starting…';
-    if (sessionRound !== undefined && currentRound > sessionRound) {
-      return `Round ${currentRound} · session ${sessionRound}`;
-    }
-    return `Round ${currentRound}`;
-  }
-
-  if (sessionRound !== undefined && currentRound > sessionRound) {
-    return `Round ${currentRound} · session ${sessionRound}/${maxRounds}`;
-  }
-
-  if (hasMultipleSessions || currentRound > maxRounds) {
-    return sessionRound !== undefined && sessionRound <= maxRounds
-      ? `Round ${currentRound} · session ${sessionRound}/${maxRounds}`
-      : `Round ${currentRound} (budget ${maxRounds}/session)`;
-  }
-
-  return `Round ${currentRound} / ${maxRounds}`;
-}
-
-function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 4): string {
   const stageTitle =
     stageNum === 5
       ? 'Stage 5: Cross-Unit Parity Audit &amp; Finalization'
@@ -672,7 +617,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
       : '<div class="muted">Cold-cache workspace verification in progress — gate results will appear once the first pass completes.</div>';
 
   const newestRounds = [...s4.rounds].reverse();
-  const refMs = s4.updatedAt ? Date.parse(s4.updatedAt) : Number.NaN;
+  const refMs = options.refMs ?? (s4.updatedAt ? Date.parse(s4.updatedAt) : Number.NaN);
   const activeBannerHtml = renderStage4ActiveBannerHtml(s4, refMs);
   let lastSessionIdx: number | undefined;
   const roundsRowsHtml = newestRounds
@@ -683,9 +628,11 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
         lastSessionIdx = r.sessionIndex;
       }
       const scopeTag =
-        r.scopeId && r.scopeId !== 'verified'
+        r.scopeId && r.scopeId !== 'verified' && r.scopeId !== 'oracle'
           ? ` <span class="stage4-scope-tag">${escapeHtml(r.scopeId)}</span>`
           : '';
+      const verifyMeta = r.verifyDurationMs !== undefined && r.verifyDurationMs > 0
+        ? `<div class="card-meta">${escapeHtml(formatCompactDuration(r.verifyDurationMs))}</div>` : '';
       const gateBadges = r.gates
         .map(
           (g) =>
@@ -776,7 +723,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
       }
       return (
         `${divider}<tr>`
-        + `<td class="stage4-col-round"><strong>#${r.round}</strong>${scopeTag}</td>`
+        + `<td class="stage4-col-round"><strong>#${r.round}</strong>${scopeTag}${verifyMeta}</td>`
         + `<td class="stage4-col-tree"><code>${escapeHtml(r.treeOid.slice(0, 8))}</code></td>`
         + `<td class="stage4-col-gates"><div class="stage4-mini-gates">${gateBadges}</div></td>`
         + `<td class="stage4-col-findings num">${r.findingCount}${deltaHtml}</td>`
@@ -813,20 +760,38 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
     .sort(([, a], [, b]) => b - a)
     .map(([kind, cnt]) => `${kind}: ${cnt}`)
     .join(' · ');
+  const unitFilter = options.unitFilter ?? 'all';
+  const kindFilter = options.kindFilter ?? 'all';
+  const kindPills = Object.entries(ob.byKind).sort(([, a], [, b]) => b - a);
+  const kindPillsHtml = kindPills.length > 0
+    ? `<div class="stage4-ob-chips"><button type="button" class="stage4-ob-chip${kindFilter === 'all' ? ' active' : ''}" data-s4-ob-kind="all">All kinds <span class="stage4-ob-count">${ob.total}</span></button>`
+      + kindPills.map(([kind, count]) => `<button type="button" class="stage4-ob-chip${kindFilter === kind ? ' active' : ''}" data-s4-ob-kind="${escapeHtml(kind)}">${escapeHtml(kind)} <span class="stage4-ob-count">${count}</span></button>`).join('')
+      + '</div>' : '';
   const obChipsHtml =
     ob.byUnit.length > 0
-      ? ob.byUnit
+      ? `<button type="button" class="stage4-ob-chip${unitFilter === 'all' ? ' active' : ''}" data-s4-ob-unit="all">All units</button>`
+        + ob.byUnit
           .map(
             (bucket) =>
-              `<button type="button" class="stage4-ob-chip" data-s4-ob-unit="${escapeHtml(bucket.unitId)}">`
+              `<button type="button" class="stage4-ob-chip${unitFilter === bucket.unitId ? ' active' : ''}" data-s4-ob-unit="${escapeHtml(bucket.unitId)}">`
               + `<strong>${escapeHtml(bucket.unitId)}</strong>`
               + `<span class="stage4-ob-count">${bucket.count}</span>`
               + '</button>',
           )
           .join('')
       : '<span class="mini-badge mini-ok">✓ All obligations closed</span>';
+  const obItems = (ob.items ?? []).filter((item) =>
+    (unitFilter === 'all' || item.unitId === unitFilter) && (kindFilter === 'all' || item.kind === kindFilter));
+  const obItemsHtml = obItems.length > 0
+    ? `<details class="collapsible-section" data-details-key="s4-open-obligations"${unitFilter !== 'all' || kindFilter !== 'all' ? ' open' : ''}><summary>Individual Open Obligations (${obItems.length})</summary><div class="collapsible-body">`
+      + '<div class="data-table-wrap"><table class="data-table"><thead><tr><th>ID</th><th>Kind</th><th>Unit</th><th>Subject</th></tr></thead><tbody>'
+      + obItems.slice(0, 120).map((item) => `<tr><td class="mono">${escapeHtml(item.id)}</td><td><span class="mini-badge mini-warn">${escapeHtml(item.kind)}</span></td>`
+        + `<td><button type="button" class="dep-chip" data-inspect-kind="unit" data-inspect-id="${escapeHtml(item.unitId)}">${escapeHtml(item.unitId)}</button></td>`
+        + `<td>${escapeHtml(item.subject)}</td></tr>`).join('')
+      + '</tbody></table></div></div></details>' : '';
 
-  const activeElapsed = s4.activeElapsedMs ?? s4.elapsedMs;
+  const activeElapsed = options.elapsedMs ?? s4.activeElapsedMs ?? s4.elapsedMs;
+  const calTip = s4.calendarElapsedMs !== undefined ? `Calendar span: ${formatDuration(s4.calendarElapsedMs)}` : '';
   return (
     '<div class="stage4-head">'
     + '<div class="stage4-head-left">'
@@ -835,7 +800,7 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(roundLabel)}</span>`
     + '</div>'
     + '<div class="stage4-head-right">'
-    + `<span class="stage4-meta-text" id="stage4-meta-text">${stageShortName} estimate: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
+    + `<span class="stage4-meta-text" id="stage4-meta-text" title="${escapeHtml(calTip)}">${stageShortName} estimate: ${escapeHtml(formatCostUsd(s4.totalCostUsd))} · Elapsed: <span id="stage4-elapsed">${escapeHtml(formatDuration(activeElapsed))}</span></span>`
     + '<button type="button" class="ctrl-btn" id="s4-view-stage3-btn">View Stage 3 Graph →</button>'
     + '</div>'
     + '</div>'
@@ -857,11 +822,20 @@ function renderStage4PanelContentHtml(s4: Stage4ProgressView, stageNum: 4 | 5 = 
     + finHtml
     + '<div class="stage4-section">'
     + `<div class="stage4-section-head"><span>Open Obligations (${ob.total})</span>${kindSummary ? `<span class="card-meta">${escapeHtml(kindSummary)}</span>` : ''}</div>`
+    + kindPillsHtml
     + `<div class="stage4-ob-chips">${obChipsHtml}</div>`
+    + obItemsHtml
     + '</div>'
     + '</div>'
   );
 }
+
+const convergenceBrowserFunctions = [
+  shortStage4GateLabel, getStage4StatusPresentation, renderStage4GateCardHtml, renderStage4FamilyChipsHtml,
+  renderStage4WavePillHtml, renderStage4WorkerDurationHtml, normalizeActiveInvocationsAsWave,
+  renderStage4FanoutPanelHtml, renderStage4ActiveBannerHtml, renderStage4WaveDetailsRowHtml,
+  renderStage5WorkPackageRowHtml, renderStage4PanelContentHtml,
+];
 
 function renderStagesStrip(snapshot: ProgressSnapshot, runStatus: RunProcessStatus): string {
   const stageMap = new Map((snapshot.stages ?? []).map((s) => [s.stage, s]));
@@ -1206,7 +1180,7 @@ export function renderVisualizerPayloadHtml(
   </div>
 
   <script id="aamf-config" type="application/json">${embeddedConfig}</script>
-  <script>${renderVisualizerClientScript()}</script>
+  <script>${renderVisualizerClientScript(serializeConvergenceFunctions(convergenceBrowserFunctions))}</script>
 </body>
 </html>
 `;
