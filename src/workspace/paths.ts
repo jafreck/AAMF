@@ -16,13 +16,27 @@ export function authoredDeltaFromDiffs(
 }
 
 export function normalizeRelPath(p: string): string {
-  return posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+  return posix.normalize(p.trim().replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+}
+
+/** Prefixes may explicitly name the workspace root; repository file paths may not. */
+export function normalizeUnitTargetPath(targetPath: string): string | undefined {
+  const trimmed = targetPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return undefined;
+  const slashes = trimmed.replaceAll('\\', '/');
+  if (slashes.startsWith('/') || /^[A-Za-z]:/.test(slashes)) return undefined;
+  if (slashes.split('/').includes('..')) return undefined;
+  const norm = normalizeRelPath(slashes);
+  return norm === '' || norm === '.' ? '.' : norm;
 }
 
 export function isPathInsidePrefix(filePath: string, prefixPath: string): boolean {
-  const file = normalizeRelPath(filePath);
-  const owned = normalizeRelPath(prefixPath);
-  if (owned === '' || owned === '.') return true;
+  const file = normalizeRepoRelativePath(filePath);
+  const owned = normalizeUnitTargetPath(prefixPath);
+  if (prefixPath.trim() === '' || owned === '.') {
+    return file !== undefined || normalizeUnitTargetPath(filePath) === '.';
+  }
+  if (!file || !owned) return false;
   return file === owned || file.startsWith(`${owned}/`);
 }
 
@@ -68,7 +82,7 @@ export function normalizeRepoRelativePath(raw: string): string | undefined {
   if (slashes.startsWith('/') || /^[A-Za-z]:/.test(slashes)) return undefined;
   const segments = slashes.split('/');
   if (segments.some((seg) => seg === '..')) return undefined;
-  const norm = posix.normalize(slashes.replace(/^\.\//, '')).replace(/\/+$/, '');
+  const norm = normalizeRelPath(slashes);
   if (!norm || norm === '.' || norm === '..' || norm.startsWith('../') || norm.startsWith('/')) {
     return undefined;
   }
@@ -85,39 +99,134 @@ export function normalizeUniqueRepoRelativePaths(paths: readonly string[] | unde
   return [...unique].sort();
 }
 
-export function matchPathToCompilationUnit(
-  relPath: string,
-  units: readonly CompilationUnitSpec[] | undefined,
-): CompilationUnitSpec | undefined {
-  if (!units || units.length === 0) return undefined;
-  const normFile = normalizeRepoRelativePath(relPath);
-  if (!normFile) return undefined;
-  const sortedByPath = [...units].sort((a, b) => b.targetPath.length - a.targetPath.length);
-  for (const unit of sortedByPath) {
-    const normPath = normalizeUnitTargetPath(unit.targetPath);
-    if (!normPath) continue;
-    if (normFile === normPath || normFile.startsWith(`${normPath}/`)) {
-      return unit;
-    }
+export function normalizeUniqueRepoPrefixes(paths: readonly string[] | undefined): string[] {
+  const unique = new Set<string>();
+  for (const path of paths ?? []) {
+    const norm = normalizeUnitTargetPath(path);
+    if (norm) unique.add(norm);
   }
-  return undefined;
+  return [...unique].sort();
 }
 
-export function normalizeUnitTargetPath(targetPath: string): string | undefined {
-  const norm = posix
-    .normalize(targetPath.replaceAll('\\', '/').replace(/^\.\//, ''))
-    .replace(/\/+$/, '');
-  if (!norm || norm === '.' || norm === '..') return undefined;
-  return norm;
+export function matchPathToCompilationUnit<T extends Pick<CompilationUnitSpec, 'id' | 'targetPath'>>(
+  relPath: string,
+  units: readonly T[] | undefined,
+): T | undefined {
+  if (!units || units.length === 0) return undefined;
+  const normFile = normalizeRepoRelativePath(relPath);
+  if (!normFile) {
+    return normalizeUnitTargetPath(relPath) === '.'
+      ? [...units].filter((unit) => normalizeUnitTargetPath(unit.targetPath) === '.')
+        .sort((a, b) => a.id.localeCompare(b.id))[0]
+      : undefined;
+  }
+  return units
+    .map((unit) => ({ unit, prefix: normalizeUnitTargetPath(unit.targetPath) }))
+    .filter((entry): entry is { unit: T; prefix: string } => entry.prefix !== undefined)
+    .filter(({ prefix }) => isPathInsidePrefix(normFile, prefix))
+    .sort((a, b) => (b.prefix === '.' ? 0 : b.prefix.length) - (a.prefix === '.' ? 0 : a.prefix.length)
+      || a.unit.id.localeCompare(b.unit.id))[0]?.unit;
 }
 
 export function isPathUnderPrefix(filePath: string, prefix: string): boolean {
-  const norm = filePath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  return norm === prefix || norm.startsWith(`${prefix}/`);
+  const file = normalizeUnitTargetPath(filePath);
+  const owned = normalizeUnitTargetPath(prefix);
+  if (!file || !owned) return false;
+  return owned === '.' || file === owned || file.startsWith(`${owned}/`);
 }
 
 export function pathsOverlapHierarchy(a: string, b: string): boolean {
   return isPathUnderPrefix(a, b) || isPathUnderPrefix(b, a);
+}
+
+/** Concrete repair prefixes win; an unusable list falls back to the file evidence. */
+export function effectiveRepairPaths(finding: {
+  readonly filePath?: string;
+  readonly repairPaths?: readonly string[];
+}): string[] {
+  const repairs = normalizeUniqueRepoPrefixes(finding.repairPaths);
+  if (repairs.length > 0) return repairs;
+  const file = finding.filePath ? normalizeRepoRelativePath(finding.filePath) : undefined;
+  return file ? [file] : [];
+}
+
+export function matchedUnitIds<T extends Pick<CompilationUnitSpec, 'id' | 'targetPath'>>(
+  paths: readonly string[],
+  units: readonly T[] | undefined,
+): string[] {
+  const matched = new Set<string>();
+  for (const path of paths) {
+    const unit = matchPathToCompilationUnit(path, units);
+    if (unit) matched.add(unit.id);
+  }
+  return [...matched].sort();
+}
+
+export interface ConflictComponentOptions<T> {
+  readonly paths: (item: T) => readonly string[];
+  readonly connect?: (a: T, b: T) => boolean;
+  readonly unscoped?: 'separate' | 'together';
+  readonly mergeOrder?: boolean;
+}
+
+/** Union overlapping footprints without collapsing unrelated files in the same unit. */
+export function buildConflictComponents<T>(items: readonly T[], options: ConflictComponentOptions<T>): T[][] {
+  const paths = items.map(options.paths);
+  const connected = (a: number, b: number): boolean =>
+    Boolean(options.connect?.(items[a]!, items[b]!))
+    || paths[a]!.some((p) => paths[b]!.some((q) => pathsOverlapHierarchy(p, q)));
+  if (options.mergeOrder) {
+    const groups: Array<{ items: T[]; indices: number[] }> = [];
+    for (let i = 0; i < items.length; i++) {
+      const matching = groups.filter((group) => group.indices.some((j) =>
+        connected(j, i) || (options.unscoped === 'together' && paths[j]!.length === 0 && paths[i]!.length === 0),
+      ));
+      if (matching.length === 0) {
+        groups.push({ items: [items[i]!], indices: [i] });
+      } else {
+        const first = matching[0]!;
+        first.items.push(items[i]!);
+        first.indices.push(i);
+        for (const other of matching.slice(1)) {
+          first.items.push(...other.items);
+          first.indices.push(...other.indices);
+          groups.splice(groups.indexOf(other), 1);
+        }
+      }
+    }
+    return groups.map((group) => group.items);
+  }
+  const parent = items.map((_, i) => i);
+  const find = (i: number): number => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]!]!;
+      i = parent[i]!;
+    }
+    return i;
+  };
+  const union = (a: number, b: number): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+  let unscoped: number | undefined;
+  for (let i = 0; i < items.length; i++) {
+    if (paths[i]!.length === 0 && options.unscoped === 'together') {
+      if (unscoped === undefined) unscoped = i;
+      else union(unscoped, i);
+    }
+    for (let j = 0; j < i; j++) {
+      if (connected(j, i)) union(j, i);
+    }
+  }
+  const groups = new Map<number, T[]>();
+  for (let i = 0; i < items.length; i++) {
+    const root = find(i);
+    const group = groups.get(root);
+    if (group) group.push(items[i]!);
+    else groups.set(root, [items[i]!]);
+  }
+  return [...groups.values()];
 }
 
 const OS_METADATA_EXCLUDES: ReadonlySet<string> = new Set([

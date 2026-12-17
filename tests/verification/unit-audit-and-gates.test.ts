@@ -9,9 +9,12 @@ import {
   extractChangedDiffInfo,
   filterCausalReauditFindings,
   getStructuralBlockingAuditFindings,
+  FindingIndex,
+  findingIdentityKey,
   partitionUnitAuditRepairs,
   reconcileAuditVerdicts,
   routeAuditFindings,
+  uniqueFindingId,
 } from '../../src/verification/index.js';
 import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
 import {
@@ -58,6 +61,63 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, status: 'incomplete' }] })).toEqual(prior);
     const routed = routeAuditFindings([finding('cross', 'crates/vfs/src/io.rs')], 'crates/core', [{ id: 'core', targetPath: 'crates/core' }, { id: 'vfs', targetPath: 'crates/vfs' }]);
     expect(routed.outOfUnitFindings[0]?.owningUnitId).toBe('vfs');
+  });
+
+  it('normalizes unit root and repair footprints without confusing sibling barrels or unscoped findings', () => {
+    const finding = (id: string, repairPaths?: string[]): GateFinding => ({
+      id, severity: 'major', category: 'parity', message: id, ...(repairPaths ? { repairPaths } : {}),
+    });
+    const groups = partitionUnitAuditRepairs([
+      finding('a', ['./crates/core/src/lib.rs']),
+      finding('b', ['crates/core/src/sub/mod.rs']),
+      finding('c', ['crates/core/src/sub/deep/file.rs']),
+      finding('d', ['crates\\core\\src\\sub\\deep']),
+      finding('e', ['crates/core-extra/src/lib.rs']),
+      finding('f'),
+    ], './crates/core/');
+    expect(groups.map((group) => group.map((f) => f.id))).toEqual([['a', 'b'], ['c', 'd'], ['e', 'f']]);
+    expect(partitionUnitAuditRepairs([
+      finding('a', ['.']), finding('b', ['src/file.rs']), finding('c'),
+    ], '.').map((group) => group.map((f) => f.id))).toEqual([['a', 'b'], ['c']]);
+
+    const units = [
+      { id: 'root', targetPath: '.' },
+      { id: 'core', targetPath: './crates/core/' },
+      { id: 'nested', targetPath: 'crates/core/nested' },
+      { id: 'sibling', targetPath: 'crates/core-extra' },
+    ];
+    const routed = routeAuditFindings([
+      finding('nested', ['crates\\core\\nested\\file.rs']),
+      finding('sibling', ['crates/core-extra/lib.rs']),
+      finding('root', ['LICENSE.md']),
+      finding('unscoped'),
+    ], 'crates/core', units);
+    expect(routed.inUnitFindings.map((f) => f.id)).toEqual(['unscoped']);
+    expect(routed.outOfUnitFindings.map((entry) => [entry.finding.id, entry.owningUnitId])).toEqual([
+      ['nested', 'nested'], ['sibling', 'sibling'], ['root', 'root'],
+    ]);
+    expect(routeAuditFindings([finding('nested', ['crates/core/nested/file.rs'])], '.', units)
+      .outOfUnitFindings[0]?.owningUnitId).toBe('nested');
+  });
+
+  it('indexes raw and diagnostic aliases without conflating ambiguous IDs and preserves shard collision IDs', () => {
+    const index = new FindingIndex<string>();
+    index.add({ id: 'hash-1', gateName: 'gate', aliases: ['raw-1', 'ambiguous'], value: 'one' });
+    index.add({ id: 'hash-2', gateName: 'gate', aliases: ['ambiguous'], value: 'two' });
+    index.add({ id: 'raw-1', gateName: 'other', aliases: ['hash-1'], value: 'three' });
+    expect(index.get('hash-1', 'gate')?.value).toBe('one');
+    expect(index.get('raw-1', 'gate')?.value).toBe('one');
+    expect(index.get('raw-1', 'other')?.value).toBe('three');
+    expect(index.get('ambiguous', 'gate')).toBeUndefined();
+    expect(index.get('hash-1')?.value).toBe('one');
+    const f: GateFinding = { id: 'F1', filePath: './src/a.rs', line: 2, category: 'parity', severity: 'major', message: 'first' };
+    const changed = { ...f, filePath: 'src\\a.rs', message: 'changed' };
+    expect(findingIdentityKey(f)).toBe(findingIdentityKey(changed));
+    expect(findingIdentityKey(f)).not.toBe(findingIdentityKey({ ...f, line: 3 }));
+    const used = new Set(['F1', 'shard:F1']);
+    expect(uniqueFindingId('F1', 'shard', used)).toBe('shard:F1:2');
+    expect(uniqueFindingId('F1', 'shard', used)).toBe('shard:F1:3');
+    expect(uniqueFindingId('shard:F1', 'other', used)).toBe('other:shard:F1');
   });
   it('shards large units (> 5k LOC or > 6 files) deterministically into bounded logical submodule shards', () => {
     const small = buildUnitAuditShards([

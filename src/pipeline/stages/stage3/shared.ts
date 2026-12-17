@@ -1,12 +1,12 @@
 import type { PipelineContext } from '../../runtime/context.js';
-import { basename, posix } from 'node:path';
+import { basename } from 'node:path';
 import { extractTargetApiSignatures } from '../../../analysis/index.js';
 import { type CompilationUnitSpec } from '../../../spec/index.js';
 import {
   type AuthoredFileContent, type BoundGateStep, withVerificationTree, } from '../../../verification/index.js';
 import { CandidateWorkspace } from '../../../workspace/index.js';
 import {
-  isPathInsidePrefix } from '../../types.js';
+  isPathInsidePrefix, normalizeRelPath } from '../../../workspace/paths.js';
 
 export function buildUnitStructuralGuidance(
   unit: Pick<CompilationUnitSpec, 'id' | 'dependsOn' | 'isPublicBoundary'>,
@@ -25,7 +25,7 @@ export function buildUnitStructuralGuidance(
   return lines.length > 0 ? { 'Structural Wiring & Public Boundary Contract': lines.join('\n') } : {};
 }
 
-export const normPath = (p: string): string => posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
+export const normPath = normalizeRelPath;
 
 export const GENERIC_INDEX_BASENAMES: ReadonlySet<string> = new Set([
   'mod.rs', 'lib.rs', 'main.rs', 'index.ts', 'index.js', 'index.mjs', '__init__.py',

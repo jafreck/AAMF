@@ -39,6 +39,7 @@ import {
   filterFindingsForCluster,
   formatStage4FailureSummaryMarkdown,
   isPureTimeoutOracleFailure,
+  mergeOwnershipBlockedFindings,
   normalizeRepoRelativePath,
   partitionStage4FailureClusters,
   reconcileStage4PendingHandoff,
@@ -4147,6 +4148,37 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(partialRecon.cleared.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:threads']);
   });
 
+  it('keeps raw/diagnostic handoff aliases compatible and isolates colliding IDs by gate', () => {
+    const cluster = {
+      clusterIndex: 0, clusterId: 'cluster-1', label: 'app', families: ['unit:app'], targetUnits: ['app'],
+      items: [
+        { gateName: 'gate-a', subject: 'src/a.rs:2', family: 'unit:app', targetUnit: 'app', findingId: 'raw', diagnosticFindingId: 'hash', reason: 'a', rawLine: 'a' },
+        { gateName: 'gate-b', subject: 'src/b.rs:2', family: 'unit:app', targetUnit: 'app', findingId: 'raw', diagnosticFindingId: 'hash-b', reason: 'b', rawLine: 'b' },
+      ],
+      summary: 'app',
+    };
+    const findings = [
+      { id: 'hash', rawId: 'raw', gateName: 'gate-a', tier: 3 as const, severity: 'major' as const, category: 'parity', message: 'a', filePath: 'src/a.rs', occurrences: 1 },
+      { id: 'hash-b', rawId: 'raw', gateName: 'gate-b', tier: 3 as const, severity: 'major' as const, category: 'parity', message: 'b', filePath: 'src/b.rs', occurrences: 1 },
+    ];
+    const validation = validateOwnershipBlockedFindings({
+      cluster, clusterFindings: findings, boundaries: { ownedPaths: ['src/a.rs'], siblingOwnedPaths: [] },
+      output: { blockedFindings: [
+        { findingId: 'raw', reason: 'ownership', requiredPaths: ['src/shared.rs'] },
+        { findingId: 'hash', reason: 'ownership', requiredPaths: ['./src/shared.rs'] },
+      ] },
+    });
+    expect(validation.accepted).toEqual([expect.objectContaining({ findingId: 'hash', rawFindingId: 'raw', gateName: 'gate-a' })]);
+    expect(validation.rejectedReasons).toHaveLength(1);
+    expect(filterFindingsForCluster(findings, cluster, ['src/a.rs', 'src/b.rs']).map((finding) => finding.id))
+      .toEqual(['hash', 'hash-b']);
+    const first = validation.accepted[0]!;
+    const next = { ...first, findingId: 'new-hash', requiredPaths: ['src/extra.rs'] };
+    expect(mergeOwnershipBlockedFindings([[first], [next]])).toEqual([
+      { ...first, requiredPaths: ['src/extra.rs', 'src/shared.rs'] },
+    ]);
+  });
+
   it('schedules a guaranteed serial follow-up on the merged tree when one wave worker succeeds and another reports ownership-blocked findings (including partial edits)', async () => {
     const root = await makeTempDir('wave-ownership-handoff');
     const sourceDir = join(root, 'source');
@@ -4447,6 +4479,9 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       const saved = ledgerMid.loadStage4PendingHandoff(0, 'oracle');
       expect(saved).toBeDefined();
       expect(saved!.blockedFindings).toHaveLength(2);
+      expect(saved!.blockedFindings.map((finding) => finding.findingId)).toEqual([
+        'crates/compiler/src/impl_compiler.rs:10', 'crates/compiler/src/impl_compiler.rs:20',
+      ]);
       expect(saved!.blockedFindings[0]?.requiredPaths).toEqual(['crates/engine/src/impl_engine.rs']);
     } finally {
       ledgerMid.close();
@@ -4468,6 +4503,8 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
         session2SerialSawMergedEdit = eng.includes('ENGINE_SIBLING_FIXED');
         expect(req.prompt).toContain('Ownership-Blocked Findings From Prior Parallel Wave');
+        expect(req.prompt).toContain('crates/compiler/src/impl_compiler.rs:10');
+        expect(req.prompt).toContain('crates/compiler/src/impl_compiler.rs:20');
         await writeTargetFile(
           req.cwd,
           'crates/engine/src/impl_engine.rs',

@@ -14,13 +14,15 @@ import type { ResolverOutput } from '../../../agents/index.js';
 import type {
   CompilationUnitSpec, GateFinding, GateResult, Stage4OwnershipBlockedFinding, } from '../../../spec/contracts.js';
 import {
-  type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../../../verification/index.js';
+  FindingIndex, type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { boundLine, extractStage4FailureItems, normalizeFailureReason, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
 export { boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
 export { runWarmDeterministicGates } from '../../convergence/policy.js';
 export { buildStage4DeterministicGateSteps } from '../../../verification/workspace/gates.js';
-import { isPathUnderPrefix, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy } from '../../../workspace/paths.js';
+import {
+  buildConflictComponents, effectiveRepairPaths, isPathUnderPrefix, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy,
+} from '../../../workspace/paths.js';
 export { normalizeRepoRelativePath, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { SpanStatus } from '../../../workspace/run-ledger.js';
 import { runWarmDeterministicGates, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
@@ -195,7 +197,12 @@ function buildClusterSummary(
 export function partitionStage4FailureClusters(
   input: PartitionStage4FailureClustersInput,
 ): Stage4FailurePartition {
-  const items = extractStage4FailureItems(input.results, input.units);
+  const rawByGate = new Map(input.results.map((gate) => [gate.gateName, gate.findings]));
+  const items = extractStage4FailureItems(input.results, input.units).map((item) => {
+    const raw = item.findingId ? rawByGate.get(item.gateName)?.find((finding) => finding.id === item.findingId) : undefined;
+    const paths = effectiveRepairPaths({ repairPaths: raw?.repairPaths ?? item.repairPaths });
+    return paths.length > 0 ? { ...item, repairPaths: paths } : item;
+  });
 
   // Build family groups sorted deterministically (count desc, family name asc)
   const byFamily = new Map<string, Stage4FailureItem[]>();
@@ -302,21 +309,6 @@ export function partitionStage4FailureClusters(
   // Combine families with overlapping repair footprints (shared targetUnit or
   // overlapping explicit repairPaths) into indivisible ownership groups via
   // union-find, without merging along static compilation-unit dependencies.
-  const parent = families.map((_, i) => i);
-  const findRoot = (x: number): number => {
-    let curr = x;
-    while (parent[curr] !== curr) {
-      parent[curr] = parent[parent[curr]!]!;
-      curr = parent[curr]!;
-    }
-    return curr;
-  };
-  const unionIdx = (a: number, b: number): void => {
-    const ra = findRoot(a);
-    const rb = findRoot(b);
-    if (ra !== rb) parent[rb] = ra;
-  };
-
   const unitTargetPathById = new Map<string, string>();
   for (const unit of input.units ?? []) {
     const norm = normalizeUnitTargetPath(unit.targetPath);
@@ -329,57 +321,25 @@ export function partitionStage4FailureClusters(
       const unitPath = unitTargetPathById.get(u);
       if (unitPath) paths.add(unitPath);
     }
-    for (const rp of fam.repairPaths ?? []) {
-      paths.add(rp);
-    }
     for (const item of byFamily.get(fam.family) ?? []) {
-      if ((!item.repairPaths || item.repairPaths.length === 0) && item.filePath) {
-        paths.add(item.filePath);
-      }
+      for (const rp of effectiveRepairPaths(item)) paths.add(rp);
     }
     return [...paths].sort();
   });
 
-  for (let i = 0; i < families.length; i++) {
-    const famA = families[i]!;
-    const footA = effectiveFootprints[i]!;
-    for (let j = i + 1; j < families.length; j++) {
-      const famB = families[j]!;
-      const footB = effectiveFootprints[j]!;
-      const sharesUnit = famA.targetUnits.some((u) => famB.targetUnits.includes(u));
-      const sharesFootprint =
-        !sharesUnit
-        && footA.length > 0
-        && footB.length > 0
-        && footA.some((pa) => footB.some((pb) => pathsOverlapHierarchy(pa, pb)));
-      if (sharesUnit || sharesFootprint) {
-        unionIdx(i, j);
-      }
+  const components = buildConflictComponents(families.map((family, i) => ({ family, i })), {
+    paths: ({ i }) => effectiveFootprints[i]!,
+    connect: (a, b) => a.family.targetUnits.some((u) => b.family.targetUnits.includes(u)),
+  });
+  const ownershipGroups = components.map((component) => {
+    const group = { families: [] as string[], targetUnits: new Set<string>(), items: [] as Stage4FailureItem[] };
+    for (const { family } of component) {
+      group.families.push(family.family);
+      for (const u of family.targetUnits) group.targetUnits.add(u);
+      group.items.push(...byFamily.get(family.family)!);
     }
-  }
-
-  const groupMap = new Map<
-    number,
-    {
-      families: string[];
-      targetUnits: Set<string>;
-      items: Stage4FailureItem[];
-    }
-  >();
-  for (let i = 0; i < families.length; i++) {
-    const root = findRoot(i);
-    let group = groupMap.get(root);
-    if (!group) {
-      group = { families: [], targetUnits: new Set<string>(), items: [] };
-      groupMap.set(root, group);
-    }
-    const fam = families[i]!;
-    group.families.push(fam.family);
-    for (const u of fam.targetUnits) group.targetUnits.add(u);
-    group.items.push(...byFamily.get(fam.family)!);
-  }
-
-  const ownershipGroups = [...groupMap.values()].sort(
+    return group;
+  }).sort(
     (a, b) =>
       b.items.length - a.items.length
       || (a.families[0] ?? '').localeCompare(b.families[0] ?? ''),
@@ -629,7 +589,7 @@ export function resolveClusterPathBoundaries(
     }
     for (const item of cluster.items) {
       for (const rp of item.repairPaths ?? []) {
-        const normRp = normalizeRepoRelativePath(rp);
+        const normRp = normalizeUnitTargetPath(rp);
         if (!normRp) continue;
         if (![...owned].some((own) => isPathUnderPrefix(normRp, own))) owned.add(normRp);
       }
@@ -676,31 +636,38 @@ export function filterFindingsForCluster<T extends GateFinding>(
   if (findings.length === 0) return findings;
   const isSiblingOwned = (f: GateFinding): boolean => {
     if (siblingOwnedPaths.length === 0) return false;
-    const explicitRepairPaths = normalizeUniqueRepoRelativePaths(f.repairPaths);
+    const explicitRepairPaths = effectiveRepairPaths({ repairPaths: f.repairPaths });
     if (explicitRepairPaths.length > 0) {
       return explicitRepairPaths.some((rp) =>
         siblingOwnedPaths.some((sib) => isPathUnderPrefix(rp, sib)),
       );
     }
     if (!f.filePath) return false;
-    const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+    const normFile = normalizeRepoRelativePath(f.filePath);
+    if (!normFile) return false;
     return siblingOwnedPaths.some((sib) => isPathUnderPrefix(normFile, sib));
   };
-  const assignedIds = new Set<string>();
+  const assignedIds = new FindingIndex<true>();
   const subjectSet = new Set<string>();
   const clusterGateNames = new Set<string>();
   for (const item of cluster.items) {
-    subjectSet.add(item.subject);
+    const subject = normalizeRepoRelativePath(item.subject) ?? item.subject;
+    subjectSet.add(subject);
     clusterGateNames.add(item.gateName);
-    if (item.findingId) assignedIds.add(item.findingId);
-    if (item.diagnosticFindingId) assignedIds.add(item.diagnosticFindingId);
+    assignedIds.add({
+      id: item.diagnosticFindingId ?? item.findingId ?? item.subject,
+      gateName: item.gateName,
+      aliases: [item.findingId, item.subject],
+      value: true,
+    });
   }
   const matched = findings.filter((f) => {
     const rawId = 'rawId' in f && typeof f.rawId === 'string' ? f.rawId : undefined;
-    if (assignedIds.has(f.id) || (rawId !== undefined && assignedIds.has(rawId)) || subjectSet.has(f.id)) {
+    const gateName = 'gateName' in f && typeof f.gateName === 'string' ? f.gateName : undefined;
+    if (assignedIds.get(f.id, gateName) || (rawId !== undefined && assignedIds.get(rawId, gateName)) || subjectSet.has(f.id)) {
       return true;
     }
-    const explicitRepairPaths = normalizeUniqueRepoRelativePaths(f.repairPaths);
+    const explicitRepairPaths = effectiveRepairPaths({ repairPaths: f.repairPaths });
     if (explicitRepairPaths.length > 0) {
       if (
         explicitRepairPaths.some((rp) =>
@@ -712,7 +679,8 @@ export function filterFindingsForCluster<T extends GateFinding>(
       return false;
     }
     if (f.filePath) {
-      const normFile = f.filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+      const normFile = normalizeRepoRelativePath(f.filePath);
+      if (!normFile) return false;
       if (subjectSet.has(normFile) || subjectSet.has(f.filePath)) return true;
       if (f.line !== undefined && subjectSet.has(`${normFile}:${f.line}`)) return true;
       if (ownedPaths.some((own) => isPathUnderPrefix(normFile, own))) return true;
@@ -729,8 +697,8 @@ export function filterFindingsForCluster<T extends GateFinding>(
   // Fall back only to coarse aggregate findings (no filePath and no repairPaths,
   // and never sibling-cluster owned), never leaking another cluster's scoped findings.
   const isCoarse = (f: T): boolean =>
-    !f.filePath
-    && normalizeUniqueRepoRelativePaths(f.repairPaths).length === 0
+    !normalizeRepoRelativePath(f.filePath ?? '')
+    && effectiveRepairPaths({ repairPaths: f.repairPaths }).length === 0
     && !isSiblingOwned(f);
   const coarseSameGate = findings.filter(
     (f) =>
@@ -775,22 +743,16 @@ export function validateOwnershipBlockedFindings(
     readonly subject?: string;
   }
 
-  const assignedById = new Map<string, AssignedMeta>();
-  const register = (key: string | undefined, meta: AssignedMeta): void => {
-    if (!key) return;
-    const prev = assignedById.get(key);
-    if (!prev) {
-      assignedById.set(key, meta);
-    } else {
-      assignedById.set(key, {
-        canonicalId: prev.canonicalId,
-        ...(prev.rawFindingId ?? meta.rawFindingId
-          ? { rawFindingId: prev.rawFindingId ?? meta.rawFindingId }
-          : {}),
-        ...(prev.gateName ?? meta.gateName ? { gateName: prev.gateName ?? meta.gateName } : {}),
-        ...(prev.subject ?? meta.subject ? { subject: prev.subject ?? meta.subject } : {}),
-      });
-    }
+  const assignedById = new FindingIndex<AssignedMeta>();
+  const register = (meta: AssignedMeta, aliases: readonly (string | undefined)[]): void => {
+    const prev = assignedById.get(meta.canonicalId, meta.gateName)?.value;
+    const merged = prev?.canonicalId === meta.canonicalId ? {
+      canonicalId: prev.canonicalId,
+      ...(prev.rawFindingId ?? meta.rawFindingId ? { rawFindingId: prev.rawFindingId ?? meta.rawFindingId } : {}),
+      ...(prev.gateName ?? meta.gateName ? { gateName: prev.gateName ?? meta.gateName } : {}),
+      ...(prev.subject ?? meta.subject ? { subject: prev.subject ?? meta.subject } : {}),
+    } : meta;
+    assignedById.add({ id: meta.canonicalId, gateName: meta.gateName, aliases, value: merged });
   };
 
   for (const item of input.cluster.items) {
@@ -801,13 +763,12 @@ export function validateOwnershipBlockedFindings(
       gateName: item.gateName,
       subject: item.subject,
     };
-    register(item.diagnosticFindingId, meta);
-    register(item.findingId, meta);
-    register(item.subject, meta);
+    register(meta, [item.findingId, item.subject]);
   }
 
   for (const finding of input.clusterFindings) {
-    const existing = assignedById.get(finding.id) ?? (finding.rawId ? assignedById.get(finding.rawId) : undefined);
+    const existing = assignedById.get(finding.id, finding.gateName)?.value
+      ?? (finding.rawId ? assignedById.get(finding.rawId, finding.gateName)?.value : undefined);
     const subject = finding.filePath
       ? (finding.line !== undefined ? `${finding.filePath}:${finding.line}` : finding.filePath)
       : finding.id;
@@ -818,10 +779,14 @@ export function validateOwnershipBlockedFindings(
       gateName: finding.gateName,
       subject: existing?.subject ?? subject,
     };
-    register(finding.id, meta);
-    register(finding.rawId, meta);
+    register(meta, [finding.rawId]);
   }
 
+  const gateNames = new Set<string>([
+    ...input.cluster.items.map((item) => item.gateName),
+    ...input.clusterFindings.map((finding) => finding.gateName),
+  ]);
+  const onlyGate = gateNames.size === 1 ? [...gateNames][0] : undefined;
   const byCanonicalId = new Map<
     string,
     {
@@ -837,7 +802,7 @@ export function validateOwnershipBlockedFindings(
 
   for (const entry of rawBlocked) {
     if (entry.reason !== 'ownership') continue;
-    const assigned = assignedById.get(entry.findingId);
+    const assigned = assignedById.get(entry.findingId, onlyGate)?.value;
     if (!assigned) {
       rejectedReasons.push(`findingId "${entry.findingId}" is not in cluster "${input.cluster.label}" assignment`);
       continue;
@@ -913,7 +878,12 @@ export function mergeOwnershipBlockedFindings(
   for (const list of lists) {
     if (!list) continue;
     for (const item of list) {
-      const existing = byId.get(item.findingId);
+      const existing = byId.get(item.findingId)
+        ?? (item.rawFindingId ? [...byId.values()].find((entry) =>
+          entry.rawFindingId === item.rawFindingId
+          && (!entry.gateName || !item.gateName || entry.gateName === item.gateName)
+          && (!entry.subject || !item.subject || entry.subject === item.subject),
+        ) : undefined);
       if (existing) {
         for (const p of item.requiredPaths) existing.requiredPaths.add(p);
         if (!existing.rawFindingId && item.rawFindingId) existing.rawFindingId = item.rawFindingId;

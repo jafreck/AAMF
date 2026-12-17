@@ -30,9 +30,11 @@ import {
   collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
+  hydrateStage5AuditState,
   partitionStage4FailureClusters,
   runShardedCrossUnitAudit,
   selectStage5AuditShardObligations,
+  serializeStage5AuditState,
   type PipelineContext,
 } from '../../../src/pipeline/index.js';
 import {
@@ -1481,6 +1483,34 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(result.findings.find((f) => f.id === 'F1')?.filePath).toBe('crates/api/src/lib.rs');
     expect(result.findings.find((f) => f.id === 'integrator:engine:F1')?.filePath).toBe('crates/engine/src/wire.rs');
     expect(result.findings.find((f) => f.id === 'SHARED')?.severity).toBe('critical');
+  });
+
+  it('normalizes root unit watches and persisted shard assignment paths without changing snapshot shape', () => {
+    const spec = makeMinimalSpec();
+    const units: CompilationUnitSpec[] = [
+      { id: 'root', name: 'Root', targetPath: './', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
+      { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: [], dependsOn: [] },
+    ];
+    const state = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const root = state.shards.find((shard) => shard.unitId === 'root')!;
+    expect(root.targetPath).toBe('.');
+    expect(root.watchedPaths).toEqual(['.']);
+    expect(state.allUnitTargetPaths).toEqual(['.', 'crates/leaf']);
+    expect(didChangesInvalidateShard(root, new Set(['./LICENSE.md']), state.allUnitTargetPaths)).toBe(true);
+    const workspace = state.shards.find((shard) => shard.kind === 'workspace-seam')!;
+    expect(didChangesInvalidateShard(workspace, new Set(['./LICENSE.md']), state.allUnitTargetPaths)).toBe(false);
+
+    const assigned = [{ ...root, assignedFiles: ['crates/root/src/a.rs'] }];
+    const current = { ...state, shards: assigned, shardStates: new Map([[root.id, {
+      discoveryPassesRun: 0, lastPassed: false, lastCheckedFiles: [], lastCheckedSymbols: [],
+    }]]) };
+    const prior = serializeStage5AuditState(current);
+    prior[0] = { ...prior[0]!, assignedFiles: ['./crates/root/src/a.rs'], discoveryPassesRun: 2, lastPassed: true };
+    hydrateStage5AuditState(current, prior);
+    expect(current.shardStates.get(root.id)).toMatchObject({ discoveryPassesRun: 2, lastPassed: true });
+    expect(serializeStage5AuditState(current)[0]).toEqual(expect.objectContaining({
+      shardId: root.id, assignedFiles: ['crates/root/src/a.rs'], discoveryPassesRun: 2, lastPassed: true,
+    }));
   });
 
   it('excludes policy-waived findings with evidence and passes minor-only discovery sweeps', async () => {
