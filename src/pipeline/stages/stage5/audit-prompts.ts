@@ -504,6 +504,7 @@ export async function runStage5DiffConfirmation(
             role: 'auditor',
             stage: 5,
             generation,
+            scope: `${scopeLabel}:diff-confirmation`,
             prompt,
             workspace: lease.path,
             attempt: round + retry,

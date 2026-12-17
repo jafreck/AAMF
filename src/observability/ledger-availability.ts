@@ -2,6 +2,7 @@ import { statSync } from 'node:fs';
 import { InvalidReadCursorError, StaleReadCursorError } from '../workspace/ledger/read-cursor.js';
 import { readCommittedLedger, type DashboardReader } from '../workspace/ledger/reader.js';
 import { UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError } from '../workspace/ledger/schema.js';
+import type { OpenLedgerConnection } from '../workspace/ledger/connection-options.js';
 import type { RunInvalidation } from './progress-types.js';
 
 export type LedgerAvailability =
@@ -19,8 +20,8 @@ export class UnreadableLedgerError extends Error {
   }
 }
 
-export function readRunInvalidation(dbPath: string): RunInvalidation {
-  const { availability, data } = readDashboardLedger(dbPath, ({ marker: { runId, revision } }) => ({ runId, revision }));
+export function readRunInvalidation(dbPath: string, openConnection?: OpenLedgerConnection): RunInvalidation {
+  const { availability, data } = readDashboardLedger(dbPath, ({ marker: { runId, revision } }) => ({ runId, revision }), openConnection);
   if (availability.state !== 'ready') return { state: availability.state };
   if (!data) return { state: 'unreadable' };
   return { state: 'ready', ...data };
@@ -29,6 +30,7 @@ export function readRunInvalidation(dbPath: string): RunInvalidation {
 export function readDashboardLedger<T>(
   dbPath: string,
   read: (reader: DashboardReader) => T,
+  openConnection?: OpenLedgerConnection,
 ): { readonly availability: LedgerAvailability; readonly data?: T } {
   try {
     let info;
@@ -43,7 +45,7 @@ export function readDashboardLedger<T>(
     if (!info.isFile()) throw new Error('Not a regular file');
     if (info.size === 0) return { availability: { state: 'uninitialized', path: dbPath } };
 
-    const result = readCommittedLedger(dbPath, read);
+    const result = readCommittedLedger(dbPath, read, openConnection);
     return result ? { availability: { state: 'ready', path: dbPath }, data: result.data }
       : { availability: { state: 'uninitialized', path: dbPath } };
   } catch (error) {

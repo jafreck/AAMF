@@ -215,6 +215,23 @@ For in-process pipeline orchestration tests, use `createKeyedFakeWorkspace()` fo
 
 Use real temporary directories (outside the checkout) for subprocesses, native filesystem watchers, and tests of SQLite file availability, corruption, on-disk recovery, or durability. The virtual SQLite marker supports existence and size probes but is not a SQLite file. The workspace conformance suite exercises both backends, and end-to-end, chaos, and confinement tests retain real Git and worktrees.
 
+### Agent-free integration tests
+
+Use the [memory migration harness](../tests/helpers/memory-migration-harness.ts) for new full-flow orchestration tests. Supply a fixture factory that builds the migration spec, source index, and command scripts under the allocated virtual root. The harness creates a new production runtime for every operation and keeps only the fixture filesystem, Git objects and refs, and SQLite store across sessions. The flow, scheduling, launch bookkeeping, output validation, gates, recovery protocol, and graph projection are real. The [memory suite](../tests/pipeline/runtime/agent-free-integration.test.ts) guards against subprocesses and TCP/HTTP access; the [native crash suite](../tests/pipeline/runtime/agent-free-native-crash.test.ts) uses the same scripts with real Git and on-disk SQLite. Both run in the standard Vitest CI job and neither starts an agent CLI.
+
+1. Register agent replies by role and structured request fields (stage, scope, task/unit, generation, semantic attempt, and transport retry when needed). Supply typed output or raw text for invalid responses. Add explicit file edits under the granted worktree roots; do not make verification pass by writing ledger rows. Register command handlers that evaluate the candidate bytes where behavior matters.
+2. Use a barrier to interrupt a concurrent operation at a known event. Use `fault` to inject filesystem, ledger, index, worktree, host, or Git failures, and use the manual clock for agent backoff. The harness detects unexpected, ambiguous, or unconsumed scripts and leaked leases. Faults inside SQLite commands are synchronous; use barriers at asynchronous boundaries.
+3. Use the trace to diagnose what was requested and what occurred. Prove the result separately from committed ledger data, the Git tree, or the real projection. An exception is not termination: use the native test pattern to stop a child after an IPC rendezvous and resume in a new process.
+
+| Coverage | Scenario suites |
+|---|---|
+| Stages 0–5, invalid agent replies, incorrect code, target MCP context, physical vs. semantic retries | [Guarded full flow](../tests/pipeline/runtime/agent-free-integration.test.ts), [quality benchmarks](../tests/benchmarks/migration-benchmarks.test.ts) |
+| Dry run, stop and resume, rewind, task/unit retry, adopt by ref/file/diff, checkpoint and publication faults | [Guarded lifecycle](../tests/pipeline/runtime/agent-free-integration.test.ts), [native runtime E2E](../tests/pipeline/runtime/end-to-end-flow.test.ts), [native crash recovery](../tests/pipeline/runtime/agent-free-native-crash.test.ts) |
+| Git and patch conformance, worktree isolation, stale locks, on-disk failure and durability | [Workspace conformance](../tests/workspace/git-workspace-conformance.test.ts), [workspace chaos](../tests/workspace/chaos-acceptance.test.ts), [native crash recovery](../tests/pipeline/runtime/agent-free-native-crash.test.ts) |
+| Read-only inspection, revisions, static export, and live invalidation | [Native crash recovery](../tests/pipeline/runtime/agent-free-native-crash.test.ts), [revision and export tests](../tests/observability/revision-invalidation.test.ts) |
+
+The memory ledger uses the production schema with a scenario-owned SQLite connection factory. It proves logical transactions and state transitions, not WAL, disk I/O, shared process locking, or crash durability. The fake Git patch adapter supports ordinary unified text additions, edits, and deletions; use native Git for mode, binary, or rename patches. Cadre's launcher and rate-limit gate accept injected time; Cadre's own flow/node deadlines and step backoff still use native timers. AAMF integration tests cancel those flows with a signal rather than pretending to advance Cadre's internal deadlines.
+
 ### Coverage
 
 Vitest (`v8` provider) enforces global coverage floors (**90% lines / 76% branches / 90% functions / 89% statements**) plus per-module thresholds across `src/index.ts`, `src/spec/`, `src/workspace/`, `src/analysis/`, `src/verification/`, `src/agents/`, `src/languages/`, `src/observability/`, and `src/pipeline/` in `vitest.config.ts`.

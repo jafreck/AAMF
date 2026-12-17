@@ -294,7 +294,7 @@ async function runShardedUnitAuditSweepImpl(
         async () => {
           const recorded = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid }, async () => {
             const launched = await launchStageAgent(ctx, {
-              role: 'auditor', stage: 3, generation, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
+              role: 'auditor', stage: 3, generation, scope: gateName, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
             });
             const evaluated = await evaluateShardOutcome({ shard, gateName, launched, durationMs: Date.now() - auditStart });
             return { evaluated, passed: evaluated.gateResults.every(result => result.passed), results: evaluated.gateResults };

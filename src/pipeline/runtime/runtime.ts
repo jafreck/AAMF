@@ -145,7 +145,7 @@ export class AamfRuntime {
     const runId = await this.resolveOrCreateRunId();
 
     if (opts.dryRun) {
-      const preflight = await runPreflight(this.spec, { skipIndex: true });
+      const preflight = await runPreflight(this.spec, { ...this.options.preflight, skipIndex: true });
       return {
         runId,
         generation: 0,
@@ -323,7 +323,7 @@ export class AamfRuntime {
           };
         }
       }
-    });
+    }, this.options.ledger?.openConnection);
   }
 
   private seedRewindFlowSnapshot(
@@ -378,7 +378,7 @@ export class AamfRuntime {
   private async resolveOrCreateRunId(): Promise<string> {
     if (this.options.runId) return this.options.runId;
     if (await fileExists(this.dbPath)) {
-      const runId = readOperationalLedger(this.dbPath, ledger => ledger.getRunIdentity());
+      const runId = readOperationalLedger(this.dbPath, ledger => ledger.getRunIdentity(), this.options.ledger?.openConnection);
       if (runId) return runId;
     }
     return `${this.spec.projectName}-${randomUUID().slice(0, 8)}`;
@@ -388,7 +388,7 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`Cannot locate existing AAMF run ledger at ${this.dbPath}`);
     }
-    const runId = readOperationalLedger(this.dbPath, ledger => ledger.getRunIdentity());
+    const runId = readOperationalLedger(this.dbPath, ledger => ledger.getRunIdentity(), this.options.ledger?.openConnection);
     if (!runId) throw new Error(`Run ledger at ${this.dbPath} is uninitialized`);
     return runId;
   }

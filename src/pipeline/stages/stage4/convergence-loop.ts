@@ -211,6 +211,7 @@ async function runStage4SerialRepair(
           role: 'resolver',
           stage: 4,
           generation,
+          scope: `${scopeLabel}:serial`,
           prompt,
           workspace: repairLease,
           readOnlyDirs: [params.roundDiagDir],

@@ -180,6 +180,38 @@ for (const backend of BACKENDS) {
       expect(patch).not.toContain('src/sub/b.ts');
     });
 
+    it('applies a commit patch atomically to the matching worktree preimage', async () => {
+      const root = await makeTempDir('operator-patch');
+      const { repo, workspaceRoot, pool } = await backend.create({
+        targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId: 'run-conf-adopt',
+      });
+      const content = join(workspaceRoot, 'operator-content');
+      await mkdir(content, { recursive: true });
+      await writeFile(join(content, 'change.txt'), 'previous\n');
+      await writeFile(join(content, 'remove.txt'), 'delete this\n');
+      const base = await repo.initIntegration({ planHash: 'patch-fixture', initialTreeOid: await repo.writeTreeFromDir(content) });
+      await writeFile(join(content, 'change.txt'), 'next');
+      await writeFile(join(content, 'add.txt'), 'add this\n');
+      await rm(join(content, 'remove.txt'));
+      const expectedTree = await repo.writeTreeFromDir(content);
+      const commit = await repo.createLocalCheckpointCommit(base.commitOid, expectedTree, 'operator patch');
+      const patch = await repo.readCommitPatch(commit);
+      expect(await repo.readCommitPatch('definitely-not-a-ref')).toBeUndefined();
+      if (!patch) throw new Error('Missing patch for fixture commit');
+      const lease = await pool.acquire(base.commitOid);
+      try {
+        await writeFile(join(lease.path, 'change.txt'), 'conflicting\n');
+        const conflicting = await repo.writeTreeFromDir(lease.path);
+        await expect(repo.applyPatch(lease.path, patch)).rejects.toThrow();
+        expect(await repo.writeTreeFromDir(lease.path)).toBe(conflicting);
+        await writeFile(join(lease.path, 'change.txt'), 'previous\n');
+        await repo.applyPatch(lease.path, patch);
+        expect(await repo.writeTreeFromDir(lease.path)).toBe(expectedTree);
+      } finally {
+        await lease.release();
+      }
+    });
+
     it('merges disjoint, non-overlapping same-file, and conflicting 3-way trees identically', async () => {
       const root = await makeTempDir('merge-trees');
       const { repo } = await backend.create({

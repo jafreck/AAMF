@@ -95,7 +95,8 @@ import {
   UnsupportedLedgerSchemaError,
   openLedgerDatabase,
 } from './ledger/schema.js';
-import { LedgerStatements } from './ledger/sql.js';
+import { assertSynchronousLedgerOperation, LedgerStatements } from './ledger/sql.js';
+import type { LedgerWritePoint, RunLedgerOptions } from './ledger/connection-options.js';
 import {
   endSessionOp,
   endSpanOp,
@@ -225,20 +226,19 @@ export class RunLedger {
   private readonly ownerStatement: StatementSync;
   private readonly advanceRevisionStatement: StatementSync;
   private readonly onWarn?: (message: string) => void;
+  private readonly onWrite?: RunLedgerOptions['onWrite'];
   private closed = false;
   private sessionId?: string;
   private writeFailure?: Error;
 
   constructor(
     dbPath: string,
-    options?: {
-      readonly readOnly?: boolean;
-      readonly onWarn?: (message: string) => void;
-    },
+    options?: RunLedgerOptions,
   ) {
     this.dbPath = dbPath;
     this.onWarn = options?.onWarn;
-    this.connection = openLedgerDatabase(dbPath, options?.readOnly ?? false);
+    this.onWrite = options?.onWrite;
+    this.connection = openLedgerDatabase(dbPath, options?.readOnly ?? false, options?.openConnection);
     this.db = new LedgerStatements(this.connection);
     this.ownerStatement = this.connection.prepare(`SELECT c.owner_session_id, s.exit_status
       FROM run_control c LEFT JOIN run_sessions s ON s.session_id = c.owner_session_id WHERE c.singleton = 1`);
@@ -328,7 +328,7 @@ export class RunLedger {
     this.connection.exec('BEGIN');
     try {
       const result = read();
-      this.assertSynchronous(result);
+      assertSynchronousLedgerOperation(result);
       this.connection.exec('COMMIT');
       return result;
     } finally {
@@ -841,17 +841,22 @@ export class RunLedger {
     if (this.writeFailure) throw this.writeFailure;
     if (this.connection.isTransaction) throw new Error('Ledger commands require an independent write transaction');
     this.db.beginCommand();
+    const notify = (phase: LedgerWritePoint['phase']) => {
+      assertSynchronousLedgerOperation(this.onWrite?.({ phase, authority, visibility, sessionId: this.sessionId }));
+    };
+    let result: T;
     try {
+      notify('beforeBegin');
       this.connection.exec('BEGIN IMMEDIATE');
       if (authority === 'owner') this.assertOwner();
-      const result = perform();
-      this.assertSynchronous(result);
+      result = perform();
+      assertSynchronousLedgerOperation(result);
       if (this.writeFailure) throw this.writeFailure;
       if (visibility === 'facts' && this.db.changed && this.advanceRevisionStatement.run().changes !== 1) {
         throw new LedgerFactError('Cannot advance ledger revision: run control row missing');
       }
+      notify('beforeCommit');
       this.connection.exec('COMMIT');
-      return result;
     } catch (err) {
       const failure = this.noteWriteFailure(err);
       if (this.connection.isTransaction) {
@@ -861,11 +866,18 @@ export class RunLedger {
           this.writeFailure = new AggregateError([failure, rollbackError], 'Ledger transaction and rollback failed');
           throw this.writeFailure;
         }
+        try {
+          notify('afterRollback');
+        } catch (observerError) {
+          throw new AggregateError([failure, observerError], 'Ledger rollback observer failed');
+        }
       }
       throw failure;
     } finally {
       this.db.endCommand();
     }
+    notify('afterCommit');
+    return result;
   }
 
   private noteWriteFailure(error: unknown): unknown {
@@ -874,12 +886,5 @@ export class RunLedger {
         || ('code' in error && String(error.code).includes('SQLITE')))) return error;
     this.writeFailure ??= new Error(`Required run ledger write failed: ${error.message}`, { cause: error });
     return this.writeFailure;
-  }
-
-  private assertSynchronous(value: unknown): void {
-    if ((typeof value === 'object' && value !== null || typeof value === 'function')
-      && 'then' in value && typeof value.then === 'function') {
-      throw new Error('Ledger transactions must be synchronous');
-    }
   }
 }

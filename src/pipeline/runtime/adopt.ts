@@ -5,11 +5,9 @@
  * @module pipeline/runtime/adopt
  */
 
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import type { Logger } from '../../logging/logger.js';
 import type {
   AuthoredDelta,
@@ -30,8 +28,6 @@ import { CandidateWorkspace, type WorkspaceGitRepo } from '../../workspace/index
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { withRuntimeSession, type RuntimeResourceOptions } from './session.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface AdoptOptions {
   readonly message?: string;
@@ -59,44 +55,24 @@ export interface ExecuteAdoptInput {
 }
 
 export async function resolveAdoptPatch(
-  gitRepo: WorkspaceGitRepo,
+  gitRepo: Pick<WorkspaceGitRepo, 'readCommitPatch'>,
   refOrPatch: string,
 ): Promise<string> {
-  // 1. Explicit Git commit / ref inside target repo
-  const gitDir = await gitRepo.getGitDir();
-  try {
-    const { stdout: resolvedCommit } = await execFileAsync(
-      'git',
-      [`--git-dir=${gitDir}`, 'rev-parse', '--verify', '--quiet', `${refOrPatch}^{commit}`],
-      { encoding: 'utf-8' },
-    );
-    if (resolvedCommit.trim().length > 0) {
-      const { stdout: diff } = await execFileAsync(
-        'git',
-        [`--git-dir=${gitDir}`, 'diff-tree', '-p', '--no-commit-id', '--root', resolvedCommit.trim()],
-        { encoding: 'utf-8' },
-      );
-      if (!diff.trim()) {
-        throw new Error(`Commit "${refOrPatch}" produces an empty diff`);
-      }
-      return diff;
-    }
-  } catch {
-    // Not a commit ref — try patch file or inline diff
+  if (/^--- /m.test(refOrPatch) && /^\+\+\+ /m.test(refOrPatch)) return refOrPatch;
+
+  const patch = await gitRepo.readCommitPatch(refOrPatch);
+  if (patch !== undefined) {
+    if (!patch.trim()) throw new Error(`Commit "${refOrPatch}" produces an empty diff`);
+    return patch;
   }
 
-  // 2. Patch file path on disk
   try {
     const st = await stat(refOrPatch);
     if (st.isFile()) {
       return await readFile(refOrPatch, 'utf-8');
     }
-  } catch {
-    // Not a file — treat as raw unified patch text
-  }
-
-  if (refOrPatch.includes('--- ') && refOrPatch.includes('+++ ')) {
-    return refOrPatch;
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) throw error;
   }
   throw new Error(
     `adopt() input "${refOrPatch.slice(0, 80)}" is neither a valid Git commit ref, an existing patch file, nor a unified diff`,
@@ -131,12 +107,7 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
       });
 
       try {
-        const applyProc = execFileAsync('git', ['apply', '--whitespace=nowarn', '-'], {
-          cwd: lease.path,
-          encoding: 'utf-8',
-        });
-        applyProc.child.stdin?.end(patchText, 'utf-8');
-        await applyProc;
+        await resources.gitRepo.applyPatch(lease.path, patchText);
 
         const adoptedTree = await resources.gitRepo.writeTreeFromDir(
           lease.path,
