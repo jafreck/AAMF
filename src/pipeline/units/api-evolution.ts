@@ -131,7 +131,7 @@ export class ApiEvolutionCoordinator {
 
       for (let outerAttempt = 1; outerAttempt <= maxOuterCompatRetries; outerAttempt++) {
         const existingRow = this.ctx.ledger.getUnit(targetUnit.id);
-        const nextVersion = Math.max(1, (existingRow?.unitVersion ?? existingRow?.cert?.unitVersion ?? 0) + 1);
+        const nextVersion = await this.ctx.gitRepo.nextUnitVersion(targetUnit.id, existingRow?.unitVersion);
 
         const baseCommit = await this.ctx.gitRepo.getTipCommit();
         const baseTreeOid = await this.ctx.gitRepo.getCommitTree(baseCommit);
@@ -331,6 +331,34 @@ export class ApiEvolutionCoordinator {
             let coEvoOk = false;
             let coEvoErr = brokenDiagnostics.join('\n\n');
 
+            const verifyCoEvolvedUnits = async (
+              units: readonly CompilationUnitSpec[],
+              candidate: CandidateWorkspace,
+              treeOid: string,
+            ): Promise<{ failures: string[]; results: GateResult[] }> => {
+              const failures: string[] = [];
+              const results: GateResult[] = [];
+              for (const checkUnit of units) {
+                const checkRes = await verificationService(this.ctx).unit({
+                  ctx: this.ctx,
+                  unit: checkUnit,
+                  worktreePath: lease.path,
+                  treeOid,
+                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
+                  env: lease.env,
+                  cacheDir: lease.cacheDir,
+                  namePrefix: 'api-evo',
+                  tier: 2,
+                  includeLint: checkUnit.id === targetUnit.id,
+                });
+                results.push(...checkRes.results);
+                if (!checkRes.passed) {
+                  failures.push(`Unit \`${checkUnit.id}\`: ${checkRes.summary}`);
+                }
+              }
+              return { failures, results };
+            };
+
             for (let round = 1; round <= this.maxMaintainerRounds; round++) {
               const preCoEvoTree = candidateTreeOid;
               const coPrompt = await this.ctx.promptAssembler.assemble({
@@ -385,41 +413,22 @@ export class ApiEvolutionCoordinator {
                 ? [targetUnit, ...activeDependents]
                 : [targetUnit, ...brokenDependents];
 
-              const failures: string[] = [];
-              const coEvoResults: GateResult[] = [];
-              for (const checkUnit of unitsToVerify) {
-                const checkRes = await verificationService(this.ctx).unit({
-                  ctx: this.ctx,
-                  unit: checkUnit,
-                  worktreePath: lease.path,
-                  treeOid: candidateTreeOid,
-                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
-                  env: lease.env,
-                  cacheDir: lease.cacheDir,
-                  namePrefix: 'api-evo',
-                  tier: 2,
-                  includeLint: checkUnit.id === targetUnit.id,
-                });
-                coEvoResults.push(...checkRes.results);
-                if (!checkRes.passed) {
-                  failures.push(`Unit \`${checkUnit.id}\`: ${checkRes.summary}`);
-                }
-              }
-              if (wipDependents.length > 0) {
-                const wipCheck = await verifyWipDependents(
+              const { failures, results: coEvoResults } = await verifyCoEvolvedUnits(unitsToVerify, candidate, candidateTreeOid);
+              const wipCheck = wipDependents.length > 0
+                ? await verifyWipDependents(
                   this.ctx,
                   this.plan,
                   baseCommit,
                   baseTreeOid,
                   candidateTreeOid,
                   wipDependents,
+                )
+                : undefined;
+              if (wipCheck && !wipCheck.passed) {
+                this.ctx.logger.info(
+                  `ApiEvolutionCoordinator("${targetUnit.id}") co-evolution round ${round}/${this.maxMaintainerRounds}: WIP dependent(s) regressed (${wipCheck.regressedUnits.join(', ')})`,
                 );
-                if (!wipCheck.passed) {
-                  this.ctx.logger.info(
-                    `ApiEvolutionCoordinator("${targetUnit.id}") co-evolution round ${round}/${this.maxMaintainerRounds}: WIP dependent(s) regressed (${wipCheck.regressedUnits.join(', ')})`,
-                  );
-                  failures.push(...wipCheck.diagnostics);
-                }
+                failures.push(...wipCheck.diagnostics);
               }
               if (failures.length === 0) {
                 maintainerResults = coEvoResults;
@@ -440,8 +449,7 @@ export class ApiEvolutionCoordinator {
             }
 
             for (const broken of brokenDependents) {
-              const bRow = this.ctx.ledger.getUnit(broken.id);
-              const nextDepVer = Math.max(1, (bRow?.unitVersion ?? bRow?.cert?.unitVersion ?? 0) + 1);
+              const nextDepVer = await this.ctx.gitRepo.nextUnitVersion(broken.id, this.ctx.ledger.getUnit(broken.id)?.unitVersion);
               additionalUnitRefUpdates.push({ unitId: broken.id, version: nextDepVer });
             }
           }
@@ -547,13 +555,18 @@ export class ApiEvolutionCoordinator {
               })),
             }),
             onProject: ({ commitOid, treeOid, receipt, dependencyVersions }) => {
+              const publishedVersion = receipt.unitMeta?.unitVersion ?? nextVersion;
+              const publishedDependentVersions = new Map(
+                (receipt.unitMeta?.upgradedDependents ?? []).flatMap((dependent) =>
+                  dependent.unitVersion === undefined ? [] : [[dependent.unitId, dependent.unitVersion] as const]),
+              );
               // Atomically upgrade targetUnit's certificate and all active dependents' dependencyVectors
               const upgradedTarget = this.ctx.ledger.upgradeUnitCertificate(
                 generation,
                 targetUnit.id,
                 (existing): UnitCertificate => ({
                   ...existing,
-                  unitVersion: nextVersion,
+                  unitVersion: publishedVersion,
                   commitOid,
                   treeOid,
                   dependencyVersions: { ...dependencyVersions },
@@ -567,7 +580,7 @@ export class ApiEvolutionCoordinator {
                   packageName: existingRow?.packageName ?? targetUnit.packageName,
                   targetPath: targetUnit.targetPath,
                   status: existingRow?.status ?? 'certified',
-                  unitVersion: nextVersion,
+                  unitVersion: publishedVersion,
                   unitCommit: commitOid,
                   certCommit: existingRow?.certCommit,
                   certTree: existingRow?.certTree,
@@ -583,7 +596,7 @@ export class ApiEvolutionCoordinator {
                     ...existing,
                     ...(brokenIdSet.has(depUnit.id)
                       ? {
-                          unitVersion: versionByBrokenId.get(depUnit.id) ?? existing.unitVersion + 1,
+                          unitVersion: publishedDependentVersions.get(depUnit.id) ?? versionByBrokenId.get(depUnit.id) ?? existing.unitVersion + 1,
                           commitOid,
                           treeOid,
                         }
@@ -621,14 +634,15 @@ export class ApiEvolutionCoordinator {
             };
           }
 
+          const publishedVersion = publish.receipt.unitMeta?.unitVersion ?? nextVersion;
           this.ctx.logger.info(
-            `ApiEvolutionCoordinator evolved "${targetUnit.id}" to v${nextVersion} (${evolutionPath}, commit=${publish.commitOid.slice(0, 8)}, upgraded=${activeDependents.length}, wipChecked=${wipDependents.length})`,
+            `ApiEvolutionCoordinator evolved "${targetUnit.id}" to v${publishedVersion} (${evolutionPath}, commit=${publish.commitOid.slice(0, 8)}, upgraded=${activeDependents.length}, wipChecked=${wipDependents.length})`,
           );
 
           return {
             merged: true,
             targetUnit: targetUnit.id,
-            newVersion: nextVersion,
+            newVersion: publishedVersion,
             commitOid: publish.commitOid,
             treeOid: publish.treeOid,
             path: evolutionPath,

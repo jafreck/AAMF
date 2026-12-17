@@ -448,6 +448,7 @@ export interface RecoveryIntent {
     readonly dependsOn: readonly string[];
   }[];
   readonly invalidatedUnits?: readonly string[];
+  readonly retryObligationsCleaned?: true;
   readonly state: 'pending' | 'fenced' | 'promoted' | 'done';
   readonly generation?: number;
   readonly commitOid?: string;
