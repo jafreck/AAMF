@@ -12,6 +12,7 @@
 
 import ELKModule, { type ELK, type ElkEdgeSection, type ElkExtendedEdge, type ElkNode } from 'elkjs';
 import type { TaskDifficulty } from '../spec/contracts.js';
+import { projectUnitExecutionModes, type UnitExecutionModeDecision, type WideUnitModeThresholds } from '../analysis/index.js';
 import type {
   ProgressSnapshot,
   TaskProgressEntry,
@@ -259,6 +260,8 @@ export interface TaskGraphNode extends LayoutNodeBase {
   readonly unitId: string;
   readonly unitName: string;
   readonly unitExecutionMode: UnitExecutionModeVisual;
+  readonly maxParallelWidth?: number;
+  readonly zeroSpine?: boolean;
   readonly taskKind?: TaskNodeKind;
   readonly name: string;
   readonly displayName: string;
@@ -283,6 +286,8 @@ export interface UnitGroupBox {
   readonly name: string;
   readonly state: UnitVisualState;
   readonly executionMode: UnitExecutionModeVisual;
+  readonly maxParallelWidth?: number;
+  readonly zeroSpine?: boolean;
   readonly totalTasks: number;
   readonly completedTasks: number;
   readonly x: number;
@@ -306,6 +311,8 @@ export interface UnitGraphNode extends LayoutNodeBase {
   readonly targetPath?: string;
   readonly state: UnitVisualState;
   readonly executionMode: UnitExecutionModeVisual;
+  readonly maxParallelWidth?: number;
+  readonly zeroSpine?: boolean;
   readonly totalTasks: number;
   readonly completedTasks: number;
   readonly activeWallMs?: number;
@@ -422,11 +429,6 @@ interface ElkSpacing {
   readonly edgeEdge: number;
 }
 
-type TaskProgressEntryWithOptionalMeta = TaskProgressEntry & {
-  readonly wipCompleted?: boolean;
-  readonly ownedPaths?: readonly string[];
-};
-
 const DEFAULT_LAYOUT: LayoutGeometryConfig = Object.freeze({
   nodeWidth: 244,
   nodeHeight: 76,
@@ -441,8 +443,6 @@ const DEFAULT_UNIT_LAYOUT: LayoutGeometryConfig = Object.freeze({
   nodeHeight: 84,
 });
 
-const DEFAULT_WIDE_UNIT_MIN_WIDTH = 3;
-const DEFAULT_WIDE_UNIT_MIN_LINES = 10_000;
 const GROUP_HEADER_HEIGHT = 42;
 const GROUP_PAD_X = 20;
 const GROUP_PAD_Y = 16;
@@ -793,45 +793,21 @@ function buildLifecycleEntry(opts: {
 export function inferUnitExecutionModes(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[],
+  thresholds?: WideUnitModeThresholds,
 ): ReadonlyMap<string, UnitExecutionModeVisual> {
-  const { leavesByUnit, explicitWideUnits } = groupLeafTasksByUnit(tasks, units);
-  const modes = new Map<string, UnitExecutionModeVisual>();
+  return new Map([...inferUnitExecutionModeDecisions(tasks, units, thresholds)].map(([id, decision]) => [id, decision.mode]));
+}
 
-  for (const [unitId, unitTasks] of leavesByUnit.entries()) {
-    if (explicitWideUnits.has(unitId)) {
-      modes.set(unitId, 'wide-unit');
-      continue;
-    }
-    const totalLines = unitTasks.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0);
-    if (totalLines < DEFAULT_WIDE_UNIT_MIN_LINES || unitTasks.length < DEFAULT_WIDE_UNIT_MIN_WIDTH) {
-      modes.set(unitId, 'stateful-unit-branch');
-      continue;
-    }
-
-    const inUnit = new Set(unitTasks.map((t) => t.taskId));
-    const localDeps = new Map<string, readonly string[]>(
-      unitTasks.map((t) => [t.taskId, t.dependsOn.filter((d) => inUnit.has(d) && d !== t.taskId)]),
-    );
-    const { columnById, columnCount: criticalPathLength } = computeLongestPathColumns(
-      unitTasks.map((t) => t.taskId),
-      localDeps,
-    );
-
-    const levelCounts = new Map<number, number>();
-    let maxWidth = 0;
-    for (const col of columnById.values()) {
-      const count = (levelCounts.get(col) ?? 0) + 1;
-      levelCounts.set(col, count);
-      if (count > maxWidth) maxWidth = count;
-    }
-
-    const qualifiesWide =
-      maxWidth >= DEFAULT_WIDE_UNIT_MIN_WIDTH
-      && 2 + criticalPathLength <= unitTasks.length;
-
-    modes.set(unitId, qualifiesWide ? 'wide-unit' : 'stateful-unit-branch');
-  }
-  return modes;
+export function inferUnitExecutionModeDecisions(
+  tasks: readonly TaskProgressEntry[],
+  units: readonly UnitProgressEntry[],
+  thresholds?: WideUnitModeThresholds,
+): ReadonlyMap<string, UnitExecutionModeDecision> {
+  return projectUnitExecutionModes(tasks.map((t) => ({
+    id: t.taskId, unitId: t.unitId, dependsOn: t.dependsOn,
+    ...(t.estimatedLines !== undefined ? { estimatedLines: t.estimatedLines } : {}),
+    ...(t.ownedPaths !== undefined ? { ownedPaths: t.ownedPaths } : {}),
+  })), units.map((u) => u.unitId), thresholds);
 }
 
 /**
@@ -846,10 +822,12 @@ export function augmentWideUnitLifecycleTasks(
   units: readonly UnitProgressEntry[],
   unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
   lifecycleStatuses?: Readonly<Record<string, TaskProgressEntry['status']>>,
+  thresholds?: WideUnitModeThresholds,
 ): readonly TaskProgressEntry[] {
   if (units.length === 0 || tasks.length === 0) return tasks;
 
-  const modes = unitModes ?? inferUnitExecutionModes(tasks, units);
+  const decisions = inferUnitExecutionModeDecisions(tasks, units, thresholds);
+  const modes = unitModes ?? new Map([...decisions].map(([id, d]) => [id, d.mode]));
   const taskById = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
   const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
   const { leavesByUnit } = groupLeafTasksByUnit(tasks, units);
@@ -901,13 +879,14 @@ export function augmentWideUnitLifecycleTasks(
 
     const spineStatus: TaskProgressEntry['status'] = unitDone
       ? 'integrated'
-      : lifecycleStatuses?.[spineId] ?? existingSpine?.status ?? (anyLeafStarted ? 'integrated' : 'pending');
+      : lifecycleStatuses?.[spineId] ?? existingSpine?.status
+        ?? (decisions.get(unit.unitId)?.zeroSpine || anyLeafStarted ? 'integrated' : 'pending');
 
     result.push(
       buildLifecycleEntry({
         taskId: spineId,
         unitId: unit.unitId,
-        defaultName: 'JIT Unit Spine',
+        defaultName: decisions.get(unit.unitId)?.zeroSpine ? 'No LLM Spine' : 'JIT Unit Spine',
         defaultLines: 200,
         dependsOn: [...spineDeps].sort(cmp),
         status: spineStatus,
@@ -1087,9 +1066,10 @@ function resolveEffectiveTaskStateDetails(
 export function resolveEffectiveTaskStates(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[] = [],
+  thresholds?: WideUnitModeThresholds,
 ): ReadonlyMap<string, TaskVisualState> {
-  const unitModes = inferUnitExecutionModes(tasks, units);
-  const effectiveTasks = augmentWideUnitLifecycleTasks(tasks, units, unitModes);
+  const unitModes = inferUnitExecutionModes(tasks, units, thresholds);
+  const effectiveTasks = augmentWideUnitLifecycleTasks(tasks, units, unitModes, undefined, thresholds);
   const details = resolveEffectiveTaskStateDetails(effectiveTasks, units, unitModes);
   return new Map([...details.entries()].map(([id, info]) => [id, info.state]));
 }
@@ -1593,7 +1573,7 @@ function buildDisplayNamesByTaskId(
       continue;
     }
     const taskTelemetry = lookupTelemetry(telemetry?.tasks, entry.taskId);
-    const ownedPaths = taskTelemetry?.ownedPaths ?? (entry as TaskProgressEntryWithOptionalMeta).ownedPaths;
+    const ownedPaths = taskTelemetry?.ownedPaths ?? entry.ownedPaths;
     const item = {
       taskId: entry.taskId,
       name: entry.name || entry.taskId,
@@ -1621,6 +1601,7 @@ function buildTaskNodesAndCounts(opts: {
   readonly taskById: ReadonlyMap<string, TaskProgressEntry>;
   readonly unitById: ReadonlyMap<string, UnitProgressEntry>;
   readonly unitModes: ReadonlyMap<string, UnitExecutionModeVisual>;
+  readonly unitDecisions?: ReadonlyMap<string, UnitExecutionModeDecision>;
   readonly stateDetails: ReadonlyMap<string, ResolvedTaskStateInfo>;
   readonly displayNames: ReadonlyMap<string, string>;
   readonly depsById: ReadonlyMap<string, readonly string[]>;
@@ -1645,7 +1626,7 @@ function buildTaskNodesAndCounts(opts: {
     const taskKind = getTaskNodeKind(entry.taskId);
     const taskTelemetry = lookupTelemetry(opts.telemetry?.tasks, entry.taskId);
     const wipCompleted =
-      taskTelemetry?.wipCompleted ?? (entry as TaskProgressEntryWithOptionalMeta).wipCompleted;
+      taskTelemetry?.wipCompleted ?? entry.wipCompleted;
     const extDeps = opts.externalDepsById?.get(id);
     const extDependents = opts.externalDependentsById?.get(id);
 
@@ -1665,6 +1646,8 @@ function buildTaskNodesAndCounts(opts: {
       unitId: entry.unitId,
       unitName: opts.unitById.get(entry.unitId)?.name ?? entry.unitId,
       unitExecutionMode: opts.unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
+      maxParallelWidth: opts.unitDecisions?.get(entry.unitId)?.maxParallelWidth,
+      ...(opts.unitDecisions?.get(entry.unitId)?.zeroSpine ? { zeroSpine: true } : {}),
       taskKind,
       name: entry.name || entry.taskId,
       displayName: opts.displayNames.get(entry.taskId) ?? (entry.name || entry.taskId),
@@ -1722,12 +1705,14 @@ export async function computeTaskGraphLayout(
 ): Promise<TaskGraphLayout> {
   const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
+  const unitModes = new Map([...decisions].map(([id, d]) => [id, d.mode]));
   const effectiveTasks = augmentWideUnitLifecycleTasks(
     snapshot.tasks,
     snapshot.units,
     unitModes,
     snapshot.lifecycleTasks,
+    snapshot.wideUnitThresholds ?? snapshot.wideUnit,
   );
 
   if (effectiveTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
@@ -1748,6 +1733,7 @@ export async function computeTaskGraphLayout(
     taskById,
     unitById,
     unitModes,
+    unitDecisions: decisions,
     stateDetails,
     displayNames,
     depsById,
@@ -1765,6 +1751,8 @@ export async function computeTaskGraphLayout(
       name: uEntry?.name ?? unitId,
       state: uEntry?.status ?? 'pending',
       executionMode: unitModes.get(unitId) ?? 'stateful-unit-branch',
+      maxParallelWidth: decisions.get(unitId)?.maxParallelWidth,
+      ...(decisions.get(unitId)?.zeroSpine ? { zeroSpine: true } : {}),
       totalTasks: uEntry?.totalTasks ?? leaves.length,
       completedTasks: uEntry?.completedTasks ?? leaves.filter((t) => t.status === 'integrated').length,
       ...box,
@@ -1827,12 +1815,14 @@ export async function computeUnitScopedTaskGraphLayout(
 ): Promise<TaskGraphLayout> {
   const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
+  const unitModes = new Map([...decisions].map(([id, d]) => [id, d.mode]));
   const effectiveTasks = augmentWideUnitLifecycleTasks(
     snapshot.tasks,
     snapshot.units,
     unitModes,
     snapshot.lifecycleTasks,
+    snapshot.wideUnitThresholds ?? snapshot.wideUnit,
   );
   const scopedTasks = effectiveTasks.filter((t) => t.unitId === unitId);
 
@@ -1883,6 +1873,7 @@ export async function computeUnitScopedTaskGraphLayout(
     taskById: scopedTaskById,
     unitById,
     unitModes,
+    unitDecisions: decisions,
     stateDetails,
     displayNames,
     depsById: localDepsById,
@@ -1929,7 +1920,7 @@ export async function computeUnitGraphLayout(
   if (snapshot.units.length === 0) return createEmptyUnitGraphLayout(cfg);
 
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const unitModes = inferUnitExecutionModes(snapshot.tasks, snapshot.units);
+  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
   const { depsById, dependentsById } = buildCleanGraphDeps(
     snapshot.units,
     (u) => u.unitId,
@@ -1959,7 +1950,9 @@ export async function computeUnitGraphLayout(
       name: entry.name,
       ...(entry.targetPath !== undefined ? { targetPath: entry.targetPath } : {}),
       state: entry.status,
-      executionMode: unitModes.get(entry.unitId) ?? 'stateful-unit-branch',
+      executionMode: decisions.get(entry.unitId)?.mode ?? 'stateful-unit-branch',
+      maxParallelWidth: decisions.get(entry.unitId)?.maxParallelWidth,
+      ...(decisions.get(entry.unitId)?.zeroSpine ? { zeroSpine: true } : {}),
       totalTasks: entry.totalTasks,
       completedTasks: entry.completedTasks,
       ...pickUnitNodeTelemetry(unitTelemetry),

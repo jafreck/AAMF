@@ -19,6 +19,7 @@ import type {
   TaskDifficulty,
 } from '../spec/contracts.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
+import type { WideUnitModeThresholds } from '../analysis/index.js';
 import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
@@ -58,6 +59,7 @@ export interface TaskProgressEntry {
   readonly dependsOn: readonly string[];
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
+  readonly ownedPaths?: readonly string[];
   readonly status: TaskProgressStatus;
   readonly wipCompleted?: boolean;
   readonly lastError?: string;
@@ -361,6 +363,8 @@ export interface ProgressSnapshot {
   readonly safePoints: readonly SafePointSummary[];
   readonly units: readonly UnitProgressEntry[];
   readonly tasks: readonly TaskProgressEntry[];
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
   readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
   readonly stage4?: Stage4ProgressView;
@@ -376,6 +380,8 @@ export interface ProgressReporterOptions {
   readonly runId: string;
   readonly maxWorkers?: number;
   readonly maxConvergenceRounds?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   readonly now?: () => number;
   readonly startedAt?: string | number;
 }
@@ -386,6 +392,7 @@ interface InternalTaskState {
   readonly dependsOn: readonly string[];
   readonly difficulty?: TaskDifficulty;
   readonly estimatedLines?: number;
+  readonly ownedPaths?: readonly string[];
   readonly status: TaskProgressStatus;
   readonly wipCompleted?: boolean;
   readonly lastError?: string;
@@ -421,6 +428,8 @@ export class ProgressReporter {
   private readonly runId: string;
   private readonly maxWorkers?: number;
   private readonly maxConvergenceRounds?: number;
+  private readonly wideUnitThresholds?: WideUnitModeThresholds;
+  private readonly wideUnit?: WideUnitModeThresholds;
   private readonly nowFn: () => number;
   private startedAtMs: number;
   private startedAtIso: string;
@@ -461,6 +470,8 @@ export class ProgressReporter {
     this.runId = options.runId;
     this.maxWorkers = options.maxWorkers;
     this.maxConvergenceRounds = options.maxConvergenceRounds;
+    this.wideUnitThresholds = options.wideUnitThresholds ?? options.wideUnit;
+    this.wideUnit = options.wideUnit;
     this.nowFn = options.now ?? (() => Date.now());
     this.startedAtMs = this.nowFn();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
@@ -740,6 +751,7 @@ export class ProgressReporter {
         dependsOn: [...task.dependsOn],
         difficulty: task.difficulty,
         estimatedLines: task.estimatedLines,
+        ...(task.ownedPaths.length > 0 ? { ownedPaths: [...task.ownedPaths] } : {}),
         status,
         ...(lastError !== undefined ? { lastError } : {}),
       });
@@ -905,6 +917,7 @@ export class ProgressReporter {
         dependsOn: [...entry.dependsOn],
         ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
         ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
+        ...(entry.ownedPaths !== undefined ? { ownedPaths: entry.ownedPaths } : {}),
         status: entry.status,
         ...(entry.wipCompleted !== undefined ? { wipCompleted: entry.wipCompleted } : {}),
         ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
@@ -953,6 +966,8 @@ export class ProgressReporter {
       wallTimeMs: Math.max(0, nowMs - this.startedAtMs),
       activeWorkers: this.activeWorkers,
       ...(this.maxWorkers !== undefined ? { maxWorkers: this.maxWorkers } : {}),
+      ...(this.wideUnitThresholds !== undefined ? { wideUnitThresholds: this.wideUnitThresholds } : {}),
+      ...(this.wideUnit !== undefined ? { wideUnit: this.wideUnit } : {}),
       tasksTotal: tasks.length,
       tasksCompleted,
       tasksFailed,
