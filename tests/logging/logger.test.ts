@@ -64,34 +64,17 @@ describe('Logger', () => {
     expect(entry.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
-  it('should include phase and taskId context in log entries', async () => {
+  it('should preserve structured operational data and omit absent data', async () => {
     const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setPhase(4);
-    logger.setTaskId('task-001');
-    logger.info('with context');
+    logger.info('with context', { phase: 4, taskId: 'task-001', runId: 'run-1', invocationId: 'inv-2', agent: 'implementer', attempt: 3 });
+    logger.info('no context');
     await logger.flush();
 
     const logPath = join(logDir, 'migration.log');
     const content = await readFile(logPath, 'utf-8');
-    const entry = JSON.parse(content.trim());
-
-    expect(entry.phase).toBe(4);
-    expect(entry.taskId).toBe('task-001');
-  });
-
-  it('should log typed events via event() method', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.event({ type: 'phase-started', phase: 3, name: 'Knowledge Base Construction' });
-    await logger.flush();
-
-    const logPath = join(logDir, 'migration.log');
-    const content = await readFile(logPath, 'utf-8');
-    const entry = JSON.parse(content.trim());
-
-    expect(entry.message).toBe('phase-started');
-    expect(entry.data).toBeDefined();
-    expect(entry.data.phase).toBe(3);
-    expect(entry.data.name).toBe('Knowledge Base Construction');
+    const entries = content.trim().split('\n').map((line) => JSON.parse(line));
+    expect(entries[0].data).toEqual({ phase: 4, taskId: 'task-001', runId: 'run-1', invocationId: 'inv-2', agent: 'implementer', attempt: 3 });
+    expect(entries[1]).not.toHaveProperty('data');
   });
 
   it('should create a child logger that inherits config', async () => {
@@ -147,166 +130,33 @@ describe('Logger', () => {
     }
   });
 
-  // ─── New correlation context setters ───────────────────────────────────────
-
-  it('should include runId in log entries when set', async () => {
+  it('should serialize parent and child writes and flush them together', async () => {
     const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setRunId('run-abc');
-    logger.info('with runId');
-    await logger.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.runId).toBe('run-abc');
-  });
-
-  it('should include invocationId in log entries when set', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setInvocationId('inv-xyz');
-    logger.info('with invocationId');
-    await logger.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.invocationId).toBe('inv-xyz');
-  });
-
-  it('should include agent in log entries when set', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setAgent('code-migrator');
-    logger.info('with agent');
-    await logger.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.agent).toBe('code-migrator');
-  });
-
-  it('should include attempt in log entries when set', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setAttempt(2);
-    logger.info('with attempt');
-    await logger.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.attempt).toBe(2);
-  });
-
-  it('should omit correlation fields from log entries when not set', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.info('no correlation');
-    await logger.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.runId).toBeUndefined();
-    expect(entry.invocationId).toBeUndefined();
-    expect(entry.agent).toBeUndefined();
-    expect(entry.attempt).toBeUndefined();
-  });
-
-  it('should include all correlation fields together in a log entry', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setRunId('run-1');
-    logger.setInvocationId('inv-2');
-    logger.setAgent('test-writer');
-    logger.setAttempt(3);
-    logger.setPhase(4);
-    logger.setTaskId('task-005');
-    logger.info('full context');
-    await logger.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.runId).toBe('run-1');
-    expect(entry.invocationId).toBe('inv-2');
-    expect(entry.agent).toBe('test-writer');
-    expect(entry.attempt).toBe(3);
-    expect(entry.phase).toBe(4);
-    expect(entry.taskId).toBe('task-005');
-  });
-
-  // ─── Child logger inherits correlation context ─────────────────────────────
-
-  it('should propagate runId to child loggers', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setRunId('run-parent');
-    logger.setInvocationId('inv-parent');
-    logger.setAgent('code-migrator');
-    logger.setAttempt(1);
     const child = logger.child('child-source');
-    child.info('from child');
+    logger.info('parent');
+    child.info('child');
+    logger.info('after child');
     await child.flush();
 
     const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.source).toBe('child-source');
-    expect(entry.runId).toBe('run-parent');
-    expect(entry.invocationId).toBe('inv-parent');
-    expect(entry.agent).toBe('code-migrator');
-    expect(entry.attempt).toBe(1);
+    expect(content.trim().split('\n').map((line) => JSON.parse(line))).toMatchObject([
+      { source: 'runtime', message: 'parent' },
+      { source: 'child-source', message: 'child' },
+      { source: 'runtime', message: 'after child' },
+    ]);
   });
 
-  it('should propagate phase and taskId to child loggers', async () => {
-    const logger = new Logger({ logDir, level: 'info', console: false });
-    logger.setPhase(3);
-    logger.setTaskId('task-007');
-    const child = logger.child('child-src');
-    child.info('child with phase');
-    await child.flush();
-
-    const content = await readFile(join(logDir, 'migration.log'), 'utf-8');
-    const entry = JSON.parse(content.trim());
-    expect(entry.phase).toBe(3);
-    expect(entry.taskId).toBe('task-007');
-  });
-
-  it('should share a single write queue between parent and child loggers', () => {
-    const logger = new Logger({ logDir, level: 'info', console: false }) as any;
-    const child = logger.child('child-source') as any;
-
-    expect(child.writeState).toBe(logger.writeState);
-  });
-
-  // ─── Console correlation tags ──────────────────────────────────────────────
-
-  it('should include correlation tags in console output when fields are set', async () => {
+  it('should include the operational source and message in console output', async () => {
     const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       const logger = new Logger({ logDir, level: 'info', console: true });
-      logger.setRunId('run-42');
-      logger.setInvocationId('inv-99');
-      logger.setPhase(4);
-      logger.setTaskId('task-001');
-      logger.setAgent('code-migrator');
-      logger.info('tagged message');
+      logger.child('stage-0').info('operational message');
       await logger.flush();
 
       expect(spy).toHaveBeenCalledTimes(1);
       const output = spy.mock.calls[0]![0] as string;
-      expect(output).toContain('run=run-42');
-      expect(output).toContain('inv=inv-99');
-      expect(output).toContain('phase=4');
-      expect(output).toContain('task=task-001');
-      expect(output).toContain('agent=code-migrator');
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it('should not include correlation tags in console output when no fields are set', async () => {
-    const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    try {
-      const logger = new Logger({ logDir, level: 'info', console: true });
-      logger.info('no tags');
-      await logger.flush();
-
-      expect(spy).toHaveBeenCalledTimes(1);
-      const output = spy.mock.calls[0]![0] as string;
-      expect(output).not.toContain('run=');
-      expect(output).not.toContain('inv=');
-      expect(output).not.toContain('agent=');
+      expect(output).toContain('stage-0');
+      expect(output).toContain('operational message');
     } finally {
       spy.mockRestore();
     }

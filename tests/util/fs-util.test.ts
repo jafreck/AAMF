@@ -8,10 +8,8 @@ import {
   fileExists,
   readJson,
   writeJson,
-  listFiles,
   copyFile,
   removeDir,
-  countFileLines,
 } from '../../src/util/fs.js';
 
 describe('fs utilities', () => {
@@ -113,36 +111,6 @@ describe('fs utilities', () => {
     });
   });
 
-  describe('listFiles', () => {
-    it('should return file names', async () => {
-      await writeFile(join(tempDir, 'a.txt'), '');
-      await writeFile(join(tempDir, 'b.txt'), '');
-      await writeFile(join(tempDir, 'c.txt'), '');
-
-      const files = await listFiles(tempDir);
-      expect(files).toEqual(expect.arrayContaining(['a.txt', 'b.txt', 'c.txt']));
-      expect(files).toHaveLength(3);
-    });
-
-    it('should filter by extension', async () => {
-      await writeFile(join(tempDir, 'a.ts'), '');
-      await writeFile(join(tempDir, 'b.json'), '');
-      await writeFile(join(tempDir, 'c.ts'), '');
-
-      const tsFiles = await listFiles(tempDir, '.ts');
-      expect(tsFiles).toEqual(expect.arrayContaining(['a.ts', 'c.ts']));
-      expect(tsFiles).toHaveLength(2);
-    });
-
-    it('should filter by extension without leading dot', async () => {
-      await writeFile(join(tempDir, 'a.ts'), '');
-      await writeFile(join(tempDir, 'b.js'), '');
-
-      const tsFiles = await listFiles(tempDir, 'ts');
-      expect(tsFiles).toEqual(['a.ts']);
-    });
-  });
-
   describe('removeDir', () => {
     it('should remove a directory and its contents', async () => {
       const dirPath = join(tempDir, 'to-remove');
@@ -192,16 +160,4 @@ describe('fs utilities', () => {
     });
   });
 
-  describe('countFileLines', () => {
-    it('counts newline characters in a file', async () => {
-      const filePath = join(tempDir, 'lines.txt');
-      await writeFile(filePath, 'a\nb\ncd\n');
-
-      await expect(countFileLines(filePath)).resolves.toBe(3);
-    });
-
-    it('rejects when file does not exist', async () => {
-      await expect(countFileLines(join(tempDir, 'missing.txt'))).rejects.toBeDefined();
-    });
-  });
 });
