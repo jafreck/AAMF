@@ -62,7 +62,7 @@ export interface WorkPriorityKey {
   readonly workId: string;
 }
 
-export interface IntraUnitTaskPriority {
+interface IntraUnitTaskPriority {
   readonly taskId: string;
   readonly selfWeight: number;
   readonly intraCriticalPathTail: number;
@@ -156,22 +156,6 @@ function toIntraUnitPriorities(plan: DagPlan): Map<string, IntraUnitTaskPriority
     taskId: id, selfWeight: node.weight, intraCriticalPathTail: node.criticalPathTail,
     intraSerialSteps: node.remainingSerialSteps, intraDownstreamCount: node.downstreamCount,
   }]));
-}
-
-/** Reverse-topological critical-path priorities over a unit's intra-unit task DAG. */
-export function computeIntraUnitTaskPriorities(unitTasks: readonly TaskSpec[]): Map<string, IntraUnitTaskPriority> {
-  return toIntraUnitPriorities(planUnitTasks(unitTasks));
-}
-
-/**
- * Priority-ordered Kahn's topological sort of intra-unit tasks, always picking
- * the ready task with highest `intraCriticalPathTail DESC, intraSerialSteps DESC,
- * intraDownstreamCount DESC, selfWeight DESC, id ASC`.
- */
-export function orderUnitTasksByCriticalPath(unitTasks: readonly TaskSpec[]): TaskSpec[] {
-  if (unitTasks.length <= 1) return [...unitTasks];
-  const byId = new Map(unitTasks.map((task) => [task.id, task]));
-  return planUnitTasks(unitTasks).readyOrder.map((id) => byId.get(id)!);
 }
 
 /** Kahn's topological sort with upfront cycle & unknown-dependency validation. */

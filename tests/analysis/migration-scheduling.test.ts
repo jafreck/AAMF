@@ -6,11 +6,9 @@ import {
   classifyUnitExecutionMode,
   compareWorkPriority,
   computeEffectiveParallelWidth,
-  computeIntraUnitTaskPriorities,
   computeStage3SchedulePriorities,
   computeTaskDurationWeight,
   computeUnitPriorities,
-  orderUnitTasksByCriticalPath,
   topologicalOrderOrThrow,
 } from '../../src/analysis/index.js';
 
@@ -263,11 +261,15 @@ describe('analysis/migration-scheduling', () => {
       makeTask({ id: 'z-3', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['z-2'] }),
       makeTask({ id: 'z-tail', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['z-3'] }),
     ];
-    const intra = computeIntraUnitTaskPriorities(chainAndLeaves);
-    expect(intra.get('z-head')!.intraSerialSteps).toBe(4);
-    expect(intra.get('z-head')!.intraDownstreamCount).toBe(3);
+    const schedule = computeStage3SchedulePriorities(makePlan(
+      [{ id: 'u', name: 'U', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] }],
+      chainAndLeaves,
+    ));
+    const head = schedule.getWideLeafPriority('u', 'z-head');
+    expect(head.remainingSerialSteps - 2).toBe(4);
+    expect(head.downstreamTransitiveWork).toBe(3);
 
-    const ordered = orderUnitTasksByCriticalPath(chainAndLeaves);
+    const ordered = schedule.unitsById.get('u')!.orderedTasks;
     // Multi-step chain prefixes (z-head, z-2, z-3) run ahead of isolated leaves; once down to
     // terminal 1-step leaves, LPT orders them by duration weight: b-leaf (670) > a-leaf (570) > z-tail (485).
     expect(ordered.map((t) => t.id)).toEqual(['z-head', 'z-2', 'z-3', 'b-leaf', 'a-leaf', 'z-tail']);
@@ -281,7 +283,10 @@ describe('analysis/migration-scheduling', () => {
       makeTask({ id: 's4', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['s3'] }),
       makeTask({ id: 's5', unitId: 'u', estimatedLines: 100, difficulty: 'low', dependsOn: ['s4'] }),
     ];
-    const smallChainOrder = orderUnitTasksByCriticalPath(fiveSmallVsOneLarge);
+    const smallChainOrder = computeStage3SchedulePriorities(makePlan(
+      [{ id: 'u', name: 'U', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] }],
+      fiveSmallVsOneLarge,
+    )).unitsById.get('u')!.orderedTasks;
     expect(smallChainOrder[0]!.id).toBe('s1');
     expect(smallChainOrder.indexOf(smallChainOrder.find((t) => t.id === 's1')!)).toBeLessThan(
       smallChainOrder.findIndex((t) => t.id === 'a-large'),
@@ -383,8 +388,6 @@ describe('analysis/migration-scheduling', () => {
       ],
       [makeTask({ id: 'solo-1', unitId: 'solo', estimatedLines: 200, difficulty: 'medium' })],
     );
-    expect(computeIntraUnitTaskPriorities([]).size).toBe(0);
-    expect(orderUnitTasksByCriticalPath([])).toEqual([]);
     const edgeSched = computeStage3SchedulePriorities(edgePlan);
     expect(edgeSched.unitsById.get('empty')!.orderedTasks).toEqual([]);
     expect(edgeSched.unitsById.get('empty')!.unitSerialStepsTail).toBe(1);
@@ -402,11 +405,14 @@ describe('analysis/migration-scheduling', () => {
       makeTask({ id: 'd-right', unitId: 'u', estimatedLines: 100, dependsOn: ['d-root'] }),
       makeTask({ id: 'd-join', unitId: 'u', estimatedLines: 100, dependsOn: ['d-left', 'd-right'] }),
     ];
-    const intraDiamond = computeIntraUnitTaskPriorities(intraDiamondTasks);
-    expect(intraDiamond.get('d-root')!.intraDownstreamCount).toBe(3);
-    expect(intraDiamond.get('d-left')!.intraDownstreamCount).toBe(1);
-    expect(intraDiamond.get('d-right')!.intraDownstreamCount).toBe(1);
-    expect(intraDiamond.get('d-join')!.intraDownstreamCount).toBe(0);
+    const intraDiamond = computeStage3SchedulePriorities(makePlan(
+      [{ id: 'u', name: 'U', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] }],
+      intraDiamondTasks,
+    ));
+    expect(intraDiamond.getWideLeafPriority('u', 'd-root').downstreamTransitiveWork).toBe(3);
+    expect(intraDiamond.getWideLeafPriority('u', 'd-left').downstreamTransitiveWork).toBe(1);
+    expect(intraDiamond.getWideLeafPriority('u', 'd-right').downstreamTransitiveWork).toBe(1);
+    expect(intraDiamond.getWideLeafPriority('u', 'd-join').downstreamTransitiveWork).toBe(0);
 
     const interDiamondPlan = makePlan(
       [
