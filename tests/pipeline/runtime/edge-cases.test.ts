@@ -1056,7 +1056,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const res = await rt.run({ until: 'unit:engine' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
 
     // Stage 1 saw giant symbol & forwarded submoduleSplits
     const archPrompt = capturedPrompts.find((p) => p.role === 'architect')!.prompt;
@@ -1253,7 +1253,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const resumed = await rt2.resume({ until: 'unit:core' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(restoredContentOnDisk).toContain('partial attempt 1');
     expect(resumeImplementerPrompt).toContain('Prior Attempt Materialized');
     expect(resumeImplementerPrompt).toContain('left: 1000, right: 2');
@@ -1469,7 +1469,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     await rt.run({ until: 'unit:base' });
     const res = await rt.resume({ until: 'unit:heavy' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(restoredProgressOnResume).toBe(true);
 
     // Stage 3 model routing for frontier-difficulty `heavy` task:
@@ -1644,7 +1644,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const res = await rt.run({ until: 'unit:app' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(appImplCalls).toBe(3);
     expect(resolverCalls).toBe(1);
     expect(appSawEvolvedCoreOnDisk).toBe(true);
@@ -1764,7 +1764,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(unitAuditCalls).toBe(2);
     expect(sawFrozenQueuePrompt).toBe(true);
     const cert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
@@ -1899,7 +1899,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const copilotRes = await rtCopilot.run({ until: 'unit:u1' });
-    expect(copilotRes.status).toBe('completed');
+    expect(copilotRes.status).toBe('stopped');
     expect(serverStarts).toBeGreaterThanOrEqual(1);
     expect(serverStops).toBeGreaterThanOrEqual(1);
     expect(addPortSpy).toHaveBeenCalledWith(41234);
@@ -1923,7 +1923,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       },
     });
     const warnRes = await rtWarn.run({ until: 'unit:u1' });
-    expect(warnRes.status).toBe('completed');
+    expect(warnRes.status).toBe('stopped');
 
     // 3. Replay runtime keeps TargetIndexService disabled by default unless explicitly opted in
     let replayServerStarts = 0;
@@ -1945,7 +1945,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       },
     });
     const replayRes = await rtReplay.run({ until: 'unit:u1' });
-    expect(replayRes.status).toBe('completed');
+    expect(replayRes.status).toBe('stopped');
     expect(replayServerStarts).toBe(0);
   });
 
@@ -2234,7 +2234,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(sawUnitScopePrompt).toBe(true);
     expect(sawLicenseInWorktree).toBe(true);
     expect(sawFixtureInWorktree).toBe(false);

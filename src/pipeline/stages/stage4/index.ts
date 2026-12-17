@@ -25,6 +25,7 @@ import {
   Stage4FlowStateSchema, type CompilationUnitSpec, type GateFinding, type GateResult, type Stage4FlowState, type Stage4OwnershipBlockedFinding, type Stage4PendingSerialHandoff, type UnitCertificate, } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { ensureDir } from '../../../util/fs.js';
+import { bestEffortCleanup, bestEffortObservability } from '../../../util/error-policy.js';
 import { normalizeRepoRelativePath } from '../../../workspace/paths.js';
 import {
   buildDiagnosticPack, computeFindingId, normalizeDiagnosticMessage, } from '../../../verification/index.js';
@@ -232,7 +233,11 @@ function createDefaultStage4FlowState(): Stage4FlowState {
 async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: import('../../runtime/context.js').WorkspaceStageInput): Promise<Stage4Output> {
   if (input?.plan) ctx.frozenPlan = input.plan;
   ctx.progress.setStage(4, 'Stage 4: Functional & Oracle Convergence');
-  await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+  await bestEffortObservability(
+    'Stage 4 start progress snapshot',
+    () => ctx.progress.writeSnapshot(ctx.stateDir),
+    ctx.logger,
+  );
   ctx.logger.info('Starting Stage 4: Functional & Oracle Convergence (safe/oracle)');
 
   const scopeLabel = 'oracle';
@@ -815,7 +820,11 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         }
                       } finally {
                         await repairLease.release();
-                        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+                        await bestEffortObservability(
+                          'Stage 4 serial repair progress snapshot',
+                          () => ctx.progress.writeSnapshot(ctx.stateDir),
+                          ctx.logger,
+                        );
                       }
                     },
                   );
@@ -876,7 +885,11 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         stage4CacheKey: cacheKey,
                         ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
                       });
-                      await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+                      await bestEffortObservability(
+                        'Stage 4 parallel wave progress snapshot',
+                        () => ctx.progress.writeSnapshot(ctx.stateDir),
+                        ctx.logger,
+                      );
 
                       if (waveRes.promotedCount > 0) {
                         activeCommit = waveRes.mergedCommit;
@@ -1022,7 +1035,11 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             unitCerts,
           });
           ctx.progress.onSafePointRecorded(oracleSp.name, oracleSp.kind);
-          await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+          await bestEffortObservability(
+            'Stage 4 oracle safe-point progress snapshot',
+            () => ctx.progress.writeSnapshot(ctx.stateDir),
+            ctx.logger,
+          );
 
           stage4Output = {
             oracleCommit: activeCommit,
@@ -1039,7 +1056,11 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
   try {
     await rounds.run(stage4Flow, `Stage 4 verification (${scopeLabel}) cancelled`);
   } finally {
-    await rm(stage4DiagRoot, { recursive: true, force: true }).catch(() => undefined);
+    await bestEffortCleanup(
+      'remove Stage 4 diagnostics directory',
+      () => rm(stage4DiagRoot, { recursive: true, force: true }),
+      ctx.logger,
+    );
   }
 
   if (!stage4Output) {

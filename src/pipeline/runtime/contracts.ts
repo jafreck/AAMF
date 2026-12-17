@@ -1,6 +1,7 @@
 import type { ArchitectureProposal, ProposalBoundaryReview } from '../../analysis/index.js';
 import type { ObservabilityReport } from '../../observability/index.js';
 import type { AssuranceLevel, FrozenPlan, UnitCertificate } from '../../spec/index.js';
+import type { PreflightReport } from './preflight.js';
 
 export type StopBoundary =
   | 'plan'
@@ -9,6 +10,23 @@ export type StopBoundary =
   | 'verified'
   | 'final'
   | `unit:${string}`;
+
+export type RuntimeRunStatus = 'completed' | 'stopped' | 'dry-run';
+
+export interface RuntimeRunResult {
+  readonly runId: string;
+  readonly generation: number;
+  readonly status: RuntimeRunStatus;
+  readonly stoppedAt?: StopBoundary;
+  readonly stopReason?: string;
+  readonly preflight?: PreflightReport;
+  readonly stage0?: Stage0Output;
+  readonly stage1?: Stage1Output;
+  readonly stage2?: Stage2Output;
+  readonly stage3?: Stage3Output;
+  readonly stage4?: Stage4Output;
+  readonly stage5?: Stage5Output;
+}
 
 export interface ParsedStopBoundary {
   readonly kind: 'plan' | 'skeleton' | 'unit' | 'oracle' | 'verified' | 'final';

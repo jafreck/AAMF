@@ -29,6 +29,7 @@ import { verificationService } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
+import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
 
@@ -550,9 +551,11 @@ export async function runVerificationInLease(
   ) {
     const buildGate = stampedResults.find((r) => r.evidence?.['gateKind'] === 'build');
     if (!buildGate || buildGate.passed) {
-      await ctx.worktreePool
-        .promoteSeed(lease.cacheDir, cacheKey, ctx.languagePack.cacheSeed)
-        .catch(() => undefined);
+      await bestEffortCleanup(
+        `promote Stage ${stage} verification cache seed`,
+        () => ctx.worktreePool.promoteSeed(lease.cacheDir!, cacheKey, ctx.languagePack.cacheSeed!),
+        ctx.logger,
+      );
     }
   }
 
@@ -610,9 +613,11 @@ export async function runFullVerification(
     },
   );
   if (recordInLedger) {
-    await ctx.progress.writeSnapshot(ctx.stateDir).catch((error: unknown) => {
-      ctx.logger.warn(`Stage ${stage} verification progress write failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    await bestEffortObservability(
+      `Stage ${stage} verification progress snapshot`,
+      () => ctx.progress.writeSnapshot(ctx.stateDir),
+      ctx.logger,
+    );
   }
   if (ctx.signal?.aborted) throw new Error(`Stage ${stage} verification (${scopeLabel}) cancelled`);
   return outcome;

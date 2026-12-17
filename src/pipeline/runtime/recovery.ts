@@ -73,9 +73,7 @@ export async function hydratePersistedState(
         if (unitRow?.cert && (unitRow.status === 'certified' || unitRow.status === 'provisional')) {
           continue;
         }
-        const wip = await ctx.gitRepo
-          .loadUnitWip(unit.id, { generation, planHash })
-          .catch(() => undefined);
+        const wip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash });
         if (!wip) continue;
         for (const completedId of wip.state.completedTaskIds) {
           if (planTaskIds.has(completedId)) {

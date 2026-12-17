@@ -511,7 +511,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:engine' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Step A spine ran FIRST, Step C integrate ran LAST, and all 3 leaves ran between!
     expect(events[0]).toBe('spine:engine');
     expect(events[events.length - 1]).toBe('integrate:engine');
@@ -640,7 +640,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:top' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(sawCoEvolutionResolverPrompt).toBe(true);
     const coreCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
     const depACert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'dep-a');
@@ -838,12 +838,12 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
 
     await expect(runWithOracleOrWaiver('omitted')).rejects.toThrow(/Missing or inconsistent obligation verdict/);
     const withOracle = await runWithOracleOrWaiver('oracle');
-    expect(withOracle.status).toBe('completed');
+    expect(withOracle.status).toBe('stopped');
     expect(withOracle.stage3?.certifiedUnits[0]?.status).toBe('provisional');
     expect(withOracle.stage5?.assuranceLevel).toBe('differentially-verified');
 
     const withWaiver = await runWithOracleOrWaiver('waiver');
-    expect(withWaiver.status).toBe('completed');
+    expect(withWaiver.status).toBe('stopped');
     expect(withWaiver.stage3?.certifiedUnits[0]?.status).toBe('provisional');
     // Operator explicitly waived audit-debt:core -> Stage 5 passes as built-and-audited!
     expect(withWaiver.stage5?.assuranceLevel).toBe('built-and-audited');
@@ -951,7 +951,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Both upstream maintainers (core and vfs) ran CONCURRENTLY — proving zero global-lock blocking!
     expect(maxConcurrentEvoResolvers).toBe(2);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.unitVersion).toBe(2);
@@ -1159,7 +1159,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(maxConcurrentAuditors).toBeGreaterThanOrEqual(2);
     expect(maxConcurrentAuditors).toBeLessThanOrEqual(spec.agents.concurrency);
     expect(completionOrder).toEqual([3, 2, 1]);
@@ -1429,7 +1429,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Resolver received Sweep 1 findings in deterministic ascending shard order (shard 1 before shard 3)
     const idx1 = resolverPromptSeen.indexOf('parity:shard1:bug');
     const idx3 = resolverPromptSeen.indexOf('parity:shard3:bug');
@@ -1582,7 +1582,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       sandbox: createMockSandbox(makeAgentHandler(run2Executed, (has) => { secondTaskSawVerifiedFirstFile = has; })),
     });
     const resumed = await rt2.resume({ until: 'unit:core' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(secondTaskSawVerifiedFirstFile).toBe(true);
     expect(run2Executed.filter((e) => e.includes(firstTaskId))).toEqual([]);
     // WIP ref is cleaned up after unit publication
@@ -1726,7 +1726,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       sandbox: createMockSandbox(makeWideHandler(true)),
     });
     const resumed = await rt2.resume({ until: 'unit:vm' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(run2Tasks).not.toContain('spine:vm');
     expect(run2Tasks).not.toContain(completedLeaf1Id);
     expect(run2Tasks).toContain('integrate:vm');
@@ -1980,7 +1980,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       sandbox: createMockSandbox(makeHandler(true)),
     });
     const resumed = await rt2.resume({ until: 'verified' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(run2AppTasks).not.toContain(firstAppTask);
     expect(app2SawEvolvedCore).toBe(true);
   });
@@ -2163,7 +2163,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:engine' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(leafDAttempts).toBe(2);
     expect(leafDSawWiringPolicyPrompt).toBe(true);
     expect(leafDSawCleanLibOnRetry).toBe(true);
@@ -2364,7 +2364,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Manifest re-read caught `forbidden-crate` on attempt 1!
     expect(leafAAttempts).toBe(2);
     expect(leafASawProhibitedDiag).toBe(true);
@@ -2548,7 +2548,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       sandbox: makeSandbox(),
     });
     const resumed = await rt2.resume({ until: 'unit:fts5' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(leafDriverLibRs.match(/fts5_get_varint_len/g)?.length).toBe(1);
     expect(leafDriverLibRs.match(/fts5_put_varint/g)?.length).toBe(1);
     expect(leafDriverLibRs.match(/fts5_get_varint(?!_len)/g)?.length).toBe(1);
@@ -2641,7 +2641,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:engine' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(libRsAtStepCEntry).toContain('pub mod a;');
     expect(libRsAtStepCEntry).toContain('pub mod b;');
     expect(libRsAtStepCEntry).toContain('pub mod c;');
@@ -2876,7 +2876,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const resB = await rtB.run({ until: 'unit:engine' });
-    expect(resB.status).toBe('completed');
+    expect(resB.status).toBe('stopped');
     expect(baselineProbeSawNoLeafD).toBe(true);
     expect(cleanProbeLeafDAttempts).toBe(2);
   });
@@ -3335,7 +3335,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Leaf B hit StaleUnitEpochError and passed deterministic build+test at $0 LLM cost!
     expect(leafBCalls).toBe(1);
     // Leaf C hit StaleUnitEpochError, failed build against CORE_V2, and re-adapted in-place!
@@ -3597,7 +3597,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
 
     // Fix 1 assertions: Step A spine prompt contains sorted leaf ownership & visibility/non-collision contract
     expect(spinePrompt).toContain('Wide-Unit Step B Leaf Ownership & Spine Visibility Contract');
@@ -4118,7 +4118,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       sandbox: makeSandbox(true),
     });
     const res2 = await rt2.resume({ until: 'unit:wide' });
-    expect(res2.status).toBe('completed');
+    expect(res2.status).toBe('stopped');
 
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
@@ -4281,7 +4281,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
     // 3 resolver invocations: chunk 1/2 -> localized det-repair -> chunk 2/2
     expect(resolverCalls).toBe(3);
@@ -4435,7 +4435,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(resolverCalls).toBe(0);
     expect(leafAAudits).toBe(3);
     expect(sawSourceSnippetInAudit).toBe(true);
@@ -4512,7 +4512,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:proto' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'proto')?.status).toBe('certified');
     expect(maxConcurrentLeaves).toBeGreaterThanOrEqual(2);
     expect(seenTaskIds.some((id) => id.startsWith('spine:'))).toBe(false);
@@ -4669,7 +4669,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:app' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(sawUpstreamSigInApp).toBe(true);
     expect(sawSeamAuditForApp).toBe(true);
     expect(spineEvoResolverCalls).toBeGreaterThanOrEqual(1);
@@ -4799,7 +4799,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Legitimate prose mentioning a.rs in reason was NOT falsely rejected at $0
     expect(spineEvoCalls).toBe(1);
     // Step A and Step B task-lint commands relaxed dead_code; integrate/unit-lint kept strict dead_code
@@ -4958,7 +4958,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const resumed = await rt2.resume({ until: 'unit:core' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(run2ResolverSawPersistedPartialFix).toBe(true);
     expect(run2UnitStatusDuringGateInProgressJson).toBe('in-progress');
     expect(run2UnitStatusDuringGateInLedger).toBe('in-progress');
@@ -5121,7 +5121,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
     expect((shardsByAttempt.get(1) ?? []).sort((a, b) => a - b)).toEqual([1, 2, 3]);
     expect((shardsByAttempt.get(2) ?? []).sort((a, b) => a - b)).toEqual([1, 3]);
@@ -5312,7 +5312,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect((shardsByAttempt.get(1) ?? []).sort((a, b) => a - b)).toEqual([1, 2, 3]);
     expect((shardsByAttempt.get(2) ?? []).sort((a, b) => a - b)).toEqual([1, 3]);
     // Round-2 re-audit pulls in resolver-touched Shard 2 alongside Shard 3 while still skipping untouched resolved Shard 1
@@ -5506,7 +5506,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     const cert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
     expect(cert?.status).toBe('certified');
 
@@ -5729,7 +5729,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       },
     });
 
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(planAttempt).toBe(2);
     expect(planSawPrewiredLibAndSubMod).toBe(true);
     expect(planSawPrewiringPolicyPrompt).toBe(true);
@@ -5792,7 +5792,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       }),
     });
 
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(leafACalls).toBe(4);
     expect(leafASeenAttempts).toEqual([1, 1, 2, 2]);
     expect(leafA4SawBuildDiag).toBe(true);
@@ -5887,7 +5887,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       },
     });
 
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawIntraLeafRaceDiag).toBe(true);
@@ -5967,7 +5967,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       },
     });
 
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawOwnLintError).toBe(true);
@@ -6299,7 +6299,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:capi' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(implSawStructuralGuidance).toBe(true);
     expect(auditorSawStructuralGuidance).toBe(true);
     expect(evolvedApis).toEqual(['core:core_h1', 'core:core_h2', 'vfs:vfs_h1', 'vfs:vfs_h2']);
@@ -6531,7 +6531,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const res = await rt.run({ until: 'unit:app' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       // Shared unit ceiling of 2 enforced across implementer (core_v1) + Unit Gate (core_v2); core_v3 blocked!
       expect(upstreamEvos).toEqual(['core_v1', 'core_v2']);
       expect(sawPreservedPartialAfterRebase).toBe(true);
@@ -6661,7 +6661,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const res = await rt.run({ until: 'unit:app' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(sawConstraintOnFinalRoundRetry).toBe(true);
       expect(appResolverCalls).toBe(2);
       expect(appAuditSweeps).toBe(2);
@@ -6778,7 +6778,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage3?.certifiedUnits).toHaveLength(2);
     // Global admission cap: at most concurrency=2 tasks running & activeWorkers <= 2 across both wide units
     expect(maxObservedInFlightImpls).toBe(2);
@@ -6962,7 +6962,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const res = await rt.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(res.stage3?.certifiedUnits).toHaveLength(3);
 
       // Every remaining `serial` task (ser_2..ser_4) AND `serial`'s Unit Gate MUST launch
@@ -7080,7 +7080,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // At concurrency=1, the multi-step critical chain prefixes (z_head -> z_mid) win the slot
     // strictly ahead of alphabetically-earlier isolated leaves (a_iso, b_iso, c_iso), after which
     // all remaining equal-weight 1-step terminal leaves tie-break deterministically by workId ASC.
@@ -7296,7 +7296,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const res = await rt.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(stepALeaseReleasedBeforeFirstLeaf).toBe(true);
       expect(peakWideStepBWorktrees).toBeLessThanOrEqual(2);
       expect(queuedWaitedBehindTwoLeaves).toBe(true);
@@ -7481,7 +7481,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     const res = await rt.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(spineEvoResolved).toBe(true);
     expect(rebaseRepairResolved).toBe(true);
   });
@@ -7800,7 +7800,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const resumed = await rt2.resume({ until: 'verified' });
-      expect(resumed.status).toBe('completed');
+      expect(resumed.status).toBe('stopped');
       expect(resumedQueuedBehindFullPool).toBe(true);
       expect(coreV2Published).toBe(true);
       expect(resumedRebasedOnPublish).toBe(true);
@@ -8229,7 +8229,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const res = await rt.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(res.stage3?.certifiedUnits).toHaveLength(4);
 
       // `low` was preempted between `low_1` and `low_2`, released its worktree while waiting,
@@ -8498,7 +8498,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       });
 
       const res = await rt.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(depAV2Commit).toBeTruthy();
       expect(depBV2Commit).toBeTruthy();
       expect(depAV2Commit).not.toBe(depBV2Commit);

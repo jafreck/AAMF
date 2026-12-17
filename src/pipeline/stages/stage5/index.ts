@@ -52,6 +52,7 @@ import {
   collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
 import { authoredDeltaFromDiffs, normalizeGitPath } from '../../../workspace/paths.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { bestEffortObservability } from '../../../util/error-policy.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
@@ -952,7 +953,11 @@ async function runStage5AuditConvergenceLoop(
                 }
 
                 persistState(undefined, false);
-                await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+                await bestEffortObservability(
+                  'Stage 5 discovery progress snapshot',
+                  () => ctx.progress.writeSnapshot(ctx.stateDir),
+                  ctx.logger,
+                );
 
                 rounds.end('ok');
                 return {
@@ -1160,7 +1165,11 @@ async function runStage5AuditConvergenceLoop(
                     }
 
                     persistState(undefined, false);
-                    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+                    await bestEffortObservability(
+                      'Stage 5 burn-down progress snapshot',
+                      () => ctx.progress.writeSnapshot(ctx.stateDir),
+                      ctx.logger,
+                    );
 
                     if (burndown.stalled) {
                       persistState();
@@ -1578,7 +1587,11 @@ export async function runStage5(ctx: PipelineContext, input?: import('../../runt
 async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: import('../../runtime/context.js').WorkspaceStageInput): Promise<Stage5Output> {
   if (input?.plan) ctx.frozenPlan = input.plan;
   ctx.progress.setStage(5, 'Stage 5: Cross-Unit Parity Audit & Finalization');
-  await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+  await bestEffortObservability(
+    'Stage 5 start progress snapshot',
+    () => ctx.progress.writeSnapshot(ctx.stateDir),
+    ctx.logger,
+  );
   ctx.logger.info('Starting Stage 5: Cross-Unit Parity Audit, Certification & Finalization');
 
   const generation = ctx.getGeneration();
@@ -1653,7 +1666,11 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                 unitCerts,
               });
               ctx.progress.onSafePointRecorded(refreshedSp.name, refreshedSp.kind);
-              await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+              await bestEffortObservability(
+                'Stage 5 refreshed verified safe-point progress snapshot',
+                () => ctx.progress.writeSnapshot(ctx.stateDir),
+                ctx.logger,
+              );
             }
             const savedFinalFlow = ctx.ledger.getFlowSnapshot(stage5ScopeFlowId('final'));
             const savedSnap = savedFinalFlow?.snapshot && typeof savedFinalFlow.snapshot === 'object'
@@ -1752,7 +1769,11 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             unitCerts,
           });
           ctx.progress.onSafePointRecorded(verifiedSp.name, verifiedSp.kind);
-          await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+          await bestEffortObservability(
+            'Stage 5 verified safe-point progress snapshot',
+            () => ctx.progress.writeSnapshot(ctx.stateDir),
+            ctx.logger,
+          );
 
           finalCommit = verifiedCommit;
           finalTree = verifiedTree;
@@ -1950,6 +1971,14 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
           const mergeMetrics = ctx.mergeQueue.getMetrics();
           const progressSnap = ctx.progress.getSnapshot();
 
+          const terminalStatus = stoppedAtVerified ? 'stopped' : 'completed';
+          ctx.ledger.updateRunStatus(generation, terminalStatus);
+          if (stoppedAtVerified) {
+            ctx.progress.setRunStatus('stopped', 'Stopped cleanly at --until verified');
+          } else {
+            ctx.progress.setRunStatus('completed');
+          }
+
           const written = await reportGenerator.writeReports(reportsDir, {
             verificationProfileId: verificationProfileId(ctx.spec),
             projectName: ctx.spec.projectName,
@@ -1963,10 +1992,11 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             serializationRatio: ctx.frozenPlan?.serializationRatio ?? 0,
           });
 
-          if (!stoppedAtVerified) {
-            ctx.ledger.updateRunStatus(generation, 'completed');
-          }
-          await ctx.progress.writeSnapshot(ctx.stateDir);
+          await bestEffortObservability(
+            'Stage 5 report progress snapshot',
+            () => ctx.progress.writeSnapshot(ctx.stateDir),
+            ctx.logger,
+          );
 
           stage5Output = {
             verifiedCommit,

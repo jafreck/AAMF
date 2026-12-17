@@ -38,6 +38,7 @@ import type { GitTreeDiffReader, GitTreeReader, ManifestPack } from '../../../wo
 import type { RunLedger } from '../../../workspace/run-ledger.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { formatErrorMessage, type ErrorPolicyLogger } from '../../../util/error-policy.js';
 
 const MAX_SHARD_RETRIES = 1;
 export const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
@@ -317,6 +318,7 @@ export async function collectStage4DiffHotspotFiles(
     readonly ledger: Pick<RunLedger, 'getSafePoint' | 'listSafePoints'>;
     readonly gitRepo: GitTreeDiffReader;
     readonly languagePack: ManifestPack;
+    readonly logger?: ErrorPolicyLogger;
     getGeneration(): number;
   },
 ): Promise<Set<string>> {
@@ -344,7 +346,14 @@ export async function collectStage4DiffHotspotFiles(
   const latestCut = cutSafePoints[0]!.sp;
   if (latestCut.treeOid === oracleSp.treeOid) return hotspots;
 
-  const diffs = await ctx.gitRepo.diffTrees(latestCut.treeOid, oracleSp.treeOid).catch(() => []);
+  let diffs: Awaited<ReturnType<typeof ctx.gitRepo.diffTrees>> = [];
+  try {
+    diffs = await ctx.gitRepo.diffTrees(latestCut.treeOid, oracleSp.treeOid);
+  } catch (err) {
+    ctx.logger?.warn?.(
+      `Stage 5 hotspot diff failed between safe point "${latestCut.name}" (${latestCut.treeOid.slice(0, 12)}) and "oracle" (${oracleSp.treeOid.slice(0, 12)}): ${formatErrorMessage(err)}`,
+    );
+  }
   for (const d of diffs) {
     if (d.status === 'D') continue;
     if (isLiveProductionFile(d.path, ctx.languagePack)) {
@@ -1743,12 +1752,21 @@ export async function runStage5DiffConfirmation(
         isEditableManifestPath(d.path, ctx.languagePack)
         || (d.status === 'A' && isLiveProductionFile(d.path, ctx.languagePack))
       )).map((d) => d.path);
-      const diffPatch =
-        preRoundTree !== treeOid
-          ? await ctx.gitRepo
-              .diffTreesPatch(preRoundTree, treeOid, undefined, MAX_CONFIRMATION_DIFF_CHARS)
-              .catch(() => '')
-          : '';
+      let diffPatch = '';
+      if (preRoundTree !== treeOid) {
+        try {
+          diffPatch = await ctx.gitRepo.diffTreesPatch(
+            preRoundTree,
+            treeOid,
+            undefined,
+            MAX_CONFIRMATION_DIFF_CHARS,
+          );
+        } catch (err) {
+          ctx.logger.warn(
+            `Stage 5 confirmation diff patch failed between ${preRoundTree.slice(0, 12)} and ${treeOid.slice(0, 12)}: ${formatErrorMessage(err)}`,
+          );
+        }
+      }
       const sourceRefSnippets = await resolveSourceRefSnippetsSection(ctx, openFindings);
       const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
 

@@ -12,6 +12,7 @@ import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
 import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 import { runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
+import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
 
 export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
   const batch = buildDeterministicRemediationBatch(input);
@@ -711,16 +712,24 @@ async function executeRemediationBatch(
         }
       }
 
-      if (lastCheckLeaseBuildPassed && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
-        await ctx.worktreePool
-          .promoteSeed(checkLease.cacheDir, cacheKey, ctx.languagePack.cacheSeed)
-          .catch(() => undefined);
+      const checkCacheDir = checkLease?.cacheDir;
+      const cacheSeed = ctx.languagePack.cacheSeed;
+      if (lastCheckLeaseBuildPassed && checkCacheDir && cacheSeed) {
+        await bestEffortCleanup(
+          `promote Stage ${stage} batch check-lease cache seed`,
+          () => ctx.worktreePool.promoteSeed(checkCacheDir, cacheKey, cacheSeed),
+          ctx.logger,
+        );
       }
     } finally {
       if (checkLease) {
         await checkLease.release();
       }
-      await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+      await bestEffortObservability(
+        `Stage ${stage} remediation batch progress snapshot`,
+        () => ctx.progress.writeSnapshot(ctx.stateDir),
+        ctx.logger,
+      );
     }
   } else if (pendingIndices.length > 0) {
     const wpNodes = pendingIndices.map((wpIdx) => {

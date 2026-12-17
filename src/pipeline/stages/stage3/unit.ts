@@ -5,6 +5,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ensureDir } from '../../../util/fs.js';
 import {
+  bestEffortCleanup,
+  bestEffortObservability,
+  formatErrorMessage,
+} from '../../../util/error-policy.js';
+import {
   buildScipSharedTypeInventory, normalizeSourcePath, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
 import { type ApiChangeRequest } from '../../../agents/index.js';
@@ -503,10 +508,17 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       .map((depId) => plan.units.find((u) => u.id === depId)?.targetPath)
       .filter((p): p is string => Boolean(p));
     if (upstreamPaths.length === 0) return;
-    const sigs = await readTargetApiSignaturesForPrefixes(ctx, treeOid, upstreamPaths, {
-      maxBytes: 16 * 1024,
-      includePackageInternal: false,
-    }).catch(() => undefined);
+    let sigs: string | undefined;
+    try {
+      sigs = await readTargetApiSignaturesForPrefixes(ctx, treeOid, upstreamPaths, {
+        maxBytes: 16 * 1024,
+        includePackageInternal: false,
+      });
+    } catch (err) {
+      ctx.logger.debug(
+        `Optional upstream Layer 2 signature extraction failed for unit "${unit.id}": ${formatErrorMessage(err)}`,
+      );
+    }
     if (!sigs) return;
     registerUnitPrefixesForPlan(ctx.promptAssembler, {
       units: [unit],
@@ -601,7 +613,11 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       unitLease = acquired;
       return acquired;
     } catch (err) {
-      await acquired.release().catch(() => undefined);
+      await bestEffortCleanup(
+        `release unit lease for ${unit.id} after acquisition failure`,
+        () => acquired.release(),
+        ctx.logger,
+      );
       throw err;
     }
   };
@@ -654,7 +670,11 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       for (const completedId of completedTaskSet) {
         ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
         ctx.progress.onTaskCompleted(completedId, unit.id);
-        await ctx.gitRepo.clearAttemptRef(completedId).catch(() => undefined);
+        await bestEffortCleanup(
+          `clear attempt ref for recovered task ${completedId}`,
+          () => ctx.gitRepo.clearAttemptRef(completedId),
+          ctx.logger,
+        );
       }
       await ctx.progress.writeSnapshot(ctx.stateDir);
 
@@ -1602,7 +1622,11 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
     }
 
     // Delete durable WIP ref ONLY after publication succeeded (CAS-fenced).
-    await ctx.gitRepo.clearUnitWip(unit.id, generation, checkpoint.commit).catch(() => undefined);
+    await bestEffortCleanup(
+      `clear published WIP ref for unit ${unit.id}`,
+      () => ctx.gitRepo.clearUnitWip(unit.id, generation, checkpoint.commit),
+      ctx.logger,
+    );
 
     const cert: UnitCertificate = publishedCert ?? ctx.ledger.getUnit(unit.id)!.cert!;
 
@@ -1660,9 +1684,11 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
         ...publish.receipt.authoredDelta.added,
         ...publish.receipt.authoredDelta.modified,
       ];
-      void ctx.targetIndex
-        .scheduleUpdate({ generation, commitOid: publish.commitOid, changedFiles: changed })
-        .catch(() => undefined);
+      void bestEffortObservability(
+        `schedule target index update for unit ${unit.id}`,
+        () => ctx.targetIndex!.scheduleUpdate({ generation, commitOid: publish.commitOid, changedFiles: changed }),
+        ctx.logger,
+      );
     }
 
     ctx.progress.onUnitCertified(

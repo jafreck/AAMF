@@ -9,6 +9,7 @@ import {
   createCli,
   formatInspectResult,
   formatPreflightReport,
+  formatRunResult,
   isMainModule,
   parsePort,
   waitForProcessSignal,
@@ -250,6 +251,30 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(h.stdoutLines.join('\n')).toContain('Tasks integrated: 2');
     expect(h.stdoutLines.join('\n')).toContain('Assurance level: built-and-audited');
     expect(h.exitCodes).toEqual([]);
+
+    // Partial --until stopped result formats as stopped (never completed) and exits 0
+    const stoppedHarness = makeHarness({
+      runtime: {
+        run: vi.fn(async (): Promise<RuntimeRunResult> => ({
+          runId: 'demo-stopped',
+          generation: 1,
+          status: 'stopped',
+          stoppedAt: 'verified',
+          stopReason: 'Stopped cleanly at --until verified',
+        })),
+      },
+    });
+    await stoppedHarness.cli.parseAsync(
+      ['run', '-c', 'migration.config.json', '--until', 'verified'],
+      { from: 'user' },
+    );
+    const stoppedOutput = stoppedHarness.stdoutLines.join('\n');
+    expect(stoppedOutput).toContain('Migration run demo-stopped stopped at --until verified (generation 1).');
+    expect(stoppedOutput).not.toContain('completed');
+    expect(stoppedHarness.exitCodes).toEqual([]);
+    expect(formatRunResult({ runId: 'demo-2', generation: 0, status: 'stopped' })).toContain(
+      'Migration run demo-2 stopped (generation 0).',
+    );
 
     // Dry-run failing preflight exits 1
     const dryFail = makeHarness({

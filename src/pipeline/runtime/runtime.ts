@@ -8,48 +8,59 @@
  * @module pipeline/runtime/runtime
  */
 
-import type { PipelineContext } from './context.js';
-import { getMigrationPolicy, migrationPolicy, type MigrationPolicy } from '../../policy/index.js';
-import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
-import { hostname } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { promisify } from 'node:util';
-import { FlowRunner, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
-import {
-  SourceIndexService, TargetIndexService, type TargetIndexServiceOptions, } from '../../analysis/index.js';
-import {
-  AgentLauncher, PromptAssembler, reconcileOrphanedAgentMetaFiles, type AgentBackendAdapter, type McpServerConfig, } from '../../agents/index.js';
-import { resolveTargetLanguagePack } from '../../languages/registry.js';
+import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import { Logger } from '../../logging/logger.js';
-import { ProgressReporter } from '../../observability/index.js';
-import type {
-  AuthoredDelta, FrozenPlan, GateResult, MigrationSpec, SafePointRecord, SandboxExecutor, UnitCertificate, } from '../../spec/index.js';
-import { resolvePolicySpec } from '../../spec/schema.js';
+import type { MigrationSpec, SafePointRecord } from '../../spec/index.js';
+import { atomicWrite, ensureDir, fileExists } from '../../util/fs.js';
 import {
-  BASELINE_MANIFEST_FILENAME, GateRunner, ObligationLedger, OracleRunner, bindGate, stubAndFfiPolicyGate, type AuthoredFileContent, } from '../../verification/index.js';
+  GitWorkspaceRepo,
+  RunLedger,
+  type CostSummary,
+  type FailureSummary,
+  type GitWorkspaceRepoOptions,
+  type RunMetaRow,
+  type TaskRow,
+  type UnitRow,
+} from '../../workspace/index.js';
+import { DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe } from '../flow.js';
+import { executeAdoptOperation, type AdoptOptions, type AdoptResult } from './adopt.js';
+import type { PipelineContext } from './context.js';
+import type { RuntimeRunResult, RuntimeRunStatus, StopBoundary } from './contracts.js';
+import { runPreflight } from './preflight.js';
 import {
-  CandidateWorkspace, GitWorkspaceRepo, MergeQueue, RunLedger, RunLockSet, SandboxService, WorktreePool, type CostSummary, type FailureSummary, type FaultInjector, type GitWorkspaceRepoOptions, type RunMetaRow, type SessionCommand, type SessionExitStatus, type TaskRow, type TreeEntry, type UnitRow, type WorkspaceGitRepo, type WorkspaceWorktreePool, type WorktreePoolOptions, } from '../../workspace/index.js';
-import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
+  completedStageIndexForSafePoint,
+  hydrateCumulativeMergeMetrics,
+  hydratePersistedState,
+  prepareOrdinaryResumeCheckpoint,
+  stageIndexForSafePoint,
+} from './recovery.js';
 import {
-  LedgerCheckpointAdapter, collectActiveLineReceipts, } from './checkpoint-adapter.js';
+  cleanupRetryObligations,
+  executeRetryOperation,
+  type RequiresRewindResult,
+  type RetryCompletedResult,
+  type RetryOptions,
+  type RetryResult,
+} from './retry.js';
 import {
-  DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe, } from '../flow.js';
-import { runPreflight, type PreflightReport } from './preflight.js';
-import { runStage3 } from '../stages/stage3/index.js';
-import { completedStageIndexForSafePoint, hydrateCumulativeMergeMetrics, hydratePersistedState, prepareOrdinaryResumeCheckpoint, stageIndexForSafePoint } from './recovery.js';
-import { manifestPolicyGates, VerificationService, verificationService } from '../../verification/workspace/gates.js';
-import { authoredDeltaFromDiffs, createLanguageExcludeMatcher } from '../../workspace/paths.js';
-import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
+  computeSpecPlanHash,
+  executeFlowSession,
+  type RuntimeResourceOptions,
+} from './session.js';
 
-const execFileAsync = promisify(execFile);
-const SESSION_HEARTBEAT_INTERVAL_MS = 10_000;
-
-interface ActiveSessionHandle {
-  readonly sessionId: string;
-  end(status: Exclude<SessionExitStatus, 'running'>, reason?: string): void;
-}
+export type {
+  AdoptOptions,
+  AdoptResult,
+  RequiresRewindResult,
+  RetryCompletedResult,
+  RetryOptions,
+  RetryResult,
+  RuntimeRunResult,
+  RuntimeRunStatus,
+};
 
 export type InspectView =
   | 'overview'
@@ -60,22 +71,10 @@ export type InspectView =
   | 'cost'
   | 'failures';
 
-export interface AamfRuntimeOptions {
+export interface AamfRuntimeOptions extends RuntimeResourceOptions {
   readonly runId?: string;
   readonly logger?: Logger;
   readonly recipe?: PipelineRecipe;
-  readonly migrationPolicy?: MigrationPolicy;
-  readonly sandbox?: SandboxExecutor;
-  readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
-  readonly backend?: AgentBackendAdapter;
-  readonly templateRoot?: string;
-  readonly targetLockDir?: string;
-  readonly enableTargetIndex?: boolean;
-  readonly targetIndexOptions?: Partial<TargetIndexServiceOptions>;
-  readonly maxTransportRetries?: number;
-  readonly faultInjector?: FaultInjector;
-  readonly createGitRepo?: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
-  readonly createWorktreePool?: (options: WorktreePoolOptions) => WorkspaceWorktreePool;
 }
 
 export interface RunOptions {
@@ -88,60 +87,6 @@ export interface ResumeOptions {
   readonly fromSafePoint?: string;
   readonly until?: StopBoundary;
   readonly signal?: AbortSignal;
-}
-
-export interface RetryOptions {
-  readonly guidance?: string;
-  readonly model?: string;
-  readonly signal?: AbortSignal;
-}
-
-export interface AdoptOptions {
-  readonly message?: string;
-  readonly safePointName?: string;
-  readonly signal?: AbortSignal;
-}
-
-export interface RuntimeRunResult {
-  readonly runId: string;
-  readonly generation: number;
-  readonly status: 'completed' | 'dry-run';
-  readonly preflight?: PreflightReport;
-  readonly stage0?: Stage0Output;
-  readonly stage1?: Stage1Output;
-  readonly stage2?: Stage2Output;
-  readonly stage3?: Stage3Output;
-  readonly stage4?: Stage4Output;
-  readonly stage5?: Stage5Output;
-}
-
-export interface RequiresRewindResult {
-  readonly status: 'requires-rewind';
-  readonly targetId: string;
-  readonly invalidatedTaskIds: readonly string[];
-  readonly invalidatedUnitIds: readonly string[];
-  readonly nearestSafePoint: string;
-  readonly reason: string;
-}
-
-export interface RetryCompletedResult {
-  readonly status: 'completed';
-  readonly targetId: string;
-  readonly generation: number;
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly invalidatedTaskIds: readonly string[];
-  readonly preservedTaskIds: readonly string[];
-}
-
-export type RetryResult = RetryCompletedResult | RequiresRewindResult;
-
-export interface AdoptResult {
-  readonly safePoint: SafePointRecord;
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly authoredDelta: AuthoredDelta;
-  readonly gateResults: readonly GateResult[];
 }
 
 export interface OverviewInspectResult {
@@ -168,29 +113,6 @@ export type InspectResult =
   | ReturnType<RunLedger['listObligations']>
   | CostSummary
   | FailureSummary;
-
-function computeSpecPlanHash(spec: MigrationSpec, runId: string): string {
-  return createHash('sha256')
-    .update(JSON.stringify({ runId, projectName: spec.projectName, source: spec.source, target: spec.target }))
-    .digest('hex');
-}
-
-function applyModelOverrideToSpec(spec: MigrationSpec, model?: string): MigrationSpec {
-  if (!model) return spec;
-  return {
-    ...spec,
-    agents: {
-      ...spec.agents,
-      byRole: {
-        ...spec.agents.byRole,
-        implementer: {
-          ...spec.agents.byRole?.implementer,
-          model,
-        },
-      },
-    },
-  };
-}
 
 export class AamfRuntime {
   private readonly spec: MigrationSpec;
@@ -233,706 +155,145 @@ export class AamfRuntime {
       };
     }
 
-    const locks = await this.acquireLocks(runId);
-    const sessionId = randomUUID();
-    const lockAcquiredAt = new Date().toISOString();
-    const resources = await this.openResources(runId, this.spec, {
+    return executeFlowSession({
+      command: 'run',
+      runId,
+      spec: this.spec,
+      stateDir: this.stateDir,
+      dbPath: this.dbPath,
+      logger: this.logger,
+      recipe: this.recipe,
+      runtimeOptions: this.options,
       until: opts.until,
       signal: opts.signal,
       freezeExistingBaseline: false,
-      sessionId,
-    }).catch(async (error: unknown) => { await locks.release(); throw error; });
-
-    let session: ActiveSessionHandle | undefined;
-    try {
-      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
-      const init = await resources.gitRepo.initIntegration({
-        planHash: computeSpecPlanHash(this.spec, runId),
-        generation: 0,
-      });
-      resources.ledger.initRun({
-        runId,
-        planHash: computeSpecPlanHash(this.spec, runId),
-        activeCommit: init.commitOid,
-        status: 'running',
-        generation: 0,
-      });
-      session = this.beginSession(resources, { sessionId, command: 'run' });
-      resources.ctx.progress.hydrateFromLedger(resources.ledger);
-      hydrateCumulativeMergeMetrics(resources.ctx);
-
-      const flow = this.recipe.buildFlow(resources.ctx);
-      const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-        ledger: resources.ledger,
-        gitRepo: resources.gitRepo,
-        getExpectedGeneration: () => resources.ctx.getGeneration(),
-      });
-
-      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
-        checkpoint,
-        signal: opts.signal,
-      });
-      if (result.status !== 'completed') {
-        const message =
-          result.error?.message
-          ?? `Migration flow "${flow.id}" ended with status "${result.status}"`;
-        const isCancelled = opts.signal?.aborted || result.status === 'cancelled';
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update; never mask the flow failure
-        }
-        session.end(isCancelled ? 'stopped' : 'failed', message);
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-        throw new Error(
-          `Migration flow "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
-        );
-      }
-
-      const finalSp = resources.ledger.getSafePoint('final');
-      const hasActiveFinal =
-        finalSp !== undefined && finalSp.generation === resources.ctx.getGeneration();
-      const isFullyCompleted =
-        !opts.until
-        || hasActiveFinal
-        || resources.ledger.getRunMeta()?.status === 'completed';
-      if (isFullyCompleted) {
-        session.end('completed');
-        resources.ctx.progress.setRunStatus('completed');
-      } else {
-        const stopReason = `Stopped cleanly at --until ${opts.until}`;
-        session.end('stopped', stopReason);
-        resources.ctx.progress.setRunStatus('stopped', stopReason);
-      }
-      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-
-      return {
-        runId,
-        generation: resources.ctx.getGeneration(),
-        status: 'completed',
-        stage0: resources.ctx.stage0,
-        stage1: resources.ctx.stage1,
-        stage2: resources.ctx.stage2,
-        stage3: resources.ctx.stage3,
-        stage4: resources.ctx.stage4,
-        stage5: resources.ctx.stage5,
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const isCancelled = Boolean(opts.signal?.aborted);
-      session?.end(isCancelled ? 'stopped' : 'failed', message);
-      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
-      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update
-        }
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-      }
-      throw err;
-    } finally {
-      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-      await this.closeResources(resources);
-      await locks.release();
-    }
+      prepare: async ({ resources, beginSession }) => {
+        const planHash = computeSpecPlanHash(this.spec, runId);
+        const init = await resources.gitRepo.initIntegration({
+          planHash,
+          generation: 0,
+        });
+        resources.ledger.initRun({
+          runId,
+          planHash,
+          activeCommit: init.commitOid,
+          status: 'running',
+          generation: 0,
+        });
+        const session = beginSession({ command: 'run' });
+        resources.ctx.progress.hydrateFromLedger(resources.ledger);
+        hydrateCumulativeMergeMetrics(resources.ctx);
+        return session;
+      },
+    });
   }
 
   /**
    * Resume an interrupted run or rewind cleanly to a named safe point.
-   *
-   * - Default `resume()`: runs `gitRepo.reconcile(ledger)`, cleans orphaned
-   *   worktrees, preserves non-prefix durably integrated tasks on `integration`,
-   *   and continues Ready-DAG.
-   * - `resume({ fromSafePoint })`: bumps `generation`, fences stale workers,
-   *   preserves `invocations` spend history, rewinds `integration`, clears
-   *   downstream snapshots, and continues cleanly from that safe point.
    */
   async resume(opts: ResumeOptions = {}): Promise<RuntimeRunResult> {
     const runId = await this.requireExistingRunId();
-    const locks = await this.acquireLocks(runId);
-    const sessionId = randomUUID();
-    const lockAcquiredAt = new Date().toISOString();
-    const resources = await this.openResources(runId, this.spec, {
+
+    return executeFlowSession({
+      command: 'resume',
+      runId,
+      spec: this.spec,
+      stateDir: this.stateDir,
+      dbPath: this.dbPath,
+      logger: this.logger,
+      recipe: this.recipe,
+      runtimeOptions: this.options,
       until: opts.until,
       signal: opts.signal,
-      sessionId,
-      ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
-    }).catch(async (error: unknown) => { await locks.release(); throw error; });
+      fromSafePoint: opts.fromSafePoint,
+      prepare: async ({ resources, beginSession }) => {
+        if (opts.fromSafePoint) {
+          await resources.gitRepo.rewindToSafePoint(
+            resources.ledger,
+            opts.fromSafePoint,
+            `resume from safe point ${opts.fromSafePoint}`,
+          );
+          await resources.worktreePool.cleanupOrphans();
+          this.seedRewindFlowSnapshot(resources.ledger, resources.ctx, opts.fromSafePoint);
+        } else {
+          await resources.gitRepo.reconcile(resources.ledger);
+          await resources.worktreePool.cleanupOrphans();
+        }
 
-    let session: ActiveSessionHandle | undefined;
-    try {
-      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
-      if (opts.fromSafePoint) {
-        await resources.gitRepo.rewindToSafePoint(
-          resources.ledger,
-          opts.fromSafePoint,
-          `resume from safe point ${opts.fromSafePoint}`,
-        );
-        await resources.worktreePool.cleanupOrphans();
+        const session = beginSession({
+          command: 'resume',
+          ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
+        });
 
-        // Seed top-level flow snapshot so stages strictly BEFORE the safe point are skipped
-        const completedUpTo = completedStageIndexForSafePoint(opts.fromSafePoint);
-        const stageOrder = [
-          STAGE_NODE_IDS.stage0,
-          STAGE_NODE_IDS.stage1,
-          STAGE_NODE_IDS.stage2,
-          STAGE_NODE_IDS.stage3,
-          STAGE_NODE_IDS.stage4,
-          STAGE_NODE_IDS.stage5,
-        ];
-        const completedIds = stageOrder
-          .slice(0, completedUpTo + 1)
-          .map((id) => `${this.recipe.id}/${id}`);
-
-        const now = new Date().toISOString();
-        const saved = resources.ledger.getStageOutputs(this.recipe.id, resources.ctx.getGeneration());
-        const outputs = Object.fromEntries(completedIds.flatMap((id) => {
-          const key = id.slice(this.recipe.id.length + 1);
-          return saved[key] === undefined ? [] : [[key, saved[key]]];
-        }));
-        const seededSnapshot: FlowCheckpointSnapshot<PipelineContext> = {
+        const recovery = resources.ledger.getRecovery();
+        const recoveryLimit =
+          recovery
+          && recovery.kind === 'rewind'
+          && recovery.generation === resources.ctx.getGeneration()
+          && (recovery.state !== 'done' || !resources.ledger.getFlowSnapshot(this.recipe.id))
+            ? completedStageIndexForSafePoint(recovery.target)
+            : undefined;
+        await hydratePersistedState(resources.ctx, {
+          ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
+          ...(opts.fromSafePoint
+            ? { completedStageLimit: completedStageIndexForSafePoint(opts.fromSafePoint) }
+            : recoveryLimit !== undefined
+              ? { completedStageLimit: recoveryLimit }
+              : {}),
           flowId: this.recipe.id,
-          status: 'running',
-          startedAt: now,
-          updatedAt: now,
-          completedExecutionIds: completedIds,
-          outputs,
-          executionOutputs: Object.fromEntries(completedIds.flatMap((id) => {
-            const key = id.slice(this.recipe.id.length + 1);
-            return saved[key] === undefined ? [] : [[id, saved[key]]];
-          })),
-        };
-        resources.ledger.saveFlowSnapshot(
-          resources.ctx.getGeneration(),
-          this.recipe.id,
-          seededSnapshot,
-        );
-      } else {
-        await resources.gitRepo.reconcile(resources.ledger);
-        await resources.worktreePool.cleanupOrphans();
-      }
-
-      session = this.beginSession(resources, {
-        sessionId,
-        command: 'resume',
-        ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
-      });
-
-      // Reload persisted Stage 0/1/2 artifacts so resumed stages have full context
-      const recovery = resources.ledger.getRecovery();
-      const recoveryLimit = recovery && recovery.kind === 'rewind' && recovery.generation === resources.ctx.getGeneration()
-        && (recovery.state !== 'done' || !resources.ledger.getFlowSnapshot(this.recipe.id))
-        ? completedStageIndexForSafePoint(recovery.target) : undefined;
-      await hydratePersistedState(resources.ctx, {
-        ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
-        ...(opts.fromSafePoint ? { completedStageLimit: completedStageIndexForSafePoint(opts.fromSafePoint) } : recoveryLimit !== undefined ? { completedStageLimit: recoveryLimit } : {}),
-        flowId: this.recipe.id,
-      });
-      if (recovery?.kind === 'retry' && recovery.generation === resources.ctx.getGeneration() && recovery.invalidatedUnits && resources.ctx.frozenPlan) {
-        this.cleanupRetryObligations(resources.ctx, new Set(recovery.invalidatedUnits));
-      }
-      resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
-      resources.ctx.progress.setRunStatus('running');
-
-      prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
-
-      const flow = this.recipe.buildFlow(resources.ctx);
-      const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-        ledger: resources.ledger,
-        gitRepo: resources.gitRepo,
-        getExpectedGeneration: () => resources.ctx.getGeneration(),
-      });
-
-      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
-        checkpoint,
-        signal: opts.signal,
-      });
-      if (result.status !== 'completed') {
-        const message =
-          result.error?.message
-          ?? `Resumed migration flow "${flow.id}" ended with status "${result.status}"`;
-        const isCancelled = opts.signal?.aborted || result.status === 'cancelled';
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update; never mask the flow failure
+        });
+        if (
+          recovery?.kind === 'retry'
+          && recovery.generation === resources.ctx.getGeneration()
+          && recovery.invalidatedUnits
+          && resources.ctx.frozenPlan
+        ) {
+          cleanupRetryObligations(resources.ctx, new Set(recovery.invalidatedUnits));
         }
-        session.end(isCancelled ? 'stopped' : 'failed', message);
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-        throw new Error(
-          `Resumed migration flow "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
-        );
-      }
-
-      const finalSpAfter = resources.ledger.getSafePoint('final');
-      const hasActiveFinalAfter =
-        finalSpAfter !== undefined && finalSpAfter.generation === resources.ctx.getGeneration();
-      const isFullyCompleted =
-        !opts.until
-        || hasActiveFinalAfter
-        || resources.ledger.getRunMeta()?.status === 'completed';
-      if (isFullyCompleted) {
-        session.end('completed');
-        resources.ctx.progress.setRunStatus('completed');
-      } else {
-        const stopReason = `Stopped cleanly at --until ${opts.until}`;
-        session.end('stopped', stopReason);
-        resources.ctx.progress.setRunStatus('stopped', stopReason);
-      }
-      await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-
-      return {
-        runId,
-        generation: resources.ctx.getGeneration(),
-        status: 'completed',
-        stage0: resources.ctx.stage0,
-        stage1: resources.ctx.stage1,
-        stage2: resources.ctx.stage2,
-        stage3: resources.ctx.stage3,
-        stage4: resources.ctx.stage4,
-        stage5: resources.ctx.stage5,
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const isCancelled = Boolean(opts.signal?.aborted);
-      session?.end(isCancelled ? 'stopped' : 'failed', message);
-      const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
-      if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-        try {
-          resources.ledger.updateRunStatus(
-            resources.ctx.getGeneration(),
-            isCancelled ? 'cancelled' : 'failed',
-          );
-        } catch {
-          // Best-effort status update
-        }
-        resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-        await resources.ctx.progress.writeSnapshot(this.stateDir).catch(() => undefined);
-      }
-      throw err;
-    } finally {
-      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-      await this.closeResources(resources);
-      await locks.release();
-    }
+        resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
+        resources.ctx.progress.setRunStatus('running');
+        prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
+        return session;
+      },
+    });
   }
 
   /**
    * Surgically retry a specific `taskId` or `unitId`, invalidating transitive
    * semantic dependents, later same-file writers, and facade consumers.
-   *
-   * Reconstructs from the clean ancestor commit replaying only provably
-   * reusable deltas — or stops cleanly returning `RequiresRewindResult`
-   * pointing to the nearest safe point when surgical replay conflicts.
    */
   async retry(targetId: string, opts: RetryOptions = {}): Promise<RetryResult> {
     const runId = await this.requireExistingRunId();
-    const effectiveSpec = applyModelOverrideToSpec(this.spec, opts.model);
-    const locks = await this.acquireLocks(runId);
-    const sessionId = randomUUID();
-    const lockAcquiredAt = new Date().toISOString();
-    const resources = await this.openResources(runId, effectiveSpec, {
-      signal: opts.signal,
-      taskGuidanceOverrides: opts.guidance ? { [targetId]: opts.guidance } : undefined,
-      sessionId,
-    }).catch(async (error: unknown) => { await locks.release(); throw error; });
-
-    let session: ActiveSessionHandle | undefined;
-    try {
-      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
-      await resources.gitRepo.reconcile(resources.ledger);
-      await resources.worktreePool.cleanupOrphans();
-      session = this.beginSession(resources, { sessionId, command: 'retry' });
-      await hydratePersistedState(resources.ctx, { flowId: this.recipe.id });
-
-      const plan = resources.ctx.frozenPlan;
-      if (!plan) {
-        throw new Error('Cannot retry: no frozen plan exists in stateDir');
-      }
-
-      const taskById = new Map(plan.tasks.map((t) => [t.id, t]));
-
-      const { receipts } = await collectActiveLineReceipts(resources.gitRepo);
-      const policy = getMigrationPolicy(resources.ctx);
-      const invalidation = policy.retry.invalidation(plan, targetId, receipts);
-      const invalidatedTasks = invalidation.tasks;
-      const invalidatedUnits = invalidation.units;
-      const receiptTouchesInvalidated = invalidation.touches;
-      const firstBadIdx = invalidation.firstBadIndex;
-      const recovery = resources.ledger.getRecovery();
-      const durableInvalidatedUnits = recovery?.kind === 'retry' && recovery.target === targetId
-        && recovery.generation === resources.ctx.getGeneration() ? new Set(recovery.invalidatedUnits ?? []) : new Set<string>();
-      if (durableInvalidatedUnits.size > 0) this.cleanupRetryObligations(resources.ctx, durableInvalidatedUnits);
-
-      const safePoints = resources.ledger.listSafePoints();
-      const nearestSafePoint = policy.retry.nearestSafePoint(safePoints);
-
-      if (firstBadIdx < 0) {
-        // Target was never integrated; clear any unpublished WIP refs & reopen
-        // placeholder obligations for invalidated units so retry + guidance always execute.
-        const currentGen = resources.ctx.getGeneration();
-        for (const uid of new Set([...invalidatedUnits, ...durableInvalidatedUnits])) {
-          await resources.gitRepo.clearUnitWip(uid, currentGen).catch(() => undefined);
-          for (const ob of resources.ctx.obligationLedger.list({ kind: 'skeleton-placeholder', unitId: uid })) {
-            if (ob.status !== 'open') {
-              const reopened = resources.ctx.obligationLedger.reopen(ob.id);
-              resources.ledger.upsertObligation(currentGen, reopened);
-            }
-          }
-        }
-        resources.ctx.progress.hydrateFromLedger(resources.ledger);
-        await runStage3(resources.ctx);
-        const tip = await resources.gitRepo.getTipCommit();
-        const tree = await resources.gitRepo.getCommitTree(tip);
-        session.end('completed');
-        return {
-          status: 'completed',
-          targetId,
-          generation: resources.ctx.getGeneration(),
-          commitOid: tip,
-          treeOid: tree,
-          invalidatedTaskIds: [...invalidatedTasks].sort(),
-          preservedTaskIds: plan.tasks
-            .map((t) => t.id)
-            .filter((id) => !invalidatedTasks.has(id))
-            .sort(),
-        };
-      }
-
-      const firstBadCommit = receipts[firstBadIdx]!.commitOid;
-      const badParents = await resources.gitRepo.getCommitParents(firstBadCommit);
-      const cleanAncestor = badParents[0];
-      if (!cleanAncestor) {
-        const reason = `No clean ancestor commit precedes earliest invalidated commit ${firstBadCommit}`;
-        session.end('stopped', reason);
-        return {
-          status: 'requires-rewind',
-          targetId,
-          invalidatedTaskIds: [...invalidatedTasks].sort(),
-          invalidatedUnitIds: [...invalidatedUnits].sort(),
-          nearestSafePoint,
-          reason,
-        };
-      }
-
-      // Attempt deterministic preimage-checked replay of reusable post-ancestor receipts
-      const ancestorTree = await resources.gitRepo.getCommitTree(cleanAncestor);
-      const entries = new Map<string, TreeEntry>(
-        await resources.gitRepo.readTreeEntries(ancestorTree),
-      );
-      const preservedTasks = new Set<string>();
-      for (const entry of receipts.slice(0, firstBadIdx)) {
-        for (const taskId of policy.retry.preservedTasks(plan, entry.receipt)) preservedTasks.add(taskId);
-      }
-
-      for (const entry of receipts.slice(firstBadIdx + 1)) {
-        const r = entry.receipt;
-        if (receiptTouchesInvalidated(r)) continue;
-        if (!policy.retry.replayableReceipt(r)) {
-          continue;
-        }
-
-        const parents = await resources.gitRepo.getCommitParents(entry.commitOid);
-        const pTree = parents[0]
-          ? await resources.gitRepo.getCommitTree(parents[0])
-          : await resources.gitRepo.getEmptyTreeOid();
-        const cTree = await resources.gitRepo.getCommitTree(entry.commitOid);
-        const diffs = await resources.gitRepo.diffTrees(pTree, cTree);
-
-        const conflict = policy.retry.preimageConflict(entries, diffs);
-        if (conflict) {
-          const reason = conflict.kind === 'conflict'
-            ? `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage conflict at ${conflict.path}`
-            : `Cannot surgically replay ${r.taskId ?? entry.commitOid}: preimage mismatch at ${conflict.path}`;
-          session.end('stopped', reason);
-          return { status: 'requires-rewind', targetId, invalidatedTaskIds: [...invalidatedTasks].sort(), invalidatedUnitIds: [...invalidatedUnits].sort(), nearestSafePoint, reason };
-        }
-        policy.retry.applyDiffs(entries, diffs);
-        for (const taskId of policy.retry.preservedTasks(plan, r)) preservedTasks.add(taskId);
-      }
-
-      const reconstructedTree = await resources.gitRepo.buildTreeFromEntries(entries);
-      const preservedUnitCerts: UnitCertificate[] = resources.ledger
-        .listUnits()
-        .filter((u) => u.cert !== undefined && !invalidatedUnits.has(u.unitId))
-        .map((u) => u.cert!);
-
-      const tipCommit = await resources.gitRepo.getTipCommit();
-      let nextGen: number;
-      let rewindCommit: string | undefined;
-      if (resources.gitRepo.beginRecovery && resources.gitRepo.finishRecovery) {
-        const recovery = await resources.gitRepo.beginRecovery(resources.ledger, {
-          id: `retry:${targetId}:${resources.ctx.getGeneration()}:${tipCommit}`,
-          kind: 'retry', target: targetId, reason: `surgical retry of ${targetId}`,
-          oldTip: tipCommit, oldGeneration: resources.ctx.getGeneration(), targetCommit: cleanAncestor,
-          treeOid: reconstructedTree, preservedUnitCerts, invalidatedUnits: [...invalidatedUnits],
-          preservedTasks: [...preservedTasks].sort().flatMap((taskId) => {
-            const task = taskById.get(taskId);
-            return task ? [{ taskId, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn }] : [];
-          }),
-        });
-        const finished = await resources.gitRepo.finishRecovery(resources.ledger, recovery);
-        nextGen = finished.generation!;
-        rewindCommit = finished.commitOid;
-      } else {
-        nextGen = resources.ledger.bumpGeneration(tipCommit, `surgical retry of ${targetId}`, {
-          preservedUnitCerts,
-          preservedTaskIds: preservedTasks,
-        });
-        await resources.gitRepo.clearAllUnitWipRefs().catch(() => undefined);
-      }
-
-      // Reopen source-file obligations and retire stale audit-debt obligations for invalidated units (Issue 12)
-      this.cleanupRetryObligations(resources.ctx, invalidatedUnits);
-
-      // Promote clean rewind commit onto integration
-      const rewindPromoted = rewindCommit ? { commitOid: rewindCommit } : await resources.gitRepo.promote(resources.ledger, {
-        generation: nextGen,
-        planHash: resources.ctx.getRunPlanHash(),
-        kind: 'rewind',
-        expectedParentCommit: tipCommit,
-        resultTreeOid: reconstructedTree,
-        prerequisiteReceipts: [cleanAncestor],
-        subject: `aamf: surgical retry baseline for ${targetId}`,
-      });
-
-      // Re-record lightweight task receipts for preserved tasks on the new generation line
-      // so Git-receipt-derived Stage 3 resume skips already-reusable tasks
-      let currentParent = rewindPromoted.commitOid;
-      for (const preservedId of rewindCommit ? [] : [...preservedTasks].sort()) {
-        const tSpec = taskById.get(preservedId);
-        if (!tSpec) continue;
-        const promotedPreserved = await resources.gitRepo.promote(resources.ledger, {
-          generation: nextGen,
-          planHash: resources.ctx.getRunPlanHash(),
-          kind: 'task',
-          taskId: preservedId,
-          unitId: tSpec.unitId,
-          expectedParentCommit: currentParent,
-          candidateTreeOid: reconstructedTree,
-          resultTreeOid: reconstructedTree,
-          prerequisiteReceipts: [rewindPromoted.commitOid],
-          subject: `aamf: preserve reusable task ${preservedId}`,
-          onProject: ({ commitOid }) => {
-            resources.ledger.upsertTask(nextGen, {
-              taskId: preservedId,
-              unitId: tSpec.unitId,
-              ownedPaths: tSpec.ownedPaths,
-              dependsOn: tSpec.dependsOn,
-              status: 'integrated',
-              integratedCommit: commitOid,
-              authoredTree: reconstructedTree,
-            });
-          },
-        });
-        currentParent = promotedPreserved.commitOid;
-      }
-
-      // Re-sync progress projections with post-bumpGeneration ledger state before Stage 3
-      resources.ctx.progress.hydrateFromLedger(resources.ledger);
-
-      // Re-execute invalidated tasks & affected unit gates
-      await runStage3(resources.ctx);
-
-      const finalTip = await resources.gitRepo.getTipCommit();
-      const finalTree = await resources.gitRepo.getCommitTree(finalTip);
-      session.end('completed');
-      return {
-        status: 'completed',
-        targetId,
-        generation: nextGen,
-        commitOid: finalTip,
-        treeOid: finalTree,
-        invalidatedTaskIds: [...invalidatedTasks].sort(),
-        preservedTaskIds: [...preservedTasks].sort(),
-      };
-    } catch (err) {
-      session?.end(
-        opts.signal?.aborted ? 'stopped' : 'failed',
-        err instanceof Error ? err.message : String(err),
-      );
-      throw err;
-    } finally {
-      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-      await this.closeResources(resources);
-      await locks.release();
-    }
+    return executeRetryOperation({
+      runId,
+      targetId,
+      spec: this.spec,
+      stateDir: this.stateDir,
+      dbPath: this.dbPath,
+      flowId: this.recipe.id,
+      logger: this.logger,
+      runtimeOptions: this.options,
+      options: opts,
+    });
   }
 
   /**
    * Apply an explicit reviewed operator commit ref or unified patch inside an
-   * isolated verification worktree (never sweeping dirty working trees),
-   * validate through Tier 0–2 gates, and promote via 4-step CAS as an
-   * `'adopted'` safe point.
+   * isolated verification worktree, validate through Tier 0–2 gates, and
+   * promote via 4-step CAS as an `'adopted'` safe point.
    */
   async adopt(refOrPatch: string, opts: AdoptOptions = {}): Promise<AdoptResult> {
     const runId = await this.requireExistingRunId();
-    const locks = await this.acquireLocks(runId);
-    const sessionId = randomUUID();
-    const lockAcquiredAt = new Date().toISOString();
-    const resources = await this.openResources(runId, this.spec, {
-      signal: opts.signal,
-      sessionId,
-    }).catch(async (error: unknown) => { await locks.release(); throw error; });
-
-    let session: ActiveSessionHandle | undefined;
-    try {
-      await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
-      await resources.gitRepo.reconcile(resources.ledger);
-      session = this.beginSession(resources, { sessionId, command: 'adopt' });
-      const generation = resources.ctx.getGeneration();
-      const tipCommit = await resources.gitRepo.getTipCommit();
-      const tipTree = await resources.gitRepo.getCommitTree(tipCommit);
-
-      const patchText = await this.resolveAdoptPatch(resources.gitRepo, refOrPatch);
-
-      const lease = await resources.worktreePool.acquire(tipCommit, {
-        leaseId: `adopt-${randomUUID().slice(0, 8)}`,
-        cacheSeed: resources.ctx.languagePack.cacheSeed,
-      });
-
-      try {
-        // Apply patch strictly inside the isolated verification worktree
-        const applyProc = execFileAsync('git', ['apply', '--whitespace=nowarn', '-'], {
-          cwd: lease.path,
-          encoding: 'utf-8',
-        });
-        applyProc.child.stdin?.end(patchText, 'utf-8');
-        await applyProc;
-
-        const adoptedTree = await resources.gitRepo.writeTreeFromDir(
-          lease.path,
-          resources.ctx.excludeMatcher,
-        );
-        const diffs = await resources.gitRepo.diffTrees(tipTree, adoptedTree);
-        const authoredDelta = authoredDeltaFromDiffs(diffs);
-
-        // Run Tier 0–2 gates on the resulting tree before promoting
-        const policy = resolvePolicySpec(this.spec.policy);
-        const changedFiles: AuthoredFileContent[] = [];
-        for (const p of [...authoredDelta.added, ...authoredDelta.modified]) {
-          try {
-            changedFiles.push({ path: p, content: await readFile(join(lease.path, p), 'utf-8') });
-          } catch {
-            // Skip binary/unreadable
-          }
-        }
-        const candidate = new CandidateWorkspace(resources.gitRepo, lease.path, resources.ctx.excludeMatcher, adoptedTree);
-        const manifests = await candidate.readManifests(resources.ctx.languagePack);
-        const frozenPlanPath = join(this.stateDir, 'plan', 'frozen-plan.json');
-        const frozenPlan = await fileExists(frozenPlanPath) ? await readJson<FrozenPlan>(frozenPlanPath) : undefined;
-        const workspacePackageNames = frozenPlan?.units.map((unit) => unit.packageName ?? unit.id);
-
-        const steps = [
-          ...manifestPolicyGates(resources.ctx, adoptedTree, manifests, workspacePackageNames),
-          bindGate(
-            stubAndFfiPolicyGate,
-            {
-              treeOid: adoptedTree,
-              files: changedFiles,
-              languagePack: resources.ctx.languagePack,
-              policy,
-            },
-            { gateKind: 'static' },
-          ),
-        ];
-
-        steps.push(...verificationService(resources.ctx).workspace(lease, adoptedTree, 'adopt', lease.env, {
-          waiverScope: 'adopt',
-          tiers: { build: 1, lint: 2, test: 2 },
-        }));
-
-        const runner = new GateRunner({ waivers: policy.waivers });
-        const summary = await runner.runAll(adoptedTree, steps);
-        for (const r of summary.results) {
-          resources.ledger.recordGateResult(generation, {
-            id: `adopt:${r.gateName}:${randomUUID().slice(0, 8)}`,
-            scopeKind: 'adopt',
-            scopeId: opts.safePointName ?? 'adopted',
-            gateName: r.gateName,
-            treeOid: r.treeOid,
-            passed: r.passed,
-            findings: r.findings,
-            evidence: r.evidence,
-            deferred: r.deferred,
-            deferralReason: r.deferralReason,
-            durationMs: r.durationMs,
-            sessionId: resources.ctx.sessionId,
-          });
-        }
-
-        if (!summary.passed) {
-          const reasons = summary.failedResults
-            .flatMap((r) => r.findings.map((f) => f.message))
-            .join('; ');
-          throw new Error(`Adopt rejected: verification gates failed (${reasons})`);
-        }
-
-        const promoted = await resources.gitRepo.promote(resources.ledger, {
-          generation,
-          planHash: resources.ctx.getRunPlanHash(),
-          kind: 'adopt',
-          expectedParentCommit: tipCommit,
-          resultTreeOid: adoptedTree,
-          authoredDelta,
-          gateEvidence: summary.results,
-          subject: opts.message ?? `aamf: adopt ${refOrPatch.slice(0, 60)}`,
-        });
-
-        const existingCerts = resources.ledger
-          .listUnits()
-          .map((u) => u.cert)
-          .filter((c): c is UnitCertificate => c !== undefined);
-
-        const safePointName = opts.safePointName ?? `adopted-${Date.now()}`;
-        const safePoint = await resources.gitRepo.recordSafePoint(resources.ledger, {
-          generation,
-          name: safePointName,
-          kind: 'adopted',
-          commitOid: promoted.commitOid,
-          treeOid: promoted.treeOid,
-          unitCerts: existingCerts,
-        });
-
-        if (frozenPlan) resources.ctx.progress.setPlanSummary(frozenPlan);
-        resources.ctx.progress.hydrateFromLedger(resources.ledger);
-        await resources.ctx.progress.writeSnapshot(this.stateDir);
-
-        session.end('completed');
-        return {
-          safePoint,
-          commitOid: promoted.commitOid,
-          treeOid: promoted.treeOid,
-          authoredDelta,
-          gateResults: summary.results,
-        };
-      } finally {
-        await lease.release();
-      }
-    } catch (err) {
-      session?.end(
-        opts.signal?.aborted ? 'stopped' : 'failed',
-        err instanceof Error ? err.message : String(err),
-      );
-      throw err;
-    } finally {
-      session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-      await this.closeResources(resources);
-      await locks.release();
-    }
+    return executeAdoptOperation({
+      runId,
+      refOrPatch,
+      spec: this.spec,
+      stateDir: this.stateDir,
+      dbPath: this.dbPath,
+      logger: this.logger,
+      runtimeOptions: this.options,
+      options: opts,
+    });
   }
 
   /**
@@ -1005,7 +366,48 @@ export class AamfRuntime {
     }
   }
 
-  // ─── Internal Helpers ─────────────────────────────────────────────────────
+  private seedRewindFlowSnapshot(
+    ledger: RunLedger,
+    ctx: PipelineContext,
+    fromSafePoint: string,
+  ): void {
+    const completedUpTo = completedStageIndexForSafePoint(fromSafePoint);
+    const stageOrder = [
+      STAGE_NODE_IDS.stage0,
+      STAGE_NODE_IDS.stage1,
+      STAGE_NODE_IDS.stage2,
+      STAGE_NODE_IDS.stage3,
+      STAGE_NODE_IDS.stage4,
+      STAGE_NODE_IDS.stage5,
+    ];
+    const completedIds = stageOrder
+      .slice(0, completedUpTo + 1)
+      .map((id) => `${this.recipe.id}/${id}`);
+
+    const now = new Date().toISOString();
+    const saved = ledger.getStageOutputs(this.recipe.id, ctx.getGeneration());
+    const outputs = Object.fromEntries(
+      completedIds.flatMap((id) => {
+        const key = id.slice(this.recipe.id.length + 1);
+        return saved[key] === undefined ? [] : [[key, saved[key]]];
+      }),
+    );
+    const seededSnapshot: FlowCheckpointSnapshot<PipelineContext> = {
+      flowId: this.recipe.id,
+      status: 'running',
+      startedAt: now,
+      updatedAt: now,
+      completedExecutionIds: completedIds,
+      outputs,
+      executionOutputs: Object.fromEntries(
+        completedIds.flatMap((id) => {
+          const key = id.slice(this.recipe.id.length + 1);
+          return saved[key] === undefined ? [] : [[id, saved[key]]];
+        }),
+      ),
+    };
+    ledger.saveFlowSnapshot(ctx.getGeneration(), this.recipe.id, seededSnapshot);
+  }
 
   private async resolveOrCreateRunId(): Promise<string> {
     if (this.options.runId) {
@@ -1045,396 +447,5 @@ export class AamfRuntime {
     } finally {
       ledger.close();
     }
-  }
-
-  private async acquireLocks(runId: string): Promise<RunLockSet> {
-    return RunLockSet.acquire({
-      stateDir: this.stateDir,
-      targetPath: this.spec.target.outputPath,
-      projectName: this.spec.projectName,
-      runId,
-      targetLockDir: this.options.targetLockDir,
-      logger: this.logger,
-    });
-  }
-
-  private cleanupRetryObligations(ctx: PipelineContext, invalidatedUnits: ReadonlySet<string>): void {
-    if (!ctx.frozenPlan) return;
-    const policy = getMigrationPolicy(ctx);
-    const sourceFiles = policy.retry.sourceFiles(ctx.frozenPlan, invalidatedUnits);
-    for (const ob of ctx.obligationLedger.list()) {
-      const action = policy.retry.obligationAction(ob, invalidatedUnits, sourceFiles);
-      if (action === 'retire') {
-        ctx.obligationLedger.remove(ob.id);
-        ctx.ledger.deleteObligation(ctx.getGeneration(), ob.id);
-      } else if (action === 'reopen') {
-        const reopened = ctx.obligationLedger.reopen(ob.id);
-        ctx.ledger.upsertObligation(ctx.getGeneration(), reopened);
-      }
-    }
-  }
-
-  private async reconcilePriorTelemetry(
-    ledger: RunLedger,
-    sessionId: string,
-    lockAcquiredAt: string,
-  ): Promise<void> {
-    try {
-      ledger.reconcileDeadSessions({ excludeSessionId: sessionId });
-    } catch {
-      // Best-effort dead-session reconciliation
-    }
-    try {
-      await reconcileOrphanedAgentMetaFiles(join(this.stateDir, 'logs', 'agents'), {
-        currentSessionId: sessionId,
-        lockAcquiredAt,
-      });
-    } catch {
-      // Best-effort orphaned agent metadata cleanup
-    }
-  }
-
-  private beginSession(
-    resources: { readonly ledger: RunLedger; readonly ctx: PipelineContext },
-    input: {
-      readonly sessionId: string;
-      readonly command: SessionCommand;
-      readonly fromSafePoint?: string;
-    },
-  ): ActiveSessionHandle {
-    resources.ledger.startSession({
-      sessionId: input.sessionId,
-      generation: resources.ctx.getGeneration(),
-      pid: process.pid,
-      hostname: hostname(),
-      command: input.command,
-      ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
-    });
-
-    const timer = setInterval(() => {
-      try {
-        resources.ledger.heartbeatSession(input.sessionId, {
-          mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
-        });
-      } catch {
-        // Never disrupt pipeline execution from background heartbeat
-      }
-    }, SESSION_HEARTBEAT_INTERVAL_MS);
-    timer.unref();
-
-    let ended = false;
-    return {
-      sessionId: input.sessionId,
-      end: (status, reason) => {
-        clearInterval(timer);
-        if (ended) return;
-        ended = true;
-        try {
-          resources.ledger.endSession(input.sessionId, {
-            status,
-            ...(reason !== undefined ? { reason } : {}),
-            mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
-          });
-        } catch {
-          // Best-effort session finalization
-        }
-      },
-    };
-  }
-
-  private async openResources(
-    runId: string,
-    spec: MigrationSpec,
-    runOpts: {
-      readonly until?: StopBoundary;
-      readonly signal?: AbortSignal;
-      readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
-      readonly freezeExistingBaseline?: boolean;
-      readonly sessionId?: string;
-      readonly fromSafePoint?: string;
-    },
-  ): Promise<{
-    readonly gitRepo: WorkspaceGitRepo;
-    readonly ledger: RunLedger;
-    readonly worktreePool: WorkspaceWorktreePool;
-    readonly targetIndex?: TargetIndexService;
-    readonly ctx: PipelineContext;
-  }> {
-    const languagePack = resolveTargetLanguagePack(spec.target.language, spec.languages);
-    const excludeMatcher = createLanguageExcludeMatcher(languagePack);
-
-    const gitRepoOpts: GitWorkspaceRepoOptions = {
-      targetRoot: spec.target.outputPath,
-      stateDir: this.stateDir,
-      runId,
-      authorName: spec.target.git.authorName,
-      authorEmail: spec.target.git.authorEmail,
-      autoInit: spec.target.git.autoInit,
-      ...(this.options.faultInjector ? { faultInjector: this.options.faultInjector } : {}),
-    };
-    const gitRepo = this.options.createGitRepo
-      ? this.options.createGitRepo(gitRepoOpts)
-      : new GitWorkspaceRepo(gitRepoOpts);
-    const gitDir = await gitRepo.ensureRepository();
-
-    const ledger = new RunLedger(this.dbPath, {
-      onWarn: (msg) => this.logger.warn(msg),
-    });
-    let targetIndex: TargetIndexService | undefined;
-    try {
-    const worktreePoolOpts: WorktreePoolOptions = {
-      gitDir,
-      stateDir: this.stateDir,
-      runId,
-    };
-    const worktreePool = this.options.createWorktreePool
-      ? this.options.createWorktreePool(worktreePoolOpts)
-      : new WorktreePool(worktreePoolOpts);
-
-    const existingBaselineDir = join(this.stateDir, 'oracle-baseline');
-    const baselineAlreadyFrozen =
-      (runOpts.freezeExistingBaseline ?? true)
-      && (await fileExists(join(existingBaselineDir, BASELINE_MANIFEST_FILENAME)));
-    const sandbox: SandboxExecutor =
-      this.options.sandbox
-      ?? new SandboxService({
-        confinementEnabled: spec.pipeline.confinement.enabled,
-        protectedRoots: {
-          operatorRoot: resolve(spec.target.outputPath),
-          gitDir,
-          stateDir: this.stateDir,
-          sourceRoot: resolve(spec.source.path),
-          ...(baselineAlreadyFrozen ? { oracleBaselineDir: existingBaselineDir } : {}),
-        },
-        scratchBaseDir: join(this.stateDir, 'sandbox-scratch'),
-      });
-
-    const progressOptions = {
-      projectName: spec.projectName,
-      runId,
-      maxWorkers: spec.agents.concurrency,
-      maxConvergenceRounds: spec.verification.maxConvergenceRounds,
-      wideUnit: spec.pipeline.wideUnit,
-    };
-    const progress = new ProgressReporter(progressOptions);
-
-    const promptAssembler = new PromptAssembler(spec, {
-      templateRoot: this.options.templateRoot,
-    });
-
-    const launcher = new AgentLauncher({
-      spec,
-      sandbox,
-      logger: this.logger,
-      backend: this.options.backend,
-      agentLogDir: join(this.stateDir, 'logs', 'agents'),
-      ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
-      maxTransportRetries: this.options.maxTransportRetries,
-      initialTokenUsage: spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
-      onInvocationStart: record => ledger.beginInvocation(record),
-      onActiveCountChange: async (count) => {
-        progress.setActiveWorkers(count);
-        await progress.writeJsonSnapshot(this.stateDir).catch(() => undefined);
-      },
-      onInvocation: (record) => {
-        ledger.recordInvocation({
-          ...record,
-          durationMs: Math.round(record.durationMs),
-        });
-        progress.recordInvocation(record);
-      },
-    });
-
-    const mergeQueue = new MergeQueue({
-      gitRepo,
-      ledger,
-      worktreePool,
-      languagePack,
-      excludeMatcher,
-      logger: this.logger,
-    });
-
-    const oracleRunner = new OracleRunner(
-      sandbox,
-      spec.oracle,
-      spec.verification.commandTimeoutMs,
-    );
-
-    const obligationLedger = new ObligationLedger({
-      waivers: spec.policy.waivers,
-      initialRecords: ledger.listObligations(),
-    });
-
-    const registerLoopbackPort = (url: string | null | undefined): void => {
-      if (!url || !(sandbox instanceof SandboxService)) return;
-      try {
-        const parsed = new URL(url);
-        if (parsed.port) {
-          sandbox.addAllowedLoopbackPort(Number(parsed.port));
-        }
-      } catch {
-        // Ignore non-URL MCP strings
-      }
-    };
-
-    const enableTargetIndex =
-      this.options.enableTargetIndex ?? (spec.agents.runtime !== 'replay');
-    if (enableTargetIndex) {
-      const userOnServerStarted = this.options.targetIndexOptions?.onServerStarted;
-      targetIndex = new TargetIndexService({
-        dbPath: join(this.stateDir, 'kb-target.db'),
-        targetRoot: spec.target.outputPath,
-        getCurrentGeneration: () => ledger.getRunMeta()?.generation ?? 0,
-        targetLanguage: spec.target.language,
-        customPacks: spec.languages,
-        logger: this.logger,
-        ...this.options.targetIndexOptions,
-        onServerStarted: (url) => {
-          registerLoopbackPort(url);
-          userOnServerStarted?.(url);
-        },
-      });
-    }
-
-    const startSpan: NonNullable<PipelineContext['startSpan']> = (input) => {
-      try {
-        return ledger.startSpan({
-          ...input,
-          ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
-          generation: input.generation ?? (ledger.getRunMeta()?.generation ?? 0),
-        });
-      } catch {
-        return '';
-      }
-    };
-    const endSpan: NonNullable<PipelineContext['endSpan']> = (spanId, status, meta) => {
-      if (!spanId) return;
-      try {
-        ledger.endSpan(spanId, { status, ...(meta !== undefined ? { meta } : {}) });
-      } catch {
-        // Best-effort span closure
-      }
-    };
-    const withSpan: NonNullable<PipelineContext['withSpan']> = async (input, fn) => {
-      const spanId = startSpan(input);
-      try {
-        const value = await fn(spanId);
-        endSpan(spanId, 'ok');
-        return value;
-      } catch (err) {
-        const isCancelled =
-          Boolean(runOpts.signal?.aborted)
-          || (err instanceof Error && /\b(?:cancelled|canceled|aborted)\b/i.test(err.message));
-        endSpan(spanId, isCancelled ? 'cancelled' : 'failed', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      }
-    };
-
-    const ctx: PipelineContext = {
-      spec,
-      runId,
-      stateDir: this.stateDir,
-      gitRepo,
-      ledger,
-      sandbox,
-      worktreePool,
-      mergeQueue,
-      promptAssembler,
-      launcher,
-      languagePack,
-      verification: new VerificationService({ spec, sandbox, languagePack, signal: runOpts.signal }),
-      migrationPolicy: this.options.migrationPolicy ?? migrationPolicy,
-      oracleRunner,
-      obligationLedger,
-      progress,
-      logger: this.logger,
-      targetIndex,
-      sourceIndexService: this.options.sourceIndexService,
-      excludeMatcher,
-      until: runOpts.until,
-      signal: runOpts.signal,
-      taskGuidanceOverrides: runOpts.taskGuidanceOverrides,
-      ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
-      ...(runOpts.fromSafePoint !== undefined ? { fromSafePoint: runOpts.fromSafePoint } : {}),
-      startSpan,
-      endSpan,
-      withSpan,
-      getGeneration: () => ledger.getRunMeta()?.generation ?? 0,
-      getRunPlanHash: () => ledger.getRunMeta()?.planHash ?? computeSpecPlanHash(spec, runId),
-      getMcpServers: () => {
-        const servers: Record<string, McpServerConfig> = {};
-        if (ctx.sourceIndex?.mcpUrl) {
-          servers['aamf-kb'] = { type: 'http', url: ctx.sourceIndex.mcpUrl };
-        }
-        if (targetIndex?.mcpUrl) {
-          servers['aamf-kb-target'] = { type: 'http', url: targetIndex.mcpUrl };
-        }
-        return Object.keys(servers).length > 0 ? servers : undefined;
-      },
-    };
-
-    return { gitRepo, ledger, worktreePool, targetIndex, ctx };
-    } catch (error) {
-      await targetIndex?.close().catch(() => undefined);
-      ledger.close();
-      throw error;
-    }
-  }
-
-  private async closeResources(resources: {
-    readonly ledger: RunLedger;
-    readonly targetIndex?: TargetIndexService;
-    readonly ctx: PipelineContext;
-  }): Promise<void> {
-    await resources.ctx.sourceIndex?.close().catch(() => undefined);
-    await resources.targetIndex?.close().catch(() => undefined);
-    resources.ledger.close();
-  }
-
-  private async resolveAdoptPatch(
-    gitRepo: WorkspaceGitRepo,
-    refOrPatch: string,
-  ): Promise<string> {
-    // 1. Explicit Git commit / ref inside target repo
-    const gitDir = await gitRepo.getGitDir();
-    try {
-      const { stdout: resolvedCommit } = await execFileAsync(
-        'git',
-        [`--git-dir=${gitDir}`, 'rev-parse', '--verify', '--quiet', `${refOrPatch}^{commit}`],
-        { encoding: 'utf-8' },
-      );
-      if (resolvedCommit.trim().length > 0) {
-        const { stdout: diff } = await execFileAsync(
-          'git',
-          [`--git-dir=${gitDir}`, 'diff-tree', '-p', '--no-commit-id', '--root', resolvedCommit.trim()],
-          { encoding: 'utf-8' },
-        );
-        if (!diff.trim()) {
-          throw new Error(`Commit "${refOrPatch}" produces an empty diff`);
-        }
-        return diff;
-      }
-    } catch {
-      // Not a commit ref — try patch file or inline diff
-    }
-
-    // 2. Patch file path on disk
-    try {
-      const st = await stat(refOrPatch);
-      if (st.isFile()) {
-        return await readFile(refOrPatch, 'utf-8');
-      }
-    } catch {
-      // Not a file — treat as raw unified patch text
-    }
-
-    if (refOrPatch.includes('--- ') && refOrPatch.includes('+++ ')) {
-      return refOrPatch;
-    }
-    throw new Error(
-      `adopt() input "${refOrPatch.slice(0, 80)}" is neither a valid Git commit ref, an existing patch file, nor a unified diff`,
-    );
   }
 }

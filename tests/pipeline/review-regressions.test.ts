@@ -281,7 +281,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(auditCalls).toBe(2);
     const cert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
     expect(cert?.status).toBe('provisional');
@@ -520,7 +520,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(stage4AuditSawRouted).toBe(true);
     expect(res.stage5?.assuranceLevel).toBe('built-and-audited');
   });
@@ -631,7 +631,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:app' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(coreEvolvedFromAudit).toBe(true);
     expect(appResolverCalls).toBe(2);
     expect(sawAppFixOnReaudit).toBe(true);
@@ -721,7 +721,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const resumed = await rt2.resume({ until: 'unit:core' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(restoredNested).toContain('NESTED_PARTIAL_ATTEMPT');
   });
 
@@ -991,7 +991,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(stepCSawWiredLib).toBe(true);
     expect(reauditRanOnMissingPath).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.unitVersion).toBe(2);
@@ -1077,7 +1077,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const initial = await rt.run({ until: 'unit:app' });
-    expect(initial.status).toBe('completed');
+    expect(initial.status).toBe('stopped');
     expect(initial.stage3?.certifiedUnits.find((c) => c.unitId === 'app')?.status).toBe('provisional');
 
     // Now retry `app` cleanly -> stale audit-debt MUST be retired and source-file re-discharged!
@@ -1164,7 +1164,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       backend: nodeArchitectBackend,
     });
     const reuseRes = await rtReuse.run({ until: 'plan' });
-    expect(reuseRes.status).toBe('completed');
+    expect(reuseRes.status).toBe('stopped');
     expect(reuseRes.stage0?.oracleBaselineDir).toBe(baselineDir);
     expect(reuseRes.stage0?.oracleBaselineRef).toBeTruthy();
 
@@ -1207,7 +1207,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       backend: nodeArchitectBackend,
     });
     const staleRes = await rtStale.run({ until: 'plan' });
-    expect(staleRes.status).toBe('completed');
+    expect(staleRes.status).toBe('stopped');
     const refreshedManifest = JSON.parse(await readFile(join(staleBaselineDir, '.aamf-baseline-manifest.json'), 'utf-8')) as {
       sourceRoot: string;
       files: Record<string, string>;
@@ -1350,7 +1350,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(implAttempt).toBe(2);
     expect(attempt2SawPriorFile).toBe(true);
     expect(attempt2PromptHadPriorNotice).toBe(true);
@@ -1521,7 +1521,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:app' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(depCoEvolved).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.unitVersion).toBe(2);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'dep')?.unitVersion).toBe(2);
@@ -1671,7 +1671,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:wide' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(m1BuildSawWiredLib).toBe(true);
     expect(m1AuditSawTempWiringAndNotice).toBe(true);
     expect(m1Attempt2SawCleanLib).toBe(true);
@@ -1799,7 +1799,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const resumed = await rt2.resume({ until: 'verified' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
     expect(ubResumeAttempts).toBe(2);
     expect(ubAttempt2SawUaFile).toBe(true);
   });
@@ -1887,7 +1887,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:core' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Bounded at Sweep 1 + maxAuditRounds (1) = 2 attempts, NOT exhausting all 5 attempts!
     expect(implCalls).toBe(2);
     expect(taskAuditCalls).toBe(2);
@@ -2116,7 +2116,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       }
 
       const res2 = await rt2.resume({ until: 'unit:wide' });
-      expect(res2.status).toBe('completed');
+      expect(res2.status).toBe('stopped');
       return {
         repairResolverCalls,
         repairSawTempWiring,
@@ -2296,7 +2296,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     });
 
     const res = await rt.run({ until: 'unit:app' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(appImplCalls).toBe(3);
     expect(appTaskAuditCalls).toBe(2);
     expect(attempt3SawPriorFiles).toBe(true);
@@ -2388,7 +2388,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
       }),
     });
     const rejRes = await rtRej.run({ until: 'unit:app' });
-    expect(rejRes.status).toBe('completed');
+    expect(rejRes.status).toBe('stopped');
     expect(attempt4SawRejectedNote).toBe(true);
   });
 
