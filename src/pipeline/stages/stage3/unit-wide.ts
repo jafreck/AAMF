@@ -3,8 +3,7 @@ import { buildScipSharedTypeInventory } from '../../../analysis/index.js';
 import { applyDeclarativeWiring } from '../../../languages/wiring.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import type { DeclarativeWiringDelta, TaskSpec } from '../../../spec/index.js';
-import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
-import { verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
+import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import {
   StepBDrainStopError,
@@ -395,18 +394,15 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     requiresExplicitBarrelIntegration: Boolean(ctx.languagePack.requiresExplicitBarrelIntegration),
   });
   if (canSkipStepCLlm) {
-    const detStepC = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid: state.currentUnitTreeOid },
-      () => verificationService(ctx).unit({
-      ctx,
+    const detStepC = await runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'unit', id: unit.id }, {
       unit,
       worktreePath: lease.path,
       treeOid: state.currentUnitTreeOid,
       env: lease.env,
       cacheDir: lease.cacheDir,
       namePrefix: 'zero-spine-integrate',
-      assertTreeUnchanged: workspaceTreeGuard(ctx, lease, state.currentUnitTreeOid),
       tier: 1,
-      }));
+    });
     if (detStepC.passed) {
       ctx.logger.info(
         `Stage 3 unit "${unit.id}" Zero-Spine deterministic Step C passed build/tests; skipping LLM integration pass`,

@@ -17,6 +17,7 @@ import { launchStageAgent } from '../runtime/context.js';
 import type { ApiEvolutionContext } from '../runtime/capabilities.js';
 import { runApiEvolutionUnitChecks } from './verification.js';
 import type { UnitCommandInput } from '../../verification/workspace/gates.js';
+import { prepareVerificationTree, verificationLockfileCommand } from '../../verification/workspace/prepare.js';
 import { createHash, randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
@@ -25,6 +26,7 @@ import type {
   CompilationUnitSpec, FrozenPlan, GateResult,
 } from '../../spec/contracts.js';
 import { CandidateWorkspace, authoredCandidate, certifyCandidate } from '../../workspace/index.js';
+import type { ComposedTreePreparation } from '../../workspace/merge-queue-types.js';
 import {
   ApiEvolutionBudget,
   computeUnitApiEvolutionCeiling,
@@ -457,6 +459,22 @@ export class ApiEvolutionCoordinator {
             maintainerResults,
           );
 
+          const verifyComposedUnits = async (rebaseCtx: ComposedTreePreparation) => {
+            const results: GateResult[] = [];
+            for (const checkUnit of [targetUnit, ...activeDependents]) {
+              const candidate = new CandidateWorkspace(this.ctx.gitRepo, rebaseCtx.worktreePath, this.ctx.excludeMatcher, rebaseCtx.treeOid);
+              const checkRes = await this.verifyUnit({
+                ...rebaseCtx,
+                unit: checkUnit,
+                readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
+                includeLint: checkUnit.id === targetUnit.id,
+              });
+              results.push(...checkRes.results);
+              if (!checkRes.passed) return { passed: false, gateResults: results, summary: checkRes.summary };
+            }
+            return { passed: true, gateResults: results };
+          };
+
           const publish = await this.ctx.mergeQueue.submitVerifiedCandidate({
             generation,
             planHash: runPlanHash,
@@ -478,26 +496,12 @@ export class ApiEvolutionCoordinator {
               }
               return tips;
             },
-            reverifyAfterRebase: async (rebaseCtx) => {
-              const results: GateResult[] = [];
-              for (const checkUnit of [targetUnit, ...activeDependents]) {
-                const candidate = new CandidateWorkspace(this.ctx.gitRepo, rebaseCtx.worktreePath, this.ctx.excludeMatcher, rebaseCtx.treeOid);
-                const checkRes = await this.verifyUnit({
-                  unit: checkUnit,
-                  worktreePath: rebaseCtx.worktreePath,
-                  treeOid: rebaseCtx.treeOid,
-                  readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
-                  env: rebaseCtx.env,
-                  cacheDir: rebaseCtx.cacheDir,
-                  includeLint: checkUnit.id === targetUnit.id,
-                });
-                results.push(...checkRes.results);
-                if (!checkRes.passed) {
-                  return { passed: false, gateResults: results, summary: checkRes.summary };
-                }
-              }
-              return { passed: true, gateResults: results };
-            },
+            reverifyAfterRebase: verifyComposedUnits,
+            prepareComposedTree: verificationLockfileCommand(this.ctx) && (async (input) => {
+              const treeOid = await prepareVerificationTree(this.ctx, { ...input, path: input.worktreePath }, input.treeOid);
+              if (treeOid === input.treeOid) return;
+              return { ...await verifyComposedUnits({ ...input, treeOid }), resolvedTreeOid: treeOid };
+            }),
             validateUnderWriterLock: () => {
               const liveActive = getActiveDependentsNow();
               const newDependents = liveActive

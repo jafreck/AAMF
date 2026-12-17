@@ -117,6 +117,13 @@ export interface UnitRebaseVerifyResult {
   readonly resolvedTreeOid?: string;
 }
 
+export interface ComposedTreePreparation {
+  readonly treeOid: string;
+  readonly worktreePath: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly cacheDir?: string;
+}
+
 export type PublicationValidation =
   | { readonly ok: true }
   | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
@@ -133,6 +140,7 @@ interface UnitBranchMergeCandidateBase {
   readonly pinnedDependencyVersions: Readonly<Record<string, string>>;
   readonly getCurrentUpstreamTips: () => Promise<Readonly<Record<string, string>>>;
   readonly reverifyAfterRebase?: (ctx: UnitRebaseVerifyContext) => Promise<UnitRebaseVerifyResult>;
+  readonly prepareComposedTree?: (ctx: ComposedTreePreparation) => Promise<UnitRebaseVerifyResult | undefined>;
   readonly additionalUnitRefUpdates?: readonly { readonly unitId: string; readonly version: number }[];
   readonly validateBeforePublication?: () => void | PublicationValidation | Promise<void | PublicationValidation>;
   readonly validateUnderWriterLock?: () => PublicationValidation | Promise<PublicationValidation>;

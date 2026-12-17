@@ -7,6 +7,7 @@
  */
 
 import { basename, join, posix, relative } from 'node:path';
+import { NODE_TEST_REPORTER, NODE_TEST_REPORTER_PATH } from './node-test-reporter.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
@@ -391,6 +392,8 @@ async function scaffoldJavaScript(
   const workspaces = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
   const entrypoint = { main: 'src/index.js', exports: './src/index.js' };
   const checkEntry = 'node --check src/index.js';
+  const reporterPath = join(outputPath, NODE_TEST_REPORTER_PATH);
+  const testCommand = (dir: string) => `node --test --test-reporter=./${relative(dir, reporterPath).replaceAll('\\', '/')}`;
   const workspaceBuild = 'npm run build --workspaces --if-present';
   const build = [rootUnit ? checkEntry : '', workspaces.length ? workspaceBuild : ''].filter(Boolean).join(' && ');
   const workspaceLint = 'npm run lint --workspaces --if-present';
@@ -403,13 +406,14 @@ async function scaffoldJavaScript(
     await writeFileSafe(join(dir, 'src', 'index.js'), '', result);
   };
   const defaults = { version: '0.1.0', type: 'module' };
+  await writeFileSafe(reporterPath, NODE_TEST_REPORTER, result);
   await writePackage(outputPath, {
     name: (rootUnit && names.get(rootUnit.id)) || sanitizeNpmNameSegment(projectName, 'project'),
     ...defaults,
     private: true,
     ...(rootUnit ? entrypoint : {}),
     ...(workspaces.length ? { workspaces } : {}),
-    scripts: { build, lint, test: 'node --test' },
+    scripts: { build, lint, test: testCommand(outputPath) },
   });
   if (rootUnit) await writeEntry(outputPath);
 
@@ -425,7 +429,7 @@ async function scaffoldJavaScript(
       name: names.get(unit.id) ?? resolveNpmPackageName(unit, projectName),
       ...defaults,
       ...entrypoint,
-      scripts: { build: checkEntry, lint: checkEntry, test: 'node --test' },
+      scripts: { build: checkEntry, lint: checkEntry, test: testCommand(dir) },
       dependencies,
     });
     logger.debug(`Scaffolded JavaScript package: ${path} (${unit.name})`);

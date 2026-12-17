@@ -7,8 +7,7 @@
 
 import { posix } from 'node:path';
 import { findCargoSubcommand, parseSimpleShellCommand } from './lint-policy.js';
-import type { LanguageAuthoredTestAttributionFn, LanguageBuildScopedTestFn, LanguageBuildSerialTestFn } from './types.js';
-import { stripRustCommentsAndLiterals } from './wiring/rust-barrel.js';
+import type { LanguageBuildScopedTestFn, LanguageBuildSerialTestFn } from './types.js';
 
 const RUST_MODULE_SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RUST_UNESCAPABLE_KEYWORDS = new Set(['crate', 'self', 'Self', 'super']);
@@ -30,90 +29,6 @@ function rustModulePath(path: string, unitTargetPath: string): string | undefine
   if (segments.some((s) => !RUST_MODULE_SEGMENT_RE.test(s) || RUST_UNESCAPABLE_KEYWORDS.has(s))) return undefined;
   return segments.join('::');
 }
-
-function addedTestLines(diff: string, testPaths: ReadonlySet<string>): Map<string, Set<number>> {
-  const added = new Map<string, Set<number>>();
-  let lines: Set<number> | undefined;
-  let lineNo = 0;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      lines = undefined;
-      lineNo = 0;
-    } else if (lineNo === 0 && line.startsWith('+++ b/')) {
-      const path = line.slice(6).replace(/\t$/, '');
-      if (testPaths.has(path)) added.set(path, lines = new Set());
-    } else if (lines) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (hunk) lineNo = Number(hunk[1]);
-      else if (lineNo !== 0 && line.startsWith('+')) lines.add(lineNo++);
-      else if (lineNo !== 0 && line.startsWith(' ')) lineNo++;
-    }
-  }
-  return added;
-}
-
-interface RustTestScope {
-  readonly close?: string;
-  readonly module?: string;
-  itemStart: number;
-}
-
-function collectPassingRustDeclarations(
-  content: string, module: string, added: ReadonlySet<number>, matches: Map<string, boolean>, passing: ReadonlySet<string>,
-): void {
-  const source = stripRustCommentsAndLiterals(content);
-  const scopes: RustTestScope[] = [{ module, itemStart: 0 }];
-  let line = 1;
-  for (const token of source.matchAll(/[\n{}()[\];]/g)) {
-    const mark = token[0];
-    if (mark === '\n') {
-      line++;
-      continue;
-    }
-    const scope = scopes.at(-1)!;
-    const end = token.index;
-    if (mark === '{' && scope.module !== undefined) {
-      const header = source.slice(scope.itemStart, end);
-      const attributes = /^(?:\s*#\s*!?\s*\[[^[\]]*\])*\s*/.exec(header)![0];
-      const item = header.slice(attributes.length);
-      const decl = item.replace(/^pub(?:\s*\([^)]*\))?\s+/, '');
-      const nested = /^mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(decl)?.[1];
-      const name = /^fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(decl)?.[1];
-      const test = /#\s*\[\s*test\s*\]/.exec(attributes);
-      const id = name && `${scope.module}::${name}`;
-      if (id && passing.has(id)) {
-        const headerLine = line - (header.match(/\n/g)?.length ?? 0);
-        const fnLine = headerLine + (attributes.match(/\n/g)?.length ?? 0);
-        const attrLine = test && headerLine + (attributes.slice(0, test.index).match(/\n/g)?.length ?? 0);
-        // libtest reports the qualified name, not which cfg-selected declaration ran.
-        matches.set(id, !matches.has(id) && attrLine !== null && added.has(attrLine)
-          && added.has(fnLine) && !/#\s*\[\s*ignore\b/.test(attributes));
-      }
-      scopes.push({ close: '}', module: nested ? `${scope.module}::${nested}` : undefined, itemStart: end + 1 });
-    } else if (mark === '{' || mark === '(' || mark === '[') {
-      scopes.push({ close: mark === '{' ? '}' : mark === '(' ? ')' : ']', itemStart: end + 1 });
-    } else if (mark === scope.close) {
-      scopes.pop();
-      if (mark === '}') scopes.at(-1)!.itemStart = end + 1;
-    } else if (mark === ';' && scope.module !== undefined) {
-      scope.itemStart = end + 1;
-    }
-  }
-}
-
-/** Attribute a passing result to the module scope and added declaration in the immutable candidate. */
-export const hasPassingAuthoredRustTest: LanguageAuthoredTestAttributionFn = (diff, testFiles, unitTargetPath, passedTestNames) => {
-  if (testFiles.length === 0 || passedTestNames.length === 0) return false;
-  const passing = new Set(passedTestNames);
-  const added = addedTestLines(diff, new Set(testFiles.map(({ path }) => path)));
-  const matches = new Map<string, boolean>();
-  const noAddedLines = new Set<number>();
-  for (const { path, content } of testFiles) {
-    const module = rustModulePath(path, unitTargetPath);
-    if (module !== undefined) collectPassingRustDeclarations(content, module, added.get(path) ?? noAddedLines, matches, passing);
-  }
-  return [...matches.values()].some(Boolean);
-};
 
 /**
  * Rewrite a simple `cargo test` command to run serially (`--test-threads=1`).

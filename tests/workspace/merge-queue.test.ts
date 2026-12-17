@@ -107,6 +107,32 @@ async function createHarness(
 }
 
 describe('MergeQueue & WorktreePool', () => {
+  it('does not publish a generated lockfile when the gate actually verified a different tree', async () => {
+    const { repo, ledger, queue, init } = await createHarness('prepared-tree-evidence');
+    try {
+      const result = await queue.submitUnitBranch({
+        generation: 0, planHash: 'plan-mq', unitId: 'core', unitVersion: 1,
+        baseCommit: init.commitOid, authoredTreeOid: init.treeOid,
+        ownedUnitPaths: ['core'], pinnedDependencyVersions: {}, getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [passingGate(init.treeOid)],
+        prepareComposedTree: async ({ worktreePath }) => {
+          await writeFile(join(worktreePath, 'Cargo.lock'), 'prepared\n');
+          const prepared = await repo.writeTreeFromDir(worktreePath);
+          await writeFile(join(worktreePath, 'Cargo.lock'), 'different\n');
+          const checked = await repo.writeTreeFromDir(worktreePath);
+          return {
+            passed: true, resolvedTreeOid: prepared,
+            gateResults: [{ ...passingGate(prepared), evidence: { verificationTreeOid: checked } }],
+          };
+        },
+      });
+      expect(result).toMatchObject({ status: 'rejected', reason: /prepared publication tree/ });
+      expect(await repo.getTipCommit()).toBe(init.commitOid);
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('publishes concurrent disjoint unit branches via submitUnitBranch with automatic rebase and safe cuts', async () => {
     const { repo, ledger, pool, queue, init, published } = await createHarness('concurrent-units');
     try {

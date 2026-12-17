@@ -212,6 +212,13 @@ export type LanguageManifestWiringFn = (input: ManifestWiringInput) => Promise<v
  */
 export type LanguageBuildSerialTestFn = (command: string) => string | undefined;
 
+export interface VerificationLockfileCommand {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly manifest: string;
+  readonly lockfile: string;
+}
+
 /**
  * Language-specific hook that scopes a unit test command to tests belonging to
  * `ownedPaths` under `unitTargetPath` while preserving parallel execution, to
@@ -222,13 +229,6 @@ export type LanguageBuildScopedTestFn = (
   ownedPaths: readonly string[],
   unitTargetPath: string,
 ) => string | undefined;
-
-export type LanguageAuthoredTestAttributionFn = (
-  diff: string,
-  testFiles: readonly { readonly path: string; readonly content: string }[],
-  unitTargetPath: string,
-  passedTestNames: readonly string[],
-) => boolean;
 
 export interface ModulePathCandidates {
   readonly exact: readonly string[];
@@ -318,7 +318,7 @@ export interface LanguagePack extends LanguagePackMetadata {
   readonly mergeManifestWiring?: LanguageManifestWiringFn;
   readonly buildSerialTestCommand?: LanguageBuildSerialTestFn;
   readonly buildScopedTestCommand?: LanguageBuildScopedTestFn;
-  readonly hasPassingAuthoredTest?: LanguageAuthoredTestAttributionFn;
+  readonly verificationLockfile?: (commands: readonly (string | undefined)[]) => VerificationLockfileCommand | undefined;
   readonly resolveModuleCandidates?: LanguageModuleCandidatesFn;
   readonly applyOfflineVerifyFlag?: LanguageOfflineVerifyFlagFn;
 }

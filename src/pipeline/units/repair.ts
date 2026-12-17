@@ -8,9 +8,8 @@ import { stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { AssembledPrompt } from '../../agents/index.js';
 import type { CompilationUnitSpec, DeclarativeWiringDelta, GateFinding } from '../../spec/index.js';
-import { buildDiagnosticPack, formatDiagnosticExcerpt, withVerificationTree } from '../../verification/index.js';
-import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
-import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
+import { buildDiagnosticPack, formatDiagnosticExcerpt } from '../../verification/index.js';
+import { runPreparedUnitChecks } from '../../verification/workspace/prepare.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { requireWorkspaceRestore } from '../../util/error-policy.js';
@@ -247,22 +246,17 @@ export async function runBoundedUnitResolver(input: {
     }
 
     const evolvedPureTreeOid = await overlayScopedDelta(ctx.gitRepo, wiredTreeOid, candidateWiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
-    const gates = await runRecordedGateExecution(ctx, generation, {
-      stage: 3, kind: 'unit', id: unit.id, treeOid: evolvedPureTreeOid, verificationTreeOid: candidateWiredTreeOid,
-    },
-      () => verificationService(ctx).unit({
-      ctx,
+    const gates = await runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'unit', id: unit.id }, {
       unit,
       worktreePath,
       treeOid: evolvedPureTreeOid,
-      assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, candidateWiredTreeOid),
       readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path),
       env,
       cacheDir,
       namePrefix: gatePrefix,
       tier: 1,
       includeLint: false,
-      }), summary => summary.results.map(result => withVerificationTree(result, candidateWiredTreeOid)));
+    }, candidateWiredTreeOid);
     const results = gates.results;
     if (gates.passed) {
       await requireWorkspaceRestore(

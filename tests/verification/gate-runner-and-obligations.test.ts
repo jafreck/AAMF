@@ -186,7 +186,7 @@ describe('parseTestCounts & createCommandGate', () => {
     const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID }, { gateKind: 'test' })]);
     expect(summary).toMatchObject({
       passed: false,
-      results: [{ evidence: { testRunner: complete ? 'node' : 'unknown', testsPassed: 0 } }],
+      results: [{ evidence: { testRunner: 'node', testsPassed: 0 } }],
     });
   });
 

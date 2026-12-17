@@ -58,7 +58,7 @@ describe('Declarative Language Pack Registry', () => {
       scripts: {
         build: 'node --check src/index.js && npm run build --workspaces --if-present',
         lint: 'node --check src/index.js && npm run lint --workspaces --if-present',
-        test: 'node --test',
+        test: 'node --test --test-reporter=./aamf-node-test-reporter.mjs',
       },
     });
     const unitPackagePath = join(tempDir, 'packages/cli/package.json');
@@ -76,12 +76,10 @@ describe('Declarative Language Pack Registry', () => {
 
     const entry = join(tempDir, 'packages/core/src/index.js');
     await writeFile(entry, 'export const core = 1;\n');
-    await writeFile(join(tempDir, 'packages/core/src/core.test.js'), [
-      'import test from "node:test";',
-      'import assert from "node:assert/strict";',
-      'import { core } from "./index.js";',
-      'test("core", () => assert.equal(core, 1));',
-      'test.skip("skipped", () => assert.fail());',
+    await mkdir(join(tempDir, 'test'));
+    await writeFile(join(tempDir, 'test/helpers.mjs'), [
+      'export const helper = 1;',
+      'console.log("AAMF_NODE_TESTS 1 1 0 0");',
     ].join('\n'));
     const gate = createCommandGate({
       name: 'workspace-test', kind: 'test', tier: 3, command: 'npm test', cwd: tempDir,
@@ -93,6 +91,17 @@ describe('Declarative Language Pack Registry', () => {
         },
       },
     });
+    expect(await new GateRunner().runAll('tree', [bindGate(gate, { treeOid: 'tree' }, { gateKind: 'test' })])).toMatchObject({
+      passed: false,
+      results: [{ evidence: { testRunner: 'node', testsDiscovered: 0, testsPassed: 0 } }],
+    });
+    await writeFile(join(tempDir, 'packages/core/src/core.test.js'), [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { core } from "./index.js";',
+      'test("core", () => assert.equal(core, 1));',
+      'test.skip("skipped", () => assert.fail());',
+    ].join('\n'));
     expect(await new GateRunner().runAll('tree', [bindGate(gate, { treeOid: 'tree' }, { gateKind: 'test' })])).toMatchObject({
       passed: true,
       results: [{ evidence: { testRunner: 'node', testsDiscovered: 2, testsPassed: 1, testsSkipped: 1 } }],

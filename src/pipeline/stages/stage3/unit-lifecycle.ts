@@ -27,10 +27,8 @@ import type {
 import {
   buildDiagnosticPack,
   formatDiagnosticExcerpt,
-  withVerificationTree,
 } from '../../../verification/index.js';
-import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
-import { verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
+import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortCleanup, formatErrorMessage } from '../../../util/error-policy.js';
@@ -245,21 +243,16 @@ async function verifyAndRepairWipUnitImpl(
     wiredTreeOid = wired.treeOid;
   }
 
-  const initialHealth = await runRecordedGateExecution(ctx, generation, {
-    stage: 3, kind: 'unit', id: unit.id, treeOid: pureTreeOid, verificationTreeOid: wiredTreeOid,
-  },
-    () => verificationService(ctx).unit({
-    ctx,
+  const initialHealth = await runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'unit', id: unit.id }, {
     unit,
     worktreePath,
     treeOid: pureTreeOid,
-    assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, wiredTreeOid),
     readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path, 'wired'),
     env,
     cacheDir,
     namePrefix: 'wip-health',
     tier: 1,
-    }), summary => summary.results.map(result => withVerificationTree(result, wiredTreeOid)));
+  }, wiredTreeOid);
   if (initialHealth.passed) {
     if (needsTempWiring && wiredTreeOid !== pureTreeOid) {
       await candidate.restore();

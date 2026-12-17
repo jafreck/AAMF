@@ -781,13 +781,13 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     expect(seenTestCommands.some((c) => c.includes('cargo test -p gc --lib -- b::'))).toBe(true);
   });
 
-  it.concurrent('composes Step B cross-module task-test deferral with base task-lint deferral while rejecting leaf-introduced lint errors', async () => {
+  it.concurrent.each([false, true])('uses baseline lint for deferral only if the probe preserves the baseline (%s)', async mutateBaseline => {
     let leafACalls = 0;
     let leafBCalls = 0;
     let leafBSawOwnLintError = false;
 
-    const res = await runWideUnitScenario({
-      label: 'compose-deferrals',
+    const run = runWideUnitScenario({
+      label: mutateBaseline ? 'mutating-lint-baseline' : 'compose-deferrals',
       offlineVerify: false,
       commands: {
         build: 'cargo build --workspace',
@@ -839,6 +839,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
             return { exitCode: 101, stdout: '', stderr: 'error: LEAF_B_OWN_CLIPPY_ERROR', durationMs: 2, timedOut: false };
           }
           if (libRs.includes('BASE_LINT_AND_RACE') && !bRs.includes('CLEAN_B') && leafACalls === 1 && leafBCalls === 0) {
+            if (mutateBaseline && aRs === '') {
+              await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', 'pub struct MutatedBaseline;\n');
+            }
             return { exitCode: 101, stdout: '', stderr: 'error: pre-existing base spine clippy debt', durationMs: 2, timedOut: false };
           }
           return { exitCode: 0, stdout: '', stderr: '', durationMs: 2, timedOut: false };
@@ -847,7 +850,11 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
       },
     });
 
-    expect(res.status).toBe('stopped');
+    if (mutateBaseline) {
+      await expect(run).rejects.toThrow(/after gate 'base-lint-probe:[^']+'.*crates\/gc\/src\/lib\.rs/);
+      return;
+    }
+    await expect(run).resolves.toMatchObject({ status: 'stopped' });
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawOwnLintError).toBe(true);

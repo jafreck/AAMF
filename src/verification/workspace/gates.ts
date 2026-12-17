@@ -6,7 +6,7 @@ import { isEditableManifestPath } from '../../workspace/manifests.js';
 import { applyOfflineVerifyFlag, relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../../languages/registry.js';
 import { ensureDir } from '../../util/fs.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
-import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, type BoundGateStep, type GateRunSummary } from '../gate-runner.js';
+import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, type BoundGateStep } from '../gate-runner.js';
 import { buildDiagnosticPack } from '../diagnostic-pack.js';
 import { externalDepsGuardGate, prohibitedDepsGate, type ManifestFileContent } from '../static-gates.js';
 import { resolveUnitPackageName, expandUnitCommand } from '../../languages/unit-manifest.js';
@@ -60,7 +60,6 @@ export interface UnitCommandInput {
   readonly packageName?: string;
   readonly readUnitFile?: UnitManifestReader['readUnitFile'];
   readonly assertTreeUnchanged?: (afterGate?: string) => Promise<void>;
-  readonly record?: (run: () => Promise<GateRunSummary>) => Promise<GateRunSummary>;
 }
 
 export interface WorkspaceGateOptions {
@@ -261,8 +260,7 @@ export async function runUnitCommandGates(input: UnitCommandInput & { readonly c
   }
   if (steps.length === 0) return { passed: true, results: [], failedResults: [], summary: '' };
   const runner = new GateRunner({ waivers: ctx.spec.policy.waivers, assertTreeUnchanged: input.assertTreeUnchanged });
-  const run = () => runner.runAll(treeOid, steps);
-  const summary = await (input.record ? input.record(run) : run());
+  const summary = await runner.runAll(treeOid, steps);
   const pack = summary.passed ? undefined : buildDiagnosticPack(summary.failedResults);
   return {
     passed: summary.passed, results: summary.results, failedResults: summary.failedResults,
@@ -290,12 +288,16 @@ export interface ManifestPolicyContext extends VerificationContext {
   readonly frozenPlan?: Pick<FrozenPlan, 'units'>;
 }
 
-interface ConvergenceGateContext extends ManifestPolicyContext {
-  readonly gitRepo: GitTreeReader & Pick<WorkspaceGitRepo, 'writeTreeFromDir' | 'diffTrees'>;
+interface WorkspaceTreeGuardContext {
+  readonly gitRepo: Pick<WorkspaceGitRepo, 'writeTreeFromDir' | 'diffTrees'>;
   readonly excludeMatcher: ExcludeMatcher;
 }
 
-export function workspaceTreeGuard(ctx: ConvergenceGateContext, lease: Pick<WorktreeLease, 'path'>, treeOid: string) {
+interface ConvergenceGateContext extends ManifestPolicyContext, Omit<WorkspaceTreeGuardContext, 'gitRepo'> {
+  readonly gitRepo: ManifestPolicyContext['gitRepo'] & WorkspaceTreeGuardContext['gitRepo'];
+}
+
+export function workspaceTreeGuard(ctx: WorkspaceTreeGuardContext, lease: Pick<WorktreeLease, 'path'>, treeOid: string) {
   return async (afterGate?: string): Promise<void> => {
     const actualTree = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
     if (actualTree === treeOid) return;

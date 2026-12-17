@@ -19,9 +19,11 @@ import {
   extractChangedDiffInfo,
   stubAndFfiPolicyGate,
   type BoundGateStep,
+  withVerificationTree,
 } from '../../../verification/index.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
+import { withPreparedVerificationTree } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
@@ -57,7 +59,8 @@ export async function runUnitDeterministicGates(
   return runWithSpan(
     ctx,
     { stage: 3, kind: 'unit-gate-det', unitId: unit.id, label: `Unit deterministic gates: ${unit.id}` },
-    () => runUnitDeterministicGatesImpl(ctx, unit, worktreePath, treeOid, env, cacheDir, workspacePackageNames),
+    () => withPreparedVerificationTree(ctx, { path: worktreePath, env, cacheDir }, treeOid,
+      prepared => runUnitDeterministicGatesImpl(ctx, unit, worktreePath, treeOid, env, cacheDir, workspacePackageNames, prepared)),
   );
 }
 
@@ -69,6 +72,7 @@ async function runUnitDeterministicGatesImpl(
   env: Readonly<Record<string, string>>,
   cacheDir: string | undefined,
   workspacePackageNames: readonly string[],
+  verificationTreeOid: string,
 ): Promise<UnitGateResults> {
   const policy = resolvePolicySpec(ctx.spec.policy);
   const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
@@ -134,7 +138,7 @@ async function runUnitDeterministicGatesImpl(
   if (lint) steps.push(lint);
 
   const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
-  const assertTreeUnchanged = workspaceTreeGuard(ctx, { path: worktreePath }, treeOid);
+  const assertTreeUnchanged = workspaceTreeGuard(ctx, { path: worktreePath }, verificationTreeOid);
   const hasSliceOracle = Boolean(ctx.spec.oracle.sliceCommands?.[unit.id]);
   const hasUnitOracle = Boolean(ctx.spec.oracle.unitCommand);
 
@@ -180,7 +184,8 @@ async function runUnitDeterministicGatesImpl(
 
   const runner = new GateRunner({ waivers: policy.waivers, assertTreeUnchanged });
   const summary = await runRecordedGateExecution(ctx, ctx.getGeneration(),
-    { stage: 3, kind: 'unit', id: unit.id, treeOid }, () => runner.runAll(treeOid, steps));
+    { stage: 3, kind: 'unit', id: unit.id, treeOid, verificationTreeOid }, () => runner.runAll(treeOid, steps),
+    outcome => outcome.results.map(result => withVerificationTree(result, verificationTreeOid)));
   const slicePassed = hasSliceOracle && summary.results.some((r) => r.gateName === `oracle-slice:${unit.id}` && r.passed);
   const unitOraclePassed = hasUnitOracle && summary.results.some((r) => r.gateName === `oracle-unit:${unit.id}` && r.passed);
   const evidenceClass: EvidenceClass = slicePassed
