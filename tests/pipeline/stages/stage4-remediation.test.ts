@@ -118,6 +118,34 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
     expect(capped.map((g) => g.findings.length)).toEqual([2, 2, 2, 2, 2]);
   });
 
+  it('unions ancestor and root footprints while keeping sibling files and unscoped workspace findings separate', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'root', name: 'Root', targetPath: '.', sourceFiles: [], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: './crates/app/', sourceFiles: [], dependsOn: [] },
+    ];
+    const finding = (id: string, repairPaths?: string[], filePath?: string): GateFinding => ({
+      id, severity: 'major', category: 'parity', message: id, ...(repairPaths ? { repairPaths } : {}), ...(filePath ? { filePath } : {}),
+    });
+    const groups = partitionFindingsDeterministically([
+      finding('parent', ['crates/app/src/sub']),
+      finding('child', ['crates\\app\\src\\sub\\file.rs']),
+      finding('sibling', ['crates/app/src/other.rs']),
+      finding('unscoped'),
+      finding('invalid', ['../outside']),
+      finding('fallback', ['../outside'], './crates/app/src/fallback.rs'),
+    ], units);
+    expect(groups).toHaveLength(4);
+    expect(groups.map((group) => group.findings.map((f) => f.id))).toEqual(expect.arrayContaining([
+      ['parent', 'child'], ['unscoped', 'invalid'], ['fallback'], ['sibling'],
+    ]));
+    const root = partitionFindingsDeterministically([
+      finding('a', ['.']), finding('b', ['crates/app/src/file.rs']), finding('c', ['LICENSE.md']),
+    ], units);
+    expect(root).toHaveLength(1);
+    expect(root[0]?.targetUnits).toEqual(['app', 'root']);
+    expect(root[0]?.repairPaths).toEqual(['.', 'LICENSE.md', 'crates/app/src/file.rs']);
+  });
+
   it('builds bounded source-context sections, detects production diff hard risk, and serializes/hydrates shard state', async () => {
     const sourceSection = buildSourceContextSection(
       {
@@ -631,12 +659,16 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     );
     expect(s4State.activeBatch?.packages.some((p) => p.status === 'promoted')).toBe(true);
     expect(s4State.activeBatch?.packages.some((p) => p.status === 'pending')).toBe(true);
+    const pendingIds = s4State.activeBatch!.packages.find((p) => p.status === 'pending')!.findingIds;
+    expect(pendingIds.length).toBeGreaterThan(0);
+    expect(pendingIds.every((id) => s4State.activeBatch!.findings.some((finding) => finding.id === id))).toBe(true);
     ledgerCheck.close();
 
     const resumed = await ws
       .makeRuntime(
         {
           resolver: async (req) => {
+            for (const id of pendingIds) expect(req.prompt).toContain(id);
             await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_ORACLE_OK */ 42 }\n');
             return makeResolverOk('Fixed u2 on Stage 4 resume');
           },

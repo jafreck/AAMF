@@ -11,6 +11,7 @@ import {
 import {
   GateRunner, bindGate, buildDiagnosticPack, buildUnitAuditShards, partitionUnitAuditRepairs, reconcileAuditVerdicts, type UnitAuditShard, determineUnitCertificationStatus, extractChangedDiffInfo, filterCausalReauditFindings, getStructuralBlockingAuditFindings, isBlockingFinding, partitionSinglePassUnitAuditFiles, recordGateResultsToLedger, routeAuditFindings, stubAndFfiPolicyGate, type AuditFileInfo, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
+import { matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
 import {
@@ -45,12 +46,13 @@ async function collectUnitAuditFiles(
   unit: CompilationUnitSpec,
   worktreePath: string,
   treeOid: string,
+  units: readonly CompilationUnitSpec[],
 ): Promise<AuditFileInfo[]> {
   const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
   const entries = await candidate.entries();
   const files: AuditFileInfo[] = [];
   for (const relPath of [...entries.keys()].sort()) {
-    if (!isPathInsidePrefix(relPath, unit.targetPath)) continue;
+    if (matchPathToCompilationUnit(relPath, units)?.id !== unit.id) continue;
     const base = basename(relPath);
     if (ctx.languagePack.manifestNames.includes(base)) continue;
     const text = await candidate.read(relPath, 'pure', candidateTextReadOptions(ctx, relPath));
@@ -99,7 +101,8 @@ async function runUnitDeterministicGatesImpl(
 
   // Collect unit source files for stub/FFI check
   const entries = await candidate.entries();
-  const unitFilePaths = [...entries.keys()].filter((p) => isPathInsidePrefix(p, unit.targetPath));
+  const unitFilePaths = [...entries.keys()].filter((p) =>
+    matchPathToCompilationUnit(p, ctx.frozenPlan?.units ?? [unit])?.id === unit.id);
   const unitFiles = (await Promise.all(unitFilePaths.map(async (path) => {
     const content = await candidate.read(path, 'pure', candidateTextReadOptions(ctx, path));
     return content === undefined ? [] : [{ path, content }];
@@ -285,7 +288,7 @@ async function runShardedUnitAuditSweepImpl(
   auditSpanId: string,
 ): Promise<AuditSweepResult> {
   const generation = ctx.getGeneration();
-  const auditFiles = await collectUnitAuditFiles(ctx, unit, worktreePath, treeOid);
+  const auditFiles = await collectUnitAuditFiles(ctx, unit, worktreePath, treeOid, plan.units);
   const isReaudit = options.frozenQueue !== undefined && options.frozenQueue.length > 0;
   const openUnitObligations = ctx.obligationLedger.list({ unitId: unit.id, status: 'open' });
 
