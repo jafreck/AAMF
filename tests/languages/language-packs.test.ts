@@ -38,6 +38,29 @@ describe('Declarative Language Pack Registry', () => {
     logger = new Logger({ logDir: join(tempDir, 'logs'), level: 'error', console: false });
   });
 
+  it('scaffolds runnable JavaScript ESM packages without TypeScript manifests', async () => {
+    const compilationUnits = [
+      { id: 'root', name: 'Root', targetPath: '.', sourceFiles: [], dependsOn: [] },
+      { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: [], dependsOn: [] },
+      { id: 'cli', name: 'CLI', targetPath: 'packages/cli', sourceFiles: [], dependsOn: ['core'] },
+    ];
+    const scaffold = resolveTargetLanguagePack('js').scaffold!;
+    const options = { outputPath: tempDir, targetLanguage: 'js', projectName: 'demo', compilationUnits };
+    await scaffold(options, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(JSON.parse(await readFile(join(tempDir, 'package.json'), 'utf8'))).toMatchObject({
+      type: 'module', exports: './src/index.js', workspaces: ['packages/core', 'packages/cli'],
+      scripts: { build: 'node --check src/index.js && npm run build --workspaces --if-present', test: 'node --test' },
+    });
+    expect(JSON.parse(await readFile(join(tempDir, 'packages/cli/package.json'), 'utf8'))).toMatchObject({
+      exports: './src/index.js', dependencies: { '@demo/core': '*' },
+    });
+    const entry = join(tempDir, 'packages/core/src/index.js');
+    await writeFile(entry, 'export const core = 1;\n');
+    await scaffold(options, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(await readFile(entry, 'utf8')).toBe('export const core = 1;\n');
+    await expect(stat(join(tempDir, 'tsconfig.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   afterEach(async () => {
     await logger.flush();
     await rm(tempDir, { recursive: true, force: true });
