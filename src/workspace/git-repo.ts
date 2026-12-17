@@ -249,6 +249,7 @@ export interface PromoteRequest {
   readonly authoredDelta?: AuthoredDelta;
   readonly wiringPaths?: readonly string[];
   readonly gateEvidence?: readonly GateResult[];
+  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
   readonly unitMeta?: ReceiptUnitMetadata;
   readonly subject?: string;
   readonly onProject?: (ctx: {
@@ -645,6 +646,7 @@ export class GitWorkspaceRepo {
       authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
       wiringPaths: [...(request.wiringPaths ?? [])],
       gateEvidence: [...(request.gateEvidence ?? [])],
+      ...(request.repairPackageFiles ? { repairPackageFiles: request.repairPackageFiles } : {}),
       ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
       timestamp,
     });

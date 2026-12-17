@@ -540,6 +540,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
       authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
       wiringPaths: [...(request.wiringPaths ?? [])],
       gateEvidence: [...(request.gateEvidence ?? [])],
+      ...(request.repairPackageFiles ? { repairPackageFiles: request.repairPackageFiles } : {}),
       ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
       timestamp,
     });

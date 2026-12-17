@@ -62,6 +62,7 @@ export interface RepairPromotionInput {
   readonly diffs?: readonly TreeDiffEntry[];
   readonly verification?: CandidateVerificationResult;
   readonly recordGates?: boolean;
+  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
   readonly scopeLabel?: string;
   readonly stage?: RemediationStage;
 }
@@ -89,6 +90,7 @@ export class RepairPromotionCoordinator {
       expectedParentCommit: input.baseCommit,
       resultTreeOid: input.resultTree,
       authoredDelta: authoredDeltaFromDiffs(diffs),
+      ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
       ...(input.recordGates && input.verification ? { gateEvidence: [...input.verification.results] } : {}),
       subject: input.subject,
     });

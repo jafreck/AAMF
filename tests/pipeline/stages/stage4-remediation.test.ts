@@ -317,6 +317,20 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(before[0]!.receipt.expectedParentCommit).toBe(oldFence);
     expect(before[0]!.receipt.gateEvidence.filter((gate) => gate.evidence?.['gateKind'] === 'oracle')).toHaveLength(1);
     expect(ledger.listGateResults({ generation: 0, scopeKind: 'stage', scopeId: 'verified', treeOid: before[0]!.receipt.resultTreeOid })).toHaveLength(0);
+    if (concurrency === 2) {
+      const repo = createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
+      const recovered = await recoverRemediationBatchFence({
+        gitRepo: repo,
+        getGeneration: () => 0,
+        getRunPlanHash: () => ledger.getRunMeta()!.planHash,
+        logger: { info: () => undefined },
+      }, persisted.activeBatch!, before[0]!.commitOid, before[0]!.receipt.resultTreeOid);
+      expect(recovered?.batch.packages).toHaveLength(2);
+      for (const pkg of recovered?.batch.packages ?? []) {
+        expect(pkg.modifiedFiles).toEqual(pkg.affectedPaths);
+        expect(pkg.modifiedFiles).toHaveLength(1);
+      }
+    }
     ledger.close();
 
     const resumed = await ws.makeRuntime({ auditor: audit, resolver }).resume({ until: 'verified' });

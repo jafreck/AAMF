@@ -92,8 +92,13 @@ export async function recoverRemediationBatchFence(
     const wave = waveIds.length > 0 && waveIds.every((id) => pending.some((p) => p.id === id))
       && new Set(waveIds).size === waveIds.length ? pending.filter((p) => waveIds.includes(p.id)) : [];
     if (!individual && wave.length === 0) return undefined;
-    const modifiedFiles = [...receipt.authoredDelta.added, ...receipt.authoredDelta.modified, ...receipt.authoredDelta.deleted];
+    const packageFiles = receipt.repairPackageFiles;
+    if (!individual && (!packageFiles || Object.keys(packageFiles).length !== wave.length)) return undefined;
     for (const pkg of individual ? [individual] : wave) {
+      const modifiedFiles = individual
+        ? [...receipt.authoredDelta.added, ...receipt.authoredDelta.modified, ...receipt.authoredDelta.deleted]
+        : packageFiles && Object.hasOwn(packageFiles, pkg.id) ? packageFiles[pkg.id] : undefined;
+      if (!modifiedFiles) return undefined;
       packages[packages.indexOf(pkg)] = { ...pkg, status: 'promoted', commitOid: landedCommit, modifiedFiles };
       recoveredPackageIds.push(pkg.id);
     }
@@ -267,6 +272,10 @@ async function executeRemediationBatch(
   ): Promise<string[]> => {
     const first = candidates[0]!.pkg;
     const ids = candidates.map((c) => c.pkg.id);
+    const repairPackageFiles = wave ? Object.fromEntries(candidates.map(({ pkg, modifiedFiles }) => {
+      if (!modifiedFiles) throw new Error(`Missing staged edits for remediation package ${pkg.id}`);
+      return [pkg.id, modifiedFiles] as const;
+    })) : undefined;
     const promoted = await promotion.promote({
       operationKey: wave ? remediationWaveKey(batch.batchId, ids) : remediationPackageKey(batch.batchId, first.id),
       baseCommit: activeCommit,
@@ -276,6 +285,7 @@ async function executeRemediationBatch(
         ? `aamf: ${stageTag} remediation wave r${globalRound} (${ids.length} WP(s): ${ids.join(',').slice(0, 50)})`
         : `aamf: ${stageTag} remediation ${first.id} (${first.title.slice(0, 60)})`,
       ...(diffs ? { diffs } : {}),
+      ...(repairPackageFiles ? { repairPackageFiles } : {}),
       verification: verify,
       ...(kind === 'audit' ? { recordGates: true, stage, scopeLabel } : {}),
     });
