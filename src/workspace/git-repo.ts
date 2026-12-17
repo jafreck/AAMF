@@ -40,7 +40,7 @@ const MAX_GIT_BUFFER = 64 * 1024 * 1024;
 const MAX_COMMIT_CACHE = 4096;
 const MAX_TREE_CACHE = 2048;
 const MAX_BLOB_CACHE = 1024;
-const MAX_CACHED_BLOB_CHARS = 262_144;
+const MAX_CACHED_BLOB_BYTES = 262_144;
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   if (map.size >= maxSize && !map.has(key)) {
@@ -249,6 +249,7 @@ export interface PromoteRequest {
   readonly authoredDelta?: AuthoredDelta;
   readonly wiringPaths?: readonly string[];
   readonly gateEvidence?: readonly GateResult[];
+  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
   readonly unitMeta?: ReceiptUnitMetadata;
   readonly subject?: string;
   readonly onProject?: (ctx: {
@@ -415,6 +416,7 @@ export type WorkspaceGitRepo = Pick<
   | 'diffTrees'
   | 'diffTreesPatch'
   | 'readBlob'
+  | 'readBlobBytes'
   | 'mergeTrees'
 >;
 
@@ -438,7 +440,7 @@ export class GitWorkspaceRepo {
   private readonly commitMessageCache = new Map<string, string>();
   private readonly treeEntriesCache = new Map<string, ReadonlyMap<string, TreeEntry>>();
   private readonly entriesToTreeCache = new Map<string, string>();
-  private readonly blobCache = new Map<string, string>();
+  private readonly blobCache = new Map<string, Buffer>();
 
   constructor(options: GitWorkspaceRepoOptions) {
     this.targetRoot = resolve(options.targetRoot);
@@ -650,6 +652,7 @@ export class GitWorkspaceRepo {
       authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
       wiringPaths: [...(request.wiringPaths ?? [])],
       gateEvidence: [...(request.gateEvidence ?? [])],
+      ...(request.repairPackageFiles ? { repairPackageFiles: request.repairPackageFiles } : {}),
       ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
       timestamp,
     });
@@ -1441,14 +1444,22 @@ export class GitWorkspaceRepo {
   }
 
   async readBlob(blobOid: string): Promise<string> {
-    await this.ensureRepository();
+    return (await this.loadBlobBytes(blobOid)).toString('utf-8');
+  }
+
+  async readBlobBytes(blobOid: string): Promise<Uint8Array> {
+    return new Uint8Array(await this.loadBlobBytes(blobOid));
+  }
+
+  private async loadBlobBytes(blobOid: string): Promise<Buffer> {
+    const gitDir = await this.ensureRepository();
     const cached = this.blobCache.get(blobOid);
     if (cached !== undefined) return cached;
-    const text = await this.runGit(['cat-file', 'blob', blobOid]);
-    if (text.length <= MAX_CACHED_BLOB_CHARS) {
-      setBounded(this.blobCache, blobOid, text, MAX_BLOB_CACHE);
+    const bytes = await this.runGitRaw([`--git-dir=${gitDir}`, 'cat-file', 'blob', blobOid], undefined, 'buffer');
+    if (bytes.length <= MAX_CACHED_BLOB_BYTES) {
+      setBounded(this.blobCache, blobOid, bytes, MAX_BLOB_CACHE);
     }
-    return text;
+    return bytes;
   }
 
   /**
@@ -1568,10 +1579,20 @@ export class GitWorkspaceRepo {
     return this.runGitRaw([`--git-dir=${gitDir}`, ...args], options);
   }
 
+  private runGitRaw(
+    args: readonly string[],
+    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+  ): Promise<string>;
+  private runGitRaw(
+    args: readonly string[],
+    options: undefined,
+    encoding: 'buffer',
+  ): Promise<Buffer>;
   private async runGitRaw(
     args: readonly string[],
     options?: { readonly stdin?: string; readonly env?: Record<string, string> },
-  ): Promise<string> {
+    encoding: 'utf-8' | 'buffer' = 'utf-8',
+  ): Promise<string | Buffer> {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       GIT_CONFIG_GLOBAL: '/dev/null',
@@ -1583,7 +1604,7 @@ export class GitWorkspaceRepo {
     const child = execFileAsync('git', [...args], {
       env,
       maxBuffer: MAX_GIT_BUFFER,
-      encoding: 'utf-8',
+      encoding,
     });
     if (options?.stdin !== undefined) {
       child.child.stdin?.end(options.stdin, 'utf-8');

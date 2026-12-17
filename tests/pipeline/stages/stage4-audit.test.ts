@@ -1521,6 +1521,8 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(state.allUnitTargetPaths).toEqual(['.', 'crates/leaf']);
     expect(didChangesInvalidateShard(root, new Set(['./LICENSE.md']), state.allUnitTargetPaths)).toBe(true);
     expect(didChangesInvalidateShard(root, new Set(['crates/leaf/src/lib.rs']), state.allUnitTargetPaths)).toBe(false);
+    expect(didChangesInvalidateShard(root, new Set(['crates/leaf\\src.rs']), state.allUnitTargetPaths)).toBe(true);
+    expect(didChangesInvalidateShard(root, new Set(['crates/leaf/src/lib.rs']), state.allUnitTargetPaths, ['crates/leaf\\src/lib.rs'])).toBe(false);
     expect(didChangesInvalidateShard({ ...root, unitFiles: new Set(['README.md']) },
       new Set(['crates/leaf/src/new.rs']), state.allUnitTargetPaths)).toBe(false);
     const workspace = state.shards.find((shard) => shard.kind === 'workspace-seam')!;
