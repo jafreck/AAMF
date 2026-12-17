@@ -1716,8 +1716,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             },
           };
         }
-        if (req.role === 'auditor') {
-          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
+        if (req.role === 'auditor' && !req.taskId) {
           unitAuditCalls += 1;
           if (unitAuditCalls === 1) {
             return {
@@ -2159,8 +2158,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             },
           };
         }
-        if (req.role === 'auditor') {
-          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
+        if (req.role === 'auditor' && !req.taskId) {
           unitAuditCalls += 1;
           if (unitAuditCalls === 1) {
             sawUnitScopePrompt =

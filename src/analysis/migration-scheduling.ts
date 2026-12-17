@@ -8,7 +8,7 @@
  */
 
 import { posix } from 'node:path';
-import { FlowCycleError, planDag, type DagNode, type DagPlan } from '@cadre-dev/framework/flow';
+import { planDag, type DagPlan } from '@cadre-dev/framework/flow';
 import type { FrozenPlan, TaskSpec } from '../spec/index.js';
 
 export interface ParallelWidthReport {
@@ -139,17 +139,14 @@ export function compareWorkPriority(a: WorkPriorityKey, b: WorkPriorityKey): num
   );
 }
 
-function intraUnitDependencies(unitTasks: readonly TaskSpec[]): { id: string; dependsOn: string[] }[] {
-  const ids = new Set(unitTasks.map((task) => task.id));
-  return unitTasks.map((task) => ({ id: task.id, dependsOn: task.dependsOn.filter((id) => ids.has(id)) }));
-}
-
 function planUnitTasks(unitTasks: readonly TaskSpec[]): DagPlan {
+  const ids = new Set(unitTasks.map((task) => task.id));
   return planDag({
     label: 'Intra-unit task DAG',
-    nodes: intraUnitDependencies(unitTasks).map((node, i) => ({
-      ...node,
-      weight: computeTaskDurationWeight(unitTasks[i]!),
+    nodes: unitTasks.map((task) => ({
+      id: task.id,
+      dependsOn: task.dependsOn.filter((id) => ids.has(id)),
+      weight: computeTaskDurationWeight(task),
     })),
   });
 }
@@ -161,105 +158,13 @@ function toIntraUnitPriorities(plan: DagPlan): Map<string, IntraUnitTaskPriority
   }]));
 }
 
-type DagShape = Pick<DagPlan, 'maxConcurrentNodes' | 'maxDependencyDepth'>;
-
-/** Unweighted Kahn traversal without descendant metrics: FIFO for width, min-heap for lexical order. */
-function measureDagShape(
-  nodes: readonly Pick<DagNode, 'id' | 'dependsOn'>[],
-  label: string,
-  order?: string[],
-): DagShape {
-  interface Node {
-    readonly id: string;
-    readonly children: Node[];
-    degree: number;
-    depth: number;
-  }
-  const byId = new Map<string, Node>();
-  for (const { id } of nodes) {
-    if (byId.has(id)) throw new Error(`${label}: duplicate node "${id}"`);
-    byId.set(id, { id, children: [], degree: 0, depth: 1 });
-  }
-  for (const { id, dependsOn } of nodes) {
-    const node = byId.get(id)!;
-    let unknown: string | undefined;
-    for (const dep of new Set(dependsOn)) {
-      const parent = byId.get(dep);
-      if (parent) {
-        parent.children.push(node);
-        node.degree++;
-      } else if (unknown === undefined || cmp(dep, unknown) < 0) {
-        unknown = dep;
-      }
-    }
-    if (unknown !== undefined) throw new Error(`${label}: node "${id}" depends on unknown node "${unknown}"`);
-  }
-
-  const ready: Node[] = [];
-  const enqueue = (node: Node): void => {
-    let i = ready.length;
-    ready.push(node);
-    if (!order) return;
-    while (i > 0) {
-      const parent = (i - 1) >>> 1;
-      if (cmp(ready[parent]!.id, node.id) <= 0) break;
-      ready[i] = ready[parent]!;
-      i = parent;
-    }
-    ready[i] = node;
-  };
-  const popMin = (): Node => {
-    const min = ready[0]!;
-    const last = ready.pop()!;
-    if (ready.length > 0) {
-      let i = 0;
-      while (2 * i + 1 < ready.length) {
-        let child = 2 * i + 1;
-        if (child + 1 < ready.length && cmp(ready[child + 1]!.id, ready[child]!.id) < 0) child++;
-        if (cmp(last.id, ready[child]!.id) <= 0) break;
-        ready[i] = ready[child]!;
-        i = child;
-      }
-      ready[i] = last;
-    }
-    return min;
-  };
-  for (const node of byId.values()) {
-    if (node.degree === 0) enqueue(node);
-  }
-  const levelCounts: number[] = [];
-  let maxDependencyDepth = 0;
-  let maxConcurrentNodes = 0;
-  let visited = 0;
-  while (order ? ready.length > 0 : visited < ready.length) {
-    const node = order ? popMin() : ready[visited]!;
-    visited++;
-    order?.push(node.id);
-    const count = (levelCounts[node.depth] ?? 0) + 1;
-    levelCounts[node.depth] = count;
-    maxDependencyDepth = Math.max(maxDependencyDepth, node.depth);
-    maxConcurrentNodes = Math.max(maxConcurrentNodes, count);
-    for (const child of node.children) {
-      child.depth = Math.max(child.depth, node.depth + 1);
-      if (--child.degree === 0) enqueue(child);
-    }
-  }
-  if (visited !== byId.size) {
-    const blocked = [...byId.values()].filter((node) => node.degree > 0).map((node) => node.id).sort(cmp);
-    throw new FlowCycleError(`${label} contains a dependency cycle involving: ${blocked.join(', ')}`);
-  }
-  return { maxDependencyDepth, maxConcurrentNodes };
-}
-
 /** Kahn's topological sort with upfront cycle & unknown-dependency validation. */
 export function topologicalOrderOrThrow(
   nodeIds: readonly string[],
   depsByNode: ReadonlyMap<string, readonly string[]>,
   label: string,
 ): string[] {
-  const order: string[] = [];
-  measureDagShape(nodeIds.map((id) => ({ id, dependsOn: depsByNode.get(id) })), label, order);
-  return order;
+  return [...planDag({ label, nodes: nodeIds.map((id) => ({ id, dependsOn: depsByNode.get(id) })) }).topologicalOrder];
 }
 
 /**
@@ -272,13 +177,13 @@ export function topologicalOrderOrThrow(
  *   (fully serial chain, `criticalPathLength === totalTasks`).
  */
 export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): ParallelWidthReport {
-  const { maxConcurrentNodes, maxDependencyDepth } = measureDagShape(tasks, 'Task DAG');
+  const plan = planDag({ label: 'Task DAG', nodes: tasks.map((task) => ({ id: task.id, dependsOn: task.dependsOn })) });
   return {
     totalTasks: tasks.length,
-    maxConcurrentTasks: maxConcurrentNodes,
-    criticalPathLength: maxDependencyDepth,
-    effectiveParallelWidth: maxDependencyDepth ? Math.round((tasks.length / maxDependencyDepth) * 1000) / 1000 : 0,
-    serializationRatio: tasks.length > 1 ? Math.round(((maxDependencyDepth - 1) / (tasks.length - 1)) * 1000) / 1000 : 0,
+    maxConcurrentTasks: plan.maxConcurrentNodes,
+    criticalPathLength: plan.maxDependencyDepth,
+    effectiveParallelWidth: plan.effectiveParallelWidth,
+    serializationRatio: plan.serializationRatio,
   };
 }
 
@@ -294,76 +199,86 @@ export function classifyUnitExecutionMode(
   unitTasks: readonly TaskSpec[],
   thresholds: WideUnitModeThresholds = {},
 ): UnitExecutionModeDecision {
-  return classifyUnitWithShape(unitTasks, thresholds);
-}
-
-function classifyUnitWithShape(
-  unitTasks: readonly TaskSpec[],
-  thresholds: WideUnitModeThresholds = {},
-  existingShape?: DagShape,
-): UnitExecutionModeDecision {
   const minParallelWidth = thresholds.minParallelWidth ?? 3;
   const minEstimatedLines = thresholds.minEstimatedLines ?? 10_000;
   const zeroSpineMinLines = thresholds.zeroSpineMinEstimatedLines ?? 3_000;
-  let intraUnitTasks: ReturnType<typeof intraUnitDependencies> | undefined;
-  const getIntraUnitTasks = () => intraUnitTasks ??= intraUnitDependencies(unitTasks);
-  const shape = existingShape ?? measureDagShape(getIntraUnitTasks(), 'Task DAG');
+  const unitTaskIds = new Set(unitTasks.map((t) => t.id));
+  const intraUnitTasks: TaskSpec[] = unitTasks.map((t) => ({
+    ...t,
+    dependsOn: t.dependsOn.filter((d) => unitTaskIds.has(d)),
+  }));
+  const width = computeEffectiveParallelWidth(intraUnitTasks);
   const totalEstimatedLines = unitTasks.reduce((sum, t) => sum + t.estimatedLines, 0);
 
-  // Full wide-unit needs Step A + Step C not to regress the serial step count.
-  const qualifiesFullWide =
-    shape.maxConcurrentNodes >= minParallelWidth
-    && totalEstimatedLines >= minEstimatedLines
-    && (2 + shape.maxDependencyDepth <= unitTasks.length);
-
-  // Mid-sized disjoint roots can skip the Step A spine.
-  let qualifiesZeroSpine = false;
-  if (
-    !qualifiesFullWide
-    && minEstimatedLines >= zeroSpineMinLines
-    && unitTasks.length >= 3
-    && shape.maxDependencyDepth < unitTasks.length
-    && totalEstimatedLines >= zeroSpineMinLines
-  ) {
-    const deps = getIntraUnitTasks();
-    qualifiesZeroSpine =
-      deps.filter((t) => t.dependsOn.length === 0).length >= minParallelWidth
-      && deps.reduce((sum, t) => sum + t.dependsOn.length, 0) <= Math.floor(unitTasks.length / 2)
-      && haveDisjointOwnedPaths(unitTasks);
-  }
-
-  return {
-    mode: qualifiesFullWide || qualifiesZeroSpine ? 'wide-unit' : 'stateful-unit-branch',
-    maxParallelWidth: shape.maxConcurrentNodes,
-    totalEstimatedLines,
-    taskCount: unitTasks.length,
-    ...(qualifiesZeroSpine ? { zeroSpine: true } : {}),
-  };
-}
-
-function haveDisjointOwnedPaths(unitTasks: readonly TaskSpec[]): boolean {
+  const rootCount = intraUnitTasks.filter((t) => t.dependsOn.length === 0).length;
+  const intraEdgeCount = intraUnitTasks.reduce((sum, t) => sum + t.dependsOn.length, 0);
   const ownedByTask: Array<{ readonly taskIdx: number; readonly path: string }> = [];
+  let hasDisjointOwnedPaths = unitTasks.length > 0;
   for (let i = 0; i < unitTasks.length; i++) {
     const t = unitTasks[i]!;
-    if (t.ownedPaths.length === 0) return false;
+    if (t.ownedPaths.length === 0) {
+      hasDisjointOwnedPaths = false;
+      break;
+    }
     for (const p of t.ownedPaths) {
       const normP = posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
-      if (!normP || normP === '.') return false;
+      if (!normP || normP === '.') {
+        hasDisjointOwnedPaths = false;
+        break;
+      }
       ownedByTask.push({ taskIdx: i, path: normP });
     }
+    if (!hasDisjointOwnedPaths) break;
   }
-  for (let i = 0; i < ownedByTask.length; i++) {
-    const a = ownedByTask[i]!;
-    for (let j = i + 1; j < ownedByTask.length; j++) {
-      const b = ownedByTask[j]!;
-      if (a.taskIdx === b.taskIdx) continue;
-      if (a.path === b.path || a.path.startsWith(`${b.path}/`) || b.path.startsWith(`${a.path}/`)) {
-        return false;
+  if (hasDisjointOwnedPaths) {
+    for (let i = 0; i < ownedByTask.length && hasDisjointOwnedPaths; i++) {
+      const a = ownedByTask[i]!;
+      for (let j = i + 1; j < ownedByTask.length; j++) {
+        const b = ownedByTask[j]!;
+        if (a.taskIdx === b.taskIdx) continue;
+        if (
+          a.path === b.path
+          || a.path.startsWith(`${b.path}/`)
+          || b.path.startsWith(`${a.path}/`)
+        ) {
+          hasDisjointOwnedPaths = false;
+          break;
+        }
       }
     }
   }
 
-  return true;
+  // Full wide-unit (Step A JIT spine + Step B parallel leaves + Step C integration):
+  // require both width/size thresholds AND that Step A + Step C (+2) does not regress
+  // critical-path step count vs running serially (`2 + criticalPathLength <= taskCount`).
+  const qualifiesFullWide =
+    width.maxConcurrentTasks >= minParallelWidth
+    && totalEstimatedLines >= minEstimatedLines
+    && (2 + width.criticalPathLength <= unitTasks.length);
+
+  // Zero-Spine Parallel Leaf Mode: mid-sized units (`>= 3k LOC` below full wide threshold)
+  // with >= 3 independent disjoint roots can run Step B leaves in parallel directly without
+  // paying Step A LLM overhead (and only run Step C LLM if deterministic wiring/build fails).
+  const qualifiesZeroSpine =
+    !qualifiesFullWide
+    && minEstimatedLines >= zeroSpineMinLines
+    && unitTasks.length >= 3
+    && rootCount >= minParallelWidth
+    && width.criticalPathLength < unitTasks.length
+    && totalEstimatedLines >= zeroSpineMinLines
+    && hasDisjointOwnedPaths
+    && intraEdgeCount <= Math.floor(unitTasks.length / 2);
+
+  const mode: UnitExecutionMode =
+    qualifiesFullWide || qualifiesZeroSpine ? 'wide-unit' : 'stateful-unit-branch';
+
+  return {
+    mode,
+    maxParallelWidth: width.maxConcurrentTasks,
+    totalEstimatedLines,
+    taskCount: unitTasks.length,
+    ...(qualifiesZeroSpine ? { zeroSpine: true } : {}),
+  };
 }
 
 /**
@@ -417,7 +332,7 @@ export function computeStage3SchedulePriorities(
     const intraTaskPriorities = toIntraUnitPriorities(intraPlan);
     const byTask = new Map(rawTasks.map((task) => [task.id, task]));
     const orderedTasks = intraPlan.readyOrder.map((id) => byTask.get(id)!);
-    const rawModeDecision = classifyUnitWithShape(orderedTasks, wideUnitThresholds, intraPlan);
+    const rawModeDecision = classifyUnitExecutionMode(orderedTasks, wideUnitThresholds);
     const overrideMode = unitModeOverrides?.get(unit.id);
     const effectiveMode: UnitExecutionMode = overrideMode ?? rawModeDecision.mode;
     const zeroSpine =
@@ -492,21 +407,19 @@ export function computeStage3SchedulePriorities(
       weight: internalByUnit.get(unit.id)!.unitSerializedCost,
     })),
   });
-  // The longest tail in serial steps can follow a different path than the weighted tail.
-  for (let i = unitDag.topologicalOrder.length - 1; i >= 0; i--) {
-    const id = unitDag.topologicalOrder[i]!;
-    const unit = internalByUnit.get(id)!;
-    unit.unitSerialStepsTail = unit.unitSerialSteps + unit.downstreamUnitSerialSteps;
-    for (const dependency of unitDeps.get(id)!) {
-      const parent = internalByUnit.get(dependency)!;
-      parent.downstreamUnitSerialSteps = Math.max(parent.downstreamUnitSerialSteps, unit.unitSerialStepsTail);
-    }
-  }
+  const unitSerialDag = planDag({
+    label: 'Unit DAG serial steps',
+    nodes: plan.units.map((unit) => ({
+      id: unit.id, dependsOn: unitDeps.get(unit.id),
+      weight: internalByUnit.get(unit.id)!.unitSerialSteps,
+    })),
+  });
   const unitsById = new Map<string, Stage3UnitScheduleInfo>();
 
   for (const id of unitDag.topologicalOrder) {
     const u = internalByUnit.get(id)!;
     const metrics = unitDag.nodes.get(id)!;
+    const serialTail = unitSerialDag.nodes.get(id)!.criticalPathTail;
     let downstreamTransitiveTasks = 0;
     let downstreamTransitiveLines = 0;
     for (const descId of metrics.downstreamIds) {
@@ -516,10 +429,12 @@ export function computeStage3SchedulePriorities(
     }
 
     u.downstreamUnitTail = metrics.criticalPathTail - u.unitSerializedCost;
+    u.downstreamUnitSerialSteps = serialTail - u.unitSerialSteps;
     u.downstreamTransitiveTasks = downstreamTransitiveTasks;
     u.downstreamTransitiveLines = downstreamTransitiveLines;
     u.downstreamUnitCount = metrics.downstreamCount;
     u.unitCriticalPathTail = metrics.criticalPathTail;
+    u.unitSerialStepsTail = serialTail;
 
     unitsById.set(id, {
       unitId: id,

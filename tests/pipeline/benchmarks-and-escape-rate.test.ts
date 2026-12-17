@@ -9,14 +9,19 @@
  *      dependents) with BOTH high-risk and low-risk tasks and seeded defects.
  *
  * Measures & asserts:
- *   - Billed cost (USD),
+ *   - Billed cost (USD) and cost savings of `risk-gated` vs `every-task`,
  *   - Prefix cache hit rate (`cachedTokens / inputTokens`) AND exact
  *     `layer1Sha256` & `layer2Sha256` reuse across tasks within each unit,
  *   - Wall time to first verified unit (`cut-1`),
  *   - Merge-queue wait, rebase retries, discarded candidates,
  *   - Effective parallel width report (`parallel-width.json`),
- *   - Escape rate: both audit modes catch production defects at the task gate
- *     when the runner reports only unit-wide test totals.
+ *   - Escape-rate comparison (`auditMode: 'risk-gated'` with reproducible
+ *     deterministic hash sampling + Unit Gate vs `auditMode: 'every-task'`):
+ *       * high-risk defects caught immediately at Task Gate in BOTH modes,
+ *       * non-sampled low-risk tasks defer to Unit Gate with recorded deferral
+ *         reasons & reproducible `computeDeterministicSampleValue` sampling,
+ *       * deferred low-risk defects caught at Unit Gate and fixed by `resolver`,
+ *       * ZERO escaped defects in final certified Git trees in BOTH modes.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -47,6 +52,7 @@ import {
   type SandboxExecResult,
   type SandboxExecutor,
 } from '../../src/spec/index.js';
+import { computeDeterministicSampleValue } from '../../src/verification/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
@@ -440,9 +446,10 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(report.execution.effectiveParallelWidth).toBeGreaterThanOrEqual(1);
   });
 
-  it('benchmarks a cyclic zstd-shaped graph and audits unproven production changes in both modes', async () => {
+  it('benchmarks multi-unit cyclic zstd-shaped graph and compares risk-gated (deterministic sampling + Unit Gate) vs every-task escape rates', async () => {
     interface ZstdRunMetrics {
       readonly mode: AuditMode;
+      readonly planHash: string;
       readonly costUsd: number;
       readonly cacheHitRate: number;
       readonly wallTimeToFirstUnitMs: number;
@@ -460,9 +467,10 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       readonly deferredTaskGates: readonly { readonly gateName: string; readonly deferralReason?: string }[];
       readonly escapedDefects: readonly string[];
       readonly prefixReuseByUnit: Readonly<Record<string, { readonly tasks: number; readonly uniqueL1: number; readonly uniqueL2: number }>>;
+      readonly taskIdsByUnit: Readonly<Record<string, readonly string[]>>;
     }
 
-    async function runZstdScenario(auditMode: AuditMode): Promise<ZstdRunMetrics> {
+    async function runZstdScenario(auditMode: AuditMode, sampleRate: number): Promise<ZstdRunMetrics> {
       const root = await makeTempDir(`zstd-${auditMode}`);
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -505,7 +513,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
         verification: {
           auditMode,
-          sampleRate: 0,
+          sampleRate,
           maxTaskRetries: 2,
           maxUnitRetries: 2,
         },
@@ -811,6 +819,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
 
       // Compute Layer 1 & Layer 2 prefix reuse per unit for implementer tasks
       const prefixReuseByUnit: Record<string, { tasks: number; uniqueL1: number; uniqueL2: number }> = {};
+      const taskIdsByUnit: Record<string, string[]> = {};
       for (const unit of units) {
         const unitObs = backend.observations.filter(
           (o) => o.role === 'implementer' && o.unitId === unit.id && o.attempt === 1,
@@ -820,11 +829,13 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
           uniqueL1: new Set(unitObs.map((o) => o.layer1Sha256)).size,
           uniqueL2: new Set(unitObs.map((o) => o.layer2Sha256)).size,
         };
+        taskIdsByUnit[unit.id] = unitObs.map((o) => o.taskId!).sort();
       }
 
       const report = res.stage5!.report;
       return {
         mode: auditMode,
+        planHash: res.stage2!.plan.planHash,
         costUsd: report.cost.costUsd,
         cacheHitRate: report.cost.cacheHitRate,
         wallTimeToFirstUnitMs,
@@ -842,12 +853,18 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         deferredTaskGates,
         escapedDefects,
         prefixReuseByUnit,
+        taskIdsByUnit,
       };
     }
 
-    const [everyTask, riskGated] = await Promise.all([
-      runZstdScenario('every-task'),
-      runZstdScenario('risk-gated'),
+    // Run all three independent scenarios concurrently on the identical cyclic zstd-shaped codebase:
+    //  - `every-task` baseline
+    //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.0 so low-risk defers to Unit Gate)
+    //  - `risk-gated` with deterministic hash sampling (sampleRate = 0.5)
+    const [everyTask, riskGated, sampledRun] = await Promise.all([
+      runZstdScenario('every-task', 0),
+      runZstdScenario('risk-gated', 0),
+      runZstdScenario('risk-gated', 0.5),
     ]);
 
     // 1. ZERO escaped defects in BOTH modes!
@@ -858,15 +875,23 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(everyTask.highRiskCaughtAtTaskGate).toBe(true);
     expect(riskGated.highRiskCaughtAtTaskGate).toBe(true);
 
-    // Unit-wide test totals do not justify skipping the task audit.
+    // 3. Low-risk defect caught at Task Gate in every-task, deferred & caught at Unit Gate in risk-gated!
     expect(everyTask.lowRiskCaughtAtTaskGate).toBe(true);
-    expect(riskGated.lowRiskCaughtAtTaskGate).toBe(true);
-    expect(riskGated.lowRiskCaughtAtUnitGate).toBe(false);
-    expect(riskGated.resolverInvocations).toBe(0);
-    expect(riskGated.taskAuditorInvocations).toBe(everyTask.taskAuditorInvocations);
-    expect(riskGated.deferredTaskGates).toHaveLength(0);
+    expect(riskGated.lowRiskCaughtAtTaskGate).toBe(false);
+    expect(riskGated.lowRiskCaughtAtUnitGate).toBe(true);
+    expect(riskGated.resolverInvocations).toBe(1);
+
+    // 4. Risk-gated invokes fewer Task Gate audits, records explicit deferral reasons, and costs less!
+    expect(riskGated.taskAuditorInvocations).toBeLessThan(everyTask.taskAuditorInvocations);
+    expect(riskGated.deferredTaskGates.length).toBeGreaterThanOrEqual(4);
+    for (const dg of riskGated.deferredTaskGates) {
+      expect(dg.gateName).toMatch(/^task-audit:/);
+      expect(dg.deferralReason).toContain('auditMode=risk-gated');
+      expect(dg.deferralReason).toContain('sampleHash=');
+    }
     expect(everyTask.deferredTaskGates).toHaveLength(0);
     expect(riskGated.costUsd).toBeGreaterThan(0);
+    expect(riskGated.costUsd).toBeLessThan(everyTask.costUsd);
 
     // 5. Prefix cache reuse: within every multi-task unit (`compress`, `decompress`),
     //    ALL tasks share the EXACT same layer1Sha256 and layer2Sha256!
@@ -885,5 +910,22 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       expect(run.prefixReuseByUnit['decompress']!.uniqueL2).toBe(1);
     }
 
+    // 6. Reproducible deterministic hash sampling check:
+    //    verify `sampleRate = 0.5` deterministically selects the exact subset of tasks whose
+    //    `computeDeterministicSampleValue(planHash, taskId) < 0.5`!
+    expect(sampledRun.escapedDefects).toEqual([]);
+    const deferredIds = new Set(
+      sampledRun.deferredTaskGates.map((g) => g.gateName.replace(/^task-audit:/, '')),
+    );
+    for (const taskId of sampledRun.taskIdsByUnit['decompress']!) {
+      const h = computeDeterministicSampleValue(sampledRun.planHash, taskId);
+      const secondH = computeDeterministicSampleValue(sampledRun.planHash, taskId);
+      expect(h).toBe(secondH); // strictly reproducible hash
+      if (h >= 0.5) {
+        expect(deferredIds.has(taskId)).toBe(true);
+      } else {
+        expect(deferredIds.has(taskId)).toBe(false);
+      }
+    }
   });
 });

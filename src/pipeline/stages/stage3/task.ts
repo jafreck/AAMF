@@ -1183,7 +1183,15 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     }
 
     // Calibrated Pillar 4 task risk evaluation (hard-risk signals only!)
-    // Unit-wide test totals and unqualified runner names do not prove which task's tests passed.
+    const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
+    let independentTestsPassed = (task.id.startsWith('spine:') || task.id.startsWith('integrate:'))
+      && typeof testResult?.evidence?.['testsPassed'] === 'number' ? testResult.evidence['testsPassed'] as number : 0;
+    if (testResult?.passed && launched.output.testFiles.length > 0) {
+      const names = testResult.evidence?.['testNames'];
+      if (Array.isArray(names) && names.some((name) => typeof name === 'string' && launched.output.testFiles.some((path) => name.includes(basename(path, extname(path)))))) {
+        independentTestsPassed = 1;
+      }
+    }
     const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
     const risk = evaluateTaskRisk({
       planHash: plan.planHash,
@@ -1193,6 +1201,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       sampleRate: ctx.spec.verification.sampleRate,
       authoredDelta,
       unifiedDiff,
+      independentTestsPassed,
       languagePack: ctx.languagePack,
       publicBoundaryPaths,
       preferLiveDiffForConcurrency: true,

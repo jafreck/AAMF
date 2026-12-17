@@ -114,11 +114,6 @@ interface MockReq {
   readonly prompt: string;
 }
 
-const passingTaskAudit = {
-  status: 'completed', summary: 'task audit passed', outputFiles: [],
-  passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] }, findings: [],
-};
-
 function createMockSandbox(
   onAgent: (req: MockReq) => Promise<Record<string, unknown>>,
   onExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
@@ -1016,7 +1011,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// attempted lint fix\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
             return { status: 'completed', summary: 'attempted lint fix', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
           }
-          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {
@@ -1115,7 +1109,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           };
         }
         if (req.role === 'auditor') {
-          if (req.taskId) return passingTaskAudit;
           const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
           const shardNum = match ? Number(match[1]) : 1;
 
@@ -1304,9 +1297,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             }
 
             if (role === 'auditor') {
-              if (taskId) {
-                return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(passingTaskAudit)}\n\`\`\``, stderr: '', durationMs: 5, timedOut: false };
-              }
               const match = prompt.match(/\((\d+)\/(\d+)\)/);
               const shardNum = match ? Number(match[1]) : 1;
 
@@ -2744,7 +2734,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               ...(stem === 'a' ? { wiringDelta: { manifestDeps: { 'poisoned-dep': '0.1' } } } : {}),
             };
           }
-          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {
@@ -3927,7 +3916,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 modifiedFiles: ['crates/wide/src/spine.rs'],
               };
             }
-            if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
             return { status: 'completed', summary: 'ok', outputFiles: [] };
           },
           async (req) => {
@@ -4214,7 +4202,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             };
           }
           if (req.role === 'auditor') {
-            if (req.taskId) return passingTaskAudit;
             auditCalls += 1;
             if (auditCalls === 1) {
               const findings = Array.from({ length: 10 }, (_, i) => ({
@@ -4889,7 +4876,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               modifiedFiles: ['crates/core/src/core.rs'],
             };
           }
-          if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
         async (req) => {
@@ -5043,7 +5029,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
           };
         }
         if (req.role === 'auditor') {
-          if (req.taskId) return passingTaskAudit;
           const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
           const shardNum = match ? Number(match[1]) : 1;
           const list = shardsByAttempt.get(req.attempt) ?? [];
@@ -5202,7 +5187,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         };
       }
       if (req.role === 'auditor') {
-        if (req.taskId) return passingTaskAudit;
         const match = req.prompt.match(/\((\d+)\/(\d+)\)/);
         const shardNum = match ? Number(match[1]) : 1;
         const list = shardsByAttempt.get(req.attempt) ?? [];
@@ -5400,7 +5384,6 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         };
       }
       if (req.role === 'auditor') {
-        if (req.taskId) return passingTaskAudit;
         const shardNum = req.prompt.includes('(1/3)') ? 1 : req.prompt.includes('(2/3)') ? 2 : 3;
         const list = sweepCallsByShard.get(shardNum) ?? [];
         list.push(req.attempt);
@@ -6482,8 +6465,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
           }
           if (req.role === 'auditor') {
-            if (!req.taskId && req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')
-              && !req.prompt.includes('Cross-Task Integration & Seam Audit')) {
+            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')) {
               appAuditSweeps += 1;
               if (appAuditSweeps === 1) {
                 return {
@@ -6619,8 +6601,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
           }
           if (req.role === 'auditor') {
-            if (!req.taskId && req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')
-              && !req.prompt.includes('Cross-Task Integration & Seam Audit')) {
+            if (req.unitId === 'app' && req.prompt.includes('Unit Gate Scope')) {
               appAuditSweeps += 1;
               if (appAuditSweeps === 1) {
                 return {
