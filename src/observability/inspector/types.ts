@@ -62,8 +62,9 @@ export interface NodeGateDetail {
   readonly id?: string;
   readonly spanId?: string;
   readonly verificationId?: string;
-  readonly sourceGateId?: string;
+  readonly roundSpanId?: string;
   readonly decisionKind?: 'deferral' | 'assurance';
+  readonly sourceGateId?: string;
   readonly deferred?: boolean;
   readonly deferralReason?: string;
   readonly gateName: string;
@@ -76,6 +77,7 @@ export interface NodeGateDetail {
   readonly sessionId?: string;
   readonly treeOid?: string;
   readonly findings: readonly GateFinding[];
+  readonly findingCount?: number;
 }
 
 export interface MigrationLogItem {
@@ -131,6 +133,8 @@ export type InspectionEntityKind =
   | 'unit'
   | 'task'
   | 'invocation'
+  | 'gate'
+  | 'round'
   | 'safe-point';
 
 export interface EntityInspectionOptions {
@@ -139,7 +143,7 @@ export interface EntityInspectionOptions {
   readonly hostname?: string;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly includeEvidence?: boolean;
-  readonly offset?: number;
+  readonly cursor?: string;
   readonly limit?: number;
 }
 
@@ -163,7 +167,7 @@ export interface EntityInspectionPayload {
   readonly id: string;
   readonly runId?: string;
   readonly revision?: number;
-  readonly nextOffset?: number;
+  readonly nextCursor?: string;
   readonly title: string;
   readonly subtitle?: string;
   readonly status?: string;

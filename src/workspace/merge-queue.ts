@@ -385,15 +385,6 @@ export class MergeQueue {
             ...(unitMeta !== undefined ? { unitMeta } : {}),
             unitVersionRefs,
             subject: candidate.subject ?? `aamf: ${kind} ${candidate.unitId}@v${versionByUnit.get(candidate.unitId)!}`,
-            onProject: candidate.onProject
-              ? ({ commitOid, treeOid, receipt }) =>
-                  candidate.onProject?.({
-                    commitOid,
-                    treeOid,
-                    receipt,
-                    dependencyVersions: verifiedDeps,
-                  })
-              : undefined,
           });
 
           await this.gitRepo.updateUnitRef(

@@ -540,7 +540,7 @@ async function verifyInLease(
     ctx, ctx.getGeneration(),
     { stage, kind: 'stage', id: scopeLabel, treeOid, profileId, cold: options?.freshCheckout === true && !warmCache },
     () => runConvergenceGates(ctx, treeOid, steps, {
-      failFast: false, changedManifestPaths: options?.changedManifestPaths, assertTreeUnchanged,
+      failFast: false, changedManifestPaths: options?.changedManifestPaths, assertTreeUnchanged, includeExecutionResults: true,
     }),
     outcome => outcome.results.map(result => ({
       ...result,

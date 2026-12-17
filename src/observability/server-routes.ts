@@ -7,11 +7,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { readDiagnosticTail } from '../logging/diagnostic-file.js';
-import { UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
+import { InvalidReadCursorError, StaleReadCursorError } from '../workspace/ledger/read-cursor.js';
+import type { ReadPage } from '../workspace/ledger/read-types.js';
+import { UnsupportedLedgerSchemaError } from '../workspace/ledger/schema.js';
 import { computeUnitScopedTaskGraphLayout } from './graph-layout.js';
 import {
   UnreadableLedgerError,
-  readRunLedger,
+  readDashboardLedger,
 } from './ledger-availability.js';
 import {
   loadEntityInspection,
@@ -21,12 +23,12 @@ import {
 import { readInvocationTranscript } from './inspector/transcript.js';
 import type { ProgressSnapshot } from './progress-types.js';
 import type { RunInvalidation } from './progress-types.js';
-import type { LedgerPage } from '../workspace/ledger/types.js';
+import { loadConvergencePayload } from './projector/recorded-stages.js';
+import { loadTimelineUnitSpans } from './projector/history-projection.js';
 import {
   loadHistoryPayload,
   loadTimelinePayload,
 } from './run-state-projector.js';
-import { loadConvergencePayload, loadTimelineUnitSpans } from './projector/history-projection.js';
 import { buildTelemetryFromSnapshot, writeSseFrame } from './server-sse.js';
 import { renderVisualizerPayloadHtml, type VisualizerPayload } from './visualizer-html.js';
 
@@ -36,6 +38,8 @@ const VALID_INSPECT_KINDS: ReadonlySet<string> = new Set<InspectionEntityKind>([
   'unit',
   'task',
   'invocation',
+  'gate',
+  'round',
   'safe-point',
 ]);
 
@@ -53,19 +57,31 @@ export function sendJson(res: ServerResponse, statusCode: number, body: unknown)
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-AAMF-View-Version': '1',
+    'X-AAMF-View-Version': '2',
   });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-function pageFromQuery(query?: URLSearchParams): LedgerPage | undefined {
-  const offset = Number(query?.get('offset') ?? '0');
-  const limit = Number(query?.get('limit') ?? '50');
-  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) return undefined;
-  return { offset, limit };
+function pageFromQuery(query?: URLSearchParams): ReadPage | undefined {
+  const rawLimit = query?.get('limit');
+  const cursor = query?.get('cursor') ?? undefined;
+  if (query?.has('offset') || (query?.getAll('limit').length ?? 0) > 1 || (query?.getAll('cursor').length ?? 0) > 1
+    || (rawLimit != null && !/^[1-9]\d*$/.test(rawLimit))
+    || (cursor !== undefined && (!/^[\w-]+$/.test(cursor) || cursor.length > 16_384))) return undefined;
+  const limit = Number(rawLimit ?? '50');
+  if (limit > 200) return undefined;
+  return { cursor, limit };
 }
 
 function sendLedgerError(res: ServerResponse, error: unknown): boolean {
+  if (error instanceof InvalidReadCursorError) {
+    sendJson(res, 400, { error: error.message, code: 'invalid_cursor' });
+    return true;
+  }
+  if (error instanceof StaleReadCursorError) {
+    sendJson(res, 409, { error: error.message, code: 'stale_cursor', ...error.current });
+    return true;
+  }
   if (!(error instanceof UnreadableLedgerError || error instanceof UnsupportedLedgerSchemaError)) {
     return false;
   }
@@ -215,11 +231,8 @@ export function handleVisualizerRequest(
   const convergence = /^\/api\/convergence\/([45])$/.exec(path);
   if (convergence) {
     const page = pageFromQuery(query);
-    if (!page || !ctx.stateDir) {
-      sendJson(res, page ? 404 : 400, { error: page ? 'No run is configured' : 'Invalid page' });
-      return;
-    }
-    serveRecordedView(ctx, res, dir => loadConvergencePayload(dir, convergence[1] === '4' ? 4 : 5, page));
+    if (!page) sendJson(res, 400, { error: 'Invalid page' });
+    else serveRecordedView(ctx, res, dir => loadConvergencePayload(dir, convergence[1] === '4' ? 4 : 5, page));
     return;
   }
 
@@ -237,7 +250,7 @@ export function handleVisualizerRequest(
       sendJson(res, 400, { error: 'Invalid invocation ID encoding' });
       return;
     }
-    const { availability, data } = readRunLedger(join(root, 'run.db'), ledger => ledger.getInvocation(id));
+    const { availability, data } = readDashboardLedger(join(root, 'run.db'), ledger => ledger.invocation(id));
     if (availability.state === 'unreadable' || availability.state === 'unsupported') {
       sendLedgerError(res, availability.error);
     } else if (!data) {
@@ -279,7 +292,8 @@ export function handleVisualizerRequest(
     const includePriorParam = query?.get('includePriorGenerations');
     const includePriorGenerations = includePriorParam === 'false' ? false : true;
     const page = pageFromQuery(query);
-    if (!page) {
+    if (!page || (rawKind === 'stage' && !/^(?:stage)?[0-5]$/.test(entityId))
+      || (includePriorParam != null && includePriorParam !== 'true' && includePriorParam !== 'false')) {
       sendJson(res, 400, { error: 'Invalid page' });
       return;
     }

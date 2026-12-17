@@ -463,6 +463,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
       );
       const evolvedTree = await gitRepo.writeTreeFromDir(evoDir);
       const planHash = ledger.getRunMeta()!.planHash;
+      const prevCore = ledger.getUnit('core')!.cert!;
       const promoted = await gitRepo.promote(ledger, {
         generation: 0,
         planHash,
@@ -471,15 +472,9 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         expectedParentCommit: tip,
         resultTreeOid: evolvedTree,
         subject: 'aamf: api-evolution core@v2 (fast)',
-        onProject: ({ commitOid, treeOid, receipt }) => {
-          const prevCore = ledger.getUnit('core')!.cert!;
-          ledger.recordUnitCertificate(0, {
-            ...prevCore,
-            commitOid,
-            treeOid,
-            unitVersion: 2,
-            certifiedAt: receipt.timestamp,
-          });
+        unitMeta: {
+          status: prevCore.status, unitVersion: 2, dependencyVersions: prevCore.dependencyVersions,
+          evidenceClass: prevCore.evidenceClass, prerequisiteContracts: prevCore.prerequisiteContracts,
         },
       });
       await gitRepo.updateUnitRef('core', promoted.commitOid, 2);

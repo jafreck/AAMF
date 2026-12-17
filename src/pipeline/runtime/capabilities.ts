@@ -198,6 +198,7 @@ export interface ApiEvolutionContext
     MergeQueueContext,
     RunPlanContext,
     SessionContext,
+    SpanLifecycleContext,
     LoggerContext,
     PolicyContext {}
 
@@ -248,6 +249,7 @@ export interface UnitAuditSweepContext
     LedgerContext,
     ObligationContext,
     GenerationContext,
+    SessionContext,
     LoggerContext,
     SpanLifecycleContext {}
 

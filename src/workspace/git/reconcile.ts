@@ -483,13 +483,7 @@ export async function finishRecoveryOp(
         resultTreeOid: recovery.treeOid,
         prerequisiteReceipts: [recovery.commitOid!],
         subject: `aamf: preserve reusable task ${task.taskId}`,
-        onProject: ({ commitOid }) =>
-          ledger.upsertTask(recovery.generation!, {
-            ...task,
-            status: 'integrated',
-            integratedCommit: commitOid,
-            authoredTree: recovery.treeOid,
-          }),
+        taskBinding: { ownedPaths: [...task.ownedPaths], dependsOn: [...task.dependsOn] },
       });
       current = promoted.commitOid;
     }

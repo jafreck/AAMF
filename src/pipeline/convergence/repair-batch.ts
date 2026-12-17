@@ -312,7 +312,7 @@ async function executeRemediationBatchImpl(
       ...(diffs ? { diffs } : {}),
       ...(repairPackageFiles ? { repairPackageFiles } : {}),
       verification: verify,
-      ...(kind === 'audit' ? { recordGates: true, stage, scopeLabel } : {}),
+      ...(kind === 'audit' ? { recordGates: true } : {}),
     });
     activeCommit = promoted.commitOid;
     activeTree = promoted.treeOid;

@@ -69,23 +69,23 @@ export function wireVisualizerEvents(state: VisualizerState): void {
     const target = ev.target;
     if (!(target instanceof Element)) return;
     const moreRounds = target.closest<HTMLElement>('#stage-convergence-more');
-    if (moreRounds) {
-      void loadOlderRounds(state, moreRounds.dataset.stage === '5' ? 5 : 4, Number(moreRounds.dataset.offset));
+    if (moreRounds?.dataset.cursor) {
+      void loadOlderRounds(state, moreRounds.dataset.stage === '5' ? 5 : 4, moreRounds.dataset.cursor);
       return;
     }
-    const historyOffset = target.closest<HTMLElement>('[data-history-offset]')?.dataset.historyOffset;
-    if (historyOffset !== undefined) {
-      void loadAndRenderHistory(state, fetch, Number(historyOffset));
+    const historyCursor = target.closest<HTMLElement>('[data-history-cursor]')?.dataset.historyCursor;
+    if (historyCursor) {
+      void loadAndRenderHistory(state, fetch, historyCursor);
       return;
     }
-    const timelineOffset = target.closest<HTMLElement>('[data-timeline-offset]')?.dataset.timelineOffset;
-    if (timelineOffset !== undefined) {
-      void loadAndRenderTimeline(state, fetch, Number(timelineOffset));
+    const timelineCursor = target.closest<HTMLElement>('[data-timeline-cursor]')?.dataset.timelineCursor;
+    if (timelineCursor) {
+      void loadAndRenderTimeline(state, fetch, timelineCursor);
       return;
     }
-    const inspectionOffset = target.closest<HTMLElement>('[data-inspection-offset]')?.dataset.inspectionOffset;
-    if (inspectionOffset !== undefined && state.selectedEntity) {
-      void inspectEntity(state, state.selectedEntity.kind, state.selectedEntity.id, { silent: true, offset: Number(inspectionOffset) });
+    const inspectionCursor = target.closest<HTMLElement>('[data-inspection-cursor]')?.dataset.inspectionCursor;
+    if (inspectionCursor && state.selectedEntity) {
+      void inspectEntity(state, state.selectedEntity.kind, state.selectedEntity.id, { silent: true, cursor: inspectionCursor });
       return;
     }
 
@@ -271,7 +271,7 @@ export function wireVisualizerEvents(state: VisualizerState): void {
         state,
         inspEl.dataset.inspectKind as InspectionEntityKind,
         inspEl.dataset.inspectId,
-        { tab: 'overview' },
+        { tab: inspEl.dataset.inspectKind === 'round' || inspEl.dataset.inspectTab === 'trace' ? 'trace' : 'overview' },
       );
       return;
     }

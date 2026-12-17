@@ -1,8 +1,10 @@
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from '../layout/types.js';
 import type { ActivitySpanRow, TaskRow } from '../../workspace/ledger/types.js';
+import type { readBootstrap } from '../../workspace/ledger/read-queries.js';
 import type { TaskProgressEntry, TaskProgressStatus } from '../progress-types.js';
-import type { RunLedger } from '../../workspace/run-ledger.js';
 import { roundNum } from './ledger-health.js';
+
+type BootstrapFacts = NonNullable<ReturnType<typeof readBootstrap>['facts']>;
 
 export function taskStatus(row: TaskRow, execution?: ActivitySpanRow): TaskProgressStatus {
   if (row.status === 'integrated' || row.status === 'failed') return row.status;
@@ -16,21 +18,17 @@ function lifecycleStatus(span: ActivitySpanRow): TaskProgressStatus {
     ? 'interrupted' : span.status;
 }
 
-export function projectLifecycleTaskStatuses(spans: readonly ActivitySpanRow[]): Readonly<Record<string, TaskProgressStatus>> {
+export function projectLifecycleTaskStatuses(dataset: BootstrapFacts): Readonly<Record<string, TaskProgressStatus>> {
   const rows: Record<string, TaskProgressStatus> = Object.create(null);
-  for (const span of spans) {
-    if (span.unitId && (span.kind === 'spine' || span.kind === 'integrate')) {
+  for (const span of dataset.spans) {
+    if (span.generation === dataset.meta.generation && span.unitId && (span.kind === 'spine' || span.kind === 'integrate')) {
       rows[`${span.kind}:${span.unitId}`] = lifecycleStatus(span);
     }
   }
   return rows;
 }
 
-export function buildNodeTelemetry(
-  activity: ReturnType<RunLedger['getGraphActivity']>,
-  obligations: ReturnType<RunLedger['getOpenObligationCounts']>,
-  tasks: readonly TaskProgressEntry[],
-): {
+export function buildNodeTelemetry(dataset: BootstrapFacts, tasks: readonly TaskProgressEntry[]): {
   readonly unitTelemetry: Record<string, UnitNodeTelemetry>;
   readonly taskTelemetry: Record<string, TaskNodeTelemetry>;
 } {
@@ -54,18 +52,23 @@ export function buildNodeTelemetry(
     taskTelemetry[task.taskId] = { ownedPaths: task.ownedPaths, wipCompleted: task.wipCompleted };
     if (task.status === 'integrated') addUnit(task.unitId, task.wipCompleted ? { wipCompletedTasks: 1 } : { publishedTasks: 1 });
   }
-  for (const { id, ...compute } of activity.unitCompute) addUnit(id, compute);
-  for (const { id, ...compute } of activity.taskCompute) {
-    taskTelemetry[id] = { ...taskTelemetry[id], ...compute, costUsd: roundNum(compute.costUsd) };
+  for (const { key, ...metrics } of dataset.nodeInvocations.units) addUnit(key, metrics);
+  for (const { key, ...metrics } of dataset.nodeInvocations.tasks) {
+    taskTelemetry[key] = { ...taskTelemetry[key], ...metrics };
   }
-  for (const { id, count } of activity.attempts) taskTelemetry[id] = { ...taskTelemetry[id], attempts: count };
-  for (const { id, kind, ms } of activity.spans) {
-    if (kind === 'unit') addUnit(id, { activeWallMs: ms });
-    else taskTelemetry[id] = { ...taskTelemetry[id], durationMs: ms };
+  for (const [taskId, attempts] of dataset.attemptCounts) {
+    const before = taskTelemetry[taskId] ?? {};
+    taskTelemetry[taskId] = { ...before, attempts };
   }
-  for (const { id, ms } of activity.gates) addUnit(id, { gateMs: ms });
-  for (const row of obligations) {
-    if (row.unitId !== undefined) addUnit(row.unitId, { openObligationsCount: row.count, openDebtCount: row.kind === 'audit-debt' ? row.count : 0 });
+  for (const { key, kind, durationMs } of dataset.nodeDurations) {
+    if (kind === 'unit') addUnit(key, { activeWallMs: durationMs });
+    else taskTelemetry[key] = { ...taskTelemetry[key], durationMs };
+  }
+  for (const { unitId, durationMs } of dataset.nodeGateActivity) addUnit(unitId, { gateMs: durationMs });
+  for (const row of dataset.openObligationCounts) {
+    if (row.unitId !== undefined) {
+      addUnit(row.unitId, { openObligationsCount: row.count, openDebtCount: row.kind === 'audit-debt' ? row.count : 0 });
+    }
   }
   return { unitTelemetry, taskTelemetry };
 }

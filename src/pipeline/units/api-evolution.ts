@@ -16,12 +16,13 @@
 import { launchStageAgent } from '../runtime/context.js';
 import type { ApiEvolutionContext } from '../runtime/capabilities.js';
 import { runApiEvolutionUnitChecks } from './verification.js';
+import type { UnitCommandInput } from '../../verification/workspace/gates.js';
 import { createHash, randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
 import { asTreeOid } from '../../spec/ids.js';
 import type {
-  CompilationUnitSpec, FrozenPlan, GateResult, UnitCertificate,
+  CompilationUnitSpec, FrozenPlan, GateResult,
 } from '../../spec/contracts.js';
 import { CandidateWorkspace, authoredCandidate, certifyCandidate } from '../../workspace/index.js';
 import {
@@ -218,16 +219,13 @@ export class ApiEvolutionCoordinator {
             });
 
             // Step (a): Verify unitBuild(U) + unitTest(U) + unitLint(U)
-            const unitCheck = await runApiEvolutionUnitChecks(this.ctx, {
-              ctx: this.ctx,
+            const unitCheck = await this.verifyUnit({
               unit: targetUnit,
               worktreePath: lease.path,
               treeOid: candidateTreeOid,
               readUnitFile: (path) => candidate.readUnitFile(targetUnit.targetPath, path),
               env: lease.env,
               cacheDir: lease.cacheDir,
-              namePrefix: 'api-evo',
-              tier: 2,
               includeLint: true,
             });
             maintainerResults = unitCheck.results;
@@ -295,16 +293,13 @@ export class ApiEvolutionCoordinator {
 
           for (const depUnit of activeDependents) {
             const candidate = new CandidateWorkspace(this.ctx.gitRepo, lease.path, this.ctx.excludeMatcher, candidateTreeOid);
-            const depCheck = await runApiEvolutionUnitChecks(this.ctx, {
-              ctx: this.ctx,
+            const depCheck = await this.verifyUnit({
               unit: depUnit,
               worktreePath: lease.path,
               treeOid: candidateTreeOid,
               readUnitFile: (path) => candidate.readUnitFile(depUnit.targetPath, path),
               env: lease.env,
               cacheDir: lease.cacheDir,
-              namePrefix: 'api-evo',
-              tier: 2,
               includeLint: false,
             });
             if (!depCheck.passed) {
@@ -335,16 +330,13 @@ export class ApiEvolutionCoordinator {
               const failures: string[] = [];
               const results: GateResult[] = [];
               for (const checkUnit of units) {
-                const checkRes = await runApiEvolutionUnitChecks(this.ctx, {
-                  ctx: this.ctx,
+                const checkRes = await this.verifyUnit({
                   unit: checkUnit,
                   worktreePath: lease.path,
                   treeOid,
                   readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
                   env: lease.env,
                   cacheDir: lease.cacheDir,
-                  namePrefix: 'api-evo',
-                  tier: 2,
                   includeLint: checkUnit.id === targetUnit.id,
                 });
                 results.push(...checkRes.results);
@@ -490,16 +482,13 @@ export class ApiEvolutionCoordinator {
               const results: GateResult[] = [];
               for (const checkUnit of [targetUnit, ...activeDependents]) {
                 const candidate = new CandidateWorkspace(this.ctx.gitRepo, rebaseCtx.worktreePath, this.ctx.excludeMatcher, rebaseCtx.treeOid);
-                const checkRes = await runApiEvolutionUnitChecks(this.ctx, {
-                  ctx: this.ctx,
+                const checkRes = await this.verifyUnit({
                   unit: checkUnit,
                   worktreePath: rebaseCtx.worktreePath,
                   treeOid: rebaseCtx.treeOid,
                   readUnitFile: (path) => candidate.readUnitFile(checkUnit.targetPath, path),
                   env: rebaseCtx.env,
                   cacheDir: rebaseCtx.cacheDir,
-                  namePrefix: 'api-evo',
-                  tier: 2,
                   includeLint: checkUnit.id === targetUnit.id,
                 });
                 results.push(...checkRes.results);
@@ -535,6 +524,9 @@ export class ApiEvolutionCoordinator {
                 ? { openAuditDebt: [...existingRow.cert.openAuditDebt] }
                 : {}),
               prerequisiteContracts: existingRow?.cert?.prerequisiteContracts ?? {},
+              targetPath: existingRow?.targetPath ?? targetUnit.targetPath,
+              packageName: existingRow?.packageName ?? targetUnit.packageName,
+              certificationGateCount: maintainerResults.length,
               ...(requestId ? { apiRequestId: requestId } : {}),
               upgradedDependents: activeDependents.map((d) => ({
                 unitId: d.id,
@@ -544,66 +536,6 @@ export class ApiEvolutionCoordinator {
                   : {}),
               })),
             }),
-            onProject: ({ commitOid, treeOid, receipt, dependencyVersions }) => {
-              const publishedVersion = receipt.unitMeta?.unitVersion ?? nextVersion;
-              const publishedDependentVersions = new Map(
-                (receipt.unitMeta?.upgradedDependents ?? []).flatMap((dependent) =>
-                  dependent.unitVersion === undefined ? [] : [[dependent.unitId, dependent.unitVersion] as const]),
-              );
-              // Atomically upgrade targetUnit's certificate and all active dependents' dependencyVectors
-              const upgradedTarget = this.ctx.ledger.upgradeUnitCertificate(
-                generation,
-                targetUnit.id,
-                (existing): UnitCertificate => ({
-                  ...existing,
-                  unitVersion: publishedVersion,
-                  commitOid,
-                  treeOid,
-                  dependencyVersions: { ...dependencyVersions },
-                  checks: [...existing.checks, ...maintainerResults],
-                  certifiedAt: new Date().toISOString(),
-                }),
-              );
-              if (!upgradedTarget) {
-                this.ctx.ledger.upsertUnit(generation, {
-                  unitId: targetUnit.id,
-                  packageName: existingRow?.packageName ?? targetUnit.packageName,
-                  targetPath: targetUnit.targetPath,
-                  status: existingRow?.status ?? 'certified',
-                  unitVersion: publishedVersion,
-                  unitCommit: commitOid,
-                  certCommit: existingRow?.certCommit,
-                  certTree: existingRow?.certTree,
-                  cert: existingRow?.cert,
-                });
-              }
-
-              for (const depUnit of activeDependents) {
-                this.ctx.ledger.upgradeUnitCertificate(
-                  generation,
-                  depUnit.id,
-                  (existing): UnitCertificate => ({
-                    ...existing,
-                    ...(brokenIdSet.has(depUnit.id)
-                      ? {
-                          unitVersion: publishedDependentVersions.get(depUnit.id) ?? versionByBrokenId.get(depUnit.id) ?? existing.unitVersion + 1,
-                          commitOid,
-                          treeOid,
-                        }
-                      : {}),
-                    dependencyVersions: {
-                      ...existing.dependencyVersions,
-                      [targetUnit.id]: commitOid,
-                    },
-                    prerequisiteContracts: {
-                      ...existing.prerequisiteContracts,
-                      [targetUnit.id]: treeOid,
-                    },
-                    certifiedAt: new Date().toISOString(),
-                  }),
-                );
-              }
-            },
           });
 
           if (publish.status !== 'merged') {
@@ -651,5 +583,10 @@ export class ApiEvolutionCoordinator {
         error: `API evolution for "${targetUnit.id}" exhausted concurrent active-dependent retries`,
       };
     });
+  }
+
+  private verifyUnit(input: Omit<UnitCommandInput, 'ctx' | 'namePrefix' | 'tier'>) {
+    const ctx = this.ctx;
+    return runApiEvolutionUnitChecks(ctx, { ...input, ctx, namePrefix: 'api-evo', tier: 2 });
   }
 }

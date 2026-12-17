@@ -570,6 +570,16 @@ export const ReceiptUnitMetadataSchema = z.object({
   prerequisiteContracts: z.record(z.string().min(1), z.string().min(1)).default({}),
   upgradedDependents: z.array(ReceiptUpgradedDependentSchema).optional(),
   apiRequestId: z.string().min(1).optional(),
+  targetPath: z.string().min(1).optional(),
+  packageName: z.string().min(1).optional(),
+  taskAuthoredTreeOid: z.string().min(1).optional(),
+  certificatePlanHash: z.string().min(1).optional(),
+  certificationGateCount: z.number().int().nonnegative().optional(),
+  obligationEffects: z.array(z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('source-file'), id: z.string().min(1) }).strict(),
+    z.object({ kind: z.literal('audit-debt'), id: z.string().min(1) }).strict(),
+    z.object({ kind: z.literal('skeleton-placeholder'), id: z.string().min(1), originTask: z.string().min(1).optional() }).strict(),
+  ])).optional(),
 }).strict();
 
 export type ReceiptUnitMetadata = z.infer<typeof ReceiptUnitMetadataSchema>;
@@ -584,7 +594,9 @@ export const PromotionReceiptSchema = z.object({
   taskId: z.string().min(1).optional(),
   unitId: z.string().min(1).optional(),
   expectedParentCommit: z.string().min(1),
+  candidateTreeOid: z.string().min(1).optional(),
   resultTreeOid: z.string().min(1),
+  taskBinding: z.object({ ownedPaths: z.array(z.string()), dependsOn: z.array(z.string()) }).strict().optional(),
   prerequisiteReceipts: z.array(z.string().min(1)),
   authoredDelta: AuthoredDeltaSchema,
   wiringPaths: z.array(z.string().min(1)),

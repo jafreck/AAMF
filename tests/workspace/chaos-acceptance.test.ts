@@ -327,17 +327,6 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
         evidenceClass: 'unit-tests-only',
         prerequisiteContracts: {},
       }),
-      onProject: ({ commitOid, treeOid }) => {
-        stack.ledger.upsertTask(0, {
-          taskId: 'B1',
-          unitId: 'unit-b',
-          ownedPaths: ['src/unit_b/mod.ts'],
-          dependsOn: [],
-          status: 'integrated',
-          integratedCommit: commitOid,
-        });
-        stack.ledger.recordUnitCertificate(0, makeUnitCert('unit-b', 0, planHash, commitOid, treeOid));
-      },
     });
     expect(b1Res.status).toBe('merged');
     if (b1Res.status !== 'merged') throw new Error('Expected Unit B merged');
@@ -514,9 +503,10 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       pinnedDependencyVersions: {},
       getCurrentUpstreamTips: async () => ({}),
       initialGateResults: [okGate(aGen1Tree, 'verify-a')],
-      onProject: ({ commitOid, treeOid }) => {
-        stack.ledger.recordUnitCertificate(1, makeUnitCert('unit-a', 1, planHash, commitOid, treeOid, aGen1Version));
-      },
+      buildUnitMeta: () => ({
+        status: 'certified', unitVersion: aGen1Version, dependencyVersions: {},
+        evidenceClass: 'unit-tests-only', prerequisiteContracts: {},
+      }),
     });
     expect(aGen1Res.status).toBe('merged');
 

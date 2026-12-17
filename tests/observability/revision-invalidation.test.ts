@@ -9,8 +9,12 @@ import type { RunInvalidation } from '../../src/observability/progress-types.js'
 import { readInvocationTranscript } from '../../src/observability/inspector/transcript.js';
 import { projectRunState } from '../../src/observability/run-state-projector.js';
 import { exportRecordedVisualization } from '../../src/observability/visualizer-export.js';
+import * as historyProjection from '../../src/observability/projector/history-projection.js';
 import type { VisualizerPayload } from '../../src/observability/visualizer-html.js';
 import { writeSseFrame } from '../../src/observability/server-sse.js';
+import type { HistoryPayload, TimelinePayload } from '../../src/observability/projector/types.js';
+import type { EntityInspectionPayload } from '../../src/observability/inspector/types.js';
+import type { Stage4RoundView } from '../../src/observability/progress-types.js';
 
 it('drops a backpressured SSE client rather than queueing later revision notifications', () => {
   const slowClient = { write: vi.fn(() => false), destroy: vi.fn() };
@@ -23,6 +27,39 @@ it('drops a backpressured SSE client rather than queueing later revision notific
 it('rejects an oversized offline export rather than dropping structured data', async () => {
   const large = { ...createWaitingSnapshot(), stageLabel: 'x'.repeat(50 * 1024 * 1024 + 1) };
   await expect(exportRecordedVisualization(large)).rejects.toThrow(/exceeds 50 MiB.*live visualizer/);
+});
+
+it('exports every timeline page and refuses to append a page after a concurrent commit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-export-pages-'));
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  try {
+    ledger.initRun({ runId: 'export-pages', planHash: 'plan', activeCommit: 'commit' });
+    const units = Array.from({ length: 28 }, (_, i) => `unit-${String(i).padStart(2, '0')}`);
+    for (const id of units) ledger.upsertUnit(0, { unitId: id, targetPath: id, status: 'pending' });
+    const snapshot = (await projectRunState(dir))!;
+    const html = await exportRecordedVisualization(snapshot, dir);
+    const raw = /<script id="aamf-config" type="application\/json">([^<]+)<\/script>/.exec(html)?.[1];
+    expect(raw).toBeDefined();
+    const config = JSON.parse(raw!) as { offlineViews: { timeline: TimelinePayload } };
+    expect(config.offlineViews.timeline.units.map(unit => unit.unitId)).toEqual(units);
+    expect(config.offlineViews.timeline.nextCursor).toBeUndefined();
+
+    const original = historyProjection.loadTimelinePayload;
+    const loader = vi.spyOn(historyProjection, 'loadTimelinePayload').mockImplementation(async (...args) => {
+      const page = await original(...args);
+      if (args[2]?.cursor === undefined) ledger.upsertUnit(0, { unitId: 'new-unit', targetPath: 'new-unit', status: 'pending' });
+      return page;
+    });
+    try {
+      await expect(exportRecordedVisualization(snapshot, dir)).rejects.toThrow(/Run changed while exporting/);
+      expect(loader.mock.calls[1]?.[2]?.cursor).toEqual(expect.any(String));
+    } finally {
+      loader.mockRestore();
+    }
+  } finally {
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 it('keeps bounded transcript tails independent of invocation facts and excludes them from exports', async () => {
@@ -147,6 +184,9 @@ it('advertises only committed revisions and reconnect replaces removed graph dat
     await rm(dbPath);
     expect((await summary()).snapshot).toMatchObject({ runId: 'waiting', units: [] });
     expect(await (await fetch(new URL('/api/timeline', url))).json()).toMatchObject({ runId: 'waiting', units: [] });
+    expect(await (await fetch(new URL('/api/history', url))).json()).toMatchObject({
+      runId: 'waiting', invocations: [], obligations: { counts: { total: 0 } },
+    });
     ledger = new RunLedger(dbPath);
     ledger.initRun({ runId: 'replacement', planHash: 'another-plan', activeCommit: 'another-commit' });
     second = await subscribe(url);
@@ -257,17 +297,24 @@ it('serves revision-scoped pages and exact evidence, and reports a malformed led
     const html = await (await get('/')).text();
     expect(html).toContain('"liveEndpoint":"/api/events"');
     expect((await fetch(new URL('/api/snapshot', url), { method: 'POST' })).status).toBe(405);
-    expect(await (await get('/api/history?limit=1')).json()).toMatchObject({
-      runId: 'views', revision, nextOffset: 1, invocations: [{ id: 'two' }],
-    });
-    expect(await (await get('/api/history?limit=1&offset=1')).json()).toMatchObject({ invocations: [{ id: 'one' }] });
+    const history = await (await get('/api/history?limit=1')).json() as HistoryPayload;
+    expect(history).toMatchObject({ runId: 'views', revision, nextCursor: expect.any(String), invocations: [{ id: 'two' }] });
+    const historyCursor = encodeURIComponent(history.nextCursor!);
+    expect(await (await get(`/api/history?limit=1&cursor=${historyCursor}`)).json()).toMatchObject({ invocations: [{ id: 'one' }] });
+    expect((await get(`/api/timeline?cursor=${historyCursor}`)).status).toBe(400);
+    expect((await get('/api/history?cursor=not-valid-json')).status).toBe(400);
     expect(await (await get('/api/inspect/unit/u')).json()).toMatchObject({
       revision, invocations: [{ id: 'two' }, { id: 'one' }],
       breakdown: [expect.objectContaining({ count: 2 })],
     });
     expect(await (await get('/api/timeline?limit=1')).json()).toMatchObject({ revision, units: [{ unitId: 'u' }] });
     expect(await (await get('/api/timeline?unitId=u')).json()).toMatchObject({ revision, unitId: 'u', spans: [] });
-    expect(await (await get('/api/inspect/stage/4?limit=1')).json()).toMatchObject({ revision, nextOffset: 1, invocations: [{ id: 'two' }] });
+    const inspection = await (await get('/api/inspect/stage/4?limit=1')).json() as EntityInspectionPayload;
+    expect(inspection).toMatchObject({ revision, nextCursor: expect.any(String), invocations: [{ id: 'two' }] });
+    expect(await (await get(`/api/inspect/stage/4?limit=1&cursor=${inspection.nextCursor}`)).json())
+      .toMatchObject({ revision, invocations: [{ id: 'one' }] });
+    expect((await get(`/api/inspect/stage/5?cursor=${inspection.nextCursor}`)).status).toBe(400);
+    expect((await get(`/api/inspect/stage/4?includePriorGenerations=false&cursor=${inspection.nextCursor}`)).status).toBe(400);
     expect(await (await get('/api/inspect/session/live')).json()).toMatchObject({ revision, status: 'liveness unknown' });
     expect(await (await get('/api/inspect/task/unknown')).json()).toMatchObject({ revision, invocations: [] });
     expect(await (await get('/api/inspect/invocation/one')).json()).toMatchObject({ revision, id: 'one', outputRaw: 'exact ledger path' });
@@ -286,6 +333,11 @@ it('serves revision-scoped pages and exact evidence, and reports a malformed led
     expect((await get('/api/inspect/no-such-kind/u')).status).toBe(400);
     expect((await get('/api/state')).status).toBe(404);
 
+    writer.upsertUnit(0, { unitId: 'later', targetPath: 'another-pkg', status: 'pending' });
+    const stalePage = await get(`/api/history?cursor=${historyCursor}`);
+    expect(stalePage.status).toBe(409);
+    expect(await stalePage.json()).toMatchObject({ code: 'stale_cursor', ...writer.getRevision() });
+
     writer.close();
     await writeFile(dbPath, 'not a SQLite file');
     const stale = await (await get('/api/snapshot')).json();
@@ -293,6 +345,100 @@ it('serves revision-scoped pages and exact evidence, and reports a malformed led
     expect((await get('/api/inspect/unit/u')).status).toBe(503);
     expect((await get('/api/history')).status).toBe(503);
     expect((await get('/api/timeline')).status).toBe(503);
+  } finally {
+    writer.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('pages convergence and timeline by recorded order without importing unrelated history into scoped views', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-dashboard-pages-'));
+  const writer = new RunLedger(join(dir, 'run.db'));
+  const server = new MigrationVisualizerServer({ stateDir: dir, port: 0 });
+  try {
+    writer.initRun({ runId: 'pages', activeCommit: 'commit', planHash: 'plan' });
+    for (const id of ['z-unit', 'a-unit']) writer.upsertUnit(0, { unitId: id, targetPath: id, status: 'pending' });
+    for (const name of ['oldest-cut', 'latest-cut']) writer.recordSafePoint(0, {
+      name, kind: 'cut', generation: 0, commitOid: 'commit', treeOid: 'tree', unitCerts: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const roundIds: string[] = [];
+    for (let i = 1; i <= 33; i++) {
+      const owner = writer.startSpan({ generation: 0, stage: 4, kind: 'stage4-round', meta: { round: i } });
+      roundIds.push(owner);
+      writer.startSpan({ generation: 0, stage: 3, unitId: 'z-unit', kind: 'unrelated' });
+    }
+    for (let i = 0; i < 19; i++) writer.startSpan({ generation: 0, stage: 3, unitId: 'z-unit', kind: 'unrelated' });
+    const newestRound = roundIds.at(-1)!;
+    for (let i = 0; i < 21; i++) {
+      writer.recordGateDisposition(0, {
+        id: `round-gate-${i}`, passed: true, decisionKind: 'assurance', sourceGateId: null,
+        evidence: { decisionContext: 'recorded round policy' },
+        stage: 4, spanId: newestRound, scopeKind: 'stage', scopeId: 'oracle', gateName: `check-${i}`, treeOid: 'tree',
+        findings: i === 20 ? Array.from({ length: 25 }, (_, n) => ({
+          id: `finding-${n}`, severity: 'minor' as const, category: 'fixture', message: `round finding ${n}`,
+        })) : [],
+      });
+    }
+    const session = { generation: 0, pid: process.pid, hostname: 'test', command: 'run' } as const;
+    writer.startSession({ ...session, sessionId: 'first', startedAt: '2026-01-01T00:00:00.025Z' });
+    writer.endSession('first', { status: 'completed', endedAt: '2026-01-01T00:00:01.100Z' });
+    writer.startSession({ ...session, sessionId: 'second', startedAt: '2026-01-01T00:00:03.200Z' });
+    writer.endSession('second', { status: 'completed', endedAt: '2026-01-01T00:00:05.050Z' });
+    const { url } = await server.start();
+    const get = async (path: string) => (await fetch(new URL(path, url))).json();
+    const { snapshot } = await get('/api/snapshot') as VisualizerPayload;
+    expect(snapshot.stage4?.rounds).toEqual([]);
+    const firstRounds = await get(`/api/convergence/4?limit=30&cursor=${snapshot.stage4?.nextRoundCursor}`) as {
+      readonly rounds: readonly Stage4RoundView[]; readonly nextRoundCursor: string;
+    };
+    expect(firstRounds.rounds.map(row => row.round)).toEqual(Array.from({ length: 30 }, (_, i) => i + 4));
+    const round = firstRounds.rounds.at(-1);
+    expect(round).toMatchObject({ gateCount: 21, findingCount: 25 });
+    expect(round?.gates).toHaveLength(20);
+    expect(round?.gates.at(-1)?.findings).toHaveLength(20);
+    const roundInspection = await get(`/api/inspect/round/${newestRound}?limit=2`) as EntityInspectionPayload;
+    expect(roundInspection.gates.map(gate => gate.id)).toEqual(['round-gate-20', 'round-gate-19']);
+    expect(roundInspection.gates[0]).toMatchObject({ findingCount: 25, decisionKind: 'assurance', spanId: newestRound });
+    expect(roundInspection.gates[0]?.findings).toHaveLength(20);
+    const gatePage = await get('/api/inspect/gate/round-gate-20?limit=20') as EntityInspectionPayload;
+    expect(gatePage.gates[0]?.findings.map(finding => finding.id)).toEqual(Array.from({ length: 20 }, (_, n) => `finding-${n}`));
+    const gateTail = await get(`/api/inspect/gate/round-gate-20?limit=20&cursor=${gatePage.nextCursor}`) as EntityInspectionPayload;
+    expect(gateTail.gates[0]?.findings.map(finding => finding.id)).toEqual(Array.from({ length: 5 }, (_, n) => `finding-${20 + n}`));
+    expect(gateTail.nextCursor).toBeUndefined();
+    expect((await fetch(new URL(`/api/inspect/gate/round-gate-19?cursor=${gatePage.nextCursor}`, url))).status).toBe(400);
+    expect(await get(`/api/inspect/round/${newestRound}?limit=2&cursor=${roundInspection.nextCursor}`))
+      .toMatchObject({ gates: [{ id: 'round-gate-18' }, { id: 'round-gate-17' }] });
+    expect((await fetch(new URL(`/api/inspect/round/${roundIds[0]}?cursor=${roundInspection.nextCursor}`, url))).status).toBe(400);
+    const roundCursor = firstRounds.nextRoundCursor;
+    expect(roundCursor).toEqual(expect.any(String));
+    const older = await get(`/api/convergence/4?limit=2&cursor=${roundCursor}`) as {
+      readonly rounds: readonly { readonly id: string }[]; readonly nextRoundCursor: string;
+    };
+    expect(older.rounds.map(round => round.id)).toEqual(roundIds.slice(1, 3));
+    expect(await get(`/api/convergence/4?limit=2&cursor=${older.nextRoundCursor}`))
+      .toMatchObject({ rounds: [{ id: roundIds[0] }] });
+    const timeline = await get('/api/timeline?limit=1') as TimelinePayload;
+    expect(timeline.units).toMatchObject([{ unitId: 'a-unit', spans: [] }]);
+    expect(timeline).toMatchObject({
+      sessions: [{ sessionId: 'second', index: 2, pauseBeforeMs: 2100 }], activeWallTimeMs: 2925, pausedTimeMs: 2100,
+    });
+    const timelineNext = await get(`/api/timeline?limit=1&cursor=${timeline.nextCursor}`) as TimelinePayload;
+    expect(timelineNext.units[0]).toMatchObject({ unitId: 'z-unit', spanCount: 52 });
+    expect(timelineNext.units[0]?.spans).toHaveLength(52);
+    expect(timelineNext).toMatchObject({ sessions: [{ sessionId: 'first', index: 1 }], activeWallTimeMs: 2925, pausedTimeMs: 2100 });
+    expect(await get('/api/inspect/unit/a-unit')).toMatchObject({ spans: [], invocations: [] });
+    const history = await get('/api/history?limit=1') as HistoryPayload;
+    expect(history.safePoints).toMatchObject([{ name: 'latest-cut' }]);
+    expect(await get(`/api/history?limit=1&cursor=${history.nextCursor}`))
+      .toMatchObject({ safePoints: [{ name: 'oldest-cut' }], invocations: [] });
+    const html = await exportRecordedVisualization(snapshot, dir);
+    expect(html).toContain(roundIds[0]);
+    expect(html).toContain('round finding 24');
+    expect(html).not.toContain('"nextRoundCursor":');
+    writer.startSession({ ...session, sessionId: 'new-revision' });
+    await expect(exportRecordedVisualization(snapshot, dir)).rejects.toThrow('Run changed while exporting');
   } finally {
     writer.close();
     await server.close();

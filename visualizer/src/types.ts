@@ -122,7 +122,7 @@ export interface InspectEntityOptions {
   readonly silent?: boolean;
   readonly tab?: InspectorTab;
   readonly invocationId?: string;
-  readonly offset?: number;
+  readonly cursor?: string;
 }
 
 export interface VisualizerState {

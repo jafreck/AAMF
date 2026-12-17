@@ -115,6 +115,45 @@ describe('visualizer/src typed browser client', () => {
     expect(state.inspectedDetail?.title).toBe('Current');
     expect(state.inspectorLedgerError).toContain('not at the displayed revision');
   });
+  it('only appends the expected inspector cursor for the displayed revision', async () => {
+    const snapshot = makeSnapshot({ revision: 5 });
+    const state = createInitialState(await makeConfig(snapshot, { liveEndpoint: '/api/events' }));
+    let refreshes = 0;
+    state.requestSnapshot = () => { refreshes++; };
+    const response = (id: string, nextCursor?: string) => new Response(JSON.stringify({
+      runId: snapshot.runId, revision: 5, kind: 'unit', id: 'net', title: 'Network Layer', nextCursor,
+      invocations: [{ id }], attempts: [], gates: [], spans: [], trace: [],
+    }));
+    const noRender = () => undefined;
+    await inspectEntity(state, 'unit', 'net', {}, async () => response('one', 'page-two'), noRender);
+    const slow = Promise.withResolvers<Response>();
+    const pending = inspectEntity(state, 'unit', 'net', { silent: true, cursor: 'page-two' }, () => slow.promise, noRender);
+    await inspectEntity(state, 'unit', 'net', { silent: true, cursor: 'page-two' }, async () => response('two', 'page-three'), noRender);
+    slow.resolve(response('two', 'page-three'));
+    await pending;
+    await inspectEntity(state, 'unit', 'net', { silent: true, cursor: 'page-two' },
+      async () => { throw new Error('Already consumed cursor'); }, noRender);
+    await inspectEntity(state, 'unit', 'net', { silent: true, cursor: 'page-three' },
+      async () => new Response('', { status: 409 }), noRender);
+    expect(state.inspectedDetail?.invocations.map(row => row.id)).toEqual(['one', 'two']);
+    expect(refreshes).toBe(1);
+  });
+  it('appends findings to the same inspected gate without duplicating its trace', async () => {
+    const snapshot = makeSnapshot({ revision: 5 });
+    const state = createInitialState(await makeConfig(snapshot, { liveEndpoint: '/api/events' }));
+    const response = (findingId: string, nextCursor?: string) => new Response(JSON.stringify({
+      runId: snapshot.runId, revision: 5, kind: 'gate', id: 'check', title: 'Build', nextCursor,
+      invocations: [], attempts: [], spans: [], gates: [{ id: 'check', findings: [{ id: findingId }] }],
+      trace: [{ id: 'check', kind: 'gate' }],
+    }));
+    const noRender = () => undefined;
+    await inspectEntity(state, 'gate', 'check', {}, async () => response('one', 'page-two'), noRender);
+    await inspectEntity(state, 'gate', 'check', { silent: true, cursor: 'page-two' }, async () => response('two'), noRender);
+    expect(state.inspectedDetail?.gates.map(gate => gate.findings.map(finding => finding.id))).toEqual([['one', 'two']]);
+    expect(state.inspectedDetail?.trace).toHaveLength(1);
+    expect(state.inspectedDetail?.nextCursor).toBeUndefined();
+  });
+
   it('derives initial focused stage, graph scope, and run status accurately', async () => {
     const stage3Snap = makeSnapshot({ currentStage: 3 });
     const stage3Config = await makeConfig(stage3Snap);

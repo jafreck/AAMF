@@ -23,11 +23,11 @@ export function mapLedgerAttempt(row: AttemptRow): NodeAttemptDetail {
   };
 }
 
-export function mapLedgerGate(row: GateResultRow): NodeGateDetail {
-  const { id, spanId, verificationId, sourceGateId, decisionKind, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
-    sessionId, treeOid, findings, deferred, deferralReason } = row;
-  return { id, spanId, verificationId, sourceGateId, decisionKind, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
-    sessionId, treeOid, findings, deferred, deferralReason };
+export function mapLedgerGate(row: GateResultRow & { readonly findingCount?: number }): NodeGateDetail {
+  const { id, spanId, verificationId, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
+    sessionId, treeOid, findings, deferred, deferralReason, roundSpanId, decisionKind, sourceGateId } = row;
+  return { id, spanId, verificationId, gateName, scopeKind, scopeId, passed, createdAt, generation, durationMs,
+    sessionId, treeOid, findings, findingCount: row.findingCount, deferred, deferralReason, roundSpanId, decisionKind, sourceGateId };
 }
 
 export function buildChronologicalTrace(params: {
@@ -56,7 +56,7 @@ export function buildChronologicalTrace(params: {
       durationMs: row.durationMs, status: row.deferred ? 'deferred' : row.passed ? 'passed' : 'failed',
       title: row.gateName, subtitle: row.deferralReason ?? row.scopeId, generation: row.generation, sessionId: row.sessionId,
       taskId: row.scopeKind === 'task' ? row.scopeId : undefined, unitId: row.scopeKind === 'unit' ? row.scopeId : undefined,
-      findingCount: row.findings.length,
+      findingCount: row.findingCount ?? row.findings.length,
     }]),
     ...params.spans.filter(row => !attemptIds.has(row.spanId)).map((row): ChronologicalTraceItem => ({
       kind: 'span', id: row.spanId, parentSpanId: row.parentSpanId, timestamp: row.startedAt, endedAt: row.endedAt,

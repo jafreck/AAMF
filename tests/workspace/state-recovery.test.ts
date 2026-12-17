@@ -198,13 +198,11 @@ describe('durable state recovery', () => {
     try {
       const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
       const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
-      const c = cert('u', h.init.commitOid, h.init.treeOid);
       h.repo.setFaultInjector({ afterProjection: () => { throw new Error('crash'); } });
       await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {}, getCurrentUpstreamTips: async () => ({}),
         initialGateResults: [okGate(h.init.treeOid)],
         buildUnitMeta: () => ({ status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} }),
-        onProject: ({ commitOid }) => h.ledger.recordUnitCertificate(0, { ...c, commitOid }),
         recordSafeCut: { nextCutName: () => 'cut-1' },
       })).rejects.toThrow('crash');
       expect(h.ledger.getSafePoint('cut-1')).toBeUndefined();
@@ -358,24 +356,38 @@ describe('durable state recovery', () => {
     } finally { h.ledger.close(); }
   });
 
-  it('replays authored task trees and retires task-deferred audit debt like normal projection', async () => {
-    const h = await stack('parity');
+  it.each([false, true])('commits authored trees and exact obligation effects (crash after CAS: %s)', async crash => {
+    const h = await stack(`parity-${crash}`);
     try {
       h.ledger.upsertTask(0, { taskId: 't', unitId: 'u', ownedPaths: ['u'], dependsOn: [], status: 'pending' });
       h.ledger.upsertObligation(0, { id: 'audit-debt:u:task:t:f', kind: 'audit-debt', subject: 'deferred', unitId: 'u', status: 'open' });
-      h.repo.setFaultInjector({ afterGitCas: () => { throw new Error('crash'); } });
+      h.ledger.upsertObligation(0, { id: 'audit-debt:u:task:t:g', kind: 'audit-debt', subject: 'unrelated', unitId: 'u', status: 'open' });
+      if (crash) h.repo.setFaultInjector({ afterGitCas: () => { throw new Error('crash'); } });
       const candidateDir = join(h.root, 'candidate');
       await mkdir(candidateDir);
       await writeFile(join(candidateDir, 'file'), 'candidate');
       const candidate = await h.repo.writeTreeFromDir(candidateDir);
-      await expect(h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'unit-publish', unitId: 'u',
+      const promotion = h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'unit-publish', unitId: 'u',
         expectedParentCommit: h.init.commitOid, candidateTreeOid: candidate, resultTreeOid: h.init.treeOid,
-        unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
-      })).rejects.toThrow('crash');
-      h.repo.setFaultInjector();
-      await h.repo.reconcile(h.ledger);
-      expect(h.ledger.getTask('t')?.authoredTree).toBe(candidate);
-      expect(h.ledger.listObligations().find((ob) => ob.id === 'audit-debt:u:task:t:f')?.status).toBe('discharged');
+        unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only',
+          prerequisiteContracts: {}, obligationEffects: [{ kind: 'audit-debt', id: 'audit-debt:u:task:t:f' }] },
+      });
+      if (crash) {
+        await expect(promotion).rejects.toThrow('crash');
+        expect(h.ledger.getTask('t')?.status).toBe('pending');
+        expect(h.ledger.getObligation('audit-debt:u:task:t:f')?.status).toBe('open');
+        h.repo.setFaultInjector();
+        await h.repo.reconcile(h.ledger);
+      } else {
+        await promotion;
+      }
+      const tip = await h.repo.getTipCommit();
+      expect(h.ledger.getTask('t')).toMatchObject({ authoredTree: candidate, integratedCommit: tip, status: 'integrated' });
+      expect(h.ledger.getUnit('u')?.cert).toMatchObject({ commitOid: tip, treeOid: h.init.treeOid, status: 'certified' });
+      expect(h.ledger.getObligation('audit-debt:u:task:t:f')).toMatchObject({
+        status: 'discharged', witness: { kind: 'unit-certificate', certCommitOid: tip },
+      });
+      expect(h.ledger.getObligation('audit-debt:u:task:t:g')?.status).toBe('open');
     } finally { h.ledger.close(); }
   });
 });

@@ -6,7 +6,8 @@ import { stringifyStructuredFacts } from './structured-json.js';
  */
 
 import { randomUUID } from 'node:crypto';
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { SQLInputValue } from 'node:sqlite';
+import type { LedgerSql } from './sql.js';
 import { JsonRecordSchema, parseJsonWithSchema } from '../ledger-schemas.js';
 import { listAttemptRows, listTaskRows, updateRunStatusOp } from './entities.js';
 import { listGateResultRows } from './gates-and-flows.js';
@@ -37,7 +38,7 @@ import type {
 } from './types.js';
 
 export function writeInvocationOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   input: RecordInvocationInput,
   pending: boolean,
 ): void {
@@ -100,7 +101,7 @@ export function writeInvocationOp(
   if (changes === 0) throw new LedgerFactError(`Duplicate or mismatched invocation receipt: ${input.id}`);
 }
 
-export function listInvocationRows(db: DatabaseSync, filter: ListInvocationsFilter = {}): InvocationLedgerRow[] {
+export function listInvocationRows(db: LedgerSql, filter: ListInvocationsFilter = {}): InvocationLedgerRow[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
   for (const [column, value] of [
@@ -125,7 +126,7 @@ export function listInvocationRows(db: DatabaseSync, filter: ListInvocationsFilt
 }
 
 export function getTokenBudgetUsageRow(
-  db: DatabaseSync,
+  db: LedgerSql,
 ): { totalTokens: number; incompleteInvocations: number } {
   const row = db
     .prepare(
@@ -140,7 +141,7 @@ export function getTokenBudgetUsageRow(
   };
 }
 
-export function claimSessionOp(db: DatabaseSync, runId: string, meta: RunMetaRow | undefined, input: StartSessionInput): RunSessionRow {
+export function claimSessionOp(db: LedgerSql, runId: string, meta: RunMetaRow | undefined, input: StartSessionInput): RunSessionRow {
   const control = db.prepare('SELECT run_id, owner_session_id FROM run_control WHERE singleton = 1').get();
   const identity = optStr(control?.['run_id']);
   if (identity !== undefined && identity !== runId) throw new Error(`Ledger belongs to run ${identity}, not ${runId}`);
@@ -153,7 +154,7 @@ export function claimSessionOp(db: DatabaseSync, runId: string, meta: RunMetaRow
 }
 
 function startSessionOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   input: StartSessionInput,
   previousSessionId?: string,
 ): RunSessionRow {
@@ -201,17 +202,18 @@ function startSessionOp(
 }
 
 export function recordSessionMergeMetricsOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   sessionId: string,
   metrics: MergeMetricsSnapshot,
 ): void {
-  db.prepare(`UPDATE run_sessions SET merge_wait_ms = ?, rebase_retries = ?, discarded_candidates = ?
-    WHERE session_id = ? AND exit_status = 'running'`)
+  db.prepare(`UPDATE run_sessions SET merge_wait_ms = ?1, rebase_retries = ?2, discarded_candidates = ?3
+    WHERE session_id = ?4 AND exit_status = 'running'
+      AND (merge_wait_ms, rebase_retries, discarded_candidates) IS NOT (?1, ?2, ?3)`)
     .run(Math.round(metrics.mergeQueueWaitMs), metrics.rebaseRetries, metrics.discardedCandidates, sessionId);
 }
 
 export function interruptExecutionOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   filter: 'session_id = ?' | 'generation < ?',
   value: string | number,
   recordedAt: string,
@@ -230,7 +232,7 @@ export function interruptExecutionOp(
   ).run(recordedAt, value);
 }
 
-export function endSessionOp(db: DatabaseSync, sessionId: string, input: EndSessionInput): void {
+export function endSessionOp(db: LedgerSql, sessionId: string, input: EndSessionInput): void {
   const endedAt = input.endedAt ?? new Date().toISOString();
   if (input.mergeMetrics) {
     db.prepare(
@@ -263,7 +265,7 @@ export function endSessionOp(db: DatabaseSync, sessionId: string, input: EndSess
   interruptExecutionOp(db, 'session_id = ?', sessionId, endedAt);
 }
 
-export function listSessionRows(db: DatabaseSync): RunSessionRow[] {
+export function listSessionRows(db: LedgerSql): RunSessionRow[] {
   const rows = db
     .prepare(
       `SELECT * FROM run_sessions
@@ -273,7 +275,7 @@ export function listSessionRows(db: DatabaseSync): RunSessionRow[] {
   return rows.map((row) => mapSession(row));
 }
 
-export function getCumulativeMergeMetricsRow(db: DatabaseSync): MergeMetricsSnapshot {
+export function getCumulativeMergeMetricsRow(db: LedgerSql): MergeMetricsSnapshot {
   const row = db
     .prepare(
       `SELECT COALESCE(SUM(merge_wait_ms), 0) AS merge_wait_ms,
@@ -292,31 +294,36 @@ export function getCumulativeMergeMetricsRow(db: DatabaseSync): MergeMetricsSnap
   };
 }
 
-export function startSpanOp(db: DatabaseSync, input: StartSpanInput): string {
-  if (input.parentSpanId !== undefined && !db.prepare(
-    `SELECT 1 FROM activity_spans
+export function startSpanOp(db: LedgerSql, input: StartSpanInput): string {
+  const parent = input.parentSpanId === undefined ? undefined : db.prepare(
+    `SELECT round_span_id FROM activity_spans
      WHERE span_id = ? AND session_id IS ? AND generation = ? AND stage = ? AND status = 'running'`,
-  ).get(input.parentSpanId, input.sessionId ?? null, input.generation, input.stage)) {
+  ).get(input.parentSpanId, input.sessionId ?? null, input.generation, input.stage);
+  if (input.parentSpanId !== undefined && parent === undefined) {
     throw new LedgerFactError(`Unknown or mismatched parent span: ${input.parentSpanId}`);
   }
-  if (input.previousSpanId !== undefined && !db.prepare(
-    `SELECT 1 FROM activity_spans WHERE span_id = ? AND stage = ? AND kind = ? AND generation = ? AND status <> 'running'`,
-  ).get(input.previousSpanId, input.stage, input.kind, input.generation)) {
+  const previous = input.previousSpanId === undefined ? undefined : db.prepare(
+    `SELECT round_span_id FROM activity_spans WHERE span_id = ? AND stage = ? AND kind = ? AND generation = ? AND status <> 'running'`,
+  ).get(input.previousSpanId, input.stage, input.kind, input.generation);
+  if (input.previousSpanId !== undefined && previous === undefined) {
     throw new LedgerFactError(`Unknown or incompatible previous execution: ${input.previousSpanId}`);
   }
   const spanId = input.spanId ?? randomUUID();
+  const roundSpanId = (input.stage === 4 || input.stage === 5) && input.kind === `stage${input.stage}-round`
+    ? spanId : optStr(parent?.['round_span_id']) ?? optStr(previous?.['round_span_id']);
   const startedAt = input.startedAt ?? new Date().toISOString();
   db.prepare(
     `INSERT INTO activity_spans (
-       span_id, session_id, generation, plan_id, parent_span_id, previous_span_id, stage, kind, label,
+       span_id, session_id, generation, plan_id, parent_span_id, previous_span_id, round_span_id, stage, kind, label,
        unit_id, task_id, status, started_at, ended_at, duration_ms, meta_json
-     ) VALUES (?, ?, ?, (SELECT active_plan_id FROM run_control WHERE singleton = 1), ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, ?)`,
+     ) VALUES (?, ?, ?, (SELECT active_plan_id FROM run_control WHERE singleton = 1), ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, ?)`,
   ).run(
     spanId,
     input.sessionId ?? null,
     input.generation,
     input.parentSpanId ?? null,
     input.previousSpanId ?? null,
+    roundSpanId ?? null,
     input.stage,
     input.kind,
     input.label ?? null,
@@ -329,7 +336,7 @@ export function startSpanOp(db: DatabaseSync, input: StartSpanInput): string {
 }
 
 export function endSpanOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   spanId: string,
   input: EndSpanInput,
   sessionId?: string,
@@ -364,7 +371,7 @@ export function endSpanOp(
     .run(input.status === 'ok' ? 'not-accepted' : input.status, endedAt, spanId);
 }
 
-export function listSpanRows(db: DatabaseSync, filter?: ListSpansFilter): ActivitySpanRow[] {
+export function listSpanRows(db: LedgerSql, filter?: ListSpansFilter): ActivitySpanRow[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
   if (filter?.spanId !== undefined) {
@@ -411,7 +418,7 @@ export function listSpanRows(db: DatabaseSync, filter?: ListSpansFilter): Activi
   return rows.map((row) => mapSpan(row));
 }
 
-export function getFailureSummary(db: DatabaseSync, generation?: number): FailureSummary {
+export function getFailureSummary(db: LedgerSql, generation?: number): FailureSummary {
   const failedTasks = listTaskRows(db, { status: 'failed' }).filter(
     (t) => generation === undefined || t.generation === generation,
   );

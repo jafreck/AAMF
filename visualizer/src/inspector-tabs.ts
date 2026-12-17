@@ -296,7 +296,7 @@ export function renderInspectorTrace(
       ? `<label class="card-meta" style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="toggle-prior-gen"${state.includePriorGenerations ? ' checked' : ''} /> Include Prior Generations (current Gen ${gen})</label>`
       : '';
   const gateMap = new Map(
-    (d.gates ?? []).map((g) => [g.id ?? `${g.gateName}:${g.createdAt}`, g]),
+    (d.gates ?? []).flatMap(g => g.id === undefined ? [] : [[g.id, g] as const]),
   );
   const attMap = new Map((d.attempts ?? []).map((a) => [a.attemptId, a]));
 
@@ -311,7 +311,8 @@ export function renderInspectorTrace(
     gate: 'GATE',
     span: 'SPAN',
   };
-  const presentIds = new Set(raw.map((x) => x.id));
+  const canParent = (kind: (typeof raw)[number]['kind']) => kind === 'span' || kind === 'attempt';
+  const presentIds = new Set(raw.filter(it => canParent(it.kind)).map(it => it.id));
   const childrenByParent = new Map<string, (typeof raw)[number][]>();
   const topLevel: (typeof raw)[number][] = [];
   for (const it of raw) {
@@ -326,10 +327,11 @@ export function renderInspectorTrace(
   const ordered: { item: (typeof raw)[number]; isChild: boolean }[] = [];
   const visited = new Set<string>();
   function appendWithChildren(it: (typeof raw)[number], isChild: boolean): void {
-    if (visited.has(it.id)) return;
-    visited.add(it.id);
+    const key = JSON.stringify([it.kind, it.id]);
+    if (visited.has(key)) return;
+    visited.add(key);
     ordered.push({ item: it, isChild });
-    const kids = childrenByParent.get(it.id);
+    const kids = canParent(it.kind) ? childrenByParent.get(it.id) : undefined;
     if (kids) {
       for (const kid of kids) appendWithChildren(kid, true);
     }
@@ -353,14 +355,17 @@ export function renderInspectorTrace(
       let extra = '';
       const traceKeyBase = `insp:${d.kind}:${d.id}:trace:${it.id || `${it.timestamp}:${it.title}`}`;
       if (it.kind === 'gate') {
-        const g =
-          gateMap.get(it.id)
-          ?? (d.gates ?? []).find((x) => x.createdAt === it.timestamp && x.gateName === it.title);
+        const g = gateMap.get(it.id);
         if (g && g.findings && g.findings.length > 0) {
+          const total = g.findingCount ?? g.findings.length;
+          const part = total > g.findings.length
+            ? `<div class="card-meta">Showing ${g.findings.length} of ${total} findings</div>` : '';
+          const openGate = total > g.findings.length && d.kind !== 'gate' && g.id
+            ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-inspect-kind="gate" data-inspect-id="${esc(g.id)}" data-inspect-tab="trace">Inspect findings</button>` : '';
           extra =
-            `<details class="collapsible-section" data-details-key="${esc(`${traceKeyBase}:gate`)}"><summary>Findings (${g.findings.length})</summary><div class="collapsible-body">`
+            `<details class="collapsible-section"${d.kind === 'gate' ? ' open' : ''} data-details-key="${esc(`${traceKeyBase}:gate`)}"><summary>Findings (${total})</summary><div class="collapsible-body">`
+            + part + openGate
             + g.findings
-              .slice(0, 8)
               .map(
                 (f) =>
                   `<div class="finding-row sev-${esc(f.severity)}"><strong>[${esc(f.severity)}]</strong> ${esc(f.message)}</div>`,
@@ -374,7 +379,6 @@ export function renderInspectorTrace(
           extra =
             `<details class="collapsible-section" data-details-key="${esc(`${traceKeyBase}:att`)}"><summary>Attempt Output &amp; Findings</summary><div class="collapsible-body">`
             + (a.findings ?? [])
-              .slice(0, 5)
               .map((f) => `<div class="finding-row sev-${esc(f.severity)}">${esc(f.message)}</div>`)
               .join('')
             + (a.commandOutput

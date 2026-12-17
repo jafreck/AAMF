@@ -139,6 +139,7 @@ export interface PromoteRequest {
   readonly expectedParentCommit: string;
   readonly candidateTreeOid?: string;
   readonly resultTreeOid: string;
+  readonly taskBinding?: PromotionReceipt['taskBinding'];
   readonly prerequisiteReceipts?: readonly string[];
   readonly authoredDelta?: AuthoredDelta;
   readonly wiringPaths?: readonly string[];
@@ -147,11 +148,6 @@ export interface PromoteRequest {
   readonly unitMeta?: ReceiptUnitMetadata;
   readonly unitVersionRefs?: readonly { readonly unitId: string; readonly version: number; readonly commitOid?: string }[];
   readonly subject?: string;
-  readonly onProject?: (ctx: {
-    readonly commitOid: string;
-    readonly treeOid: string;
-    readonly receipt: PromotionReceipt;
-  }) => void;
 }
 
 export interface PromoteResult {

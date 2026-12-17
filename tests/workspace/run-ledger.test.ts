@@ -93,7 +93,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it.each([0, 1, 2, 3, 4])('rejects incompatible schema %i without upgrading or overwriting data', async version => {
+  it.each([0, 1, 2, 3, 4, 5, 6])('rejects incompatible schema %i without upgrading or overwriting data', async version => {
     const path = join(await makeTempDir('incompatible'), 'run.db');
     const db = new DatabaseSync(path);
     try {
@@ -241,7 +241,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ).toThrow(StaleGenerationError);
 
       expect(() =>
-        ledger.commitIntent(staleGen, {
+        ledger.commitPublication(staleGen, {
           opId: receipt.opId,
           commitOid: '5'.repeat(40),
           receipt,
@@ -362,7 +362,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ledger.saveFlowSnapshot(0, 'pipeline-main', { phase: 4, cursor: 'A1' });
 
       // Pending intent that will be aborted by rewind
-      const pendingReceipt = makeReceipt({ opId: 'op-pending', runId: 'run-rewind', expectedParentCommit: c2, resultTreeOid: t2 });
+      const pendingReceipt = makeReceipt({ opId: 'op-pending', runId: 'run-rewind', taskId: 'A2', expectedParentCommit: c2, resultTreeOid: t2 });
       ledger.recordPendingIntent(0, {
         opId: 'op-pending',
         kind: 'task',
@@ -462,6 +462,9 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         dependsOn: [],
         status: 'failed',
       });
+      ledger.upsertTask(0, {
+        taskId: 'T2', unitId: 'u1', ownedPaths: [], dependsOn: [], status: 'pending',
+      });
       ledger.recordAttempt(0, {
         attemptId: 'att-1',
         taskId: asTaskId('T1'),
@@ -496,20 +499,22 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         findings: [{ id: 'f1', severity: 'critical', category: 'build', message: 'missing semi' }],
       });
 
-      const receipt = makeReceipt({ opId: 'op-c1', runId: 'run-q', taskId: 'T1', unitId: 'u1', expectedParentCommit: c0, resultTreeOid: t1 });
+      const receipt = makeReceipt({ opId: 'op-c1', runId: 'run-q', taskId: 'T2', unitId: 'u1', expectedParentCommit: c0, resultTreeOid: t1 });
       ledger.recordPendingIntent(0, {
         opId: 'op-c1',
         kind: 'task',
-        taskId: 'T1',
+        taskId: 'T2',
         unitId: 'u1',
         expectedParent: c0,
         resultTree: t1,
         receipt,
       });
       expect(ledger.getPendingIntents()).toHaveLength(1);
-      ledger.commitIntent(0, { opId: 'op-c1', commitOid: c1, receipt });
-      // Idempotent second commit call succeeds cleanly
-      ledger.commitIntent(0, { opId: 'op-c1', commitOid: c1, receipt });
+      ledger.commitPublication(0, { opId: 'op-c1', commitOid: c1, receipt });
+      const revision = ledger.getRevision();
+      ledger.commitPublication(0, { opId: 'op-c1', commitOid: c1, receipt });
+      expect(() => ledger.commitPublication(0, { opId: 'op-c1', commitOid: c0, receipt })).toThrow(/already committed/);
+      expect(ledger.getRevision()).toEqual(revision);
       expect(ledger.getPendingIntents()).toHaveLength(0);
       expect(ledger.getCommittedReceipts()).toHaveLength(1);
       expect(ledger.getCommittedReceipts()[0]?.commitOid).toBe(c1);
@@ -546,7 +551,9 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
 
       expect(ledger.listGateResults({ scopeKind: 'task', scopeId: 'T1' })).toHaveLength(1);
       expect(ledger.listUnits()).toHaveLength(1);
-      expect(ledger.listTasks({ unitId: 'u1' })).toHaveLength(1);
+      expect(ledger.listTasks({ unitId: 'u1' })).toMatchObject([
+        { taskId: 'T1', status: 'failed' }, { taskId: 'T2', status: 'integrated', integratedCommit: c1 },
+      ]);
 
       const failures = ledger.getFailures(0);
       expect(failures.failedTasks).toHaveLength(1);
@@ -814,8 +821,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         id: 'gate-dur-1',
         scopeKind: 'unit',
         scopeId: 'u1',
-        gateName: 'unit-build:u1',
         treeOid: t0,
+        gateName: 'unit-build:u1',
         passed: true,
         findings: [],
         durationMs: 412,
@@ -1107,6 +1114,29 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
+  it('records round ownership for child spans and distinguishes a continuation from work in a new round', async () => {
+    const ledger = new RunLedger(join(await makeTempDir('round-ownership'), 'run.db'));
+    try {
+      ledger.initRun({ runId: 'rounds', planHash: 'plan', activeCommit: 'commit' });
+      const start = (kind: string, parentSpanId?: string, previousSpanId?: string) =>
+        ledger.startSpan({ stage: 5, generation: 0, kind, parentSpanId, previousSpanId });
+      const stage = start('stage');
+      const first = start('stage5-round', stage);
+      const prior = start('stage5-repair-wave', first);
+      ledger.endSpan(prior, { status: 'failed' });
+      ledger.endSpan(first, { status: 'failed' });
+      const continuation = start('stage5-repair-wave', stage, prior);
+      const next = start('stage5-round', stage);
+      const switched = start('stage5-repair-wave', next, prior);
+      const spans = new Map(ledger.listSpans().map(span => [span.spanId, span]));
+      expect(spans.get(continuation)?.roundSpanId).toBe(first);
+      expect(spans.get(switched)?.roundSpanId).toBe(next);
+      expect(spans.get(stage)?.roundSpanId).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('lists lightweight gate summaries and extracts latest flow status without full JSON parsing', async () => {
     const dir = await makeTempDir('lightweight-queries');
     const dbPath = join(dir, 'run.db');
@@ -1120,8 +1150,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         id: 'gate-pass',
         scopeKind: 'unit',
         scopeId: 'u1',
-        gateName: 'unit-build',
         treeOid: t0,
+        gateName: 'unit-build',
         passed: true,
         findings: [],
         evidence: { stdout: 'x'.repeat(10_000) },
@@ -1131,8 +1161,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         id: 'gate-fail',
         scopeKind: 'stage',
         scopeId: 'verified',
-        gateName: 'oracle-verify',
         treeOid: t0,
+        gateName: 'oracle-verify',
         passed: false,
         findings: [
           { id: 'f1', severity: 'critical', category: 'oracle', message: 'first mismatch' },
@@ -1162,7 +1192,9 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
 
       // Flow status extraction (string error, object error, generation preference & fallback)
       expect(ledger.getLatestFlowStatus(0)).toBeUndefined();
+      const revision = ledger.getRevision();
       ledger.saveFlowSnapshot(0, 'flow-main', { status: 'failed', error: { message: '  stage 4 failed  ' } });
+      expect(ledger.getRevision()).toEqual(revision);
       expect(ledger.getLatestFlowStatus(0)).toMatchObject({
         status: 'failed',
         error: 'stage 4 failed',

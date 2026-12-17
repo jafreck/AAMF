@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import type { GateFinding, GateResult } from '../../spec/contracts.js';
 import { ensureDir } from '../../util/fs.js';
 import { bestEffortCleanup, formatErrorMessage } from '../../util/error-policy.js';
-import { buildDiagnosticPack } from '../../verification/index.js';
+import { buildDiagnosticPack, runRecordedGateExecution } from '../../verification/index.js';
 import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
 import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
 import { runVerificationInLease } from './helpers.js';
@@ -64,7 +64,9 @@ export async function verifyRepairCandidate(
     return { ...result, treeOid };
   }
   const waiver = convergenceWaiverOptions(stage);
-  const result = await runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, waiver.waiverScopes);
+  const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
+    { stage, kind: 'stage', id: scopeLabel, treeOid },
+    () => runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, waiver.waiverScopes, true));
   return { ...result, treeOid };
 }
 
@@ -78,8 +80,6 @@ export interface RepairPromotionInput {
   readonly verification: CandidateVerificationResult;
   readonly recordGates?: boolean;
   readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
-  readonly scopeLabel?: string;
-  readonly stage?: RemediationStage;
 }
 
 export function repairPromotionKey(opId: string): string | undefined {

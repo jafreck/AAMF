@@ -544,7 +544,9 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
       ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
       ...(request.unitId !== undefined ? { unitId: request.unitId } : {}),
       expectedParentCommit: request.expectedParentCommit,
+      ...(request.candidateTreeOid !== undefined ? { candidateTreeOid: request.candidateTreeOid } : {}),
       resultTreeOid: request.resultTreeOid,
+      ...(request.taskBinding !== undefined ? { taskBinding: request.taskBinding } : {}),
       prerequisiteReceipts: [...(request.prerequisiteReceipts ?? [])],
       authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
       wiringPaths: [...(request.wiringPaths ?? [])],
@@ -608,14 +610,10 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
       unitId: request.unitId,
     });
 
-    ledger.commitIntent(request.generation, {
+    ledger.commitPublication(request.generation, {
       opId,
       commitOid,
-      activeCommit: commitOid,
       receipt,
-      project: request.onProject
-        ? () => request.onProject?.({ commitOid, treeOid: request.resultTreeOid, receipt })
-        : undefined,
     });
 
     await this.faultInjector?.afterProjection?.({

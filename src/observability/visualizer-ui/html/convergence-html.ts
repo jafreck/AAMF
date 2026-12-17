@@ -35,15 +35,19 @@ function invocationCard(inv: Stage4InvocationSummary): string {
 }
 
 function gateCard(gate: Stage4GateStatus): string {
+  const reason = gate.deferralReason;
   return `<div class="stage4-gate-card"><div class="stage4-gate-top"><strong>${escapeHtml(gate.gateName)}</strong>`
     + badge(gate.deferred ? 'Deferred' : gate.passed ? 'Pass' : 'Fail', gate.deferred ? undefined : gate.passed)
     + (gate.decisionKind ? badge('Policy decision') : '')
     + `</div><div class="card-meta">${escapeHtml(gate.scopeId)} · ${escapeHtml(gate.treeOid)} · ${gate.findingCount} findings</div>`
-    + (gate.deferralReason ? `<p>${escapeHtml(gate.deferralReason)}</p>` : '')
+    + (reason ? `<p>${escapeHtml(reason)}</p>` : '')
     + (gate.findings.length ? `<ul>${gate.findings.map(finding =>
       `<li>${escapeHtml(finding.severity)}: ${escapeHtml(finding.message)}`
       + (finding.filePath ? ` · ${escapeHtml(finding.filePath)}${finding.line === undefined ? '' : `:${finding.line}`}` : '')
       + '</li>').join('')}</ul>` : '')
+    + (gate.findingCount > gate.findings.length
+      ? `<p class="card-meta">Showing ${gate.findings.length} of ${gate.findingCount} findings.</p>`
+        + (gate.id ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-inspect-kind="gate" data-inspect-id="${escapeHtml(gate.id)}" data-inspect-tab="trace">Inspect findings</button>` : '') : '')
     + '</div>';
 }
 
@@ -55,7 +59,10 @@ function formatRound(round: Stage4RoundView): string {
     + (round.superseded ? ` · Superseded (G${round.generation})` : '')
     + `</summary><div class="collapsible-body"><div class="card-meta">${escapeHtml(round.startedAt)} · ${duration(round.verifyDurationMs)}`
     + (round.treeOid ? ` · ${escapeHtml(round.treeOid)}` : '') + '</div>'
+    + (round.id ? `<button type="button" class="ctrl-btn ctrl-btn-sm" data-inspect-kind="round" data-inspect-id="${escapeHtml(round.id)}">Inspect round activity</button>` : '')
     + `<div class="stage4-gates-grid">${round.gates.map(gateCard).join('')}</div>`
+    + (round.gateCount !== undefined && round.gateCount > round.gates.length
+      ? `<p class="card-meta">Showing ${round.gates.length} of ${round.gateCount} gates. Open round activity for all gates.</p>` : '')
     + (round.resolver ? invocationCard(round.resolver) : '')
     + (wave ? `<h4>Parallel wave · ${wave.promotedCount}/${wave.clusterCount} promoted · ${escapeHtml(wave.mergeStatus)}</h4><div class="stage4-fanout-grid">`
       + wave.workers.map(worker => `<div class="stage4-worker-card"><strong>${escapeHtml(worker.label)}</strong> `
@@ -93,7 +100,7 @@ export function renderStage4PanelContentHtml(
       ? `<p class="muted">Showing ${view.latestGates.length} of ${view.latestGateCount} latest gates.</p>` : '')
     + `<div class="stage4-gates-grid">${view.latestGates.map(gateCard).join('')}</div></section>`
     + (view.rounds.length ? [...view.rounds].reverse().map(formatRound).join('')
-      : `<p class="muted">${view.nextRoundOffset === 0 ? 'Loading recorded rounds on demand.' : 'No rounds recorded.'}</p>`)
+      : `<p class="muted">${view.nextRoundCursor ? 'Loading recorded rounds on demand.' : 'No rounds recorded.'}</p>`)
     + (view.finalizationInvocations?.length ? `<section class="panel-card"><h3>Finalization invocations</h3>`
       + ((view.finalizationInvocationCount ?? 0) > view.finalizationInvocations.length
         ? `<p class="muted">Showing ${view.finalizationInvocations.length} of ${view.finalizationInvocationCount} finalization invocations.</p>` : '')

@@ -10,6 +10,7 @@ import { GateRunner, bindGate, createCommandGate, createContractWitnessGate, typ
 import { buildDiagnosticPack } from '../diagnostic-pack.js';
 import { externalDepsGuardGate, prohibitedDepsGate, type ManifestFileContent } from '../static-gates.js';
 import { resolveUnitPackageName, expandUnitCommand } from '../../languages/unit-manifest.js';
+import { runRecordedGateExecution, type GateResultLedgerContext } from './ledger.js';
 
 export interface VerificationContext {
   readonly spec: MigrationSpec;
@@ -319,7 +320,7 @@ export function manifestPolicyGates(
 }
 
 /** Read manifest policy from the immutable candidate, not a possibly build-modified working copy. */
-export async function checkManifestPolicy(ctx: ManifestPolicyContext, treeOid: string, changedPaths?: readonly string[]): Promise<readonly GateResult[]> {
+async function manifestPolicySteps(ctx: ManifestPolicyContext, treeOid: string, changedPaths?: readonly string[]): Promise<BoundGateStep[]> {
   if (changedPaths?.length === 0) return [];
   const entries = await ctx.gitRepo.readTreeEntries(treeOid);
   const paths = changedPaths ?? [...entries.keys()].filter((p) => isEditableManifestPath(p, ctx.languagePack));
@@ -331,8 +332,18 @@ export async function checkManifestPolicy(ctx: ManifestPolicyContext, treeOid: s
     manifests.push({ path, content: await ctx.gitRepo.readBlob(entry.oid) });
   }
   const workspacePackageNames = (ctx.frozenPlan?.units ?? []).map((u) => u.packageName ?? u.id);
+  return manifestPolicyGates(ctx, treeOid, manifests, workspacePackageNames);
+}
+
+export async function checkRecordedManifestPolicy(
+  ctx: ManifestPolicyContext & GateResultLedgerContext, generation: number,
+  stage: number, scopeId: string, treeOid: string, changedPaths?: readonly string[],
+): Promise<readonly GateResult[]> {
+  const steps = await manifestPolicySteps(ctx, treeOid, changedPaths);
+  if (steps.length === 0) return [];
   const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
-  const summary = await runner.runAll(treeOid, manifestPolicyGates(ctx, treeOid, manifests, workspacePackageNames));
+  const summary = await runRecordedGateExecution(ctx, generation, { stage, kind: 'stage', id: scopeId, treeOid },
+    () => runner.runAll(treeOid, steps));
   return summary.failedResults;
 }
 
@@ -340,13 +351,22 @@ export async function runConvergenceGates(
   ctx: ManifestPolicyContext,
   treeOid: string,
   steps: readonly BoundGateStep[],
-  options: { changedManifestPaths?: readonly string[]; failFast: boolean; assertTreeUnchanged: (afterGate?: string) => Promise<void> },
-): Promise<{ passed: boolean; results: readonly GateResult[] }> {
-  const rejected = await checkManifestPolicy(ctx, treeOid, options.changedManifestPaths);
-  if (rejected.length > 0) return { passed: false, results: rejected };
-  return new GateRunner({
+  options: {
+    changedManifestPaths?: readonly string[]; failFast: boolean;
+    assertTreeUnchanged: (afterGate?: string) => Promise<void>; includeExecutionResults?: boolean;
+  },
+): Promise<{ passed: boolean; results: readonly GateResult[]; executionResults?: readonly GateResult[] }> {
+  const manifestSteps = await manifestPolicySteps(ctx, treeOid, options.changedManifestPaths);
+  const manifest = await new GateRunner({ waivers: ctx.spec.policy.waivers }).runAll(treeOid, manifestSteps);
+  if (!manifest.passed) return {
+    passed: false, results: manifest.failedResults,
+    ...(options.includeExecutionResults ? { executionResults: manifest.results } : {}),
+  };
+  const summary = await new GateRunner({
     failFast: options.failFast, waivers: ctx.spec.policy.waivers, assertTreeUnchanged: options.assertTreeUnchanged,
   }).runAll(treeOid, steps);
+  if (!options.includeExecutionResults) return summary;
+  return { ...summary, executionResults: [...manifest.results, ...summary.results] };
 }
 
 export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: string; readonly waiverScopes?: readonly string[] } {
@@ -357,10 +377,11 @@ export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: 
 export async function runWarmDeterministicGates(
   ctx: ConvergenceGateContext, lease: WorktreeLease, treeOid: string, scopeLabel: string,
   changedManifestPaths?: readonly string[], waiverScope?: string, waiverScopes?: readonly string[],
-): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
+  includeExecutionResults?: boolean,
+) {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
   const steps = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope, waiverScopes });
   return runConvergenceGates(ctx, treeOid, steps, {
-    changedManifestPaths, failFast: true, assertTreeUnchanged: workspaceTreeGuard(ctx, lease, treeOid),
+    changedManifestPaths, failFast: true, assertTreeUnchanged: workspaceTreeGuard(ctx, lease, treeOid), includeExecutionResults,
   });
 }

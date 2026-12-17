@@ -957,7 +957,17 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       const auditGates = ledger
         .listGateResults({ generation, scopeId: 'verified' })
         .filter((g) => g.gateName === 'verified-cross-unit-audit');
-      expect(auditGates.filter(g => g.verificationId)).toMatchObject([{ passed: false }, { passed: true }]);
+      const actualAudits = auditGates.filter(g => g.verificationId);
+      expect(actualAudits).toMatchObject([
+        { passed: false, roundSpanId: expect.any(String) },
+        { passed: true, roundSpanId: expect.any(String) },
+      ]);
+      const activities = ledger.listSpans({ generation, stage: 5 });
+      for (const audit of actualAudits) {
+        expect(activities.find(activity => activity.spanId === audit.spanId)?.roundSpanId).toBe(audit.roundSpanId);
+        expect(activities.find(activity => activity.spanId === audit.roundSpanId)?.kind).toBe('stage5-round');
+        expect(ledger.listVerifications(generation).find(execution => execution.id === audit.verificationId)?.roundSpanId).toBe(audit.roundSpanId);
+      }
       const finalGate = auditGates.find(g => g.decisionKind === 'assurance' && g.passed)!;
       expect(finalGate.treeOid).toBe(res.stage5?.verifiedTree);
 
