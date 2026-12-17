@@ -306,7 +306,7 @@ export function partitionStage4FailureClusters(
   // union-find, without merging along static compilation-unit dependencies.
   const unitTargetPathById = new Map<string, string>();
   for (const unit of input.units ?? []) {
-    const norm = normalizeGitPath(unit.targetPath);
+    const norm = normalizeGitPath(unit.targetPath.replaceAll('\\', '/'));
     if (norm) unitTargetPathById.set(unit.id, norm);
   }
 
@@ -572,7 +572,7 @@ export function resolveClusterPathBoundaries(
 ): ReadonlyMap<number, ClusterPathBoundaries> {
   const unitPathById = new Map<string, string>();
   for (const unit of units ?? []) {
-    const norm = normalizeGitPath(unit.targetPath);
+    const norm = normalizeGitPath(unit.targetPath.replaceAll('\\', '/'));
     if (norm) unitPathById.set(unit.id, norm);
   }
   const ownedByCluster = new Map<number, string[]>();
