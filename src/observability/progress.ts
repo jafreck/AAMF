@@ -515,7 +515,7 @@ export class ProgressReporter {
     this.costUsd = cost.costUsd;
 
     const ledgerUnits = ledger.listUnits();
-    const unitById = new Map(ledgerUnits.map((u) => [u.unitId, u]));
+    const unitById = new Map<string, (typeof ledgerUnits)[number]>(ledgerUnits.map((u) => [u.unitId, u]));
     const safePoints = ledger.listSafePoints();
     this.safePoints.length = 0;
     for (const sp of safePoints) {

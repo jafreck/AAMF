@@ -26,6 +26,7 @@ import {
   type UnitCertificate,
   type UnitWipState,
 } from '../spec/contracts.js';
+import { asRunId, type RunId } from '../spec/ids.js';
 import { ensureDir } from '../util/fs.js';
 import { bestEffortCleanup } from '../util/error-policy.js';
 import type { RecoveryIntent, RunLedger } from './run-ledger.js';
@@ -218,7 +219,7 @@ export interface FaultInjector {
 export interface GitWorkspaceRepoOptions {
   readonly targetRoot: string;
   readonly stateDir: string;
-  readonly runId: string;
+  readonly runId: RunId | string;
   readonly authorName?: string;
   readonly authorEmail?: string;
   readonly autoInit?: boolean;
@@ -456,7 +457,7 @@ export type GitReceiptReader = Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAnces
 export class GitWorkspaceRepo {
   readonly targetRoot: string;
   readonly stateDir: string;
-  readonly runId: string;
+  readonly runId: RunId;
   readonly authorName: string;
   readonly authorEmail: string;
   readonly autoInit: boolean;
@@ -473,7 +474,7 @@ export class GitWorkspaceRepo {
   constructor(options: GitWorkspaceRepoOptions) {
     this.targetRoot = resolve(options.targetRoot);
     this.stateDir = resolve(options.stateDir);
-    this.runId = options.runId;
+    this.runId = asRunId(options.runId);
     this.authorName = options.authorName ?? 'AAMF Migration Bot';
     this.authorEmail = options.authorEmail ?? 'aamf@local.invalid';
     this.autoInit = options.autoInit ?? true;

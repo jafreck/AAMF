@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { asTaskId, asTreeOid } from '../../../spec/index.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import { getMigrationPolicy, type TaskRetryKind } from '../../../policy/index.js';
@@ -412,7 +413,7 @@ async function buildAcceptedTaskResult(params: {
 
   return {
     treeOid: candidateTreeOid,
-    baseTreeOid: state.checkpointTreeOid,
+    baseTreeOid: asTreeOid(state.checkpointTreeOid),
     authoredDelta,
     attempts: attempt,
     audited,
@@ -451,8 +452,8 @@ export async function finalizeVerifiedTask(input: {
   }
   ctx.ledger.recordAttempt(generation, {
     attemptId: `${taskId}:g${generation}:a${res.attempts}:passed:${randomUUID().slice(0, 6)}`,
-    taskId,
-    baseCommit: res.baseTreeOid,
+    taskId: asTaskId(taskId),
+    baseTreeOid: res.baseTreeOid,
     authoredTree: res.treeOid,
     status: 'passed',
   });

@@ -12,15 +12,29 @@
  * @module pipeline/convergence/helpers
  */
 
-import { runWithSpan, type PipelineContext, type PipelineStageState } from '../runtime/context.js';
+import { runWithSpan } from '../runtime/context.js';
+import type {
+  CacheKeyContext,
+  ConvergenceRollbackContext,
+  ConvergenceRoundContext,
+  ConvergenceVerificationContext,
+  GenerationContext,
+  GitTipContext,
+  LedgerContext,
+  SignalContext,
+  SpecContext,
+  StageCheckpointContext,
+} from '../runtime/capabilities.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
+import type { Logger } from '../../logging/logger.js';
 import type { ProgressReporter } from '../../observability/progress.js';
 import {
   FlowExecutionError, FlowRunner, type FlowCheckpointSnapshot, type FlowDefinition, type FlowExecutionContext, type FlowRunResult, type FlowRunnerOptions, } from '@cadre-dev/framework/flow';
 import { countConvergenceRounds } from '../../observability/convergence/progress.js';
 import type { ConvergenceFailureSignature, GateResult } from '../../spec/contracts.js';
+import type { MigrationSpec } from '../../spec/schema.js';
 import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
@@ -39,7 +53,7 @@ export interface FullVerifyOutcome {
   readonly operatorOraclePassed: boolean;
 }
 
-export function resolveConvergenceCacheKey(ctx: Pick<PipelineStageState, 'cacheKey'>): string {
+export function resolveConvergenceCacheKey(ctx: CacheKeyContext): string {
   return ctx.cacheKey ?? 'stage4-verify';
 }
 
@@ -52,7 +66,7 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
-export function verificationProfileId(spec: PipelineContext['spec']): string {
+export function verificationProfileId(spec: MigrationSpec): string {
   const { build, lint, test } = spec.target.commands;
   const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
   return createHash('sha256').update(JSON.stringify([
@@ -61,14 +75,14 @@ export function verificationProfileId(spec: PipelineContext['spec']): string {
   ])).digest('hex');
 }
 
-export function hasBehavioralOracleOnTree(ctx: PipelineContext, generation: number, treeOid: string): boolean {
+export function hasBehavioralOracleOnTree(ctx: SpecContext & LedgerContext, generation: number, treeOid: string): boolean {
   const profileId = verificationProfileId(ctx.spec);
   return ctx.ledger.listGateResults({ generation, treeOid }).some((row) =>
     isPassingBehavioralOracle(row) && row.evidence?.['verificationProfileId'] === profileId,
   );
 }
 
-function hasConfiguredOracle(ctx: PipelineContext): boolean {
+function hasConfiguredOracle(ctx: SpecContext): boolean {
   return Boolean(
     ctx.spec.oracle.verifyCommand
     || ctx.spec.oracle.differentialCommand
@@ -80,7 +94,7 @@ function hasConfiguredOracle(ctx: PipelineContext): boolean {
  * Count prior convergence rounds across both gate history and recorded spans
  * so resumed Stage 4 / Stage 5 sessions preserve continuous round numbering.
  */
-function countPriorStageRounds(ctx: PipelineContext, stage: 4 | 5, scopeLabel: string): number {
+function countPriorStageRounds(ctx: LedgerContext & GenerationContext, stage: 4 | 5, scopeLabel: string): number {
   const generation = ctx.getGeneration();
   let prior = countConvergenceRounds(
     ctx.ledger.listGateResults({ generation, scopeId: scopeLabel }),
@@ -98,7 +112,7 @@ function countPriorStageRounds(ctx: PipelineContext, stage: 4 | 5, scopeLabel: s
   return prior;
 }
 
-export async function readIntegrationTip(ctx: PipelineContext) {
+export async function readIntegrationTip(ctx: GitTipContext) {
   const activeCommit = await ctx.gitRepo.getTipCommit();
   return { activeCommit, activeTree: await ctx.gitRepo.getCommitTree(activeCommit) };
 }
@@ -112,7 +126,7 @@ export class ConvergenceRounds {
   private activeSpan?: string;
 
   constructor(
-    private readonly ctx: PipelineContext,
+    private readonly ctx: ConvergenceRoundContext,
     private readonly scope: 'oracle' | 'verified' | 'final',
     private readonly parentSpanId?: string,
   ) {
@@ -159,13 +173,18 @@ export class ConvergenceRounds {
     this.activeSpan = undefined;
   }
 
-  async run(flow: FlowDefinition<PipelineContext>, cancelMessage: string): Promise<void> {
+  async run<TCtx extends SignalContext = ConvergenceRoundContext>(
+    flow: FlowDefinition<TCtx>,
+    cancelMessage: string,
+    flowCtx?: TCtx,
+  ): Promise<void> {
     const { ctx } = this;
-    const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+    const runtimeCtx = (flowCtx ?? ctx) as TCtx;
+    const checkpoint = new LedgerCheckpointAdapter<TCtx>({
       ledger: ctx.ledger, gitRepo: ctx.gitRepo, getExpectedGeneration: () => ctx.getGeneration(),
     });
     try {
-      await runCadreFlowUnwrapped(flow, ctx, { checkpoint, cancelMessage });
+      await runCadreFlowUnwrapped(flow, runtimeCtx, { checkpoint, cancelMessage });
     } catch (err) {
       this.end(ctx.signal?.aborted ? 'cancelled' : 'failed', err instanceof Error ? err.message : String(err));
       throw err;
@@ -202,8 +221,8 @@ function hydrateStageFlowState<T>(
  * prune completed step IDs per `keepCompletedId` so the new session gets a full
  * round budget while preserving durable metadata.
  */
-export function prepareStageCheckpointForResume<T>(input: {
-  readonly ctx: PipelineContext;
+export function prepareStageCheckpointForResume<T, TCtx = unknown>(input: {
+  readonly ctx: StageCheckpointContext;
   readonly generation: number;
   readonly flowId: string;
   readonly metadataKey: string;
@@ -223,7 +242,7 @@ export function prepareStageCheckpointForResume<T>(input: {
   ) {
     return createDefault();
   }
-  const snap = existing.snapshot as FlowCheckpointSnapshot<PipelineContext>;
+  const snap = existing.snapshot as FlowCheckpointSnapshot<TCtx>;
   const hydrated = hydrateStageFlowState(
     schema,
     snap.metadata?.[metadataKey],
@@ -233,7 +252,7 @@ export function prepareStageCheckpointForResume<T>(input: {
   );
   const keptIds = keepCompletedId ? snap.completedExecutionIds.filter(keepCompletedId) : [];
   if (snap.status !== 'running' || keptIds.length !== snap.completedExecutionIds.length) {
-    const { error: _staleError, ...rest } = snap as FlowCheckpointSnapshot<PipelineContext> & {
+    const { error: _staleError, ...rest } = snap as FlowCheckpointSnapshot<TCtx> & {
       error?: unknown;
     };
     ctx.ledger.saveFlowSnapshot(generation, flowId, {
@@ -255,13 +274,13 @@ export function prepareStageCheckpointForResume<T>(input: {
  * optionally flush it immediately to SQLite `flow_snapshots` for mid-step
  * crash safety (e.g. after each Work Package in a flat remediation batch).
  */
-export function flushStageCheckpointMetadata<T>(input: {
-  readonly ctx: PipelineContext;
+export function flushStageCheckpointMetadata<T, TCtx = unknown>(input: {
+  readonly ctx: LedgerContext;
   readonly generation: number;
   readonly flowId: string;
   readonly metadataKey: string;
   readonly state: T;
-  readonly execCtx?: FlowExecutionContext<PipelineContext>;
+  readonly execCtx?: FlowExecutionContext<TCtx>;
   readonly flushToLedger?: boolean;
 }): void {
   const { ctx, generation, flowId, metadataKey, state, execCtx, flushToLedger = true } = input;
@@ -270,12 +289,12 @@ export function flushStageCheckpointMetadata<T>(input: {
 
   const existing = ctx.ledger.getFlowSnapshot(flowId);
   const now = new Date().toISOString();
-  const baseSnap: FlowCheckpointSnapshot<PipelineContext> =
+  const baseSnap: FlowCheckpointSnapshot<TCtx> =
     existing
     && existing.generation === generation
     && existing.snapshot
     && typeof existing.snapshot === 'object'
-      ? (existing.snapshot as FlowCheckpointSnapshot<PipelineContext>)
+      ? (existing.snapshot as FlowCheckpointSnapshot<TCtx>)
       : {
           flowId,
           status: 'running',
@@ -349,7 +368,7 @@ export function evaluateFailureSignatureProgress(input: {
   readonly scopeLabel: string;
   readonly roundLabel: string;
   readonly stallPrefix: string;
-  readonly logger: PipelineContext['logger'];
+  readonly logger: Logger;
 }): {
   readonly currentSig: Stage4FailureSignature;
   readonly consecutiveSameFailureWithEdits: number;
@@ -406,13 +425,13 @@ export function evaluateFailureSignatureProgress(input: {
  * Execute a Cadre flow, unwrapping `FlowExecutionError` causes and throwing a
  * clean cancellation error when cancelled or aborted.
  */
-export async function runCadreFlowUnwrapped(
-  flow: FlowDefinition<PipelineContext>,
-  ctx: PipelineContext,
-  options: FlowRunnerOptions<PipelineContext> & { readonly cancelMessage: string },
-): Promise<FlowRunResult<PipelineContext>> {
+export async function runCadreFlowUnwrapped<TCtx extends SignalContext>(
+  flow: FlowDefinition<TCtx>,
+  ctx: TCtx,
+  options: FlowRunnerOptions<TCtx> & { readonly cancelMessage: string },
+): Promise<FlowRunResult<TCtx>> {
   const { cancelMessage, ...runOpts } = options;
-  const runner = new FlowRunner<PipelineContext>();
+  const runner = new FlowRunner<TCtx>();
   try {
     const res = await runner.run(flow, ctx, { ...runOpts, signal: ctx.signal });
     if (res.status === 'cancelled' || ctx.signal?.aborted) {
@@ -452,7 +471,7 @@ export function recordStageGates(
  * `runPassed` into every gate's `evidence`.
  */
 export async function runVerificationInLease(
-  ctx: PipelineContext,
+  ctx: ConvergenceVerificationContext,
   lease: WorktreeLease,
   treeOid: string,
   scopeLabel: string,
@@ -571,7 +590,7 @@ export async function runVerificationInLease(
  * and oracle) under `offline-verify` confinement in a disposable worktree.
  */
 export async function runFullVerification(
-  ctx: PipelineContext,
+  ctx: ConvergenceVerificationContext,
   commitOid: string,
   treeOid: string,
   scopeLabel: string,
@@ -631,7 +650,7 @@ export async function runFullVerification(
  * cold certification by combining passing gates from multiple failed runs.
  */
 export function hasColdCertificationOnTree(
-  ctx: PipelineContext,
+  ctx: SpecContext & LedgerContext,
   generation: number,
   treeOid: string,
 ): boolean {
@@ -707,7 +726,7 @@ export function hasColdCertificationOnTree(
  * an unverified tree at `integration` tip.
  */
 export async function rollbackIntegrationToTree(
-  ctx: PipelineContext,
+  ctx: ConvergenceRollbackContext,
   baseTree: string,
   scopeLabel: string,
   options?: {

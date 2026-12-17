@@ -1,4 +1,16 @@
-import { launchStageAgent, runWithSpan, type PipelineContext, type RunIdentity, type RunServices } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type {
+  ConvergenceVerificationContext,
+  GitRepoContext,
+  GitTreeContext,
+  LanguagePackContext,
+  LedgerContext,
+  RemediationExecutionContext,
+  RunPlanContext,
+  SessionContext,
+} from '../runtime/capabilities.js';
+import type { ProgressReporter } from '../../observability/progress.js';
+import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -25,7 +37,7 @@ export interface CandidateVerificationResult {
 }
 
 export function snapshotRepairCandidate(
-  ctx: PipelineContext,
+  ctx: GitTreeContext & LanguagePackContext,
   baseTree: string,
   lease: WorktreeLease,
   options: SnapshotLockfileOptions,
@@ -34,7 +46,7 @@ export function snapshotRepairCandidate(
 }
 
 export async function verifyRepairCandidate(
-  ctx: PipelineContext,
+  ctx: ConvergenceVerificationContext,
   stage: RemediationStage,
   scopeLabel: string,
   lease: WorktreeLease,
@@ -79,9 +91,9 @@ export function repairPromotionKey(opId: string): string | undefined {
 
 /** Sole integration authority for verified repair candidates; workers and merge reconciliation never promote. */
 export class RepairPromotionCoordinator {
-  constructor(private readonly ctx: Pick<RunServices, 'ledger'> & Pick<RunIdentity, 'sessionId' | 'getGeneration' | 'getRunPlanHash'> & {
-    readonly gitRepo: Pick<PipelineContext['gitRepo'], 'diffTrees' | 'promote'>;
-    readonly progress: Pick<PipelineContext['progress'], 'notify'>;
+  constructor(private readonly ctx: LedgerContext & RunPlanContext & SessionContext & {
+    readonly gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'promote'>;
+    readonly progress: Pick<ProgressReporter, 'notify'>;
   }) {}
 
   async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
@@ -110,7 +122,7 @@ export class RepairPromotionCoordinator {
 }
 
 export interface MergeCandidateWithResolutionInput {
-  readonly ctx: PipelineContext;
+  readonly ctx: RemediationExecutionContext;
   readonly stage: RemediationStage;
   readonly kind: RemediationKind;
   readonly label: string;
@@ -186,7 +198,7 @@ function isLintOnlyFailure(results: readonly GateResult[]): boolean {
 }
 
 export async function listChangedManifestPaths(
-  ctx: PipelineContext,
+  ctx: GitRepoContext & LanguagePackContext,
   fromTree: string,
   toTree: string,
 ): Promise<string[]> {

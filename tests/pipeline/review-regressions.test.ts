@@ -321,6 +321,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         ownedUnitPaths: ['crates/core'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [{ gateName: 'unit-build:core', tier: 2, passed: true, treeOid: coreTree, durationMs: 1, findings: [] }],
         buildUnitMeta: () => ({
           status: 'certified',
           unitVersion: 1,
@@ -379,6 +380,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           ownedUnitPaths: ['crates/app'],
           pinnedDependencyVersions: { core: corePub.commitOid },
           getCurrentUpstreamTips: async () => ({ core: (await repo.getUnitTip('core'))! }),
+          initialGateResults: [{ gateName: 'unit-build:app', tier: 2, passed: true, treeOid: appTree, durationMs: 1, findings: [] }],
           buildUnitMeta: ({ dependencyVersions }) => ({
             status: 'provisional',
             unitVersion: 1,
@@ -755,6 +757,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
         ownedUnitPaths: ['crates/core', 'crates/dep'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [{ gateName: 'unit-build:core', tier: 2, passed: true, treeOid: v1Tree, durationMs: 1, findings: [] }],
         onProject: ({ commitOid, treeOid, receipt }) => {
           ledger.recordUnitCertificate(0, {
             unitId: 'core',
@@ -815,6 +818,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           pinnedDependencyVersions: {},
           additionalUnitRefUpdates: [{ unitId: 'dep', version: 2 }],
           getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [{ gateName: 'api-evo-build:core', tier: 2, passed: true, treeOid: v2Tree, durationMs: 1, findings: [] }],
           buildUnitMeta: () => ({
             status: 'certified',
             unitVersion: 2,

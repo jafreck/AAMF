@@ -20,6 +20,7 @@ import type {
   GateFinding,
   GateResult,
   TaskSpec,
+  TreeOid,
 } from '../../../spec/index.js';
 import { isBlockingFinding } from '../../../verification/index.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
@@ -77,8 +78,8 @@ export interface RunTaskOnBranchInput {
 }
 
 export interface RunTaskOnBranchResult {
-  readonly treeOid: string;
-  readonly baseTreeOid: string;
+  readonly treeOid: TreeOid;
+  readonly baseTreeOid: TreeOid;
   readonly authoredDelta: AuthoredDelta;
   readonly attempts: number;
   readonly audited: boolean;

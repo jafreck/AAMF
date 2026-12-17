@@ -4,7 +4,11 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GitWorkspaceRepo, ImmutableRefConflictError, MergeQueue, resolveCanonicalTargetLockPath, RunLedger, RunLockSet, WorktreePool } from '../../src/workspace/index.js';
-import type { UnitCertificate } from '../../src/spec/contracts.js';
+import type { GateResult, UnitCertificate } from '../../src/spec/contracts.js';
+
+function okGate(treeOid: string): GateResult {
+  return { gateName: 'unit-build', tier: 1, passed: true, treeOid, durationMs: 1, findings: [] };
+}
 
 const exec = promisify(execFile);
 const dirs: string[] = [];
@@ -157,6 +161,7 @@ describe('durable state recovery', () => {
       h.repo.setFaultInjector({ afterProjection: () => { throw new Error('crash'); } });
       await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {}, getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(h.init.treeOid)],
         buildUnitMeta: () => ({ status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} }),
         onProject: ({ commitOid }) => h.ledger.recordUnitCertificate(0, { ...c, commitOid }),
         recordSafeCut: { nextCutName: () => 'cut-1' },
@@ -214,11 +219,13 @@ describe('durable state recovery', () => {
       await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'],
         pinnedDependencyVersions: { dep: h.init.commitOid },
+        initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async (): Promise<Record<string, string>> => { const tip = await h.repo.getUnitTip('dep'); return tip ? { dep: tip } : {}; },
       })).rejects.toThrow(/missing \[dep\]/);
       await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'],
         pinnedDependencyVersions: { dep: h.init.commitOid }, getCurrentUpstreamTips: async () => ({ dep: h.init.commitOid }),
+        initialGateResults: [okGate(h.init.treeOid)],
       })).rejects.toThrow(/Dependency ref disappeared: dep/);
     } finally { h.ledger.close(); }
   });
@@ -235,6 +242,7 @@ describe('durable state recovery', () => {
       const result = await queue.submitUnitBranch({
         opId: 'stable-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
+        initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async () => {
           reads++;
           events.push('tips');
@@ -287,6 +295,7 @@ describe('durable state recovery', () => {
       const result = await queue.submitUnitBranch({
         opId: 'wip-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
+        initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async () => ({}),
         validateBeforePublication: async () => ++guards === 1 ? { ok: false, retryable: true, reason: 'WIP revision changed' } : { ok: true },
       });
@@ -297,6 +306,7 @@ describe('durable state recovery', () => {
       const thrown = await queue.submitUnitBranch({
         opId: 'wip-thrown', generation: 0, planHash: 'plan', unitId: 'v', unitVersion: 1,
         baseCommit: await h.repo.getTipCommit(), authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['v'], pinnedDependencyVersions: {},
+        initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async () => ({}),
         validateBeforePublication: async () => {
           if (++guards === 1) throw Object.assign(new Error('revision changed'), { name: 'WipDependentsChangedError' });

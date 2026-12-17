@@ -5,10 +5,13 @@ import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import {
+  asTaskId,
+  asTreeOid,
   resolvePolicySpec,
   type AuthoredDelta,
   type DeclarativeWiringDelta,
   type GateResult,
+  type TreeOid,
 } from '../../../spec/index.js';
 import {
   GateRunner,
@@ -35,7 +38,7 @@ import {
 
 export interface PreparedTaskCandidate {
   readonly candidate: CandidateWorkspace;
-  readonly candidateTreeOid: string;
+  readonly candidateTreeOid: TreeOid;
   readonly diffs: readonly TreeDiffEntry[];
   readonly authoredDelta: AuthoredDelta;
   readonly changedFiles: readonly { readonly path: string; readonly content: string }[];
@@ -282,7 +285,7 @@ export async function runTaskDeterministicGates(params: {
       wiringDeltas: livePriorLeafWiringDeltas, options: wiringOptions,
     }))).treeOid;
     const lintProbe = await probeUnitBaseline(ctx, lintKey, async () => withVerificationTree(
-      await scopedTaskLint(`base-lint-probe:${task.id}`, false, state.checkpointTreeOid)!.run(),
+      await scopedTaskLint(`base-lint-probe:${task.id}`, false, asTreeOid(state.checkpointTreeOid))!.run(),
       baselineWired,
     ));
     await candidate.restore();
@@ -405,8 +408,8 @@ export async function runTaskDeterministicGates(params: {
   );
   ctx.ledger.recordAttempt(generation, {
     attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
-    taskId: task.id,
-    baseCommit: state.checkpointTreeOid,
+    taskId: asTaskId(task.id),
+    baseTreeOid: asTreeOid(state.checkpointTreeOid),
     authoredTree: candidateTreeOid,
     status: 'failed',
     diagnostic: {

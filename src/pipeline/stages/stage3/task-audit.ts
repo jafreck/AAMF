@@ -3,7 +3,7 @@ import { basename, extname } from 'node:path';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
-import { resolvePolicySpec, type GateResult } from '../../../spec/index.js';
+import { asTaskId, asTreeOid, resolvePolicySpec, type GateResult } from '../../../spec/index.js';
 import {
   GateRunner,
   buildDiagnosticPack,
@@ -406,7 +406,7 @@ export async function evaluateAndRunTaskAudit(params: {
           allowedWritePaths,
         );
         await ctx.gitRepo.materializeTreeToDir(rebasedCandidateTreeOid, worktreePath);
-        effectiveCandidateTreeOid = rebasedCandidateTreeOid;
+        effectiveCandidateTreeOid = asTreeOid(rebasedCandidateTreeOid);
         rebasedOnAuditorRequest = true;
         apiEvoChangelogDiff = evo.changelogDiff;
         state.effectiveMaxAttempts += 1;
@@ -484,9 +484,9 @@ export async function evaluateAndRunTaskAudit(params: {
   );
   ctx.ledger.recordAttempt(generation, {
     attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
-    taskId: task.id,
-    baseCommit: state.checkpointTreeOid,
-    authoredTree: effectiveCandidateTreeOid,
+    taskId: asTaskId(task.id),
+    baseTreeOid: asTreeOid(state.checkpointTreeOid),
+    authoredTree: asTreeOid(effectiveCandidateTreeOid),
     status: 'failed',
     diagnostic: {
       reason: `${pack.summary}${apiEvoNote}`,

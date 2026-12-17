@@ -37,6 +37,20 @@ import {
   type UnitCertificate,
 } from '../spec/contracts.js';
 import {
+  RunIdSchema,
+  TaskIdSchema,
+  TreeOidSchema,
+  UnitIdSchema,
+  asRunId,
+  asTaskId,
+  asTreeOid,
+  asUnitId,
+  type RunId,
+  type TaskId,
+  type TreeOid,
+  type UnitId,
+} from '../spec/ids.js';
+import {
   FlowSnapshotPayloadSchema,
   GateFindingListSchema,
   IntentStateSchema,
@@ -69,7 +83,7 @@ export class StaleGenerationError extends Error {
 }
 
 export interface RunMetaRow {
-  readonly runId: string;
+  readonly runId: RunId;
   readonly generation: number;
   readonly planHash: string;
   readonly status: string;
@@ -97,7 +111,7 @@ export interface IntentRow {
 }
 
 export interface UnitRow {
-  readonly unitId: string;
+  readonly unitId: UnitId;
   readonly generation: number;
   readonly packageName?: string;
   readonly targetPath: string;
@@ -232,10 +246,11 @@ export interface TaskRow {
 
 export interface AttemptRow {
   readonly attemptId: string;
-  readonly taskId: string;
+  readonly taskId: TaskId;
   readonly generation: number;
-  readonly baseCommit: string;
-  readonly authoredTree?: string;
+  /** Base Git tree OID from which the attempt delta was authored (persisted in schema v2 column `attempts.base_commit`). */
+  readonly baseTreeOid: TreeOid;
+  readonly authoredTree?: TreeOid;
   readonly status: string;
   readonly diagnostic?: Record<string, unknown>;
   readonly createdAt: string;
@@ -400,7 +415,7 @@ export interface CommitIntentInput {
 }
 
 export interface UpsertUnitInput {
-  readonly unitId: string;
+  readonly unitId: UnitId | string;
   readonly packageName?: string;
   readonly targetPath: string;
   readonly status: string;
@@ -425,9 +440,9 @@ export interface UpsertTaskInput {
 
 export interface RecordAttemptInput {
   readonly attemptId: string;
-  readonly taskId: string;
-  readonly baseCommit: string;
-  readonly authoredTree?: string;
+  readonly taskId: TaskId;
+  readonly baseTreeOid: TreeOid;
+  readonly authoredTree?: TreeOid;
   readonly status: string;
   readonly diagnostic?: Record<string, unknown>;
   readonly createdAt?: string;
@@ -812,17 +827,18 @@ export class RunLedger {
    * initialized for the same `runId`.
    */
   initRun(input: {
-    readonly runId: string;
+    readonly runId: RunId | string;
     readonly planHash: string;
     readonly activeCommit: string;
     readonly status?: string;
     readonly generation?: number;
   }): RunMetaRow {
+    const runId = asRunId(input.runId);
     return this.withImmediateTx(undefined, () => {
       const existing = this.readRunMetaRow();
       if (existing) {
-        if (existing.runId !== input.runId) {
-          throw new Error(`Ledger already initialized for runId=${existing.runId}, cannot open for runId=${input.runId}`);
+        if (existing.runId !== runId) {
+          throw new Error(`Ledger already initialized for runId=${existing.runId}, cannot open for runId=${runId}`);
         }
         return existing;
       }
@@ -834,9 +850,9 @@ export class RunLedger {
           `INSERT INTO run_meta (run_id, generation, plan_hash, status, active_commit, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(input.runId, generation, input.planHash, status, input.activeCommit, now, now);
+        .run(runId, generation, input.planHash, status, input.activeCommit, now, now);
       return {
-        runId: input.runId,
+        runId,
         generation,
         planHash: input.planHash,
         status,
@@ -1346,6 +1362,7 @@ export class RunLedger {
   // ─── Units, Tasks & Attempts ──────────────────────────────────────────────
 
   upsertUnit(expectedGeneration: number, input: UpsertUnitInput): void {
+    const unitId = asUnitId(input.unitId);
     const parsedCert = input.cert ? UnitCertificateSchema.parse(input.cert) : undefined;
     const certJson = parsedCert ? JSON.stringify(parsedCert) : null;
     const unitVersion = input.unitVersion ?? parsedCert?.unitVersion ?? 0;
@@ -1367,7 +1384,7 @@ export class RunLedger {
              cert_json = excluded.cert_json`,
         )
         .run(
-          input.unitId,
+          unitId,
           expectedGeneration,
           input.packageName ?? null,
           input.targetPath,
@@ -1519,6 +1536,9 @@ export class RunLedger {
   }
 
   recordAttempt(expectedGeneration: number, input: RecordAttemptInput): void {
+    const taskId = asTaskId(input.taskId);
+    const baseTreeOid = asTreeOid(input.baseTreeOid);
+    const authoredTree = input.authoredTree !== undefined ? asTreeOid(input.authoredTree) : null;
     this.withImmediateTx(expectedGeneration, () => {
       const createdAt = input.createdAt ?? new Date().toISOString();
       this.db
@@ -1530,17 +1550,17 @@ export class RunLedger {
         )
         .run(
           input.attemptId,
-          input.taskId,
+          taskId,
           expectedGeneration,
-          input.baseCommit,
-          input.authoredTree ?? null,
+          baseTreeOid,
+          authoredTree,
           input.status,
           input.diagnostic ? JSON.stringify(input.diagnostic) : null,
           createdAt,
         );
       this.db
         .prepare('UPDATE tasks SET last_attempt_id = ? WHERE task_id = ?')
-        .run(input.attemptId, input.taskId);
+        .run(input.attemptId, taskId);
     });
   }
 
@@ -2680,7 +2700,7 @@ export class RunLedger {
       .get() as RawRow | undefined;
     if (!row) return undefined;
     return {
-      runId: str(row['run_id']),
+      runId: parseScalarWithSchema(row['run_id'], RunIdSchema, 'run_meta.run_id'),
       generation: num(row['generation']),
       planHash: str(row['plan_hash']),
       status: str(row['status']),
@@ -2719,7 +2739,7 @@ export class RunLedger {
   }
 
   private mapUnit(row: RawRow): UnitRow {
-    const unitId = str(row['unit_id']);
+    const unitId = parseScalarWithSchema(row['unit_id'], UnitIdSchema, 'units.unit_id');
     const packageName = optStr(row['package_name']);
     const unitCommit = optStr(row['unit_commit']);
     const certCommit = optStr(row['cert_commit']);
@@ -2774,10 +2794,12 @@ export class RunLedger {
     const diagRaw = optStr(row['diagnostic_json']);
     return {
       attemptId,
-      taskId: str(row['task_id']),
+      taskId: parseScalarWithSchema(row['task_id'], TaskIdSchema, `attempts.task_id (${attemptId})`),
       generation: num(row['generation']),
-      baseCommit: str(row['base_commit']),
-      ...(authoredTree !== undefined ? { authoredTree } : {}),
+      baseTreeOid: parseScalarWithSchema(row['base_commit'], TreeOidSchema, `attempts.base_commit (${attemptId})`),
+      ...(authoredTree !== undefined
+        ? { authoredTree: parseScalarWithSchema(authoredTree, TreeOidSchema, `attempts.authored_tree (${attemptId})`) }
+        : {}),
       status: str(row['status']),
       ...(diagRaw !== undefined
         ? { diagnostic: parseJsonWithSchema(diagRaw, JsonRecordSchema, `attempts.diagnostic_json (${attemptId})`) }

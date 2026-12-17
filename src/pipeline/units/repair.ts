@@ -1,4 +1,9 @@
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type {
+  UnitEditFinalizeContext,
+  UnitRepairContext,
+  UnitResolverLaunchContext,
+} from '../runtime/capabilities.js';
 import { stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { AssembledPrompt } from '../../agents/index.js';
@@ -13,7 +18,7 @@ import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../lan
 import { isPathInsidePrefix, overlayScopedDelta } from '../../workspace/paths.js';
 
 export async function finalizeScopedUnitEdit(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: UnitEditFinalizeContext;
   readonly unit: CompilationUnitSpec;
   readonly worktreePath: string;
   readonly baseTreeOid: string;
@@ -73,7 +78,7 @@ export function validateUnitScopedDiffs(
 }
 
 export async function launchUnitResolver(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: UnitResolverLaunchContext;
   readonly unitId: string;
   readonly generation: number;
   readonly prompt: AssembledPrompt;
@@ -128,7 +133,7 @@ export async function launchUnitResolver(input: {
  * temp-wiring leakage), and fails closed by restoring `pureTreeOid` on error.
  */
 export async function runBoundedUnitResolver(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: UnitRepairContext;
   readonly unit: CompilationUnitSpec;
   readonly label: string;
   readonly gatePrefix: string;
@@ -290,7 +295,7 @@ export async function runBoundedUnitResolver(input: {
 
 /** Unit repair policy: bounded resolver, strict ownership, pure-tree overlay, and fail-closed restoration. */
 export class UnitRepairEngine {
-  constructor(private readonly ctx: PipelineContext) {}
+  constructor(private readonly ctx: UnitRepairContext) {}
 
   launch(input: Omit<Parameters<typeof launchUnitResolver>[0], 'ctx'>) {
     return launchUnitResolver({ ...input, ctx: this.ctx });
