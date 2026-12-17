@@ -39,6 +39,24 @@ describe('migration policy', () => {
     expect(migrationPolicy.repair.auditBurndown({ openFindings: [{ id: 'x', severity: 'critical', category: 'audit', message: 'x' }], previousOpenBlockingCount: 1, previousOpenCriticalCount: 1, consecutiveZeroBurndownRounds: 2 }).stalled).toBe(true);
   });
 
+  it('preserves workspace semantic edits without finding IDs, ignores workspace API requests, and honors injected preservation', () => {
+    const semantic = { ok: false, errorKind: 'semantic', output: { resolvedFindingIds: [] } };
+    expect(migrationPolicy.repair.preservePartial(semantic, 'workspace')).toBe(true);
+    expect(migrationPolicy.repair.preservePartial(semantic, 'audit')).toBe(false);
+    expect(migrationPolicy.repair.disposition({ ...semantic, mode: 'workspace' })).toBe('candidate');
+    expect(migrationPolicy.repair.disposition({ ...semantic, output: { apiChangeRequest: {} }, mode: 'workspace' })).toBe('ignore-api');
+    expect(migrationPolicy.repair.disposition({ ok: true, output: { apiChangeRequest: {} }, mode: 'workspace' })).toBe('ignore-api');
+    expect(migrationPolicy.repair.disposition({ ...semantic, mode: 'audit' })).toBe('skip');
+    expect(migrationPolicy.repair.disposition({ ...semantic, mode: 'bounded', output: { apiChangeRequest: {} } })).toBe('reject-api');
+    expect(migrationPolicy.repair.disposition({ ...semantic, mode: 'workspace', cancelled: true })).toBe('cancelled');
+    expect(migrationPolicy.repair.disposition({ ok: false, errorKind: 'transport', output: {}, mode: 'workspace' })).toBe('skip');
+    const injected = {
+      ...migrationPolicy.repair,
+      preservePartial: () => false,
+    };
+    expect(injected.disposition({ ...semantic, mode: 'workspace' })).toBe('skip');
+  });
+
   it('chooses unit transitions and resume work independently of the stage', () => {
     expect(migrationPolicy.unit.resolveMode('wide-unit', 'stateful-unit-branch')).toBe('stateful-unit-branch');
     expect(migrationPolicy.unit.transitions({ mode: 'wide-unit', tasks: plan.tasks, completedTasks: new Set(['a']), spineDone: false, integrateDone: false })).toEqual(['spine', 'leaves', 'integrate', 'certify']);

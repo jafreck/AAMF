@@ -15,6 +15,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
+  AamfRuntime,
   MAX_WORK_PACKAGES_PER_BATCH,
   STAGE4_FLOW_ID,
   STAGE4_STATE_METADATA_KEY,
@@ -24,6 +25,8 @@ import {
   partitionFindingsDeterministically,
   serializeStage5AuditState,
 } from '../../../src/pipeline/index.js';
+import { orderedRepairDrain } from '../../../src/pipeline/convergence/execution.js';
+import { migrationPolicy } from '../../../src/policy/index.js';
 import {
   Stage4FlowStateSchema,
   parseMigrationSpec,
@@ -41,6 +44,7 @@ import {
   makeStage5AuditResponse,
   writeTargetFile,
 } from '../../helpers/stage4-5-harness.js';
+import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, makeStandardAgentHandler } from '../../helpers/chaos-pipeline-harness.js';
 
 const harness = createStage45Harness('stage4-remediation-tests');
 
@@ -49,6 +53,38 @@ afterAll(async () => {
 });
 
 describe('Stage 4 & Stage 5 deterministic connected-component partitioning & invariants', () => {
+  it('drains a contiguous completion prefix in input order without waiting for a straggler', async () => {
+    const seen: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const drain = orderedRepairDrain<string>(async (value) => {
+      if (value === 'first') await hold;
+      seen.push(value);
+    });
+    drain.submit(1, 'second');
+    drain.submit(0, 'first');
+    await Promise.resolve();
+    expect(seen).toEqual([]);
+    release();
+    await drain.finish();
+    expect(seen).toEqual(['first', 'second']);
+
+    const live: string[] = [];
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
+    const pipelined = orderedRepairDrain<string>((value) => {
+      live.push(value);
+      if (value === 'first') finish();
+    });
+    pipelined.submit(0, 'first');
+    await finished;
+    expect(live).toEqual(['first']);
+    pipelined.submit(2, 'third');
+    pipelined.submit(1, 'second');
+    await pipelined.finish();
+    expect(live).toEqual(['first', 'second', 'third']);
+  });
+
   it('unions findings strictly by shared repairPath without hub-unit collapse, routes pathless findings to <workspace>, and bin-packs overflow evenly by locality', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/u1.c'], dependsOn: [] },
@@ -184,6 +220,45 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
 });
 
 describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resolution runtime behavior', () => {
+  it('preserves a Stage 4 semantic failure with edits and no resolved IDs, including an ignored API request', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage4-partial-workspace', units: SIMPLE_TWO_UNITS, maxConvergenceRounds: 3 });
+    const file = 'crates/u1/src/impl_u1.rs';
+    let attempts = 0;
+    const handler = makeStandardAgentHandler([...SIMPLE_TWO_UNITS], {
+      resolver: async (req) => {
+        attempts++;
+        await writeTargetFile(req.cwd, file, 'pub fn repaired() {}\n');
+        const output = makeResolverOk('Partial fix; root lockfile remains to investigate', { status: 'failed' }).json;
+        return { json: { ...output, apiChangeRequest: { targetUnit: 'u2', kind: 'additive', reason: 'ignored', proposedApi: 'no coordinator' } } };
+      },
+    });
+    const result = await new AamfRuntime(ws.spec, {
+      ...harness.fakeWs.runtimeOptions, runId: 'run-stage4-partial-workspace',
+      sourceIndexService: createFakeSourceIndexService(ws.sourceDir, [
+        { path: 'src/alpha.c', symbolName: 'u1_fn' }, { path: 'src/beta.c', symbolName: 'u2_fn' },
+      ]),
+      backend: new MockBackendAdapter(),
+      sandbox: createMockSandbox(handler, async (req) => {
+        if (req.command === 'verify-oracle' && !(await readFile(join(req.cwd, file), 'utf8').catch(() => '')).includes('repaired')) {
+          return { exitCode: 1, stdout: '', stderr: 'same mismatch', durationMs: 1, timedOut: false };
+        }
+        return undefined;
+      }),
+      migrationPolicy: {
+        ...migrationPolicy,
+        repair: { ...migrationPolicy.repair, preservePartial: (result, mode) => {
+          expect(mode).toBe('workspace');
+          return migrationPolicy.repair.preservePartial(result, mode);
+        } },
+      },
+    }).run({ until: 'oracle' });
+    expect(result.stage4?.operatorOraclePassed).toBe(true);
+    expect(attempts).toBe(1);
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-stage4-partial-workspace' });
+    const entries = await repo.readTreeEntries(result.stage4!.oracleTree);
+    expect(await repo.readBlob(entries.get(file)!.oid)).toContain('repaired');
+  });
+
   it('blocks a prohibited serial manifest repair before build while preserving targeted lockfile updates', async () => {
     const label = 'guard-serial-manifest';
     const ws = await harness.setupWorkspace({

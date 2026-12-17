@@ -41,6 +41,7 @@ import {
   isPureTimeoutOracleFailure,
   normalizeRepoRelativePath,
   partitionStage4FailureClusters,
+  partitionFindingsDeterministically,
   reconcileStage4PendingHandoff,
   resolveClusterPathBoundaries,
   validateOwnershipBlockedFindings,
@@ -3592,7 +3593,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         resolver: async (req) => {
           if (req.prompt.includes('`alpha`')) {
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n');
-            return { json: { status: 'completed', summary: 'fast cluster 0', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
+            return { json: { status: 'failed', summary: 'fast cluster 0 partial edit', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
           }
           // Cluster 1 waits until Cluster 0's merge verification has already started!
           await Promise.race([
@@ -3920,6 +3921,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       maxClusters: 3,
       units,
     });
+
     expect(partition.clusters).toHaveLength(2);
     const capiCluster = partition.clusters.find((c) => c.targetUnits.includes('capi'));
     const compilerEngineCluster = partition.clusters.find((c) => c.targetUnits.includes('engine'));
@@ -4145,6 +4147,31 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     );
     expect(partialRecon.activeInCurrentRound.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:busy']);
     expect(partialRecon.cleared.map((b) => b.rawFindingId)).toEqual(['unwired:pragma:threads']);
+  });
+
+  it('keeps hub-unit files separate in batches but joins same-unit wave families and overlaps in distinct units', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'hub', name: 'Hub', targetPath: 'crates/hub', sourceFiles: ['src/hub.c'], dependsOn: [] },
+      { id: 'other', name: 'Other', targetPath: 'crates/other', sourceFiles: ['src/other.c'], dependsOn: ['hub'] },
+    ];
+    const findings = [
+      { id: 'a', severity: 'critical' as const, category: 'parity', filePath: 'crates/hub/src/a.rs', repairPaths: ['crates/hub/src/a.rs'], message: 'a' },
+      { id: 'b', severity: 'critical' as const, category: 'parity', filePath: 'crates/hub/src/b.rs', repairPaths: ['crates/hub/src/b.rs'], message: 'b' },
+      { id: 'c', severity: 'critical' as const, category: 'parity', filePath: 'crates/other/src/c.rs', repairPaths: ['crates/other/src/c.rs'], message: 'c' },
+      { id: 'd', severity: 'critical' as const, category: 'parity', filePath: 'crates/other/src/d.rs', repairPaths: ['crates/other/src/d.rs'], message: 'd' },
+    ];
+    const batch = partitionFindingsDeterministically(findings, units);
+    expect(batch.map((group) => group.findings.map((f) => f.id))).toEqual([['a'], ['b'], ['c'], ['d']]);
+    const wave = partitionStage4FailureClusters({
+      maxClusters: 2, units, results: [{ gateName: 'audit', tier: 3, passed: false, treeOid: 'a'.repeat(40), durationMs: 1, findings }],
+    });
+    expect(wave.clusters.map((cluster) => cluster.targetUnits)).toEqual([['hub'], ['other']]);
+    const overlap = partitionStage4FailureClusters({
+      maxClusters: 2, units, results: [{ gateName: 'audit', tier: 3, passed: false, treeOid: 'a'.repeat(40), durationMs: 1, findings: findings.map((f) =>
+        f.id === 'b' ? { ...f, repairPaths: ['crates/hub/src/b.rs', 'crates/other/src/c.rs'] } : f,
+      ) }],
+    });
+    expect(overlap.fallbackReason).toBe('overlapping-repair-footprints');
   });
 
   it('schedules a guaranteed serial follow-up on the merged tree when one wave worker succeeds and another reports ownership-blocked findings (including partial edits)', async () => {

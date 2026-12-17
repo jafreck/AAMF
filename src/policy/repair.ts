@@ -2,7 +2,7 @@ import type { GateFinding, GateResult } from '../spec/contracts.js';
 
 export type RepairStrategy = 'serial' | 'wave' | 'batch';
 export type AuditRepairAction = 'skip' | 'confirm' | 'remediate';
-export type ResolverDisposition = 'cancelled' | 'skip' | 'reject-api' | 'defer-api' | 'dispatch-api' | 'candidate';
+export type ResolverDisposition = 'cancelled' | 'skip' | 'reject-api' | 'ignore-api' | 'defer-api' | 'dispatch-api' | 'candidate';
 export const MAX_AUDIT_BURNDOWN_ROUNDS = 3;
 
 export interface RepairStrategyInput {
@@ -55,27 +55,32 @@ export function shouldPreservePartialRepair(result: {
   readonly ok: boolean;
   readonly errorKind?: string;
   readonly output?: { readonly resolvedFindingIds?: readonly string[]; readonly apiChangeRequest?: unknown };
-}, mode: 'unit' | 'audit' = 'unit'): boolean {
+}, mode: 'unit' | 'audit' | 'workspace' = 'unit'): boolean {
   if (result.ok || result.errorKind !== 'semantic' || !result.output) return false;
-  return mode === 'unit' || result.output.apiChangeRequest !== undefined || (result.output.resolvedFindingIds?.length ?? 0) > 0;
+  // Full-workspace repair can land incremental edits without a claimed finding;
+  // isolated audit repair retains its stricter evidence requirement.
+  return mode !== 'audit' || result.output.apiChangeRequest !== undefined || (result.output.resolvedFindingIds?.length ?? 0) > 0;
 }
 
 export function hasBlockingFindings(findings: readonly GateFinding[]): boolean {
   return findings.some((finding) => finding.severity === 'critical' || finding.severity === 'major');
 }
 
-export function resolverDisposition(input: {
+export function resolverDisposition(this: { readonly preservePartial?: typeof shouldPreservePartialRepair } | void, input: {
   readonly ok: boolean;
   readonly errorKind?: string;
   readonly cancelled?: boolean;
   readonly output?: { readonly apiChangeRequest?: unknown; readonly resolvedFindingIds?: readonly string[] };
-  readonly mode: 'unit' | 'audit' | 'bounded';
+  readonly mode: 'unit' | 'audit' | 'bounded' | 'workspace';
   readonly isolated?: boolean;
 }): ResolverDisposition {
   if (input.cancelled || (!input.ok && input.errorKind === 'cancelled')) return 'cancelled';
-  if (!input.ok && !shouldPreservePartialRepair(input, input.mode === 'audit' ? 'audit' : 'unit')) return 'skip';
+  const preservePartial = this?.preservePartial ?? shouldPreservePartialRepair;
+  const partialMode = input.mode === 'audit' ? 'audit' : input.mode === 'workspace' ? 'workspace' : 'unit';
+  if (!input.ok && !preservePartial(input, partialMode)) return 'skip';
   if (input.output?.apiChangeRequest !== undefined) {
     if (input.mode === 'bounded') return 'reject-api';
+    if (input.mode === 'workspace') return 'ignore-api';
     return input.isolated ? 'defer-api' : 'dispatch-api';
   }
   return 'candidate';

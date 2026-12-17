@@ -29,6 +29,7 @@ import {
 import {
   ConvergenceRounds, readIntegrationTip, evaluateFailureSignatureProgress, flushStageCheckpointMetadata, isOracleGateRow, prepareStageCheckpointForResume, resolveConvergenceCacheKey, runFullVerification, type FullVerifyOutcome, } from '../../convergence/helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
+import { withRepairLease } from '../../convergence/execution.js';
 import {
   buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from '../../convergence/remediation.js';
 import {
@@ -682,14 +683,10 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         extraSections['Upstream Source Context'] = serialSourceContext;
                       }
 
-                      const repairLease = await ctx.worktreePool.acquire(activeCommit, {
-                        leaseId: `stage4-resolver-${scopeLabel}-a${globalRound}-${randomUUID().slice(0, 6)}`,
-                        ...(hasCacheSeed
-                          ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey }
-                          : {}),
-                      });
-
-                      try {
+                      await withRepairLease(ctx, activeCommit, {
+                        leaseId: `stage4-resolver-${scopeLabel}-a${globalRound}`,
+                        cacheKey, persistProgress: true,
+                      }, async (repairLease) => {
                         const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
                         const prompt = await ctx.promptAssembler.assemble({
                           role: 'resolver',
@@ -723,17 +720,18 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                           readOnlyDirs: [roundDiagDir],
                           attempt: globalRound,
                         });
-                        if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-                          throw new Error(`Stage 4 resolver cancelled on attempt ${globalRound}: ${resolved.error}`);
+                        const disposition = getMigrationPolicy(ctx).repair.disposition({
+                          ...resolved, cancelled: ctx.signal?.aborted, mode: 'workspace',
+                        });
+                        if (disposition === 'cancelled') {
+                          throw new Error(`Stage 4 resolver cancelled on attempt ${globalRound}: ${resolved.ok ? 'abort requested' : resolved.error}`);
                         }
-                        const canPreservePartial =
-                          !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-                        if (!resolved.ok && !canPreservePartial) {
-                          throw new Error(`Stage 4 resolver failed on attempt ${globalRound}: ${resolved.error}`);
+                        if (disposition === 'skip') {
+                          throw new Error(`Stage 4 resolver failed on attempt ${globalRound}: ${resolved.ok ? 'migration policy skipped resolver output' : resolved.error}`);
                         }
 
                         const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-                        const emittedApiReq = Boolean(resolverOut.apiChangeRequest);
+                        const emittedApiReq = disposition === 'ignore-api';
                         const snap = await snapshotWithManifestAwareLockfiles(
                           ctx,
                           activeTree,
@@ -808,10 +806,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                             );
                           }
                         }
-                      } finally {
-                        await repairLease.release();
-                        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-                      }
+                      });
                     },
                   );
                   checkpointState(execCtx);

@@ -9,13 +9,11 @@
  */
 
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
-import { randomUUID } from 'node:crypto';
 import type { ResolverOutput } from '../../../agents/index.js';
 import type {
   CompilationUnitSpec, GateFinding, GateResult, Stage4OwnershipBlockedFinding, } from '../../../spec/contracts.js';
 import {
   type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../../../verification/index.js';
-import type { WorktreeLease } from '../../../workspace/index.js';
 import { boundLine, extractStage4FailureItems, normalizeFailureReason, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
 export { boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
 export { runWarmDeterministicGates } from '../../convergence/policy.js';
@@ -24,6 +22,9 @@ import { isPathUnderPrefix, normalizeRepoRelativePath, normalizeUniqueRepoRelati
 export { normalizeRepoRelativePath, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { SpanStatus } from '../../../workspace/run-ledger.js';
 import { runWarmDeterministicGates, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
+import { connectedRepairComponents, packRepairComponents } from '../../convergence/partition.js';
+import { orderedRepairDrain, repairCheckLease, withRepairLease, type RepairCandidate, type RepairNoEdits } from '../../convergence/execution.js';
+import { getMigrationPolicy } from '../../../policy/index.js';
 import {
   buildSourceContextSection, mergeCandidateWithResolution, } from '../../convergence/remediation.js';
 import {
@@ -302,21 +303,6 @@ export function partitionStage4FailureClusters(
   // Combine families with overlapping repair footprints (shared targetUnit or
   // overlapping explicit repairPaths) into indivisible ownership groups via
   // union-find, without merging along static compilation-unit dependencies.
-  const parent = families.map((_, i) => i);
-  const findRoot = (x: number): number => {
-    let curr = x;
-    while (parent[curr] !== curr) {
-      parent[curr] = parent[parent[curr]!]!;
-      curr = parent[curr]!;
-    }
-    return curr;
-  };
-  const unionIdx = (a: number, b: number): void => {
-    const ra = findRoot(a);
-    const rb = findRoot(b);
-    if (ra !== rb) parent[rb] = ra;
-  };
-
   const unitTargetPathById = new Map<string, string>();
   for (const unit of input.units ?? []) {
     const norm = normalizeUnitTargetPath(unit.targetPath);
@@ -340,46 +326,25 @@ export function partitionStage4FailureClusters(
     return [...paths].sort();
   });
 
-  for (let i = 0; i < families.length; i++) {
-    const famA = families[i]!;
-    const footA = effectiveFootprints[i]!;
-    for (let j = i + 1; j < families.length; j++) {
-      const famB = families[j]!;
-      const footB = effectiveFootprints[j]!;
-      const sharesUnit = famA.targetUnits.some((u) => famB.targetUnits.includes(u));
-      const sharesFootprint =
-        !sharesUnit
-        && footA.length > 0
-        && footB.length > 0
-        && footA.some((pa) => footB.some((pb) => pathsOverlapHierarchy(pa, pb)));
-      if (sharesUnit || sharesFootprint) {
-        unionIdx(i, j);
-      }
+  const familyComponents = connectedRepairComponents(families.map((family, index) => ({ family, index })), {
+    keys: ({ family }) => family.targetUnits.map((unit) => `unit:${unit}`),
+    overlaps: (a, b) => {
+      const footA = effectiveFootprints[a.index]!;
+      const footB = effectiveFootprints[b.index]!;
+      return footA.some((pa) => footB.some((pb) => pathsOverlapHierarchy(pa, pb)));
+    },
+  });
+  const groups = familyComponents.map((component) => {
+    const group = { families: [] as string[], targetUnits: new Set<string>(), items: [] as Stage4FailureItem[] };
+    for (const { family } of component) {
+      group.families.push(family.family);
+      for (const u of family.targetUnits) group.targetUnits.add(u);
+      group.items.push(...byFamily.get(family.family)!);
     }
-  }
+    return group;
+  });
 
-  const groupMap = new Map<
-    number,
-    {
-      families: string[];
-      targetUnits: Set<string>;
-      items: Stage4FailureItem[];
-    }
-  >();
-  for (let i = 0; i < families.length; i++) {
-    const root = findRoot(i);
-    let group = groupMap.get(root);
-    if (!group) {
-      group = { families: [], targetUnits: new Set<string>(), items: [] };
-      groupMap.set(root, group);
-    }
-    const fam = families[i]!;
-    group.families.push(fam.family);
-    for (const u of fam.targetUnits) group.targetUnits.add(u);
-    group.items.push(...byFamily.get(fam.family)!);
-  }
-
-  const ownershipGroups = [...groupMap.values()].sort(
+  const ownershipGroups = groups.sort(
     (a, b) =>
       b.items.length - a.items.length
       || (a.families[0] ?? '').localeCompare(b.families[0] ?? ''),
@@ -396,28 +361,14 @@ export function partitionStage4FailureClusters(
 
   // Greedy LPT bin-packing: keep every ownership group intact inside a single cluster
   const clusterCount = Math.min(input.maxClusters, ownershipGroups.length);
-  const buckets: Array<{
-    families: string[];
-    targetUnits: Set<string>;
-    items: Stage4FailureItem[];
-  }> = Array.from({ length: clusterCount }, () => ({
-    families: [],
-    targetUnits: new Set<string>(),
-    items: [],
+  const buckets = packRepairComponents(ownershipGroups, {
+    count: clusterCount,
+    weight: (group) => group.items.length,
+  }).map((groups) => ({
+    families: groups.flatMap((group) => group.families),
+    targetUnits: new Set(groups.flatMap((group) => [...group.targetUnits])),
+    items: groups.flatMap((group) => group.items),
   }));
-
-  for (const group of ownershipGroups) {
-    let targetBucketIdx = 0;
-    for (let i = 1; i < buckets.length; i++) {
-      if (buckets[i]!.items.length < buckets[targetBucketIdx]!.items.length) {
-        targetBucketIdx = i;
-      }
-    }
-    const bucket = buckets[targetBucketIdx]!;
-    bucket.families.push(...group.families);
-    for (const u of group.targetUnits) bucket.targetUnits.add(u);
-    bucket.items.push(...group.items);
-  }
 
   const clusters: Stage4FailureCluster[] = buckets
     .filter((b) => b.items.length > 0)
@@ -524,10 +475,8 @@ export function buildStage4FailureManifestJson(
 }
 
 type WaveWorkerOutcome =
-  | {
+  | (RepairCandidate & {
       readonly cluster: Stage4FailureCluster;
-      readonly status: 'candidate';
-      readonly candidateTreeOid: string;
       readonly assignedFindings: readonly GateFinding[];
       readonly invocationId: string;
       readonly model: string;
@@ -535,17 +484,16 @@ type WaveWorkerOutcome =
       readonly costUsd: number;
       readonly ownershipBlockedFindings?: readonly Stage4OwnershipBlockedFinding[];
       readonly summary?: string;
-    }
-  | {
+    })
+  | (RepairNoEdits & {
       readonly cluster: Stage4FailureCluster;
-      readonly status: 'no-edits';
       readonly invocationId: string;
       readonly model: string;
       readonly durationMs: number;
       readonly costUsd: number;
       readonly ownershipBlockedFindings?: readonly Stage4OwnershipBlockedFinding[];
       readonly summary?: string;
-    }
+    })
   | {
       readonly cluster: Stage4FailureCluster;
       readonly status: 'failed';
@@ -988,13 +936,12 @@ export async function runStage4ParallelWave(
   let failedCount = 0;
   let candidateCount = 0;
   let lastCheckLeasePromoted = false;
-  let checkLease: WorktreeLease | undefined;
   let mergeSpanId: string | undefined;
   let mergeError: unknown;
-  let nextMergeIndex = 0;
-  let mergeChain: Promise<void> = Promise.resolve();
-  const completedByIndex = new Map<number, WaveWorkerOutcome>();
   const outcomeByCluster = new Map<number, Stage4WaveClusterOutcome>();
+  const checkLease = repairCheckLease(ctx, verifiedCommit, {
+    leaseId: `stage4-wave-check-r${attempt}`, cacheKey: input.stage4CacheKey,
+  });
 
   const ensureMergeSpanStarted = (): void => {
     if (mergeSpanId || !ctx.startSpan) return;
@@ -1012,18 +959,6 @@ export async function runStage4ParallelWave(
       },
     });
     ctx.progress.notify();
-  };
-
-  const getCheckLease = async (): Promise<WorktreeLease> => {
-    if (!checkLease) {
-      checkLease = await ctx.worktreePool.acquire(verifiedCommit, {
-        leaseId: `stage4-wave-check-r${attempt}-${randomUUID().slice(0, 6)}`,
-        ...(ctx.languagePack.cacheSeed
-          ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: input.stage4CacheKey }
-          : {}),
-      });
-    }
-    return checkLease;
   };
 
   const processCandidate = async (
@@ -1087,7 +1022,7 @@ export async function runStage4ParallelWave(
       mergedCommit,
       mergedTree,
       candidateTree: candidate.candidateTreeOid,
-      getCheckLease,
+      getCheckLease: checkLease.get,
       verifyInLease: async (lease, treeOid, changedManifestPaths, suffix) => {
         return runWarmDeterministicGates(
           ctx,
@@ -1191,18 +1126,10 @@ export async function runStage4ParallelWave(
     });
   };
 
-  const drainReadyOutcomes = (): void => {
-    while (completedByIndex.has(nextMergeIndex)) {
-      const idx = nextMergeIndex;
-      nextMergeIndex += 1;
-      const wo = completedByIndex.get(idx)!;
+  const drain = orderedRepairDrain<WaveWorkerOutcome>((wo) => {
       if (wo.status === 'candidate') {
         candidateCount += 1;
-        mergeChain = mergeChain
-          .then(() => processCandidate(wo))
-          .catch((err) => {
-            if (mergeError === undefined) mergeError = err;
-          });
+        return processCandidate(wo);
       } else if (wo.status === 'no-edits') {
         noEditCount += 1;
         outcomeByCluster.set(wo.cluster.clusterIndex, {
@@ -1233,8 +1160,7 @@ export async function runStage4ParallelWave(
           error: boundLine(wo.error),
         });
       }
-    }
-  };
+  });
 
   // 1 & 2. Launch K isolated warm worktree resolvers concurrently and pipeline merges
   const settledOutcomes = await Promise.allSettled(
@@ -1262,14 +1188,9 @@ export async function runStage4ParallelWave(
             },
           },
           async (_workerSpanId, setSpanResult): Promise<WaveWorkerOutcome> => {
-            const lease = await ctx.worktreePool.acquire(verifiedCommit, {
-              leaseId: `stage4-wave-r${attempt}-w${idx}-${randomUUID().slice(0, 6)}`,
-              ...(ctx.languagePack.cacheSeed
-                ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: input.stage4CacheKey }
-                : {}),
-            });
-
-            try {
+            return withRepairLease(ctx, verifiedCommit, {
+              leaseId: `stage4-wave-r${attempt}-w${idx}`, cacheKey: input.stage4CacheKey,
+            }, async (lease) => {
               const boundaries = boundariesByCluster.get(cluster.clusterIndex) ?? {
                 ownedPaths: [],
                 siblingOwnedPaths: [],
@@ -1370,35 +1291,38 @@ export async function runStage4ParallelWave(
                 ...(summary ? { summary } : {}),
               };
 
-              if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+              const disposition = getMigrationPolicy(ctx).repair.disposition({
+                ...resolved, cancelled: ctx.signal?.aborted, mode: 'workspace',
+              });
+              if (disposition === 'cancelled') {
+                const error = resolved.ok ? 'Abort requested' : resolved.error;
                 setSpanResult({
                   status: 'cancelled',
-                  meta: { ...baseMeta, workerStatus: 'cancelled', error: resolved.error },
+                  meta: { ...baseMeta, workerStatus: 'cancelled', error },
                 });
                 return {
                   cluster,
                   status: 'cancelled',
-                  error: resolved.error,
+                  error,
                   invocationId,
                   model,
                   durationMs,
                   costUsd,
                 };
               }
-              const canPreservePartial =
-                !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-              if (!resolved.ok && !canPreservePartial) {
+              if (disposition === 'skip') {
+                const error = resolved.ok ? 'Migration policy skipped resolver output' : resolved.error;
                 ctx.logger.warn(
-                  `Stage 4 wave round ${attempt} worker ${idx + 1}/${totalWorkers} (${cluster.label}) failed: ${resolved.error}`,
+                  `Stage 4 wave round ${attempt} worker ${idx + 1}/${totalWorkers} (${cluster.label}) failed: ${error}`,
                 );
                 setSpanResult({
                   status: 'failed',
-                  meta: { ...baseMeta, workerStatus: 'failed', error: resolved.error },
+                  meta: { ...baseMeta, workerStatus: 'failed', error },
                 });
                 return {
                   cluster,
                   status: 'failed',
-                  error: resolved.error,
+                  error,
                   invocationId,
                   model,
                   durationMs,
@@ -1463,13 +1387,10 @@ export async function runStage4ParallelWave(
                 ...(ownershipBlockedFindings.length > 0 ? { ownershipBlockedFindings } : {}),
                 ...(summary ? { summary } : {}),
               };
-            } finally {
-              await lease.release();
-            }
+            });
           },
         );
-        completedByIndex.set(cluster.clusterIndex, outcome);
-        drainReadyOutcomes();
+        drain.submit(cluster.clusterIndex, outcome);
         return outcome;
       } finally {
         ctx.progress.notify();
@@ -1478,7 +1399,11 @@ export async function runStage4ParallelWave(
   );
 
   // Wait for any in-flight pipelined merges before finalizing leases and spans
-  await mergeChain;
+  try {
+    await drain.finish();
+  } catch (err) {
+    mergeError = err;
+  }
 
   const firstRejected = settledOutcomes.find(
     (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected',
@@ -1504,15 +1429,14 @@ export async function runStage4ParallelWave(
   );
 
   try {
-    if (!finalError && lastCheckLeasePromoted && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
+    const lease = checkLease.getIfAcquired();
+    if (!finalError && lastCheckLeasePromoted && lease?.cacheDir && ctx.languagePack.cacheSeed) {
       await ctx.worktreePool
-        .promoteSeed(checkLease.cacheDir, input.stage4CacheKey, ctx.languagePack.cacheSeed)
+        .promoteSeed(lease.cacheDir, input.stage4CacheKey, ctx.languagePack.cacheSeed)
         .catch(() => undefined);
     }
   } finally {
-    if (checkLease) {
-      await checkLease.release();
-    }
+    await checkLease.release();
     if (!finalError) {
       ensureMergeSpanStarted();
     }
