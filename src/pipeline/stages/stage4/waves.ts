@@ -1123,7 +1123,7 @@ export async function runStage4ParallelWave(
 
     if (mergeOutcome.status === 'merged') {
       const promoted = await promotion.promote({
-        opId: `remediation:stage4-wave:${attempt}:${candidate.cluster.clusterId}`,
+        operationKey: `remediation:stage4-wave:${attempt}:${candidate.cluster.clusterId}`,
         baseCommit: mergedCommit,
         baseTree: mergedTree,
         resultTree: mergeOutcome.treeOid,

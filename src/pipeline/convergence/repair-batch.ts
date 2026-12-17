@@ -8,7 +8,7 @@ import { recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped } f
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../types.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
-import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
+import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 import { repairCandidatePolicy, runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
 
 export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
@@ -46,11 +46,11 @@ export async function resumeRemediationBatch(
   return executeRemediationBatch(input, recovered.batch, recovered.recoveredPackageIds);
 }
 
-export function remediationPackageOpId(batchId: string, packageId: string): string {
+function remediationPackageKey(batchId: string, packageId: string): string {
   return `remediation:${batchId}:package:${packageId}`;
 }
 
-function remediationWaveOpId(batchId: string, packageIds: readonly string[]): string {
+function remediationWaveKey(batchId: string, packageIds: readonly string[]): string {
   return `remediation:${batchId}:wave:${[...packageIds].sort().join(',')}`;
 }
 
@@ -84,9 +84,11 @@ export async function recoverRemediationBatchFence(
       || receipt.expectedParentCommit !== parent
       || await ctx.gitRepo.getCommitTree(landedCommit) !== receipt.resultTreeOid) return undefined;
     const pending = packages.filter((p) => p.status === 'pending');
-    const individual = pending.find((p) => receipt.opId === remediationPackageOpId(batch.batchId, p.id));
+    const operationKey = repairPromotionKey(receipt.opId);
+    if (!operationKey) return undefined;
+    const individual = pending.find((p) => operationKey === remediationPackageKey(batch.batchId, p.id));
     const prefix = `remediation:${batch.batchId}:wave:`;
-    const waveIds = receipt.opId.startsWith(prefix) ? receipt.opId.slice(prefix.length).split(',') : [];
+    const waveIds = operationKey.startsWith(prefix) ? operationKey.slice(prefix.length).split(',') : [];
     const wave = waveIds.length > 0 && waveIds.every((id) => pending.some((p) => p.id === id))
       && new Set(waveIds).size === waveIds.length ? pending.filter((p) => waveIds.includes(p.id)) : [];
     if (!individual && wave.length === 0) return undefined;
@@ -266,7 +268,7 @@ async function executeRemediationBatch(
     const first = candidates[0]!.pkg;
     const ids = candidates.map((c) => c.pkg.id);
     const promoted = await promotion.promote({
-      opId: wave ? remediationWaveOpId(batch.batchId, ids) : remediationPackageOpId(batch.batchId, first.id),
+      operationKey: wave ? remediationWaveKey(batch.batchId, ids) : remediationPackageKey(batch.batchId, first.id),
       baseCommit: activeCommit,
       baseTree: activeTree,
       resultTree,

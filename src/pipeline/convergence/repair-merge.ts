@@ -54,7 +54,7 @@ export function verifyRepairCandidate(
 }
 
 export interface RepairPromotionInput {
-  readonly opId: string;
+  readonly operationKey: string;
   readonly baseCommit: string;
   readonly baseTree: string;
   readonly resultTree: string;
@@ -66,17 +66,23 @@ export interface RepairPromotionInput {
   readonly stage?: RemediationStage;
 }
 
+export function repairPromotionKey(opId: string): string | undefined {
+  const suffix = /:attempt:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.exec(opId);
+  return suffix && suffix.index > 0 ? opId.slice(0, suffix.index) : undefined;
+}
+
 /** Sole integration authority for verified repair candidates; workers and merge reconciliation never promote. */
 export class RepairPromotionCoordinator {
   constructor(private readonly ctx: PipelineContext) {}
 
   async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
     if (input.verification && !input.verification.passed) {
-      throw new Error(`Cannot promote unverified repair ${input.opId}`);
+      throw new Error(`Cannot promote unverified repair ${input.operationKey}`);
     }
     const diffs = input.diffs ?? await this.ctx.gitRepo.diffTrees(input.baseTree, input.resultTree);
     const promoted = await this.ctx.gitRepo.promote(this.ctx.ledger, {
-      opId: input.opId,
+      // Aborted SQLite intents retain their IDs; a retry shares the logical key, not the intent ID.
+      opId: `${input.operationKey}:attempt:${randomUUID()}`,
       generation: this.ctx.getGeneration(),
       planHash: this.ctx.getRunPlanHash(),
       kind: 'repair',
