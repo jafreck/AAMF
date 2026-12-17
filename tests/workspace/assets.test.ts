@@ -167,6 +167,48 @@ describe('materializeDeclaredAssets', () => {
     expect(warn).toHaveBeenCalledTimes(2);
   });
 
+  it('canonicalizes symlinked ancestors for absolute internal links and preserves missing destination components', async () => {
+    const { root, source, target, logger, warn } = await fixture();
+    const ancestorAlias = join(root, 'ancestor-alias');
+    await symlink(root, ancestorAlias);
+    const sourceAlias = join(ancestorAlias, 'source');
+    const targetAlias = join(ancestorAlias, 'target');
+    await mkdir(join(source, 'actual'));
+    await writeFile(join(source, 'actual', 'file'), 'source');
+    await symlink(join(ancestorAlias, 'source', 'actual', 'file'), join(source, 'via-alias'));
+    await symlink(join(source, 'actual', 'file'), join(source, 'via-canonical'));
+    await symlink(join(ancestorAlias, 'target', 'future'), join(target, 'via-alias'));
+
+    expect(await materializeDeclaredAssets(source, [
+      asset('via-alias', 'via-canonical-root'),
+      asset('via-canonical', 'via-alias/nested/file'),
+    ], target, logger)).toEqual(['via-canonical-root', 'via-alias/nested/file']);
+    expect(await materializeDeclaredAssets(sourceAlias, [
+      asset('via-canonical', 'via-alias/nested/other'),
+    ], targetAlias, logger)).toEqual(['via-alias/nested/other']);
+    expect(await readFile(join(target, 'via-canonical-root'), 'utf8')).toBe('source');
+    expect(await readFile(join(target, 'future', 'nested', 'file'), 'utf8')).toBe('source');
+    expect(await readFile(join(target, 'future', 'nested', 'other'), 'utf8')).toBe('source');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('skips missing sources beneath regular files and continues to later valid assets', async () => {
+    const { source, target, logger, warn } = await fixture();
+    await writeFile(join(source, 'regular'), 'not a directory');
+    await symlink('regular', join(source, 'link'));
+    await writeFile(join(source, 'valid'), 'valid');
+    expect(await materializeDeclaredAssets(source, [
+      asset('regular/child', 'invalid'),
+      asset('link/child/deeper', 'invalid-link'),
+      asset('valid', 'valid'),
+    ], target, logger)).toEqual(['valid']);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls.every(([message]) => message.includes('not found'))).toBe(true);
+    expect(await readFile(join(target, 'valid'), 'utf8')).toBe('valid');
+    await expect(lstat(join(target, 'invalid'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(lstat(join(target, 'invalid-link'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('rejects link cycles and reports missing sources without treating them as unsafe', async () => {
     const { source, target, logger, warn } = await fixture();
     await symlink('b', join(source, 'a'));

@@ -8,7 +8,7 @@ import { ensureDir, isPathInsideRoot } from '../util/fs.js';
 class UnsafeAssetPath extends Error {}
 
 function isMissing(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+  return error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR');
 }
 
 function assetRelativePath(raw: string): string | undefined {
@@ -19,18 +19,20 @@ function assetRelativePath(raw: string): string | undefined {
   return norm && norm !== '.' ? norm : undefined;
 }
 
-/** Resolve existing symlinks in a configured root, including when its final components do not exist yet. */
+/** Canonicalize existing ancestors and the root itself, preserving missing components. */
 async function probeRoot(path: string, links = 0): Promise<string> {
+  const parent = dirname(path);
+  if (parent === path) return path;
+  const canonicalParent = await probeRoot(parent, links);
+  const canonicalPath = resolve(canonicalParent, basename(path));
   try {
-    const info = await lstat(path);
-    if (!info.isSymbolicLink()) return path;
-    if (links >= 40) throw new UnsafeAssetPath(`Symlink cycle at "${path}"`);
-    return probeRoot(resolve(dirname(path), await readlink(path)), links + 1);
+    const info = await lstat(canonicalPath);
+    if (!info.isSymbolicLink()) return canonicalPath;
+    if (links >= 40) throw new UnsafeAssetPath(`Symlink cycle at "${canonicalPath}"`);
+    return probeRoot(resolve(canonicalParent, await readlink(canonicalPath)), links + 1);
   } catch (error) {
     if (!isMissing(error)) throw error;
-    const parent = dirname(path);
-    if (parent === path) throw error;
-    return resolve(await probeRoot(parent, links), basename(path));
+    return canonicalPath;
   }
 }
 
@@ -60,11 +62,9 @@ async function probeAssetPath(root: string, relativePath: string): Promise<strin
     }
     if (++links > 40) throw new UnsafeAssetPath(`Symlink cycle at "${path}"`);
     const link = resolve(dirname(path), await readlink(path));
-    let rel = relative(canonicalRoot, link);
-    if (!isPathInsideRoot(canonicalRoot, link)) {
-      if (!isPathInsideRoot(root, link)) throw new UnsafeAssetPath(`Symlink at "${path}" escapes asset root`);
-      rel = relative(root, link);
-    }
+    const canonicalLink = resolve(await probeRoot(dirname(link)), basename(link));
+    if (!isPathInsideRoot(canonicalRoot, canonicalLink)) throw new UnsafeAssetPath(`Symlink at "${path}" escapes asset root`);
+    const rel = relative(canonicalRoot, canonicalLink);
     pending = [...(rel ? rel.split(sep) : []), ...pending];
     current = canonicalRoot;
   }
