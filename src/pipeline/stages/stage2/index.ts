@@ -17,6 +17,7 @@ import type { Stage2Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
 import {
   buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
+import { isScaffoldStatePath } from '../../../languages/scaffold-command.js';
 import type { ScaffoldResult } from '../../../languages/types.js';
 import type { CompilationUnitSpec } from '../../../spec/contracts.js';
 import { ensureDir, writeJson } from '../../../util/fs.js';
@@ -107,6 +108,9 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
                   compilationUnits: toCompilationUnitSpecs(proposal.units),
                   buildCommand: ctx.spec.target.commands.build,
                   customPacks: ctx.spec.languages,
+                  sandbox: ctx.sandbox,
+                  env: scaffoldLease.env,
+                  writableRoots: scaffoldLease.cacheDir ? [scaffoldLease.cacheDir] : [],
                   commandTimeoutMs: ctx.spec.verification.commandTimeoutMs,
                   signal: ctx.signal,
                 },
@@ -129,7 +133,10 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
           },
         );
 
-        baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
+        baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(
+          scaffoldLease.path,
+          (path, isDir) => isScaffoldStatePath(path) || ctx.excludeMatcher(path, isDir),
+        );
 
         // Verify materialized scaffold builds cleanly under offline-verify confinement
         const buildGate = verificationService(ctx).command({

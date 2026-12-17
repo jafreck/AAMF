@@ -17,6 +17,7 @@ import type { Logger } from '../logging/logger.js';
 import { isPathInsideRoot } from '../util/fs.js';
 import { isExcludedManagedDir } from './metadata.js';
 import type { ModuleSyncResult, SyncModuleTreeOptions } from './types.js';
+import { RUST_MOD_DECL_RE, RUST_USE_STMT_RE, scanRustTopLevelStatements } from './rust-syntax.js';
 
 const RUST_STRICT_OR_RESERVED_KEYWORDS = new Set([
   'as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'dyn', 'else',
@@ -58,72 +59,20 @@ function toRustModuleIdent(segment: string): string | undefined {
   return segment;
 }
 
-/**
- * Strip Rust line/block comments and string literals so `mod <ident>` checks
- * do not match commented-out declarations.
- */
-function stripRustCommentsAndStrings(source: string): string {
-  const out: string[] = [];
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i]!;
-    const next = i + 1 < len ? source[i + 1]! : '';
-
-    if (ch === '/' && next === '/') {
-      while (i < len && source[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (source[i] === '/' && source[i + 1] === '*') {
-          depth++;
-          i += 2;
-        } else if (source[i] === '*' && source[i + 1] === '/') {
-          depth--;
-          i += 2;
-        } else {
-          if (source[i] === '\n') out.push('\n');
-          i++;
-        }
-      }
-      out.push(' ');
-      continue;
-    }
-    if (ch === '"') {
-      i++;
-      while (i < len && source[i] !== '"') {
-        if (source[i] === '\\' && i + 1 < len) {
-          i += 2;
-        } else {
-          if (source[i] === '\n') out.push('\n');
-          i++;
-        }
-      }
-      if (i < len) i++;
-      out.push('""');
-      continue;
-    }
-    out.push(ch);
-    i++;
-  }
-  return out.join('');
-}
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function hasModuleDeclaration(source: string, ident: string): boolean {
   const bare = ident.startsWith('r#') ? ident.slice(2) : ident;
-  const cleaned = stripRustCommentsAndStrings(source);
-  const escaped = escapeRegExp(bare);
-  const modRe = new RegExp(`\\bmod\\s+(?:r#)?${escaped}\\s*[;{]`);
-  if (modRe.test(cleaned)) return true;
-  const aliasRe = new RegExp(`\\buse\\b[^;]*\\bas\\s+(?:r#)?${escaped}\\s*[;},]`);
-  return aliasRe.test(cleaned);
+  const aliasRe = new RegExp(`\\bas\\s+(?:r#)?${escapeRegExp(bare)}\\s*(?:[,}]|$)`);
+  for (const stmt of scanRustTopLevelStatements(source)) {
+    const mod = RUST_MOD_DECL_RE.exec(stmt);
+    if (mod && (mod[1]!.startsWith('r#') ? mod[1]!.slice(2) : mod[1]) === bare) return true;
+    const use = RUST_USE_STMT_RE.exec(stmt);
+    if (use && aliasRe.test(use[2]!)) return true;
+  }
+  return false;
 }
 
 async function discoverRustCrateSrcDirs(rootDir: string, out: string[] = []): Promise<string[]> {

@@ -17,6 +17,9 @@ import {
 import {
   BUILT_IN_DEAD_CODE_LINT_RELAXERS,
   BUILT_IN_UNIT_LINT_SCOPERS,
+  findCargoSubcommand,
+  parseSimpleShellCommand,
+  splitShellCommandSegments,
 } from './lint-policy.js';
 import {
   BUILT_IN_SCOPED_TEST_BUILDERS,
@@ -24,6 +27,7 @@ import {
 } from './test-policy.js';
 import { resolveLanguageMetadata } from './metadata.js';
 import { BUILT_IN_SCAFFOLDERS, scaffoldGeneric } from './scaffolders.js';
+import { withScaffoldCommand } from './scaffold-command.js';
 import { BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS } from './unit-manifest.js';
 import type {
   LanguageModuleSyncFn,
@@ -46,24 +50,26 @@ const BUILT_IN_MANIFEST_WIRING: Readonly<Record<string, LanguageManifestWiringFn
 };
 
 function appendOfflineToCargoSegment(segment: string): string {
-  if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
-  // Match optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`)
-  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:build|test|clippy|check)\b.*)$/.exec(segment);
-  if (!cargoMatch) return segment;
-  const prefix = cargoMatch[1]!;
-  const cargoCmd = cargoMatch[2]!;
-  const sepIdx = cargoCmd.indexOf(' -- ');
-  if (sepIdx >= 0) {
-    return `${prefix}${cargoCmd.slice(0, sepIdx)} --offline${cargoCmd.slice(sepIdx)}`;
+  const tokens = parseSimpleShellCommand(segment);
+  if (!tokens) return segment;
+  const structure = ['build', 'test', 'clippy', 'check']
+    .map(subcommand => findCargoSubcommand(tokens, subcommand))
+    .find(value => value !== undefined);
+  if (!structure) return segment;
+  const argEnd = structure.dashDashIndex >= 0 ? structure.dashDashIndex : tokens.length;
+  if (tokens.slice(structure.subcommandIndex + 1, argEnd).some(token => token.value === '--offline')) return segment;
+  if (structure.dashDashIndex >= 0) {
+    const insertion = tokens[structure.dashDashIndex]!.start;
+    return `${segment.slice(0, insertion)}--offline ${segment.slice(insertion)}`;
   }
-  return `${prefix}${cargoCmd} --offline`;
+  const insertion = tokens[tokens.length - 1]!.end;
+  return `${segment.slice(0, insertion)} --offline${segment.slice(insertion)}`;
 }
 
+/** Append `--offline` to every Cargo build/test/clippy/check in a quote-aware shell list or pipeline. */
 function applyCargoOfflineVerifyFlag(command: string): string {
-  // Split on shell command separators while keeping separators intact
-  const parts = command.split(/(\s*(?:&&|\|\||;)\s*)/);
-  return parts
-    .map((part, idx) => (idx % 2 === 0 ? appendOfflineToCargoSegment(part) : part))
+  return splitShellCommandSegments(command)
+    .map(({ text, separator }) => `${appendOfflineToCargoSegment(text)}${separator}`)
     .join('');
 }
 
@@ -88,7 +94,7 @@ export function resolveTargetLanguagePack(
   const metadata = resolveLanguageMetadata(language, customPacks);
   return {
     ...metadata,
-    scaffold: BUILT_IN_SCAFFOLDERS[metadata.id] ?? scaffoldGeneric,
+    scaffold: withScaffoldCommand(metadata.scaffoldCommand, BUILT_IN_SCAFFOLDERS[metadata.id] ?? scaffoldGeneric),
     syncModuleTree: BUILT_IN_MODULE_SYNCS[metadata.id],
     resolveUnitPackageName: BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS[metadata.id],
     relaxDeadCodeLintCommand: BUILT_IN_DEAD_CODE_LINT_RELAXERS[metadata.id],

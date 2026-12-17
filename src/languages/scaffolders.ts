@@ -1,16 +1,15 @@
 /**
  * Built-in target repository scaffolders registered on Language Packs.
  *
- * All scaffolders are idempotent: existing files are never overwritten.
+ * All scaffolders are idempotent: existing entries are never overwritten or followed.
  *
  * @module languages/scaffolders
  */
 
 import { basename, join, posix, relative } from 'node:path';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
-import { fileExists } from '../util/fs.js';
 import type { LanguageScaffoldFn, ScaffoldOptions, ScaffoldResult } from './types.js';
 
 const BASE_TS_COMPILER_OPTIONS = {
@@ -180,7 +179,7 @@ EndGlobal
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const projPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
-    await mkdirSafe(projPath, result);
+    if (normalizedPath !== '.') await mkdirSafe(projPath, result);
 
     const projName = resolveUnitName(unit.targetPath, projectName);
     const projRefs = unit.dependsOn
@@ -403,7 +402,7 @@ testpaths = ["tests"]
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const unitPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
-    await mkdirSafe(unitPath, result);
+    if (normalizedPath !== '.') await mkdirSafe(unitPath, result);
     if (normalizedPath !== '.') {
       await writeFileSafe(join(unitPath, '__init__.py'), `"""${unit.name}."""\n`, result);
     }
@@ -421,7 +420,7 @@ export async function scaffoldGeneric(
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const unitPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
-    await mkdirSafe(unitPath, result);
+    if (normalizedPath !== '.') await mkdirSafe(unitPath, result);
 
     const readme = `# ${unit.name}
 
@@ -564,16 +563,24 @@ async function writeFileSafe(
   content: string,
   result: ScaffoldResult,
 ): Promise<void> {
-  if (await fileExists(filePath)) {
+  try {
+    // Exclusive create never follows or overwrites an existing entry, including dangling symlinks.
+    await writeFile(filePath, content, { encoding: 'utf-8', flag: 'wx' });
+    result.filesCreated++;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     result.filesSkipped++;
-    return;
   }
-  await writeFile(filePath, content, 'utf-8');
-  result.filesCreated++;
 }
 
 async function mkdirSafe(dirPath: string, result: ScaffoldResult): Promise<void> {
-  if (await fileExists(dirPath)) return;
+  try {
+    const info = await lstat(dirPath);
+    if (!info.isDirectory()) throw new Error(`Unsafe scaffold directory (expected a real directory): ${dirPath}`);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   await mkdir(dirPath, { recursive: true });
   result.dirsCreated++;
 }

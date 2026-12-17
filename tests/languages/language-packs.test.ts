@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
   COMMON_GITIGNORE,
@@ -12,6 +12,7 @@ import {
   getTargetIndexExcludeGlobs,
   getUnitRootBarrelRelPaths,
   isExcludedManagedDir,
+  isScaffoldStatePath,
   isProtectedManifestFilename,
   listBuiltInLanguageIds,
   normalizeLanguageId,
@@ -23,8 +24,11 @@ import {
   type LanguagePackOverrides,
   type ScaffoldResult,
 } from '../../src/languages/index.js';
-import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
+import type { CompilationUnitSpec, SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
 import { Logger } from '../../src/logging/logger.js';
+import { spawnWithTimeout } from '../../src/util/process.js';
+import { runStage2 } from '../../src/pipeline/stages/stage2/index.js';
+import type { PipelineContext } from '../../src/pipeline/runtime/context.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'languages-tests', 'language-packs');
 
@@ -242,6 +246,176 @@ describe('Declarative Language Pack Registry', () => {
       logger,
     );
     expect(await readFile(join(genDir, 'packages/cli/README.md'), 'utf-8')).toContain('- core');
+  });
+
+  it('shares Rust lexical and top-level scans without letting raw strings, chars, or nested comments suppress modules', async () => {
+    await mkdir(join(tempDir, 'src'));
+    await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
+    const root = join(tempDir, 'src', 'lib.rs');
+    await writeFile(root, [
+      'const R: &str = r##"mod raw; pub mod raw; mod false_alias;"##;',
+      'const B: &[u8] = br#"mod bytes;"#;',
+      'const C: &str = cr##"mod cstr;"##;',
+      'const Q: char = \'"\'; const C: char = \'}\'; const U: char = \'\\u{1F600}\';',
+      '/* outer /* inner */ mod commented; */',
+      'fn nested() { mod nested; use thing as false_alias; }',
+      'pub mod real;',
+      'pub use existing::{Thing as aliased};',
+    ].join('\n'));
+    for (const name of ['raw', 'bytes', 'cstr', 'commented', 'nested', 'false_alias', 'real', 'aliased']) {
+      await writeFile(join(tempDir, 'src', `${name}.rs`), '');
+    }
+    const opts = { onlyFiles: ['raw', 'bytes', 'cstr', 'commented', 'nested', 'false_alias', 'real', 'aliased'].map(name => join(tempDir, 'src', `${name}.rs`)) };
+    const first = await syncTargetModuleTree('rust', tempDir, logger, opts);
+    expect(first.declarationsAdded).toBe(6);
+    const content = await readFile(root, 'utf-8');
+    for (const name of ['raw', 'bytes', 'cstr', 'commented', 'nested', 'false_alias']) expect(content).toContain(`pub mod ${name};`);
+    expect(content.match(/pub mod real;/g)).toHaveLength(1);
+    expect(content).not.toContain('pub mod aliased;');
+    expect((await syncTargetModuleTree('rust', tempDir, logger, opts)).declarationsAdded).toBe(0);
+  });
+
+  describe('scaffoldCommand', () => {
+    const units: CompilationUnitSpec[] = [{ id: 'core', name: 'Core', targetPath: '.', sourceFiles: [], dependsOn: [] }];
+    const newResult = (): ScaffoldResult => ({ filesCreated: 0, dirsCreated: 0, filesSkipped: 0 });
+    const shellSandbox = (calls: SandboxExecRequest[]): SandboxExecutor => ({
+      confined: true,
+      async exec(request) {
+        calls.push(request);
+        const res = await spawnWithTimeout('/bin/sh', ['-c', request.command], {
+          cwd: request.cwd, env: { ...process.env, ...request.env }, timeout: request.timeoutMs, signal: request.signal,
+        });
+        return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, durationMs: res.duration, timedOut: res.killed && !res.cancelled, cancelled: res.cancelled };
+      },
+    });
+
+    it('runs a configured command under offline-verify confinement instead of the built-in scaffolder, once per input', async () => {
+      const calls: SandboxExecRequest[] = [];
+      const sandbox = shellSandbox(calls);
+      const cache = join(tempDir, 'cache');
+      const output = join(tempDir, 'target');
+      await mkdir(output);
+      const pack = resolveTargetLanguagePack('rust', {
+        rust: { scaffoldCommand: 'mkdir gen && printf %s "$AAMF_PROJECT_NAME" > gen/name.txt && cp "$AAMF_COMPILATION_UNITS_FILE" units.json' },
+      });
+      const opts = {
+        outputPath: output, targetLanguage: 'rust', projectName: 'name with spaces', compilationUnits: units,
+        sandbox, env: { LEASE: '1' }, writableRoots: [cache], commandTimeoutMs: 5000,
+      };
+
+      const first = newResult();
+      await pack.scaffold!(opts, first, logger);
+      expect(first).toEqual({ filesCreated: 2, dirsCreated: 1, filesSkipped: 0 });
+      expect(await readFile(join(output, 'gen', 'name.txt'), 'utf-8')).toBe('name with spaces');
+      expect(JSON.parse(await readFile(join(output, 'units.json'), 'utf-8'))).toEqual(units);
+      await expect(stat(join(output, 'Cargo.toml'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        shell: true, cwd: output, profile: 'offline-verify', writableRoots: [output, cache], timeoutMs: 5000,
+        env: { LEASE: '1', AAMF_TARGET_LANGUAGE: 'rust', AAMF_COMPILATION_UNITS_FILE: join(output, '.aamf', 'compilation-units.json') },
+      });
+
+      await writeFile(join(output, 'gen', 'name.txt'), 'edited');
+      const rerun = newResult();
+      await pack.scaffold!(opts, rerun, logger);
+      expect(rerun).toEqual({ filesCreated: 0, dirsCreated: 0, filesSkipped: 1 });
+      expect(calls).toHaveLength(1);
+      expect(await readFile(join(output, 'gen', 'name.txt'), 'utf-8')).toBe('edited');
+
+      const changed = [{ ...units[0]!, name: 'Renamed' }];
+      await expect(pack.scaffold!({ ...opts, compilationUnits: changed }, newResult(), logger)).rejects.toThrow(/exited 1/);
+      expect(calls).toHaveLength(2);
+      expect(JSON.parse(await readFile(join(output, '.aamf', 'compilation-units.json'), 'utf-8'))).toEqual(changed);
+    });
+
+    it('fails closed without confinement, on blank commands, and on command failure without falling back', async () => {
+      const opts = { outputPath: tempDir, targetLanguage: 'zig', projectName: 'demo', compilationUnits: units };
+      const failing = resolveTargetLanguagePack('zig', { zig: { scaffoldCommand: 'exit 7' } });
+      await expect(failing.scaffold!(opts, newResult(), logger)).rejects.toThrow(/requires a host sandbox/);
+      await expect(resolveTargetLanguagePack('zig', { zig: { scaffoldCommand: '  ' } }).scaffold!({ ...opts, sandbox: shellSandbox([]) }, newResult(), logger))
+        .rejects.toThrow(/must not be blank/);
+      const sandbox: SandboxExecutor = {
+        confined: true,
+        exec: async () => ({ exitCode: 7, stdout: '', stderr: 'hook failure', timedOut: false, durationMs: 1 }),
+      };
+      await expect(failing.scaffold!({ ...opts, sandbox }, newResult(), logger)).rejects.toThrow(/exited 7: hook failure/);
+      await expect(stat(join(tempDir, 'README.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await readdir(join(tempDir, '.aamf'))).filter(name => name.startsWith('scaffold-'))).toEqual([]);
+    });
+
+    it('refuses to write hook state through links planted by the command', async () => {
+      const outside = join(tempDir, 'outside');
+      await writeFile(outside, 'original');
+      const probe = join(tempDir, 'probe');
+      await mkdir(probe);
+      const opts = { targetLanguage: 'zig', projectName: 'demo', compilationUnits: units, sandbox: shellSandbox([]) };
+      const run = async (outputPath: string, command: string) => {
+        await resolveTargetLanguagePack('zig', { zig: { scaffoldCommand: command } }).scaffold!({ ...opts, outputPath }, newResult(), logger);
+      };
+      await run(probe, 'true');
+      const [markerName] = (await readdir(join(probe, '.aamf'))).filter(name => name.startsWith('scaffold-'));
+      expect(markerName).toMatch(/^scaffold-[0-9a-f]{64}\.done$/);
+      for (const plant of [symlink, link]) {
+        const output = join(tempDir, `target-${plant.name}`);
+        await mkdir(join(output, '.aamf'), { recursive: true });
+        await plant(outside, join(output, '.aamf', markerName!));
+        await expect(run(output, 'true')).rejects.toThrow(/single regular inode/);
+      }
+      const swapped = join(tempDir, 'target-swapped');
+      await mkdir(swapped);
+      await expect(run(swapped, `rm -rf .aamf && ln -s "${tempDir}" .aamf`)).rejects.toThrow(/Unsafe scaffold state directory/);
+      expect(await readFile(outside, 'utf-8')).toBe('original');
+      expect((await readdir(tempDir)).filter(name => name.startsWith('scaffold-'))).toEqual([]);
+
+      const linked = join(tempDir, 'linked-units');
+      await mkdir(join(linked, '.aamf'), { recursive: true });
+      await link(outside, join(linked, '.aamf', 'compilation-units.json'));
+      await expect(run(linked, 'true')).rejects.toThrow(/single regular inode/);
+      expect(await readFile(outside, 'utf-8')).toBe('original');
+    });
+
+    it('keeps built-in scaffolding from following planted symlinks', async () => {
+      const outside = join(tempDir, 'outside.toml');
+      const output = join(tempDir, 'target');
+      await mkdir(output);
+      await symlink(outside, join(output, 'Cargo.toml'));
+      const result = newResult();
+      await resolveTargetLanguagePack('rust').scaffold!({ outputPath: output, targetLanguage: 'rust', projectName: 'demo', compilationUnits: units }, result, logger);
+      await expect(stat(outside)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(result.filesSkipped).toBe(1);
+      await symlink(tempDir, join(output, 'linked'));
+      await expect(resolveTargetLanguagePack('rust').scaffold!({
+        outputPath: output, targetLanguage: 'rust', projectName: 'demo',
+        compilationUnits: [{ id: 'linked', name: 'Linked', targetPath: 'linked', sourceFiles: [], dependsOn: [] }],
+      }, newResult(), logger)).rejects.toThrow(/Unsafe scaffold directory/);
+    });
+
+    it('wires Stage 2 to the host sandbox and keeps hook state out of the baseline snapshot', async () => {
+      const sandbox = shellSandbox([]);
+      let scaffoldSandbox: SandboxExecutor | undefined;
+      let matcher: ((path: string, isDir: boolean) => boolean) | undefined;
+      const context = {
+        sourceIndex: {}, proposal: { units: [] }, stateDir: join(tempDir, 'state'),
+        spec: { projectName: 'demo', source: { path: tempDir, assets: [] }, target: { language: 'zig', commands: {} }, verification: { commandTimeoutMs: 1000 } },
+        languagePack: { scaffold: async (opts: { sandbox?: SandboxExecutor }) => { scaffoldSandbox = opts.sandbox; } },
+        sandbox, logger, excludeMatcher: (path: string) => path === 'excluded',
+        progress: { setStage: () => {} },
+        getGeneration: () => 0, getRunPlanHash: () => 'plan',
+        gitRepo: {
+          getTipCommit: async () => 'base', getCommitTree: async () => 'base-tree',
+          writeTreeFromDir: async (_dir: string, m: (path: string, isDir: boolean) => boolean) => { matcher = m; throw new Error('snapshot reached'); },
+        },
+        worktreePool: { acquire: async () => ({ path: tempDir, env: {}, release: async () => {} }) },
+      } as unknown as PipelineContext;
+      await expect(runStage2(context)).rejects.toThrow('snapshot reached');
+      expect(scaffoldSandbox).toBe(sandbox);
+      expect(matcher!('.aamf', true)).toBe(true);
+      expect(matcher!('.aamf/compilation-units.json', false)).toBe(true);
+      expect(matcher!('excluded', false)).toBe(true);
+      expect(matcher!('nested/.aamf/owned.txt', false)).toBe(false);
+      expect(matcher!('generated.txt', false)).toBe(false);
+      expect(isScaffoldStatePath('./.aamf/scaffold-x.done')).toBe(true);
+    });
   });
 
   it('dispatches syncTargetModuleTree through the Language Pack hook', async () => {

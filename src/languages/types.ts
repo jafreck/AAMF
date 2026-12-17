@@ -10,7 +10,7 @@
  * @module languages/types
  */
 
-import type { CompilationUnitSpec } from '../spec/contracts.js';
+import type { CompilationUnitSpec, SandboxExecutor } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
 
 export interface LanguageBuildMarker {
@@ -85,10 +85,12 @@ export interface ScaffoldOptions {
   buildCommand?: string;
   /** Optional custom or overridden language packs from `migration.config.json`. */
   customPacks?: LanguagePackOverrides;
-  /** Optional path to the serialized `compilation-units.json` file (passed to `scaffoldCommand`). */
-  compilationUnitsFile?: string;
-  /** Optional PATH override for external `scaffoldCommand` execution. */
-  resolvedPath?: string;
+  /** Host-owned confinement executor; required when a `scaffoldCommand` is configured. */
+  sandbox?: SandboxExecutor;
+  /** Extra environment for a `scaffoldCommand` (e.g. the worktree lease environment). */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Extra writable roots for a `scaffoldCommand` beyond `outputPath` (e.g. the CoW build cache). */
+  writableRoots?: readonly string[];
   /** Optional timeout in ms for external `scaffoldCommand` execution. */
   commandTimeoutMs?: number;
   /** Optional cancellation signal for external `scaffoldCommand` execution. */
@@ -284,7 +286,11 @@ export interface LanguagePackMetadata {
   readonly scipIndexers?: readonly string[];
   /** Language-specific `.gitignore` block (without the shared OS/editor footer). */
   readonly gitignoreSection?: string;
-  /** Optional external scaffold command executed in `target.outputPath` instead of built-in scaffolding. */
+  /**
+   * Shell command run once per scaffold input under `offline-verify` confinement instead of built-in
+   * scaffolding. Receives `AAMF_COMPILATION_UNITS_FILE`, `AAMF_OUTPUT_PATH`, `AAMF_PROJECT_NAME`,
+   * `AAMF_TARGET_LANGUAGE` and (when set) `AAMF_TARGET_FRAMEWORK`.
+   */
   readonly scaffoldCommand?: string;
   /** Concise prompt hints injected for this target language when compiled into scenario prompts. */
   readonly promptHints?: LanguagePromptHints;

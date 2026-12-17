@@ -128,6 +128,8 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
+A Language Pack `scaffoldCommand` replaces the built-in (or generic) Stage 2 scaffolder. It runs as a shell command in the target worktree under the same `offline-verify` confinement as verification commands, and fails the stage on a non-zero exit instead of falling back. It receives `AAMF_COMPILATION_UNITS_FILE` (a JSON array of compilation units), `AAMF_OUTPUT_PATH`, `AAMF_PROJECT_NAME`, `AAMF_TARGET_LANGUAGE` and, when set, `AAMF_TARGET_FRAMEWORK`. These inputs and a completion marker live under the root `.aamf/` directory, which is never included in target snapshots, so rerunning with unchanged inputs in the same output does not run the command again.
+
 Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
 
 ### Convergence and certification
