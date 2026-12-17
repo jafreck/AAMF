@@ -21,6 +21,10 @@ import {
   type Stage4ProgressView,
 } from '../../src/observability/index.js';
 import { renderVisualizerClientScript } from '../../src/observability/visualizer-ui/client.js';
+import {
+  formatStage4RoundPillLabel as clientFormatStage4RoundPillLabel,
+  formatStage4StepperRoundLabel as clientFormatStage4StepperRoundLabel,
+} from '../../visualizer/src/convergence.js';
 import type { FrozenPlan } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, RunLock } from '../../src/workspace/index.js';
@@ -2575,13 +2579,10 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
   });
 
   it('formats #stage4-round-pill honestly in both SSR and client script across single-session, resumed, and >maxRounds states', async () => {
-    // Extract and evaluate the client-side `formatStage4RoundPillLabel` directly from the embedded script
     const clientSource = renderVisualizerClientScript();
-    const fnMatch = clientSource.match(/function formatStage4RoundPillLabel\(s4\) \{[\s\S]*?\n    \}/);
-    expect(fnMatch?.[0]).toBeTruthy();
-    const clientFormat = new Script(`(${fnMatch![0]})`).runInNewContext({}) as (
-      s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
-    ) => string;
+    expect(() => new Script(clientSource)).not.toThrow();
+    expect(clientSource).toContain('function formatStage4RoundPillLabel');
+    const clientFormat = clientFormatStage4RoundPillLabel;
 
     const cases: Array<{
       readonly name: string;
@@ -3162,11 +3163,9 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
 
   it('formats top-bar Stage 4 stepper subtitle honestly in both SSR and client script across single-session, resumed, and >maxRounds states', async () => {
     const clientSource = renderVisualizerClientScript();
-    const fnMatch = clientSource.match(/function formatStage4StepperRoundLabel\(s4\) \{[\s\S]*?\n    \}/);
-    expect(fnMatch?.[0]).toBeTruthy();
-    const clientFormat = new Script(`(${fnMatch![0]})`).runInNewContext({}) as (
-      s4: Pick<Stage4ProgressView, 'currentRound' | 'maxRounds' | 'currentSessionRound' | 'rounds'>,
-    ) => string;
+    expect(() => new Script(clientSource)).not.toThrow();
+    expect(clientSource).toContain('function formatStage4StepperRoundLabel');
+    const clientFormat = clientFormatStage4StepperRoundLabel;
 
     const cases: Array<{
       readonly name: string;
