@@ -1117,6 +1117,10 @@ export class PriorityWorkerPool {
     return this.active;
   }
 
+  get capacityCount(): number {
+    return this.capacity;
+  }
+
   get pendingCount(): number {
     return this.queue.length;
   }

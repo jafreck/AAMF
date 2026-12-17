@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   type PriorityWorkerPool,
   type PriorityWorkerLease,
@@ -14,13 +14,16 @@ import {
   type FrozenPlan,
   type GateFinding,
   type GateResult,
+  type UnitAuditWip,
 } from '../spec/index.js';
 import {
   GateRunner,
   bindGate,
   buildDiagnosticPack,
   buildUnitAuditShards,
-  chunkAuditFindings,
+  partitionUnitAuditRepairs,
+  reconcileAuditVerdicts,
+  type UnitAuditShard,
   createCommandGate,
   determineUnitCertificationStatus,
   externalDepsGuardGate,
@@ -61,7 +64,6 @@ import {
   launchUnitResolver,
 } from './stage3-shared.js';
 
-const UNIT_AUDIT_RESOLVER_CHUNK_SIZE = 8;
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
 const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
 
@@ -427,6 +429,7 @@ const NON_CODE_AUDIT_CATEGORIES: ReadonlySet<string> = new Set([
 ]);
 
 interface AuditSweepOptions {
+  readonly stableShards?: readonly UnitAuditShard[];
   readonly frozenQueue?: readonly GateFinding[];
   /** Still-unresolved findings entering this re-audit round (defaults to `frozenQueue`). */
   readonly activeFindings?: readonly GateFinding[];
@@ -444,6 +447,7 @@ interface AuditSweepOptions {
 }
 
 interface AuditSweepResult {
+  readonly shards: readonly UnitAuditShard[];
   readonly gateResults: readonly GateResult[];
   readonly inUnitBlockingFindings: readonly GateFinding[];
   readonly apiChangeRequests: readonly ApiChangeRequest[];
@@ -511,7 +515,17 @@ async function runShardedUnitAuditSweepImpl(
     }
   }
 
-  const baseShards = filesForFullAudit.length > 0 ? buildUnitAuditShards(filesForFullAudit) : [];
+  const baseShards: Array<Omit<UnitAuditShard, 'files'> & { files: string[] }> = options.stableShards ? options.stableShards.map((shard) => ({
+    ...shard, files: [...shard.files.filter((path) => auditFiles.some((file) => file.path === path))],
+  })) : filesForFullAudit.length > 0 ? buildUnitAuditShards(filesForFullAudit).map((shard) => ({ ...shard, files: [...shard.files] })) : [];
+  if (options.stableShards) {
+    const assigned = new Set(baseShards.flatMap((shard) => shard.files));
+    for (const file of auditFiles.filter((f) => !assigned.has(f.path))) {
+      const sameDir = baseShards.find((shard) => shard.files.some((path) => dirname(path) === dirname(file.path)));
+      const shard = sameDir ?? baseShards[0];
+      if (shard) shard.files.push(file.path);
+    }
+  }
   type InternalShard = {
     readonly shardIndex: number;
     readonly totalShards: number;
@@ -539,6 +553,7 @@ async function runShardedUnitAuditSweepImpl(
       : buildUnitAuditShards(auditFiles);
   const gateResults: GateResult[] = [];
   const rawInUnitFindings: GateFinding[] = [];
+  const explicitlyClosed = new Set<string>();
   const apiChangeRequests: ApiChangeRequest[] = [];
 
   const activeReauditFindings = options.activeFindings ?? options.frozenQueue ?? [];
@@ -552,7 +567,7 @@ async function runShardedUnitAuditSweepImpl(
     const hasUnscopedActive = activeReauditFindings.some((f) => !f.filePath);
     if (!hasUnscopedActive) {
       const relevant = [
-        ...activeReauditFindings.map((f) => f.filePath!).map(normPath),
+        ...activeReauditFindings.map((f) => normPath(f.filePath!)),
         ...[...(options.resolverChangedFiles ?? [])].map(normPath),
       ];
       const matched = shards.filter((shard) =>
@@ -603,7 +618,7 @@ async function runShardedUnitAuditSweepImpl(
             `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` — shard ${shard.label} on pinned tree ${treeOid}.`,
             `Inspect ONLY files inside \`${unit.targetPath}\` (assigned shard files: ${shard.files.join(', ') || unit.targetPath}).`,
             isReaudit
-              ? 'Re-audit ONLY the frozen finding queue F_0 below. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
+              ? 'Re-audit ONLY the frozen finding queue F_0 below. Return one verdict per assigned ID. Cite the exact checked repair file in evidence for confirmed-fixed or invalid. Report a new finding ONLY with a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
               : 'Sweep 1: inspect EVERY assigned shard file and list all of them in `coverage.checkedFiles`; report EVERY genuine critical/major defect in this shard together in one complete batch.',
           ].join('\n'),
       ...buildUnitStructuralGuidance(unit),
@@ -735,7 +750,22 @@ async function runShardedUnitAuditSweepImpl(
       ).retainedFindings;
     }
 
-    const blockingInUnit = effectiveInUnit.filter(isBlockingFinding);
+    const assigned = activeReauditFindings.filter((finding) => {
+      if (finding.category === 'audit-error') return finding.id.startsWith(`${gateName}:`);
+      if (shardsToRun.length === 1) return true;
+      const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+      return !paths.length || paths.some((path) => shard.files.some((file) => isPathInsidePrefix(file, path)));
+    });
+    const effectiveFindings: GateFinding[] = isReaudit
+      ? reconcileAuditVerdicts(assigned.filter((f) => f.category !== 'audit-error'), effectiveInUnit, launched.output)
+      : [...effectiveInUnit];
+    if (!rawResult.passed && !rawResult.findings.length && !effectiveFindings.some(isBlockingFinding)) {
+      effectiveFindings.push({
+        id: `${gateName}:error`, category: 'audit-error', severity: 'critical',
+        message: `Audit failed without a blocking finding: ${launched.output.summary}`,
+      });
+    }
+    const blockingInUnit = effectiveFindings.filter(isBlockingFinding);
     const enforceFullShardCoverage = !isReaudit && !shard.isSeamAudit && shard.files.length > 6;
     const enforced = await new GateRunner({ waivers: ctx.spec.policy.waivers }).runAll(treeOid, [
       {
@@ -745,8 +775,8 @@ async function runShardedUnitAuditSweepImpl(
         ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
         run: async () => ({
           ...rawResult,
-          passed: blockingInUnit.length === 0,
-          findings: [...effectiveInUnit],
+          passed: rawResult.passed && blockingInUnit.length === 0,
+          findings: [...effectiveFindings],
         }),
       },
     ]);
@@ -754,6 +784,10 @@ async function runShardedUnitAuditSweepImpl(
     const enforcedBlocking = enforced.results.flatMap((r) =>
       r.findings.filter(isBlockingFinding),
     );
+    if (isReaudit && enforced.passed && launched.output.status === 'completed'
+      && launched.output.coverage.checkedFiles.length > 0) {
+      for (const finding of assigned) explicitlyClosed.add(finding.id);
+    }
     const retryableNonCodeCategories =
       enforcedBlocking.length > 0 && enforcedBlocking.every((f) => NON_CODE_AUDIT_CATEGORIES.has(f.category))
         ? enforcedBlocking.map((f) => f.category)
@@ -852,7 +886,12 @@ async function runShardedUnitAuditSweepImpl(
     }
   }
 
-  return { gateResults, inUnitBlockingFindings: rawInUnitFindings, apiChangeRequests };
+  if (isReaudit) {
+    for (const finding of activeReauditFindings) {
+      if (!explicitlyClosed.has(finding.id) && !rawInUnitFindings.some((f) => f.id === finding.id)) rawInUnitFindings.push(finding);
+    }
+  }
+  return { gateResults, inUnitBlockingFindings: rawInUnitFindings, apiChangeRequests, shards: baseShards };
 }
 
 export async function runUnitGateOnBranch(input: {
@@ -870,11 +909,14 @@ export async function runUnitGateOnBranch(input: {
   readonly apiEvolution: ApiEvolutionCoordinator;
   readonly apiBudget: ApiEvolutionBudget;
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
-  readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string) => Promise<void>;
+  readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string, auditWip?: UnitAuditWip) => Promise<void>;
   readonly workspacePackageNames: readonly string[];
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
   readonly workerPool: PriorityWorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
+  readonly auditWip?: UnitAuditWip;
+  readonly saveAuditWip?: (state: UnitAuditWip) => Promise<void>;
+  readonly withIsolatedLease?: <T>(baseTreeOid: string, fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
 }): Promise<UnitGateOutcome> {
   const {
     ctx,
@@ -1133,7 +1175,12 @@ export async function runUnitGateOnBranch(input: {
     releaseLease,
   );
   const sweep1Lease = await ensureLease(activeTreeOid);
-  const sweep1 = await runShardedUnitAuditSweep(ctx, plan, unit, sweep1Lease.path, activeTreeOid, 1, {
+  // Health repairs and upstream rebases invalidate receipts for the previous tree.
+  let auditWip = input.auditWip?.checkpointTree === activeTreeOid ? input.auditWip : undefined;
+  const sweep1: AuditSweepResult = auditWip ? {
+    gateResults: auditWip.shardReceipts, inUnitBlockingFindings: auditWip.remainingFindings,
+    apiChangeRequests: [], shards: auditWip.shardAssignments ?? [],
+  } : await runShardedUnitAuditSweep(ctx, plan, unit, sweep1Lease.path, activeTreeOid, 1, {
     ...(auditedFileBlobs ? { auditedFileBlobs } : {}),
     retryFailedShardsOnce: true,
     workerPool,
@@ -1141,16 +1188,36 @@ export async function runUnitGateOnBranch(input: {
     releaseSlot,
     callerHoldsSlot: true,
   });
-  recordGateResultsToLedger(ctx, generation, 'unit', unit.id, sweep1.gateResults);
+  if (!auditWip) recordGateResultsToLedger(ctx, generation, 'unit', unit.id, sweep1.gateResults);
   let latestAuditResults = sweep1.gateResults;
   let remainingFindings = sweep1.inUnitBlockingFindings;
-  const frozenQueue = sweep1.inUnitBlockingFindings;
+  const frozenQueue = auditWip?.frozenFindings ?? remainingFindings;
+  if (!auditWip && frozenQueue.length > 0) {
+    auditWip = {
+      checkpointTree: activeTreeOid, waveBaseTree: activeTreeOid, round: 1, groups: [],
+      frozenFindings: [...frozenQueue], remainingFindings: [...remainingFindings],
+      shardReceipts: [...sweep1.gateResults],
+      shardAssignments: sweep1.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
+    };
+    await input.saveAuditWip?.(auditWip);
+  }
+
+  const verifyRetainedTree = async (tree: string): Promise<void> => {
+    const lease = await ensureLease(tree);
+    await ctx.gitRepo.materializeTreeToDir(tree, lease.path);
+    const det = await runUnitDeterministicGates(ctx, unit, lease.path, tree, lease.env, lease.cacheDir, workspacePackageNames);
+    recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
+    if (!det.passed) throw new Error(`Unit "${unit.id}" failed verification after API rebase: ${buildDiagnosticPack(det.failedResults).summary}`);
+    detResults = det.results;
+    evidenceClass = det.evidenceClass;
+  };
 
   // Dispatch any auditor-emitted apiChangeRequest from Sweep 1 before handing findings to resolver (Issue 8)
   for (const auditReq of sweep1.apiChangeRequests) {
     const evo = await dispatchUnitGateApiEvolution(auditReq, 1, 'Sweep 1 auditor');
     if (evo.merged && evo.rebasedTreeOid) {
       activeTreeOid = evo.rebasedTreeOid;
+      await verifyRetainedTree(activeTreeOid);
       await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase');
     } else if (unitApiBudget.isExhaustedOrStalled(unitGateBudgetScope)) {
       break;
@@ -1162,6 +1229,9 @@ export async function runUnitGateOnBranch(input: {
     round: number,
     chunkLabel: string,
     allowConstraintRetry = true,
+    isolated = false,
+    baseTreeOid = activeTreeOid,
+    isolatedLease?: WorktreeLease,
   ): Promise<
     | {
         readonly status: 'rebased';
@@ -1170,26 +1240,27 @@ export async function runUnitGateOnBranch(input: {
         readonly evidenceClass?: EvidenceClass;
       }
     | { readonly status: 'skipped' }
+    | { readonly status: 'api-pending'; readonly request: ApiChangeRequest; readonly candidateTree?: string; readonly paths: readonly string[] }
     | {
         readonly status: 'landed';
         readonly treeOid: string;
         readonly changedPaths: readonly string[];
-        readonly patch: string;
         readonly resolvedIds: readonly string[];
-        readonly detResults: readonly GateResult[];
-        readonly evidenceClass: EvidenceClass;
       }
   > => {
-    await acquireOrYieldSlot(
-      schedulePriorities.getUnitGatePriority(unit.id, `audit-resolver:${round}:${chunkLabel}`),
-      releaseLease,
+    if (!isolated) await acquireOrYieldSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, `audit-resolver:${round}:${chunkLabel}`), releaseLease,
     );
-    const chunkLease = await ensureLease(activeTreeOid);
+    const getLease = (treeOid: string): Promise<WorktreeLease> => isolatedLease ? Promise.resolve(isolatedLease) : ensureLease(treeOid);
+    const chunkLease = await getLease(baseTreeOid);
+    await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
+    const paths = [...new Set(chunkFindings.flatMap((finding) => finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : []))];
+    const allowedPaths = paths.length > 0 && paths.every((path) => isPathInsidePrefix(path, unit.targetPath)) ? paths : [unit.targetPath];
     const resolverPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
       taskContext: {
-        targetFiles: [unit.targetPath],
+        targetFiles: allowedPaths,
         ...buildApiEvolutionConstraintSection(apiEvolutionNotes),
       },
       diagnosticPack: {
@@ -1209,6 +1280,7 @@ export async function runUnitGateOnBranch(input: {
       attempt: round,
       label: `Unit audit resolver: ${unit.id}${chunkLabel}`,
       meta: { round, phase: 'audit' },
+      ...(isolated ? { writablePaths: allowedPaths.map((path) => join(chunkLease.path, path)) } : {}),
     });
 
     if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
@@ -1224,7 +1296,7 @@ export async function runUnitGateOnBranch(input: {
       && resolved.output !== undefined
       && resolved.output.resolvedFindingIds.length > 0;
     if (!resolved.ok && !isPartial && !hasApiChangeRequest) {
-      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, chunkLease.path);
+      await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
       return { status: 'skipped' };
     }
 
@@ -1233,13 +1305,17 @@ export async function runUnitGateOnBranch(input: {
       ctx,
       unit,
       worktreePath: chunkLease.path,
-      baseTreeOid: activeTreeOid,
-      allowedPaths: [unit.targetPath],
+      baseTreeOid,
+      allowedPaths,
       wiringDelta: resolverOut.wiringDelta,
       wiringOptions,
     });
 
     if (resolverOut.apiChangeRequest) {
+      if (isolated) {
+        await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
+        return { status: 'api-pending', request: resolverOut.apiChangeRequest, paths: allowedPaths, ...(finalized.violation === undefined && finalized.treeOid !== baseTreeOid ? { candidateTree: finalized.treeOid } : {}) };
+      }
       const hasValidScopedEdits =
         finalized.violation === undefined && finalized.treeOid !== activeTreeOid;
       const evo = await dispatchUnitGateApiEvolution(
@@ -1249,7 +1325,7 @@ export async function runUnitGateOnBranch(input: {
       );
       if (evo.merged && evo.rebasedTreeOid) {
         if (hasValidScopedEdits) {
-          const postEvoLease = await ensureLease(evo.rebasedTreeOid);
+          const postEvoLease = await getLease(evo.rebasedTreeOid);
           const candidateWithEdits = await overlayScopedDelta(
             ctx.gitRepo,
             activeTreeOid,
@@ -1288,7 +1364,7 @@ export async function runUnitGateOnBranch(input: {
       }
 
       if (hasValidScopedEdits) {
-        const postEvoLease = await ensureLease(finalized.treeOid);
+        const postEvoLease = await getLease(finalized.treeOid);
         const recheckDet = await runUnitDeterministicGates(
           ctx,
           unit,
@@ -1300,7 +1376,6 @@ export async function runUnitGateOnBranch(input: {
         );
         recordGateResultsToLedger(ctx, generation, 'unit', unit.id, recheckDet.results);
         if (recheckDet.passed) {
-          const patch = await ctx.gitRepo.diffTreesPatch(activeTreeOid, finalized.treeOid).catch(() => '');
           ctx.logger.info(
             `Unit "${unit.id}" audit resolver${chunkLabel} apiChangeRequest rejected, but ${finalized.diffs.length} valid compiling scoped edit(s) passed deterministic gates — preserving edits`,
           );
@@ -1308,18 +1383,15 @@ export async function runUnitGateOnBranch(input: {
             status: 'landed',
             treeOid: finalized.treeOid,
             changedPaths: finalized.diffs.map((d) => d.path),
-            patch,
             resolvedIds:
               resolverOut.resolvedFindingIds.length > 0
                 ? resolverOut.resolvedFindingIds
                 : chunkFindings.map((f) => f.id),
-            detResults: recheckDet.results,
-            evidenceClass: recheckDet.evidenceClass,
           };
         }
       }
 
-      const resetLease = await ensureLease(activeTreeOid);
+      const resetLease = await getLease(activeTreeOid);
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resetLease.path);
       if (allowConstraintRetry) {
         ctx.logger.info(
@@ -1353,11 +1425,12 @@ export async function runUnitGateOnBranch(input: {
       !recheckDet.passed && repairAttempt <= MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS;
       repairAttempt++
     ) {
-      await acquireOrYieldSlot(
+      if (!isolated) await acquireOrYieldSlot(
         schedulePriorities.getUnitGatePriority(unit.id, `audit-det-repair:${round}:${repairAttempt}`),
         releaseLease,
       );
-      const repairLease = await ensureLease(finalized.treeOid);
+      const repairLease = await getLease(finalized.treeOid);
+      if (isolated) await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, repairLease.path);
       const failPack = buildDiagnosticPack(recheckDet.failedResults);
       ctx.logger.warn(
         `Unit "${unit.id}" audit resolver edit${chunkLabel} failed deterministic recheck (${failPack.summary}); running localized deterministic repair ${repairAttempt}/${MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS} on candidate tree`,
@@ -1390,6 +1463,7 @@ export async function runUnitGateOnBranch(input: {
         attempt: round + repairAttempt,
         label: `Unit audit deterministic repair: ${unit.id}${chunkLabel}`,
         meta: { round, repairAttempt, phase: 'audit-det-repair' },
+        ...(isolated ? { writablePaths: allowedPaths.map((path) => join(repairLease.path, path)) } : {}),
       });
       if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
         throw new Error(`Unit "${unit.id}" deterministic repair cancelled: ${repaired.error}`);
@@ -1404,8 +1478,8 @@ export async function runUnitGateOnBranch(input: {
         ctx,
         unit,
         worktreePath: repairLease.path,
-        baseTreeOid: activeTreeOid,
-        allowedPaths: [unit.targetPath],
+        baseTreeOid,
+        allowedPaths,
         wiringDelta: repairOut.wiringDelta,
         wiringOptions,
       });
@@ -1430,28 +1504,22 @@ export async function runUnitGateOnBranch(input: {
       ctx.logger.warn(
         `Unit "${unit.id}" rolling back audit resolver chunk${chunkLabel} after deterministic repair failed`,
       );
-      const rollbackLease = await ensureLease(activeTreeOid);
+      const rollbackLease = await getLease(activeTreeOid);
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, rollbackLease.path);
       return { status: 'skipped' };
     }
 
-    const patch = await ctx.gitRepo.diffTreesPatch(activeTreeOid, finalized.treeOid).catch(() => '');
     return {
       status: 'landed',
       treeOid: finalized.treeOid,
       changedPaths: finalized.diffs.map((d) => d.path),
-      patch,
       resolvedIds: isPartial ? resolverOut.resolvedFindingIds : chunkFindings.map((f) => f.id),
-      detResults: recheckDet.results,
-      evidenceClass: recheckDet.evidenceClass,
     };
   };
 
-  const cumulativeRoundChangedFiles = new Set<string>();
-  const cumulativeRoundPatches: string[] = [];
   const landedFindingIds = new Set<string>();
 
-  for (let round = 1; round <= maxAuditRounds && remainingFindings.length > 0; round++) {
+  for (let round = auditWip?.round ?? 1; round <= maxAuditRounds && remainingFindings.length > 0; round++) {
     // Non-code auditor errors (e.g., provider refusals or incomplete coverage) cannot be fixed by
     // the code resolver; keep them in `remainingFindings` as fail-closed debt / re-audit targets
     // while sending only actionable code findings to the resolver.
@@ -1463,39 +1531,171 @@ export async function runUnitGateOnBranch(input: {
     }
     const pendingFindings = actionableFindings.filter((f) => !landedFindingIds.has(f.id));
     const activeBatch = pendingFindings.length > 0 ? pendingFindings : actionableFindings;
-    const findingChunks = chunkAuditFindings(activeBatch, UNIT_AUDIT_RESOLVER_CHUNK_SIZE);
+    const findingChunks = partitionUnitAuditRepairs(activeBatch, unit.targetPath);
     let triggeredApiEvoRebase = false;
-    let landedAnyChunk = cumulativeRoundChangedFiles.size > 0 || landedFindingIds.size > 0;
+    let landedAnyChunk = landedFindingIds.size > 0;
+    const waveBase = activeTreeOid;
+    const groupId = (group: readonly GateFinding[]): string => group.map((f) => f.id).sort().join('+');
+    const groups = findingChunks.map((group) => ({
+      id: groupId(group), findingIds: group.map((f) => f.id), repairPaths: [...new Set(group.flatMap((f) => f.repairPaths?.length ? f.repairPaths : f.filePath ? [f.filePath] : []))], status: 'pending' as const,
+    }));
+    if (auditWip?.round === round && auditWip.groups.length > 0) {
+      for (const group of auditWip.groups) if (group.status === 'landed') for (const id of group.findingIds) landedFindingIds.add(id);
+      landedAnyChunk = landedAnyChunk || landedFindingIds.size > 0;
+    } else {
+      const priorGroups = auditWip?.groups ?? [];
+      auditWip = { round, checkpointTree: waveBase, frozenFindings: [...frozenQueue], remainingFindings: [...remainingFindings], waveBaseTree: waveBase, groups: groups.map((group) => {
+        const failed = priorGroups.find((prior) => prior.id === group.id && prior.status === 'failed');
+        return failed ? { ...group, ...(failed.candidateTree ? { candidateTree: failed.candidateTree } : {}), ...(failed.failure ? { failure: failed.failure } : {}) } : group;
+      }), shardReceipts: [...latestAuditResults], shardAssignments: auditWip?.shardAssignments };
+      await input.saveAuditWip?.(auditWip);
+    }
 
     if (findingChunks.length > 1) {
       ctx.logger.info(
-        `Stage 3 unit "${unit.id}" audit round ${round}/${maxAuditRounds}: resolving ${activeBatch.length} finding(s) in ${findingChunks.length} incremental chunk(s) of <= ${UNIT_AUDIT_RESOLVER_CHUNK_SIZE}`,
+        `Stage 3 unit "${unit.id}" audit round ${round}/${maxAuditRounds}: resolving ${activeBatch.length} finding(s) in ${findingChunks.length} repair-footprint group(s)`,
       );
     }
 
-    for (let chunkIdx = 0; chunkIdx < findingChunks.length; chunkIdx++) {
+    const runGroup = async (chunkIdx: number, isolated: boolean, lease?: WorktreeLease, base = waveBase) => {
       const chunkLabel =
         findingChunks.length > 1
           ? ` (round ${round}/${maxAuditRounds}, chunk ${chunkIdx + 1}/${findingChunks.length})`
           : ` (round ${round}/${maxAuditRounds})`;
-      const outcome = await resolveAuditFindingChunk(findingChunks[chunkIdx]!, round, chunkLabel);
+      return resolveAuditFindingChunk(findingChunks[chunkIdx]!, round, chunkLabel, true, isolated, base, lease);
+    };
+    const pendingIndexes = findingChunks.map((_, idx) => idx).filter((idx) =>
+      !auditWip?.groups.some((group) => group.id === groupId(findingChunks[idx]!) && group.status === 'landed'));
+    const unscoped = pendingIndexes.filter((idx) => findingChunks[idx]!.some((f) => !(f.repairPaths?.length ? f.repairPaths : f.filePath ? [f.filePath] : []).length));
+    const scoped = pendingIndexes.filter((idx) => !unscoped.includes(idx));
+    await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit-repair:${round}`), releaseLease);
+    const conflicts = (left: readonly GateFinding[], right: readonly GateFinding[]): boolean =>
+      left.some((a) => right.some((b) => {
+        const ap = a.repairPaths?.length ? a.repairPaths : a.filePath ? [a.filePath] : [];
+        const bp = b.repairPaths?.length ? b.repairPaths : b.filePath ? [b.filePath] : [];
+        return ap.some((p) => bp.some((q) => normPath(p) === normPath(q) || isPathInsidePrefix(p, q) || isPathInsidePrefix(q, p)));
+      }));
+    const results = new Map<number, Awaited<ReturnType<typeof resolveAuditFindingChunk>>>();
+    const baseByIdx = new Map<number, string>();
+    const scheduled = new Set<number>();
+    while (scheduled.size < scoped.length) {
+      const spare = workerPool.capacityCount - workerPool.activeCount + 1;
+      const parallel = workerPool.pendingCount === 0 ? Math.min(4, spare, scoped.length) : 1;
+      const first = scoped.find((idx) => !scheduled.has(idx))!;
+      const batch = [first];
+      const remaining = scoped.filter((idx) => !scheduled.has(idx) && idx !== first);
+      for (const idx of remaining) {
+        if (batch.some((other) => conflicts(findingChunks[other]!, findingChunks[idx]!))) continue;
+        if (batch.length >= Math.max(1, parallel)) break;
+        batch.push(idx);
+      }
+      for (const idx of batch) scheduled.add(idx);
+      for (const idx of scoped.filter((idx) => !scheduled.has(idx) && batch.some((other) => conflicts(findingChunks[other]!, findingChunks[idx]!)))) scheduled.add(idx);
+      const settled = await Promise.allSettled(batch.map(async (idx, position) => {
+        baseByIdx.set(idx, waveBase);
+        if (batch.length === 1 || !input.withIsolatedLease) {
+          results.set(idx, await runGroup(idx, false));
+          return;
+        }
+        const run = async () => input.withIsolatedLease!(waveBase, async (lease) => runGroup(idx, true, lease));
+        if (position === 0) results.set(idx, await run());
+        else {
+          const slot = await workerPool.acquire(schedulePriorities.getUnitGatePriority(unit.id, `audit-group:${round}:${idx}`), ctx.signal);
+          try { results.set(idx, await run()); } finally { slot.release(); }
+        }
+      }));
+      const failed = settled.find((entry) => entry.status === 'rejected');
+      if (failed) throw failed.reason;
+    }
+    const ordered = [...scoped, ...unscoped].sort((a, b) => Number(results.get(a)?.status === 'api-pending') - Number(results.get(b)?.status === 'api-pending'));
+    for (const idx of ordered) {
+      const chunkLabel = ` (round ${round}/${maxAuditRounds}, chunk ${idx + 1}/${findingChunks.length})`;
+      if (!results.has(idx)) {
+        baseByIdx.set(idx, activeTreeOid);
+        results.set(idx, await runGroup(idx, false, undefined, activeTreeOid));
+      }
+      let outcome = results.get(idx)!;
+      if (outcome.status === 'api-pending') {
+        const evo = await dispatchUnitGateApiEvolution(outcome.request, round, `audit group ${idx + 1}`);
+        if (evo.merged && evo.rebasedTreeOid) {
+          activeTreeOid = evo.rebasedTreeOid;
+          let overlayPassed = false;
+          if (outcome.candidateTree) {
+            const candidate = await overlayScopedDelta(ctx.gitRepo, baseByIdx.get(idx) ?? waveBase, outcome.candidateTree, activeTreeOid, outcome.paths);
+            const lease = await ensureLease(candidate);
+            await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
+            const det = await runUnitDeterministicGates(ctx, unit, lease.path, candidate, lease.env, lease.cacheDir, workspacePackageNames);
+            recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
+            if (det.passed) {
+              overlayPassed = true;
+              activeTreeOid = candidate;
+              detResults = det.results;
+              evidenceClass = det.evidenceClass;
+            } else {
+              if (auditWip) {
+                auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: candidate, failure: buildDiagnosticPack(det.failedResults).summary } : g) };
+                await input.saveAuditWip?.(auditWip);
+              }
+            }
+          }
+          if (!overlayPassed) await verifyRetainedTree(activeTreeOid);
+          await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase');
+          triggeredApiEvoRebase = true;
+          break;
+        }
+        outcome = await runGroup(idx, false, undefined, activeTreeOid);
+      }
       if (outcome.status === 'rebased') {
         activeTreeOid = outcome.treeOid;
-        if (outcome.detResults) detResults = outcome.detResults;
-        if (outcome.evidenceClass) evidenceClass = outcome.evidenceClass;
+        if (outcome.detResults && outcome.evidenceClass) {
+          detResults = outcome.detResults;
+          evidenceClass = outcome.evidenceClass;
+        } else {
+          await verifyRetainedTree(activeTreeOid);
+        }
         await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase');
         triggeredApiEvoRebase = true;
         break;
       }
+      if (outcome.status === 'skipped' && auditWip) {
+        auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', failure: 'Resolver produced no verified candidate' } : g) };
+        await input.saveAuditWip?.(auditWip);
+      }
       if (outcome.status === 'landed') {
-        for (const p of outcome.changedPaths) cumulativeRoundChangedFiles.add(p);
-        if (outcome.patch) cumulativeRoundPatches.push(outcome.patch);
+        const combined = await ctx.gitRepo.mergeTrees(baseByIdx.get(idx) ?? waveBase, activeTreeOid, outcome.treeOid);
+        if (!combined.clean || !combined.treeOid) {
+          ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} conflicts; preserving candidate ${outcome.treeOid}`);
+          if (auditWip) {
+            auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: outcome.treeOid, failure: combined.conflictedPaths.join(', ') } : g) };
+            await input.saveAuditWip?.(auditWip);
+          }
+          continue;
+        }
+        const mergedTree = combined.treeOid;
+        if (mergedTree !== activeTreeOid) {
+          const lease = await ensureLease(mergedTree);
+          await ctx.gitRepo.materializeTreeToDir(mergedTree, lease.path);
+          const mergedDet = await runUnitDeterministicGates(ctx, unit, lease.path, mergedTree, lease.env, lease.cacheDir, workspacePackageNames);
+          recordGateResultsToLedger(ctx, generation, 'unit', unit.id, mergedDet.results);
+          if (!mergedDet.passed) {
+            ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} regressed combined verification; preserving candidate ${outcome.treeOid}`);
+            if (auditWip) {
+              auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: outcome.treeOid, failure: buildDiagnosticPack(mergedDet.failedResults).summary } : g) };
+              await input.saveAuditWip?.(auditWip);
+            }
+            await ctx.gitRepo.materializeTreeToDir(activeTreeOid, lease.path);
+            continue;
+          }
+          detResults = mergedDet.results;
+          evidenceClass = mergedDet.evidenceClass;
+        }
         for (const id of outcome.resolvedIds) landedFindingIds.add(id);
-        activeTreeOid = outcome.treeOid;
-        detResults = outcome.detResults;
-        evidenceClass = outcome.evidenceClass;
+        activeTreeOid = mergedTree;
         landedAnyChunk = true;
-        await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-resolver');
+        if (auditWip) {
+          auditWip = { ...auditWip, checkpointTree: activeTreeOid, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'landed', candidateTree: outcome.treeOid } : g) };
+        }
+        await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-resolver', auditWip);
         ctx.logger.info(
           `Stage 3 unit "${unit.id}" landed audit resolver chunk${chunkLabel}: resolved ${outcome.resolvedIds.length} finding(s), ${outcome.changedPaths.length} file(s) changed`,
         );
@@ -1510,15 +1710,19 @@ export async function runUnitGateOnBranch(input: {
       continue;
     }
 
-    // Build causal diff strictly from unit-scoped landed chunk patches (immune to upstream/sibling rebase diffs)
-    const combinedUnitPatch = cumulativeRoundPatches.join('\n');
-    const resolverDiffInfo = combinedUnitPatch ? extractChangedDiffInfo(combinedUnitPatch) : undefined;
+    // Reconstruct exactly the same cumulative diff after a mid-wave restart.
+    const base = auditWip.waveBaseTree;
+    const changedFiles = (await ctx.gitRepo.diffTrees(base, activeTreeOid))
+      .map((d) => d.path).filter((path) => isPathInsidePrefix(path, unit.targetPath));
+    const patch = await ctx.gitRepo.diffTreesPatch(base, activeTreeOid, [unit.targetPath], Number.MAX_SAFE_INTEGER);
+    const resolverDiffInfo = extractChangedDiffInfo(patch);
 
     await acquireOrYieldSlot(
       schedulePriorities.getUnitGatePriority(unit.id, `audit:${round + 1}:0`),
       releaseLease,
     );
     const reauditLease = await ensureLease(activeTreeOid);
+    await ctx.gitRepo.materializeTreeToDir(activeTreeOid, reauditLease.path);
     const reaudit = await runShardedUnitAuditSweep(
       ctx,
       plan,
@@ -1528,8 +1732,9 @@ export async function runUnitGateOnBranch(input: {
       round + 1,
       {
         frozenQueue,
+        ...(sweep1.shards.length > 0 ? { stableShards: sweep1.shards } : {}),
         activeFindings: remainingFindings,
-        resolverChangedFiles: new Set(cumulativeRoundChangedFiles),
+        resolverChangedFiles: new Set(changedFiles),
         resolverDiffInfo,
         workerPool,
         schedulePriorities,
@@ -1537,17 +1742,22 @@ export async function runUnitGateOnBranch(input: {
         callerHoldsSlot: true,
       },
     );
-    cumulativeRoundChangedFiles.clear();
-    cumulativeRoundPatches.length = 0;
     landedFindingIds.clear();
     recordGateResultsToLedger(ctx, generation, 'unit', unit.id, reaudit.gateResults);
     latestAuditResults = reaudit.gateResults;
     remainingFindings = reaudit.inUnitBlockingFindings;
+    auditWip = {
+      ...auditWip, checkpointTree: activeTreeOid, waveBaseTree: activeTreeOid, round: round + 1,
+      remainingFindings: [...remainingFindings], groups: [], shardReceipts: [...latestAuditResults],
+      shardAssignments: reaudit.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
+    };
+    await input.saveAuditWip?.(auditWip);
 
     for (const auditReq of reaudit.apiChangeRequests) {
       const evo = await dispatchUnitGateApiEvolution(auditReq, round + 1, `re-audit round ${round} auditor`);
       if (evo.merged && evo.rebasedTreeOid) {
         activeTreeOid = evo.rebasedTreeOid;
+        await verifyRetainedTree(activeTreeOid);
         await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase');
       } else if (unitApiBudget.isExhaustedOrStalled(unitGateBudgetScope)) {
         break;

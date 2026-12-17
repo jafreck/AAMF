@@ -588,7 +588,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           const appTxt = await readFile(join(req.cwd, 'crates/app/src/app.rs'), 'utf-8');
           if (appTxt.includes('APP_RESOLVED_AFTER_EVO')) {
             sawAppFixOnReaudit = true;
-            return { json: { status: 'completed', summary: 'fixed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'fixed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/app/src/app.rs:app_fn', status: 'confirmed-fixed', evidence: 'verified crates/app/src/app.rs' }] } };
           }
           return {
             json: {
@@ -968,7 +968,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           wideAuditSweeps += 1;
           if (req.prompt.includes('Frozen Queue F_0')) {
             reauditRanOnMissingPath = true;
-            return { json: { status: 'completed', summary: 'verified resolved', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'verified resolved', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/wide/src/renamed_ghost.rs:bug', status: 'confirmed-fixed', evidence: 'verified crates/wide/src/m1.rs' }] } };
           }
           if (wideAuditSweeps === 1) {
             // Finding references a deleted/renamed file path absent from shard.files -> multi-shard fallback MUST still re-audit!
@@ -979,7 +979,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] },
-                findings: [{ id: 'parity:crates/wide/src/renamed_ghost.rs:bug', severity: 'major', category: 'parity', message: 'missing check', filePath: 'crates/wide/src/renamed_ghost.rs', repairPaths: ['crates/wide/src/renamed_ghost.rs'] }],
+                findings: [{ id: 'parity:crates/wide/src/renamed_ghost.rs:bug', severity: 'major', category: 'parity', message: 'missing check', filePath: 'crates/wide/src/renamed_ghost.rs', repairPaths: ['crates/wide/src/renamed_ghost.rs', 'crates/wide/src/m1.rs'] }],
               },
             };
           }

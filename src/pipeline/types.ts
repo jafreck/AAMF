@@ -250,7 +250,7 @@ type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
 > & {
   readonly workspace: R extends 'architect' | 'auditor'
     ? string
-    : { readonly path: string; readonly cacheDir?: string; readonly env: Readonly<Record<string, string | undefined>> };
+    : { readonly path: string; readonly cacheDir?: string; readonly writablePaths?: readonly string[]; readonly env: Readonly<Record<string, string | undefined>> };
 };
 
 export function launchStageAgent<R extends AgentRole>(
@@ -261,7 +261,7 @@ export function launchStageAgent<R extends AgentRole>(
     ...request,
     cwd: typeof workspace === 'string' ? workspace : workspace.path,
     ...(typeof workspace === 'string' ? { writableDirs: [] } : {
-      writableDirs: workspace.cacheDir ? [workspace.path, workspace.cacheDir] : [workspace.path],
+      writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
       extraEnv: workspace.env,
     }),
     readOnlyDirs: [ctx.spec.source.path, ...(readOnlyDirs ?? [])],

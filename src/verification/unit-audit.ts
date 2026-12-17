@@ -17,6 +17,7 @@
  */
 
 import { basename, dirname, posix } from 'node:path';
+import type { AuditorOutput } from '../agents/role-schemas.js';
 import type {
   CompilationUnitSpec,
   GateFinding,
@@ -78,6 +79,55 @@ export interface AuditFindingRoutingResult {
 export interface CausalReauditFilterResult {
   readonly retainedFindings: readonly GateFinding[];
   readonly droppedUnlinkedFindings: readonly GateFinding[];
+}
+
+export function reconcileAuditVerdicts(
+  prior: readonly GateFinding[],
+  reported: readonly GateFinding[],
+  audit: Pick<AuditorOutput, 'status' | 'passed' | 'coverage' | 'verdicts'>,
+): GateFinding[] {
+  const byId = new Map(reported.map((finding) => [finding.id, finding]));
+  const remaining = new Map<string, GateFinding>();
+  for (const finding of prior) {
+    const verdicts = audit.verdicts?.filter((v) => v.findingId === finding.id) ?? [];
+    const verdict = verdicts.length === 1 ? verdicts[0] : undefined;
+    const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+    if (audit.status === 'completed' && audit.passed && verdict && verdict.status !== 'incomplete'
+      && !byId.has(finding.id) && audit.coverage.checkedFiles.some((file) =>
+        file.trim() && verdict.evidence.includes(file)
+        && (!paths.length || paths.some((path) => isPathInsideUnit(file, path))),
+      )) continue;
+    remaining.set(finding.id, byId.get(finding.id) ?? finding);
+  }
+
+  for (const finding of reported) remaining.set(finding.id, finding);
+  return [...remaining.values()];
+}
+
+export function partitionUnitAuditRepairs(findings: readonly GateFinding[], unitPath: string): GateFinding[][] {
+  const normalized = (value: string): string => normalizePath(value);
+  const paths = (finding: GateFinding): string[] => finding.repairPaths?.length ? finding.repairPaths.map(normalized) : finding.filePath ? [normalized(finding.filePath)] : [];
+  const barrier = (path: string): boolean => /(?:^|\/)(?:lib|mod|index|__init__)\.[^/]+$|(?:^|\/)(?:Cargo\.toml|package\.json|go\.mod|pyproject\.toml)$/.test(path);
+  const overlaps = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  const groups: GateFinding[][] = [];
+  const unscoped: GateFinding[] = [];
+  for (const finding of [...findings].sort((a, b) => a.id.localeCompare(b.id))) {
+    const own = paths(finding);
+    if (own.length === 0 || own.some((path) => !isPathInsideUnit(path, unitPath))) { unscoped.push(finding); continue; }
+    const matching = groups.filter((group) => group.some((item) => paths(item).some((a) => own.some((b) => overlaps(a, b) || (barrier(a) && barrier(b))))));
+    if (matching.length === 0) groups.push([finding]);
+    else {
+      const first = matching[0]!;
+      first.push(finding);
+      for (const other of matching.slice(1)) {
+        first.push(...other);
+        groups.splice(groups.indexOf(other), 1);
+      }
+    }
+  }
+  if (unscoped.length > 0) groups.push(unscoped);
+  return groups.sort((a, b) => a[0]!.id.localeCompare(b[0]!.id))
+    .flatMap((group) => group.length <= 8 ? [group] : Array.from({ length: Math.ceil(group.length / 8) }, (_, idx) => group.slice(idx * 8, idx * 8 + 8)));
 }
 
 export interface ChangedDiffInfo {
@@ -307,27 +357,18 @@ export function routeAuditFindings(
   );
 
   for (const finding of findings) {
-    if (!finding.filePath || isPathInsideUnit(finding.filePath, unitTargetPath)) {
+    const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+    if (paths.length === 0) {
       inUnitFindings.push(finding);
       continue;
     }
-
-    const owner = sortedUnits.find(
-      (u) =>
-        normalizePath(u.targetPath) !== normalizePath(unitTargetPath)
-        && isPathInsideUnit(finding.filePath!, u.targetPath),
-    );
-    if (owner) {
-      outOfUnitFindings.push({
-        finding,
-        target: 'owning-unit',
-        owningUnitId: owner.id,
-      });
-    } else {
-      outOfUnitFindings.push({
-        finding,
-        target: 'stage4-external',
-      });
+    const outside = paths.filter((path) => !isPathInsideUnit(path, unitTargetPath));
+    if (outside.length === 0) { inUnitFindings.push(finding); continue; }
+    const inside = paths.filter((path) => isPathInsideUnit(path, unitTargetPath));
+    if (inside.length > 0) inUnitFindings.push({ ...finding, repairPaths: inside });
+    for (const path of outside) {
+      const owner = sortedUnits.find((u) => normalizePath(u.targetPath) !== normalizePath(unitTargetPath) && isPathInsideUnit(path, u.targetPath));
+      outOfUnitFindings.push({ finding: finding.repairPaths?.length ? { ...finding, repairPaths: [path] } : finding, target: owner ? 'owning-unit' : 'stage4-external', ...(owner ? { owningUnitId: owner.id } : {}) });
     }
   }
 

@@ -9,6 +9,8 @@ import {
   extractChangedDiffInfo,
   filterCausalReauditFindings,
   getStructuralBlockingAuditFindings,
+  partitionUnitAuditRepairs,
+  reconcileAuditVerdicts,
   routeAuditFindings,
 } from '../../src/verification/index.js';
 import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
@@ -35,6 +37,28 @@ function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>):
 }
 
 describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Flag & Critical-Path Scheduling', () => {
+  it('groups repair footprints, keeps ancestor/barrel barriers, and requires explicit evidenced closure', () => {
+    const finding = (id: string, path?: string): GateFinding => ({ id, severity: 'major', category: 'parity', message: id, ...(path ? { filePath: 'crates/core/src/symptom.rs', repairPaths: [path] } : {}) });
+    const groups = partitionUnitAuditRepairs([
+      finding('a', 'crates/core/src/a.rs'), finding('b', 'crates/core/src/b.rs'),
+      finding('c', 'crates/core/src/a.rs'), finding('d', 'crates/core/src/lib.rs'),
+      finding('e', 'crates/core/src/mod.rs'), finding('f'),
+    ], 'crates/core');
+    expect(groups.map((g) => g.map((f) => f.id))).toEqual([['a', 'c'], ['b'], ['d', 'e'], ['f']]);
+    const prior = [finding('a', 'crates/core/src/a.rs'), finding('b', 'crates/core/src/b.rs')];
+    const audit = {
+      passed: true, status: 'completed' as const,
+      coverage: { checkedFiles: ['crates/core/src/a.rs'], checkedSymbols: [] },
+      verdicts: [{ findingId: 'a', status: 'confirmed-fixed' as const, evidence: 'checked crates/core/src/a.rs' }],
+    };
+    expect(reconcileAuditVerdicts(prior, [], audit).map((f) => f.id)).toEqual(['b']);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, passed: false })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, coverage: { checkedFiles: [], checkedSymbols: [] } })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, evidence: 'ok' }] })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, status: 'incomplete' }] })).toEqual(prior);
+    const routed = routeAuditFindings([finding('cross', 'crates/vfs/src/io.rs')], 'crates/core', [{ id: 'core', targetPath: 'crates/core' }, { id: 'vfs', targetPath: 'crates/vfs' }]);
+    expect(routed.outOfUnitFindings[0]?.owningUnitId).toBe('vfs');
+  });
   it('shards large units (> 5k LOC or > 6 files) deterministically into bounded logical submodule shards', () => {
     const small = buildUnitAuditShards([
       { path: 'crates/core/src/a.rs', estimatedLines: 1200 },

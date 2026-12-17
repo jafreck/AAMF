@@ -98,6 +98,22 @@ describe('analysis/task-decomposer', () => {
   });
 
   describe('Stage 1 validateArchitectureProposal', () => {
+    it('accepts root and trailing-slash owners but rejects overlapping generated write scopes', () => {
+      const owner = { id: 'core', name: 'Core', sourceFiles: graph.files.map((f) => f.path), dependsOn: [] };
+      for (const targetPath of ['.', 'pkg/']) {
+        const proposal = {
+          units: [{ ...owner, targetPath }],
+          fileMappings: { 'src/types.h': targetPath === '.' ? 'src/types.rs' : 'pkg/src/types.rs' },
+        };
+        expect(validateArchitectureProposal(proposal, graph, createSpec()).violations.map((v) => v.code))
+          .not.toContain('invalid-target-ownership');
+      }
+      expect(() => freezeExecutablePlan({ units: [
+        { ...owner, targetPath: 'pkg/', sourceFiles: ['src/types.h'] },
+        { ...owner, id: 'other', targetPath: 'pkg', sourceFiles: ['src/cli.c'] },
+      ] }, graph, createSpec())).toThrow(/overlapping write roots/);
+    });
+
     it('accepts a valid proposal with full ownership, intact SCC, valid type prerequisites, and gap-free splits', () => {
       const proposal: ArchitectureProposal = {
         units: [
@@ -291,26 +307,23 @@ describe('analysis/task-decomposer', () => {
           { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core_a.c', 'src/core_b.c'], dependsOn: ['types'] },
           { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/big_engine.c', 'src/cli.c'], dependsOn: ['core'] },
         ],
-        // Force two independent tasks in different units or same unit to target the same Rust file
+        // Two independent units cannot own the same target.
         fileMappings: {
           'src/types.h': 'crates/shared/src/lib.rs',
           'src/cli.c': 'crates/shared/src/lib.rs',
         },
       };
 
-      const res = freezeExecutablePlan(proposal, graph, createSpec(), {
-        maxLinesPerTask: 250,
-      });
+      expect(() => freezeExecutablePlan(proposal, graph, createSpec(), { maxLinesPerTask: 250 })).toThrow(/Invalid target ownership/);
+      expect(validateArchitectureProposal(proposal, graph, createSpec()).violations.map((v) => v.code)).toContain('target-path-collision');
+      const valid = { ...proposal, fileMappings: { 'src/types.h': 'crates/types/src/lib.rs', 'src/cli.c': 'crates/engine/src/lib.rs' } };
+      const res = freezeExecutablePlan(valid, graph, createSpec(), { maxLinesPerTask: 250 });
 
-      const sharingTasks = res.plan.tasks.filter((t) => t.ownedPaths.includes('crates/shared/src/lib.rs'));
-      expect(sharingTasks).toHaveLength(2);
+      const sharingTasks = res.plan.tasks.filter((t) => t.ownedPaths.includes('crates/types/src/lib.rs'));
+      expect(sharingTasks.length).toBeGreaterThan(0);
 
-      const second = sharingTasks.find((t) => t.dependsOn.length > 0);
-      const first = sharingTasks.find((t) => t.id !== second?.id);
-      expect(second).toBeDefined();
-      expect(first).toBeDefined();
-      expect(second!.dependsOn).toContain(first!.id);
-      expect(second!.isFacadeOrShared).toBe(true);
+      expect(sharingTasks[0]!.ownedPaths).toContain('crates/types/src/lib.rs');
+      expect(validateArchitectureProposal(valid, graph, createSpec()).violations.filter((v) => v.code === 'invalid-target-ownership')).toEqual([]);
 
       // Automatic splitting of big_engine.c (600 lines > 250 maxLinesPerTask) produced disjoint submodules
       const bigTasks = res.plan.tasks.filter((t) => t.sourceFiles.includes('src/big_engine.c'));

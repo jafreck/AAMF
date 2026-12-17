@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { ensureDir } from '../util/fs.js';
-import { sliceTaskContext } from '../analysis/index.js';
+import { normalizeSourcePath, sliceTaskContext } from '../analysis/index.js';
 import {
   STAGE3_MAX_DYNAMIC_BYTES,
   type ApiChangeRequest,
@@ -38,7 +38,6 @@ import {
   resolveUnitPublicBoundaryPaths,
   stubAndFfiPolicyGate,
   symbolCoverageGate,
-  type AuthoredFileContent,
   type BoundGateStep,
   type ChangedDiffInfo,
 } from '../verification/index.js';
@@ -62,6 +61,7 @@ import {
 } from './types.js';
 import {
   buildUnitStructuralGuidance,
+  runBoundedUnitResolver,
   normPath,
   GENERIC_INDEX_BASENAMES,
   readTargetApiSignaturesForPrefixes,
@@ -267,14 +267,23 @@ export function sanitizeStepBLeafWiringDelta(
   };
 }
 
-function buildSyntheticUnifiedDiff(files: readonly AuthoredFileContent[]): string {
-  if (files.length === 0) return '';
-  return files
-    .map((f) => {
-      const lines = f.content.split(/\r?\n/).map((l) => `+${l}`).join('\n');
-      return `diff --git a/${f.path} b/${f.path}\n+++ b/${f.path}\n@@ -0,0 +1,${f.content.split(/\r?\n/).length} @@\n${lines}`;
-    })
-    .join('\n');
+const baselineProbes = new WeakMap<PipelineContext, Map<string, Promise<GateResult>>>();
+const baselineRepairs = new WeakMap<PipelineContext, Map<string, Promise<string | undefined>>>();
+
+function probeUnitBaseline(ctx: PipelineContext, key: string, run: () => Promise<GateResult>): Promise<GateResult> {
+  let probes = baselineProbes.get(ctx);
+  if (!probes) { probes = new Map(); baselineProbes.set(ctx, probes); }
+  let promise = probes.get(key);
+  if (!promise) {
+    promise = run().catch((error: unknown) => { probes!.delete(key); throw error; });
+    probes.set(key, promise);
+  }
+  return promise;
+}
+
+function diagnosticPaths(result: GateResult): string[] {
+  const paths = result.evidence?.['diagnosticPaths'];
+  return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
 }
 
 interface RunTaskOnBranchInput {
@@ -303,6 +312,7 @@ interface RunTaskOnBranchInput {
   readonly workspacePackageNames: readonly string[];
   /** Live getter for Step B prior leaf wiring deltas. */
   readonly getPriorLeafWiringDeltas?: () => readonly DeclarativeWiringDelta[];
+  readonly onBaselineRepair?: (key: string, result: GateResult, paths: readonly string[]) => Promise<string | undefined>;
   /** Optional cooperative drain check for Wide-Unit Step B sibling leaves. */
   readonly shouldStop?: () => boolean;
   /** Optional already-materialized rebased tree for Step B leaf re-adaptation. */
@@ -458,15 +468,25 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     ? sliceTaskContext(task, ctx.sourceIndex.graph, {
         sourceRoot: ctx.spec.source.path,
         spec: ctx.spec,
+        includeNeighborSignatures: false,
+        assignedInlineBytes: ctx.spec.pipeline.assignedSourceInlineBytes,
+        assignedChunkLines: ctx.spec.pipeline.assignedSourceChunkLines,
       })
     : undefined;
   const sourceFiles = (sliced?.sourceSpans ?? [])
     .filter((sp) => sp.snippet !== undefined)
-    .map((sp) => ({ filePath: sp.filePath, content: sp.snippet! }));
+    .map((sp) => ({ filePath: sp.filePath, startLine: sp.startLine, endLine: sp.endLine, content: sp.snippet! }));
+  const sourceCoverage = sliced?.assignedSourceCoverage.map((s) => ({
+    ...s,
+    chunks: sliced.sourceSpans.find((sp) => sp.filePath === s.filePath && sp.startLine === s.startLine && sp.endLine === s.endLine)?.chunks,
+  })) ?? task.sourceFiles.map((filePath) => {
+    const range = task.sourceRanges?.find((r) => normalizeSourcePath(r.filePath) === normalizeSourcePath(filePath));
+    return { filePath, startLine: range?.startLine ?? 1, endLine: range?.endLine ?? 1, status: 'unavailable' as const };
+  });
   const symbolSignatures = [
     ...(sliced?.sourceSpans.flatMap((sp) => sp.signatures) ?? []),
-    ...(sliced?.oneHopCallees.map((c) => `${c.symbolName}: ${c.signature ?? c.kind}`) ?? []),
-    ...(sliced?.referencedTypes.map((t) => `${t.symbolName}: ${t.signature ?? t.kind}`) ?? []),
+    ...(sliced?.oneHopCallees.filter((c) => c.signature).map((c) => `${c.sourceFile}:${c.line} ${c.symbolName}: ${c.signature}`) ?? []),
+    ...(sliced?.referencedTypes.filter((t) => t.signature).map((t) => `${t.sourceFile}:${t.line} ${t.symbolName}: ${t.signature}`) ?? []),
   ];
 
   const ownsFullUnit = allowedWritePaths.some((p) => normPath(p) === normPath(unit.targetPath));
@@ -606,6 +626,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       taskContext: {
         task,
         sourceFiles,
+        ...(sourceCoverage ? { sourceCoverage } : {}),
         symbolSignatures,
         targetFiles: [...allowedWritePaths],
         obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
@@ -831,10 +852,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     const authoredDelta = authoredDeltaFromDiffs(diffs);
 
     // Tier 0 deterministic gates (including pre-build externalDepsGuardGate!) + Tier 1 unitBuild & unitTest
-    const changedFiles = await readFilesFromWorktree(worktreePath, [
-      ...authoredDelta.added,
-      ...authoredDelta.modified,
-    ]);
+    const changedFiles = await readFilesFromWorktree(worktreePath, [...authoredDelta.added, ...authoredDelta.modified]);
     const candidateEntries = !ownsFullUnit
       ? await ctx.gitRepo.readTreeEntries(candidateTreeOid)
       : undefined;
@@ -850,7 +868,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           taskId: task.id,
         });
     let manifests = await readManifestFiles(ctx, worktreePath, candidateTreeOid);
-    const unifiedDiff = buildSyntheticUnifiedDiff(changedFiles);
+    const unifiedDiff = await ctx.gitRepo.diffTreesPatch(checkpointTreeOid, candidateTreeOid, allowedWritePaths, Number.MAX_SAFE_INTEGER);
     const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
     const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
     const hasDeferredCycle = Boolean(task.deferredCycleDeps && task.deferredCycleDeps.length > 0);
@@ -1152,7 +1170,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       && remainingFailedResults.length === 1
       && remainingFailedResults[0]!.gateName === `task-lint:${task.id}`
       && !remainingFailedResults[0]!.evidence?.['timedOut'];
-    if (onlyFailedTaskLint) {
+    if (onlyFailedTaskLint && !diagnosticPaths(remainingFailedResults[0]!).some((path) => allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned)))) {
       await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
       await applyTemporaryUnitWiring({
         ctx,
@@ -1162,14 +1180,15 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         wiringDeltas: livePriorLeafWiringDeltas,
         options: wiringOptions,
       });
-      const lintProbe = await createScopedTaskLintGate(`base-lint-probe:${task.id}`, true).run({
-        treeOid: checkpointTreeOid,
-      });
+      const lintKey = `${unit.id}:lint:${checkpointTreeOid}:${JSON.stringify(livePriorLeafWiringDeltas)}:${ctx.cacheKey ?? ''}`;
+      const lintProbe = await probeUnitBaseline(ctx, lintKey, () => createScopedTaskLintGate(`base-lint-probe:${task.id}`, true).run({ treeOid: checkpointTreeOid }));
       await ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath);
       if (tempLeafWiringApplied) {
         await applyCandidateTempWiring();
       }
-      if (!lintProbe.passed && !ctx.signal?.aborted && !lintProbe.evidence?.['timedOut']) {
+      const lintPaths = diagnosticPaths(remainingFailedResults[0]!);
+      const baselineLintPaths = diagnosticPaths(lintProbe);
+      if (!lintProbe.passed && !ctx.signal?.aborted && !lintProbe.evidence?.['timedOut'] && (lintPaths.length === 0 || baselineLintPaths.length === 0 || lintPaths.some((path) => baselineLintPaths.includes(path)))) {
         ctx.logger.info(
           `Step B leaf "${task.id}" deferred task-lint to Unit Gate due to pre-existing sibling/spine lint debt on base tree ${checkpointTreeOid.slice(0, 12)}`,
         );
@@ -1194,12 +1213,17 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       // wiring already fails to compile without this leaf's changes so we fail fast
       // instead of burning retries on an innocent leaf.
       const buildFailed = remainingFailedResults.some((r) => r.gateName === `task-build:${task.id}`);
+      const failedBuild = remainingFailedResults.find((r) => r.gateName === `task-build:${task.id}`);
+      const failurePaths = failedBuild ? diagnosticPaths(failedBuild) : [];
+      const unownedFailure = failurePaths.length > 0 && failurePaths.some((path) => !allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned)));
+      const authoredFailure = failurePaths.some((path) => allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned)));
       if (
         !ownsFullUnit
         && attempt === 1
         && buildFailed
         && buildTpl
-        && livePriorLeafWiringDeltas.length > 0
+        && !authoredFailure
+        && (livePriorLeafWiringDeltas.length > 0 || tempLeafWiringApplied || unownedFailure)
       ) {
         await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
         await applyTemporaryUnitWiring({
@@ -1224,8 +1248,24 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           targetLanguage: ctx.spec.target.language,
           customPacks: ctx.spec.languages,
         });
-        const probeResult = await probeGate.run({ treeOid: checkpointTreeOid });
-        if (!probeResult.passed) {
+        const key = `${unit.id}:build:${checkpointTreeOid}:${JSON.stringify(livePriorLeafWiringDeltas)}:${applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg))}:${ctx.cacheKey ?? ''}`;
+        const probeResult = await probeUnitBaseline(ctx, key, () => probeGate.run({ treeOid: checkpointTreeOid }));
+        const probePaths = diagnosticPaths(probeResult);
+        if (!probeResult.passed && !probeResult.evidence?.['timedOut'] && (failurePaths.length === 0 || probePaths.length === 0 || failurePaths.some((path) => probePaths.includes(path)))) {
+          if (input.onBaselineRepair && probePaths.length > 0) {
+            const repaired = await input.onBaselineRepair(key, probeResult, probePaths);
+            if (repaired && repaired !== checkpointTreeOid) {
+              lastValidAttemptTreeOid = await overlayScopedDelta(
+                ctx.gitRepo, checkpointTreeOid, candidateTreeOid, repaired, allowedWritePaths,
+              );
+              checkpointTreeOid = repaired;
+              skipTempWiringRestore = true;
+              await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid, worktreePath);
+              priorAttemptFiles.splice(0, priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
+              attempt -= 1;
+              continue;
+            }
+          }
           await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
           skipTempWiringRestore = true;
           const probeDiag = buildDiagnosticPack([probeResult]);
@@ -1282,10 +1322,14 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
 
     // Calibrated Pillar 4 task risk evaluation (hard-risk signals only!)
     const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
-    const independentTestsPassed =
-      typeof testResult?.evidence?.['testsPassed'] === 'number'
-        ? (testResult.evidence['testsPassed'] as number)
-        : 0;
+    let independentTestsPassed = (task.id.startsWith('spine:') || task.id.startsWith('integrate:'))
+      && typeof testResult?.evidence?.['testsPassed'] === 'number' ? testResult.evidence['testsPassed'] as number : 0;
+    if (testResult?.passed && launched.output.testFiles.length > 0) {
+      const names = testResult.evidence?.['testNames'];
+      if (Array.isArray(names) && names.some((name) => typeof name === 'string' && launched.output.testFiles.some((path) => name.includes(basename(path, extname(path)))))) {
+        independentTestsPassed = 1;
+      }
+    }
     const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
     const risk = evaluateTaskRisk({
       planHash: plan.planHash,
@@ -1329,6 +1373,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         taskContext: {
           task,
           ...(sourceFiles.length > 0 ? { sourceFiles } : {}),
+          ...(sourceCoverage ? { sourceCoverage } : {}),
           targetFiles: [...authoredDelta.added, ...authoredDelta.modified],
           extraSections: auditExtraSections,
         },
@@ -1663,6 +1708,7 @@ export async function runAndMergeStepBLeaf(input: {
     readonly error?: string;
   }>;
   readonly onPersistLeafMerge: (leafRes: RunTaskOnBranchResult, nextTreeOid: string) => Promise<string>;
+  readonly onPersistBaselineRepair?: (treeOid: string) => Promise<string>;
   readonly shouldStop?: () => boolean;
 }): Promise<void> {
   const {
@@ -1744,6 +1790,41 @@ export async function runAndMergeStepBLeaf(input: {
       workspacePackageNames,
       getPriorLeafWiringDeltas,
       shouldStop,
+      onBaselineRepair: async (key, result, paths) => {
+        let repairs = baselineRepairs.get(ctx);
+        if (!repairs) { repairs = new Map(); baselineRepairs.set(ctx, repairs); }
+        const existing = repairs.get(key);
+        if (existing) return existing.then((repaired) => {
+          if (repaired) { leafBaseTreeOid = repaired; leafEpoch = localQueue.getTip().epoch; }
+          return repaired;
+        });
+        const repair = (async () => {
+          const owner = plan.tasks.find((candidate) => candidate.unitId === unit.id && candidate.id !== task.id && candidate.ownedPaths.some((owned) => paths.some((path) => isPathInsidePrefix(path, owned))));
+          const seam = paths.filter((path) => isPathInsidePrefix(path, unit.targetPath) && /(?:^|\/)(?:lib|mod)\.[^/]+$/.test(path));
+          if (!owner && seam.length === 0) return undefined;
+          const ownedPaths = owner?.ownedPaths.filter((owned) => paths.some((path) => isPathInsidePrefix(path, owned))) ?? seam;
+          const base = localQueue.getTip();
+          await ctx.gitRepo.materializeTreeToDir(base.treeOid, leafLease.path);
+          await applyTemporaryUnitWiring({ ctx, worktreePath: leafLease.path, unitTargetPath: unit.targetPath, treeOid: base.treeOid, wiringDeltas: getPriorLeafWiringDeltas(), options: wiringOptions });
+          const wired = await ctx.gitRepo.writeTreeFromDir(leafLease.path, ctx.excludeMatcher);
+          const repaired = await runBoundedUnitResolver({
+            ctx, unit, label: 'Shared baseline repair', gatePrefix: 'baseline-repair', worktreePath: leafLease.path,
+            env: leafLease.env, cacheDir: leafLease.cacheDir, pureTreeOid: base.treeOid, wiredTreeOid: wired,
+            extraSections: { 'Shared Baseline': 'Repair only the attributed owning task or shared seam; do not modify the innocent leaf.' },
+            initialReason: `Shared baseline failure: ${buildDiagnosticPack([result]).summary}`, initialCommandOutput: buildDiagnosticPack([result]).commandOutput ?? '',
+            initialFindings: result.findings, requireDiff: true, allowedPaths: ownedPaths,
+          });
+          const merged = await localQueue.mergeLeafDelta({
+            taskId: owner?.id ?? `spine:${unit.id}`, baseTreeOid: base.treeOid, leafTreeOid: repaired, ownedPaths,
+            ...(input.onPersistBaselineRepair ? { onBeforeAdvance: ({ nextTreeOid }) => input.onPersistBaselineRepair!(nextTreeOid) } : {}),
+          });
+          leafBaseTreeOid = merged.treeOid;
+          leafEpoch = localQueue.getTip().epoch;
+          return merged.treeOid;
+        })();
+        repairs.set(key, repair);
+        return repair;
+      },
     });
 
     for (let epochAttempt = 0; epochAttempt <= maxEpochRetries; epochAttempt++) {

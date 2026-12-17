@@ -341,6 +341,8 @@ export const PipelineSpecSchema = z.object({
   stateDir: z.string().min(1).default('.aamf'),
   maxLinesPerTask: z.number().int().min(50).default(1500),
   coalesceSmallTasks: z.boolean().default(true),
+  assignedSourceInlineBytes: z.number().int().min(1).default(12 * 1024),
+  assignedSourceChunkLines: z.number().int().min(1).default(300),
   /** Thresholds for automatically selecting wide-unit JIT-spine + parallel leaf mode. */
   wideUnit: WideUnitThresholdsSchema.prefault({}),
   confinement: z.object({

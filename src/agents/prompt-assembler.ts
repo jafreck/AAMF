@@ -64,12 +64,15 @@ export interface UnitPrefixInput {
 export interface SourceSnippet {
   readonly filePath: string;
   readonly content: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
 }
 
 export interface TaskContextPacket {
   readonly task?: TaskSpec;
   readonly sourceFiles?: readonly SourceSnippet[];
   readonly symbolSignatures?: readonly string[];
+  readonly sourceCoverage?: readonly { readonly filePath: string; readonly startLine: number; readonly endLine: number; readonly status: 'inline' | 'retrieval-required' | 'unavailable'; readonly indexUnavailable?: boolean; readonly chunks?: readonly { readonly id: string; readonly startLine: number; readonly endLine: number }[] }[];
   readonly targetFiles?: readonly string[];
   readonly obligations?: readonly ObligationRecord[];
   readonly extraSections?: Readonly<Record<string, string>>;
@@ -300,6 +303,7 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
     if (t.symbolNames.length > 0) {
       lines.push(`- **Symbols**: ${t.symbolNames.map((s) => `\`${s}\``).join(', ')}`);
     }
+    if (t.symbolIds?.length) lines.push(`- **SCIP Symbol IDs**: ${t.symbolIds.join(', ')}`);
     if (t.ownedPaths.length > 0) {
       lines.push(`- **Owned Target Paths**: ${t.ownedPaths.map((p) => `\`${p}\``).join(', ')}`);
     }
@@ -321,17 +325,23 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
     );
   }
 
-  if (packet.symbolSignatures && packet.symbolSignatures.length > 0) {
-    sections.push(
-      `### 1-Hop Symbol Signatures\n\`\`\`\n${packet.symbolSignatures.join('\n')}\n\`\`\``,
-    );
-  }
-
   if (packet.sourceFiles && packet.sourceFiles.length > 0) {
     const blocks = packet.sourceFiles.map(
-      (s) => `#### Source: \`${s.filePath}\`\n\n\`\`\`\n${s.content.trimEnd()}\n\`\`\``,
+      (s) => `#### Source: \`${s.filePath}\`${s.startLine !== undefined ? `:${s.startLine}-${s.endLine}` : ''}\n\n\`\`\`\n${s.content.trimEnd()}\n\`\`\``,
     );
     sections.push(`### Source Context\n\n${blocks.join('\n\n')}`);
+  }
+  if (packet.sourceCoverage?.length) {
+    const lines = ['### Assigned Source Coverage', 'Paths and ranges are inclusive. Retrieve every assigned chunk before claiming completion; use lore_snippet with path, start_line and end_line (or an unambiguous symbol_id). Direct read-only source access is a fallback. Do not infer coverage from a path or signature. On retries, re-fetch missing chunks.'];
+    for (const s of packet.sourceCoverage) {
+      lines.push(`- \`${s.filePath}:${s.startLine}-${s.endLine}\`: ${s.status}`);
+      if (s.indexUnavailable) lines.push('  - SCIP symbols could not be resolved; the assigned file/range is retained for direct inspection.');
+      for (const chunk of s.chunks ?? []) lines.push(`  - \`${chunk.id}\`: \`lore_snippet(path="${s.filePath}", start_line=${chunk.startLine}, end_line=${chunk.endLine})\``);
+    }
+    sections.push(lines.join('\n'));
+  }
+  if (packet.symbolSignatures && packet.symbolSignatures.length > 0) {
+    sections.push(`### Dependency Declarations (optional)\n\`\`\`\n${packet.symbolSignatures.join('\n')}\n\`\`\``);
   }
 
   if (packet.obligations && packet.obligations.length > 0) {

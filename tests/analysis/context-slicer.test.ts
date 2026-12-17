@@ -109,6 +109,7 @@ describe('analysis/context-slicer', () => {
         '  bit_write(f->len);',
         '  return 0;',
         '}',
+        ...Array(10).fill('// trailing source'),
       ].join('\n'),
     };
 
@@ -241,6 +242,47 @@ describe('analysis/context-slicer', () => {
     expect(tiny.truncated).toBe(true);
     expect(tiny.actualBytes).toBeLessThanOrEqual(512);
     expect(tiny.pinnedSourcePaths).toEqual(['src/codec.c']);
+  });
+
+  it('provides chunks for wide single lines and never claims a partial range is inline', () => {
+    const assignment = { ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 1, endLine: 1 }] };
+    for (const maxBytes of [512, 65536]) {
+      const packet = sliceTaskContext(assignment, graph, {
+        maxBytes, readFileText: () => 'x'.repeat(maxBytes === 512 ? 440 : 13000),
+      });
+      expect(packet.assignedSourceCoverage[0]?.status).toBe('retrieval-required');
+      expect(packet.sourceSpans[0]?.chunks?.map((c) => c.id)).toEqual(['src/codec.c:1-1']);
+    }
+    for (const startLine of [1, 2]) {
+      const packet = sliceTaskContext({
+        ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine, endLine: 2 }],
+      }, graph, { readFileText: () => 'one line\n' });
+      expect(packet.assignedSourceCoverage[0]?.status).toBe('unavailable');
+      expect(packet.sourceSpans[0]?.snippet).toBeUndefined();
+    }
+  });
+
+  it('preserves long assigned ranges with disjoint retrieval chunks and never evicts source for optional signatures', () => {
+    const text = Array.from({ length: 800 }, (_, i) => `source line ${i + 1}`).join('\n');
+    const packet = sliceTaskContext({
+      ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 20, endLine: 470 }],
+      symbolNames: [],
+    }, graph, { readFileText: () => text, assignedInlineBytes: 1024, assignedChunkLines: 200, includeNeighborSignatures: false });
+    expect(packet.sourceSpans[0]!.snippet).toBeUndefined();
+    expect(packet.sourceSpans[0]!.chunks).toEqual([
+      { id: 'src/codec.c:20-219', filePath: 'src/codec.c', startLine: 20, endLine: 219 },
+      { id: 'src/codec.c:220-419', filePath: 'src/codec.c', startLine: 220, endLine: 419 },
+      { id: 'src/codec.c:420-470', filePath: 'src/codec.c', startLine: 420, endLine: 470 },
+    ]);
+    expect(packet.assignedSourceCoverage[0]!.status).toBe('retrieval-required');
+    const inline = sliceTaskContext({ ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 20, endLine: 470 }] }, graph, { readFileText: () => text, assignedInlineBytes: 20_000 });
+    expect(inline.sourceSpans[0]!.snippet?.split('\n')).toHaveLength(451);
+    expect(inline.assignedSourceCoverage[0]!.status).toBe('inline');
+    const unavailable = sliceTaskContext({ ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 20, endLine: 470 }] }, graph, { readFileText: () => undefined });
+    expect(unavailable.assignedSourceCoverage[0]!.status).toBe('unavailable');
+    const unindexed = sliceTaskContext({ ...task, symbolNames: ['missing_symbol'] }, graph, { readFileText: () => text });
+    expect(unindexed.sourceSpans[0]!.endLine).toBe(800);
+    expect(unindexed.assignedSourceCoverage[0]!.indexUnavailable).toBe(true);
   });
 
   it('extracts public and optional package-internal target API signatures deterministically, skipping scoped #[cfg(test)] and joining multiline signatures', () => {
