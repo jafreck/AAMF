@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { LanguagePackMetadata } from '../languages/types.js';
-import type { ExcludeMatcher, TreeDiffEntry, WorkspaceGitRepo } from './git-repo.js';
+import type { ExcludeMatcher, TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
 import { isManifestPath, snapshotWithManifestAwareLockfiles } from './manifests.js';
 import { isPathInsidePrefix, normalizeRepoRelativePath } from './paths.js';
 import type { SnapshotLockfileOptions } from './lockfiles.js';
@@ -13,6 +13,7 @@ export type CandidateView = 'pure' | 'wired';
 export interface CandidateReadOptions {
   readonly optional?: boolean;
   readonly skipBinary?: boolean;
+  readonly followSymlinks?: boolean;
 }
 
 export interface CandidateFile {
@@ -39,6 +40,7 @@ function isBinary(content: string): boolean {
 export class CandidateWorkspace {
   private pure?: string;
   private wired?: string;
+  private readonly entryIndexes = new Map<string, Promise<ReadonlyMap<string, TreeEntry>>>();
 
   constructor(
     private readonly git: CandidateGit,
@@ -68,6 +70,7 @@ export class CandidateWorkspace {
       : await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
     this.pure = treeOid;
     this.wired = undefined;
+    this.pruneEntryIndexes();
     return treeOid;
   }
 
@@ -80,6 +83,7 @@ export class CandidateWorkspace {
       treeOid = await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
     } catch (error) {
       this.wired = undefined;
+      this.pruneEntryIndexes();
       try {
         await this.restore('pure');
       } catch (restoreError) {
@@ -88,23 +92,81 @@ export class CandidateWorkspace {
       throw error;
     }
     this.wired = treeOid;
+    this.pruneEntryIndexes();
     const didApply = typeof applied === 'boolean' ? applied
       : typeof applied === 'object' && applied !== null && 'applied' in applied && typeof applied.applied === 'boolean'
         ? applied.applied : treeOid !== this.pureTreeOid;
     return { treeOid, applied: didApply };
   }
 
-  async entries(view: CandidateView = 'pure'): Promise<ReadonlyMap<string, { readonly mode: string; readonly oid: string }>> {
-    return this.git.readTreeEntries(view === 'pure' ? this.pureTreeOid : this.wiredTreeOid);
+  private pruneEntryIndexes(): void {
+    for (const oid of this.entryIndexes.keys()) {
+      if (oid !== this.pure && oid !== this.wired) this.entryIndexes.delete(oid);
+    }
   }
 
-  async read(path: string, view?: CandidateView, options?: { readonly optional?: false; readonly skipBinary?: false }): Promise<string>;
+  private entryIndex(treeOid: string): Promise<ReadonlyMap<string, TreeEntry>> {
+    const cached = this.entryIndexes.get(treeOid);
+    if (cached) return cached;
+    const pending = this.git.readTreeEntries(treeOid).catch((error: unknown) => {
+      if (this.entryIndexes.get(treeOid) === pending) this.entryIndexes.delete(treeOid);
+      throw error;
+    });
+    this.entryIndexes.set(treeOid, pending);
+    return pending;
+  }
+
+  async entries(view: CandidateView = 'pure'): Promise<ReadonlyMap<string, TreeEntry>> {
+    return new Map(await this.entryIndex(view === 'pure' ? this.pureTreeOid : this.wiredTreeOid));
+  }
+
+  private async resolveSymlinks(entries: ReadonlyMap<string, TreeEntry>, path: string, treeOid: string): Promise<TreeEntry | undefined> {
+    const resolved: string[] = [];
+    const pending = path.split('/');
+    let remainingLinks = 40;
+    while (pending.length > 0) {
+      const segment = pending.shift()!;
+      if (!segment || segment === '.') continue;
+      if (segment === '..') {
+        if (resolved.pop() === undefined) throw new Error(`Candidate symlink ${path} escapes tree ${treeOid}`);
+        continue;
+      }
+      const current = [...resolved, segment].join('/');
+      const entry = entries.get(current);
+      if (entry?.mode === '120000') {
+        if (remainingLinks-- === 0) throw new Error(`Too many candidate symlinks resolving ${path} in tree ${treeOid}`);
+        const target = await this.git.readBlob(entry.oid);
+        if (!target || target.includes('\0') || target.includes('\uFFFD') || posix.isAbsolute(target)) {
+          throw new Error(`Invalid candidate symlink target for ${current} in tree ${treeOid}`);
+        }
+        pending.unshift(...target.split('/'));
+      } else {
+        if (pending.length > 0 && (entry || !this.hasDirectory(entries, current))) return undefined;
+        resolved.push(segment);
+      }
+    }
+    return entries.get(resolved.join('/'));
+  }
+
+  private hasDirectory(entries: ReadonlyMap<string, TreeEntry>, path: string): boolean {
+    const prefix = `${path}/`;
+    for (const entry of entries.keys()) {
+      if (entry.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  async read(path: string, view?: CandidateView, options?: { readonly optional?: false; readonly skipBinary?: false; readonly followSymlinks?: boolean }): Promise<string>;
   async read(path: string, view: CandidateView, options: CandidateReadOptions): Promise<string | undefined>;
   async read(path: string, view: CandidateView = 'pure', options: CandidateReadOptions = {}): Promise<string | undefined> {
     const normalized = normalizeRepoRelativePath(path);
     if (!normalized) throw new Error(`Invalid candidate path: ${path}`);
     const treeOid = view === 'pure' ? this.pureTreeOid : this.wiredTreeOid;
-    const entry = (await this.entries(view)).get(normalized);
+    const entries = await this.entryIndex(treeOid);
+    const direct = entries.get(normalized);
+    const entry = options.followSymlinks && (!direct || direct.mode === '120000')
+      ? await this.resolveSymlinks(entries, normalized, treeOid)
+      : direct;
     if (!entry) {
       if (options.optional) return undefined;
       throw new Error(`Missing required candidate file ${normalized} in ${view} tree ${treeOid}`);
@@ -140,8 +202,8 @@ export class CandidateWorkspace {
   }
 
   async readManifests(pack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>, view: CandidateView = 'pure'): Promise<CandidateFile[]> {
-    const paths = [...(await this.entries(view)).keys()].filter((p) => isManifestPath(p, pack));
-    return this.readFiles(paths, view);
+    const paths = [...(await this.entryIndex(view === 'pure' ? this.pureTreeOid : this.wiredTreeOid)).keys()].filter((p) => isManifestPath(p, pack));
+    return this.readFiles(paths, view, { followSymlinks: true });
   }
 
   async diff(baseTreeOid: string, view: CandidateView = 'pure'): Promise<TreeDiffEntry[]> {
@@ -171,6 +233,6 @@ export class CandidateWorkspace {
   async readUnitFile(unitTargetPath: string, path: string, view: CandidateView = 'pure'): Promise<string | undefined> {
     const normalized = normalizeRepoRelativePath(path);
     if (!normalized) throw new Error(`Invalid candidate unit file path: ${path}`);
-    return this.read(posix.join(unitTargetPath, normalized), view, { optional: true });
+    return this.read(posix.join(unitTargetPath, normalized), view, { optional: true, followSymlinks: true });
   }
 }

@@ -132,13 +132,43 @@ describe('CandidateWorkspace', () => {
     expect(await candidate.read('Cargo.lock')).toBe('initial');
   });
 
-  it('does not read a symlink blob as a required manifest', async () => {
+  it('reads tracked manifest symlinks from the selected tree, not the working directory', async () => {
     const { path, candidate, set } = await setup();
-    await set('manifest.txt', 'outside the manifest name');
-    await symlink('manifest.txt', join(path, 'Cargo.toml'));
+    await set('manifest.txt', 'pure content');
+    await set('unit/.keep', '');
+    await symlink('../manifest.txt', join(path, 'unit', 'manifest-link'));
+    await symlink('manifest-link', join(path, 'unit', 'Cargo.toml'));
     await candidate.snapshot();
-    await expect(candidate.readManifests(rust)).rejects.toThrow('Cannot read candidate symlink Cargo.toml');
-    expect(await candidate.read('Cargo.toml', 'pure', { skipBinary: true })).toBeUndefined();
+    await candidate.snapshotVerificationView(() => set('manifest.txt', 'wired content'));
+    await set('manifest.txt', 'dirty content');
+    expect(await candidate.readManifests(rust)).toEqual([{ path: 'unit/Cargo.toml', content: 'pure content' }]);
+    expect(await candidate.readUnitFile('unit', 'Cargo.toml', 'wired')).toBe('wired content');
+    expect(await candidate.read('unit/Cargo.toml', 'pure', { skipBinary: true })).toBeUndefined();
+  });
+
+  it.each([
+    ['../outside.toml', 'escapes tree'],
+    ['/outside.toml', 'Invalid candidate symlink target'],
+    ['Cargo.toml', 'Too many candidate symlinks'],
+    ['missing.toml', 'Missing required candidate file'],
+  ])('fails closed when a manifest link targets %s', async (target, error) => {
+    const { path, candidate } = await setup();
+    await symlink(target, join(path, 'Cargo.toml'));
+    await candidate.snapshot();
+    await expect(candidate.readManifests(rust)).rejects.toThrow(error);
+  });
+
+  it('loads one index for concurrent and batched reads of the same tree', async () => {
+    const { git, candidate, set } = await setup();
+    await set('src/a.rs', 'a');
+    await set('src/b.rs', 'b');
+    await candidate.snapshot();
+    const readEntries = vi.spyOn(git, 'readTreeEntries');
+    expect(await Promise.all([candidate.read('src/a.rs'), candidate.read('src/b.rs')])).toEqual(['a', 'b']);
+    expect(await candidate.readFiles(['src/b.rs', 'src/a.rs'])).toEqual([
+      { path: 'src/b.rs', content: 'b' }, { path: 'src/a.rs', content: 'a' },
+    ]);
+    expect(readEntries).toHaveBeenCalledTimes(1);
   });
 
   it('preserves targeted owned lockfiles, reverts incidental and unowned locks, and keeps manifest coupling', async () => {
