@@ -4,7 +4,7 @@ import { getMigrationPolicy } from '../../../policy/index.js';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
-  type Stage3WorkerPool, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
+  type PriorityWorkerPool, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
 import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../../../spec/index.js';
@@ -382,7 +382,7 @@ interface AuditSweepOptions {
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
   /** Retry individual shards that fail with non-code auditor errors once before finalizing. */
   readonly retryFailedShardsOnce?: boolean;
-  readonly workerPool: Stage3WorkerPool;
+  readonly workerPool: PriorityWorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
   /** Releases the caller's held unit slot (invoked once shard 0 completes in multi-shard sweeps). */
   readonly releaseSlot?: () => void;
@@ -856,7 +856,7 @@ export async function runUnitGateOnBranch(input: {
   readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string, auditWip?: UnitAuditWip) => Promise<void>;
   readonly workspacePackageNames: readonly string[];
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
-  readonly workerPool: Stage3WorkerPool;
+  readonly workerPool: PriorityWorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
   readonly auditWip?: UnitAuditWip;
   readonly saveAuditWip?: (state: UnitAuditWip) => Promise<void>;
@@ -1516,7 +1516,7 @@ export async function runUnitGateOnBranch(input: {
     const baseByIdx = new Map<number, string>();
     const scheduled = new Set<number>();
     while (scheduled.size < scoped.length) {
-      const spare = ctx.spec.agents.concurrency - workerPool.activeCount + 1;
+      const spare = workerPool.capacityCount - workerPool.activeCount + 1;
       const parallel = workerPool.pendingCount === 0 ? Math.min(4, spare, scoped.length) : 1;
       const first = scoped.find((idx) => !scheduled.has(idx))!;
       const batch = [first];
