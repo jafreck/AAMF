@@ -56,6 +56,12 @@ describe('durable state recovery', () => {
       const ids = ['a/b', 'a_b', 'a', 'id-thing', 'bad name', 'a.lock', 'a..b', '@'];
       expect(new Set(ids.map((id) => h.repo.unitRef(id))).size).toBe(ids.length);
       expect(new Set(ids.map((id) => h.repo.unitCertRef(id))).size).toBe(ids.length);
+      expect(h.repo.unitRef('sample.unit')).toBe('refs/aamf/runs/state-run/units/sample.unit');
+      expect(h.repo.unitRef('id-foo')).toBe('refs/aamf/runs/state-run/units/id-foo');
+      expect(h.repo.unitRef('id-enc-foo')).not.toBe('refs/aamf/runs/state-run/units/id-enc-foo');
+      expect(h.repo.unitRef('_foo-')).toBe('refs/aamf/runs/state-run/units/_foo-');
+      const encoded = h.repo.unitRef('a/b').split('/').at(-1)!;
+      expect(h.repo.unitRef(encoded)).not.toBe(h.repo.unitRef('a/b'));
       for (const id of ids) await h.repo.updateUnitRef(id, h.init.commitOid, 1);
       const second = await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage', expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid });
       await expect(h.repo.updateUnitRef('a/b', second.commitOid, 1)).rejects.toBeInstanceOf(ImmutableRefConflictError);

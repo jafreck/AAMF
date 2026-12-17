@@ -305,8 +305,14 @@ function encodeRefSegment(raw: string): string {
 }
 
 function refSegment(raw: string): string {
-  if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(raw) && !raw.startsWith('id-') && !raw.endsWith('.lock')) return raw;
-  return `id-${createHash('sha256').update(raw).digest('hex')}`;
+  // Keep legacy Git-safe names verbatim; reserve only the encoded namespace itself.
+  const encodedPrefix = 'id-enc-';
+  if (raw.length > 0 && !raw.startsWith('.') && !raw.endsWith('.')
+    && !raw.includes('..') && !raw.includes('@{') && !raw.endsWith('.lock')
+    && !/[/~^:?*[\]\\]/.test(raw)
+    && !Array.from(raw).some((char) => char.charCodeAt(0) <= 0x20 || char.charCodeAt(0) === 0x7f)
+    && !raw.startsWith(encodedPrefix)) return raw;
+  return `${encodedPrefix}${createHash('sha256').update(raw).digest('hex')}`;
 }
 
 function canonicalJson(value: unknown): string {

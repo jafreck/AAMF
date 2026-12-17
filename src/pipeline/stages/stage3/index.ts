@@ -26,7 +26,12 @@ import { SandboxService } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import {
   parseStopBoundary, registerUnitPrefixesForPlan, type Stage3Output } from '../../types.js';
-import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
+import * as unitStage from './unit.js';
+
+type LoadedUnitWip = unitStage.LoadedUnitWip;
+const cleanupPublishedUnitWip = (unitStage as typeof unitStage & {
+  cleanupPublishedUnitWip?: (ctx: PipelineContext, unitId: string, generation: number, expectedCommit?: string, published?: boolean) => Promise<void>;
+}).cleanupPublishedUnitWip;
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
   const unitById = new Map(plan.units.map((u) => [u.id, u]));
@@ -131,6 +136,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     if (row?.cert && (row.status === 'certified' || row.status === 'provisional')) {
       const refCommit = await ctx.gitRepo.getUnitTip(unit.id);
       if (refCommit || row.certCommit) {
+        await cleanupPublishedUnitWip?.(ctx, unit.id, ctx.getGeneration(), row.cert.commitOid, true);
         // Ensure source-file obligations are discharged on resume (e.g. crash right after Git CAS)
         const unitSources = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
         for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
@@ -221,7 +227,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     (unit) => runWithSpan(
       ctx,
       { stage: 3, kind: 'unit', parentSpanId: stageSpanId, unitId: unit.id, label: `Unit ${unit.id}` },
-      () => executeUnitBranch({
+      () => unitStage.executeUnitBranch({
         ctx,
         plan: effectivePlan,
         unit,
