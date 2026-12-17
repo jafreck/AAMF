@@ -9,6 +9,7 @@ import type { RunInvalidation } from '../../src/observability/progress-types.js'
 import { readInvocationTranscript } from '../../src/observability/inspector/transcript.js';
 import { projectRunState } from '../../src/observability/run-state-projector.js';
 import { exportRecordedVisualization } from '../../src/observability/visualizer-export.js';
+import * as historyProjection from '../../src/observability/projector/history-projection.js';
 import type { VisualizerPayload } from '../../src/observability/visualizer-html.js';
 import { writeSseFrame } from '../../src/observability/server-sse.js';
 import type { HistoryPayload, TimelinePayload } from '../../src/observability/projector/types.js';
@@ -26,6 +27,39 @@ it('drops a backpressured SSE client rather than queueing later revision notific
 it('rejects an oversized offline export rather than dropping structured data', async () => {
   const large = { ...createWaitingSnapshot(), stageLabel: 'x'.repeat(50 * 1024 * 1024 + 1) };
   await expect(exportRecordedVisualization(large)).rejects.toThrow(/exceeds 50 MiB.*live visualizer/);
+});
+
+it('exports every timeline page and refuses to append a page after a concurrent commit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-export-pages-'));
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  try {
+    ledger.initRun({ runId: 'export-pages', planHash: 'plan', activeCommit: 'commit' });
+    const units = Array.from({ length: 28 }, (_, i) => `unit-${String(i).padStart(2, '0')}`);
+    for (const id of units) ledger.upsertUnit(0, { unitId: id, targetPath: id, status: 'pending' });
+    const snapshot = (await projectRunState(dir))!;
+    const html = await exportRecordedVisualization(snapshot, dir);
+    const raw = /<script id="aamf-config" type="application\/json">([^<]+)<\/script>/.exec(html)?.[1];
+    expect(raw).toBeDefined();
+    const config = JSON.parse(raw!) as { offlineViews: { timeline: TimelinePayload } };
+    expect(config.offlineViews.timeline.units.map(unit => unit.unitId)).toEqual(units);
+    expect(config.offlineViews.timeline.nextCursor).toBeUndefined();
+
+    const original = historyProjection.loadTimelinePayload;
+    const loader = vi.spyOn(historyProjection, 'loadTimelinePayload').mockImplementation(async (...args) => {
+      const page = await original(...args);
+      if (args[2]?.cursor === undefined) ledger.upsertUnit(0, { unitId: 'new-unit', targetPath: 'new-unit', status: 'pending' });
+      return page;
+    });
+    try {
+      await expect(exportRecordedVisualization(snapshot, dir)).rejects.toThrow(/Run changed while exporting/);
+      expect(loader.mock.calls[1]?.[2]?.cursor).toEqual(expect.any(String));
+    } finally {
+      loader.mockRestore();
+    }
+  } finally {
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 it('keeps bounded transcript tails independent of invocation facts and excludes them from exports', async () => {
@@ -150,6 +184,9 @@ it('advertises only committed revisions and reconnect replaces removed graph dat
     await rm(dbPath);
     expect((await summary()).snapshot).toMatchObject({ runId: 'waiting', units: [] });
     expect(await (await fetch(new URL('/api/timeline', url))).json()).toMatchObject({ runId: 'waiting', units: [] });
+    expect(await (await fetch(new URL('/api/history', url))).json()).toMatchObject({
+      runId: 'waiting', invocations: [], obligations: { counts: { total: 0 } },
+    });
     ledger = new RunLedger(dbPath);
     ledger.initRun({ runId: 'replacement', planHash: 'another-plan', activeCommit: 'another-commit' });
     second = await subscribe(url);
