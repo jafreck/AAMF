@@ -19,6 +19,7 @@ import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../spec/index.js
 export interface ParallelWidthReport {
   readonly totalTasks: number;
   readonly maxConcurrentTasks: number;
+  /** Structural dependency depth in task nodes, independent of task cost. */
   readonly criticalPathLength: number;
   readonly effectiveParallelWidth: number;
   readonly serializationRatio: number;
@@ -253,7 +254,7 @@ export function computeEffectiveParallelWidth(tasks: readonly TaskSpec[]): Paral
   return {
     totalTasks: tasks.length,
     maxConcurrentTasks: plan.maxConcurrentNodes,
-    criticalPathLength: plan.criticalPathLength,
+    criticalPathLength: plan.maxDependencyDepth,
     effectiveParallelWidth: plan.effectiveParallelWidth,
     serializationRatio: plan.serializationRatio,
   };
@@ -596,14 +597,23 @@ export function computeStage3SchedulePriorities(
     nodes: plan.units.map((unit) => ({
       id: unit.id, dependsOn: unitDeps.get(unit.id),
       weight: internalByUnit.get(unit.id)!.unitSerializedCost,
-      steps: internalByUnit.get(unit.id)!.unitSerialSteps,
     })),
+    maxCriticalPaths: 0,
+  });
+  const unitSerialDag = planDag({
+    label: 'Unit DAG serial steps',
+    nodes: plan.units.map((unit) => ({
+      id: unit.id, dependsOn: unitDeps.get(unit.id),
+      weight: internalByUnit.get(unit.id)!.unitSerialSteps,
+    })),
+    maxCriticalPaths: 0,
   });
   const unitsById = new Map<string, Stage3UnitScheduleInfo>();
 
   for (const id of unitDag.topologicalOrder) {
     const u = internalByUnit.get(id)!;
     const metrics = unitDag.nodes.get(id)!;
+    const serialTail = unitSerialDag.nodes.get(id)!.criticalPathTail;
     let downstreamTransitiveTasks = 0;
     let downstreamTransitiveLines = 0;
     for (const descId of metrics.downstreamIds) {
@@ -613,12 +623,12 @@ export function computeStage3SchedulePriorities(
     }
 
     u.downstreamUnitTail = metrics.criticalPathTail - u.unitSerializedCost;
-    u.downstreamUnitSerialSteps = metrics.remainingSerialSteps - u.unitSerialSteps;
+    u.downstreamUnitSerialSteps = serialTail - u.unitSerialSteps;
     u.downstreamTransitiveTasks = downstreamTransitiveTasks;
     u.downstreamTransitiveLines = downstreamTransitiveLines;
     u.downstreamUnitCount = metrics.downstreamCount;
     u.unitCriticalPathTail = metrics.criticalPathTail;
-    u.unitSerialStepsTail = metrics.remainingSerialSteps;
+    u.unitSerialStepsTail = serialTail;
 
     unitsById.set(id, {
       unitId: id,
