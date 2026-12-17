@@ -1,6 +1,6 @@
 /**
  * Shared Stage 4 & Stage 5 convergence helpers:
- *   - Prior round counting (`countPriorStageRounds`)
+ *   - Session budgets, prior round counting and span lifecycle (`ConvergenceRounds`)
  *   - Cadre `flow_snapshots` checkpoint hydration/resume/flush
  *     (`hydrateStageFlowState`, `prepareStageCheckpointForResume`, `flushStageCheckpointMetadata`)
  *   - Shared failure-signature stall evaluation (`evaluateFailureSignatureProgress`)
@@ -28,11 +28,12 @@ import { countConvergenceRounds } from '../observability/convergence-progress.js
 import type { ConvergenceFailureSignature, GateResult } from '../spec/contracts.js';
 import {
   buildDiagnosticPack,
+  isOracleGateName,
   isPassingBehavioralOracle,
-  validateSynthesizedOracle,
   type BoundGateStep,
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
+import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import { runConvergenceGates } from './convergence-policy.js';
 import {
   buildStage4DeterministicGateSteps,
@@ -48,20 +49,10 @@ export interface FullVerifyOutcome {
   readonly passed: boolean;
   readonly results: readonly GateResult[];
   readonly operatorOraclePassed: boolean;
-  readonly synthesizedOracleVerified: boolean;
 }
 
 export function resolveConvergenceCacheKey(ctx: PipelineContext): string {
   return ctx.cacheKey ?? 'stage4-verify';
-}
-
-export function isOracleGateName(gateName: string): boolean {
-  return (
-    gateName === 'oracle-verify'
-    || gateName === 'oracle'
-    || gateName.endsWith('-oracle')
-    || gateName.endsWith('-synthesized-oracle')
-  );
 }
 
 export function isOracleGateRow(row: {
@@ -73,22 +64,23 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
-export function detectOracleStatusFromLedger(
-  ctx: PipelineContext,
-  generation: number,
-  treeOid: string,
-): { readonly operatorOraclePassed: boolean; readonly synthesizedOracleVerified: boolean } {
-  const rows = ctx.ledger
-    .listGateResults({ generation, treeOid })
-    .filter((row) => row.passed);
-  const operatorOraclePassed = rows.some(isPassingBehavioralOracle);
-  const synthesizedOracleVerified =
-    !operatorOraclePassed
-    && rows.some((r) => isOracleGateRow(r) && r.evidence?.['oracleSource'] === 'synthesized');
-  return { operatorOraclePassed, synthesizedOracleVerified };
+export function verificationProfileId(spec: PipelineContext['spec']): string {
+  const { build, lint, test } = spec.target.commands;
+  const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
+  return createHash('sha256').update(JSON.stringify([
+    build, lint, test, spec.verification.offlineVerify, spec.policy,
+    captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand,
+  ])).digest('hex');
 }
 
-function hasConfiguredOperatorOracle(ctx: PipelineContext): boolean {
+export function hasBehavioralOracleOnTree(ctx: PipelineContext, generation: number, treeOid: string): boolean {
+  const profileId = verificationProfileId(ctx.spec);
+  return ctx.ledger.listGateResults({ generation, treeOid }).some((row) =>
+    isPassingBehavioralOracle(row) && row.evidence?.['verificationProfileId'] === profileId,
+  );
+}
+
+function hasConfiguredOracle(ctx: PipelineContext): boolean {
   return Boolean(
     ctx.spec.oracle.verifyCommand
     || ctx.spec.oracle.differentialCommand
@@ -96,77 +88,108 @@ function hasConfiguredOperatorOracle(ctx: PipelineContext): boolean {
   );
 }
 
-function hasConfiguredSynthesizedOracle(ctx: PipelineContext): boolean {
-  return Boolean(
-    !hasConfiguredOperatorOracle(ctx)
-    && ctx.spec.oracle.synthesize
-    && ctx.synthesizedOracleConfig
-    && ctx.oracleBaselineDir,
-  );
-}
-
 /**
  * Count prior convergence rounds across both gate history and recorded spans
  * so resumed Stage 4 / Stage 5 sessions preserve continuous round numbering.
  */
-export function countPriorStageRounds(input: {
-  readonly ctx: PipelineContext;
-  readonly stage: 4 | 5;
-  readonly generation: number;
-  readonly scopeLabel: string;
-  readonly excludeSpanId?: string;
-  readonly roundSpanKind: string;
-  readonly actionSpanKinds: ReadonlySet<string>;
-  readonly filterActionScope?: boolean;
-}): number {
-  const {
-    ctx,
-    stage,
-    generation,
-    scopeLabel,
-    excludeSpanId,
-    roundSpanKind,
-    actionSpanKinds,
-    filterActionScope = false,
-  } = input;
-
-  const priorGateRounds = countConvergenceRounds(
+function countPriorStageRounds(ctx: PipelineContext, stage: 4 | 5, scopeLabel: string): number {
+  const generation = ctx.getGeneration();
+  let prior = countConvergenceRounds(
     ctx.ledger.listGateResults({ generation, scopeId: scopeLabel }),
     scopeLabel,
   );
-  const priorSpans = ctx.ledger
-    .listSpans({ generation, stage })
-    .filter((span) => span.spanId !== excludeSpanId);
+  const kinds = new Set([`stage${stage}-round`, `stage${stage}-resolver`, `stage${stage}-merge-resolve`]);
+  if (stage === 4) kinds.add('stage4-wave');
+  for (const span of ctx.ledger.listSpans({ generation, stage })) {
+    if (!kinds.has(span.kind)) continue;
+    const scope = span.meta?.['scopeLabel'];
+    if (stage === 5 && scope !== undefined && scope !== scopeLabel) continue;
+    const round = span.meta?.['round'] ?? span.meta?.['attempt'];
+    if (typeof round === 'number' && Number.isFinite(round)) prior = Math.max(prior, Math.floor(round));
+  }
+  return prior;
+}
 
-  let maxPriorRoundSpan = 0;
-  let maxPriorActionSpan = 0;
-  for (const span of priorSpans) {
-    if (span.kind === roundSpanKind) {
-      const rawRound = span.meta?.['round'] ?? span.meta?.['attempt'];
-      if (typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound > maxPriorRoundSpan) {
-        maxPriorRoundSpan = Math.floor(rawRound);
-      }
-    } else if (
-      actionSpanKinds.has(span.kind)
-      && (!filterActionScope
-        || span.meta?.['scopeLabel'] === undefined
-        || span.meta?.['scopeLabel'] === scopeLabel)
-    ) {
-      const rawAttempt = span.meta?.['round'] ?? span.meta?.['attempt'];
-      if (typeof rawAttempt === 'number' && Number.isFinite(rawAttempt) && rawAttempt > maxPriorActionSpan) {
-        maxPriorActionSpan = Math.floor(rawAttempt);
-      }
+export async function readIntegrationTip(ctx: PipelineContext) {
+  const activeCommit = await ctx.gitRepo.getTipCommit();
+  return { activeCommit, activeTree: await ctx.gitRepo.getCommitTree(activeCommit) };
+}
+
+/** Session-local budgets, durable round numbers and spans for checkpointed convergence. */
+export class ConvergenceRounds {
+  readonly maxAttempts: number;
+  readonly priorRounds: number;
+  private readonly stage: 4 | 5;
+  private attempts = 0;
+  private activeSpan?: string;
+
+  constructor(
+    private readonly ctx: PipelineContext,
+    private readonly scope: 'oracle' | 'verified' | 'final',
+    private readonly parentSpanId?: string,
+  ) {
+    this.stage = scope === 'oracle' ? 4 : 5;
+    this.maxAttempts = ctx.spec.verification.maxConvergenceRounds;
+    // Finalization is nested under Stage 5, not another verified round.
+    this.priorRounds = scope === 'final' ? 0 : countPriorStageRounds(ctx, this.stage, scope);
+    if (this.priorRounds > 0) {
+      ctx.logger.info(`Stage ${this.stage} resuming after ${this.priorRounds} prior round(s); per-invocation budget is ${this.maxAttempts} round(s)`);
     }
   }
 
-  return Math.max(priorGateRounds, maxPriorRoundSpan, maxPriorActionSpan);
+  get sessionAttempt(): number { return this.attempts; }
+  get globalRound(): number { return this.priorRounds + this.attempts; }
+  get spanId(): string | undefined { return this.scope === 'final' ? this.parentSpanId : this.activeSpan; }
+
+  get label(): string {
+    return this.priorRounds > 0
+      ? `round ${this.globalRound} (session ${this.attempts}/${this.maxAttempts})`
+      : `round ${this.globalRound}/${this.maxAttempts}`;
+  }
+
+  begin(discoveryPass?: 1 | 2): void {
+    // Pass 2 checks invalidated seams in the current round, not a new repair attempt.
+    if (discoveryPass !== 2) this.attempts++;
+    if (this.scope === 'final') return;
+    this.activeSpan = this.ctx.startSpan?.({
+      stage: this.stage,
+      kind: `stage${this.stage}-round`,
+      parentSpanId: this.parentSpanId,
+      label: discoveryPass
+        ? `Stage ${this.stage} discovery pass ${discoveryPass} (${this.label})`
+        : `Stage ${this.stage} ${this.label}`,
+      meta: {
+        round: this.globalRound, attempt: this.globalRound, sessionAttempt: this.attempts,
+        maxAttempts: this.maxAttempts, scopeLabel: this.scope, ...(discoveryPass && { discoveryPass }),
+      },
+    });
+  }
+
+  end(status: 'ok' | 'failed' | 'cancelled', error?: string): void {
+    if (!this.activeSpan) return;
+    this.ctx.endSpan?.(this.activeSpan, status, error ? { error } : undefined);
+    this.activeSpan = undefined;
+  }
+
+  async run(flow: FlowDefinition<PipelineContext>, cancelMessage: string): Promise<void> {
+    const { ctx } = this;
+    const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+      ledger: ctx.ledger, gitRepo: ctx.gitRepo, getExpectedGeneration: () => ctx.getGeneration(),
+    });
+    try {
+      await runCadreFlowUnwrapped(flow, ctx, { checkpoint, cancelMessage });
+    } catch (err) {
+      this.end(ctx.signal?.aborted ? 'cancelled' : 'failed', err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  }
 }
 
 /**
  * Validate raw persisted stage checkpoint state against `schema`, logging a
  * warning and returning `createDefault()` when corrupt/incompatible.
  */
-export function hydrateStageFlowState<T>(
+function hydrateStageFlowState<T>(
   schema: z.ZodType<T>,
   raw: unknown,
   createDefault: () => T,
@@ -478,12 +501,7 @@ export async function runVerificationInLease(
 
   const steps: BoundGateStep[] = buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv);
 
-  const hasOperatorOracle = hasConfiguredOperatorOracle(ctx);
-  const hasSynthesizedOracle = hasConfiguredSynthesizedOracle(ctx);
-  let operatorOraclePassed = false;
-  let synthesizedOracleVerified = false;
-
-  if (hasOperatorOracle) {
+  if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
     const oracleTimeoutMs = ctx.spec.oracle.timeoutMs ?? ctx.spec.verification.commandTimeoutMs;
     steps.push({
@@ -496,7 +514,9 @@ export async function runVerificationInLease(
             treeOid,
             mode: 'full',
             sourceRoot: ctx.spec.source.path,
-            requireBaselineManifest: ctx.hasCapturedBaseline ?? false,
+            sourceFingerprint: ctx.sourceIndex?.fingerprint,
+            requireBaselineManifest: ctx.oracleBaselineDir !== undefined,
+            mutationWorkspace: { leaseRoot: lease.leaseRoot, gitRepo: ctx.gitRepo, excludeMatcher: ctx.excludeMatcher },
             ...(gateEnv ? { env: gateEnv } : {}),
             ...(lease.cacheDir ? { writableRoots } : {}),
             signal: ctx.signal,
@@ -523,86 +543,6 @@ export async function runVerificationInLease(
         return first;
       },
     });
-  } else if (hasSynthesizedOracle) {
-    const synCfg = ctx.synthesizedOracleConfig!;
-    const baselineDir = ctx.oracleBaselineDir!;
-    steps.push({
-      name: `${scopeLabel}-synthesized-oracle`,
-      tier: 3,
-      gateKind: 'oracle',
-      run: async (): Promise<GateResult> => {
-        const start = Date.now();
-        const val = await validateSynthesizedOracle({
-          sandbox: ctx.sandbox,
-          sourceRoot: ctx.spec.source.path,
-          baselineDir,
-          agentWritableRoots: [ctx.worktreePool.runWorktreesDir],
-          verifyCommand: synCfg.verifyCommand,
-          mutatedTargetDir: synCfg.mutatedTargetDir,
-          sourceCommitOid: synCfg.sourceCommitOid,
-          capturedFromCommitOid: synCfg.capturedFromCommitOid,
-          signal: ctx.signal,
-        });
-        if (!val.valid) {
-          return {
-            gateName: `${scopeLabel}-synthesized-oracle`,
-            tier: 3,
-            passed: false,
-            treeOid,
-            durationMs: Date.now() - start,
-            findings: val.reasons.map((msg, i) => ({
-              id: `synthesized-oracle:${i}`,
-              severity: 'critical' as const,
-              category: 'synthesized-oracle-invalid',
-              message: msg,
-            })),
-            evidence: { gateKind: 'oracle', oracleSource: 'synthesized', valid: false },
-          };
-        }
-        const runRes = await ctx.sandbox.exec({
-          command: synCfg.verifyCommand,
-          shell: true,
-          cwd: lease.path,
-          profile: 'offline-verify',
-          writableRoots,
-          readableRoots: [baselineDir, lease.path, ctx.spec.source.path],
-          env: {
-            ...(gateEnv ?? {}),
-            AAMF_SOURCE_PATH: ctx.spec.source.path,
-            AAMF_TARGET_PATH: lease.path,
-            AAMF_ORACLE_DIR: baselineDir,
-          },
-          timeoutMs: ctx.spec.verification.commandTimeoutMs,
-          signal: ctx.signal,
-        });
-        const passed = runRes.exitCode === 0 && !runRes.timedOut && !runRes.cancelled;
-        return {
-          gateName: `${scopeLabel}-synthesized-oracle`,
-          tier: 3,
-          passed,
-          treeOid,
-          durationMs: Date.now() - start,
-          findings: passed
-            ? []
-            : [
-                {
-                  id: 'synthesized-oracle:exec-failed',
-                  severity: 'critical',
-                  category: 'oracle-failure',
-                  message: `Synthesized oracle failed (exit ${runRes.exitCode})`,
-                },
-              ],
-          evidence: {
-            gateKind: 'oracle',
-            oracleSource: 'synthesized',
-            valid: true,
-            exitCode: runRes.exitCode,
-            stdout: runRes.stdout,
-            stderr: runRes.stderr,
-          },
-        };
-      },
-    });
   }
 
   const summary = await runConvergenceGates(ctx, treeOid, steps, {
@@ -611,12 +551,14 @@ export async function runVerificationInLease(
   });
   const coldCertified = options?.freshCheckout === true && !warmCache && summary.passed;
   const verificationRunId = randomUUID();
+  const profileId = verificationProfileId(ctx.spec);
   const stampedResults: GateResult[] = summary.results.map((r) => ({
     ...r,
     evidence: {
       ...(r.evidence ?? {}),
       coldCertified,
       verificationRunId,
+      verificationProfileId: profileId,
       runPassed: summary.passed,
     },
   }));
@@ -624,6 +566,10 @@ export async function runVerificationInLease(
   if (options?.recordInLedger !== false) {
     recordStageGates(ctx, stage, ctx.getGeneration(), scopeLabel, stampedResults);
   }
+
+  // A broken control is a verifier problem, not a defect to send to a repair agent.
+  const invalidControl = stampedResults.flatMap((r) => r.findings).find((f) => f.category === 'oracle-mutation-invalid');
+  if (invalidControl) throw new Error(`Oracle mutation validation failed: ${invalidControl.message}`);
 
   if (
     options?.promoteCacheSeed !== false
@@ -639,24 +585,10 @@ export async function runVerificationInLease(
     }
   }
 
-  if (summary.passed) {
-    if (hasOperatorOracle) {
-      operatorOraclePassed = stampedResults.some(isPassingBehavioralOracle);
-    } else if (hasSynthesizedOracle) {
-      synthesizedOracleVerified = stampedResults.some(
-        (r) =>
-          r.passed
-          && r.evidence?.['gateKind'] === 'oracle'
-          && r.evidence?.['oracleSource'] === 'synthesized',
-      );
-    }
-  }
-
   return {
     passed: summary.passed,
     results: stampedResults,
-    operatorOraclePassed,
-    synthesizedOracleVerified,
+    operatorOraclePassed: summary.passed && stampedResults.some(isPassingBehavioralOracle),
   };
 }
 
@@ -669,21 +601,21 @@ export async function runFullVerification(
   commitOid: string,
   treeOid: string,
   scopeLabel: string,
-  options?: {
-    readonly stage?: 4 | 5;
+  options: {
+    readonly stage: 4 | 5;
     readonly warmCache?: boolean;
     readonly parentSpanId?: string;
     readonly recordInLedger?: boolean;
   },
 ): Promise<FullVerifyOutcome> {
-  const stage = options?.stage ?? 4;
-  const warmCache = options?.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
-  return runWithSpan(
+  const { stage, parentSpanId, recordInLedger = true } = options;
+  const warmCache = options.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
+  const outcome = await runWithSpan(
     ctx,
     {
       stage,
-      kind: stage === 4 ? 'stage4-verify' : 'stage5-verify',
-      ...(options?.parentSpanId ? { parentSpanId: options.parentSpanId } : {}),
+      kind: `stage${stage}-verify`,
+      parentSpanId,
       label: `${warmCache ? 'Warm' : 'Cold'} full verification (${scopeLabel})`,
       meta: { scopeLabel, warmCache },
     },
@@ -698,7 +630,7 @@ export async function runFullVerification(
           stage,
           warmCache,
           freshCheckout: !warmCache,
-          recordInLedger: options?.recordInLedger,
+          recordInLedger,
           promoteCacheSeed: true,
         });
       } finally {
@@ -706,6 +638,13 @@ export async function runFullVerification(
       }
     },
   );
+  if (recordInLedger) {
+    await ctx.progress.writeSnapshot(ctx.stateDir).catch((error: unknown) => {
+      ctx.logger.warn(`Stage ${stage} verification progress write failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+  if (ctx.signal?.aborted) throw new Error(`Stage ${stage} verification (${scopeLabel}) cancelled`);
+  return outcome;
 }
 
 /**
@@ -724,13 +663,14 @@ export function hasColdCertificationOnTree(
   if (ctx.spec.target.commands.build) requiredKinds.push('build');
   if (ctx.spec.target.commands.lint) requiredKinds.push('lint');
   if (ctx.spec.target.commands.test) requiredKinds.push('test');
-  if (hasConfiguredOperatorOracle(ctx) || hasConfiguredSynthesizedOracle(ctx)) {
+  if (hasConfiguredOracle(ctx)) {
     requiredKinds.push('oracle');
   }
 
+  const profileId = verificationProfileId(ctx.spec);
   const allColdRows = ctx.ledger
     .listGateResults({ generation, treeOid })
-    .filter((row) => row.evidence?.['coldCertified'] === true);
+    .filter((row) => row.evidence?.['coldCertified'] === true && row.evidence['verificationProfileId'] === profileId);
 
   if (requiredKinds.length === 0) {
     const oracleSp = ctx.ledger.getSafePoint('oracle');

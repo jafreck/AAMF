@@ -17,6 +17,7 @@
  */
 
 import { basename, dirname, posix } from 'node:path';
+import type { AuditorOutput } from '../agents/role-schemas.js';
 import type {
   CompilationUnitSpec,
   GateFinding,
@@ -83,14 +84,19 @@ export interface CausalReauditFilterResult {
 export function reconcileAuditVerdicts(
   prior: readonly GateFinding[],
   reported: readonly GateFinding[],
-  verdicts: readonly { readonly findingId: string; readonly status: 'confirmed-fixed' | 'incomplete' | 'invalid'; readonly evidence: string }[] = [],
+  audit: Pick<AuditorOutput, 'status' | 'passed' | 'coverage' | 'verdicts'>,
 ): GateFinding[] {
   const byId = new Map(reported.map((finding) => [finding.id, finding]));
-  const verdictById = new Map(verdicts.map((verdict) => [verdict.findingId, verdict]));
   const remaining = new Map<string, GateFinding>();
   for (const finding of prior) {
-    const verdict = verdictById.get(finding.id);
-    if (verdict && verdict.status !== 'incomplete' && verdict.evidence.trim() && !byId.has(finding.id)) continue;
+    const verdicts = audit.verdicts?.filter((v) => v.findingId === finding.id) ?? [];
+    const verdict = verdicts.length === 1 ? verdicts[0] : undefined;
+    const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+    if (audit.status === 'completed' && audit.passed && verdict && verdict.status !== 'incomplete'
+      && !byId.has(finding.id) && audit.coverage.checkedFiles.some((file) =>
+        file.trim() && verdict.evidence.includes(file)
+        && (!paths.length || paths.some((path) => isPathInsideUnit(file, path))),
+      )) continue;
     remaining.set(finding.id, byId.get(finding.id) ?? finding);
   }
 
@@ -479,6 +485,10 @@ export function auditFindingToWaiverTarget(
   };
 }
 
+export function isBlockingFinding(finding: GateFinding): boolean {
+  return finding.severity === 'critical' || finding.severity === 'major';
+}
+
 /**
  * Return unwaived critical/major findings whose category belongs to
  * `STRUCTURAL_BLOCKING_AUDIT_CATEGORIES`.
@@ -490,7 +500,7 @@ export function getStructuralBlockingAuditFindings(
 ): readonly GateFinding[] {
   return findings.filter(
     (f) =>
-      (f.severity === 'critical' || f.severity === 'major')
+      isBlockingFinding(f)
       && STRUCTURAL_BLOCKING_AUDIT_CATEGORIES.has(f.category)
       && findMatchingObligationWaiver(waivers, auditFindingToWaiverTarget(f, unitId)) === undefined,
   );
@@ -518,9 +528,7 @@ export function determineUnitCertificationStatus(input: {
   if (!input.deterministicPassed) {
     return 'blocked';
   }
-  const blockingAudit = input.remainingAuditFindings.filter(
-    (f) => f.severity === 'critical' || f.severity === 'major',
-  );
+  const blockingAudit = input.remainingAuditFindings.filter(isBlockingFinding);
   if (blockingAudit.length === 0) {
     return 'certified';
   }

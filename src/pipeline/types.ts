@@ -19,6 +19,7 @@ import type {
 import type {
   AgentLauncher,
   ArchitectOutput,
+  LaunchAgentRequest,
   McpServerConfig,
   PromptAssembler,
   UnitPrefixInput,
@@ -29,6 +30,7 @@ import type { Logger } from '../logging/logger.js';
 import type { ObservabilityReport, ProgressReporter } from '../observability/index.js';
 import {
   resolveSourceAssetRole,
+  type AgentRole,
   type AssuranceLevel,
   type AuthoredDelta,
   type BoundaryContract,
@@ -38,7 +40,6 @@ import {
   type FrozenPlan,
   type GateResult,
   type MigrationSpec,
-  type PromotionReceipt,
   type SandboxExecutor,
   type SourceAsset,
   type UnitCertificate,
@@ -153,16 +154,6 @@ export interface Stage2Output {
   readonly cacheSeedPromoted: boolean;
 }
 
-export interface TaskExecutionOutput {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly receipt: PromotionReceipt;
-  readonly attempts: number;
-  readonly audited: boolean;
-}
-
 export interface Stage3Output {
   readonly integratedTasks: readonly string[];
   readonly certifiedUnits: readonly UnitCertificate[];
@@ -174,7 +165,6 @@ export interface Stage4Output {
   readonly oracleCommit: string;
   readonly oracleTree: string;
   readonly operatorOraclePassed: boolean;
-  readonly synthesizedOracleVerified: boolean;
 }
 
 export interface Stage5Output {
@@ -213,12 +203,6 @@ export interface PipelineContext {
   readonly dryRun?: boolean;
   readonly signal?: AbortSignal;
   readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
-  readonly synthesizedOracleConfig?: {
-    readonly verifyCommand: string;
-    readonly mutatedTargetDir: string;
-    readonly sourceCommitOid: string;
-    readonly capturedFromCommitOid: string;
-  };
   readonly sessionId?: string;
   /** Set when resuming via `--from-safe-point <name>`. */
   readonly fromSafePoint?: string;
@@ -242,7 +226,6 @@ export interface PipelineContext {
   // Mutable stage-populated state
   sourceIndex?: SourceIndexResult;
   oracleBaselineDir?: string;
-  hasCapturedBaseline?: boolean;
   proposal?: ArchitectureProposal;
   architectOutput?: ArchitectOutput;
   patternsMd?: string;
@@ -260,6 +243,31 @@ export interface PipelineContext {
   getGeneration(): number;
   getRunPlanHash(): string;
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;
+}
+
+type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
+  'role' | 'stage' | 'generation' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
+> & {
+  readonly workspace: R extends 'architect' | 'auditor'
+    ? string
+    : { readonly path: string; readonly cacheDir?: string; readonly writablePaths?: readonly string[]; readonly env: Readonly<Record<string, string | undefined>> };
+};
+
+export function launchStageAgent<R extends AgentRole>(
+  ctx: PipelineContext,
+  { workspace, readOnlyDirs, ...request }: StageAgentRequest<R>,
+) {
+  return ctx.launcher.launch<R>({
+    ...request,
+    cwd: typeof workspace === 'string' ? workspace : workspace.path,
+    ...(typeof workspace === 'string' ? { writableDirs: [] } : {
+      writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
+      extraEnv: workspace.env,
+    }),
+    readOnlyDirs: [ctx.spec.source.path, ...(readOnlyDirs ?? [])],
+    mcpServers: ctx.getMcpServers(),
+    signal: ctx.signal,
+  });
 }
 
 /**

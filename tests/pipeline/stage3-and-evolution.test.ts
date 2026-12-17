@@ -224,6 +224,75 @@ afterAll(async () => {
 });
 
 describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
+  it.each([1, 2])('verifies the combined repair tree and retains causal evidence across interruption (workers=%i)', async concurrency => {
+    const root = await makeTempDir('audit-repair-replay');
+    const sourceDir = join(root, 'source');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'audit-repair-replay',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: join(root, 'target'), language: 'rust',
+        commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
+      agents: { runtime: 'replay', concurrency },
+      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+    });
+    const files = ['crates/core/src/a.rs', 'crates/core/src/b.rs'];
+    const repairs: string[] = [];
+    let interrupt = concurrency === 2;
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions, runId: `audit-replay-${concurrency}`, backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn', lines: 1 }]),
+      sandbox: createMockSandbox(async req => {
+        if (req.role === 'architect') return {
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+        };
+        if (req.role === 'implementer') {
+          for (const file of files) await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 0 }\n#[test] fn smoke() {}\n');
+          return implDone(req.taskId, files);
+        }
+        if (req.role === 'resolver') {
+          const file = files.find((path) => req.prompt.includes(`fix:${path}`))!;
+          repairs.push(file);
+          await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 1 }\n#[test] fn smoke() {}\n');
+          return { status: 'completed', summary: 'fixed', resolvedFindingIds: [`fix:${file}`], unresolvedFindingIds: [], modifiedFiles: [file] };
+        }
+        const coverage = { checkedFiles: files, checkedSymbols: ['core_fn'] };
+        if (req.taskId) return { status: 'completed', summary: 'task', passed: true, coverage, findings: [] };
+        if (req.attempt === 1) return {
+          status: 'completed', summary: 'defects', passed: false, coverage,
+          findings: files.map((path) => ({ id: `fix:${path}`, message: 'return one', category: 'parity',
+            severity: 'major', filePath: path, repairPaths: [path] })),
+        };
+        for (const path of files) expect(await readFile(join(req.cwd, path), 'utf8')).toContain('{ 1 }');
+        if (interrupt) {
+          interrupt = false;
+          throw new Error('interrupt after both groups landed');
+        }
+        if (concurrency === 2) return {
+          status: 'completed', summary: 'new regression', passed: false, coverage,
+          findings: [{ id: 'regression', severity: 'major', category: 'missing-export', message: 'new regression',
+            filePath: files[0], repairPaths: [files[0]], causedByChange: `${files[0]}:1`, line: 1 }],
+        };
+        return {
+          status: 'completed', summary: 'fixed', passed: true, coverage, findings: [],
+          verdicts: files.map((path) => ({ findingId: `fix:${path}`, status: 'confirmed-fixed', evidence: `Checked ${path}` })),
+        };
+      }),
+    });
+    if (interrupt) {
+      await expect(runtime().run({ until: 'unit:core' })).rejects.toThrow(/interrupt after both groups landed/);
+      await expect(runtime().resume({ until: 'unit:core' })).rejects.toThrow(/new regression/);
+    } else {
+      const result = await runtime().run({ until: 'unit:core' });
+      const cert = result.stage3!.certifiedUnits[0]!;
+      expect(cert.status).toBe('certified');
+      expect(cert.checks.find((check) => check.gateName === 'unit-build:core')?.treeOid).toBe(cert.treeOid);
+    }
+    expect(repairs.sort()).toEqual(files);
+  });
+
   it.concurrent('runs Wide-Unit Mode (JIT Spine -> Parallel Leaf Sub-Branches via UnitLocalMergeQueue -> Final Integration) + Progressive Oracle Slice', async () => {
     const root = await makeTempDir('wide-unit');
     const sourceDir = join(root, 'source');
@@ -4020,7 +4089,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [],
-              verdicts: Array.from({ length: 10 }, (_, i) => ({ findingId: `parity:core:bug_${String(i + 1).padStart(2, '0')}`, status: 'confirmed-fixed', evidence: 'verified resolver edits' })),
+              verdicts: Array.from({ length: 10 }, (_, i) => ({ findingId: `parity:core:bug_${String(i + 1).padStart(2, '0')}`, status: 'confirmed-fixed', evidence: 'verified crates/core/src/core.rs' })),
             };
           }
           if (req.role === 'resolver') {
@@ -4095,7 +4164,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     await mkdir(join(sourceDir, 'src'), { recursive: true });
-    await writeFile(join(sourceDir, 'src/a.c'), '/* a.c */\nint fn_a(int x) { return x + 42; }\n');
+    await writeFile(join(sourceDir, 'src/a.c'), '/* a.c */\nint fn_a(int x) { return x + 42; }\n' + '\n'.repeat(400));
     await writeFile(join(sourceDir, 'src/b.c'), '/* b.c */\nint fn_b(int x) { return x + 7; }\n');
     await writeFile(join(sourceDir, 'src/c.c'), '/* c.c */\nint fn_c(int x) { return x + 9; }\n');
 
@@ -4872,7 +4941,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
               findings: [],
-              verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }],
+              verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_01.rs' }],
             };
           }
 
@@ -4885,7 +4954,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
             findings: [],
-            verdicts: [{ findingId: 'parity:s3:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }],
+            verdicts: [{ findingId: 'parity:s3:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_14.rs' }],
           };
         }
         if (req.role === 'resolver') {
@@ -5029,7 +5098,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
             findings: [],
-            verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }],
+            verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_01.rs' }],
           };
         }
 
@@ -5226,7 +5295,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             checkedSymbols: ['f_1'],
           },
           findings: [],
-          ...(shardNum === 1 && req.attempt === 2 ? { verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }] } : {}),
+          ...(shardNum === 1 && req.attempt === 2 ? { verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_01.rs' }] } : {}),
         };
       }
       if (req.role === 'resolver') {

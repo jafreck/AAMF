@@ -10,10 +10,6 @@
  *      `$0` connected-component parallel CoW remediation batch).
  *   4. `stage4-record-safe-oracle`: clear transient state and record `safe/oracle`.
  *
- * Also exports `runFullVerification`, `runVerificationInLease`,
- * `hasColdCertificationOnTree`, `recordStageGates`, and `rollbackIntegrationToTree`
- * for Stage 5 reuse.
- *
  * @module pipeline/stage4
  */
 
@@ -43,24 +39,22 @@ import {
   computeFindingId,
   normalizeDiagnosticMessage,
 } from '../verification/index.js';
-import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import {
-  countPriorStageRounds,
+  ConvergenceRounds,
+  readIntegrationTip,
   evaluateFailureSignatureProgress,
   flushStageCheckpointMetadata,
-  hydrateStageFlowState,
-  isOracleGateName,
+  isOracleGateRow,
   prepareStageCheckpointForResume,
   resolveConvergenceCacheKey,
-  runCadreFlowUnwrapped,
   runFullVerification,
   type FullVerifyOutcome,
 } from './convergence-helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from './convergence-policy.js';
 import {
-  buildDeterministicRemediationBatch,
   buildSourceContextSection,
-  executeRemediationBatch,
+  resumeRemediationBatch,
+  startRemediationBatch,
 } from './remediation-batch.js';
 import {
   areDeterministicGatesPassing,
@@ -73,6 +67,7 @@ import {
   runStage4ParallelWave,
 } from './stage4-waves.js';
 import {
+  launchStageAgent,
   authoredDeltaFromDiffs,
   buildStage4WorkspaceUnitPrefix,
   materializeDeclaredAssets,
@@ -81,25 +76,11 @@ import {
   type Stage4Output,
 } from './types.js';
 
-export { normalizeStage4DiagnosticText } from './stage4-waves.js';
-export {
-  computeStage4FailureSignature,
-  hasColdCertificationOnTree,
-  recordStageGates,
-  resolveConvergenceCacheKey,
-  rollbackIntegrationToTree,
-  runFullVerification,
-  runVerificationInLease,
-  type FullVerifyOutcome,
-  type Stage4FailureSignature,
-} from './convergence-helpers.js';
-
 export const STAGE4_FLOW_ID = 'aamf-migration/stage4';
 export const STAGE4_STATE_METADATA_KEY = 'stage4State';
 
 const MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS = 2;
 const MAX_STAGE4_SAME_FAILURE_WITH_EDITS = 4;
-const STAGE4_ACTION_SPAN_KINDS = new Set(['stage4-resolver', 'stage4-wave', 'stage4-merge-resolve']);
 
 export interface ReconcileStage4PendingHandoffResult {
   /** Blocked findings whose gate was evaluated and still reports them as failing. */
@@ -291,25 +272,11 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
   const scopeLabel = 'oracle';
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
-  const maxAttempts = ctx.spec.verification.maxConvergenceRounds;
+  const rounds = new ConvergenceRounds(ctx, scopeLabel, stageSpanId);
+  const { maxAttempts, priorRounds } = rounds;
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
   const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
-
-  const priorRounds = countPriorStageRounds({
-    ctx,
-    stage: 4,
-    generation,
-    scopeLabel,
-    excludeSpanId: stageSpanId,
-    roundSpanKind: 'stage4-round',
-    actionSpanKinds: STAGE4_ACTION_SPAN_KINDS,
-  });
-  if (priorRounds > 0) {
-    ctx.logger.info(
-      `Stage 4 resuming after ${priorRounds} prior round(s); per-invocation budget is ${maxAttempts} round(s)`,
-    );
-  }
 
   let pendingSerialHandoff: Stage4PendingSerialHandoff | undefined =
     ctx.ledger.loadStage4PendingHandoff(generation, scopeLabel);
@@ -330,41 +297,22 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
     keepCompletedId: (id) => id.endsWith('/stage4-materialize-assets'),
   });
   let lastVerifyOutcome: FullVerifyOutcome | undefined;
-  let sessionAttempt = 0;
-  let activeRoundSpanId: string | undefined;
-  let activeGlobalRound = priorRounds;
-  let activeRoundLabel = `round ${priorRounds}/${maxAttempts}`;
   let stage4Output: Stage4Output | undefined;
 
-  const hydrateState = (raw: unknown): Stage4FlowState =>
-    hydrateStageFlowState(
-      Stage4FlowStateSchema,
-      raw,
-      createDefaultStage4FlowState,
-      'Stage 4',
-      (m) => ctx.logger.warn(m),
-    );
-
-  const checkpointState = (execCtx: FlowExecutionContext<PipelineContext>): void => {
-    flowState = Stage4FlowStateSchema.parse(flowState);
-    execCtx.setCheckpointMetadata(STAGE4_STATE_METADATA_KEY, flowState);
-  };
-
-  const persistBatchMidStep = (
+  const checkpointState = (
     execCtx: FlowExecutionContext<PipelineContext>,
-    updatedBatch: Stage4FlowState['activeBatch'],
+    batch?: Stage4FlowState['activeBatch'],
   ): void => {
-    flowState = Stage4FlowStateSchema.parse({
-      ...flowState,
-      ...(updatedBatch ? { activeBatch: updatedBatch } : { activeBatch: undefined }),
-    });
+    // Validate a snapshot, not the live history being updated by the batch.
+    const state = Stage4FlowStateSchema.parse(batch ? { ...flowState, activeBatch: batch } : flowState);
     flushStageCheckpointMetadata({
       ctx,
       generation,
       flowId: STAGE4_FLOW_ID,
       metadataKey: STAGE4_STATE_METADATA_KEY,
-      state: flowState,
+      state,
       execCtx,
+      flushToLedger: batch !== undefined,
     });
   };
 
@@ -383,8 +331,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             checkpointState(execCtx);
             return { materialized: 0 };
           }
-          const activeCommit = await ctx.gitRepo.getTipCommit();
-          const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+          const { activeCommit, activeTree } = await readIntegrationTip(ctx);
           const existingEntries = await ctx.gitRepo.readTreeEntries(activeTree);
           const hasMissingAsset = targetAssets.some((a) => {
             const norm = a.targetPath!.replaceAll('\\', '/').replace(/^\.\//, '');
@@ -436,62 +383,28 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
         name: 'Stage 4: Resume Active Remediation Batch',
         dependsOn: ['stage4-materialize-assets'],
         run: async (execCtx) => {
-          flowState = hydrateState(
-            execCtx.getCheckpointMetadata(STAGE4_STATE_METADATA_KEY) ?? flowState,
-          );
-          if (sessionAttempt === 0) {
-            flowState = {
-              ...flowState,
-              previousFailureSig: undefined,
-              consecutiveSameFailureWithEdits: 0,
-              consecutiveZeroEditRounds: 0,
-              converged: false,
-            };
-          }
-          const activeBatch = flowState.activeBatch;
-          if (!activeBatch || !activeBatch.packages.some((p) => p.status === 'pending')) {
-            if (activeBatch) {
-              flowState = { ...flowState, activeBatch: undefined };
-              checkpointState(execCtx);
-            }
-            return { resumed: false };
-          }
-          const activeCommit = await ctx.gitRepo.getTipCommit();
-          const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
-          if (
-            activeBatch.lastPromotedCommit === activeCommit
-            && activeBatch.lastPromotedTree === activeTree
-          ) {
-            const pendingCount = activeBatch.packages.filter((p) => p.status === 'pending').length;
-            ctx.logger.info(
-              `Stage 4 (${scopeLabel}): resuming active oracle remediation batch ${activeBatch.batchId} (${pendingCount} pending item(s) on tree ${activeTree.slice(0, 12)})`,
-            );
-            const resumedFindingsById = new Map<string, GateFinding>(
-              (activeBatch.findings ?? []).map((f) => [f.id, f]),
-            );
-            await executeRemediationBatch({
-              ctx,
-              stage: 4,
-              kind: 'oracle',
-              scopeLabel,
-              globalRound: activeBatch.sourceRound,
-              batch: activeBatch,
-              blockingFindingsById: resumedFindingsById,
+          const batch = flowState.activeBatch;
+          flowState = {
+            ...flowState,
+            activeBatch: undefined,
+            previousFailureSig: undefined,
+            consecutiveSameFailureWithEdits: 0,
+            consecutiveZeroEditRounds: 0,
+            converged: false,
+          };
+          let resumed = false;
+          if (batch?.packages.some((pkg) => pkg.status === 'pending')) {
+            const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+            const result = await resumeRemediationBatch({
+              ctx, stage: 4, scopeLabel, commitOid: activeCommit, treeOid: activeTree,
               findingHistory: flowState.findingHistory,
-              cacheKey,
-              onPersist: (updatedBatch) => persistBatchMidStep(execCtx, updatedBatch),
+              onPersist: (updated) => checkpointState(execCtx, updated),
               parentSpanId: stageSpanId,
-            });
-            flowState = { ...flowState, activeBatch: undefined };
-            checkpointState(execCtx);
-            return { resumed: true };
+            }, batch);
+            resumed = result !== undefined;
           }
-          ctx.logger.warn(
-            `Stage 4 (${scopeLabel}): discarding stale active oracle batch ${activeBatch.batchId} (expected ${activeBatch.lastPromotedCommit.slice(0, 12)}/${activeBatch.lastPromotedTree.slice(0, 12)}, current tip is ${activeCommit.slice(0, 12)}/${activeTree.slice(0, 12)})`,
-          );
-          flowState = { ...flowState, activeBatch: undefined };
           checkpointState(execCtx);
-          return { resumed: false };
+          return { resumed };
         },
       }),
 
@@ -507,49 +420,27 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             id: 'stage4-verify',
             name: 'Stage 4: Verify Workspace & Oracle',
             run: async (execCtx) => {
-              flowState = hydrateState(
-                execCtx.getCheckpointMetadata(STAGE4_STATE_METADATA_KEY) ?? flowState,
-              );
-              sessionAttempt += 1;
-              activeGlobalRound = priorRounds + sessionAttempt;
-              activeRoundLabel =
-                priorRounds > 0
-                  ? `round ${activeGlobalRound} (session ${sessionAttempt}/${maxAttempts})`
-                  : `round ${activeGlobalRound}/${maxAttempts}`;
-              activeRoundSpanId = ctx.startSpan?.({
-                stage: 4,
-                kind: 'stage4-round',
-                parentSpanId: stageSpanId,
-                label: `Stage 4 ${activeRoundLabel}`,
-                meta: { round: activeGlobalRound, attempt: activeGlobalRound, sessionAttempt, maxAttempts },
-              });
-
-              const activeCommit = await ctx.gitRepo.getTipCommit();
-              const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
-              const useWarmVerify = sessionAttempt > 1 && hasCacheSeed;
+              rounds.begin();
+              const { activeCommit, activeTree } = await readIntegrationTip(ctx);
+              const useWarmVerify = rounds.sessionAttempt > 1 && hasCacheSeed;
 
               const treeChanged = flowState.lastVerifiedTree !== activeTree;
               if (!lastVerifyOutcome || treeChanged) {
                 lastVerifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
                   stage: 4,
                   warmCache: useWarmVerify,
-                  ...(activeRoundSpanId ? { parentSpanId: activeRoundSpanId } : {}),
+                  parentSpanId: rounds.spanId,
                 });
                 flowState = {
                   ...flowState,
                   lastVerifiedTree: activeTree,
-                  ...( !useWarmVerify && lastVerifyOutcome.passed
+                  ...(!useWarmVerify && lastVerifyOutcome.passed
                     ? {
                         lastColdCertifiedTree: activeTree,
                         operatorOraclePassed: lastVerifyOutcome.operatorOraclePassed,
-                        synthesizedOracleVerified: lastVerifyOutcome.synthesizedOracleVerified,
                       }
                     : {}),
                 };
-                await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-                if (ctx.signal?.aborted) {
-                  throw new Error(`Stage 4 verification (${scopeLabel}) cancelled (${activeRoundLabel})`);
-                }
               }
 
               if (!lastVerifyOutcome.passed && (treeChanged || !flowState.previousFailureSig)) {
@@ -560,7 +451,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                   maxSameFailureWithEdits: MAX_STAGE4_SAME_FAILURE_WITH_EDITS,
                   stage: 4,
                   scopeLabel,
-                  roundLabel: activeRoundLabel,
+                  roundLabel: rounds.label,
                   stallPrefix: 'Stage 4 convergence stalled',
                   logger: ctx.logger,
                 });
@@ -588,28 +479,23 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
               if (!lastVerifyOutcome?.passed) {
                 return { converged: false };
               }
-              const activeCommit = await ctx.gitRepo.getTipCommit();
-              const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+              const { activeCommit, activeTree } = await readIntegrationTip(ctx);
 
+              if (flowState.lastVerifiedTree !== activeTree) {
+                throw new Error('Stage 4 integration changed during verification; resume to verify the new tree');
+              }
               if (hasCacheSeed && flowState.lastColdCertifiedTree !== activeTree) {
                 ctx.logger.info(
-                  `Stage 4 ${activeRoundLabel} warm verification (${scopeLabel}) passed; running mandatory cold-cache certification`,
+                  `Stage 4 ${rounds.label} warm verification (${scopeLabel}) passed; running mandatory cold-cache certification`,
                 );
                 lastVerifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
                   stage: 4,
                   warmCache: false,
-                  ...(activeRoundSpanId ? { parentSpanId: activeRoundSpanId } : {}),
+                  parentSpanId: rounds.spanId,
                 });
-                await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
-
-                if (ctx.signal?.aborted) {
-                  throw new Error(
-                    `Stage 4 cold-cache verification (${scopeLabel}) cancelled (${activeRoundLabel})`,
-                  );
-                }
                 if (!lastVerifyOutcome.passed) {
                   ctx.logger.warn(
-                    `Stage 4 cold-cache certification (${scopeLabel}) failed after warm pass (${activeRoundLabel}); continuing convergence loop`,
+                    `Stage 4 cold-cache certification (${scopeLabel}) failed after warm pass (${rounds.label}); continuing convergence loop`,
                   );
                   checkpointState(execCtx);
                   return { converged: false };
@@ -620,14 +506,10 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                 ...flowState,
                 lastColdCertifiedTree: activeTree,
                 operatorOraclePassed: lastVerifyOutcome.operatorOraclePassed,
-                synthesizedOracleVerified: lastVerifyOutcome.synthesizedOracleVerified,
                 converged: true,
               };
               checkpointState(execCtx);
-              if (activeRoundSpanId) {
-                ctx.endSpan?.(activeRoundSpanId, 'ok');
-                activeRoundSpanId = undefined;
-              }
+              rounds.end('ok');
               return { converged: true };
             },
           }),
@@ -641,55 +523,16 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                 return { skipped: true };
               }
 
-              const roundSpanId = activeRoundSpanId;
-              const globalRound = activeGlobalRound;
-              const roundLabel = activeRoundLabel;
+              const roundSpanId = rounds.spanId;
+              const globalRound = rounds.globalRound;
+              const roundLabel = rounds.label;
 
               try {
-                let activeCommit = await ctx.gitRepo.getTipCommit();
-                let activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+                let { activeCommit, activeTree } = await readIntegrationTip(ctx);
+                const { sessionAttempt } = rounds;
 
-                // If resumed mid-remediation with an activeBatch, drain it first.
-                if (flowState.activeBatch && flowState.activeBatch.packages.some((p) => p.status === 'pending')) {
-                  if (
-                    flowState.activeBatch.lastPromotedCommit === activeCommit
-                    && flowState.activeBatch.lastPromotedTree === activeTree
-                  ) {
-                    const resumedFindingsById = new Map<string, GateFinding>(
-                      (flowState.activeBatch.findings ?? []).map((f) => [f.id, f]),
-                    );
-                    await executeRemediationBatch({
-                      ctx,
-                      stage: 4,
-                      kind: 'oracle',
-                      scopeLabel,
-                      globalRound: flowState.activeBatch.sourceRound,
-                      batch: flowState.activeBatch,
-                      blockingFindingsById: resumedFindingsById,
-                      findingHistory: flowState.findingHistory,
-                      cacheKey,
-                      onPersist: (updatedBatch) => persistBatchMidStep(execCtx, updatedBatch),
-                      ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-                    });
-                    flowState = { ...flowState, activeBatch: undefined };
-                    checkpointState(execCtx);
-                    return { drained: true };
-                  }
-                  flowState = { ...flowState, activeBatch: undefined };
-                }
-
-                // Re-verify if process resumed directly into stage4-remediate without in-memory lastVerifyOutcome
                 if (!lastVerifyOutcome || flowState.lastVerifiedTree !== activeTree) {
-                  lastVerifyOutcome = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
-                    stage: 4,
-                    warmCache: hasCacheSeed,
-                    ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
-                  });
-                  flowState = { ...flowState, lastVerifiedTree: activeTree };
-                  if (lastVerifyOutcome.passed) {
-                    checkpointState(execCtx);
-                    return { passedOnRecheck: true };
-                  }
+                  throw new Error('Stage 4 remediation requires verification of the current integration tree; resume to reverify');
                 }
 
                 const roundResults = lastVerifyOutcome.results;
@@ -713,12 +556,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                   ctx.spec.agents.concurrency,
                 );
                 const deterministicGatesPassed = areDeterministicGatesPassing(roundResults);
-                const failedOracleGates = roundResults.filter(
-                  (r) =>
-                    !r.passed
-                    && (r.evidence?.['gateKind'] === 'oracle'
-                      || (r.evidence?.['gateKind'] === undefined && isOracleGateName(r.gateName))),
-                );
+                const failedOracleGates = roundResults.filter((r) => !r.passed && isOracleGateRow(r));
                 const failurePartition = partitionStage4FailureClusters({
                   results: roundResults,
                   maxClusters: effectiveWaveWidth,
@@ -897,21 +735,14 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                           },
                         });
                         ctx.progress.notify();
-                        const resolved = await ctx.launcher.launch({
+                        const resolved = await launchStageAgent(ctx, {
                           role: 'resolver',
-                          stage: 'stage4',
+                          stage: 4,
                           generation,
                           prompt,
-                          cwd: repairLease.path,
-                          writableDirs: [
-                            repairLease.path,
-                            ...(repairLease.cacheDir ? [repairLease.cacheDir] : []),
-                          ],
-                          readOnlyDirs: [ctx.spec.source.path, roundDiagDir],
+                          workspace: repairLease,
+                          readOnlyDirs: [roundDiagDir],
                           attempt: globalRound,
-                          mcpServers: ctx.getMcpServers(),
-                          signal: ctx.signal,
-                          extraEnv: repairLease.env,
                         });
                         if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
                           throw new Error(`Stage 4 resolver cancelled on attempt ${globalRound}: ${resolved.error}`);
@@ -1148,38 +979,18 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                         return { ...f, repairPaths: mergedPaths };
                       })
                     : rawOracleFindings;
-                const oracleFindingsById = new Map<string, GateFinding>(
-                  oracleFindings.map((f) => [f.id, f]),
-                );
-
-                const batch = buildDeterministicRemediationBatch({
+                const batchRes = await startRemediationBatch({
                   ctx,
                   stage: 4,
-                  kind: 'oracle',
+                  scopeLabel,
                   commitOid: activeCommit,
                   treeOid: activeTree,
-                  scopeLabel,
-                  globalRound,
-                  blockingFindings: oracleFindings,
-                  findingHistory: flowState.findingHistory,
-                  ...(wasForcedSerial ? { maxGroups: 1 } : {}),
-                });
-
-                persistBatchMidStep(execCtx, batch);
-
-                const batchRes = await executeRemediationBatch({
-                  ctx,
-                  stage: 4,
-                  kind: 'oracle',
-                  scopeLabel,
                   globalRound,
                   roundLabel,
-                  batch,
-                  blockingFindingsById: oracleFindingsById,
+                  blockingFindings: oracleFindings,
                   findingHistory: flowState.findingHistory,
-                  cacheKey,
-                  onPersist: (updatedBatch) => persistBatchMidStep(execCtx, updatedBatch),
-                  ...(wasForcedSerial ? { forceSerial: true } : {}),
+                  onPersist: (updated) => checkpointState(execCtx, updated),
+                  forceSerial: wasForcedSerial,
                   ...(ownershipHandoffSection
                     ? { pendingOwnershipHandoffSection: ownershipHandoffSection }
                     : {}),
@@ -1191,7 +1002,6 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                   ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
                 });
 
-                flowState = { ...flowState, activeBatch: undefined };
                 if (batchRes.promotedCount > 0) {
                   flowState = { ...flowState, consecutiveZeroEditRounds: 0 };
                 } else {
@@ -1211,10 +1021,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                 checkpointState(execCtx);
                 return { branch: 'remediation', promotedCount: batchRes.promotedCount };
               } finally {
-                if (activeRoundSpanId) {
-                  ctx.endSpan?.(activeRoundSpanId, ctx.signal?.aborted ? 'cancelled' : 'ok');
-                  activeRoundSpanId = undefined;
-                }
+                rounds.end(ctx.signal?.aborted ? 'cancelled' : 'ok');
               }
             },
           }),
@@ -1234,8 +1041,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
             pendingSerialHandoff = undefined;
           }
-          const activeCommit = await ctx.gitRepo.getTipCommit();
-          const activeTree = await ctx.gitRepo.getCommitTree(activeCommit);
+          const { activeCommit, activeTree } = await readIntegrationTip(ctx);
           if (activeTree !== flowState.lastColdCertifiedTree) {
             throw new Error('Stage 4 integration changed after cold certification; resume to verify the new tree');
           }
@@ -1259,7 +1065,6 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             oracleCommit: activeCommit,
             oracleTree: activeTree,
             operatorOraclePassed: flowState.operatorOraclePassed,
-            synthesizedOracleVerified: flowState.synthesizedOracleVerified,
           };
           return stage4Output;
         },
@@ -1268,25 +1073,8 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
     'Stage 4 checkpointed Cadre oracle convergence flow',
   );
 
-  const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-    ledger: ctx.ledger,
-    gitRepo: ctx.gitRepo,
-    getExpectedGeneration: () => ctx.getGeneration(),
-  });
-
   try {
-    await runCadreFlowUnwrapped(stage4Flow, ctx, {
-      checkpoint,
-      cancelMessage: `Stage 4 verification (${scopeLabel}) cancelled`,
-    });
-  } catch (err) {
-    if (activeRoundSpanId) {
-      ctx.endSpan?.(activeRoundSpanId, ctx.signal?.aborted ? 'cancelled' : 'failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      activeRoundSpanId = undefined;
-    }
-    throw err;
+    await rounds.run(stage4Flow, `Stage 4 verification (${scopeLabel}) cancelled`);
   } finally {
     await rm(stage4DiagRoot, { recursive: true, force: true }).catch(() => undefined);
   }

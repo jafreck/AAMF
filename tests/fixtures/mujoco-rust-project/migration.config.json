@@ -250,9 +250,6 @@
       "minParallelWidth": 3,
       "minEstimatedLines": 8000
     },
-    "polish": {
-      "enabled": false
-    },
     "confinement": {
       "enabled": true
     }

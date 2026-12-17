@@ -109,6 +109,7 @@ describe('analysis/context-slicer', () => {
         '  bit_write(f->len);',
         '  return 0;',
         '}',
+        ...Array(10).fill('// trailing source'),
       ].join('\n'),
     };
 
@@ -241,6 +242,24 @@ describe('analysis/context-slicer', () => {
     expect(tiny.truncated).toBe(true);
     expect(tiny.actualBytes).toBeLessThanOrEqual(512);
     expect(tiny.pinnedSourcePaths).toEqual(['src/codec.c']);
+  });
+
+  it('provides chunks for wide single lines and never claims a partial range is inline', () => {
+    const assignment = { ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 1, endLine: 1 }] };
+    for (const maxBytes of [512, 65536]) {
+      const packet = sliceTaskContext(assignment, graph, {
+        maxBytes, readFileText: () => 'x'.repeat(maxBytes === 512 ? 440 : 13000),
+      });
+      expect(packet.assignedSourceCoverage[0]?.status).toBe('retrieval-required');
+      expect(packet.sourceSpans[0]?.chunks?.map((c) => c.id)).toEqual(['src/codec.c:1-1']);
+    }
+    for (const startLine of [1, 2]) {
+      const packet = sliceTaskContext({
+        ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine, endLine: 2 }],
+      }, graph, { readFileText: () => 'one line\n' });
+      expect(packet.assignedSourceCoverage[0]?.status).toBe('unavailable');
+      expect(packet.sourceSpans[0]?.snippet).toBeUndefined();
+    }
   });
 
   it('preserves long assigned ranges with disjoint retrieval chunks and never evicts source for optional signatures', () => {

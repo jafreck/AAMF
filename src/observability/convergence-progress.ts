@@ -11,10 +11,12 @@
 
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { fileExists } from '../util/fs.js';
+import { isOracleGateName } from '../verification/oracle.js';
 import { inspectRunLock } from '../workspace/run-lock.js';
+import { openLedgerDatabase, UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
@@ -190,26 +192,6 @@ function cleanAndTruncate(text: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
-function hasTable(db: DatabaseSync, table: string): boolean {
-  try {
-    return (
-      db.prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table)
-      !== undefined
-    );
-  } catch {
-    return false;
-  }
-}
-
-function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
-  try {
-    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as RawRow[];
-    return rows.some((r) => asString(r['name']) === column);
-  } catch {
-    return false;
-  }
-}
-
 function parseMetaJson(raw: unknown): Record<string, unknown> | undefined {
   if (typeof raw !== 'string' || raw.length === 0) return undefined;
   try {
@@ -259,15 +241,6 @@ function isAuditGateName(gateName: string): boolean {
 
 function isDiffAuditGateName(gateName: string): boolean {
   return gateName === 'diff-audit' || gateName.endsWith('-diff-audit');
-}
-
-function isOracleGateName(gateName: string): boolean {
-  return (
-    gateName === 'oracle-verify'
-    || gateName === 'oracle'
-    || gateName.endsWith('-oracle')
-    || gateName.endsWith('-synthesized-oracle')
-  );
 }
 
 function canonicalGateRank(gateName: string): number {
@@ -1431,38 +1404,14 @@ function buildConvergenceSubsteps(params: {
           ? 'failed'
           : 'pending';
 
-  const e2eStats = roleStats((r) => r === 'e2e-tester' || r.includes('e2e'));
-  const e2eStatus: Stage4SubstepSummary['status'] = e2eStats.active
-    ? 'active'
-    : e2eStats.anyOk
-      ? 'done'
-      : e2eStats.anyFailed && isTerminalFail
-        ? 'failed'
-        : hasFinal
-          ? 'done'
-          : 'pending';
-
-  const docsStats = roleStats((r) => r === 'doc-writer' || r.includes('doc'));
-  const docsStatus: Stage4SubstepSummary['status'] = docsStats.active
-    ? 'active'
-    : docsStats.anyOk
-      ? 'done'
-      : docsStats.anyFailed && isTerminalFail
-        ? 'failed'
-        : hasFinal
-          ? 'done'
-          : 'pending';
-
-  const polishStats = roleStats((r) => r === 'refactorer' || r.includes('refactor') || r.includes('polish'));
-  const polishStatus: Stage4SubstepSummary['status'] = polishStats.active
-    ? 'active'
-    : polishStats.anyOk
-      ? 'done'
-      : polishStats.anyFailed && isTerminalFail
-        ? 'failed'
-        : hasFinal
-          ? 'done'
-          : 'pending';
+  const finalizationStep = (key: string, label: string, role: string): Stage4SubstepSummary => {
+    const stats = roleStats((r) => r === role);
+    const status = stats.active ? 'active'
+      : stats.anyOk ? 'done'
+      : stats.anyFailed && isTerminalFail ? 'failed'
+      : hasFinal ? 'done' : 'pending';
+    return { key, label, status, durationMs: stats.durationMs };
+  };
 
   const finalStatus: Stage4SubstepSummary['status'] =
     hasFinal || (status === 'passed' && runStatus === 'completed')
@@ -1475,9 +1424,8 @@ function buildConvergenceSubsteps(params: {
     { key: 'cross-unit-audit', label: 'Cross-Unit Audit', status: auditStatus, durationMs: auditorStats.durationMs + resolverDuration },
     { key: 'verify', label: 'Oracle Guard & Cold Verify', status: verifyStatus, durationMs: verifyGateDuration },
     { key: 'obligations', label: 'Obligations Closure', status: obligationsStatus, durationMs: 0 },
-    { key: 'e2e', label: 'E2E Testing', status: e2eStatus, durationMs: e2eStats.durationMs },
-    { key: 'docs', label: 'Documentation', status: docsStatus, durationMs: docsStats.durationMs },
-    { key: 'polish', label: 'Idiomatic Polish', status: polishStatus, durationMs: polishStats.durationMs },
+    finalizationStep('e2e', 'E2E Testing', 'e2e-tester'),
+    finalizationStep('docs', 'Documentation', 'doc-writer'),
     { key: 'final', label: 'Final Safe Point', status: finalStatus, durationMs: 0 },
   ];
 }
@@ -1631,15 +1579,11 @@ export async function loadConvergenceProgress(
   let generation = 0;
 
   try {
-    db = new DatabaseSync(options.dbPath, { open: true, readOnly: true });
-    db.exec('PRAGMA busy_timeout = 5000;');
+    db = openLedgerDatabase(options.dbPath, true);
 
     const metaRow = db.prepare('SELECT generation FROM run_meta LIMIT 1').get() as RawRow | undefined;
     if (!metaRow) return minimalOrUndefined();
     generation = asNumber(metaRow['generation']);
-
-    const gateDurCol = hasColumn(db, 'gate_results', 'duration_ms') ? 'duration_ms' : '0 AS duration_ms';
-    const gateSessCol = hasColumn(db, 'gate_results', 'session_id') ? 'session_id' : 'NULL AS session_id';
 
     const gateWhere =
       stage === 4
@@ -1651,48 +1595,36 @@ export async function loadConvergenceProgress(
 
     const gateRows = db
       .prepare(
-        `SELECT scope_id, gate_name, tree_oid, passed, findings_json, ${gateDurCol}, ${gateSessCol}, created_at
+        `SELECT scope_id, gate_name, tree_oid, passed, findings_json, duration_ms, session_id, created_at
          FROM gate_results
          WHERE generation = ? AND ${gateWhere}
          ORDER BY created_at ASC, rowid ASC`,
       )
       .all(generation) as RawRow[];
 
-    const stageTag = `stage${stage}`;
     const invRows = db
       .prepare(
-        `SELECT *
+        `SELECT id, task_id, pending, model, error, duration_ms, created_at, started_at,
+                role, attempt, status, session_id, cost_usd
          FROM invocations
-         WHERE generation = ?
-           AND (stage = ? OR CAST(stage AS TEXT) = ?)
+         WHERE generation = ? AND stage = ?
          ORDER BY created_at ASC, rowid ASC`,
       )
-      .all(generation, stage, stageTag) as RawRow[];
+      .all(generation, stage) as RawRow[];
 
-    const spanSessCol =
-      hasTable(db, 'activity_spans') && hasColumn(db, 'activity_spans', 'session_id')
-        ? 'session_id'
-        : 'NULL AS session_id';
-    const spanTaskCol =
-      hasTable(db, 'activity_spans') && hasColumn(db, 'activity_spans', 'task_id')
-        ? 'task_id'
-        : 'NULL AS task_id';
     const spanKinds =
       stage === 4
         ? `'stage4-round', 'stage4-wave', 'stage4-wave-worker', 'stage4-wave-merge', 'stage4-resolver', 'stage4-merge-resolve', 'stage4-diff-audit'`
-        : `'stage5-round', 'stage5-resolver', 'stage5-merge-resolve', 'stage5-audit', 'stage5-audit-shard', 'stage5-e2e', 'stage5-docs', 'stage5-polish'`;
-    const spanRows = hasTable(db, 'activity_spans')
-      ? (db
-          .prepare(
-            `SELECT span_id, parent_span_id, kind, label, invocation_id, ${spanTaskCol}, ${spanSessCol}, status, started_at, ended_at, duration_ms, meta_json
-             FROM activity_spans
-             WHERE generation = ?
-               AND stage = ?
-               AND kind IN (${spanKinds})
-             ORDER BY started_at ASC, rowid ASC`,
-          )
-          .all(generation, stage) as RawRow[])
-      : [];
+        : `'stage5-round', 'stage5-resolver', 'stage5-merge-resolve', 'stage5-audit', 'stage5-audit-shard', 'stage5-e2e', 'stage5-docs'`;
+    const spanRows = db
+      .prepare(
+        `SELECT span_id, parent_span_id, kind, label, invocation_id, task_id, session_id,
+                status, started_at, ended_at, duration_ms, meta_json
+         FROM activity_spans
+         WHERE generation = ? AND stage = ? AND kind IN (${spanKinds})
+         ORDER BY started_at ASC, rowid ASC`,
+      )
+      .all(generation, stage) as RawRow[];
 
     gateEntries = gateRows.map((row) => {
       const { findingCount, findings } = parseGateFindings(row['findings_json']);
@@ -1770,7 +1702,8 @@ export async function loadConvergenceProgress(
 
     if (!hasDbActivity) return undefined;
     openObligations = queryOpenObligations(db);
-  } catch {
+  } catch (error) {
+    if (error instanceof UnsupportedLedgerSchemaError) throw error;
     return minimalOrUndefined();
   } finally {
     db?.close();

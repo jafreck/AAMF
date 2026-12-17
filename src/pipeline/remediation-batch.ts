@@ -38,6 +38,7 @@ import { buildDiagnosticPack } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
 import {
   recordStageGates,
+  resolveConvergenceCacheKey,
   runCadreFlowUnwrapped,
   runVerificationInLease,
 } from './convergence-helpers.js';
@@ -53,6 +54,7 @@ import {
   runWarmDeterministicGates,
 } from './stage4-waves.js';
 import {
+  launchStageAgent,
   authoredDeltaFromDiffs,
   buildStage4WorkspaceUnitPrefix,
   runWithSpan,
@@ -679,17 +681,28 @@ function makeDeterministicPackage(
   };
 }
 
-export interface BuildDeterministicRemediationBatchInput {
+interface RemediationContext {
   readonly ctx: PipelineContext;
   readonly stage: RemediationStage;
-  readonly kind: RemediationKind;
+  readonly scopeLabel: string;
   readonly commitOid: string;
   readonly treeOid: string;
-  readonly scopeLabel: string;
+  readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
+  readonly onPersist: (batch: RemediationBatch) => void;
+  readonly parentSpanId?: string;
+  readonly roundLabel?: string;
+  readonly pendingOwnershipHandoffSection?: string;
+  readonly forceSerial?: boolean;
+  readonly roundDiagDir?: string;
+  readonly diagLogPath?: string;
+  readonly failureSummaryPath?: string;
+  readonly failureManifestPath?: string;
+  readonly oracleCommandOutput?: string;
+}
+
+interface NewRemediationBatch extends RemediationContext {
   readonly globalRound: number;
   readonly blockingFindings: readonly GateFinding[];
-  readonly findingHistory: Readonly<Record<string, readonly RemediationFindingAttempt[]>>;
-  readonly maxGroups?: number;
 }
 
 function buildRemediationSourceContext(
@@ -710,13 +723,10 @@ function buildRemediationSourceContext(
  * Build a `$0` deterministic connected-component `RemediationBatch` for Stage 4
  * oracle failures or Stage 5 cross-unit audit findings (zero LLM calls).
  */
-export function buildDeterministicRemediationBatch(
-  input: BuildDeterministicRemediationBatchInput,
-): RemediationBatch {
+function buildDeterministicRemediationBatch(input: NewRemediationBatch): RemediationBatch {
   const {
     ctx,
     stage,
-    kind,
     commitOid,
     treeOid,
     scopeLabel,
@@ -724,14 +734,14 @@ export function buildDeterministicRemediationBatch(
     blockingFindings,
     findingHistory,
   } = input;
+  const kind = stage === 4 ? 'oracle' : 'audit';
   const stageTag = `stage${stage}`;
   const verificationHint = defaultVerificationHint(ctx);
   const batchId = `${stageTag}-batch-${scopeLabel}-r${globalRound}`;
 
-  const effectiveMaxGroups = Math.max(
-    1,
-    input.maxGroups ?? Math.min(8, Math.max(MAX_WORK_PACKAGES_PER_BATCH, ctx.spec.agents.concurrency)),
-  );
+  const effectiveMaxGroups = input.forceSerial
+    ? 1
+    : Math.min(8, Math.max(MAX_WORK_PACKAGES_PER_BATCH, ctx.spec.agents.concurrency));
   const groups = partitionFindingsDeterministically(blockingFindings, ctx.frozenPlan?.units, {
     maxGroups: effectiveMaxGroups,
     onOverflow: (overflowGroupCount, overflowFindingCount, mergedIntoKey) => {
@@ -764,8 +774,6 @@ export function buildDeterministicRemediationBatch(
 export interface CandidateVerificationResult {
   readonly passed: boolean;
   readonly results: readonly GateResult[];
-  readonly operatorOraclePassed?: boolean;
-  readonly synthesizedOracleVerified?: boolean;
 }
 
 export interface MergeCandidateWithResolutionInput {
@@ -1172,25 +1180,20 @@ export async function mergeCandidateWithResolution(
         },
         async () => {
           ctx.progress.notify();
-          return ctx.launcher.launch({
+          return launchStageAgent(ctx, {
             role: 'resolver',
-            stage: stageTag,
+            stage,
             generation,
             taskId: `${stageTag}-merge-resolve-${candidateId}-r${round}-a${mergeAttempt}`,
             prompt,
-            cwd: checkLease!.path,
-            writableDirs: [checkLease!.path, ...(checkLease!.cacheDir ? [checkLease!.cacheDir] : [])],
+            workspace: checkLease!,
             readOnlyDirs: [
-              ctx.spec.source.path,
               ...extraReadOnlyDirs,
               ...(diagDir ? [diagDir] : []),
               ...(ephemeralPatchDir ? [ephemeralPatchDir] : []),
             ],
             attempt: mergeAttempt,
             retryKind: 'localized-fix',
-            mcpServers: ctx.getMcpServers(),
-            signal: ctx.signal,
-            extraEnv: checkLease!.env,
           });
         },
       );
@@ -1301,26 +1304,29 @@ export async function mergeCandidateWithResolution(
   }
 }
 
-export interface ExecuteRemediationBatchInput {
-  readonly ctx: PipelineContext;
-  readonly stage: RemediationStage;
-  readonly kind: RemediationKind;
-  readonly scopeLabel: string;
-  readonly globalRound: number;
-  readonly roundLabel?: string;
-  readonly batch: RemediationBatch;
-  readonly blockingFindingsById: ReadonlyMap<string, GateFinding>;
-  readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
-  readonly cacheKey: string;
-  readonly onPersist?: (batch: RemediationBatch) => void;
-  readonly pendingOwnershipHandoffSection?: string;
-  readonly forceSerial?: boolean;
-  readonly roundDiagDir?: string;
-  readonly diagLogPath?: string;
-  readonly failureSummaryPath?: string;
-  readonly failureManifestPath?: string;
-  readonly oracleCommandOutput?: string;
-  readonly parentSpanId?: string;
+export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
+  const batch = buildDeterministicRemediationBatch(input);
+  input.onPersist(batch);
+  return executeRemediationBatch(input, batch);
+}
+
+export async function resumeRemediationBatch(
+  input: RemediationContext,
+  batch: RemediationBatch,
+): Promise<ExecuteRemediationBatchResult | undefined> {
+  const { ctx, stage, scopeLabel, commitOid, treeOid } = input;
+  const kind = stage === 4 ? 'oracle' : 'audit';
+  if (batch.lastPromotedCommit !== commitOid || batch.lastPromotedTree !== treeOid) {
+    ctx.logger.warn(
+      `Stage ${stage} (${scopeLabel}): discarding stale active ${kind} batch ${batch.batchId} (expected ${batch.lastPromotedCommit.slice(0, 12)}/${batch.lastPromotedTree.slice(0, 12)}, current tip is ${commitOid.slice(0, 12)}/${treeOid.slice(0, 12)})`,
+    );
+    return undefined;
+  }
+  const pending = batch.packages.filter((pkg) => pkg.status === 'pending').length;
+  ctx.logger.info(
+    `Stage ${stage} (${scopeLabel}): resuming active ${kind} remediation batch ${batch.batchId} (${pending} pending item(s) on tree ${treeOid.slice(0, 12)})`,
+  );
+  return executeRemediationBatch(input, batch);
 }
 
 export interface ExecuteRemediationBatchResult {
@@ -1330,10 +1336,6 @@ export interface ExecuteRemediationBatchResult {
   readonly promotedCount: number;
   readonly failedCount: number;
   readonly resolverFeedback: readonly Stage5ResolverFeedback[];
-  readonly verifiedOracleStatus?: {
-    readonly operatorOraclePassed: boolean;
-    readonly synthesizedOracleVerified: boolean;
-  };
 }
 
 type WorkPackageWorkerOutcome =
@@ -1397,54 +1399,52 @@ type WorkPackageWorkerOutcome =
  * Captures lightweight resolver bailout rationale from `unresolvedFindingIds`
  * so Stage 5 can forward it to the next regular audit sweep.
  */
-export async function executeRemediationBatch(
-  input: ExecuteRemediationBatchInput,
+async function executeRemediationBatch(
+  input: RemediationContext,
+  batch: RemediationBatch,
 ): Promise<ExecuteRemediationBatchResult> {
   const {
     ctx,
     stage,
-    kind,
     scopeLabel,
-    globalRound,
-    roundLabel,
-    blockingFindingsById,
     findingHistory,
-    cacheKey,
     onPersist,
+    parentSpanId,
+    roundLabel,
     pendingOwnershipHandoffSection,
     roundDiagDir,
     diagLogPath,
     failureSummaryPath,
     failureManifestPath,
     oracleCommandOutput,
-    parentSpanId,
   } = input;
 
+  const globalRound = batch.sourceRound;
+  const kind = stage === 4 ? 'oracle' : 'audit';
+  const blockingFindingsById = new Map(batch.findings.map((f) => [f.id, f]));
+  const cacheKey = resolveConvergenceCacheKey(ctx);
   const stageTag = `stage${stage}`;
   const resolverSpanKind = stage === 4 ? 'stage4-resolver' : 'stage5-resolver';
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
-  const mutablePackages: RemediationPackage[] = [...input.batch.packages];
+  const mutablePackages: RemediationPackage[] = [...batch.packages];
   const collectedResolverFeedback: Stage5ResolverFeedback[] = [];
 
-  let activeCommit = input.batch.lastPromotedCommit;
-  let activeTree = input.batch.lastPromotedTree;
+  let activeCommit = batch.lastPromotedCommit;
+  let activeTree = batch.lastPromotedTree;
   let promotedCount = 0;
   let failedCount = 0;
-  let verifiedOracleStatus:
-    | { readonly operatorOraclePassed: boolean; readonly synthesizedOracleVerified: boolean }
-    | undefined;
 
   const snapshotBatch = (): RemediationBatch => ({
-    ...input.batch,
+    ...batch,
     lastPromotedCommit: activeCommit,
     lastPromotedTree: activeTree,
     packages: mutablePackages,
   });
 
   const persistProgress = (): void => {
-    onPersist?.(snapshotBatch());
+    onPersist(snapshotBatch());
   };
 
   const recordAttemptHistory = (
@@ -1577,10 +1577,11 @@ export async function executeRemediationBatch(
         });
 
         try {
-          const assignedFindings = pkg.findingIds
-            .map((id) => blockingFindingsById.get(id))
-            .filter((f): f is GateFinding => f !== undefined);
-          const missingIds = pkg.findingIds.filter((id) => !blockingFindingsById.has(id));
+          const assignedFindings = pkg.findingIds.map((id) => {
+            const finding = blockingFindingsById.get(id);
+            if (!finding) throw new Error(`Remediation batch ${batch.batchId} is missing finding ${id}`);
+            return finding;
+          });
           const historySection = formatFindingHistorySection(pkg.findingIds, findingHistory);
           const sourceContextSection = buildRemediationSourceContext(ctx, kind, {
             targetUnitIds: pkg.targetUnits,
@@ -1608,10 +1609,7 @@ export async function executeRemediationBatch(
             pkg.verificationHint,
           ];
 
-          const rawFindingLines = [
-            ...assignedFindings.map(formatRawFindingBlock),
-            ...missingIds.map((id) => `- \`${id}\``),
-          ];
+          const rawFindingLines = assignedFindings.map(formatRawFindingBlock);
 
           const extraSections: Record<string, string> = {
             [`Stage ${stage} Full-Workspace Architectural Remediation`]: [
@@ -1665,22 +1663,15 @@ export async function executeRemediationBatch(
           });
 
           ctx.progress.notify();
-          const resolved = await ctx.launcher.launch({
+          const resolved = await launchStageAgent(ctx, {
             role: 'resolver',
-            stage: stageTag,
+            stage,
             generation,
             taskId,
             prompt,
-            cwd: lease.path,
-            writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-            readOnlyDirs: [
-              ctx.spec.source.path,
-              ...(roundDiagDir ? [roundDiagDir] : []),
-            ],
+            workspace: lease,
+            readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
             attempt: globalRound,
-            mcpServers: ctx.getMcpServers(),
-            signal: ctx.signal,
-            extraEnv: lease.env,
           });
 
           if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
@@ -1799,23 +1790,16 @@ export async function executeRemediationBatch(
               },
             });
 
-            const repaired = await ctx.launcher.launch({
+            const repaired = await launchStageAgent(ctx, {
               role: 'resolver',
-              stage: stageTag,
+              stage,
               generation,
               taskId: `${stageTag}-wp-${pkg.id}-r${globalRound}-retry${retryIdx + 1}`,
               prompt: retryPrompt,
-              cwd: lease.path,
-              writableDirs: [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])],
-              readOnlyDirs: [
-                ctx.spec.source.path,
-                ...(roundDiagDir ? [roundDiagDir] : []),
-              ],
+              workspace: lease,
+              readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
               attempt: retryIdx + 1,
               retryKind: 'localized-fix',
-              mcpServers: ctx.getMcpServers(),
-              signal: ctx.signal,
-              extraEnv: lease.env,
             });
             if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
               throw new Error(`Stage ${stage} remediation WP ${pkg.id} retry cancelled: ${repaired.error}`);
@@ -1935,11 +1919,11 @@ export async function executeRemediationBatch(
     const batchBaseCommit = activeCommit;
     const batchBaseTree = activeTree;
     ctx.logger.info(
-      `Stage ${stage} ${kind} remediation batch ${input.batch.batchId}: executing ${pendingIndices.length} connected-component group(s) concurrently in isolated warm CoW worktrees (concurrency=${workerConcurrency})`,
+      `Stage ${stage} ${kind} remediation batch ${batch.batchId}: executing ${pendingIndices.length} connected-component group(s) concurrently in isolated warm CoW worktrees (concurrency=${workerConcurrency})`,
     );
 
     const parallelFlow = defineFlow<PipelineContext>(
-      `${stageTag}-remediation-parallel-${input.batch.batchId}`,
+      `${stageTag}-remediation-parallel-${batch.batchId}`,
       [
         map<PipelineContext, unknown, WorkPackageWorkerOutcome>({
           id: 'remediation-parallel-workers',
@@ -2028,10 +2012,6 @@ export async function executeRemediationBatch(
                 onPromoted: (verify: CandidateVerificationResult) => {
                   if (kind === 'audit') {
                     recordStageGates(ctx, stage, generation, scopeLabel, verify.results);
-                    verifiedOracleStatus = {
-                      operatorOraclePassed: verify.operatorOraclePassed ?? false,
-                      synthesizedOracleVerified: verify.synthesizedOracleVerified ?? false,
-                    };
                   }
                 },
               }
@@ -2248,23 +2228,16 @@ export async function executeRemediationBatch(
             },
             async () => {
               ctx.progress.notify();
-              return ctx.launcher.launch({
+              return launchStageAgent(ctx, {
                 role: 'resolver',
-                stage: stageTag,
+                stage,
                 generation,
                 taskId: repairTaskId,
                 prompt: repairPrompt,
-                cwd: waveLease.path,
-                writableDirs: [waveLease.path, ...(waveLease.cacheDir ? [waveLease.cacheDir] : [])],
-                readOnlyDirs: [
-                  ctx.spec.source.path,
-                  ...(roundDiagDir ? [roundDiagDir] : []),
-                ],
+                workspace: waveLease,
+                readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
                 attempt: retryIdx + 1,
                 retryKind: 'localized-fix',
-                mcpServers: ctx.getMcpServers(),
-                signal: ctx.signal,
-                extraEnv: waveLease.env,
               });
             },
           );
@@ -2304,10 +2277,6 @@ export async function executeRemediationBatch(
             subject: `aamf: ${stageTag} remediation wave r${globalRound} (${stagedOutcomes.length} WP(s): ${stagedIds.slice(0, 50)})`,
           });
           recordStageGates(ctx, stage, generation, scopeLabel, waveVerify.results);
-          verifiedOracleStatus = {
-            operatorOraclePassed: waveVerify.operatorOraclePassed ?? false,
-            synthesizedOracleVerified: waveVerify.synthesizedOracleVerified ?? false,
-          };
           activeCommit = promoted.commitOid;
           activeTree = promoted.treeOid;
           const buildGate = waveVerify.results.find((r) => r.evidence?.['gateKind'] === 'build');
@@ -2404,10 +2373,6 @@ export async function executeRemediationBatch(
 
           if (kind === 'audit') {
             recordStageGates(ctx, stage, generation, scopeLabel, outcome.verifyCheck.results);
-            verifiedOracleStatus = {
-              operatorOraclePassed: outcome.verifyCheck.operatorOraclePassed ?? false,
-              synthesizedOracleVerified: outcome.verifyCheck.synthesizedOracleVerified ?? false,
-            };
           }
 
           activeCommit = promoted.commitOid;
@@ -2431,7 +2396,7 @@ export async function executeRemediationBatch(
     });
 
     const wpFlow = defineFlow<PipelineContext>(
-      `${stageTag}-remediation-batch-${input.batch.batchId}`,
+      `${stageTag}-remediation-batch-${batch.batchId}`,
       wpNodes,
       `Stage ${stage} sequential remediation queue`,
     );
@@ -2450,6 +2415,5 @@ export async function executeRemediationBatch(
     promotedCount,
     failedCount,
     resolverFeedback: collectedResolverFeedback,
-    ...(verifiedOracleStatus ? { verifiedOracleStatus } : {}),
   };
 }

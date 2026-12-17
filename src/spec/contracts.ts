@@ -18,7 +18,6 @@ export const AgentRoleSchema = z.enum([
   'resolver',
   'e2e-tester',
   'doc-writer',
-  'refactorer',
 ]);
 
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
@@ -40,7 +39,6 @@ export type ModelTier = z.infer<typeof ModelTierSchema>;
 
 export const AssuranceLevelSchema = z.enum([
   'differentially-verified',
-  'synthesized-oracle-verified',
   'built-and-audited',
   'unverified',
 ]);
@@ -278,7 +276,7 @@ export const RemediationBatchSchema = z.object({
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),
-  findings: z.array(GateFindingSchema).optional(),
+  findings: z.array(GateFindingSchema),
 }).strict();
 
 export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
@@ -332,7 +330,6 @@ export const Stage4FlowStateSchema = z.object({
   forceSerialNextRound: z.boolean().default(false),
   previousStallReminder: z.string().optional(),
   operatorOraclePassed: z.boolean().default(false),
-  synthesizedOracleVerified: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 
@@ -391,8 +388,6 @@ export const Stage5FlowStateSchema = z.object({
   consecutiveZeroBurndownRounds: z.number().int().nonnegative().default(0),
   previousOpenBlockingCount: z.number().int().nonnegative().optional(),
   previousOpenCriticalCount: z.number().int().nonnegative().optional(),
-  operatorOraclePassed: z.boolean().default(false),
-  synthesizedOracleVerified: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 
@@ -546,15 +541,12 @@ export const UnitWipWiringEntrySchema = z.object({
 export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
 
 export const UnitAuditWipSchema = z.object({
+  checkpointTree: z.string().min(1),
   round: z.number().int().nonnegative(),
   frozenFindings: z.array(GateFindingSchema),
   remainingFindings: z.array(GateFindingSchema),
   waveBaseTree: z.string().min(1),
-  shardReceipts: z.array(z.object({
-    id: z.string().min(1),
-    passed: z.boolean(),
-    checkedFiles: z.array(z.string().min(1)),
-  }).strict()).optional(),
+  shardReceipts: z.array(GateResultSchema),
   shardAssignments: z.array(z.object({
     shardIndex: z.number().int().nonnegative(),
     totalShards: z.number().int().positive(),
@@ -606,7 +598,7 @@ export type InvocationStatus = z.infer<typeof InvocationStatusSchema>;
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
-  stage: z.string().min(1),
+  stage: z.number().int().nonnegative(),
   role: AgentRoleSchema,
   taskId: z.string().min(1).optional(),
   unitId: z.string().min(1).optional(),

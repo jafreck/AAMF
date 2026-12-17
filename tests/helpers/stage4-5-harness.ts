@@ -213,7 +213,6 @@ export interface Stage45WorkspaceOptions {
   readonly maxFinalRetries?: number;
   readonly stage4ParallelWidth?: number;
   readonly concurrency?: number;
-  readonly polishEnabled?: boolean;
   readonly policy?: Record<string, unknown>;
 }
 
@@ -288,7 +287,6 @@ export function createStage45Harness(scratchSubdir: string) {
         pipeline: {
           stateDir,
           confinement: { enabled: false },
-          ...(options.polishEnabled ? { polish: { enabled: true } } : {}),
         },
       });
 

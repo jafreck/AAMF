@@ -61,6 +61,10 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
     expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: diff, independentTestsPassed: 0, preferLiveDiffForConcurrency: true })).reasons).toEqual(['missing-independent-test-evidence']);
     const inline = `${diff}\n+#[test]\n+fn test_inline() {}`;
     expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: inline, independentTestsPassed: 0 })).reasons).toEqual([]);
+    for (const line of ['return x.split(",");', 'return pattern.test(x);', '// it("unused")', 'const msg = "test(";']) {
+      expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: `${diff}\n+${line}`, independentTestsPassed: 0 })).reasons)
+        .toContain('missing-independent-test-evidence');
+    }
     const long = `${' '.repeat(17_000)}\n${diff}\n+unsafe fn new_unsafe() {}`;
     expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: long, independentTestsPassed: 1, preferLiveDiffForConcurrency: true })).reasons).toContain('concurrency-unsafe-or-platform');
   });
@@ -214,7 +218,6 @@ describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
 
     const complex = evaluateTaskRisk(makeLowRiskInput({
       task: { ...makeLowRiskInput().task, maxCyclomatic: 160, estimatedLines: 2500 },
-      maxLinesPerTask: 1500,
     }));
     expect(complex.requiresImmediateAudit).toBe(false);
 

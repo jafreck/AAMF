@@ -30,7 +30,6 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       model: DEFAULT_MODEL_TIERS.fast.model,
       effort: DEFAULT_MODEL_TIERS.fast.effort,
     });
-    expect(resolveAgentModel(spec, 'refactorer').tier).toBe('balanced');
   });
 
   it('routes implementer across fast / balanced / frontier by task difficulty', () => {

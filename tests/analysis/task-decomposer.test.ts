@@ -98,6 +98,22 @@ describe('analysis/task-decomposer', () => {
   });
 
   describe('Stage 1 validateArchitectureProposal', () => {
+    it('accepts root and trailing-slash owners but rejects overlapping generated write scopes', () => {
+      const owner = { id: 'core', name: 'Core', sourceFiles: graph.files.map((f) => f.path), dependsOn: [] };
+      for (const targetPath of ['.', 'pkg/']) {
+        const proposal = {
+          units: [{ ...owner, targetPath }],
+          fileMappings: { 'src/types.h': targetPath === '.' ? 'src/types.rs' : 'pkg/src/types.rs' },
+        };
+        expect(validateArchitectureProposal(proposal, graph, createSpec()).violations.map((v) => v.code))
+          .not.toContain('invalid-target-ownership');
+      }
+      expect(() => freezeExecutablePlan({ units: [
+        { ...owner, targetPath: 'pkg/', sourceFiles: ['src/types.h'] },
+        { ...owner, id: 'other', targetPath: 'pkg', sourceFiles: ['src/cli.c'] },
+      ] }, graph, createSpec())).toThrow(/overlapping write roots/);
+    });
+
     it('accepts a valid proposal with full ownership, intact SCC, valid type prerequisites, and gap-free splits', () => {
       const proposal: ArchitectureProposal = {
         units: [

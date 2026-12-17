@@ -25,6 +25,7 @@ import {
 } from '@jafreck/lore';
 import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
+import { isPathInsidePrefix } from '../workspace/merge-queue.js';
 import {
   BoundaryContractSchema,
   CycleBreakSchema,
@@ -311,9 +312,18 @@ export function validateArchitectureProposal(
   };
   const targetInside = (path: string, root: string): boolean => {
     const p = norm(path);
-    const r = norm(root);
-    return p === r || p.startsWith(`${r}/`);
+    return !/^(?:\/|[A-Za-z]:\/|\.\.(?:\/|$))/.test(p) && isPathInsidePrefix(p, root);
   };
+  for (const [i, unit] of proposal.units.entries()) {
+    if (!targetInside(unit.targetPath, '.')) {
+      fail('invalid-target-ownership', `Invalid unit target "${unit.targetPath}".`, { unitIds: [unit.id] });
+    }
+    for (const other of proposal.units.slice(i + 1)) {
+      if (targetInside(unit.targetPath, other.targetPath) || targetInside(other.targetPath, unit.targetPath)) {
+        fail('target-path-collision', `Units "${unit.id}" and "${other.id}" have overlapping write roots.`, { unitIds: [unit.id, other.id] });
+      }
+    }
+  }
   for (const [rawFile, rawTarget] of Object.entries(proposal.fileMappings ?? {})) {
     const file = norm(rawFile);
     const owner = ownerOf.get(file);
@@ -1807,7 +1817,15 @@ export function freezeExecutablePlan(
 
   // Serialize any remaining tasks sharing an owned target path via dependsOn.
   const ownersByTarget = new Map<string, WorkingTask[]>();
-  for (const w of working) for (const p of w.chunk.ownedPaths) pushMap(ownersByTarget, p, w);
+  for (const w of working) {
+    const root = unitById.get(w.unitId)!.targetPath;
+    for (const p of w.chunk.ownedPaths) {
+      if (!isPathInsidePrefix(p, root) || /^(?:\/|[A-Za-z]:\/|\.\.(?:\/|$))/.test(norm(p))) {
+        throw new Error(`Invalid target ownership: generated target "${p}" is outside unit "${w.unitId}".`);
+      }
+      pushMap(ownersByTarget, p, w);
+    }
+  }
   const sharedPaths = new Set<string>();
   for (const [p, owners] of ownersByTarget) {
     if (owners.length <= 1) continue;

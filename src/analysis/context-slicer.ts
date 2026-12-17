@@ -168,8 +168,9 @@ function extractPreprocessorHints(
 function sliceLines(content: string | undefined, startLine: number, endLine: number) {
   if (content === undefined) return { truncated: false };
   const all = content.split(/\r?\n/);
-  const slice = all.slice(Math.max(0, startLine - 1), Math.min(all.length, Math.max(startLine, endLine)));
-  return { snippet: slice.join('\n'), truncated: false };
+  if (all.at(-1) === '') all.pop();
+  if (startLine < 1 || endLine < startLine || endLine > all.length) return { truncated: true };
+  return { snippet: all.slice(startLine - 1, endLine).join('\n'), truncated: false };
 }
 
 function mergeAssignedRanges(ranges: readonly { readonly startLine: number; readonly endLine: number }[]): Array<{ startLine: number; endLine: number }> {
@@ -194,7 +195,7 @@ function buildSpans(
   ranges?: TaskSpec['sourceRanges'],
 ): ContextSourceSpan[] {
   if (symbols.length === 0 && !ranges?.length) {
-    const total = content ? content.split(/\r?\n/).length : 1;
+    const total = content ? content.replace(/\r?\n$/, '').split(/\r?\n/).length : 1;
     const sliced = sliceLines(content, 1, total);
     return [{
       filePath, startLine: 1, endLine: Math.max(1, total), symbolNames: [], signatures: [],
@@ -304,21 +305,22 @@ export function sliceTaskContext(
   const sourceCoverage: Array<{ readonly filePath: string; readonly startLine: number; readonly endLine: number; readonly status: 'inline' | 'retrieval-required' | 'unavailable'; readonly indexUnavailable?: boolean }> = [];
   const assignedBytes = sourceSpans.reduce((total, span) => total + Buffer.byteLength(span.snippet ?? '', 'utf-8'), 0);
   const inline = assignedBytes <= inlineBytes && assignedBytes <= maxBytes;
+  const retrievalChunks = (span: ContextSourceSpan) => {
+    const chunks = [];
+    for (let start = span.startLine; start <= span.endLine; start += chunkLines) {
+      const end = Math.min(span.endLine, start + chunkLines - 1);
+      chunks.push({ filePath: span.filePath, startLine: start, endLine: end, id: `${span.filePath}:${start}-${end}` });
+    }
+    return chunks;
+  };
   for (let i = 0; i < sourceSpans.length; i++) {
     const span = sourceSpans[i]!;
-    const chunks = [];
-    if (span.endLine - span.startLine + 1 > chunkLines) {
-      for (let start = span.startLine; start <= span.endLine; start += chunkLines) {
-        const end = Math.min(span.endLine, start + chunkLines - 1);
-        chunks.push({ filePath: span.filePath, startLine: start, endLine: end, id: `${span.filePath}:${start}-${end}` });
-      }
-    }
     const status = span.snippet === undefined ? 'unavailable' : inline ? 'inline' : 'retrieval-required';
     sourceCoverage.push({ filePath: span.filePath, startLine: span.startLine, endLine: span.endLine, status, ...(span.indexUnavailable ? { indexUnavailable: true } : {}) });
     sourceSpans[i] = {
       ...span,
       ...(inline ? {} : { snippet: undefined }),
-      ...(status !== 'inline' && chunks.length > 0 ? { chunks } : {}),
+      ...(status === 'retrieval-required' ? { chunks: retrievalChunks(span) } : {}),
       ...(status === 'unavailable' ? { unavailable: true } : {}),
     };
   }
@@ -413,10 +415,17 @@ export function sliceTaskContext(
     for (let i = 0; i < mutableSpans.length; i++) {
       const span = mutableSpans[i]!;
       if (span.snippet === undefined) continue;
-      mutableSpans[i] = { ...span, snippet: undefined };
+      mutableSpans[i] = { ...span, snippet: undefined, chunks: retrievalChunks(span) };
       sourceCoverage[i] = { ...sourceCoverage[i]!, status: 'retrieval-required' };
       truncated = true;
     }
+  }
+  if (byteSize(makePacket(maxBytes)) > maxBytes) {
+    // Keep the exact, retrievable ranges ahead of redundant symbol metadata.
+    for (const [i, span] of mutableSpans.entries()) {
+      mutableSpans[i] = { ...span, symbolIds: undefined, symbolNames: [] };
+    }
+    truncated = true;
   }
 
   const draft = makePacket(0);

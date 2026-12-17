@@ -36,6 +36,7 @@ import {
   RunLedger,
 } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { OracleRunner } from '../../src/verification/oracle.js';
 import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
 import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
@@ -587,7 +588,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           const appTxt = await readFile(join(req.cwd, 'crates/app/src/app.rs'), 'utf-8');
           if (appTxt.includes('APP_RESOLVED_AFTER_EVO')) {
             sawAppFixOnReaudit = true;
-            return { json: { status: 'completed', summary: 'fixed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/app/src/app.rs:app_fn', status: 'confirmed-fixed', evidence: 'verified app edit' }] } };
+            return { json: { status: 'completed', summary: 'fixed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/app/src/app.rs:app_fn', status: 'confirmed-fixed', evidence: 'verified crates/app/src/app.rs' }] } };
           }
           return {
             json: {
@@ -967,7 +968,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
           wideAuditSweeps += 1;
           if (req.prompt.includes('Frozen Queue F_0')) {
             reauditRanOnMissingPath = true;
-            return { json: { status: 'completed', summary: 'verified resolved', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/wide/src/renamed_ghost.rs:bug', status: 'confirmed-fixed', evidence: 'verified repair in m1' }] } };
+            return { json: { status: 'completed', summary: 'verified resolved', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/wide/src/renamed_ghost.rs:bug', status: 'confirmed-fixed', evidence: 'verified crates/wide/src/m1.rs' }] } };
           }
           if (wideAuditSweeps === 1) {
             // Finding references a deleted/renamed file path absent from shard.files -> multi-shard fallback MUST still re-audit!
@@ -1135,19 +1136,14 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     await mkdir(baselineDir, { recursive: true });
     const goldenContent = JSON.stringify({ expected: 42 });
     await writeFile(join(baselineDir, 'reference-baseline.json'), goldenContent, 'utf-8');
-    const fileHash = createHash('sha256').update(goldenContent).digest('hex');
-    const manifestHash = createHash('sha256').update(`reference-baseline.json:${fileHash}`).digest('hex');
-    await writeFile(
-      join(baselineDir, '.aamf-baseline-manifest.json'),
-      JSON.stringify({
-        version: 1,
-        sourceRoot: resolve(sourceDir),
-        capturedAt: new Date().toISOString(),
-        files: { 'reference-baseline.json': fileHash },
-        manifestHash,
-      }),
-      'utf-8',
-    );
+    const runner = new OracleRunner({
+      confined: true,
+      async exec() {
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false };
+      },
+    }, { captureCommand: 'capture' });
+    const capture = await runner.captureGoldenBaseline(sourceDir, baselineDir, { sourceFingerprint: 'fp-v31-reg' });
+    expect(capture.passed).toBe(true);
 
     const reuseSpec = parseMigrationSpec({
       projectName: 'stage0-reuse-demo',

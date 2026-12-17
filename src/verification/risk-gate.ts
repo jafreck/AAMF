@@ -18,11 +18,6 @@ import type {
 import type { AuditMode } from '../spec/schema.js';
 import { classifyUnifiedDiff, type ManifestFileContent } from './static-gates.js';
 
-export const DEFAULT_HIGH_FAN_OUT_THRESHOLD = 5;
-export const DEFAULT_CROSS_UNIT_FAN_IN_THRESHOLD = 50;
-export const DEFAULT_MAX_LINES_PER_TASK = 1500;
-export const RISK_SCORE_IMMEDIATE_AUDIT_THRESHOLD = 30;
-
 export interface RiskEvaluationInput {
   readonly planHash: string;
   readonly treeOid?: string;
@@ -48,11 +43,7 @@ export interface RiskEvaluationInput {
   readonly usedWaiver?: boolean;
   readonly publicBoundaryPaths?: readonly string[];
   readonly independentTestsPassed?: number;
-  readonly graphFanOut?: number;
   readonly languagePack?: Pick<LanguagePackMetadata, 'unitRootBarrels' | 'policyPatterns'>;
-  readonly highFanOutThreshold?: number;
-  readonly crossUnitFanInThreshold?: number;
-  readonly maxLinesPerTask?: number;
   /**
    * When true and production added lines are present in `unifiedDiff`, evaluate
    * concurrency/unsafe risk from the actual landed target diff instead of stale
@@ -71,7 +62,7 @@ export interface RiskDecision {
 }
 
 const CFG_TEST_LINE_RE = /^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
-const INLINE_TEST_RE = /(?:^|\s|[{};])#\[\s*(?:test|tokio::test|async_std::test)(?:\s*\([^)]*\))?\s*\]|\b(?:fn|function)\s+test_[A-Za-z0-9_]+\s*\(|(?:it|test|describe)\s*\(/;
+const INLINE_TEST_RE = /^\s*(?:(?:#\[cfg\(test\)\]\s*mod\s+\w+\s*\{\s*)?#\[\s*(?:test|tokio::test|async_std::test)(?:\s*\([^)]*\))?\s*\]|(?:async\s+)?(?:def|function)\s+test_\w+\s*\(|(?:it|test)\s*\(\s*['"`])/;
 const HARD_WIRE_OR_ABI_FORMAT_RE =
   /#\[repr\s*\([^)]*\b(?:C|packed|align)\b|\bpub\s+extern\b|#\[(?:no_mangle|export_name)\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b|\b(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
 const PRIMITIVE_OR_TRANSPARENT_REPR_RE =

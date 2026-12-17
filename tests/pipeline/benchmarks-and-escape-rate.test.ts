@@ -722,7 +722,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               ...(isUnitAudit && req.prompt.includes('Frozen Queue F_0') && req.prompt.includes('defect:low:') ? { verdicts: [{
                 findingId: /`(defect:low:[^`]+)`/.exec(req.prompt)?.[1],
                 status: 'confirmed-fixed',
-                evidence: 'Verified huf_decomp.rs after the scoped resolver edit',
+                evidence: 'Verified crates/decompress/src/huf_decomp.rs after the scoped resolver edit',
               }] } : {}),
             },
             usage: { inputTokens: 2500, cachedTokens: 1900, outputTokens: 200 },

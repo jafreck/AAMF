@@ -79,93 +79,30 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
-  it('reads telemetry-only ledgers without writing, then migrates without inventing token coverage', async () => {
-    const path = join(await makeTempDir('metering-migration'), 'run.db');
-    const old = new DatabaseSync(path);
-    try {
-      old.exec(`CREATE TABLE invocations (
-        id TEXT PRIMARY KEY, generation INTEGER, stage INTEGER, role TEXT, task_id TEXT,
-        unit_id TEXT, model TEXT, attempt INTEGER, input_tokens INTEGER, cached_tokens INTEGER,
-        output_tokens INTEGER, cost_usd REAL, duration_ms INTEGER, transport_retries INTEGER,
-        status TEXT, error TEXT, session_id TEXT, started_at TEXT, created_at TEXT);
-        INSERT INTO invocations VALUES (
-          'legacy', 0, 3, 'implementer', NULL, NULL, 'old-model', 1, 100, 80, 20, 1, 250, 0,
-          'ok', NULL, 'old-session', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.250Z');`);
-    } finally {
-      old.close();
-    }
-
-    for (const readOnly of [true, false, false, true]) {
-      const ledger = new RunLedger(path, { readOnly });
-      try {
-        expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 120, incompleteInvocations: 1 });
-        const [row] = ledger.listInvocations();
-        expect(row).toMatchObject({ sessionId: 'old-session', startedAt: '2026-01-01T00:00:00.000Z' });
-        expect(row).not.toHaveProperty('usageStatus');
-        expect(row).not.toHaveProperty('cacheWriteTokens');
-        expect(ledger.getCostSummary()).toMatchObject({
-          usageCoverage: { complete: 0, partial: 0, unavailable: 0, unknown: 1 },
-          byModel: { 'old-model': { inputTokens: 100, costUsd: 1 } },
-        });
-      } finally {
-        ledger.close();
-      }
+  it('rejects version 2 even when the handoff table is present because checkpoint payloads changed', async () => {
+    const path = join(await makeTempDir('old-checkpoints'), 'run.db');
+    new RunLedger(path).close();
+    const db = new DatabaseSync(path);
+    db.exec('PRAGMA user_version = 2');
+    db.close();
+    for (const readOnly of [true, false]) {
+      expect(() => new RunLedger(path, { readOnly })).toThrow(/Unsupported run ledger schema/);
     }
   });
 
-  it('resumes a metering-only v1 ledger, preserving the original dispatch timestamp and settled usage', async () => {
-    const path = join(await makeTempDir('metering-v1'), 'run.db');
-    const start = '2026-01-01T00:00:00.000Z';
-    const end = '2026-01-01T00:00:03.000Z';
-    const raw = new DatabaseSync(path);
+  it.each([0, 1, 2, 3])('rejects incompatible schema %i without upgrading or overwriting data', async version => {
+    const path = join(await makeTempDir('incompatible'), 'run.db');
+    const db = new DatabaseSync(path);
     try {
-      raw.exec(`CREATE TABLE invocations (
-        id TEXT PRIMARY KEY, generation INTEGER, stage INTEGER, role TEXT, task_id TEXT,
-        unit_id TEXT, model TEXT, attempt INTEGER, input_tokens INTEGER, cached_tokens INTEGER,
-        output_tokens INTEGER, cost_usd REAL, duration_ms INTEGER, transport_retries INTEGER,
-        status TEXT, error TEXT, created_at TEXT, requested_model TEXT, cache_write_tokens INTEGER,
-        usage_status TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable')),
-        usage_by_model_json TEXT, pending INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX invocation_budget_usage ON invocations (input_tokens, output_tokens, usage_status);
-        PRAGMA user_version = 1;
-        INSERT INTO invocations VALUES ('paid', 0, 3, 'implementer', NULL, NULL, 'm', 1, 6, 2, 4, 0.1, 100, 0,
-          'ok', NULL, '${start}', 'm', 1, 'complete', NULL, 0);
-        INSERT INTO invocations VALUES ('lost', 0, 3, 'implementer', NULL, NULL, 'm', 2, 0, 0, 0, 0, 0, 0,
-          'failed', 'interrupted', '${start}', 'm', NULL, 'unavailable', NULL, 1);`);
+      db.exec(`CREATE TABLE invocations (id TEXT); INSERT INTO invocations VALUES ('original'); PRAGMA user_version = ${version}`);
+      for (const readOnly of [true, false]) {
+        expect(() => new RunLedger(path, { readOnly })).toThrow(/Unsupported run ledger schema/);
+      }
+      expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: version });
+      expect(db.prepare('SELECT name FROM sqlite_schema').all()).toEqual([{ name: 'invocations' }]);
+      expect(db.prepare('SELECT * FROM invocations').all()).toEqual([{ id: 'original' }]);
     } finally {
-      raw.close();
-    }
-
-    const reader = new RunLedger(path, { readOnly: true });
-    try {
-      expect(reader.getPragma('user_version')).toBe(1);
-      expect(reader.getTokenBudgetUsage()).toEqual({ totalTokens: 10, incompleteInvocations: 1 });
-      expect(reader.listInvocations().find(r => r.id === 'lost')).toMatchObject({ pending: true, startedAt: start });
-    } finally {
-      reader.close();
-    }
-
-    const writer = new RunLedger(path);
-    try {
-      expect(writer.getFailures().unsettledInvocations).toMatchObject([{ id: 'lost' }]);
-      writer.recordInvocation({
-        id: 'lost', generation: 0, stage: 3, role: 'implementer', model: 'm', attempt: 2,
-        inputTokens: 8, cachedTokens: 0, outputTokens: 7, costUsd: 0.2, durationMs: 200,
-        transportRetries: 0, status: 'ok', usageStatus: 'complete', createdAt: end,
-      });
-    } finally {
-      writer.close();
-    }
-
-    const reopened = new RunLedger(path, { readOnly: true });
-    try {
-      expect(reopened.getTokenBudgetUsage()).toEqual({ totalTokens: 25, incompleteInvocations: 0 });
-      expect(reopened.listInvocations()).toMatchObject([
-        { id: 'paid', cacheWriteTokens: 1, costUsd: 0.1, usageStatus: 'complete' },
-        { id: 'lost', startedAt: start, createdAt: end, costUsd: 0.2, usageStatus: 'complete' },
-      ]);
-    } finally {
-      reopened.close();
+      db.close();
     }
   });
 
@@ -965,153 +902,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(ledger.listSafePoints({ maxGeneration: 0 }).map((sp) => sp.name)).toEqual(['init']);
     } finally {
       ledger.close();
-    }
-  });
-
-  it('opens legacy SQLite DBs lacking telemetry tables/columns cleanly in readOnly mode and migrates idempotently on writable open', async () => {
-    const dir = await makeTempDir('legacy-db');
-    const dbPath = join(dir, 'run.db');
-
-    // Construct a legacy pre-telemetry run.db with old table schemas only
-    const raw = new DatabaseSync(dbPath);
-    raw.exec(`
-      CREATE TABLE run_meta (
-        run_id TEXT PRIMARY KEY,
-        generation INTEGER NOT NULL,
-        plan_hash TEXT NOT NULL,
-        status TEXT NOT NULL,
-        active_commit TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE units (
-        unit_id TEXT PRIMARY KEY,
-        generation INTEGER NOT NULL,
-        package_name TEXT,
-        target_path TEXT NOT NULL,
-        status TEXT NOT NULL,
-        unit_version INTEGER NOT NULL DEFAULT 0,
-        unit_commit TEXT,
-        cert_commit TEXT,
-        cert_tree TEXT,
-        cert_json TEXT
-      );
-      CREATE TABLE tasks (
-        task_id TEXT PRIMARY KEY,
-        unit_id TEXT NOT NULL,
-        generation INTEGER NOT NULL,
-        owned_paths_json TEXT NOT NULL,
-        depends_on_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        integrated_commit TEXT,
-        authored_tree TEXT,
-        last_attempt_id TEXT
-      );
-      CREATE TABLE obligations (
-        obligation_id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        owner_task_id TEXT,
-        unit_id TEXT,
-        status TEXT NOT NULL,
-        evidence_tree TEXT,
-        evidence_json TEXT,
-        waiver_reason TEXT
-      );
-      CREATE TABLE gate_results (
-        id TEXT PRIMARY KEY,
-        generation INTEGER NOT NULL,
-        scope_kind TEXT NOT NULL,
-        scope_id TEXT NOT NULL,
-        gate_name TEXT NOT NULL,
-        tree_oid TEXT NOT NULL,
-        passed INTEGER NOT NULL,
-        findings_json TEXT NOT NULL,
-        evidence_json TEXT,
-        deferred INTEGER NOT NULL DEFAULT 0,
-        deferral_reason TEXT,
-        created_at TEXT NOT NULL
-      );
-      CREATE TABLE invocations (
-        id TEXT PRIMARY KEY,
-        generation INTEGER NOT NULL,
-        stage INTEGER NOT NULL,
-        role TEXT NOT NULL,
-        task_id TEXT,
-        unit_id TEXT,
-        model TEXT NOT NULL,
-        attempt INTEGER NOT NULL,
-        input_tokens INTEGER NOT NULL,
-        cached_tokens INTEGER NOT NULL,
-        output_tokens INTEGER NOT NULL,
-        cost_usd REAL NOT NULL,
-        duration_ms INTEGER NOT NULL,
-        transport_retries INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        error TEXT,
-        created_at TEXT NOT NULL
-      );
-      INSERT INTO run_meta VALUES ('legacy-run', 0, 'hash', 'running', '${'1'.repeat(40)}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
-      INSERT INTO tasks VALUES ('T1', 'u1', 0, '["a.rs"]', '[]', 'pending', NULL, NULL, NULL);
-      INSERT INTO gate_results VALUES ('g1', 0, 'task', 'T1', 'build', '${'2'.repeat(40)}', 1, '[]', NULL, 0, NULL, '2026-01-01T00:00:01.000Z');
-      INSERT INTO invocations VALUES ('i1', 0, 3, 'implementer', 'T1', 'u1', 'm1', 1, 10, 0, 5, 0.01, 500, 0, 'ok', NULL, '2026-01-01T00:00:02.000Z');
-    `);
-    raw.close();
-
-    // 1. Read-only open MUST NOT execute DDL and MUST return defaults for missing tables/columns
-    const ro = new RunLedger(dbPath, { readOnly: true });
-    try {
-      expect(ro.listSessions()).toEqual([]);
-      expect(ro.listSpans()).toEqual([]);
-      expect(ro.getCumulativeMergeMetrics()).toEqual({
-        mergeQueueWaitMs: 0,
-        rebaseRetries: 0,
-        discardedCandidates: 0,
-      });
-      expect(ro.listTasks()).toMatchObject([{ taskId: 'T1', wipCompleted: false }]);
-      expect(ro.getTask('T1')).toMatchObject({ taskId: 'T1', wipCompleted: false });
-      expect(ro.listGateResults()).toMatchObject([{ id: 'g1', durationMs: 0 }]);
-      expect(ro.listGateResults()[0]?.sessionId).toBeUndefined();
-      expect(ro.listInvocations()).toMatchObject([{ id: 'i1', durationMs: 500 }]);
-      expect(ro.listInvocations()[0]?.sessionId).toBeUndefined();
-      expect(ro.listInvocations()[0]?.startedAt).toBeUndefined();
-      expect(ro.loadStage4PendingHandoff(0, 'verified')).toBeUndefined();
-    } finally {
-      ro.close();
-    }
-
-    // 2. Writable open idempotently migrates schema and preserves existing rows
-    const rw = new RunLedger(dbPath);
-    try {
-      expect(rw.getTask('T1')?.wipCompleted).toBe(false);
-      rw.markTaskWipCompleted(0, 'T1', 'u1', true);
-      expect(rw.getTask('T1')?.wipCompleted).toBe(true);
-      rw.startSession({
-        sessionId: 'migrated-sess',
-        generation: 0,
-        pid: process.pid,
-        hostname: 'localhost',
-        command: 'resume',
-      });
-      expect(rw.listSessions()).toHaveLength(1);
-      rw.upsertObligation(0, {
-        id: 'ob-mig',
-        kind: 'source-file',
-        subject: 'a.c',
-        status: 'open',
-      });
-      expect(rw.listObligations()).toHaveLength(1);
-    } finally {
-      rw.close();
-    }
-
-    // Re-opening writable a second time is completely idempotent
-    const rw2 = new RunLedger(dbPath);
-    try {
-      expect(rw2.getTask('T1')?.wipCompleted).toBe(true);
-      expect(rw2.listSessions()).toHaveLength(1);
-    } finally {
-      rw2.close();
     }
   });
 

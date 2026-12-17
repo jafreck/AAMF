@@ -7,7 +7,7 @@
  */
 
 import { rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { SourceIndexService } from '../analysis/index.js';
 import { ensureDir, fileExists, writeJson } from '../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../verification/index.js';
@@ -109,13 +109,10 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
           },
           async () => {
             oracleBaselineDir = join(ctx.stateDir, 'oracle-baseline');
-            const resolvedSourceRoot = resolve(ctx.spec.source.path);
-            const existingIntegrity = await verifyBaselineIntegrity(oracleBaselineDir);
-            const canReuseBaseline =
-              existingIntegrity.valid
-              && existingIntegrity.fileCount > 0
-              && existingIntegrity.sourceRoot !== undefined
-              && resolve(existingIntegrity.sourceRoot) === resolvedSourceRoot;
+            const existingIntegrity = await verifyBaselineIntegrity(oracleBaselineDir, {
+              sourceRoot: ctx.spec.source.path, sourceFingerprint: sourceIndex.fingerprint,
+            });
+            const canReuseBaseline = existingIntegrity.valid && existingIntegrity.fileCount > 0;
 
             if (!canReuseBaseline) {
               if (await fileExists(join(oracleBaselineDir, BASELINE_MANIFEST_FILENAME))) {
@@ -125,6 +122,7 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
                 ctx.spec.source.path,
                 oracleBaselineDir,
                 {
+                  sourceFingerprint: sourceIndex.fingerprint,
                   agentWritableRoots: [ctx.worktreePool.runWorktreesDir],
                   signal: ctx.signal,
                 },
@@ -142,7 +140,6 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
               ctx.sandbox.freezeOracleBaseline(oracleBaselineDir);
             }
             ctx.oracleBaselineDir = oracleBaselineDir;
-            ctx.hasCapturedBaseline = true;
             ctx.logger.info(
               canReuseBaseline
                 ? `Reused certified golden baseline at ${oracleBaselineDir} (${oracleBaselineRef.slice(0, 12)})`

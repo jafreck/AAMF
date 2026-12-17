@@ -46,8 +46,16 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     ], 'crates/core');
     expect(groups.map((g) => g.map((f) => f.id))).toEqual([['a', 'c'], ['b'], ['d', 'e'], ['f']]);
     const prior = [finding('a', 'crates/core/src/a.rs'), finding('b', 'crates/core/src/b.rs')];
-    expect(reconcileAuditVerdicts(prior, [], [{ findingId: 'a', status: 'confirmed-fixed', evidence: 'checked test' }]).map((f) => f.id)).toEqual(['b']);
-    expect(reconcileAuditVerdicts(prior, [], [{ findingId: 'a', status: 'incomplete', evidence: 'not checked' }]).map((f) => f.id)).toEqual(['a', 'b']);
+    const audit = {
+      passed: true, status: 'completed' as const,
+      coverage: { checkedFiles: ['crates/core/src/a.rs'], checkedSymbols: [] },
+      verdicts: [{ findingId: 'a', status: 'confirmed-fixed' as const, evidence: 'checked crates/core/src/a.rs' }],
+    };
+    expect(reconcileAuditVerdicts(prior, [], audit).map((f) => f.id)).toEqual(['b']);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, passed: false })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, coverage: { checkedFiles: [], checkedSymbols: [] } })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, evidence: 'ok' }] })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, status: 'incomplete' }] })).toEqual(prior);
     const routed = routeAuditFindings([finding('cross', 'crates/vfs/src/io.rs')], 'crates/core', [{ id: 'core', targetPath: 'crates/core' }, { id: 'vfs', targetPath: 'crates/vfs' }]);
     expect(routed.outOfUnitFindings[0]?.owningUnitId).toBe('vfs');
   });
@@ -351,7 +359,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       finalTreeOid: treeOid,
       gateResults: [...baseGates, {
         gateName: 'oracle-verify', tier: 3, passed: true, treeOid, durationMs: 1, findings: [],
-        evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['differential'] },
+        evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'] },
       }],
       obligationClosure: closedObligations,
       operatorOraclePassed: true,

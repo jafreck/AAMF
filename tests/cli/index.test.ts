@@ -221,7 +221,6 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
         oracleCommit: 'a'.repeat(40),
         oracleTree: 'b'.repeat(40),
         operatorOraclePassed: false,
-        synthesizedOracleVerified: false,
       },
       stage5: {
         verifiedCommit: 'a'.repeat(40),

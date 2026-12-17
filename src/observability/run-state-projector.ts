@@ -20,6 +20,7 @@ import type { FrozenPlan, ObligationRecord, SafePointRecord } from '../spec/cont
 import { fileExists, readJson } from '../util/fs.js';
 import {
   RunLedger,
+  UnsupportedLedgerSchemaError,
   summarizeInvocationCosts,
   type ActivitySpanRow,
   type AttemptRow,
@@ -64,10 +65,9 @@ import type {
   UnitProgressEntry,
   UnitProgressStatus,
 } from './progress.js';
-import { normalizeSnapshotMetering } from './progress.js';
+import { isSyntheticLifecycleTaskId, normalizeSnapshotMetering } from './progress.js';
 import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence-progress.js';
 
-const PAUSE_GAP_THRESHOLD_MS = 20 * 60 * 1000;
 const PROGRESS_JSON_LOCK_GRACE_MS = 2_000;
 const PROGRESS_JSON_WIP_GRACE_MS = 5_000;
 const RECENT_META_LIMIT = 32;
@@ -112,7 +112,6 @@ const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'stage5-merge-resolve': 'Stage 5 Merge Resolution',
   'stage5-e2e': 'E2E Verification',
   'stage5-docs': 'Documentation',
-  'stage5-polish': 'Idiomatic Polish',
 });
 
 /** Span kinds that wrap a single LLM agent invocation (excluding container, task, and deterministic spans). */
@@ -131,7 +130,6 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
   'stage5-merge-resolve': 'resolver',
   'stage5-e2e': 'e2e-tester',
   'stage5-docs': 'doc-writer',
-  'stage5-polish': 'refactorer',
 });
 
 export interface ProjectRunStateOptions extends InspectRunLockOptions {
@@ -290,10 +288,6 @@ interface LedgerDataset {
   readonly cumulativeMerge: MergeMetricsSnapshot;
 }
 
-function isSyntheticLifecycleTaskId(taskId: string): boolean {
-  return taskId.startsWith('spine:') || taskId.startsWith('integrate:');
-}
-
 function roundNum(value: number, decimals = 6): number {
   const factor = Math.pow(10, decimals);
   return Math.round(value * factor) / factor;
@@ -339,7 +333,8 @@ function readLedgerDataset(dbPath: string): LedgerDataset | undefined {
       flow: ledger.getLatestFlowStatus(meta.generation),
       cumulativeMerge: ledger.getCumulativeMergeMetrics(),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof UnsupportedLedgerSchemaError) throw error;
     return undefined;
   } finally {
     ledger?.close();
@@ -395,208 +390,97 @@ function projectSessions(params: {
   const pauseGaps: TimelinePauseGap[] = [];
   let activeSession: SessionSummary | undefined;
 
-  if (rawSessions.length > 0) {
-    const sorted = [...rawSessions].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-    let prevEndedMs: number | undefined;
-    let prevEndedIso: string | undefined;
+  const sorted = [...rawSessions].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  let prevEndedMs: number | undefined;
+  let prevEndedIso: string | undefined;
 
-    for (let idx = 0; idx < sorted.length; idx += 1) {
-      const row = sorted[idx]!;
-      const startMs = Date.parse(row.startedAt);
-      let exitStatus: SessionSummary['exitStatus'] = row.exitStatus;
-      let endedAt = row.endedAt;
-      let exitReason = row.exitReason;
+  for (let idx = 0; idx < sorted.length; idx += 1) {
+    const row = sorted[idx]!;
+    const startMs = Date.parse(row.startedAt);
+    let exitStatus: SessionSummary['exitStatus'] = row.exitStatus;
+    let endedAt = row.endedAt;
+    let exitReason = row.exitReason;
 
-      if (row.exitStatus === 'running') {
-        const isRemote = row.hostname.length > 0 && row.hostname !== localHostname;
-        const pidAlive = isRemote || checkPidAlive(row.pid);
-        const lockMatches =
-          lock.state === 'active'
-          && (isRemote || typeof lock.metadata.pid !== 'number' || lock.metadata.pid === row.pid);
-        if (pidAlive && lockMatches) {
-          exitStatus = 'running';
-          endedAt = undefined;
-        } else {
-          exitStatus = 'crashed';
-          endedAt = row.lastHeartbeatAt || row.startedAt;
-          exitReason = row.exitReason ?? 'Process exited unexpectedly';
-        }
+    if (row.exitStatus === 'running') {
+      const isRemote = row.hostname.length > 0 && row.hostname !== localHostname;
+      const pidAlive = isRemote || checkPidAlive(row.pid);
+      const lockMatches =
+        lock.state === 'active'
+        && (isRemote || typeof lock.metadata.pid !== 'number' || lock.metadata.pid === row.pid);
+      if (pidAlive && lockMatches) {
+        exitStatus = 'running';
+        endedAt = undefined;
       } else {
-        endedAt = row.endedAt ?? row.lastHeartbeatAt;
+        exitStatus = 'crashed';
+        endedAt = row.lastHeartbeatAt || row.startedAt;
+        exitReason = row.exitReason ?? 'Process exited unexpectedly';
       }
+    } else {
+      endedAt = row.endedAt ?? row.lastHeartbeatAt;
+    }
 
-      const endMs = endedAt ? Date.parse(endedAt) : nowMs;
-      const durationMs =
-        Number.isFinite(startMs) && Number.isFinite(endMs)
-          ? Math.max(0, endMs - startMs)
-          : 0;
+    const endMs = endedAt ? Date.parse(endedAt) : nowMs;
+    const durationMs =
+      Number.isFinite(startMs) && Number.isFinite(endMs)
+        ? Math.max(0, endMs - startMs)
+        : 0;
 
-      let pauseBeforeMs: number | undefined;
-      if (idx > 0 && prevEndedMs !== undefined && Number.isFinite(startMs) && startMs > prevEndedMs) {
-        pauseBeforeMs = startMs - prevEndedMs;
-        if (prevEndedIso) {
-          pauseGaps.push({
-            startedAt: prevEndedIso,
-            endedAt: row.startedAt,
-            durationMs: pauseBeforeMs,
-            beforeSessionIndex: idx,
-            afterSessionIndex: idx + 1,
-          });
-        }
-      }
-
-      // Attribute invocations by explicit sessionId or timestamp overlap
-      let invCount = 0;
-      let invCost = 0;
-      for (const item of invWithStart) {
-        const matches =
-          item.inv.sessionId !== undefined
-            ? item.inv.sessionId === row.sessionId
-            : Number.isFinite(item.endMs)
-              && Number.isFinite(startMs)
-              && item.endMs >= startMs - 2_000
-              && item.endMs <= endMs + 2_000;
-        if (matches) {
-          invCount += 1;
-          invCost += item.inv.costUsd;
-        }
-      }
-
-      const summary: SessionSummary = {
-        sessionId: row.sessionId,
-        index: idx + 1,
-        generation: row.generation,
-        pid: row.pid,
-        hostname: row.hostname,
-        command: row.command,
-        ...(row.fromSafePoint !== undefined ? { fromSafePoint: row.fromSafePoint } : {}),
-        startedAt: row.startedAt,
-        lastHeartbeatAt: row.lastHeartbeatAt,
-        ...(endedAt !== undefined ? { endedAt } : {}),
-        durationMs,
-        exitStatus,
-        ...(exitReason !== undefined ? { exitReason } : {}),
-        ...(pauseBeforeMs !== undefined && pauseBeforeMs > 0 ? { pauseBeforeMs } : {}),
-        invocations: invCount,
-        costUsd: roundNum(invCost, 6),
-      };
-      summaries.push(summary);
-      if (exitStatus === 'running') {
-        activeSession = summary;
-      }
-      if (Number.isFinite(endMs)) {
-        prevEndedMs = endMs;
-        prevEndedIso = endedAt ?? new Date(endMs).toISOString();
+    let pauseBeforeMs: number | undefined;
+    if (idx > 0 && prevEndedMs !== undefined && Number.isFinite(startMs) && startMs > prevEndedMs) {
+      pauseBeforeMs = startMs - prevEndedMs;
+      if (prevEndedIso) {
+        pauseGaps.push({
+          startedAt: prevEndedIso,
+          endedAt: row.startedAt,
+          durationMs: pauseBeforeMs,
+          beforeSessionIndex: idx,
+          afterSessionIndex: idx + 1,
+        });
       }
     }
-  } else {
-    // Legacy fallback: synthesize pseudo-sessions by clustering activity intervals with >20m gap threshold
-    const intervals: Array<[number, number]> = [];
-    const metaCreatedMs = Date.parse(meta.createdAt);
-    if (Number.isFinite(metaCreatedMs)) intervals.push([metaCreatedMs, metaCreatedMs]);
 
+    // Attribute invocations by explicit sessionId or timestamp overlap
+    let invCount = 0;
+    let invCost = 0;
     for (const item of invWithStart) {
-      if (Number.isFinite(item.endMs)) {
-        const s = Number.isFinite(item.startMs) ? Math.min(item.startMs, item.endMs) : item.endMs;
-        intervals.push([s, item.endMs]);
+      const matches =
+        item.inv.sessionId !== undefined
+          ? item.inv.sessionId === row.sessionId
+          : Number.isFinite(item.endMs)
+            && Number.isFinite(startMs)
+            && item.endMs >= startMs - 2_000
+            && item.endMs <= endMs + 2_000;
+      if (matches) {
+        invCount += 1;
+        invCost += item.inv.costUsd;
       }
     }
-    for (const g of gates) {
-      const endMs = Date.parse(g.createdAt);
-      if (Number.isFinite(endMs)) {
-        intervals.push([endMs - Math.max(0, g.durationMs), endMs]);
-      }
+
+    const summary: SessionSummary = {
+      sessionId: row.sessionId,
+      index: idx + 1,
+      generation: row.generation,
+      pid: row.pid,
+      hostname: row.hostname,
+      command: row.command,
+      ...(row.fromSafePoint !== undefined ? { fromSafePoint: row.fromSafePoint } : {}),
+      startedAt: row.startedAt,
+      lastHeartbeatAt: row.lastHeartbeatAt,
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      durationMs,
+      exitStatus,
+      ...(exitReason !== undefined ? { exitReason } : {}),
+      ...(pauseBeforeMs !== undefined && pauseBeforeMs > 0 ? { pauseBeforeMs } : {}),
+      invocations: invCount,
+      costUsd: roundNum(invCost, 6),
+    };
+    summaries.push(summary);
+    if (exitStatus === 'running') {
+      activeSession = summary;
     }
-    for (const sp of safePoints) {
-      const ts = Date.parse(sp.createdAt);
-      if (Number.isFinite(ts)) intervals.push([ts, ts]);
-    }
-    if (lock.state === 'active' && lock.metadata.acquiredAt) {
-      const acq = Date.parse(lock.metadata.acquiredAt);
-      if (Number.isFinite(acq)) intervals.push([acq, Math.max(acq, nowMs)]);
-    } else if (lock.state === 'stale' && lock.metadata.acquiredAt) {
-      const acq = Date.parse(lock.metadata.acquiredAt);
-      if (Number.isFinite(acq)) intervals.push([acq, acq]);
-    }
-
-    if (intervals.length > 0) {
-      intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      const clusters: Array<{ startMs: number; endMs: number }> = [];
-      for (const [ivStart, ivEnd] of intervals) {
-        const last = clusters[clusters.length - 1];
-        if (!last || ivStart - last.endMs > PAUSE_GAP_THRESHOLD_MS) {
-          clusters.push({ startMs: ivStart, endMs: ivEnd });
-        } else if (ivEnd > last.endMs) {
-          last.endMs = ivEnd;
-        }
-      }
-
-      for (let idx = 0; idx < clusters.length; idx += 1) {
-        const cluster = clusters[idx]!;
-        const isLast = idx === clusters.length - 1;
-        const isLive = isLast && lock.state === 'active';
-        const startedIso = new Date(cluster.startMs).toISOString();
-        const endedIso = isLive ? undefined : new Date(cluster.endMs).toISOString();
-        const lastHeartbeatIso = new Date(cluster.endMs).toISOString();
-        const durationMs = Math.max(0, (isLive ? Math.max(cluster.endMs, nowMs) : cluster.endMs) - cluster.startMs);
-
-        let pauseBeforeMs: number | undefined;
-        if (idx > 0) {
-          const prev = clusters[idx - 1]!;
-          pauseBeforeMs = Math.max(0, cluster.startMs - prev.endMs);
-          if (pauseBeforeMs > 0) {
-            pauseGaps.push({
-              startedAt: new Date(prev.endMs).toISOString(),
-              endedAt: startedIso,
-              durationMs: pauseBeforeMs,
-              beforeSessionIndex: idx,
-              afterSessionIndex: idx + 1,
-            });
-          }
-        }
-
-        let invCount = 0;
-        let invCost = 0;
-        for (const item of invWithStart) {
-          if (
-            Number.isFinite(item.endMs)
-            && item.endMs >= cluster.startMs - 1_000
-            && item.endMs <= cluster.endMs + 1_000
-          ) {
-            invCount += 1;
-            invCost += item.inv.costUsd;
-          }
-        }
-
-        const exitStatus: SessionSummary['exitStatus'] = isLive
-          ? 'running'
-          : isLast && meta.status === 'completed'
-            ? 'completed'
-            : isLast && meta.status === 'failed'
-              ? 'failed'
-              : isLast && lock.state === 'stale'
-                ? 'crashed'
-                : 'stopped';
-
-        const summary: SessionSummary = {
-          sessionId: `legacy-session-${idx + 1}`,
-          index: idx + 1,
-          generation: meta.generation,
-          pid: isLive && typeof lock.metadata.pid === 'number' ? lock.metadata.pid : 0,
-          hostname: (isLive ? lock.metadata.hostname : undefined) ?? localHostname,
-          command: idx === 0 ? 'run' : 'resume',
-          startedAt: startedIso,
-          lastHeartbeatAt: lastHeartbeatIso,
-          ...(endedIso !== undefined ? { endedAt: endedIso } : {}),
-          durationMs,
-          exitStatus,
-          ...(pauseBeforeMs !== undefined && pauseBeforeMs > 0 ? { pauseBeforeMs } : {}),
-          invocations: invCount,
-          costUsd: roundNum(invCost, 6),
-        };
-        summaries.push(summary);
-        if (isLive) activeSession = summary;
-      }
+    if (Number.isFinite(endMs)) {
+      prevEndedMs = endMs;
+      prevEndedIso = endedAt ?? new Date(endMs).toISOString();
     }
   }
 
@@ -1513,26 +1397,7 @@ function projectLifecycleTaskStatuses(params: {
     liveSpans.map((s) => s.taskId).filter((id): id is string => id !== undefined && isSyntheticLifecycleTaskId(id)),
   );
 
-  // Collect generation-guarded lifecycle statuses from progress.json (both new `lifecycleTasks` and legacy `tasks`)
-  const progressLifecycle = new Map<string, TaskProgressStatus>();
-  if (canSupplementProgress && progressJson) {
-    if (progressJson.lifecycleTasks) {
-      for (const [id, st] of Object.entries(progressJson.lifecycleTasks)) {
-        if (isSyntheticLifecycleTaskId(id)) {
-          if (st !== 'running' || canTrustProgressRunning) {
-            progressLifecycle.set(id, st);
-          }
-        }
-      }
-    }
-    for (const t of progressJson.tasks ?? []) {
-      if (isSyntheticLifecycleTaskId(t.taskId) && !progressLifecycle.has(t.taskId)) {
-        if (t.status !== 'running' || canTrustProgressRunning) {
-          progressLifecycle.set(t.taskId, t.status);
-        }
-      }
-    }
-  }
+  const progressLifecycle = canSupplementProgress ? progressJson?.lifecycleTasks : undefined;
 
   // Current-generation spans by lifecycle taskId (ordered chronologically)
   const genSpansByLifecycle = new Map<string, ActivitySpanRow[]>();
@@ -1623,14 +1488,14 @@ function projectLifecycleTaskStatuses(params: {
         if (lcSpans.some((s) => s.status === 'ok')) {
           resolved = 'integrated';
         } else {
-          const progStatus = progressLifecycle.get(lcId);
+          const progStatus = progressLifecycle?.[lcId];
           if (progStatus === 'integrated') {
             resolved = 'integrated';
           } else if (!isSpine && allLeavesIntegrated && unitsInOrPastUnitGate.has(u.unitId)) {
             resolved = 'integrated';
           } else if (isSpine && anyLeafStarted) {
             resolved = 'integrated';
-          } else if (progStatus === 'running') {
+          } else if (progStatus === 'running' && canTrustProgressRunning) {
             resolved = 'running';
           } else if (progStatus === 'failed' || lcSpans[lcSpans.length - 1]?.status === 'failed') {
             resolved = 'failed';
@@ -2519,16 +2384,9 @@ async function projectRunStateInternal(
     });
 
     const fallbackLifecycle: Record<string, TaskProgressStatus> = {};
-    if (progressJson.lifecycleTasks) {
-      for (const [id, st] of Object.entries(progressJson.lifecycleTasks)) {
-        if (isSyntheticLifecycleTaskId(id)) {
-          fallbackLifecycle[id] = st === 'running' && !canTrustRunning ? 'pending' : st;
-        }
-      }
-    }
-    for (const t of progressJson.tasks ?? []) {
-      if (isSyntheticLifecycleTaskId(t.taskId) && fallbackLifecycle[t.taskId] === undefined) {
-        fallbackLifecycle[t.taskId] = t.status === 'running' && !canTrustRunning ? 'pending' : t.status;
+    for (const [id, st] of Object.entries(progressJson.lifecycleTasks ?? {})) {
+      if (isSyntheticLifecycleTaskId(id)) {
+        fallbackLifecycle[id] = st === 'running' && !canTrustRunning ? 'pending' : st;
       }
     }
 
@@ -2566,7 +2424,7 @@ async function projectRunStateInternal(
         serializationRatio: plan?.serializationRatio || progressJson.serializationRatio,
         units,
         tasks,
-        ...(Object.keys(fallbackLifecycle).length > 0 ? { lifecycleTasks: fallbackLifecycle } : {}),
+        lifecycleTasks: Object.keys(fallbackLifecycle).length > 0 ? fallbackLifecycle : undefined,
       },
       lock,
       nowMs,
@@ -2730,7 +2588,6 @@ export async function loadTimelinePayload(
 
   const lockActive = lock.state === 'active';
   const currentGeneration = dataset.meta.generation;
-  const activeIds = new Set(snapshot?.activeAgents?.map((a) => a.id));
 
   const units: TimelineUnitRow[] = (snapshot?.units ?? []).map((u) => {
     const tel = snapshot?.unitTelemetry?.[u.unitId];
@@ -2757,29 +2614,6 @@ export async function loadTimelinePayload(
           durationMs: Math.round(dur),
         };
       });
-
-    // If no explicit spans exist (legacy DB), synthesize spans from invocations for this unit
-    if (uSpans.length === 0) {
-      for (const inv of dataset.invocations) {
-        if (inv.unitId !== u.unitId) continue;
-        const startedAt = computeInvocationStartedAt(inv.createdAt, inv.durationMs, inv.startedAt);
-        uSpans.push({
-          spanId: `inv:${inv.id}`,
-          kind: inv.role,
-          label: inv.taskId ? `${inv.role} · ${inv.taskId}` : inv.role,
-          stage: inv.stage,
-          unitId: u.unitId,
-          ...(inv.taskId !== undefined ? { taskId: inv.taskId } : {}),
-          invocationId: inv.id,
-          ...(inv.sessionId !== undefined ? { sessionId: inv.sessionId } : {}),
-          generation: inv.generation,
-          status: inv.pending ? activeIds.has(inv.id) ? 'running' : 'unsettled' : inv.status,
-          startedAt,
-          ...(!inv.pending ? { endedAt: inv.createdAt } : {}),
-          durationMs: Math.max(0, inv.durationMs),
-        });
-      }
-    }
 
     return {
       unitId: u.unitId,

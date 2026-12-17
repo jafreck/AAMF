@@ -1,6 +1,6 @@
 /**
  * Strict Zod output schemas, deterministic JSON Schema rendering, and fenced
- * `aamf-json` output parsing for all 7 AAMF agent roles.
+ * `aamf-json` output parsing for all AAMF agent roles.
  *
  * @module agents/role-schemas
  */
@@ -223,14 +223,6 @@ export const DocWriterOutputSchema = z.object({
 
 export type DocWriterOutput = z.infer<typeof DocWriterOutputSchema>;
 
-export const RefactorerOutputSchema = z.object({
-  ...BaseRoleOutputFields,
-  refactoredFiles: z.array(z.string().min(1)).default([]),
-  improvements: z.array(z.string().min(1)).default([]),
-}).strict();
-
-export type RefactorerOutput = z.infer<typeof RefactorerOutputSchema>;
-
 // ─── Role Schema Registry & Output Type Map ──────────────────────────────────
 
 export interface RoleOutputMap {
@@ -240,7 +232,6 @@ export interface RoleOutputMap {
   resolver: ResolverOutput;
   'e2e-tester': E2eTesterOutput;
   'doc-writer': DocWriterOutput;
-  refactorer: RefactorerOutput;
 }
 
 export const ROLE_OUTPUT_SCHEMAS: Readonly<{ [R in AgentRole]: z.ZodType<RoleOutputMap[R]> }> =
@@ -251,7 +242,6 @@ export const ROLE_OUTPUT_SCHEMAS: Readonly<{ [R in AgentRole]: z.ZodType<RoleOut
     resolver: ResolverOutputSchema,
     'e2e-tester': E2eTesterOutputSchema,
     'doc-writer': DocWriterOutputSchema,
-    refactorer: RefactorerOutputSchema,
   });
 
 // ─── Deterministic JSON Schema Rendering ─────────────────────────────────────

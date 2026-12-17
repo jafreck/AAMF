@@ -1,30 +1,37 @@
 /**
  * Sandboxed golden/differential oracle runner, frozen baseline integrity
- * verification, synthesized-oracle mutation-rejection harness, and assurance
+ * verification, optional mutation validation, and assurance
  * level classification.
  * @module verification/oracle
  */
 
 import { createHash } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { isShellSafePackageName } from '../languages/unit-manifest.js';
-import type { AssuranceLevel, GateFinding, GateResult, SandboxExecutor } from '../spec/contracts.js';
+import type { AssuranceLevel, GateFinding, GateResult, SandboxExecutor, SandboxExecResult } from '../spec/contracts.js';
 import type { OracleSpec } from '../spec/schema.js';
 import { atomicWrite, ensureDir, isPathInsideRoot, readJson } from '../util/fs.js';
+import type { ExcludeMatcher, WorkspaceGitRepo } from '../workspace/git-repo.js';
 import type { ClosureReport } from './obligation-ledger.js';
 
 export const BASELINE_MANIFEST_FILENAME = '.aamf-baseline-manifest.json';
 
+export function isOracleGateName(name: string): boolean {
+  return name === 'oracle-verify' || name === 'oracle' || name.endsWith('-oracle');
+}
+
 export interface BaselineManifest {
   readonly version: 1;
   readonly sourceRoot: string;
+  readonly sourceFingerprint: string;
   readonly capturedAt: string;
   readonly files: Readonly<Record<string, string>>;
   readonly manifestHash: string;
 }
 
 export interface CaptureBaselineOptions {
+  readonly sourceFingerprint: string;
   readonly agentWritableRoots?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly timeoutMs?: number;
@@ -47,6 +54,7 @@ export interface BaselineIntegrityResult {
   readonly valid: boolean;
   readonly manifestHash?: string;
   readonly sourceRoot?: string;
+  readonly sourceFingerprint?: string;
   readonly fileCount: number;
   readonly reasons: readonly string[];
 }
@@ -56,6 +64,12 @@ export interface VerifyTargetOptions {
   readonly mode?: 'full' | 'unit' | 'slice';
   readonly unitId?: string;
   readonly sourceRoot?: string;
+  readonly sourceFingerprint?: string;
+  readonly mutationWorkspace?: {
+    readonly leaseRoot: string;
+    readonly gitRepo: Pick<WorkspaceGitRepo, 'materializeTreeToDir' | 'writeTreeFromDir'>;
+    readonly excludeMatcher: ExcludeMatcher;
+  };
   readonly includePolicy?: boolean;
   readonly requireBaselineManifest?: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -65,8 +79,8 @@ export interface VerifyTargetOptions {
 }
 
 const sha256Hex = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
-const computeManifestHash = (files: Readonly<Record<string, string>>): string =>
-  sha256Hex(Object.keys(files).sort().map((k) => `${k}:${files[k]!}`).join('\n'));
+const computeManifestHash = ({ sourceRoot, sourceFingerprint, files }: Pick<BaselineManifest, 'sourceRoot' | 'sourceFingerprint' | 'files'>): string =>
+  sha256Hex(JSON.stringify([sourceRoot, sourceFingerprint, Object.keys(files).sort().map((key) => [key, files[key]])]));
 const summarizeOutput = (stdout: string, stderr: string, maxChars = 1500): string => {
   const text = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n') || '(no output)';
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n... (truncated)` : text;
@@ -88,7 +102,10 @@ async function hashDirectoryFiles(rootDir: string): Promise<Record<string, strin
 }
 
 /** Verify frozen baseline manifest SHA-256 integrity (no modified, missing, or injected files). */
-export async function verifyBaselineIntegrity(baselineDir: string): Promise<BaselineIntegrityResult> {
+export async function verifyBaselineIntegrity(
+  baselineDir: string,
+  expectedSource?: { readonly sourceRoot?: string; readonly sourceFingerprint?: string },
+): Promise<BaselineIntegrityResult> {
   const resolved = resolve(baselineDir);
   const manifestPath = join(resolved, BASELINE_MANIFEST_FILENAME);
   let manifest: BaselineManifest;
@@ -97,11 +114,17 @@ export async function verifyBaselineIntegrity(baselineDir: string): Promise<Base
   } catch (err) {
     return { valid: false, fileCount: 0, reasons: [`missing or unreadable baseline manifest '${manifestPath}': ${err instanceof Error ? err.message : String(err)}`] };
   }
-  if (manifest.version !== 1 || !manifest.files || typeof manifest.files !== 'object') {
+  if (manifest.version !== 1 || !manifest.files || typeof manifest.files !== 'object'
+    || typeof manifest.sourceRoot !== 'string' || !manifest.sourceRoot
+    || typeof manifest.sourceFingerprint !== 'string' || !manifest.sourceFingerprint) {
     return { valid: false, fileCount: 0, reasons: ['invalid baseline manifest structure'] };
   }
   const reasons: string[] = [];
-  if (manifest.manifestHash !== computeManifestHash(manifest.files)) {
+  if (expectedSource && (!expectedSource.sourceRoot || manifest.sourceRoot !== resolve(expectedSource.sourceRoot)
+    || manifest.sourceFingerprint !== expectedSource.sourceFingerprint)) {
+    reasons.push('Golden baseline does not match the indexed source; recapture it before verification');
+  }
+  if (manifest.manifestHash !== computeManifestHash(manifest)) {
     reasons.push('baseline manifest hash mismatch (manifest tampered)');
   }
   let actualFiles: Record<string, string>;
@@ -122,6 +145,7 @@ export async function verifyBaselineIntegrity(baselineDir: string): Promise<Base
     valid: reasons.length === 0,
     manifestHash: manifest.manifestHash,
     sourceRoot: manifest.sourceRoot,
+    sourceFingerprint: manifest.sourceFingerprint,
     fileCount: Object.keys(manifest.files).length,
     reasons,
   };
@@ -154,7 +178,7 @@ export class OracleRunner {
     this.defaultTimeoutMs = oracle.timeoutMs ?? defaultTimeoutMs;
   }
 
-  async captureGoldenBaseline(sourceRoot: string, baselineDir: string, opts?: CaptureBaselineOptions): Promise<BaselineCaptureResult> {
+  async captureGoldenBaseline(sourceRoot: string, baselineDir: string, opts: CaptureBaselineOptions): Promise<BaselineCaptureResult> {
     const start = Date.now();
     const resolvedSource = resolve(sourceRoot);
     const resolvedBaseline = resolve(baselineDir);
@@ -164,14 +188,15 @@ export class OracleRunner {
 
     if (!this.oracle.captureCommand) return fail('oracle.captureCommand is not configured');
 
-    for (const parent of [resolvedSource, ...(opts?.agentWritableRoots ?? []).map((p) => resolve(p))]) {
+    if (!opts.sourceFingerprint) return fail('Golden baseline requires a source fingerprint');
+    for (const parent of [resolvedSource, ...(opts.agentWritableRoots ?? []).map((p) => resolve(p))]) {
       if (isPathInsideRoot(parent, resolvedBaseline) || isPathInsideRoot(resolvedBaseline, parent)) {
         return fail(`golden baseline directory '${resolvedBaseline}' must be isolated outside '${parent}'`);
       }
     }
 
     await ensureDir(resolvedBaseline);
-    const captureEnv = { ...opts?.env, AAMF_SOURCE_PATH: resolvedSource, AAMF_ORACLE_DIR: resolvedBaseline };
+    const captureEnv = { ...opts.env, AAMF_SOURCE_PATH: resolvedSource, AAMF_ORACLE_DIR: resolvedBaseline };
     const scriptReads = extractOracleReadablePaths(this.oracle.captureCommand, resolvedSource, captureEnv);
     const res = await this.sandbox.exec({
       command: this.oracle.captureCommand,
@@ -181,19 +206,20 @@ export class OracleRunner {
       writableRoots: [resolvedBaseline],
       readableRoots: [resolvedSource, ...scriptReads],
       env: captureEnv,
-      timeoutMs: opts?.timeoutMs ?? this.defaultTimeoutMs,
-      signal: opts?.signal,
+      timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
+      signal: opts.signal,
     });
     if (res.exitCode !== 0 || res.timedOut || res.cancelled) {
       return fail(res.timedOut ? `oracle capture timed out after ${res.durationMs}ms` : `oracle capture failed (exit code ${res.exitCode}): ${summarizeOutput(res.stdout, res.stderr)}`, res.stdout, res.stderr, res.durationMs);
     }
 
     const files = await hashDirectoryFiles(resolvedBaseline);
-    if (Object.keys(files).length === 0 && !opts?.allowEmptyBaseline) {
+    if (Object.keys(files).length === 0 && !opts.allowEmptyBaseline) {
       return fail('oracle capture produced zero baseline artifact files', res.stdout, res.stderr);
     }
 
-    const manifest: BaselineManifest = { version: 1, sourceRoot: resolvedSource, capturedAt: new Date().toISOString(), files, manifestHash: computeManifestHash(files) };
+    const contents = { sourceRoot: resolvedSource, sourceFingerprint: opts.sourceFingerprint, files };
+    const manifest: BaselineManifest = { version: 1, ...contents, capturedAt: new Date().toISOString(), manifestHash: computeManifestHash(contents) };
     await atomicWrite(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     return { passed: true, baselineDir: resolvedBaseline, manifestPath, manifest, durationMs: Date.now() - start, stdout: res.stdout, stderr: res.stderr };
   }
@@ -212,8 +238,8 @@ export class OracleRunner {
           : 'oracle-verify';
 
     let baselineManifestHash: string | undefined;
-    if (opts.requireBaselineManifest ?? true) {
-      const integrity = await verifyBaselineIntegrity(resolvedBaseline);
+    if (this.oracle.captureCommand || (opts.requireBaselineManifest ?? true)) {
+      const integrity = await verifyBaselineIntegrity(resolvedBaseline, opts);
       if (!integrity.valid) {
         return {
           gateName,
@@ -256,33 +282,33 @@ export class OracleRunner {
 
     const findings: GateFinding[] = [];
     const outputs: Record<string, { exitCode: number; stdout: string; stderr: string }> = {};
-    const readableRoots = [resolvedBaseline, resolvedTarget, ...(opts.sourceRoot ? [resolve(opts.sourceRoot)] : [])];
-    const writableRoots = [
-      ...new Set([resolvedTarget, ...(opts.writableRoots ?? []).map((p) => resolve(p))]),
-    ];
-
-    for (const item of commands) {
+    const execute = async (command: string, cwd: string): Promise<SandboxExecResult> => {
+      const candidate = cwd === resolvedTarget;
       const cmdEnv = {
-        ...opts.env,
+        ...(candidate ? opts.env : {}),
         ...(opts.sourceRoot ? { AAMF_SOURCE_PATH: resolve(opts.sourceRoot) } : {}),
-        AAMF_TARGET_PATH: resolvedTarget,
+        AAMF_TARGET_PATH: cwd,
         AAMF_ORACLE_DIR: resolvedBaseline,
         ...(opts.unitId ? { AAMF_UNIT_ID: opts.unitId } : {}),
       };
-      const scriptReads = extractOracleReadablePaths(item.command, resolvedTarget, cmdEnv);
-      const res = await this.sandbox.exec({
-        command: item.command,
+      return this.sandbox.exec({
+        command,
         shell: true,
-        cwd: resolvedTarget,
+        cwd,
         profile: 'offline-verify',
-        writableRoots,
-        readableRoots: [...readableRoots, ...scriptReads],
+        writableRoots: candidate ? [...new Set([cwd, ...(opts.writableRoots ?? []).map((p) => resolve(p))])] : [cwd],
+        readableRoots: [resolvedBaseline, cwd, ...(opts.sourceRoot ? [resolve(opts.sourceRoot)] : []),
+          ...extractOracleReadablePaths(command, cwd, cmdEnv)],
         env: cmdEnv,
         timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
         signal: opts.signal,
       });
+    };
+
+    for (const item of commands) {
+      const res = await execute(item.command, resolvedTarget);
       outputs[item.label] = { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
-      if (res.exitCode !== 0 || res.timedOut || res.cancelled) {
+      if (res.exitCode !== 0 || res.timedOut || res.cancelled || res.signal) {
         findings.push({
           id: `${gateName}:${item.label}-failed`,
           severity: 'critical',
@@ -292,93 +318,90 @@ export class OracleRunner {
       }
     }
 
+    const mutationCommand = mode === 'full' ? this.oracle.mutationCommand : undefined;
+    if (mutationCommand && findings.length === 0 && !opts.signal?.aborted) {
+      const checks = commands.filter(({ label }) => label === 'verify' || label === 'differential');
+      const error = await this.checkMutation(opts, mutationCommand, checks, execute).catch((cause: unknown) => {
+        if (opts.signal?.aborted) throw cause;
+        return `Mutation workspace failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+      });
+      if (error) {
+        findings.push({ id: `${gateName}:mutation`, severity: 'critical', category: 'oracle-mutation-invalid', message: error });
+      }
+    }
+
     return {
       gateName,
       tier,
-      passed: findings.length === 0,
+      passed: findings.length === 0 && !opts.signal?.aborted,
       treeOid: opts.treeOid,
       durationMs: Date.now() - start,
       findings,
-      evidence: { gateKind: 'oracle', mode, oracleSource: 'operator', baselineManifestHash, commandsRun: commands.map((c) => c.label), outputs },
+      evidence: {
+        gateKind: 'oracle', mode, baselineManifestHash, commandsRun: commands.map((c) => c.label), outputs,
+      },
     };
   }
-}
 
-// ─── Synthesized Oracle Integrity Harness ────────────────────────────────────
-
-export interface SynthesizedOracleValidationInput {
-  readonly sandbox: SandboxExecutor;
-  readonly sourceRoot: string;
-  readonly baselineDir: string;
-  readonly agentWritableRoots: readonly string[];
-  readonly verifyCommand: string;
-  readonly mutatedTargetDir: string;
-  readonly sourceCommitOid: string;
-  readonly capturedFromCommitOid: string;
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}
-
-export interface SynthesizedOracleValidationResult {
-  readonly valid: boolean;
-  readonly sourceProvenanceValid: boolean;
-  readonly baselineFrozenAndIsolated: boolean;
-  readonly mutationRejected: boolean;
-  readonly reasons: readonly string[];
-}
-
-/** Validate synthesized oracle provenance, frozen baseline isolation, and known-wrong mutation rejection. */
-export async function validateSynthesizedOracle(input: SynthesizedOracleValidationInput): Promise<SynthesizedOracleValidationResult> {
-  const reasons: string[] = [];
-  const sourceProvenanceValid = input.sourceCommitOid.trim().length > 0 && input.capturedFromCommitOid.trim() === input.sourceCommitOid.trim();
-  if (!sourceProvenanceValid) {
-    reasons.push(`synthesized oracle provenance mismatch: expected '${input.sourceCommitOid}', got '${input.capturedFromCommitOid}'`);
-  }
-
-  const resolvedBaseline = resolve(input.baselineDir);
-  const resolvedMutated = resolve(input.mutatedTargetDir);
-  let isolated = !isPathInsideRoot(resolvedMutated, resolvedBaseline);
-  for (const grant of input.agentWritableRoots) {
-    const resolvedGrant = resolve(grant);
-    if (isPathInsideRoot(resolvedGrant, resolvedBaseline) || isPathInsideRoot(resolvedBaseline, resolvedGrant)) {
-      isolated = false;
-      reasons.push(`synthesized baseline '${resolvedBaseline}' overlaps agent writable root '${resolvedGrant}'`);
+  private async checkMutation(
+    opts: VerifyTargetOptions,
+    mutationCommand: string,
+    checks: readonly { label: string; command: string }[],
+    execute: (command: string, cwd: string) => Promise<SandboxExecResult>,
+  ): Promise<string | undefined> {
+    if (!opts.mutationWorkspace || !checks.length) return 'Mutation validation requires a disposable workspace and a behavioral check';
+    const { leaseRoot, gitRepo, excludeMatcher } = opts.mutationWorkspace;
+    const interrupted = (res: SandboxExecResult) => res.cancelled || res.timedOut || res.signal || opts.signal?.aborted;
+    const clean = await mkdtemp(join(leaseRoot, 'oracle-clean-'));
+    try {
+      await gitRepo.materializeTreeToDir(opts.treeOid, clean);
+      // A clean copy must pass without the candidate's build cache before a failure can be evidence.
+      for (const check of checks) {
+        const res = await execute(check.command, clean);
+        if (interrupted(res) || res.exitCode !== 0) {
+          return `Oracle '${check.label}' failed on the unmodified control: ${summarizeOutput(res.stdout, res.stderr)}`;
+        }
+      }
+      if (await gitRepo.writeTreeFromDir(clean, excludeMatcher) !== opts.treeOid) {
+        return 'Oracle modified the unmutated control tree';
+      }
+    } finally {
+      await rm(clean, { recursive: true, force: true });
+    }
+    // Do not carry even excluded build outputs from the positive control.
+    const dir = await mkdtemp(join(leaseRoot, 'oracle-mutation-'));
+    try {
+      await gitRepo.materializeTreeToDir(opts.treeOid, dir);
+      const mutation = await execute(mutationCommand, dir);
+      if (interrupted(mutation) || mutation.exitCode !== 0) {
+        return `Mutation command failed (exit ${mutation.exitCode}): ${summarizeOutput(mutation.stdout, mutation.stderr)}`;
+      }
+      if (await gitRepo.writeTreeFromDir(dir, excludeMatcher) === opts.treeOid) {
+        return 'Mutation command made no change to the deliverable tree';
+      }
+      let rejected = false;
+      for (const check of checks) {
+        const res = await execute(check.command, dir);
+        if (interrupted(res) || (res.exitCode !== 0 && res.exitCode !== 1)) {
+          return `Oracle '${check.label}' could not evaluate the mutation (exit ${res.exitCode}): ${summarizeOutput(res.stdout, res.stderr)}`;
+        }
+        if (res.exitCode === 1) rejected = true;
+      }
+      return rejected ? undefined : 'Behavioral oracle accepted the deliberately mutated target';
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   }
-  const integrity = await verifyBaselineIntegrity(resolvedBaseline);
-  if (!integrity.valid) reasons.push(...integrity.reasons);
-  const baselineFrozenAndIsolated = isolated && integrity.valid;
-
-  let mutationRejected = false;
-  if (sourceProvenanceValid && baselineFrozenAndIsolated) {
-    const res = await input.sandbox.exec({
-      command: input.verifyCommand,
-      shell: true,
-      cwd: resolvedMutated,
-      profile: 'offline-verify',
-      writableRoots: [resolvedMutated],
-      readableRoots: [resolvedBaseline, resolvedMutated, resolve(input.sourceRoot)],
-      env: { ...input.env, AAMF_SOURCE_PATH: resolve(input.sourceRoot), AAMF_TARGET_PATH: resolvedMutated, AAMF_ORACLE_DIR: resolvedBaseline },
-      timeoutMs: input.timeoutMs ?? 60_000,
-      signal: input.signal,
-    });
-    if (res.timedOut || res.cancelled) reasons.push('synthesized oracle mutation check timed out or was cancelled');
-    else if (res.exitCode === 0) reasons.push('tautological synthesized oracle rejected: passed against deliberately broken/mutated target');
-    else mutationRejected = true;
-  }
-
-  return { valid: sourceProvenanceValid && baselineFrozenAndIsolated && mutationRejected && reasons.length === 0, sourceProvenanceValid, baselineFrozenAndIsolated, mutationRejected, reasons };
 }
 
 // ─── Assurance Level Classification ──────────────────────────────────────────
 
 export interface AssuranceLevelInput {
+  readonly verificationProfileId?: string;
   readonly finalTreeOid: string;
   readonly gateResults: readonly GateResult[];
   readonly obligationClosure: ClosureReport;
   readonly operatorOraclePassed?: boolean;
-  readonly synthesizedOracleVerified?: boolean;
   /** Number of provisional units with unwaived open audit debt. */
   readonly openAuditDebtUnits?: readonly string[];
 }
@@ -394,7 +417,7 @@ export function isPassingBehavioralOracle(
   const evidence = row.evidence;
   const commands = evidence?.['commandsRun'];
   return row.passed && !row.deferred && evidence?.['runPassed'] !== false
-    && evidence?.['gateKind'] === 'oracle' && evidence['oracleSource'] === 'operator'
+    && evidence?.['gateKind'] === 'oracle'
     && evidence['mode'] === 'full' && Array.isArray(commands)
     && (commands.includes('verify') || commands.includes('differential'));
 }
@@ -408,7 +431,10 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);
   const hasPassingKind = (kind: string): boolean =>
     finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === kind && !r.deferred);
-  const operatorOracleOnFinal = input.operatorOraclePassed !== false && finalResults.some(isPassingBehavioralOracle);
+  const lastPassingOracle = finalResults.findLastIndex((r) =>
+    isPassingBehavioralOracle(r) && (!input.verificationProfileId || r.evidence?.['verificationProfileId'] === input.verificationProfileId),
+  );
+  const operatorOracleOnFinal = input.operatorOraclePassed !== false && lastPassingOracle >= 0;
 
   const debtUnits = input.openAuditDebtUnits ?? [];
   const debtSettled = debtUnits.length === 0;
@@ -419,6 +445,9 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   );
   const failedOnFinal = finalResults.filter((r, index) => {
     if (r.passed) return false;
+    if (index < lastPassingOracle && r.evidence?.['gateKind'] === 'oracle'
+      && r.findings.length && r.findings.every((f) => f.category === 'oracle-mutation-invalid')
+      && r.evidence['verificationProfileId'] === finalResults[lastPassingOracle]?.evidence?.['verificationProfileId']) return false;
     if (
       r.evidence?.['gateKind'] === 'semantic-audit'
       && debtSettled
@@ -441,8 +470,7 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
 
   if (reasons.length > 0) return { level: 'unverified', reasons };
 
-  if (operatorOracleOnFinal) return { level: 'differentially-verified', reasons: ['operator differential/golden oracle, tests, and semantic audit passed on exact final tree'] };
-  if (input.synthesizedOracleVerified === true) return { level: 'synthesized-oracle-verified', reasons: ['integrity-checked synthesized oracle, tests, and semantic audit passed on exact final tree'] };
+  if (operatorOracleOnFinal) return { level: 'differentially-verified', reasons: ['behavioral oracle, tests, and semantic audit passed on exact final tree'] };
   return { level: 'built-and-audited', reasons: ['tests and semantic audit passed on exact final tree (no differential oracle)'] };
 }
 
