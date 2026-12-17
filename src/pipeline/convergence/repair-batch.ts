@@ -1,12 +1,14 @@
-import { runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext, type RunIdentity } from '../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map, step } from '@cadre-dev/framework/flow';
 import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
 import { ReceiptValidationError, type TreeDiffEntry, type WorktreeLease } from '../../workspace/index.js';
+import type { GitReceiptReader } from '../../workspace/git-repo.js';
+import type { Logger } from '../../logging/logger.js';
 import { recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
-import { launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../types.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
 import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 import { repairCandidatePolicy, runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
@@ -54,10 +56,14 @@ function remediationWaveKey(batchId: string, packageIds: readonly string[]): str
   return `remediation:${batchId}:wave:${[...packageIds].sort().join(',')}`;
 }
 
+export interface RemediationFenceContext extends Pick<RunIdentity, 'getGeneration' | 'getRunPlanHash'> {
+  readonly gitRepo: GitReceiptReader;
+  readonly logger: Pick<Logger, 'info'>;
+}
+
 /** Git is authoritative: recognize only this batch's own promotions beyond its checkpoint fence. */
 export async function recoverRemediationBatchFence(
-  ctx: Pick<PipelineContext, 'gitRepo' | 'getGeneration' | 'getRunPlanHash'>
-    & { readonly logger: Pick<PipelineContext['logger'], 'info'> },
+  ctx: RemediationFenceContext,
   batch: RemediationBatch,
   commitOid: string,
   treeOid: string,
@@ -66,7 +72,7 @@ export async function recoverRemediationBatchFence(
   if (batch.lastPromotedCommit !== commitOid && !await ctx.gitRepo.isAncestor(batch.lastPromotedCommit, commitOid)) return undefined;
   if (await ctx.gitRepo.getCommitTree(batch.lastPromotedCommit) !== batch.lastPromotedTree) return undefined;
   if (batch.lastPromotedCommit === commitOid) return { batch, recoveredPackageIds: [], gateEvidence: [] };
-  let receipts: Awaited<ReturnType<PipelineContext['gitRepo']['listReceiptsSince']>>;
+  let receipts: Awaited<ReturnType<GitReceiptReader['listReceiptsSince']>>;
   try {
     receipts = await ctx.gitRepo.listReceiptsSince(batch.lastPromotedCommit, commitOid);
   } catch (err) {

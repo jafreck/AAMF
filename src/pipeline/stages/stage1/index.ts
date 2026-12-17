@@ -9,7 +9,8 @@
  * @module pipeline/stages/stage1
  */
 
-import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { Stage1Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
 import {
   analyzeConsumerClusters, buildDirectedFileCallGraph, computePreProposalBoundarySummary, computeProposalBoundaryReview, renderStructuralHintsMarkdown, validateArchitectureProposal, type ArchitectureProposal, type DirectedFileCallGraph, type ProposalBoundaryReview, type ProposalValidationResult, type StructuralHintsReport, } from '../../../analysis/index.js';
@@ -17,8 +18,6 @@ import {
   DEFAULT_MAX_DYNAMIC_BYTES, type ArchitectOutput, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
 import type { GateFinding } from '../../../spec/contracts.js';
 import { atomicWrite, ensureDir, writeJson } from '../../../util/fs.js';
-import {
-  launchStageAgent, type Stage1Output } from '../../types.js';
 
 const MAX_REPAIR_ROUNDS = 3;
 

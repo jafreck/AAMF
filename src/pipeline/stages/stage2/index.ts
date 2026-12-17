@@ -13,6 +13,7 @@
  */
 
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { Stage2Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
 import {
   buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
@@ -22,8 +23,9 @@ import { ensureDir, writeJson } from '../../../util/fs.js';
 import { GateRunner } from '../../../verification/index.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { computeCacheSeedKey, hashLockfiles } from '../../../workspace/index.js';
-import {
-  authoredDeltaFromDiffs, materializeDeclaredAssets, registerUnitPrefixesForPlan, type Stage2Output } from '../../types.js';
+import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { materializeDeclaredAssets } from '../../../workspace/assets.js';
+import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 
 function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnitSpec[] {
   return units.map((u) => ({
