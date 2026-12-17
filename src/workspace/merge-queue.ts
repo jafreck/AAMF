@@ -248,6 +248,19 @@ function findStaleUpstreams(
   return stale.sort();
 }
 
+async function readCurrentUpstreams(
+  gitRepo: WorkspaceGitRepo,
+  getter: () => Promise<Readonly<Record<string, string>>>,
+): Promise<Readonly<Record<string, string>>> {
+  const current = await getter();
+  for (const [unitId, oid] of Object.entries(current)) {
+    const actual = await gitRepo.getUnitTip(unitId);
+    if (!actual) throw new Error(`Dependency ref disappeared: ${unitId}`);
+    if (actual !== oid) throw new Error(`Dependency ref changed while reading ${unitId}: expected ${oid}, found ${actual}`);
+  }
+  return current;
+}
+
 /**
  * Lightweight unit-local CAS merge queue used by Wide-Unit Mode Step B to
  * merge independent parallel leaf sub-branches onto the unit's local tip
@@ -578,7 +591,7 @@ export class MergeQueue {
 
       const tipCommit = await this.gitRepo.getTipCommit();
       const tipTreeOid = await this.gitRepo.getCommitTree(tipCommit);
-      const currentUpstreamTips = await candidate.getCurrentUpstreamTips();
+      const currentUpstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
       const staleUpstreams = findStaleUpstreams(verifiedDeps, currentUpstreamTips);
 
       // Compose unit's owned-path delta onto current integration tip (OUTSIDE writerLock).
@@ -648,7 +661,7 @@ export class MergeQueue {
           this.discardedCandidates += 1;
           return { retry: true as const };
         }
-        const liveUpstreams = await candidate.getCurrentUpstreamTips();
+        const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
         if (findStaleUpstreams(verifiedDeps, liveUpstreams).length > 0) {
           this.rebaseRetries += 1;
           this.discardedCandidates += 1;
