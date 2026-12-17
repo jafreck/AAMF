@@ -1,17 +1,17 @@
 /**
  * Contract conformance suite proving behavioral parity between:
  *   1. Real `GitWorkspaceRepo` + real Cadre `WorktreePool` (`checkoutStrategy: 'auto'`), and
- *   2. In-memory `FakeGitWorkspaceRepo` + directory-backed `FakeWorktreePool`.
+ *   2. In-memory `FakeGitWorkspaceRepo` + `FakeWorktreePool`.
  *
- * Any pipeline orchestration test that injects `createFakeWorkspace()` relies
+ * Any pipeline orchestration test that injects `createKeyedFakeWorkspace()` relies
  * on this suite to guarantee the fake never drifts from real Git semantics.
  */
 
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { UnitCertificate, UnitWipState } from '../../src/spec/contracts.js';
@@ -29,6 +29,7 @@ import {
 import { FakeGitStore, FakeGitWorkspaceRepo, FakeWorktreePool } from '../helpers/fake-git-workspace.js';
 
 const execFileAsync = promisify(execFile);
+const diskLstat = lstat;
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'conformance');
 const createdDirs: string[] = [];
 
@@ -55,6 +56,7 @@ interface ConformanceBackend {
   }): Promise<{
     readonly repo: WorkspaceGitRepo;
     readonly pool: WorkspaceWorktreePool;
+    readonly workspaceRoot: string;
     readonly forceRogueIntegrationCommit: () => Promise<string>;
   }>;
 }
@@ -69,6 +71,7 @@ const BACKENDS: readonly ConformanceBackend[] = [
       return {
         repo,
         pool,
+        workspaceRoot: dirname(targetRoot),
         async forceRogueIntegrationCommit() {
           const empty = await repo.getEmptyTreeOid();
           const { stdout } = await execFileAsync(
@@ -102,6 +105,7 @@ const BACKENDS: readonly ConformanceBackend[] = [
       return {
         repo,
         pool,
+        workspaceRoot: store.workspaceRoot,
         async forceRogueIntegrationCommit() {
           const empty = await repo.getEmptyTreeOid();
           const rogue = repo.putRawCommit({ treeOid: empty, parents: [], message: 'rogue\n' });
@@ -117,14 +121,14 @@ for (const backend of BACKENDS) {
   describe(`Git/Worktree contract conformance: ${backend.name}`, () => {
     it('supports tree write/read/materialize/diff/patch with exclusions, executables, and symlinks', async () => {
       const root = await makeTempDir('tree-ops');
-      const { repo } = await backend.create({
+      const { repo, workspaceRoot } = await backend.create({
         targetRoot: join(root, 'target'),
         stateDir: join(root, 'state'),
         runId: 'run-conf-tree',
       });
 
       const workDir = join(root, 'work');
-      const matDir = join(root, 'mat');
+      const matDir = join(workspaceRoot, 'mat');
       await mkdir(join(workDir, 'src', 'sub'), { recursive: true });
       await mkdir(join(workDir, 'ignored_dir'), { recursive: true });
       await writeFile(join(workDir, 'src', 'a.ts'), 'export const a = 1;\n');
@@ -443,3 +447,35 @@ for (const backend of BACKENDS) {
     });
   });
 }
+
+it('keeps fake Git metadata, materialized trees, leases, and cache seeds off disk', async () => {
+  const root = await makeTempDir('memory-only');
+  const targetRoot = join(root, 'target');
+  const stateDir = join(root, 'state');
+  const runId = 'run-memory';
+  const store = new FakeGitStore();
+  const repo = new FakeGitWorkspaceRepo({ targetRoot, stateDir, runId }, store);
+  const gitDir = await repo.ensureRepository();
+  const pool = new FakeWorktreePool({ gitDir, stateDir, runId }, store);
+  const { commitOid, treeOid } = await repo.initIntegration({ planHash: 'plan-memory' });
+  const cacheSeed = { envVar: 'TEST_CACHE_DIR', seedSubdir: 'seed', lockfiles: [] };
+  const lease = await pool.acquire(commitOid, { cacheSeed });
+  try {
+    const asset = join(root, 'input.ts');
+    await writeFile(asset, 'export {};\n');
+    await copyFile(asset, join(lease.path, 'file.ts'));
+    const scratch = join(store.workspaceRoot, 'scratch');
+    await repo.materializeTreeToDir(await repo.writeTreeFromDir(lease.path), scratch);
+    expect(await readFile(join(scratch, 'file.ts'), 'utf-8')).toBe('export {};\n');
+    const cacheDir = lease.env[cacheSeed.envVar]!;
+    await writeFile(join(cacheDir, 'cache-entry'), 'warm cache');
+    await pool.promoteSeed(cacheDir, 'key', cacheSeed);
+
+    await expect(repo.materializeTreeToDir(treeOid, targetRoot)).rejects.toThrow(/in-memory workspace/);
+    for (const path of [store.workspaceRoot, targetRoot, stateDir]) {
+      await expect(diskLstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  } finally {
+    await lease.release();
+  }
+});

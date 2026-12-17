@@ -26,6 +26,7 @@ import {
   type FakeSourceFileSpec,
 } from './chaos-pipeline-harness.js';
 import { createKeyedFakeWorkspace } from './fake-git-workspace.js';
+import { newMemoryWorkspaceRoot } from './memory-workspace-fs.js';
 
 export { writeTargetFile, type AgentHandlerContext, type AgentHandlerResponse };
 
@@ -217,7 +218,7 @@ export interface Stage45WorkspaceOptions {
 }
 
 export function createStage45Harness(scratchSubdir: string) {
-  const scratchRoot = join(process.cwd(), 'tmp', scratchSubdir);
+  const scratchRoot = join(newMemoryWorkspaceRoot(), scratchSubdir);
   const createdDirs: string[] = [];
   const fakeWs = createKeyedFakeWorkspace();
 

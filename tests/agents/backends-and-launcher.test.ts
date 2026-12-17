@@ -1314,7 +1314,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
   });
 
   it('flushes agentLogDir metadata with failed status when sandbox.exec rejects', async () => {
-    const logDir = join(process.cwd(), 'tmp', 'agent-tests', `log-reject-${Date.now()}`);
+    const logDir = join(tmpdir(), 'aamf-tests', 'agent-tests', `log-reject-${Date.now()}`);
     try {
       const spec = makeSpec({ runtime: 'copilot' });
       const prompt = await makePrompt('implementer');
@@ -1355,7 +1355,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
   });
 
   it('enriches agent .meta.json with sessionId, pid, and generation and reconciles orphaned running meta files', async () => {
-    const logDir = join(process.cwd(), 'tmp', 'agent-tests', `orphan-sweep-${Date.now()}`);
+    const logDir = join(tmpdir(), 'aamf-tests', 'agent-tests', `orphan-sweep-${Date.now()}`);
     await mkdir(logDir, { recursive: true });
     try {
       // 1. Missing directory returns 0 gracefully

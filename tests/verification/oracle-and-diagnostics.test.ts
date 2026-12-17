@@ -1,4 +1,5 @@
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { GateResult, SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
@@ -29,7 +30,7 @@ const CLOSED_LEDGER: ClosureReport = {
 };
 
 describe('OracleRunner & golden baseline tamper detection', () => {
-  const workDir = join(process.cwd(), 'tests', 'verification', `.tmp-oracle-${process.pid}`);
+  const workDir = join(tmpdir(), 'aamf-tests', 'verification', `oracle-${process.pid}`);
   const sourceDir = join(workDir, 'source');
   const targetDir = join(workDir, 'target');
   const baselineDir = join(workDir, 'frozen-baseline');

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -19,7 +20,7 @@ import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, RunLock, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'node-inspector');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'node-inspector');
 const createdDirs: string[] = [];
 
 async function makeTempDir(label: string): Promise<string> {
