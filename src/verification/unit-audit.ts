@@ -250,7 +250,7 @@ export function buildUnitAuditShards(
   const maxFilesPerShard = options.maxFilesPerShard ?? DEFAULT_MAX_FILES_PER_SHARD;
 
   const sorted = [...files]
-    .map((f) => ({ path: normalizeRelPath(f.path), estimatedLines: Math.max(1, Math.round(f.estimatedLines)) }))
+    .map((f) => ({ path: f.path, estimatedLines: Math.max(1, Math.round(f.estimatedLines)) }))
     .sort((a, b) => a.path.localeCompare(b.path));
 
   if (sorted.length === 0) {

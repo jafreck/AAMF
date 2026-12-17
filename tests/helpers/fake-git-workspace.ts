@@ -1176,12 +1176,16 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   }
 
   async readBlob(blobOid: string): Promise<string> {
+    return Buffer.from(await this.readBlobBytes(blobOid)).toString('utf-8');
+  }
+
+  async readBlobBytes(blobOid: string): Promise<Uint8Array> {
     await this.ensureRepository();
     const buf = this.store.blobs.get(blobOid);
     if (!buf) {
       throw new Error(`Unknown blob OID: ${blobOid}`);
     }
-    return buf.toString('utf-8');
+    return new Uint8Array(buf);
   }
 
   async mergeTrees(

@@ -6,7 +6,7 @@ import { isPathInsidePrefix, normalizeGitPath } from './paths.js';
 import type { SnapshotLockfileOptions } from './lockfiles.js';
 
 export type CandidateGit = Pick<WorkspaceGitRepo,
-  'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'materializeTreeToDir' | 'diffTrees' | 'diffTreesPatch' | 'buildTreeFromEntries'>;
+  'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'readBlobBytes' | 'materializeTreeToDir' | 'diffTrees' | 'diffTreesPatch' | 'buildTreeFromEntries'>;
 
 export type CandidateView = 'pure' | 'wired';
 
@@ -32,8 +32,16 @@ export interface CandidateVerificationView {
   readonly applied: boolean;
 }
 
-function isBinary(content: string): boolean {
-  return content.includes('\0') || content.includes('\uFFFD');
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodeText(bytes: Uint8Array): string | undefined {
+  if (bytes.includes(0)) return undefined;
+  try {
+    return utf8Decoder.decode(bytes);
+  } catch (error) {
+    if (error instanceof TypeError && 'code' in error && error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA') return undefined;
+    throw error;
+  }
 }
 
 /** A worktree paired with immutable pure and explicitly temporary verification Git trees. */
@@ -74,8 +82,9 @@ export class CandidateWorkspace {
     return treeOid;
   }
 
-  async snapshotVerificationView(apply: () => unknown): Promise<CandidateVerificationView> {
-    await this.restore('pure');
+  /** Skip materialization only if the checkout still matches the pure snapshot. */
+  async snapshotVerificationView(apply: () => unknown, options?: { readonly worktreeIsPure?: boolean }): Promise<CandidateVerificationView> {
+    if (!options?.worktreeIsPure) await this.restore('pure');
     let applied: unknown;
     let treeOid: string;
     try {
@@ -135,8 +144,8 @@ export class CandidateWorkspace {
       const entry = entries.get(current);
       if (entry?.mode === '120000') {
         if (remainingLinks-- === 0) throw new Error(`Too many candidate symlinks resolving ${path} in tree ${treeOid}`);
-        const target = await this.git.readBlob(entry.oid);
-        if (!target || target.includes('\0') || target.includes('\uFFFD') || posix.isAbsolute(target)) {
+        const target = decodeText(await this.git.readBlobBytes(entry.oid));
+        if (!target || posix.isAbsolute(target)) {
           throw new Error(`Invalid candidate symlink target for ${current} in tree ${treeOid}`);
         }
         pending.unshift(...target.split('/'));
@@ -179,13 +188,14 @@ export class CandidateWorkspace {
       if (options.skipBinary) return undefined;
       throw new Error(`Cannot read candidate symlink ${normalized} in ${view} tree ${treeOid}`);
     }
-    let content: string;
+    let bytes: Uint8Array;
     try {
-      content = await this.git.readBlob(entry.oid);
+      bytes = await this.git.readBlobBytes(entry.oid);
     } catch (error) {
       throw new Error(`Cannot read required candidate file ${normalized} in ${view} tree ${treeOid}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
-    if (isBinary(content)) {
+    const content = decodeText(bytes);
+    if (content === undefined) {
       if (options.skipBinary) return undefined;
       throw new Error(`Cannot read binary candidate file ${normalized} in ${view} tree ${treeOid}`);
     }
