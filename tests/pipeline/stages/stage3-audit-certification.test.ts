@@ -53,7 +53,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             throw new Error('interrupted after audit checkpoint');
           }
           const saved = await saveUnitWip(input);
-          if (!interrupted && saved.state.auditWip?.pendingApiChangeRequests?.length) {
+          if (!interrupted && saved.state.auditWip?.apiRequests.some((entry) => entry.status === 'pending')) {
             checkpointPlanHash = saved.state.planHash;
             if (!afterPromotion) {
               interrupted = true;
@@ -116,7 +116,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
     expect(evolutionCalls).toBe(afterPromotion ? 1 : 0);
     const repo = fakeWs.createGitRepo({ targetRoot, stateDir, runId });
     const saved = await repo.loadUnitWip('app', { generation: 0, planHash: checkpointPlanHash! });
-    expect(saved?.state.auditWip?.pendingApiChangeRequests).toEqual(requestSweep === 1 ? [request, request] : [request]);
+    expect(saved?.state.auditWip?.apiRequests.map((entry) => entry.request)).toEqual(requestSweep === 1 ? [request, request] : [request]);
     expect(saved?.state.auditWip?.remainingFindings).toEqual([]);
     const emittedSweeps = [...sweeps];
     const result = await runtime().resume({ until: 'unit:app' });
@@ -733,5 +733,275 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
     expect(reauditChecks[0]?.passed).toBe(false);
     expect(reauditChecks[1]?.passed).toBe(false);
     expect(reauditChecks[1]?.findings.map((f) => f.id)).toEqual(['parity:shard3:bug']);
+  });
+
+  it.each(['rebase on api evolution', 'unit-gate-audit-rebase'])(
+    'replays a recorded audit-group API request and its scoped candidate after interruption at "%s"',
+    async (crashSubject) => {
+      const root = await makeTempDir('audit-group-api-replay');
+      const sourceDir = join(root, 'source');
+      const targetRoot = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+      await writeTargetFile(sourceDir, 'src/app.c', 'int app_fn(void) { return 1; }\n');
+      const spec = parseMigrationSpec({
+        projectName: 'audit-group-api-replay',
+        source: { path: sourceDir, language: 'c' },
+        target: { outputPath: targetRoot, language: 'rust',
+          commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
+        verification: { sampleRate: 0, maxAuditRounds: 1 },
+        agents: { runtime: 'replay', concurrency: 1 },
+        pipeline: { stateDir, confinement: { enabled: false } },
+      });
+      const appFile = 'crates/app/src/app.rs';
+      const request = { targetUnit: 'core', kind: 'additive', reason: 'needs a shared helper', proposedApi: 'pub fn helper() -> i32' } as const;
+      let interrupted = false;
+      let evolutionCalls = 0;
+      let appResolverCalls = 0;
+      let sweep1Calls = 0;
+      let candidateVisibleAfterRebase = false;
+      let interruptedSweep1Calls = 0;
+      const runtime = () => new AamfRuntime(spec, {
+        ...fakeWs.runtimeOptions,
+        runId: `audit-group-api-replay-${crashSubject.replace(/\W+/g, '-')}`,
+        createGitRepo(options) {
+          const repo = fakeWs.createGitRepo(options);
+          const saveUnitWip = repo.saveUnitWip.bind(repo);
+          repo.saveUnitWip = async (input) => {
+            if (!interrupted && input.state.unitId === 'app' && input.subject?.endsWith(crashSubject)) {
+              interrupted = true;
+              throw new Error('interrupted during audit API evolution');
+            }
+            return saveUnitWip(input);
+          };
+          return repo;
+        },
+        backend: new MockAdapter(),
+        sourceIndexService: createFakeSourceIndex(sourceDir, [
+          { path: 'src/core.c', symbol: 'core_fn' },
+          { path: 'src/app.c', symbol: 'app_fn' },
+        ]),
+        sandbox: createMockSandbox(async (req) => {
+          if (req.role === 'architect') return {
+            status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+            units: [
+              { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+              { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
+            ],
+          };
+          const file = `crates/${req.unitId}/src/${req.unitId}.rs`;
+          if (req.role === 'implementer') {
+            await writeTargetFile(req.cwd, file, `pub fn ${req.unitId}_fn() -> i32 { 0 }\n`);
+            return implDone(req.taskId, [file]);
+          }
+          if (req.role === 'resolver') {
+            if (req.unitId === 'core') {
+              evolutionCalls++;
+              await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 0 }\npub fn helper() -> i32 { 1 }\n');
+              return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [file] };
+            }
+            appResolverCalls++;
+            const current = await readFile(join(req.cwd, appFile), 'utf8');
+            if (!current.includes('scoped edit')) {
+              await writeTargetFile(req.cwd, appFile, 'pub fn app_fn() -> i32 { 1 } // scoped edit\n');
+              return {
+                status: 'completed', summary: 'needs helper', resolvedFindingIds: ['app-parity'], unresolvedFindingIds: [],
+                modifiedFiles: [appFile], apiChangeRequest: request,
+              };
+            }
+            candidateVisibleAfterRebase = true;
+            await writeTargetFile(req.cwd, appFile, 'pub fn app_fn() -> i32 { core::helper() } // scoped edit\n');
+            return { status: 'completed', summary: 'uses helper', resolvedFindingIds: ['app-parity'], unresolvedFindingIds: [], modifiedFiles: [appFile] };
+          }
+          const coverage = { checkedFiles: [file], checkedSymbols: [`${req.unitId}_fn`] };
+          if (req.unitId === 'app' && !req.taskId) {
+            if (req.attempt === 1) sweep1Calls++;
+            if (!(await readFile(join(req.cwd, appFile), 'utf8')).includes('helper')) {
+              return {
+                status: 'completed', summary: 'app needs helper', passed: false, coverage,
+                findings: [{ id: 'app-parity', severity: 'major', category: 'parity', message: 'use helper', filePath: appFile, repairPaths: [appFile] }],
+              };
+            }
+            return {
+              status: 'completed', summary: 'fixed', passed: true, coverage, findings: [],
+              verdicts: [{ findingId: 'app-parity', status: 'confirmed-fixed', evidence: `${appFile} uses helper` }],
+            };
+          }
+          return { status: 'completed', summary: 'clean', passed: true, coverage, findings: [] };
+        }),
+      });
+
+      await expect(runtime().run({ until: 'unit:app' })).rejects.toThrow('interrupted during audit API evolution');
+      expect(evolutionCalls).toBe(1);
+      interruptedSweep1Calls = sweep1Calls;
+      const result = await runtime().resume({ until: 'unit:app' });
+      expect(result.stage3?.certifiedUnits.find((certificate) => certificate.unitId === 'app')?.status).toBe('certified');
+      expect(evolutionCalls).toBe(1);
+      expect(appResolverCalls).toBe(2);
+      expect(candidateVisibleAfterRebase).toBe(true);
+      expect(sweep1Calls).toBe(interruptedSweep1Calls);
+      const ledger = new RunLedger(join(stateDir, 'run.db'));
+      try {
+        expect(ledger.getCommittedReceipts(0).filter(({ receipt }) => receipt.kind === 'api-evolution')).toHaveLength(1);
+        expect(ledger.getUnit('core')?.unitVersion).toBe(2);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
+
+  it('restores rejected audit API dispositions into resolver constraints after interruption', async () => {
+    const root = await makeTempDir('audit-api-rejected-replay');
+    const sourceDir = join(root, 'source');
+    const stateDir = join(root, 'state');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'audit-api-rejected-replay',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: join(root, 'target'), language: 'rust',
+        commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const file = 'crates/core/src/core.rs';
+    let interrupted = false;
+    const resolverPrompts: string[] = [];
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'audit-api-rejected-replay',
+      createGitRepo(options) {
+        const repo = fakeWs.createGitRepo(options);
+        const saveUnitWip = repo.saveUnitWip.bind(repo);
+        repo.saveUnitWip = async (input) => {
+          if (!interrupted && input.subject?.endsWith('unit-gate-audit-resolver')) {
+            interrupted = true;
+            throw new Error('interrupted after constrained repair');
+          }
+          return saveUnitWip(input);
+        };
+        return repo;
+      },
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') return {
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+        };
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 0 }\n');
+          return implDone(req.taskId, [file]);
+        }
+        if (req.role === 'resolver') {
+          resolverPrompts.push(req.prompt);
+          if (!req.prompt.includes('API Evolution Constraints')) {
+            return {
+              status: 'completed', summary: 'wants ghost api', resolvedFindingIds: [], unresolvedFindingIds: ['core-parity'], modifiedFiles: [],
+              apiChangeRequest: { targetUnit: 'ghost', kind: 'additive', reason: 'needs ghost', proposedApi: 'pub fn ghost()' },
+            };
+          }
+          await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 1 }\n');
+          return { status: 'completed', summary: 'fixed locally', resolvedFindingIds: ['core-parity'], unresolvedFindingIds: [], modifiedFiles: [file] };
+        }
+        const coverage = { checkedFiles: [file], checkedSymbols: ['core_fn'] };
+        if (req.taskId) return { status: 'completed', summary: 'task', passed: true, coverage, findings: [] };
+        if ((await readFile(join(req.cwd, file), 'utf8')).includes('{ 0 }')) return {
+          status: 'completed', summary: 'defect', passed: false, coverage,
+          findings: [{ id: 'core-parity', severity: 'major', category: 'parity', message: 'return one', filePath: file, repairPaths: [file] }],
+        };
+        return {
+          status: 'completed', summary: 'fixed', passed: true, coverage, findings: [],
+          verdicts: [{ findingId: 'core-parity', status: 'confirmed-fixed', evidence: `${file} returns one` }],
+        };
+      }),
+    });
+
+    await expect(runtime().run({ until: 'unit:core' })).rejects.toThrow('interrupted after constrained repair');
+    const result = await runtime().resume({ until: 'unit:core' });
+    expect(result.stage3?.certifiedUnits[0]?.status).toBe('certified');
+    expect(resolverPrompts.length).toBe(3);
+    expect(resolverPrompts.slice(1).every((prompt) => prompt.includes('Unknown targetUnit "ghost"'))).toBe(true);
+  });
+
+  it('replays a same-round failed audit candidate on resume instead of re-running its resolver', async () => {
+    const root = await makeTempDir('audit-failed-candidate-replay');
+    const sourceDir = join(root, 'source');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'audit-failed-candidate-replay',
+      source: { path: sourceDir, language: 'c' },
+      target: { outputPath: join(root, 'target'), language: 'rust',
+        commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
+      agents: { runtime: 'replay', concurrency: 1 },
+      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+    });
+    const files = ['crates/core/src/a.rs', 'crates/core/src/b.rs'];
+    const repairs: string[] = [];
+    let interrupted = false;
+    let combinedFailures = 1;
+    let candidatePreserved = false;
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'audit-failed-candidate-replay',
+      createGitRepo(options) {
+        const repo = fakeWs.createGitRepo(options);
+        const saveUnitWip = repo.saveUnitWip.bind(repo);
+        repo.saveUnitWip = async (input) => {
+          if (!interrupted && candidatePreserved) {
+            interrupted = true;
+            throw new Error('interrupted after preserving candidate');
+          }
+          const saved = await saveUnitWip(input);
+          candidatePreserved = input.state.auditWip?.groups.some((group) => group.status === 'failed' && group.candidateTree) ?? false;
+          return saved;
+        };
+        return repo;
+      },
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn', lines: 1 }]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') return {
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+        };
+        if (req.role === 'implementer') {
+          for (const path of files) await writeTargetFile(req.cwd, path, 'pub fn core_fn() -> i32 { 0 }\n');
+          return implDone(req.taskId, files);
+        }
+        if (req.role === 'resolver') {
+          const path = files.find((candidate) => req.prompt.includes(`fix:${candidate}`))!;
+          repairs.push(path);
+          await writeTargetFile(req.cwd, path, 'pub fn core_fn() -> i32 { 1 }\n');
+          return { status: 'completed', summary: 'fixed', resolvedFindingIds: [`fix:${path}`], unresolvedFindingIds: [], modifiedFiles: [path] };
+        }
+        const coverage = { checkedFiles: files, checkedSymbols: ['core_fn'] };
+        if (req.taskId) return { status: 'completed', summary: 'task', passed: true, coverage, findings: [] };
+        if (req.attempt === 1) return {
+          status: 'completed', summary: 'defects', passed: false, coverage,
+          findings: files.map((path) => ({ id: `fix:${path}`, message: 'return one', category: 'parity',
+            severity: 'major', filePath: path, repairPaths: [path] })),
+        };
+        return {
+          status: 'completed', summary: 'fixed', passed: true, coverage, findings: [],
+          verdicts: files.map((path) => ({ findingId: `fix:${path}`, status: 'confirmed-fixed', evidence: `Checked ${path}` })),
+        };
+      }, async (req) => {
+        if (![req.command, ...(req.args ?? [])].join(' ').includes('mock-build') || !req.cwd) return undefined;
+        const contents = await Promise.all(files.map((path) => readFile(join(req.cwd!, path), 'utf8').catch(() => '')));
+        if (combinedFailures > 0 && contents.every((content) => content.includes('{ 1 }'))) {
+          combinedFailures--;
+          return { exitCode: 1, stdout: '', stderr: 'error: transient combined failure', durationMs: 2, timedOut: false };
+        }
+        return undefined;
+      }),
+    });
+
+    await expect(runtime().run({ until: 'unit:core' })).rejects.toThrow('interrupted after preserving candidate');
+    expect(repairs).toEqual(files);
+    const result = await runtime().resume({ until: 'unit:core' });
+    expect(result.stage3?.certifiedUnits[0]?.status).toBe('certified');
+    expect(repairs).toEqual(files);
   });
 });

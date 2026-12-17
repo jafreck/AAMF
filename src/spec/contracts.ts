@@ -620,6 +620,23 @@ export const ApiChangeRequestSchema = z.object({
 }).strict();
 export type ApiChangeRequest = z.infer<typeof ApiChangeRequestSchema>;
 
+/**
+ * Durable audit API request ledger entry. Recorded `pending` before dispatch;
+ * `merged` once the upstream evolution committed (rebase may still be owed);
+ * `applied` once the unit tree was rebased and verified; `failed` when the
+ * evolution did not merge; `refused` when the unit budget declined dispatch.
+ */
+export const UnitAuditApiRequestSchema = z.object({
+  id: z.string().min(1),
+  request: ApiChangeRequestSchema,
+  round: z.number().int().nonnegative(),
+  source: z.string().min(1),
+  groupId: z.string().min(1).optional(),
+  status: z.enum(['pending', 'merged', 'applied', 'failed', 'refused']),
+  note: z.string().min(1).optional(),
+}).strict();
+export type UnitAuditApiRequest = z.infer<typeof UnitAuditApiRequestSchema>;
+
 export const UnitAuditWipSchema = z.object({
   checkpointTree: z.string().min(1),
   round: z.number().int().nonnegative(),
@@ -627,7 +644,7 @@ export const UnitAuditWipSchema = z.object({
   remainingFindings: z.array(GateFindingSchema),
   waveBaseTree: z.string().min(1),
   shardReceipts: z.array(GateResultSchema),
-  pendingApiChangeRequests: z.array(ApiChangeRequestSchema).optional(),
+  apiRequests: z.array(UnitAuditApiRequestSchema),
   shardAssignments: z.array(z.object({
     shardIndex: z.number().int().nonnegative(),
     totalShards: z.number().int().positive(),
@@ -641,6 +658,9 @@ export const UnitAuditWipSchema = z.object({
     repairPaths: z.array(z.string().min(1)),
     status: z.enum(['pending', 'landed', 'failed']),
     candidateTree: z.string().min(1).optional(),
+    candidateBaseTree: z.string().min(1).optional(),
+    resolvedFindingIds: z.array(z.string().min(1)).optional(),
+    apiRequestId: z.string().min(1).optional(),
     failure: z.string().optional(),
   }).strict()),
 }).strict();

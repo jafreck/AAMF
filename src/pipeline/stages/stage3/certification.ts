@@ -34,6 +34,8 @@ import {
 } from './certification-audit.js';
 import {
   dispatchPendingAuditRequests,
+  queueAuditApiRequests,
+  restoreAuditApiLedger,
   runUnitDeterministicGatePhase,
   type UnitGateOutcome,
   type UnitGateResults,
@@ -293,9 +295,9 @@ async function runPostRepairUnitReaudit(params: {
     remainingFindings: [...reaudit.inUnitBlockingFindings],
     groups: [],
     shardReceipts: [...reaudit.gateResults],
-    pendingApiChangeRequests: [...reaudit.apiChangeRequests],
     shardAssignments: reaudit.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
   };
+  nextAuditWip = queueAuditApiRequests(nextAuditWip, reaudit.apiChangeRequests, `re-audit round ${round} auditor`);
   await runtime.saveAuditWip?.(nextAuditWip);
   nextAuditWip = await dispatchPendingAuditRequests(runtime, nextAuditWip);
   return { reaudit, nextAuditWip };
@@ -312,10 +314,13 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
 
   // Phase 3B: Sharded, Bounded, Causal Audit (Sweep 1 freezes F_0; <= maxAuditRounds resolver rounds)
   await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, 'audit:1:0'), releaseLease);
-  const canResumeAudit = input.auditWip?.checkpointTree === runtime.activeTreeOid
-    && input.auditWip.pendingApiChangeRequests !== undefined;
+  if (input.auditWip) restoreAuditApiLedger(runtime, input.auditWip);
   const resumedWip = input.auditWip ? await dispatchPendingAuditRequests(runtime, input.auditWip) : undefined;
-  let auditWip = canResumeAudit ? resumedWip : undefined;
+  // A recorded `merged` request owes an idempotent rebase, which explains a moved tree.
+  let auditWip = resumedWip
+    && (resumedWip.checkpointTree === runtime.activeTreeOid || resumedWip.apiRequests.some((entry) => entry.status === 'merged'))
+    ? resumedWip
+    : undefined;
 
   const sweep1: AuditSweepResult = auditWip
     ? {
@@ -350,9 +355,10 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
       frozenFindings: [...frozenQueue],
       remainingFindings: [...remainingFindings],
       shardReceipts: [...sweep1.gateResults],
-      pendingApiChangeRequests: [...sweep1.apiChangeRequests],
       shardAssignments: sweep1.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
+      apiRequests: resumedWip?.apiRequests ?? [],
     };
+    auditWip = queueAuditApiRequests(auditWip, sweep1.apiChangeRequests, 'Sweep 1 auditor');
     await input.saveAuditWip?.(auditWip);
     auditWip = await dispatchPendingAuditRequests(runtime, auditWip);
   }
@@ -363,7 +369,9 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
       round,
       maxAuditRounds,
       remainingFindings,
-      pendingApiChangeRequests: auditWip?.pendingApiChangeRequests,
+      pendingApiChangeRequests: auditWip?.apiRequests
+        .filter((entry) => !entry.groupId && (entry.status === 'pending' || entry.status === 'merged'))
+        .map((entry) => entry.request),
       landedFindingIds,
       nonCodeCategories: NON_CODE_AUDIT_CATEGORIES,
     });

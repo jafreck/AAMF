@@ -97,6 +97,15 @@ export class ApiEvolutionBudget {
       this.consecutiveFailuresByScope.set(scopeId, this.getConsecutiveFailedCount(scopeId) + 1);
     }
   }
+
+  /** Re-account a dispatched request recorded before a crash so resume consumes the same budget. */
+  restore(req: Pick<ApiChangeRequest, 'targetUnit' | 'proposedApi'>, merged: boolean, scopeId = 'default'): void {
+    const key = ApiEvolutionBudget.normalizeKey(req);
+    if (this.seenKeys.has(key)) return;
+    this.seenKeys.add(key);
+    this.used += 1;
+    this.recordOutcome(merged, scopeId);
+  }
 }
 
 export interface LoadedWipDependent {

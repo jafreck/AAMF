@@ -11,6 +11,7 @@ import type {
   FrozenPlan,
   GateFinding,
   GateResult,
+  UnitAuditApiRequest,
   UnitAuditWip,
 } from '../../../spec/index.js';
 import { buildDiagnosticPack, recordGateResultsToLedger } from '../../../verification/index.js';
@@ -83,7 +84,6 @@ export async function dispatchUnitGateApiEvolution(
   req: ApiChangeRequest,
   attempt: number,
   sourceLabel: string,
-  replayable = false,
 ): Promise<{ readonly merged: boolean; readonly rebasedTreeOid?: string; readonly note?: string }> {
   const { ctx, unit, unitApiBudget, apiEvolutionNotes, acquireOrYieldSlot, releaseLease, schedulePriorities } = runtime;
   const check = unitApiBudget.tryAcquire(req, UNIT_GATE_BUDGET_SCOPE);
@@ -107,9 +107,7 @@ export async function dispatchUnitGateApiEvolution(
       label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
       meta: { targetUnit: req.targetUnit, attempt, source: sourceLabel },
     },
-    () => replayable
-      ? runtime.apiEvolution.evolve(unit.id, req, attempt, { replayable })
-      : runtime.apiEvolution.evolve(unit.id, req, attempt),
+    () => runtime.apiEvolution.evolve(unit.id, req, attempt),
   );
   unitApiBudget.recordOutcome(evo.merged, UNIT_GATE_BUDGET_SCOPE);
   if (evo.merged) {
@@ -136,29 +134,133 @@ export async function verifyRetainedTree(runtime: UnitGateRuntime, tree: string)
   runtime.evidenceClass = det.evidenceClass;
 }
 
+function patchAuditApiRequest(
+  state: UnitAuditWip,
+  id: string,
+  patch: Partial<Pick<UnitAuditApiRequest, 'status' | 'note'>>,
+): UnitAuditWip {
+  return { ...state, apiRequests: state.apiRequests.map((entry) => entry.id === id ? { ...entry, ...patch } : entry) };
+}
+
+/** Append API requests to the durable audit ledger; callers persist the returned state before dispatch. */
+export function queueAuditApiRequests(
+  state: UnitAuditWip,
+  requests: readonly ApiChangeRequest[],
+  source: string,
+  groupId?: string,
+): UnitAuditWip {
+  const offset = state.apiRequests.length;
+  return {
+    ...state,
+    apiRequests: [
+      ...state.apiRequests,
+      ...requests.map((request, index): UnitAuditApiRequest => ({
+        id: `api-${offset + index + 1}`,
+        request,
+        round: state.round,
+        source,
+        ...(groupId ? { groupId } : {}),
+        status: 'pending',
+      })),
+    ],
+  };
+}
+
+/** Mark a merged request as rebased and verified; the caller persists the state with the new tree. */
+export function markAuditApiRequestApplied(state: UnitAuditWip, id: string, checkpointTree: string): UnitAuditWip {
+  return { ...patchAuditApiRequest(state, id, { status: 'applied' }), checkpointTree };
+}
+
+/** Re-account recorded dispositions after resume: budget usage and API Evolution Constraints notes. */
+export function restoreAuditApiLedger(runtime: UnitGateRuntime, state: UnitAuditWip): void {
+  for (const entry of state.apiRequests) {
+    if (entry.status === 'merged' || entry.status === 'applied') {
+      runtime.unitApiBudget.restore(entry.request, true, UNIT_GATE_BUDGET_SCOPE);
+    } else if (entry.status === 'failed') {
+      runtime.unitApiBudget.restore(entry.request, false, UNIT_GATE_BUDGET_SCOPE);
+    }
+    if (entry.note && !runtime.apiEvolutionNotes.includes(entry.note)) runtime.apiEvolutionNotes.push(entry.note);
+  }
+}
+
+export async function persistAuditTree(runtime: UnitGateRuntime, state: UnitAuditWip, reason: string): Promise<void> {
+  if (runtime.onUnitTreeUpdated) await runtime.onUnitTreeUpdated(runtime.activeTreeOid, reason, state);
+  else await runtime.saveAuditWip?.(state);
+}
+
+/**
+ * Drive one recorded audit API request to a durable disposition. Pending requests are
+ * dispatched replayably (committed receipts dedupe), the disposition is persisted
+ * before the unit rebases, and `merged` requests rebase the unit idempotently.
+ */
+export async function settleAuditApiRequest(
+  runtime: UnitGateRuntime,
+  checkpoint: UnitAuditWip,
+  id: string,
+): Promise<{ readonly state: UnitAuditWip; readonly outcome: 'merged' | 'applied' | 'rejected' }> {
+  const { ctx, unit, unitApiBudget, apiEvolutionNotes, acquireOrYieldSlot, releaseLease, schedulePriorities } = runtime;
+  let state = checkpoint;
+  const entry = state.apiRequests.find((item) => item.id === id);
+  if (!entry) throw new Error(`Unit "${unit.id}" audit API request "${id}" is not recorded`);
+  if (entry.status === 'applied') return { state, outcome: 'applied' };
+  if (entry.status === 'failed' || entry.status === 'refused') return { state, outcome: 'rejected' };
+  const reject = async (status: 'failed' | 'refused', note: string) => {
+    ctx.logger.warn(`Unit "${unit.id}" ${entry.source}: ${note}`);
+    if (!apiEvolutionNotes.includes(note)) apiEvolutionNotes.push(note);
+    state = patchAuditApiRequest(state, id, { status, note });
+    await runtime.saveAuditWip?.(state);
+    return { state, outcome: 'rejected' as const };
+  };
+
+  if (entry.status === 'pending') {
+    const req = entry.request;
+    const check = unitApiBudget.tryAcquire(req, UNIT_GATE_BUDGET_SCOPE);
+    if (!check.allowed) {
+      return reject('refused', `${check.reason!}. Resolve remaining issues strictly inside "${unit.targetPath}" without re-requesting this upstream API evolution.`);
+    }
+    await acquireOrYieldSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, `api-evo:${entry.round}:${entry.source}`),
+      releaseLease,
+    );
+    const evo = await runWithSpan(
+      ctx,
+      {
+        stage: 3,
+        kind: 'api-evolution',
+        unitId: unit.id,
+        label: `API evolution: ${unit.id} -> ${req.targetUnit}`,
+        meta: { targetUnit: req.targetUnit, attempt: entry.round, source: entry.source },
+      },
+      () => runtime.apiEvolution.evolve(unit.id, req, entry.round, { replayable: true }),
+    );
+    unitApiBudget.recordOutcome(evo.merged, UNIT_GATE_BUDGET_SCOPE);
+    if (!evo.merged) {
+      return reject('failed', `Upstream API evolution for "${req.targetUnit}" did not merge: ${evo.error ?? 'unknown error'}. Resolve remaining issues strictly inside "${unit.targetPath}".`);
+    }
+    state = patchAuditApiRequest(state, id, { status: 'merged' });
+    await runtime.saveAuditWip?.(state);
+  }
+
+  const rebased = await runtime.onUnitRebased(runtime.activeTreeOid);
+  runtime.activeTreeOid = rebased.rebasedTreeOid;
+  return { state, outcome: 'merged' };
+}
+
+/** Settle auditor-emitted (non-group) audit API requests in ledger order. */
 export async function dispatchPendingAuditRequests(
   runtime: UnitGateRuntime,
   checkpoint: UnitAuditWip,
 ): Promise<UnitAuditWip> {
   let state = checkpoint;
-  const requests = checkpoint.pendingApiChangeRequests ?? [];
-  for (const [index, request] of requests.entries()) {
-    const { round } = checkpoint;
-    const source = round === 1 ? 'Sweep 1 auditor' : `re-audit round ${round - 1} auditor`;
-    const evo = await dispatchUnitGateApiEvolution(runtime, request, round, source, true);
-    const rebasedTree = evo.merged ? evo.rebasedTreeOid : undefined;
-    const stopped = !rebasedTree && runtime.unitApiBudget.isExhaustedOrStalled(UNIT_GATE_BUDGET_SCOPE);
-    state = { ...state, pendingApiChangeRequests: stopped ? [] : requests.slice(index + 1) };
-    if (rebasedTree) {
-      runtime.activeTreeOid = rebasedTree;
-      await verifyRetainedTree(runtime, runtime.activeTreeOid);
-    }
-    if (rebasedTree && runtime.onUnitTreeUpdated) {
-      await runtime.onUnitTreeUpdated(runtime.activeTreeOid, 'unit-gate-audit-rebase', state);
-    } else {
-      await runtime.saveAuditWip?.(state);
-    }
-    if (stopped) break;
+  for (const entry of checkpoint.apiRequests) {
+    if (entry.groupId || (entry.status !== 'pending' && entry.status !== 'merged')) continue;
+    const current = state.checkpointTree === runtime.activeTreeOid || entry.status === 'merged';
+    const settled = await settleAuditApiRequest(runtime, state, entry.id);
+    state = settled.state;
+    if (settled.outcome !== 'merged') continue;
+    await verifyRetainedTree(runtime, runtime.activeTreeOid);
+    state = markAuditApiRequestApplied(state, entry.id, current ? runtime.activeTreeOid : state.checkpointTree);
+    await persistAuditTree(runtime, state, 'unit-gate-audit-rebase');
   }
   return state;
 }
