@@ -55,7 +55,7 @@ export function hasPassingAuthoredRustTest(
     const text = line.slice(1).trim();
     const inlineModule = /^#\[\s*cfg\(test\)\s*\]\s*mod\s+tests\s*\{\s*/.exec(text);
     const attribute = /^#\[\s*test\s*\]\s*/.exec(text.slice(inlineModule?.[0].length ?? 0));
-    const declaration = attribute
+    const declaration: string = attribute
       ? text.slice((inlineModule?.[0].length ?? 0) + attribute[0].length)
       : pendingTestAttribute ? text : '';
     const name = /^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(declaration)?.[1];

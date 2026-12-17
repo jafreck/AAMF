@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { get as httpGet, request as httpRequest } from 'node:http';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -24,7 +25,7 @@ import type { FrozenPlan } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, RunLock } from '../../src/workspace/index.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'stage4-progress');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'stage4-progress');
 const createdDirs: string[] = [];
 const activeServers: MigrationVisualizerServer[] = [];
 

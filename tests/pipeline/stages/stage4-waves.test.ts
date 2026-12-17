@@ -13,7 +13,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -46,6 +46,7 @@ import { buildDiagnosticPack, deriveGenericFamilyStem, extractStage4FailureItems
 import { RunLedger } from '../../../src/workspace/index.js';
 import { normalizeRepoRelativePath } from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
+import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
 import {
   parseMigrationSpec,
   type AgentRole,
@@ -58,12 +59,13 @@ import {
   type SandboxExecutor,
 } from '../../../src/spec/index.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage4-waves');
+const MEMORY_ROOT = newMemoryWorkspaceRoot();
+const DISK_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage4-waves');
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
+async function makeTempDir(label: string, scratchRoot = MEMORY_ROOT): Promise<string> {
+  const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
   await mkdir(dir, { recursive: true });
   createdDirs.push(dir);
   return dir;
@@ -98,7 +100,7 @@ function createFakeSourceIndexService(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb
           .prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)')
@@ -121,29 +123,26 @@ function createFakeSourceIndexService(
           );
           insSym.run(fileId, fs.symbolName, `int ${fs.symbolName}(int x)`);
         }
+        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
+        const graph = extractSourceGraphSnapshot(wdb, {
+          branch: spec.source.branch,
+          rootDir: sourceRoot,
+        });
+
+        return {
+          dbPath,
+          fingerprint: 'fp-stage4-waves',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(spec, graph),
+          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
       } finally {
         wdb.close();
       }
-
-      const rdb = openReadOnly(dbPath, { consumer: 'stage4-waves-test' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, {
-        branch: spec.source.branch,
-        rootDir: sourceRoot,
-      });
-      rdb.close();
-
-      return {
-        dbPath,
-        fingerprint: 'fp-stage4-waves',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations: buildInitialObligations(spec, graph),
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }
@@ -3655,7 +3654,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
   });
 
   it('delivers shared Layer 2 charter/patterns/architecture and full per-cluster findings (>25 total) without global truncation to Stage 4 wave workers and workspace-seam auditor', async () => {
-    const root = await makeTempDir('stage4-layer2-and-full-findings');
+    const root = await makeTempDir('stage4-layer2-and-full-findings', DISK_ROOT);
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -4999,7 +4998,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
   });
 
   it('routes untruncated per-cluster findings to wave workers when DiagnosticPack truncates beyond 25 findings', async () => {
-    const root = await makeTempDir('wave-truncated-pack');
+    const root = await makeTempDir('wave-truncated-pack', DISK_ROOT);
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');

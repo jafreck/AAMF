@@ -8,7 +8,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -41,12 +41,15 @@ import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
 import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 
+import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
+
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'v31-review-regressions');
+const MEMORY_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
+async function makeTempDir(label: string, scratchRoot = MEMORY_ROOT): Promise<string> {
+  const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
   await mkdir(dir, { recursive: true });
   createdDirs.push(dir);
   return dir;
@@ -148,7 +151,7 @@ function createFakeSourceIndex(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run(spec.source.branch, 0);
         wdb.prepare('DELETE FROM symbol_refs').run();
@@ -178,24 +181,22 @@ function createFakeSourceIndex(
             if (target) insCall.run(caller.id, caller.fileId, target.id, callee);
           }
         }
+        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
+        const graph = extractSourceGraphSnapshot(wdb, { branch: spec.source.branch, rootDir: sourceRoot });
+        return {
+          dbPath,
+          fingerprint: 'fp-v31-reg',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(spec, graph),
+          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
       } finally {
         wdb.close();
       }
-      const rdb = openReadOnly(dbPath, { consumer: 'v31-reg' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, { branch: spec.source.branch, rootDir: sourceRoot });
-      rdb.close();
-      return {
-        dbPath,
-        fingerprint: 'fp-v31-reg',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations: buildInitialObligations(spec, graph),
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }
@@ -1127,7 +1128,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     };
 
     // Case 1: Pre-seeded valid certified baseline matching sourceRoot -> reused at $0 without running captureCommand or failing SandboxPolicyError
-    const rootReuse = await makeTempDir('stage0-baseline-reuse');
+    const rootReuse = await makeTempDir('stage0-baseline-reuse', SCRATCH_ROOT);
     const sourceDir = join(rootReuse, 'source');
     const targetDir = join(rootReuse, 'target');
     const stateDir = join(rootReuse, 'state');
@@ -1169,7 +1170,7 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     expect(reuseRes.stage0?.oracleBaselineRef).toBeTruthy();
 
     // Case 2: Pre-seeded stale baseline from a different sourceRoot -> re-captures cleanly under real SandboxService without protected-root overlap
-    const rootStale = await makeTempDir('stage0-baseline-stale');
+    const rootStale = await makeTempDir('stage0-baseline-stale', SCRATCH_ROOT);
     const staleSourceDir = join(rootStale, 'source');
     const staleTargetDir = join(rootStale, 'target');
     const staleStateDir = join(rootStale, 'state');

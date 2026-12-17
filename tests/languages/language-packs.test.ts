@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import {
   COMMON_GITIGNORE,
   getBuildOutputMarkers,
@@ -25,7 +26,7 @@ import {
 import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
 import { Logger } from '../../src/logging/logger.js';
 
-const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'languages-tests', 'language-packs');
+const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'languages-tests', 'language-packs');
 
 describe('Declarative Language Pack Registry', () => {
   let tempDir: string;

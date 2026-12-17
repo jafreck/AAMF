@@ -14,7 +14,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -50,12 +50,15 @@ import { externalDepsGuardGate } from '../../../src/verification/index.js';
 import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 
+import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
+
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'edge-cases');
+const MEMORY_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
+async function makeTempDir(label: string, scratchRoot = MEMORY_ROOT): Promise<string> {
+  const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
   await mkdir(dir, { recursive: true });
   createdDirs.push(dir);
   return dir;
@@ -115,7 +118,7 @@ function createFakeSourceIndex(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb
           .prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)')
@@ -151,24 +154,22 @@ function createFakeSourceIndex(
             }
           }
         }
+        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
+        const graph = extractSourceGraphSnapshot(wdb, { branch: spec.source.branch, rootDir: sourceRoot });
+        return {
+          dbPath,
+          fingerprint: 'fp-edge',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(spec, graph),
+          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
       } finally {
         wdb.close();
       }
-      const rdb = openReadOnly(dbPath, { consumer: 'edge-test' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, { branch: spec.source.branch, rootDir: sourceRoot });
-      rdb.close();
-      return {
-        dbPath,
-        fingerprint: 'fp-edge',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations: buildInitialObligations(spec, graph),
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }
@@ -709,7 +710,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
   });
 
   it('exercises cross-platform unverified build-profile obligation, adopt() via inline diff & patch file & failure rejection, and retry() invalid target + unit retry', async () => {
-    const root = await makeTempDir('stage4-adopt-retry');
+    const root = await makeTempDir('stage4-adopt-retry', SCRATCH_ROOT);
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -932,7 +933,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       async index(s: MigrationSpec): Promise<SourceIndexResult> {
         const dbPath = join(s.pipeline.stateDir, 'kb.db');
         await mkdir(dirname(dbPath), { recursive: true });
-        const wdb = openDb(dbPath);
+        const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
         try {
           wdb.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run(s.source.branch, 0);
           wdb.prepare('DELETE FROM symbol_refs').run();
@@ -965,24 +966,22 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             insCall.run(sSccB, fSccB, sSccA, 'scc_a_fn', 10 + i);
           }
           insCall.run(sSccA, fSccA, sSccB, 'scc_b_fn', 12);
+          const summary = buildCodebaseSummary(wdb, { branch: s.source.branch });
+          const graph = extractSourceGraphSnapshot(wdb, { branch: s.source.branch, rootDir: sourceDir });
+          return {
+            dbPath,
+            fingerprint: 'fp-scc-splits',
+            summary,
+            graph,
+            fileSccs: graph.fileSccs,
+            obligations: buildInitialObligations(s, graph),
+            moduleDocsDir: join(s.pipeline.stateDir, 'analysis', 'module-docs'),
+            mcpUrl: '',
+            close: async () => undefined,
+          };
         } finally {
           wdb.close();
         }
-        const rdb = openReadOnly(dbPath, { consumer: 'scc-splits-test' });
-        const summary = buildCodebaseSummary(rdb, { branch: s.source.branch });
-        const graph = extractSourceGraphSnapshot(rdb, { branch: s.source.branch, rootDir: sourceDir });
-        rdb.close();
-        return {
-          dbPath,
-          fingerprint: 'fp-scc-splits',
-          summary,
-          graph,
-          fileSccs: graph.fileSccs,
-          obligations: buildInitialObligations(s, graph),
-          moduleDocsDir: join(s.pipeline.stateDir, 'analysis', 'module-docs'),
-          mcpUrl: '',
-          close: async () => undefined,
-        };
       },
     };
 
@@ -1196,7 +1195,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     }
     expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeDefined();
 
-    // Run 2 (resume): verify owned file from persisted tree is materialized on disk BEFORE implementer writes,
+    // Run 2 (resume): verify owned file from persisted tree is materialized before the implementer writes,
     // INFO log reports resuming from persisted failed attempt tree, and pinned ref is cleared on merge!
     failTest = false;
     const infoLogs: string[] = [];
@@ -1298,7 +1297,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       async index(s: MigrationSpec): Promise<SourceIndexResult> {
         const dbPath = join(s.pipeline.stateDir, 'kb.db');
         await mkdir(dirname(dbPath), { recursive: true });
-        const wdb = openDb(dbPath);
+        const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
         try {
           wdb.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run(s.source.branch, 0);
           wdb.prepare('DELETE FROM symbol_refs').run();
@@ -1324,24 +1323,22 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
              VALUES (?, ?, ?, 'base_fn', 5, 'direct', 'scip_definition', 'baseline', 0)`,
           ).run(sHeavy, fHeavy, sBase);
+          const summary = buildCodebaseSummary(wdb, { branch: s.source.branch });
+          const graph = extractSourceGraphSnapshot(wdb, { branch: s.source.branch, rootDir: sourceDir });
+          return {
+            dbPath,
+            fingerprint: 'fp-localized',
+            summary,
+            graph,
+            fileSccs: graph.fileSccs,
+            obligations: buildInitialObligations(s, graph),
+            moduleDocsDir: join(s.pipeline.stateDir, 'analysis', 'module-docs'),
+            mcpUrl: '',
+            close: async () => undefined,
+          };
         } finally {
           wdb.close();
         }
-        const rdb = openReadOnly(dbPath, { consumer: 'localized-test' });
-        const summary = buildCodebaseSummary(rdb, { branch: s.source.branch });
-        const graph = extractSourceGraphSnapshot(rdb, { branch: s.source.branch, rootDir: sourceDir });
-        rdb.close();
-        return {
-          dbPath,
-          fingerprint: 'fp-localized',
-          summary,
-          graph,
-          fileSccs: graph.fileSccs,
-          obligations: buildInitialObligations(s, graph),
-          moduleDocsDir: join(s.pipeline.stateDir, 'analysis', 'module-docs'),
-          mcpUrl: '',
-          close: async () => undefined,
-        };
       },
     };
 
