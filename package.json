@@ -34,6 +34,7 @@
   "devDependencies": {
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
+    "memfs": "^4.80.1",
     "oxlint": "^1.96.0",
     "oxlint-tsgolint": "^7.0.2009",
     "tsx": "^4.23.15",

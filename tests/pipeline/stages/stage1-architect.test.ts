@@ -5,7 +5,6 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { findStronglyConnectedComponents } from '@jafreck/lore';
@@ -33,8 +32,9 @@ import {
 } from '../../../src/spec/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
+import { newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage1-architect');
+const SCRATCH_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 

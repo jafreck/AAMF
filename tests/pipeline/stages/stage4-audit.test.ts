@@ -5,10 +5,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
+import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -53,8 +52,9 @@ import type { AuditFileInfo } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import * as workspacePaths from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
+import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'stage4-audit');
+const SCRATCH_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
 const fakeWs = createKeyedFakeWorkspace();
 
@@ -124,7 +124,7 @@ function createFakeSourceIndexService(
     async index(spec: MigrationSpec): Promise<SourceIndexResult> {
       const dbPath = join(spec.pipeline.stateDir, 'kb.db');
       await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(dbPath);
+      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
       try {
         wdb
           .prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)')
@@ -147,29 +147,26 @@ function createFakeSourceIndexService(
           );
           insSym.run(fileId, fs.symbolName, `int ${fs.symbolName}(int x)`);
         }
+        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
+        const graph = extractSourceGraphSnapshot(wdb, {
+          branch: spec.source.branch,
+          rootDir: sourceRoot,
+        });
+
+        return {
+          dbPath,
+          fingerprint: 'fp-stage4-audit',
+          summary,
+          graph,
+          fileSccs: graph.fileSccs,
+          obligations: buildInitialObligations(spec, graph),
+          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
+          mcpUrl: '',
+          close: async () => undefined,
+        };
       } finally {
         wdb.close();
       }
-
-      const rdb = openReadOnly(dbPath, { consumer: 'stage4-audit-test' });
-      const summary = buildCodebaseSummary(rdb, { branch: spec.source.branch });
-      const graph = extractSourceGraphSnapshot(rdb, {
-        branch: spec.source.branch,
-        rootDir: sourceRoot,
-      });
-      rdb.close();
-
-      return {
-        dbPath,
-        fingerprint: 'fp-stage4-audit',
-        summary,
-        graph,
-        fileSccs: graph.fileSccs,
-        obligations: buildInitialObligations(spec, graph),
-        moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-        mcpUrl: '',
-        close: async () => undefined,
-      };
     },
   };
 }
