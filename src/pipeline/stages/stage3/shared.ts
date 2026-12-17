@@ -1,4 +1,4 @@
-import type { PipelineContext } from '../../runtime/context.js';
+import type { LanguagePackContext, UnitTargetSignatureContext } from '../../runtime/capabilities.js';
 import { basename } from 'node:path';
 import { extractTargetApiSignatures } from '../../../analysis/index.js';
 import { type CompilationUnitSpec } from '../../../spec/index.js';
@@ -32,7 +32,7 @@ export const GENERIC_INDEX_BASENAMES: ReadonlySet<string> = new Set([
 ]);
 
 export async function readTargetApiSignaturesForPrefixes(
-  ctx: PipelineContext,
+  ctx: UnitTargetSignatureContext,
   treeOid: string,
   prefixes: readonly string[],
   options: {
@@ -105,7 +105,7 @@ export function withCandidateVerificationTree(step: BoundGateStep, treeOid: stri
   return { ...step, run: async () => withVerificationTree(await step.run(), treeOid) };
 }
 
-export function candidateTextReadOptions(ctx: PipelineContext, path: string): { readonly skipBinary: boolean } {
+export function candidateTextReadOptions(ctx: LanguagePackContext, path: string): { readonly skipBinary: boolean } {
   const sourceExtension = ctx.languagePack.sourceExtension;
   return { skipBinary: !sourceExtension || !path.endsWith(sourceExtension) };
 }

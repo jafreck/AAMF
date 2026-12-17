@@ -5,6 +5,7 @@
  * @module spec
  */
 
+export * from './ids.js';
 export * from './contracts.js';
 export * from './source-scope.js';
 export * from './schema.js';

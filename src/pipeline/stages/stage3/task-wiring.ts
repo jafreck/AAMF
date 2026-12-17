@@ -1,4 +1,4 @@
-import type { PipelineContext } from '../../runtime/context.js';
+import type { LoggerContext, VerificationContext } from '../../runtime/capabilities.js';
 import { normalizeRustTopLevelModuleIdent, type LanguagePack } from '../../../languages/index.js';
 import type { Logger } from '../../../logging/logger.js';
 import type { DeclarativeWiringDelta, GateResult } from '../../../spec/index.js';
@@ -149,10 +149,10 @@ export function diagnosticPaths(result: GateResult): string[] {
   return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
 }
 
-const baselineProbes = new WeakMap<PipelineContext, Map<string, Promise<GateResult>>>();
-export const baselineRepairs = new WeakMap<PipelineContext, Map<string, Promise<string | undefined>>>();
+const baselineProbes = new WeakMap<object, Map<string, Promise<GateResult>>>();
+export const baselineRepairs = new WeakMap<object, Map<string, Promise<string | undefined>>>();
 
-export function probeUnitBaseline(ctx: PipelineContext, key: string, run: () => Promise<GateResult>): Promise<GateResult> {
+export function probeUnitBaseline(ctx: object, key: string, run: () => Promise<GateResult>): Promise<GateResult> {
   let probes = baselineProbes.get(ctx);
   if (!probes) { probes = new Map(); baselineProbes.set(ctx, probes); }
   let promise = probes.get(key);
@@ -164,7 +164,7 @@ export function probeUnitBaseline(ctx: PipelineContext, key: string, run: () => 
 }
 
 export async function probeFailedTaskTest(params: {
-  readonly ctx: PipelineContext;
+  readonly ctx: VerificationContext & LoggerContext;
   readonly unit: RunTaskOnBranchInput['unit'];
   readonly task: RunTaskOnBranchInput['task'];
   readonly allowedWritePaths: readonly string[];

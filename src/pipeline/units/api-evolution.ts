@@ -13,14 +13,16 @@
  * @module pipeline/units/api-evolution
  */
 
-import { launchStageAgent, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent } from '../runtime/context.js';
+import type { ApiEvolutionContext } from '../runtime/capabilities.js';
 import { verificationService } from '../../verification/workspace/gates.js';
 import { createHash, randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
+import { asTreeOid } from '../../spec/ids.js';
 import type {
   CompilationUnitSpec, FrozenPlan, GateResult, UnitCertificate, UnitWipState, } from '../../spec/contracts.js';
-import { CandidateWorkspace } from '../../workspace/index.js';
+import { CandidateWorkspace, authoredCandidate, certifyCandidate } from '../../workspace/index.js';
 import { withVerificationTree } from '../../verification/index.js';
 import { applyTemporaryUnitWiring } from './wiring.js';
 import { buildUnitWiringDepConstraints } from '../../languages/wiring.js';
@@ -198,12 +200,12 @@ export function findActiveTransitiveDependents(
  * requests targeting distinct upstream units execute concurrently.
  */
 export class ApiEvolutionCoordinator {
-  private readonly ctx: PipelineContext;
+  private readonly ctx: ApiEvolutionContext;
   private readonly plan: FrozenPlan;
   private readonly unitLocks = new Map<string, ReturnType<typeof pLimit>>();
   private readonly maxMaintainerRounds: number;
 
-  constructor(ctx: PipelineContext, plan: FrozenPlan, maxMaintainerRounds = 2) {
+  constructor(ctx: ApiEvolutionContext, plan: FrozenPlan, maxMaintainerRounds = 2) {
     this.ctx = ctx;
     this.plan = plan;
     this.maxMaintainerRounds = Math.max(1, maxMaintainerRounds);
@@ -631,6 +633,7 @@ export class ApiEvolutionCoordinator {
                 : [targetUnit, ...brokenDependents];
 
               const failures: string[] = [];
+              const coEvoResults: GateResult[] = [];
               for (const checkUnit of unitsToVerify) {
                 const checkRes = await verificationService(this.ctx).unit({
                   ctx: this.ctx,
@@ -644,6 +647,7 @@ export class ApiEvolutionCoordinator {
                   tier: 2,
                   includeLint: checkUnit.id === targetUnit.id,
                 });
+                coEvoResults.push(...checkRes.results);
                 if (!checkRes.passed) {
                   failures.push(`Unit \`${checkUnit.id}\`: ${checkRes.summary}`);
                 }
@@ -663,6 +667,7 @@ export class ApiEvolutionCoordinator {
                 }
               }
               if (failures.length === 0) {
+                maintainerResults = coEvoResults;
                 coEvoOk = true;
                 break;
               }
@@ -696,18 +701,22 @@ export class ApiEvolutionCoordinator {
           const brokenIdSet = new Set(brokenDependents.map((d) => d.id));
           const versionByBrokenId = new Map(additionalUnitRefUpdates.map((u) => [u.unitId, u.version]));
 
-          const publish = await this.ctx.mergeQueue.submitUnitBranch({
+          const verifiedCandidate = certifyCandidate(
+            authoredCandidate(asTreeOid(candidateTreeOid), asTreeOid(baseTreeOid)),
+            maintainerResults,
+          );
+
+          const publish = await this.ctx.mergeQueue.submitVerifiedCandidate({
             generation,
             planHash: runPlanHash,
             kind: 'api-evolution',
             unitId: targetUnit.id,
             unitVersion: nextVersion,
             baseCommit,
-            authoredTreeOid: candidateTreeOid,
+            candidate: verifiedCandidate,
             ownedUnitPaths,
             pinnedDependencyVersions: pinnedUpstreams,
             additionalUnitRefUpdates,
-            initialGateResults: maintainerResults,
             cacheKey: this.ctx.cacheKey,
             subject: `aamf: api-evolution ${targetUnit.id}@v${nextVersion} (${evolutionPath})`,
             getCurrentUpstreamTips: async () => {

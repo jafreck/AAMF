@@ -26,7 +26,7 @@ import type {
   RuntimeRunResult,
 } from '../../src/pipeline/index.js';
 import * as visualizer from '../../src/observability/visualizer-server.js';
-import { parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
+import { asRunId, asUnitId, parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
 import type { CostSummary } from '../../src/workspace/index.js';
 
 function makeSpec(): MigrationSpec {
@@ -86,7 +86,7 @@ function makeHarness(overrides: {
     }),
     inspect: vi.fn<CliRuntimeHandle['inspect']>().mockResolvedValue({
       meta: {
-        runId: 'cli-demo-1',
+        runId: asRunId('cli-demo-1'),
         planHash: 'p'.repeat(64),
         activeCommit: 'e'.repeat(40),
         status: 'completed',
@@ -526,7 +526,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     const viewFixtures: InspectResultByView = {
       overview: {
         meta: {
-          runId: 'run-1',
+          runId: asRunId('run-1'),
           planHash: 'p'.repeat(64),
           activeCommit: '1'.repeat(40),
           status: 'running',
@@ -560,7 +560,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       ],
       units: [
         {
-          unitId: 'core',
+          unitId: asUnitId('core'),
           generation: 0,
           packageName: 'core',
           targetPath: 'crates/core',

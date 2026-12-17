@@ -1,4 +1,5 @@
-import { launchStageAgent, runWithSpan, type PipelineContext, type RunIdentity } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type { RemediationExecutionContext, RunPlanContext } from '../runtime/capabilities.js';
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map, step } from '@cadre-dev/framework/flow';
 import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
@@ -57,7 +58,7 @@ function remediationWaveKey(batchId: string, packageIds: readonly string[]): str
   return `remediation:${batchId}:wave:${[...packageIds].sort().join(',')}`;
 }
 
-export interface RemediationFenceContext extends Pick<RunIdentity, 'getGeneration' | 'getRunPlanHash'> {
+export interface RemediationFenceContext extends RunPlanContext {
   readonly gitRepo: GitReceiptReader;
   readonly logger: Pick<Logger, 'info'>;
 }
@@ -357,10 +358,10 @@ async function executeRemediationBatch(
       `Stage ${stage} ${kind} remediation batch ${batch.batchId}: executing ${pendingIndices.length} connected-component group(s) concurrently in isolated warm CoW worktrees (concurrency=${workerConcurrency})`,
     );
 
-    const parallelFlow = defineFlow<PipelineContext>(
+    const parallelFlow = defineFlow<RemediationExecutionContext>(
       `${stageTag}-remediation-parallel-${batch.batchId}`,
       [
-        map<PipelineContext, unknown, WorkPackageWorkerOutcome>({
+        map<RemediationExecutionContext, unknown, WorkPackageWorkerOutcome>({
           id: 'remediation-parallel-workers',
           items: pendingIndices,
           concurrency: workerConcurrency,
@@ -734,7 +735,7 @@ async function executeRemediationBatch(
   } else if (pendingIndices.length > 0) {
     const wpNodes = pendingIndices.map((wpIdx) => {
       const initialPkg = mutablePackages[wpIdx]!;
-      return step<PipelineContext>({
+      return step<RemediationExecutionContext>({
         id: initialPkg.id,
         name: `Stage ${stage} WP ${wpIdx + 1}/${totalPackages}: ${initialPkg.title}`,
         run: async () => {
@@ -753,7 +754,7 @@ async function executeRemediationBatch(
       });
     });
 
-    const wpFlow = defineFlow<PipelineContext>(
+    const wpFlow = defineFlow<RemediationExecutionContext>(
       `${stageTag}-remediation-batch-${batch.batchId}`,
       wpNodes,
       `Stage ${stage} sequential remediation queue`,

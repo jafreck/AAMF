@@ -16,6 +16,7 @@ import {
   resolveCanonicalTargetLockPath,
 } from '../../src/workspace/index.js';
 import type { PromotionReceipt, UnitCertificate } from '../../src/spec/contracts.js';
+import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'run-ledger');
 const createdDirs: string[] = [];
@@ -270,8 +271,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(() =>
         ledger.recordAttempt(staleGen, {
           attemptId: 'att-1',
-          taskId: 't1',
-          baseCommit: '1'.repeat(40),
+          taskId: asTaskId('t1'),
+          baseTreeOid: asTreeOid('1'.repeat(40)),
           status: 'failed',
         }),
       ).toThrow(StaleGenerationError);
@@ -463,8 +464,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
       ledger.recordAttempt(0, {
         attemptId: 'att-1',
-        taskId: 'T1',
-        baseCommit: c0,
+        taskId: asTaskId('T1'),
+        baseTreeOid: asTreeOid(c0),
         status: 'failed',
         diagnostic: { reason: 'compile error' },
       });
@@ -575,24 +576,25 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       const sameTs = '2099-01-01T00:00:05.000Z';
       ledger.recordAttempt(0, {
         attemptId: 'att-2',
-        taskId: 'T1',
-        baseCommit: c0,
-        authoredTree: t1,
+        taskId: asTaskId('T1'),
+        baseTreeOid: asTreeOid(c0),
+        authoredTree: asTreeOid(t1),
         status: 'failed',
         diagnostic: { reason: 'test failed', ownedPaths: ['src/u1/a.ts'] },
         createdAt: sameTs,
       });
       ledger.recordAttempt(0, {
         attemptId: 'att-3',
-        taskId: 'T1',
-        baseCommit: c0,
-        authoredTree: '9'.repeat(40),
+        taskId: asTaskId('T1'),
+        baseTreeOid: asTreeOid(c0),
+        authoredTree: asTreeOid('9'.repeat(40)),
         status: 'failed',
         diagnostic: { reason: 'audit failed', priorAuditSummary: '- missing check' },
         createdAt: sameTs,
       });
       const latest = ledger.getLatestAttempt('T1', 0);
       expect(latest?.attemptId).toBe('att-3');
+      expect(latest?.baseTreeOid).toBe(c0);
       expect(latest?.authoredTree).toBe('9'.repeat(40));
       expect(latest?.diagnostic).toEqual({
         reason: 'audit failed',

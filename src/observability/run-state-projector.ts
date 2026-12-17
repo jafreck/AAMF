@@ -552,7 +552,7 @@ function projectSafePoints(params: {
   readonly hasTasks: boolean;
 }): readonly SafePointSummary[] {
   const { safePoints, currentGeneration, unitRows, sessions, hasUnits, hasTasks } = params;
-  const unitById = new Map(unitRows.map((u) => [u.unitId, u]));
+  const unitById = new Map<string, UnitRow>(unitRows.map((u) => [u.unitId, u]));
   const currentGenNames = new Set(
     safePoints.filter((s) => s.generation === currentGeneration).map((s) => s.name),
   );
@@ -1879,7 +1879,7 @@ async function projectRunStateInternal(
     const planUnitById = new Map((plan?.units ?? []).map((u) => [u.id, u]));
     const proposalUnitById = new Map((proposal?.units ?? []).map((u) => [u.id, u]));
     const taskRowById = new Map(dataset.tasks.filter((t) => !isSyntheticLifecycleTaskId(t.taskId)).map((t) => [t.taskId, t]));
-    const unitRowById = new Map(dataset.units.map((u) => [u.unitId, u]));
+    const unitRowById = new Map<string, UnitRow>(dataset.units.map((u) => [u.unitId, u]));
 
     // Build canonical planned task universe (NEVER synthetic spine:/integrate:)
     const plannedTaskIds = new Set<string>();

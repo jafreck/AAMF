@@ -6,12 +6,13 @@ import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
-import type {
-  CompilationUnitSpec,
-  DeclarativeWiringDelta,
-  FrozenPlan,
-  GateResult,
-  TaskSpec,
+import {
+  asTreeOid,
+  type CompilationUnitSpec,
+  type DeclarativeWiringDelta,
+  type FrozenPlan,
+  type GateResult,
+  type TaskSpec,
 } from '../../../spec/index.js';
 import {
   buildDiagnosticPack,
@@ -304,8 +305,8 @@ async function rebaseAndVerifyStaleLeaf(params: {
       passed: true,
       updatedLeafRes: {
         ...activeLeafRes,
-        baseTreeOid: freshTip.treeOid,
-        treeOid: rebasedLeafTreeOid,
+        baseTreeOid: asTreeOid(freshTip.treeOid),
+        treeOid: asTreeOid(rebasedLeafTreeOid),
         authoredDelta: authoredDeltaFromDiffs(rebasedDiffs),
       },
     };

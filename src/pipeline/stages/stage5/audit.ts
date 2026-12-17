@@ -21,7 +21,8 @@
  * @module pipeline/stages/stage5/audit
  */
 
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map } from '@cadre-dev/framework/flow';
 import type { AuditorFindingVerdict, AuditorOutput } from '../../../agents/index.js';
@@ -139,7 +140,7 @@ export interface Stage5AuditShardEvidence {
 }
 
 export interface RunShardedCrossUnitAuditInput {
-  readonly ctx: PipelineContext;
+  readonly ctx: Stage5AuditContext;
   readonly commitOid: string;
   readonly treeOid: string;
   readonly scopeLabel: string;
@@ -174,7 +175,7 @@ export interface ApplyStage5DiffConfirmationGuardrailsResult {
 }
 
 export interface RunStage5DiffConfirmationInput {
-  readonly ctx: PipelineContext;
+  readonly ctx: Stage5AuditContext;
   readonly commitOid: string;
   readonly treeOid: string;
   readonly preRoundTree: string;
@@ -1687,10 +1688,10 @@ export async function runShardedCrossUnitAudit(
       );
     };
 
-    const shardMapFlow = defineFlow<PipelineContext>(
+    const shardMapFlow = defineFlow<Stage5AuditContext>(
       `stage5-audit-shards-${scopeLabel}-p${effectivePass}-a${attempt}`,
       [
-        map<PipelineContext, unknown, ShardExecutionOutcome>({
+        map<Stage5AuditContext, unknown, ShardExecutionOutcome>({
           id: 'stage5-audit-shards',
           items: planned,
           concurrency: Math.max(1, ctx.spec.agents.concurrency),
