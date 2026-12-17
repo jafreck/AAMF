@@ -223,6 +223,34 @@ describe('OracleRunner & golden baseline tamper detection', () => {
     expect(unitFail.findings[0]?.category).toBe('oracle-unit-failure');
   });
 
+  it('stops after an oracle command changes the verified checkout', async () => {
+    await mkdir(targetDir, { recursive: true });
+    const seen: string[] = [];
+    const runner = new OracleRunner({
+      confined: true,
+      async exec(req) {
+        seen.push(req.command);
+        if (req.command === 'policy') await writeFile(join(targetDir, 'deliverable.rs'), 'changed');
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false };
+      },
+    }, { policyCommand: 'policy', verifyCommand: 'verify', differentialCommand: 'diff' });
+    const result = await runner.verifyTarget(targetDir, baselineDir, {
+      treeOid: FINAL_TREE,
+      requireBaselineManifest: false,
+      onCommandComplete: async () => {
+        if (await readFile(join(targetDir, 'deliverable.rs'), 'utf8').catch(() => '') !== '') {
+          throw new Error('deliverable.rs');
+        }
+      },
+    });
+    expect(result.passed).toBe(false);
+    expect(result.findings[0]).toMatchObject({
+      category: 'oracle-workspace-mutated',
+      message: expect.stringContaining('deliverable.rs'),
+    });
+    expect(seen).toEqual(['policy']);
+  });
+
 });
 
 describe('computeAssuranceLevel', () => {

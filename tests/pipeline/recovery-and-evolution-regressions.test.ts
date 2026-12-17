@@ -132,12 +132,11 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       expect(await repo.getRef(repo.unitCertRef('app'))).toBe(recon.tipCommit);
       expect(ledger.listObligations({ unitId: 'app' }).some((o) => o.id === 'audit-debt:app:debt-1' && o.status === 'open')).toBe(true);
 
-      // 3. Issue 4: rewindToSafePoint('cut-1') MUST delete unpreserved `app` unit/version/cert refs
-      //    and reset preserved `core` unit/cert refs back to cut-1!
+      // A rewind resets live refs without deleting immutable publication history.
       await repo.rewindToSafePoint(ledger, 'cut-1', 'test rewind');
       expect(await repo.getUnitTip('app')).toBeUndefined();
       expect(await repo.getRef(repo.unitCertRef('app'))).toBeUndefined();
-      expect(await repo.getRef(repo.unitVersionRef('app', 1))).toBeUndefined();
+      expect(await repo.getRef(repo.unitVersionRef('app', 1))).toBe(recon.tipCommit);
       expect(await repo.getUnitTip('core')).toBe(corePub.commitOid);
       expect(await repo.getRef(repo.unitCertRef('core'))).toBe(corePub.commitOid);
     } finally {

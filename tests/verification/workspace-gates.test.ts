@@ -200,16 +200,19 @@ describe('verification command service', () => {
     const gitRepo = {
       readTreeEntries: vi.fn(async () => new Map([['Cargo.toml', { mode: '100644', oid: 'manifest' }]])),
       readBlob: vi.fn(async () => '[dependencies]\nexternal = "1"\n'),
+      writeTreeFromDir: vi.fn(async () => 'candidate'),
+      diffTrees: vi.fn(async () => []),
     };
-    const ctx = { spec, sandbox, languagePack: resolveTargetLanguagePack('rust'), gitRepo };
+    const ctx = { spec, sandbox, languagePack: resolveTargetLanguagePack('rust'), gitRepo, excludeMatcher: () => false };
     const lease = { leaseId: 'lease', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
     const build = vi.fn(async () => ({ gateName: 'build', tier: 3 as const, passed: true, treeOid: 'candidate', durationMs: 0, findings: [] }));
-    const rejected = await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { failFast: false });
+    const assertTreeUnchanged = async () => {};
+    const rejected = await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { failFast: false, assertTreeUnchanged });
     expect(rejected.passed).toBe(false);
     expect(rejected.results[0]?.gateName).toBe('external-deps-guard');
     expect(build).not.toHaveBeenCalled();
     expect(gitRepo.readBlob).toHaveBeenCalledWith('manifest');
-    expect((await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { changedManifestPaths: [], failFast: false })).passed).toBe(true);
+    expect((await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { changedManifestPaths: [], failFast: false, assertTreeUnchanged })).passed).toBe(true);
     expect(build).toHaveBeenCalledOnce();
     const warmed = await runWarmDeterministicGates(ctx, lease, 'candidate', 'warm', [], 'stage5', ['stage4']);
     expect(warmed.results.map((r) => r.gateName)).toEqual(['warm-build', 'warm-lint', 'warm-test']);

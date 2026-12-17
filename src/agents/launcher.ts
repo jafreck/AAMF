@@ -582,6 +582,20 @@ export class AgentLauncher {
       }
     };
 
+    const waitForTransportBackoff = async (): Promise<boolean> => {
+      const delay = Math.min(
+        this.baseTransportBackoffMs * Math.pow(2, transportRetries - 1),
+        this.maxTransportBackoffMs,
+      );
+      try {
+        await this.sleepFn(delay, req.signal);
+        return true;
+      } catch (error) {
+        if (!req.signal?.aborted) throw error;
+        return false;
+      }
+    };
+
     // Scope the backend to this request: concurrent launches must never share
     // a lease environment, a receipt or the metadata of an in-flight attempt.
     const backend: AgentBackend = {
@@ -758,17 +772,8 @@ export class AgentLauncher {
           if (transportRetries < this.maxTransportRetries) {
             await emitRecord('failed', parsed.error);
             transportRetries++;
-            if (!paused) {
-              const localDelay = Math.min(
-                this.baseTransportBackoffMs * Math.pow(2, transportRetries - 1),
-                this.maxTransportBackoffMs,
-              );
-              try {
-                await this.sleepFn(localDelay, req.signal);
-              } catch (error) {
-                if (!req.signal?.aborted) throw error;
-                return this.emitCancelledResult(req, model, transportRetries);
-              }
+            if (!paused && !await waitForTransportBackoff()) {
+              return this.emitCancelledResult(req, model, transportRetries);
             }
             continue;
           }

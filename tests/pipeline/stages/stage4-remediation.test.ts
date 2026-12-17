@@ -957,7 +957,31 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(resumed.stage5).toBeUndefined();
   });
 
-  it('allows verification worktree mutations without failing gates and keeps incidental lockfile edits uncommitted', async () => {
+  it.each(['crates/core/src/impl_core.rs', 'Cargo.lock'])('does not certify a lease whose build modifies %s', async (path) => {
+    const label = `verify-drift-${path === 'Cargo.lock' ? 'lock' : 'source'}`;
+    const ws = await harness.setupWorkspace({ label });
+    let laterVerificationRan = false;
+    const result = ws.makeRuntime({}, async (req) => {
+      if (req.cwd.includes('stage4-oracle-')) {
+        if (req.command === 'mock-build') {
+          await writeTargetFile(req.cwd, path, '// modified during verification\n');
+        } else {
+          laterVerificationRan = true;
+        }
+      }
+      return undefined;
+    }).run({ until: 'oracle' });
+    await expect(result).rejects.toThrow(`after gate 'oracle-build': ${path}`);
+    expect(laterVerificationRan).toBe(false);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledger.getSafePoint('oracle')).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('allows excluded build outputs and keeps incidental resolver lockfile edits uncommitted', async () => {
     const label = 'verify-lease-mutations-ignored';
     const ws = await harness.setupWorkspace({
       label,
@@ -991,12 +1015,8 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
           },
         },
         async (req) => {
-          // Simulate toolchain lockfile refresh and scratch test file inside the disposable verification lease.
           if (req.command === 'mock-build') {
-            await writeTargetFile(req.cwd, 'Cargo.lock', '# refreshed during verification\n');
-          }
-          if (req.command === 'mock-test') {
-            await writeTargetFile(req.cwd, 'test-scratch.tmp', 'ephemeral\n');
+            await writeTargetFile(req.cwd, 'target/test-scratch.tmp', 'ephemeral\n');
           }
           return undefined;
         },
@@ -1006,7 +1026,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
     const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
     const entries = await repo.readTreeEntries(result.stage5!.verifiedTree);
-    expect(entries.has('test-scratch.tmp')).toBe(false);
+    expect(entries.has('target/test-scratch.tmp')).toBe(false);
     const lockEntry = entries.get('Cargo.lock');
     if (lockEntry) {
       expect(await repo.readBlob(lockEntry.oid)).not.toContain('incidental');

@@ -1,7 +1,7 @@
 import type { CompilationUnitSpec, FrozenPlan, GateResult, GateTier, SandboxExecutor } from '../../spec/contracts.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import type { LanguagePack, UnitManifestReader } from '../../languages/types.js';
-import type { GitTreeReader, WorktreeLease } from '../../workspace/index.js';
+import type { ExcludeMatcher, GitTreeReader, WorkspaceGitRepo, WorktreeLease } from '../../workspace/index.js';
 import { isEditableManifestPath } from '../../workspace/manifests.js';
 import { applyOfflineVerifyFlag, relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../../languages/registry.js';
 import { ensureDir } from '../../util/fs.js';
@@ -286,6 +286,21 @@ export interface ManifestPolicyContext extends VerificationContext {
   readonly frozenPlan?: Pick<FrozenPlan, 'units'>;
 }
 
+interface ConvergenceGateContext extends ManifestPolicyContext {
+  readonly gitRepo: GitTreeReader & Pick<WorkspaceGitRepo, 'writeTreeFromDir' | 'diffTrees'>;
+  readonly excludeMatcher: ExcludeMatcher;
+}
+
+export function workspaceTreeGuard(ctx: ConvergenceGateContext, lease: WorktreeLease, treeOid: string) {
+  return async (afterGate?: string): Promise<void> => {
+    const actualTree = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
+    if (actualTree === treeOid) return;
+    const diffs = await ctx.gitRepo.diffTrees(treeOid, actualTree);
+    const phase = afterGate ? `after gate '${afterGate}'` : 'before running gates';
+    throw new Error(`Verification workspace differs from candidate ${treeOid} ${phase}: ${diffs.map((diff) => diff.path).join(', ')}`);
+  };
+}
+
 export function manifestPolicyGates(
   ctx: VerificationContext, treeOid: string, manifests: readonly ManifestFileContent[], workspacePackageNames?: readonly string[],
 ): BoundGateStep[] {
@@ -323,11 +338,13 @@ export async function runConvergenceGates(
   ctx: ManifestPolicyContext,
   treeOid: string,
   steps: readonly BoundGateStep[],
-  options: { changedManifestPaths?: readonly string[]; failFast: boolean },
+  options: { changedManifestPaths?: readonly string[]; failFast: boolean; assertTreeUnchanged: (afterGate?: string) => Promise<void> },
 ): Promise<{ passed: boolean; results: readonly GateResult[] }> {
   const rejected = await checkManifestPolicy(ctx, treeOid, options.changedManifestPaths);
   if (rejected.length > 0) return { passed: false, results: rejected };
-  return new GateRunner({ failFast: options.failFast, waivers: ctx.spec.policy.waivers }).runAll(treeOid, steps);
+  return new GateRunner({
+    failFast: options.failFast, waivers: ctx.spec.policy.waivers, assertTreeUnchanged: options.assertTreeUnchanged,
+  }).runAll(treeOid, steps);
 }
 
 export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: string; readonly waiverScopes?: readonly string[] } {
@@ -336,10 +353,12 @@ export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: 
 
 /** Warm gates used for convergence-wave merges and remediation promotion. */
 export async function runWarmDeterministicGates(
-  ctx: ManifestPolicyContext, lease: WorktreeLease, treeOid: string, scopeLabel: string,
+  ctx: ConvergenceGateContext, lease: WorktreeLease, treeOid: string, scopeLabel: string,
   changedManifestPaths?: readonly string[], waiverScope?: string, waiverScopes?: readonly string[],
 ): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
   const steps = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope, waiverScopes });
-  return runConvergenceGates(ctx, treeOid, steps, { changedManifestPaths, failFast: true });
+  return runConvergenceGates(ctx, treeOid, steps, {
+    changedManifestPaths, failFast: true, assertTreeUnchanged: workspaceTreeGuard(ctx, lease, treeOid),
+  });
 }

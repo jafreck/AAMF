@@ -285,6 +285,27 @@ export class RunLedger {
     return this.withImmediateTx(undefined, () => updateRecoveryOp(this.db, id, patch));
   }
 
+  applyRetryObligationCleanup(
+    generation: number,
+    reopened: readonly ObligationRecord[],
+    retired: readonly string[],
+    recoveryId?: string,
+  ): boolean {
+    return this.withImmediateTx(generation, () => {
+      if (recoveryId !== undefined) {
+        const recovery = getRecoveryRow(this.db);
+        if (recovery?.id !== recoveryId || recovery.kind !== 'retry' || recovery.state !== 'done' || recovery.generation !== generation) {
+          throw new Error(`Cannot clean obligations for inactive retry recovery: ${recoveryId}`);
+        }
+        if (recovery.retryObligationsCleaned) return false;
+        updateRecoveryOp(this.db, recoveryId, { retryObligationsCleaned: true });
+      }
+      for (const obligation of reopened) upsertObligationOp(this.db, generation, obligation);
+      for (const id of retired) deleteObligationOp(this.db, id);
+      return true;
+    });
+  }
+
   reservePromotionCut(expectedGeneration: number, opId: string, name: string, unitCerts: readonly UnitCertificate[]): PromotionCut {
     return this.withImmediateTx(expectedGeneration, () =>
       reservePromotionCutOp(this.db, expectedGeneration, opId, name, unitCerts));

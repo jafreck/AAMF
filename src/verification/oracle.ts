@@ -77,6 +77,7 @@ export interface VerifyTargetOptions {
   readonly writableRoots?: readonly string[];
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  readonly onCommandComplete?: (label: string) => Promise<void>;
 }
 
 const sha256Hex = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
@@ -309,6 +310,17 @@ export class OracleRunner {
     for (const item of commands) {
       const res = await execute(item.command, resolvedTarget);
       outputs[item.label] = { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+      try {
+        await opts.onCommandComplete?.(item.label);
+      } catch (cause) {
+        findings.push({
+          id: `${gateName}:${item.label}-workspace-mutated`,
+          severity: 'critical',
+          category: 'oracle-workspace-mutated',
+          message: `Oracle '${item.label}' changed the verified deliverable tree: ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
+        break;
+      }
       if (!sandboxCommandSucceeded(res)) {
         findings.push({
           id: `${gateName}:${item.label}-failed`,
