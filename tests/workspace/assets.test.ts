@@ -7,6 +7,7 @@ import { materializeDeclaredAssets } from '../../src/workspace/assets.js';
 
 const scratch = join(process.cwd(), 'tmp', 'asset-boundary-tests');
 const directories: string[] = [];
+const loggers: Logger[] = [];
 
 async function fixture() {
   await mkdir(scratch, { recursive: true });
@@ -17,6 +18,7 @@ async function fixture() {
   const outside = join(root, 'outside');
   await Promise.all([mkdir(source), mkdir(target), mkdir(outside)]);
   const logger = new Logger({ logDir: join(root, 'logs'), level: 'warn', console: false });
+  loggers.push(logger);
   const warn = vi.spyOn(logger, 'warn');
   return { root, source, target, outside, logger, warn };
 }
@@ -26,7 +28,12 @@ function asset(path: string, targetPath = path, overrides: Partial<SourceAsset> 
 }
 
 afterEach(async () => {
-  await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  try {
+    // Warnings queue filesystem writes; drain them before recursive removal.
+    await Promise.all(loggers.splice(0).map((logger) => logger.flush()));
+  } finally {
+    await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  }
 });
 
 describe('materializeDeclaredAssets', () => {
