@@ -28,7 +28,7 @@ import {
   type ConvergenceRounds,
   type FullVerifyOutcome,
 } from '../../convergence/helpers.js';
-import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
+import { checkRecordedManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
 import { buildSourceContextSection, startRemediationBatch } from '../../convergence/remediation.js';
 import {
   launchStageAgent,
@@ -229,7 +229,7 @@ async function runStage4SerialRepair(
         const snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, repairLease.path, {
           findings: roundResults.flatMap((g) => g.findings),
         });
-        const rejected = await checkManifestPolicy(ctx, snap.treeOid, snap.changedManifestPaths);
+        const rejected = await checkRecordedManifestPolicy(ctx, generation, 4, scopeLabel, snap.treeOid, snap.changedManifestPaths);
         if (rejected.length > 0) {
           const message = rejected.flatMap((g) => g.findings.map((f) => f.message)).join('; ');
           ctx.logger.warn(`Stage 4 rejected serial repair before promotion: ${message}`);

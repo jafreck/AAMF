@@ -172,8 +172,8 @@ export interface Stage4FindingExcerpt {
 export interface Stage4GateStatus {
   readonly id?: string;
   readonly verificationId?: string;
-  readonly sourceGateId?: string;
   readonly decisionKind?: 'deferral' | 'assurance';
+  readonly sourceGateId?: string;
   readonly deferred?: boolean;
   readonly deferralReason?: string;
   readonly gateName: string;
@@ -274,6 +274,7 @@ export interface Stage4RoundView {
   readonly passed?: boolean;
   readonly findingCount: number;
   readonly gates: readonly Stage4GateStatus[];
+  readonly gateCount?: number;
   readonly resolver?: Stage4InvocationSummary;
   readonly resolverAttempts?: number;
   readonly wave?: Stage4WaveSummary;
@@ -326,7 +327,7 @@ export interface Stage4ProgressView {
   readonly latestGates: readonly Stage4GateStatus[];
   readonly latestGateCount?: number;
   readonly rounds: readonly Stage4RoundView[];
-  readonly nextRoundOffset?: number;
+  readonly nextRoundCursor?: string;
   readonly activeInvocation?: Stage4InvocationSummary;
   readonly activeInvocations: readonly Stage4InvocationSummary[];
   readonly openObligations: Stage4OpenObligationsSummary;

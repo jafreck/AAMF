@@ -5,7 +5,8 @@
  * @module workspace/ledger/entities
  */
 
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { SQLInputValue } from 'node:sqlite';
+import { namedMutation, type LedgerSql } from './sql.js';
 import {
   UnitCertificateSchema,
   type ObligationRecord,
@@ -37,15 +38,16 @@ import type {
   UpsertUnitInput,
 } from './types.js';
 
-export function readRunMetaRow(db: DatabaseSync): RunMetaRow | undefined {
+export function readRunMetaRow(db: LedgerSql): RunMetaRow | undefined {
   const row = db
-    .prepare('SELECT * FROM run_meta LIMIT 1')
+    .prepare(`SELECT m.run_id, m.generation, m.plan_hash, m.status, m.status_reason, m.active_commit, m.created_at, m.updated_at
+      FROM run_control c JOIN run_meta m ON m.run_id = c.run_id WHERE c.singleton = 1`)
     .get() as RawRow | undefined;
   return row ? mapRunMeta(row) : undefined;
 }
 
 export function initRunOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   input: {
     readonly runId: RunId | string;
     readonly planHash: string;
@@ -80,16 +82,16 @@ export function initRunOp(
   };
 }
 
-export function updateRunStatusOp(db: DatabaseSync, runId: string, status: string, reason?: string): void {
-  db.prepare('UPDATE run_meta SET status = ?, status_reason = ?, updated_at = ? WHERE run_id = ?').run(
-    status,
-    reason ?? null,
-    new Date().toISOString(),
-    runId,
-  );
+const setRunStatus = namedMutation<{ runId: string; status: string; reason: string | null; recordedAt: string }>(
+  `UPDATE run_meta SET status = $status, status_reason = $reason, updated_at = $recordedAt
+    WHERE run_id = $runId AND (status IS NOT $status OR status_reason IS NOT $reason)`,
+);
+
+export function updateRunStatusOp(db: LedgerSql, runId: string, status: string, reason?: string): void {
+  setRunStatus(db, { runId, status, reason: reason ?? null, recordedAt: new Date().toISOString() });
 }
 
-export function upsertUnitOp(db: DatabaseSync, expectedGeneration: number, input: UpsertUnitInput): void {
+export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: UpsertUnitInput): void {
   const unitId = asUnitId(input.unitId);
   const parsedCert = input.cert ? UnitCertificateSchema.parse(input.cert) : undefined;
   const certJson = parsedCert ? JSON.stringify(parsedCert) : null;
@@ -122,76 +124,24 @@ export function upsertUnitOp(db: DatabaseSync, expectedGeneration: number, input
   );
 }
 
-export function recordUnitCertificateOp(db: DatabaseSync, expectedGeneration: number, cert: UnitCertificate): void {
+const setUnitCertificate = namedMutation<{
+  unitId: string; generation: number; status: string; version: number; commitOid: string; treeOid: string; json: string;
+}>(`INSERT INTO units (unit_id, generation, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
+    VALUES ($unitId, $generation, $unitId, $status, $version, $commitOid, $commitOid, $treeOid, $json)
+    ON CONFLICT(unit_id) DO UPDATE SET generation = $generation, status = $status, unit_version = $version,
+      unit_commit = $commitOid, cert_commit = $commitOid, cert_tree = $treeOid, cert_json = $json
+    WHERE (units.generation, units.status, units.unit_version, units.unit_commit, units.cert_commit, units.cert_tree, units.cert_json)
+      IS NOT ($generation, $status, $version, $commitOid, $commitOid, $treeOid, $json)`);
+
+export function recordUnitCertificateOp(db: LedgerSql, expectedGeneration: number, cert: UnitCertificate): void {
   const parsed = UnitCertificateSchema.parse(cert);
-  const unitStatus = parsed.status;
-  const res = db
-    .prepare(
-      `UPDATE units
-       SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
-       WHERE unit_id = ?`,
-    )
-    .run(
-      expectedGeneration,
-      unitStatus,
-      parsed.unitVersion,
-      parsed.commitOid,
-      parsed.commitOid,
-      parsed.treeOid,
-      stringifyStructuredFacts(parsed),
-      parsed.unitId,
-    );
-  if (res.changes === 0) {
-    db.prepare(
-      `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      parsed.unitId,
-      expectedGeneration,
-      parsed.unitId,
-      unitStatus,
-      parsed.unitVersion,
-      parsed.commitOid,
-      parsed.commitOid,
-      parsed.treeOid,
-      stringifyStructuredFacts(parsed),
-    );
-  }
+  setUnitCertificate(db, {
+    unitId: parsed.unitId, generation: expectedGeneration, status: parsed.status, version: parsed.unitVersion,
+    commitOid: parsed.commitOid, treeOid: parsed.treeOid, json: stringifyStructuredFacts(parsed),
+  });
 }
 
-export function upgradeUnitCertificateOp(
-  db: DatabaseSync,
-  expectedGeneration: number,
-  unitId: string,
-  updater: (existing: UnitCertificate) => UnitCertificate,
-): UnitCertificate | undefined {
-  const row = db
-    .prepare(
-      'SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?',
-    )
-    .get(unitId) as RawRow | undefined;
-  if (!row) return undefined;
-  const existing = mapUnit(row);
-  if (!existing.cert) return undefined;
-  const next = UnitCertificateSchema.parse(updater(existing.cert));
-  db.prepare(
-    `UPDATE units
-     SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
-     WHERE unit_id = ?`,
-  ).run(
-    expectedGeneration,
-    next.status,
-    next.unitVersion,
-    next.commitOid,
-    next.commitOid,
-    next.treeOid,
-    JSON.stringify(next),
-    unitId,
-  );
-  return next;
-}
-
-export function upsertTaskOp(db: DatabaseSync, expectedGeneration: number, input: UpsertTaskInput): void {
+export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: UpsertTaskInput): void {
   const explicitWip =
     input.wipCompleted !== undefined
       ? (input.wipCompleted ? 1 : 0)
@@ -230,19 +180,19 @@ export function upsertTaskOp(db: DatabaseSync, expectedGeneration: number, input
 }
 
 export function markTaskWipCompletedOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   taskId: string,
   unitId: string,
   completed = true,
 ): void {
-  db.prepare(`UPDATE tasks SET wip_completed = ? WHERE task_id = ? AND unit_id = ?`).run(
+  db.prepare(`UPDATE tasks SET wip_completed = ?1 WHERE task_id = ?2 AND unit_id = ?3 AND wip_completed <> ?1`).run(
     completed ? 1 : 0,
     taskId,
     unitId,
   );
 }
 
-export function recordAttemptOp(db: DatabaseSync, expectedGeneration: number, input: RecordAttemptInput, sessionId?: string): void {
+export function recordAttemptOp(db: LedgerSql, expectedGeneration: number, input: RecordAttemptInput, sessionId?: string): void {
   const taskId = asTaskId(input.taskId);
   const baseTreeOid = asTreeOid(input.baseTreeOid);
   const authoredTree = input.authoredTree !== undefined ? asTreeOid(input.authoredTree) : null;
@@ -264,7 +214,7 @@ export function recordAttemptOp(db: DatabaseSync, expectedGeneration: number, in
   db.prepare('UPDATE tasks SET last_attempt_id = ? WHERE task_id = ?').run(input.attemptId, taskId);
 }
 
-export function recordSafePointOp(db: DatabaseSync, expectedGeneration: number, safePoint: SafePointRecord): void {
+export function recordSafePointOp(db: LedgerSql, expectedGeneration: number, safePoint: SafePointRecord): void {
   const validatedCerts = safePoint.unitCerts.map((c) => UnitCertificateSchema.parse(c));
   db.prepare('UPDATE safe_points SET active_line = 0, current_record = 0 WHERE name = ? AND current_record = 1')
     .run(safePoint.name);
@@ -282,14 +232,14 @@ export function recordSafePointOp(db: DatabaseSync, expectedGeneration: number, 
   );
 }
 
-export function clearPlanProjectionsOp(db: DatabaseSync): void {
+export function clearPlanProjectionsOp(db: LedgerSql): void {
   db.prepare('DELETE FROM tasks').run();
   db.prepare('DELETE FROM units').run();
   db.prepare(`DELETE FROM obligations WHERE kind = 'skeleton-placeholder'`).run();
 }
 
 export function upsertObligationOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   expectedGeneration: number,
   obligation: ObligationRecord,
 ): void {
@@ -325,11 +275,17 @@ export function upsertObligationOp(
   );
 }
 
-export function deleteObligationOp(db: DatabaseSync, obligationId: string): void {
+export function deleteObligationOp(db: LedgerSql, obligationId: string): void {
   db.prepare('DELETE FROM obligations WHERE obligation_id = ?').run(obligationId);
 }
 
-export function listSafePointRows(db: DatabaseSync, filter?: ListSafePointsFilter): SafePointRecord[] {
+export function getObligationRow(db: LedgerSql, obligationId: string): ObligationRecord | undefined {
+  const row = db.prepare(`SELECT obligation_id, kind, subject, owner_task_id, unit_id, status,
+    evidence_tree, evidence_json, waiver_reason FROM obligations WHERE obligation_id = ?`).get(obligationId);
+  return row && mapObligation(row);
+}
+
+export function listSafePointRows(db: LedgerSql, filter?: ListSafePointsFilter): SafePointRecord[] {
   const clauses: string[] = ['current_record = 1'];
   const params: SQLInputValue[] = [];
   if (filter?.generation !== undefined) {
@@ -350,14 +306,14 @@ export function listSafePointRows(db: DatabaseSync, filter?: ListSafePointsFilte
   return rows.map((row) => mapSafePoint(row));
 }
 
-export function getSafePointRow(db: DatabaseSync, name: string): SafePointRecord | undefined {
+export function getSafePointRow(db: LedgerSql, name: string): SafePointRecord | undefined {
   const row = db
     .prepare('SELECT * FROM safe_points WHERE name = ? AND current_record = 1')
     .get(name) as RawRow | undefined;
   return row ? mapSafePoint(row) : undefined;
 }
 
-export function listUnitRows(db: DatabaseSync, page?: import('./types.js').LedgerPage): UnitRow[] {
+export function listUnitRows(db: LedgerSql, page?: LedgerPage): UnitRow[] {
   const rows = db
     .prepare(`SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json
       FROM units ORDER BY unit_id ASC ${page ? 'LIMIT ? OFFSET ?' : ''}`)
@@ -365,7 +321,7 @@ export function listUnitRows(db: DatabaseSync, page?: import('./types.js').Ledge
   return rows.map((row) => mapUnit(row));
 }
 
-export function getUnitRow(db: DatabaseSync, unitId: string): UnitRow | undefined {
+export function getUnitRow(db: LedgerSql, unitId: string): UnitRow | undefined {
   const row = db
     .prepare('SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?')
     .get(unitId) as RawRow | undefined;
@@ -373,7 +329,7 @@ export function getUnitRow(db: DatabaseSync, unitId: string): UnitRow | undefine
 }
 
 export function listTaskRows(
-  db: DatabaseSync,
+  db: LedgerSql,
   filter?: { readonly unitId?: string; readonly status?: string },
 ): TaskRow[] {
   const clauses: string[] = [];
@@ -397,7 +353,7 @@ export function listTaskRows(
   return rows.map((row) => mapTask(row));
 }
 
-export function getTaskRow(db: DatabaseSync, taskId: string): TaskRow | undefined {
+export function getTaskRow(db: LedgerSql, taskId: string): TaskRow | undefined {
   const row = db
     .prepare(
       `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
@@ -408,7 +364,7 @@ export function getTaskRow(db: DatabaseSync, taskId: string): TaskRow | undefine
   return row ? mapTask(row) : undefined;
 }
 
-export function listAttemptRows(db: DatabaseSync, filter: ListAttemptsFilter = {}): AttemptRow[] {
+export function listAttemptRows(db: LedgerSql, filter: ListAttemptsFilter = {}): AttemptRow[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
   for (const [column, value] of [
@@ -426,7 +382,7 @@ export function listAttemptRows(db: DatabaseSync, filter: ListAttemptsFilter = {
   return rows.map((row) => mapAttempt(row));
 }
 
-export function getLatestAttemptRow(db: DatabaseSync, taskId: string, generation: number): AttemptRow | undefined {
+export function getLatestAttemptRow(db: LedgerSql, taskId: string, generation: number): AttemptRow | undefined {
   const row = db
     .prepare(
       `SELECT * FROM attempts
@@ -439,7 +395,7 @@ export function getLatestAttemptRow(db: DatabaseSync, taskId: string, generation
 }
 
 export function listObligationRows(
-  db: DatabaseSync,
+  db: LedgerSql,
   filter?: { readonly status?: ObligationStatus; readonly unitId?: string; readonly page?: LedgerPage },
 ): ObligationRecord[] {
   const clauses: string[] = [];

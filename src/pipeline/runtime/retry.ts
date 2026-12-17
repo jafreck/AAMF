@@ -324,17 +324,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
           resultTreeOid: reconstructedTree,
           prerequisiteReceipts: [rewindPromoted.commitOid],
           subject: `aamf: preserve reusable task ${preservedId}`,
-          onProject: ({ commitOid }) => {
-            resources.ledger.upsertTask(nextGen, {
-              taskId: preservedId,
-              unitId: tSpec.unitId,
-              ownedPaths: tSpec.ownedPaths,
-              dependsOn: tSpec.dependsOn,
-              status: 'integrated',
-              integratedCommit: commitOid,
-              authoredTree: reconstructedTree,
-            });
-          },
+          taskBinding: { ownedPaths: [...tSpec.ownedPaths], dependsOn: [...tSpec.dependsOn] },
         });
         currentParent = promotedPreserved.commitOid;
       }

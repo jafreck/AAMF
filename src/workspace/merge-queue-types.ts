@@ -146,12 +146,6 @@ interface UnitBranchMergeCandidateBase {
     readonly nextCutName: () => string;
     readonly onRecorded?: (safePoint: SafePointRecord) => void;
   };
-  readonly onProject?: (ctx: {
-    readonly commitOid: string;
-    readonly treeOid: string;
-    readonly receipt: PromotionReceipt;
-    readonly dependencyVersions: Readonly<Record<string, string>>;
-  }) => void;
   readonly prerequisiteReceipts?: readonly string[];
   readonly cacheKey?: string;
   readonly subject?: string;

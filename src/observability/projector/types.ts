@@ -51,7 +51,8 @@ export interface TimelineUnitRow {
   readonly costUsd: number;
   readonly invocations: number;
   readonly spans: readonly TimelineSpanEntry[];
-  readonly nextSpanOffset?: number;
+  readonly spanCount?: number;
+  readonly nextSpanCursor?: string;
 }
 
 export interface TimelineBreakdownEntry extends CostBreakdown {
@@ -61,7 +62,7 @@ export interface TimelineBreakdownEntry extends CostBreakdown {
 export interface TimelinePayload {
   readonly runId: string;
   readonly revision?: number;
-  readonly nextOffset?: number;
+  readonly nextCursor?: string;
   readonly totals?: { readonly units: number; readonly sessions: number };
   readonly generation: number;
   readonly activeWallTimeMs: number;
@@ -116,7 +117,7 @@ export interface HistoryFailureItem {
 export interface HistoryPayload {
   readonly runId: string;
   readonly revision?: number;
-  readonly nextOffset?: number;
+  readonly nextCursor?: string;
   readonly totals?: {
     readonly sessions: number; readonly safePoints: number; readonly invocations: number;
     readonly failures: number; readonly recoveries: number; readonly generations: number;

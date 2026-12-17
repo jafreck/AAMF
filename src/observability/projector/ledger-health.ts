@@ -1,12 +1,11 @@
 /**
- * Read-only ledger dataset loading and shared projector constants.
+ * Ledger availability and shared projector constants.
  *
  * @module observability/projector/ledger-health
  */
 
 import type { WideUnitModeThresholds } from "../../analysis/index.js";
-import type { RunLedger } from '../../workspace/run-ledger.js';
-import { readOwnedLedger, type LedgerAvailability } from "../ledger-availability.js";
+import type { LedgerAvailability } from "../ledger-availability.js";
 import type {
   LedgerDegradation,
   ProgressSnapshot,
@@ -61,7 +60,6 @@ export interface ProjectRunStateOptions {
   readonly wideUnit?: WideUnitModeThresholds;
   readonly now?: () => number;
 }
-
 export type ProjectRunStateResult =
   | { readonly ledger: Extract<LedgerAvailability, { state: 'absent' | 'ready' }>; readonly snapshot?: ProgressSnapshot; readonly degradation?: never }
   | { readonly ledger: Extract<LedgerAvailability, { state: 'uninitialized' }>; readonly snapshot?: ProgressSnapshot; readonly degradation: LedgerDegradation }
@@ -79,46 +77,4 @@ export function mapLedgerUnitStatus(status: string, certStatus?: string): UnitPr
   if (status === 'failed' || status === 'blocked' || certStatus === 'blocked') return 'failed';
   if (status === 'running' || status === 'in-progress') return 'in-progress';
   return 'pending';
-}
-
-export function projectSafePoints(rows: ReturnType<RunLedger['listSafePointHistory']>) {
-  return rows.map(({ point, id, activeLine }) => ({
-    id, name: point.name, kind: point.kind, recordedAt: point.createdAt, generation: point.generation,
-    commitOid: point.commitOid, treeOid: point.treeOid, activeLine,
-  }));
-}
-
-export function readLedgerSummary(dbPath: string, bootstrap: boolean) {
-  const { availability, data } = readOwnedLedger(dbPath, (ledger, marker) => {
-    const meta = ledger.getRunMeta();
-    const ownerId = ledger.getOwnerSessionId();
-    const owner = ownerId === undefined ? undefined : ledger.getSession(ownerId);
-    if (!meta) return { opening: owner && { owner, ...marker } };
-    const stage = ledger.getStageRollup(meta.generation);
-    const cost = ledger.getCostSummary(false);
-    const convergence = (number: 4 | 5) => ({
-      summary: ledger.getConvergenceSummary(number, meta.generation, !bootstrap),
-      rounds: bootstrap ? undefined : ledger.getConvergenceRounds(number),
-    });
-    return { dataset: {
-      meta,
-      revision: marker.revision,
-      owner,
-      currentStage: ledger.getCurrentStage(),
-      plan: ledger.getActivePlan(),
-      proposedUnits: ledger.getProposedUnits(),
-      units: ledger.listUnits(),
-      tasks: ledger.listTasks(),
-      activity: ledger.getGraphActivity(meta.generation),
-      safePointHistory: bootstrap ? ledger.listSafePointHistory({ page: { offset: 0, limit: 20 }, newest: true }).reverse() : ledger.listSafePointHistory(),
-      cost, stage,
-      stage4: convergence(4),
-      stage5: convergence(5),
-      openObligations: ledger.getOpenObligationCounts(),
-      obligationItems: bootstrap ? undefined : ledger.listObligations(),
-      sessions: ledger.getSessionRollup(bootstrap ? { offset: 0, limit: 20 } : undefined, bootstrap),
-      cumulativeMerge: ledger.getCumulativeMergeMetrics(),
-    } };
-  });
-  return { availability, dataset: data?.dataset, opening: data?.opening };
 }

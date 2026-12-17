@@ -32,7 +32,7 @@ import {
   rollbackIntegrationToTree,
   runFullVerification,
 } from '../../convergence/helpers.js';
-import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
+import { checkRecordedManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { MAX_STAGE5_REPAIR_DIAG_CHARS } from './cold-repair.js';
 import {
@@ -128,7 +128,7 @@ async function runFinalizationRoleImpl(
       );
 
       if (nextTree !== baseTree) {
-        const rejected = await checkManifestPolicy(ctx, nextTree, changedManifestPaths);
+        const rejected = await checkRecordedManifestPolicy(ctx, generation, 5, `final-${role}`, nextTree, changedManifestPaths);
         if (rejected.length > 0) {
           previousRoleError = rejected.flatMap((g) => g.findings.map((f) => f.message)).join('; ');
           if (roleAttempt >= maxRoleAttempts) {
@@ -246,7 +246,7 @@ async function runFinalizationRoleImpl(
       if (snap.treeOid === activeTree) {
         throw new Error(`Stage 5 post-${role} verification failed (resolver produced zero edits): ${pack.summary}`);
       }
-      const rejected = await checkManifestPolicy(ctx, snap.treeOid, snap.changedManifestPaths);
+      const rejected = await checkRecordedManifestPolicy(ctx, generation, 5, scopeLabel, snap.treeOid, snap.changedManifestPaths);
       if (rejected.length > 0) {
         const message = rejected.flatMap((g) => g.findings.map((f) => f.message)).join('; ');
         throw new Error(`Stage 5 post-${role} repair violated manifest policy: ${message}`);

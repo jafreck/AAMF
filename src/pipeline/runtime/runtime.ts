@@ -12,16 +12,17 @@ import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import { Logger } from '../../logging/logger.js';
-import type { MigrationSpec, SafePointRecord } from '../../spec/index.js';
+import type { MigrationSpec, ObligationRecord, SafePointRecord } from '../../spec/index.js';
 import { ensureDir, fileExists } from '../../util/fs.js';
 import {
-  RunLedger,
+  type RunLedger,
   type CostSummary,
   type FailureSummary,
   type RunMetaRow,
   type TaskRow,
   type UnitRow,
 } from '../../workspace/index.js';
+import { readOperationalLedger } from '../../workspace/run-ledger.js';
 import { DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe } from '../flow.js';
 import { executeAdoptOperation, type AdoptOptions, type AdoptResult } from './adopt.js';
 import type { PipelineContext } from './context.js';
@@ -108,7 +109,7 @@ export type InspectResult =
   | SafePointRecord[]
   | UnitRow[]
   | TaskRow[]
-  | ReturnType<RunLedger['listObligations']>
+  | ObligationRecord[]
   | CostSummary
   | FailureSummary;
 
@@ -275,59 +276,54 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`No AAMF run ledger found at ${this.dbPath}`);
     }
-    const ledger = new RunLedger(this.dbPath, { readOnly: true });
-    try {
-      return ledger.readSnapshot(() => {
-        switch (view) {
-          case 'safe-points':
-            return ledger.listSafePoints();
-          case 'units':
-            return ledger.listUnits();
-          case 'tasks':
-            return ledger.listTasks();
-          case 'obligations':
-            return ledger.listObligations();
-          case 'cost':
-            return ledger.getCostSummary();
-          case 'failures':
-            return ledger.getFailures();
-          case 'overview': {
-            const meta = ledger.getRunMeta();
-            const owner = ledger.getOwnerSessionId();
-            const pending = owner !== undefined && ledger.getSession(owner)?.exitStatus === 'running';
-            const units = ledger.listUnits();
-            const tasks = ledger.listTasks();
-            const obligations = ledger.listObligations();
-            const cost = ledger.getCostSummary();
-            const unitEvidenceClasses: Record<string, string> = {};
-            for (const u of units) {
-              if (u.cert?.evidenceClass) {
-                unitEvidenceClasses[u.unitId] = u.cert.evidenceClass;
-              }
+    return readOperationalLedger(this.dbPath, ledger => {
+      switch (view) {
+        case 'safe-points':
+          return ledger.listSafePoints();
+        case 'units':
+          return ledger.listUnits();
+        case 'tasks':
+          return ledger.listTasks();
+        case 'obligations':
+          return ledger.listObligations();
+        case 'cost':
+          return ledger.getCostSummary();
+        case 'failures':
+          return ledger.getFailures();
+        case 'overview': {
+          const meta = ledger.getRunMeta();
+          const owner = ledger.getOwnerSessionId();
+          const pending = owner !== undefined && ledger.getSession(owner)?.exitStatus === 'running';
+          const units = ledger.listUnits();
+          const tasks = ledger.listTasks();
+          const obligations = ledger.listObligations();
+          const cost = ledger.getCostSummary();
+          const unitEvidenceClasses: Record<string, string> = {};
+          for (const u of units) {
+            if (u.cert?.evidenceClass) {
+              unitEvidenceClasses[u.unitId] = u.cert.evidenceClass;
             }
-            return {
-              meta,
-              revision: ledger.getRevision()?.revision,
-              liveness: pending ? 'unknown' as const : undefined,
-              integrationTip: meta?.activeCommit,
-              safePointsCount: ledger.listSafePoints().length,
-              unitsCount: units.length,
-              certifiedUnitsCount: units.filter((u) => u.cert?.status === 'certified').length,
-              provisionalUnitsCount: units.filter((u) => u.cert?.status === 'provisional').length,
-              blockedUnitsCount: units.filter((u) => u.status === 'blocked' || u.cert?.status === 'blocked').length,
-              unitEvidenceClasses,
-              tasksCount: tasks.length,
-              integratedTasksCount: tasks.filter((t) => t.status === 'integrated').length,
-              obligationsOpen: obligations.filter((o) => o.status === 'open').length,
-              obligationsUnverified: obligations.filter((o) => o.status === 'unverified').length,
-              costUsd: cost.costUsd,
-            };
           }
+          return {
+            meta,
+            revision: ledger.getRevision()?.revision,
+            liveness: pending ? 'unknown' as const : undefined,
+            integrationTip: meta?.activeCommit,
+            safePointsCount: ledger.listSafePoints().length,
+            unitsCount: units.length,
+            certifiedUnitsCount: units.filter((u) => u.cert?.status === 'certified').length,
+            provisionalUnitsCount: units.filter((u) => u.cert?.status === 'provisional').length,
+            blockedUnitsCount: units.filter((u) => u.status === 'blocked' || u.cert?.status === 'blocked').length,
+            unitEvidenceClasses,
+            tasksCount: tasks.length,
+            integratedTasksCount: tasks.filter((t) => t.status === 'integrated').length,
+            obligationsOpen: obligations.filter((o) => o.status === 'open').length,
+            obligationsUnverified: obligations.filter((o) => o.status === 'unverified').length,
+            costUsd: cost.costUsd,
+          };
         }
-      });
-    } finally {
-      ledger.close();
-    }
+      }
+    });
   }
 
   private seedRewindFlowSnapshot(
@@ -382,13 +378,8 @@ export class AamfRuntime {
   private async resolveOrCreateRunId(): Promise<string> {
     if (this.options.runId) return this.options.runId;
     if (await fileExists(this.dbPath)) {
-      const ledger = new RunLedger(this.dbPath, { readOnly: true });
-      try {
-        const runId = ledger.getRunIdentity();
-        if (runId) return runId;
-      } finally {
-        ledger.close();
-      }
+      const runId = readOperationalLedger(this.dbPath, ledger => ledger.getRunIdentity());
+      if (runId) return runId;
     }
     return `${this.spec.projectName}-${randomUUID().slice(0, 8)}`;
   }
@@ -397,15 +388,8 @@ export class AamfRuntime {
     if (!(await fileExists(this.dbPath))) {
       throw new Error(`Cannot locate existing AAMF run ledger at ${this.dbPath}`);
     }
-    const ledger = new RunLedger(this.dbPath, { readOnly: true });
-    try {
-      const runId = ledger.getRunIdentity();
-      if (!runId) {
-        throw new Error(`Run ledger at ${this.dbPath} is uninitialized`);
-      }
-      return runId;
-    } finally {
-      ledger.close();
-    }
+    const runId = readOperationalLedger(this.dbPath, ledger => ledger.getRunIdentity());
+    if (!runId) throw new Error(`Run ledger at ${this.dbPath} is uninitialized`);
+    return runId;
   }
 }

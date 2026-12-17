@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { parseMigrationSpec, type UnitCertificate } from '../../src/spec/index.js';
+import { parseMigrationSpec } from '../../src/spec/index.js';
 import { MergeQueue, RunLedger } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { AamfRuntime, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
@@ -55,23 +55,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           evidenceClass: 'unit-tests-only',
           prerequisiteContracts: {},
         }),
-        onProject: ({ commitOid, treeOid, receipt }) => {
-          const cert: UnitCertificate = {
-            unitId: 'core',
-            generation: 0,
-            planHash: 'plan-i34',
-            treeOid,
-            commitOid,
-            status: 'certified',
-            unitVersion: 1,
-            dependencyVersions: {},
-            evidenceClass: 'unit-tests-only',
-            prerequisiteContracts: {},
-            checks: [],
-            certifiedAt: receipt.timestamp,
-          };
-          ledger.recordUnitCertificate(0, cert);
-        },
         recordSafeCut: {
           nextCutName: () => 'cut-1',
           onRecorded: (sp) => {
@@ -175,39 +158,27 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
         initialGateResults: [{ gateName: 'unit-build:core', tier: 2, passed: true, treeOid: v1Tree, durationMs: 1, findings: [] }],
-        onProject: ({ commitOid, treeOid, receipt }) => {
-          ledger.recordUnitCertificate(0, {
-            unitId: 'core',
-            generation: 0,
-            planHash: 'plan-i3-evo',
-            treeOid,
-            commitOid,
-            status: 'certified',
-            unitVersion: 1,
-            dependencyVersions: {},
-            evidenceClass: 'unit-tests-only',
-            prerequisiteContracts: {},
-            checks: [],
-            certifiedAt: receipt.timestamp,
-          });
-          ledger.recordUnitCertificate(0, {
-            unitId: 'dep',
-            generation: 0,
-            planHash: 'plan-i3-evo',
-            treeOid,
-            commitOid,
-            status: 'certified',
-            unitVersion: 1,
-            dependencyVersions: { core: commitOid },
-            evidenceClass: 'unit-tests-only',
-            prerequisiteContracts: { core: treeOid },
-            checks: [],
-            certifiedAt: receipt.timestamp,
-          });
-        },
+        buildUnitMeta: () => ({
+          status: 'certified', unitVersion: 1, dependencyVersions: {},
+          evidenceClass: 'unit-tests-only', prerequisiteContracts: {},
+        }),
       });
       expect(pub1.status).toBe('merged');
       if (pub1.status !== 'merged') throw new Error('expected merged');
+      ledger.recordUnitCertificate(0, {
+        unitId: 'dep',
+        generation: 0,
+        planHash: 'plan-i3-evo',
+        treeOid: pub1.treeOid,
+        commitOid: pub1.commitOid,
+        status: 'certified',
+        unitVersion: 1,
+        dependencyVersions: { core: pub1.commitOid },
+        evidenceClass: 'unit-tests-only',
+        prerequisiteContracts: { core: pub1.treeOid },
+        checks: [],
+        certifiedAt: pub1.receipt.timestamp,
+      });
 
       // Now simulate crash right after Git CAS on an api-evolution co-evolving core@v2 and dep@v2!
       const l2 = await pool.acquire(pub1.commitOid);

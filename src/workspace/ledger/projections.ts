@@ -6,7 +6,9 @@ import { stringifyStructuredFacts } from './structured-json.js';
  * @module workspace/ledger/projections
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import { getTaskRow, getUnitRow, recordUnitCertificateOp, upsertTaskOp, upsertUnitOp } from './entities.js';
+import type { LedgerSql } from './sql.js';
 import {
   PromotionReceiptSchema,
   UnitCertificateSchema,
@@ -28,7 +30,7 @@ import {
 import { interruptExecutionOp } from './telemetry.js';
 import type {
   BumpGenerationOptions,
-  CommitIntentInput,
+  CommitPublicationInput,
   IntentRow,
   PendingIntentInput,
   PromotionCut,
@@ -36,7 +38,7 @@ import type {
   RunMetaRow,
 } from './types.js';
 
-export function getIntentRow(db: DatabaseSync, opId: string): IntentRow | undefined {
+export function getIntentRow(db: LedgerSql, opId: string): IntentRow | undefined {
   const row = db
     .prepare(
       `SELECT op_id, generation, kind, task_id, unit_id, expected_parent,
@@ -47,7 +49,7 @@ export function getIntentRow(db: DatabaseSync, opId: string): IntentRow | undefi
   return row ? mapIntent(row) : undefined;
 }
 
-export function getPendingIntentRows(db: DatabaseSync): IntentRow[] {
+export function getPendingIntentRows(db: LedgerSql): IntentRow[] {
   const rows = db
     .prepare(
       `SELECT op_id, generation, kind, task_id, unit_id, expected_parent,
@@ -60,7 +62,7 @@ export function getPendingIntentRows(db: DatabaseSync): IntentRow[] {
 }
 
 export function getCommittedReceiptRows(
-  db: DatabaseSync,
+  db: LedgerSql,
   generation?: number,
 ): Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> {
   const rows = (
@@ -89,22 +91,30 @@ export function getCommittedReceiptRows(
 }
 
 export function recordPendingIntentOp(
-  db: DatabaseSync,
-  expectedGeneration: number,
+  db: LedgerSql,
+  meta: RunMetaRow,
   input: PendingIntentInput,
 ): void {
   const receipt = PromotionReceiptSchema.parse(input.receipt);
+  if (receipt.runId !== meta.runId || receipt.generation !== meta.generation || receipt.opId !== input.opId
+    || receipt.kind !== input.kind || receipt.taskId !== input.taskId || receipt.unitId !== input.unitId
+    || receipt.expectedParentCommit !== input.expectedParent || receipt.resultTreeOid !== input.resultTree
+    || receipt.candidateTreeOid !== input.candidateTree) {
+    throw new LedgerFactError(`Intent ${input.opId} does not match its publication receipt`);
+  }
   const existing = getIntentRow(db, input.opId);
   if (
     existing
     && (existing.state === 'committed'
-      || existing.generation !== expectedGeneration
+      || existing.generation !== meta.generation
       || existing.kind !== input.kind
       || existing.taskId !== input.taskId
       || existing.unitId !== input.unitId)
   ) {
     throw new Error(`Intent ${input.opId} already exists (${existing.state}) with a different identity`);
   }
+  const receiptJson = stringifyStructuredFacts(receipt);
+  if (existing?.state === 'pending' && matchesRecordedReceipt(existing, receiptJson)) return;
   const createdAt = existing?.createdAt ?? input.createdAt ?? new Date().toISOString();
   const result = db
     .prepare(
@@ -121,81 +131,37 @@ export function recordPendingIntentOp(
     )
     .run(
       input.opId,
-      expectedGeneration,
+      meta.generation,
       input.kind,
       input.taskId ?? null,
       input.unitId ?? null,
       input.expectedParent,
       input.candidateTree ?? null,
       input.resultTree,
-      stringifyStructuredFacts(receipt),
+      receiptJson,
       createdAt,
     );
   if (result.changes === 0) throw new Error(`Intent ${input.opId} could not be reopened`);
 }
 
-export function commitIntentOp(db: DatabaseSync, meta: RunMetaRow, input: CommitIntentInput): void {
-  const committedAt = input.committedAt ?? new Date().toISOString();
-  const existing = db
-    .prepare('SELECT op_id, state, commit_oid FROM intents WHERE op_id = ?')
-    .get(input.opId) as RawRow | undefined;
-
-  if (!existing) {
-    if (!input.receipt) {
-      throw new Error(`Cannot commit unknown intent ${input.opId} without receipt`);
-    }
-    const parsed = PromotionReceiptSchema.parse(input.receipt);
-    db.prepare(
-      `INSERT INTO intents (
-         op_id, generation, kind, task_id, unit_id, expected_parent,
-         candidate_tree, result_tree, receipt_json, state, commit_oid,
-         created_at, committed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 'committed', ?, ?, ?)`,
-    ).run(
-      input.opId,
-      parsed.generation,
-      parsed.kind,
-      parsed.taskId ?? null,
-      parsed.unitId ?? null,
-      parsed.expectedParentCommit,
-      parsed.resultTreeOid,
-      stringifyStructuredFacts(parsed),
-      input.commitOid,
-      parsed.timestamp,
-      committedAt,
-    );
-  } else {
-    const existingState = str(existing['state']);
-    const existingCommit = optStr(existing['commit_oid']);
-    if (existingState === 'committed' && existingCommit && existingCommit !== input.commitOid) {
-      throw new Error(
-        `Intent ${input.opId} already committed to ${existingCommit}, cannot re-commit to ${input.commitOid}`,
-      );
-    }
-    if (existingState !== 'committed') {
-      db.prepare(
-        `UPDATE intents
-         SET state = 'committed', commit_oid = ?, committed_at = ?
-         WHERE op_id = ?`,
-      ).run(input.commitOid, committedAt, input.opId);
-    }
-  }
-
-  const nextActive = input.activeCommit ?? input.commitOid;
-  db.prepare('UPDATE run_meta SET active_commit = ?, updated_at = ? WHERE run_id = ?').run(
-    nextActive,
-    committedAt,
-    meta.runId,
-  );
-
-  input.project?.();
+function matchesRecordedReceipt(intent: IntentRow, receiptJson: string): boolean {
+  return isDeepStrictEqual(intent.receipt, parseJsonWithSchema(receiptJson, PromotionReceiptSchema, 'publication receipt'));
 }
 
-export function abortIntentOp(db: DatabaseSync, opId: string): void {
+export function commitPublicationOp(db: LedgerSql, meta: RunMetaRow, input: CommitPublicationInput): void {
+  const existing = getIntentRow(db, input.opId);
+  const receipt = input.receipt ?? existing?.receipt;
+  if (!receipt || receipt.opId !== input.opId) {
+    throw new LedgerFactError(`No matching publication receipt for ${input.opId}`);
+  }
+  applyPublication(db, meta, receipt, input.commitOid, existing);
+}
+
+export function abortIntentOp(db: LedgerSql, opId: string): void {
   db.prepare(`UPDATE intents SET state = 'aborted' WHERE op_id = ? AND state = 'pending'`).run(opId);
 }
 
-export function getRecoveryRow(db: DatabaseSync): RecoveryIntent | undefined {
+export function getRecoveryRow(db: LedgerSql): RecoveryIntent | undefined {
   const row = db
     .prepare(`SELECT r.data_json FROM run_control c JOIN recovery_intents r ON r.id = c.active_recovery_id
       WHERE c.singleton = 1`)
@@ -205,13 +171,13 @@ export function getRecoveryRow(db: DatabaseSync): RecoveryIntent | undefined {
     : undefined;
 }
 
-export function listRecoveryRows(db: DatabaseSync, page?: import('./types.js').LedgerPage): RecoveryIntent[] {
+export function listRecoveryRows(db: LedgerSql, page?: import('./types.js').LedgerPage): RecoveryIntent[] {
   return db.prepare(`SELECT data_json FROM recovery_intents ORDER BY rowid ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
     .all(...(page ? [page.limit, page.offset] : [])).map(row =>
     parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json'));
 }
 
-export function listGenerationChangesOp(db: DatabaseSync, page?: import('./types.js').LedgerPage): GenerationChange[] {
+export function listGenerationChangesOp(db: LedgerSql, page?: import('./types.js').LedgerPage): GenerationChange[] {
   return db.prepare(`SELECT * FROM generation_changes ORDER BY generation ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
     .all(...(page ? [page.limit, page.offset] : [])).map(row => ({
     generation: num(row['generation']), previousGeneration: num(row['previous_generation']),
@@ -220,7 +186,7 @@ export function listGenerationChangesOp(db: DatabaseSync, page?: import('./types
   }));
 }
 
-export function reuseVerifiedSafePointOp(db: DatabaseSync, generation: number, treeOid: string): void {
+export function reuseVerifiedSafePointOp(db: LedgerSql, generation: number, treeOid: string): void {
   const recovery = getRecoveryRow(db);
   if (recovery?.kind !== 'rewind' || recovery.target !== 'verified' || recovery.state !== 'done'
     || recovery.generation !== generation || recovery.targetSafePointId === undefined
@@ -232,7 +198,7 @@ export function reuseVerifiedSafePointOp(db: DatabaseSync, generation: number, t
     .run(generation, treeOid, recovery.targetSafePointId, recovery.id);
 }
 
-export function getVerificationSourceGenerationsOp(db: DatabaseSync, generation: number, treeOid: string): number[] {
+export function getVerificationSourceGenerationsOp(db: LedgerSql, generation: number, treeOid: string): number[] {
   return db.prepare(`WITH RECURSIVE sources(generation) AS (
       SELECT ? UNION ALL
       SELECT sp.generation FROM sources s JOIN verification_reuses r ON r.generation = s.generation
@@ -241,7 +207,7 @@ export function getVerificationSourceGenerationsOp(db: DatabaseSync, generation:
     .all(generation, treeOid).map(row => num(row['generation']));
 }
 export function beginRecoveryOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>,
 ): RecoveryIntent {
   const existing = getRecoveryRow(db);
@@ -261,7 +227,7 @@ export function beginRecoveryOp(
   return value;
 }
 
-export function fenceRecoveryOp(db: DatabaseSync, meta: RunMetaRow, id: string): RecoveryIntent {
+export function fenceRecoveryOp(db: LedgerSql, meta: RunMetaRow, id: string): RecoveryIntent {
   const existing = getRecoveryRow(db);
   if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
   if (existing.state !== 'pending') return existing;
@@ -290,19 +256,19 @@ export function fenceRecoveryOp(db: DatabaseSync, meta: RunMetaRow, id: string):
 }
 
 export function updateRecoveryOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   id: string,
   patch: Pick<Partial<RecoveryIntent>, 'state' | 'commitOid' | 'retryObligationsCleaned'>,
 ): RecoveryIntent {
   const existing = getRecoveryRow(db);
   if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
   const value = { ...existing, ...patch };
-  db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(stringifyStructuredFacts(value), id);
+  db.prepare('UPDATE recovery_intents SET data_json = ?1 WHERE id = ?2 AND data_json IS NOT ?1').run(stringifyStructuredFacts(value), id);
   return value;
 }
 
 export function reservePromotionCutOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   expectedGeneration: number,
   opId: string,
   name: string,
@@ -321,23 +287,23 @@ export function reservePromotionCutOp(
   return { opId, generation: expectedGeneration, name, unitCerts, state: 'pending' };
 }
 
-export function listPromotionCutRows(db: DatabaseSync, generation: number): PromotionCut[] {
+export function listPromotionCutRows(db: LedgerSql, generation: number): PromotionCut[] {
   const rows = db
     .prepare('SELECT op_id, generation, name, certs_json, state FROM promotion_cuts WHERE generation = ? ORDER BY rowid')
     .all(generation) as RawRow[];
   return rows.map((row) => mapPromotionCut(row));
 }
 
-export function finishPromotionCutOp(db: DatabaseSync, opId: string): void {
-  db.prepare(`UPDATE promotion_cuts SET state = 'done' WHERE op_id = ?`).run(opId);
+export function finishPromotionCutOp(db: LedgerSql, opId: string): void {
+  db.prepare(`UPDATE promotion_cuts SET state = 'done' WHERE op_id = ? AND state = 'pending'`).run(opId);
 }
 
-export function discardPromotionCutOp(db: DatabaseSync, opId: string): void {
+export function discardPromotionCutOp(db: LedgerSql, opId: string): void {
   db.prepare(`DELETE FROM promotion_cuts WHERE op_id = ? AND state = 'pending'`).run(opId);
 }
 
 function replayUnitPublishReceipt(
-  db: DatabaseSync,
+  db: LedgerSql,
   parsed: PromotionReceipt,
   commitOid: string,
   now: string,
@@ -348,14 +314,14 @@ function replayUnitPublishReceipt(
      SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
          authored_tree = COALESCE(?, authored_tree)
      WHERE unit_id = ?`,
-  ).run(commitOid, parsed.generation, getIntentRow(db, parsed.opId)?.candidateTree ?? parsed.resultTreeOid, unitId);
+  ).run(commitOid, parsed.generation, parsed.unitMeta?.taskAuthoredTreeOid ?? parsed.candidateTreeOid ?? null, unitId);
 
   const metaInfo = parsed.unitMeta;
   if (metaInfo) {
     const recoveredCert: UnitCertificate = UnitCertificateSchema.parse({
       unitId,
       generation: parsed.generation,
-      planHash: parsed.planHash,
+      planHash: metaInfo.certificatePlanHash ?? parsed.planHash,
       treeOid: parsed.resultTreeOid,
       commitOid,
       status: metaInfo.status,
@@ -370,38 +336,12 @@ function replayUnitPublishReceipt(
       checks: parsed.gateEvidence,
       certifiedAt: parsed.timestamp,
     });
-    const res = db
-      .prepare(
-        `UPDATE units
-         SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
-         WHERE unit_id = ?`,
-      )
-      .run(
-        parsed.generation,
-        recoveredCert.status,
-        recoveredCert.unitVersion,
-        commitOid,
-        commitOid,
-        parsed.resultTreeOid,
-        stringifyStructuredFacts(recoveredCert),
-        unitId,
-      );
-    if (res.changes === 0) {
-      db.prepare(
-        `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        unitId,
-        parsed.generation,
-        unitId,
-        recoveredCert.status,
-        recoveredCert.unitVersion,
-        commitOid,
-        commitOid,
-        parsed.resultTreeOid,
-        stringifyStructuredFacts(recoveredCert),
-      );
+    if (!getUnitRow(db, unitId) && metaInfo.targetPath !== undefined) {
+      upsertUnitOp(db, parsed.generation, {
+        unitId, targetPath: metaInfo.targetPath, packageName: metaInfo.packageName, status: recoveredCert.status,
+      });
     }
+    recordUnitCertificateOp(db, parsed.generation, recoveredCert);
 
     for (const debt of metaInfo.openAuditDebt ?? []) {
       const obId = `audit-debt:${unitId}:${debt.id}`;
@@ -411,8 +351,9 @@ function replayUnitPublishReceipt(
            status, evidence_tree, evidence_json, waiver_reason, generation, updated_at
          ) VALUES (?, 'audit-debt', ?, NULL, ?, 'open', NULL, NULL, NULL, ?, ?)
          ON CONFLICT(obligation_id) DO NOTHING`,
-      ).run(obId, `[${debt.category}] ${debt.filePath ?? unitId}: ${debt.message}`, unitId, parsed.generation, now);
+      ).run(obId, `[${debt.category}] ${debt.filePath ?? metaInfo.targetPath ?? unitId}: ${debt.message}`, unitId, parsed.generation, now);
     }
+    dischargePublicationObligations(db, recoveredCert, metaInfo.obligationEffects ?? [], now);
   } else {
     db.prepare(`UPDATE units SET unit_commit = ?, generation = ? WHERE unit_id = ?`).run(
       commitOid,
@@ -420,34 +361,36 @@ function replayUnitPublishReceipt(
       unitId,
     );
   }
-  const supersedeSummary = `Superseded by Unit Gate audit (${parsed.unitMeta?.status ?? 'certified'}) for unit "${unitId}"`;
-  const supersedeWitness: ObligationWitness = {
-    kind: 'unit-certificate',
-    treeOid: parsed.resultTreeOid,
-    unitId,
-    unitVersion: parsed.unitMeta?.unitVersion ?? 1,
-    certCommitOid: commitOid,
-    ...(parsed.unitMeta?.evidenceClass ? { evidenceClass: parsed.unitMeta.evidenceClass } : {}),
-    ...(parsed.unitMeta?.status ? { status: parsed.unitMeta.status } : {}),
-    summary: supersedeSummary,
-  };
-  const taskDebtPrefix = `audit-debt:${unitId}:task:`;
-  db.prepare(
-    `UPDATE obligations SET status = 'discharged', evidence_tree = ?, evidence_json = ?, generation = ?, updated_at = ?
-     WHERE unit_id = ? AND kind = 'audit-debt' AND status = 'open' AND substr(obligation_id, 1, ?) = ?`,
-  ).run(
-    parsed.resultTreeOid,
-    serializeObligationEvidence(supersedeSummary, supersedeWitness),
-    parsed.generation,
-    now,
-    unitId,
-    taskDebtPrefix.length,
-    taskDebtPrefix,
-  );
+}
+
+function dischargePublicationObligations(
+  db: LedgerSql,
+  cert: UnitCertificate,
+  effects: NonNullable<NonNullable<PromotionReceipt['unitMeta']>['obligationEffects']>,
+  timestamp: string,
+): void {
+  const update = db.prepare(`UPDATE obligations
+    SET status = 'discharged', evidence_tree = ?, evidence_json = ?, waiver_reason = NULL, generation = ?, updated_at = ?
+    WHERE obligation_id = ? AND kind = ? AND status = ?`);
+  for (const effect of effects) {
+    const { unitId, unitVersion, commitOid, treeOid, status, evidenceClass } = cert;
+    const placeholder = effect.kind === 'skeleton-placeholder';
+    const summary = effect.kind === 'audit-debt' ? `Superseded by Unit Gate audit (${status}) for unit "${unitId}"`
+      : placeholder ? `Placeholder certified in unit "${unitId}@v${unitVersion}" (${status})`
+        : `Unit "${unitId}@v${unitVersion}" reached ${status} (${evidenceClass})`;
+    const witness: ObligationWitness = {
+      kind: 'unit-certificate', unitId, unitVersion, certCommitOid: commitOid, treeOid, status, evidenceClass, summary,
+      ...(placeholder && effect.originTask ? { provenance: `task:${effect.originTask}` } : {}),
+    };
+    if (update.run(treeOid, serializeObligationEvidence(summary, witness), cert.generation, timestamp,
+      effect.id, effect.kind, placeholder ? 'discharged' : 'open').changes !== 1) {
+      throw new LedgerFactError(`Publication cannot discharge unmatched obligation ${effect.id}`);
+    }
+  }
 }
 
 function replayApiEvolutionReceipt(
-  db: DatabaseSync,
+  db: LedgerSql,
   parsed: PromotionReceipt,
   commitOid: string,
 ): void {
@@ -469,7 +412,7 @@ function replayApiEvolutionReceipt(
         commitOid,
         treeOid: parsed.resultTreeOid,
         ...(metaInfo ? { status: metaInfo.status, dependencyVersions: metaInfo.dependencyVersions } : {}),
-        checks: [...existingTarget.cert.checks, ...parsed.gateEvidence],
+        checks: [...existingTarget.cert.checks, ...parsed.gateEvidence.slice(0, metaInfo?.certificationGateCount)],
         certifiedAt: parsed.timestamp,
       });
       db.prepare(
@@ -494,6 +437,11 @@ function replayApiEvolutionReceipt(
         unitId,
       );
     }
+  } else if (metaInfo?.targetPath) {
+    upsertUnitOp(db, parsed.generation, {
+      unitId, targetPath: metaInfo.targetPath, packageName: metaInfo.packageName,
+      status: metaInfo.status, unitVersion: metaInfo.unitVersion, unitCommit: commitOid,
+    });
   }
 
   for (const dep of metaInfo?.upgradedDependents ?? []) {
@@ -543,21 +491,40 @@ function replayApiEvolutionReceipt(
 }
 
 export function replayCommittedReceiptOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   meta: RunMetaRow,
   receipt: PromotionReceipt,
   commitOid: string,
 ): void {
-  const parsed = PromotionReceiptSchema.parse(receipt);
-  const now = new Date().toISOString();
-  const existing = db
-    .prepare('SELECT op_id, state FROM intents WHERE op_id = ?')
-    .get(parsed.opId) as RawRow | undefined;
+  applyPublication(db, meta, receipt, commitOid, getIntentRow(db, receipt.opId));
+}
 
+function applyPublication(
+  db: LedgerSql,
+  meta: RunMetaRow,
+  receipt: PromotionReceipt,
+  commitOid: string,
+  existing: IntentRow | undefined,
+): void {
+  const parsed = PromotionReceiptSchema.parse(receipt);
+  if (parsed.runId !== meta.runId || parsed.generation !== meta.generation) {
+    throw new LedgerFactError(`Publication ${parsed.opId} does not match the active run and generation`);
+  }
+  const receiptJson = stringifyStructuredFacts(parsed);
+  const now = parsed.timestamp;
+  if (existing && !matchesRecordedReceipt(existing, receiptJson)) {
+    throw new LedgerFactError(`Publication receipt differs from intent ${parsed.opId}`);
+  }
+  if (existing?.state === 'committed') {
+    if (existing.commitOid !== commitOid) {
+      throw new LedgerFactError(`Intent ${parsed.opId} already committed to ${existing.commitOid}, cannot re-commit to ${commitOid}`);
+    }
+    return;
+  }
   if (existing) {
     db.prepare(
       `UPDATE intents
-       SET state = 'committed', commit_oid = ?, committed_at = COALESCE(committed_at, ?)
+       SET state = 'committed', commit_oid = ?, committed_at = ?
        WHERE op_id = ?`,
     ).run(commitOid, now, parsed.opId);
   } else {
@@ -566,7 +533,7 @@ export function replayCommittedReceiptOp(
          op_id, generation, kind, task_id, unit_id, expected_parent,
          candidate_tree, result_tree, receipt_json, state, commit_oid,
          created_at, committed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 'committed', ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?)`,
     ).run(
       parsed.opId,
       parsed.generation,
@@ -574,8 +541,9 @@ export function replayCommittedReceiptOp(
       parsed.taskId ?? null,
       parsed.unitId ?? null,
       parsed.expectedParentCommit,
+      parsed.candidateTreeOid ?? null,
       parsed.resultTreeOid,
-      stringifyStructuredFacts(parsed),
+      receiptJson,
       commitOid,
       parsed.timestamp,
       now,
@@ -583,21 +551,28 @@ export function replayCommittedReceiptOp(
   }
 
   if (parsed.kind === 'task' && parsed.taskId) {
-    db.prepare(
-      `UPDATE tasks
-       SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
-           authored_tree = COALESCE(?, authored_tree)
-       WHERE task_id = ?`,
-    ).run(commitOid, parsed.generation, getIntentRow(db, parsed.opId)?.candidateTree ?? null, parsed.taskId);
+    const candidateTree = parsed.candidateTreeOid ?? existing?.candidateTree;
+    if (parsed.taskBinding && parsed.unitId) {
+      upsertTaskOp(db, parsed.generation, {
+        ...parsed.taskBinding, taskId: parsed.taskId, unitId: parsed.unitId, status: 'integrated',
+        integratedCommit: commitOid, authoredTree: candidateTree,
+        lastAttemptId: getTaskRow(db, parsed.taskId)?.lastAttemptId,
+      });
+    } else {
+      db.prepare(
+        `UPDATE tasks
+         SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
+             authored_tree = COALESCE(?, authored_tree)
+         WHERE task_id = ?`,
+      ).run(commitOid, parsed.generation, candidateTree ?? null, parsed.taskId);
+    }
   } else if (parsed.kind === 'unit-publish' && parsed.unitId) {
     replayUnitPublishReceipt(db, parsed, commitOid, now);
   } else if (parsed.kind === 'api-evolution' && parsed.unitId) {
     replayApiEvolutionReceipt(db, parsed, commitOid);
   }
 
-  const nextGeneration = Math.max(meta.generation, parsed.generation);
-  db.prepare('UPDATE run_meta SET generation = ?, active_commit = ?, updated_at = ? WHERE run_id = ?').run(
-    nextGeneration,
+  db.prepare('UPDATE run_meta SET active_commit = ?, updated_at = ? WHERE run_id = ?').run(
     commitOid,
     now,
     meta.runId,
@@ -605,7 +580,7 @@ export function replayCommittedReceiptOp(
 }
 
 export function bumpGenerationOp(
-  db: DatabaseSync,
+  db: LedgerSql,
   meta: RunMetaRow,
   newActiveCommit: string,
   options?: BumpGenerationOptions,
@@ -649,7 +624,7 @@ export function bumpGenerationOp(
     if (!preservedSafePoints.includes(name) && !(name === 'final' && lastPreservedStage === 5)) retire.run(name);
   }
   if (options?.retainedSafePointIds !== undefined) {
-    db.exec('UPDATE safe_points SET active_line = 0 WHERE active_line = 1');
+    db.prepare('UPDATE safe_points SET active_line = 0 WHERE active_line = 1').run();
     const activate = db.prepare('UPDATE safe_points SET active_line = 1 WHERE rowid = ?');
     for (const id of options.retainedSafePointIds) {
       if (activate.run(id).changes !== 1) throw new Error(`Unknown retained safe-point receipt ${id}`);

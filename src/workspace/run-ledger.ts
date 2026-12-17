@@ -26,6 +26,7 @@ import {
   clearPlanProjectionsOp,
   deleteObligationOp,
   getLatestAttemptRow,
+  getObligationRow,
   getSafePointRow,
   getTaskRow,
   getUnitRow,
@@ -41,7 +42,6 @@ import {
   recordSafePointOp,
   recordUnitCertificateOp,
   updateRunStatusOp,
-  upgradeUnitCertificateOp,
   upsertObligationOp,
   upsertTaskOp,
   upsertUnitOp,
@@ -63,7 +63,7 @@ import {
   saveFlowSnapshotOp,
   saveStage4PendingHandoffOp,
 } from './ledger/gates-and-flows.js';
-import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification, type RawRow } from './ledger/mappers.js';
+import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readConvergenceRoundCount, readConvergenceRows, readConvergenceSummary, readCostRollup, readGraphActivity,
   readHistoricalUnitEvidence, readHistoryCounts, readHistoryFailures, readObligationCounts, readOpenObligations, readSessionRollup, readStageRollup,
   readTimelineUnitMetrics, readUnitBreakdown } from './ledger/view-queries.js';
@@ -71,7 +71,7 @@ import {
   abortIntentOp,
   beginRecoveryOp,
   bumpGenerationOp,
-  commitIntentOp,
+  commitPublicationOp,
   discardPromotionCutOp,
   fenceRecoveryOp,
   finishPromotionCutOp,
@@ -95,6 +95,7 @@ import {
   UnsupportedLedgerSchemaError,
   openLedgerDatabase,
 } from './ledger/schema.js';
+import { LedgerStatements } from './ledger/sql.js';
 import {
   endSessionOp,
   endSpanOp,
@@ -117,7 +118,7 @@ import {
   type ActivitySpanRow,
   type AttemptRow,
   type BumpGenerationOptions,
-  type CommitIntentInput,
+  type CommitPublicationInput,
   type CostBreakdown,
   type CostSummary,
   type EndSessionInput,
@@ -169,14 +170,13 @@ export {
   UnsupportedLedgerSchemaError,
   decodeInvocationMetering,
   emptyUsageCoverage,
-  openLedgerDatabase,
   summarizeInvocationCosts,
 };
 export type {
   ActivitySpanRow,
   AttemptRow,
   BumpGenerationOptions,
-  CommitIntentInput,
+  CommitPublicationInput,
   CostBreakdown,
   CostSummary,
   EndSessionInput,
@@ -218,17 +218,38 @@ export type {
   VerificationExecution,
 };
 
+interface OperationalLedgerReads {
+  getRunIdentity(): string | undefined;
+  getRunMeta(): RunMetaRow | undefined;
+  getRevision(): { readonly runId: string; readonly revision: number } | undefined;
+  getOwnerSessionId(): string | undefined;
+  getSession(id: string): RunSessionRow | undefined;
+  listUnits(): UnitRow[];
+  listTasks(): TaskRow[];
+  listObligations(): ObligationRecord[];
+  listSafePoints(): SafePointRecord[];
+  getCostSummary(): CostSummary;
+  getFailures(): FailureSummary;
+}
+
+export function readOperationalLedger<T>(dbPath: string, read: (reader: OperationalLedgerReads) => T): T {
+  const ledger = new RunLedger(dbPath, { readOnly: true });
+  try {
+    return ledger.readSnapshot(() => read(ledger));
+  } finally {
+    ledger.close();
+  }
+}
+
 export class RunLedger {
   readonly dbPath: string;
-  private readonly db: DatabaseSync;
+  private readonly connection: DatabaseSync;
+  private readonly db: LedgerStatements;
   private readonly ownerStatement: StatementSync;
-  private readonly changeCountStatement: StatementSync;
   private readonly advanceRevisionStatement: StatementSync;
   private readonly onWarn?: (message: string) => void;
   private closed = false;
-  private txDepth = 0;
   private sessionId?: string;
-  private rolledBackChanges = 0;
   private writeFailure?: Error;
 
   constructor(
@@ -240,21 +261,21 @@ export class RunLedger {
   ) {
     this.dbPath = dbPath;
     this.onWarn = options?.onWarn;
-    this.db = openLedgerDatabase(dbPath, options?.readOnly ?? false);
-    this.ownerStatement = this.db.prepare(`SELECT c.owner_session_id, s.exit_status
+    this.connection = openLedgerDatabase(dbPath, options?.readOnly ?? false);
+    this.db = new LedgerStatements(this.connection);
+    this.ownerStatement = this.connection.prepare(`SELECT c.owner_session_id, s.exit_status
       FROM run_control c LEFT JOIN run_sessions s ON s.session_id = c.owner_session_id WHERE c.singleton = 1`);
-    this.changeCountStatement = this.db.prepare('SELECT total_changes() AS n');
-    this.advanceRevisionStatement = this.db.prepare('UPDATE run_control SET revision = revision + 1 WHERE singleton = 1');
+    this.advanceRevisionStatement = this.connection.prepare('UPDATE run_control SET revision = revision + 1 WHERE singleton = 1');
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.db.close();
+    this.connection.close();
   }
 
   getPragma(name: string): unknown {
-    const row = this.db.prepare(`PRAGMA ${name}`).get() as RawRow | undefined;
+    const row = this.connection.prepare(`PRAGMA ${name}`).get();
     return row ? Object.values(row)[0] : undefined;
   }
 
@@ -265,7 +286,7 @@ export class RunLedger {
     readonly status?: string;
     readonly generation?: number;
   }): RunMetaRow {
-    return this.withImmediateTx(undefined, () => {
+    return this.writeCommand('owner', 'facts', () => {
       const runId = this.getRunIdentity();
       if (runId !== undefined && runId !== input.runId) {
         throw new Error(`Ledger belongs to run ${runId}, not ${input.runId}`);
@@ -326,15 +347,15 @@ export class RunLedger {
   }
 
   readSnapshot<T>(read: () => T): T {
-    if (this.db.isTransaction) throw new Error('Ledger snapshot requires an independent read transaction');
-    this.db.exec('BEGIN');
+    if (this.connection.isTransaction) throw new Error('Ledger snapshot requires an independent read transaction');
+    this.connection.exec('BEGIN');
     try {
       const result = read();
-      if (result instanceof Promise) throw new Error('Ledger snapshot reads must be synchronous');
-      this.db.exec('COMMIT');
+      this.assertSynchronous(result);
+      this.connection.exec('COMMIT');
       return result;
     } finally {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      if (this.connection.isTransaction) this.connection.exec('ROLLBACK');
     }
   }
 
@@ -345,11 +366,11 @@ export class RunLedger {
   // ─── Intents, Recovery, Promotion Cuts & Receipts ────────────────────────
 
   recordPendingIntent(expectedGeneration: number, input: PendingIntentInput): void {
-    this.withImmediateTx(expectedGeneration, () => recordPendingIntentOp(this.db, expectedGeneration, input));
+    this.withImmediateTx(expectedGeneration, meta => recordPendingIntentOp(this.db, meta, input));
   }
 
-  commitIntent(expectedGeneration: number, input: CommitIntentInput): void {
-    this.withImmediateTx(expectedGeneration, (meta) => commitIntentOp(this.db, meta, input));
+  commitPublication(expectedGeneration: number, input: CommitPublicationInput): void {
+    this.withImmediateTx(expectedGeneration, meta => commitPublicationOp(this.db, meta, input));
   }
 
   abortIntent(expectedGeneration: number, opId: string): void {
@@ -448,15 +469,6 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => recordUnitCertificateOp(this.db, expectedGeneration, cert));
   }
 
-  upgradeUnitCertificate(
-    expectedGeneration: number,
-    unitId: string,
-    updater: (existing: UnitCertificate) => UnitCertificate,
-  ): UnitCertificate | undefined {
-    return this.withImmediateTx(expectedGeneration, () =>
-      upgradeUnitCertificateOp(this.db, expectedGeneration, unitId, updater));
-  }
-
   upsertTask(expectedGeneration: number, input: UpsertTaskInput): void {
     this.withImmediateTx(expectedGeneration, () => upsertTaskOp(this.db, expectedGeneration, input));
   }
@@ -476,7 +488,7 @@ export class RunLedger {
   clearPlanProjections(expectedGeneration: number): void {
     this.withImmediateTx(expectedGeneration, () => {
       clearPlanProjectionsOp(this.db);
-      this.db.exec('UPDATE run_control SET active_plan_id = NULL WHERE singleton = 1');
+      this.db.prepare('UPDATE run_control SET active_plan_id = NULL WHERE singleton = 1 AND active_plan_id IS NOT NULL').run();
     });
   }
 
@@ -618,6 +630,10 @@ export class RunLedger {
     return listObligationRows(this.db, filter);
   }
 
+  getObligation(id: string): ObligationRecord | undefined {
+    return getObligationRow(this.db, id);
+  }
+
   listGateResults(filter?: ListGateResultsFilter): GateResultRow[] {
     return listGateResultRows(this.db, filter);
   }
@@ -693,30 +709,56 @@ export class RunLedger {
   }
 
   getCostSummary(breakdowns = true): CostSummary {
-    return readCostRollup(this.db, breakdowns);
+    return readCostRollup(this.connection, breakdowns);
   }
 
-  getStageRollup(generation: number) { return readStageRollup(this.db, generation); }
-  getSessionRollup(page?: LedgerPage, newest = false) { return readSessionRollup(this.db, page, newest); }
-  getGraphActivity(generation: number) { return readGraphActivity(this.db, generation); }
+  getStageRollup(generation: number) { return readStageRollup(this.connection, generation); }
+  getSessionRollup(page?: LedgerPage, newest = false) { return readSessionRollup(this.connection, page, newest); }
+  getGraphActivity(generation: number) { return readGraphActivity(this.connection, generation); }
   getConvergenceSummary(stage: 4 | 5, generation: number, full = false) {
-    return readConvergenceSummary(this.db, stage, generation, full);
+    return readConvergenceSummary(this.connection, stage, generation, full);
   }
   getConvergenceRounds(stage: 4 | 5, page?: LedgerPage) {
-    return readConvergenceRows(this.db, stage, page);
+    return readConvergenceRows(this.connection, stage, page);
   }
-  countConvergenceRounds(stage: 4 | 5): number { return readConvergenceRoundCount(this.db, stage); }
-  getOpenObligationCounts() { return readOpenObligations(this.db); }
-  getHistoryCounts() { return readHistoryCounts(this.db); }
-  getObligationCounts() { return readObligationCounts(this.db); }
-  listHistoryFailures(page?: LedgerPage) { return readHistoryFailures(this.db, page); }
-  getHistoricalUnitEvidence() { return readHistoricalUnitEvidence(this.db); }
-  getTimelineUnitMetrics(unitId: string, generation: number) { return readTimelineUnitMetrics(this.db, unitId, generation); }
-  getUnitBreakdown(unitId: string, generation?: number) { return readUnitBreakdown(this.db, unitId, generation); }
+  countConvergenceRounds(stage: 4 | 5): number { return readConvergenceRoundCount(this.connection, stage); }
+  getOpenObligationCounts() { return readOpenObligations(this.connection); }
+  getHistoryCounts() { return readHistoryCounts(this.connection); }
+  getObligationCounts() { return readObligationCounts(this.connection); }
+  listHistoryFailures(page?: LedgerPage) { return readHistoryFailures(this.connection, page); }
+  getHistoricalUnitEvidence() { return readHistoricalUnitEvidence(this.connection); }
+  getTimelineUnitMetrics(unitId: string, generation: number) { return readTimelineUnitMetrics(this.connection, unitId, generation); }
+  getUnitBreakdown(unitId: string, generation?: number) { return readUnitBreakdown(this.connection, unitId, generation); }
   countUnits() { return Number(this.db.prepare('SELECT COUNT(*) AS count FROM units').get()!['count']); }
   getActiveLineSafePoint(name: string) {
     const row = this.db.prepare('SELECT * FROM safe_points WHERE name = ? AND active_line = 1 ORDER BY rowid LIMIT 1').get(name);
     return row && mapSafePoint(row);
+  }
+
+  readReportFacts(requestedTreeOid?: string) {
+    return this.readSnapshot(() => {
+      const meta = this.getRunMeta();
+      const final = this.getActiveLineSafePoint('final') ?? this.getActiveLineSafePoint('verified');
+      const finalTreeOid = requestedTreeOid ?? final?.treeOid ?? '';
+      const failedAttempts = this.db.prepare(`SELECT COUNT(*) AS count FROM attempts
+        WHERE status = 'failed' AND (?1 IS NULL OR generation = ?1)`).get(meta?.generation ?? null)?.['count'];
+      if (typeof failedAttempts !== 'number') throw new LedgerFactError('Could not read the recorded failed-attempt count');
+      return {
+        meta,
+        revision: this.getRevision()?.revision,
+        safePoints: this.listSafePoints(),
+        units: this.listUnits(),
+        tasks: this.listTasks(),
+        obligations: this.listObligations(),
+        gateRows: meta && finalTreeOid ? this.listEffectiveGateResults(meta.generation, finalTreeOid) : [],
+        finalTreeOid,
+        cost: this.getCostSummary(),
+        merge: this.getCumulativeMergeMetrics(),
+        sessions: this.listSessions(),
+        plan: this.getActivePlan(),
+        failedTaskAttempts: failedAttempts,
+      };
+    });
   }
 
   getFailures(generation?: number): FailureSummary {
@@ -726,8 +768,7 @@ export class RunLedger {
   /** Runtime calls this only while holding both run and target exclusion. */
   startSession(input: StartSessionInput, runId = this.getRunIdentity()): RunSessionRow {
     if (!runId) throw new Error('Run identity is required to acquire ledger ownership');
-    if (this.txDepth !== 0) throw new Error('Ledger ownership requires an outer transaction');
-    const session = this.withImmediateTx(undefined, meta => claimSessionOp(this.db, runId, meta, input), { acquiringOwnership: true });
+    const session = this.writeCommand('claim', 'facts', () => claimSessionOp(this.db, runId, readRunMetaRow(this.db), input));
     this.sessionId = input.sessionId;
     return session;
   }
@@ -740,9 +781,10 @@ export class RunLedger {
   }
 
   endSession(sessionId: string, input: EndSessionInput): void {
-    this.withImmediateTx(undefined, (meta) => {
+    this.writeCommand('owner', 'facts', () => {
       this.requireExecutionSession(sessionId);
       endSessionOp(this.db, sessionId, input);
+      const meta = readRunMetaRow(this.db);
       if (meta && input.runStatus !== undefined) updateRunStatusOp(this.db, meta.runId, input.runStatus, input.reason);
     });
   }
@@ -804,68 +846,49 @@ export class RunLedger {
     }
   }
 
-  private totalChanges(): number {
-    return Number(this.changeCountStatement.get()?.['n']);
-  }
-
   private withImmediateTx<T>(
     expectedGeneration: number | undefined,
     fn: (meta: RunMetaRow) => T,
-    options: { readonly acquiringOwnership?: boolean; readonly projected?: boolean } = {},
+    options: { readonly projected?: false } = {},
   ): T {
-    if (this.writeFailure) throw this.writeFailure;
-    const isOuter = this.txDepth === 0;
-    const savepoint = `aamf_sp_${this.txDepth}`;
-    try {
-      if (isOuter) {
-        this.db.exec('BEGIN IMMEDIATE');
-        this.rolledBackChanges = 0;
-      } else {
-        this.db.exec(`SAVEPOINT ${savepoint}`);
-      }
-    } catch (error) {
-      throw this.noteWriteFailure(error);
-    }
-    this.txDepth += 1;
-    let before = 0;
-    const rollbackBefore = this.rolledBackChanges;
-    try {
-      before = this.totalChanges();
-      if (!options.acquiringOwnership) this.assertOwner();
+    return this.writeCommand('owner', options.projected === false ? 'checkpoint' : 'facts', () => {
       const meta = readRunMetaRow(this.db);
-      if (expectedGeneration !== undefined) {
-        if (!meta) {
-          throw new Error('RunLedger has not been initialized (run_meta is empty)');
-        }
-        if (meta.generation !== expectedGeneration) {
-          throw new StaleGenerationError(expectedGeneration, meta.generation);
-        }
+      if (!meta) throw new Error('RunLedger has not been initialized (run_meta is empty)');
+      if (expectedGeneration !== undefined && meta.generation !== expectedGeneration) {
+        throw new StaleGenerationError(expectedGeneration, meta.generation);
       }
-      const result = fn(meta as RunMetaRow);
+      return fn(meta);
+    });
+  }
+
+  private writeCommand<T>(authority: 'claim' | 'owner', visibility: 'facts' | 'checkpoint', perform: () => T): T {
+    if (this.writeFailure) throw this.writeFailure;
+    if (this.connection.isTransaction) throw new Error('Ledger commands require an independent write transaction');
+    this.db.beginCommand();
+    try {
+      this.connection.exec('BEGIN IMMEDIATE');
+      if (authority === 'owner') this.assertOwner();
+      const result = perform();
+      this.assertSynchronous(result);
       if (this.writeFailure) throw this.writeFailure;
-      if (isOuter) {
-        if (options.projected !== false && this.totalChanges() - before > this.rolledBackChanges) {
-          this.advanceRevisionStatement.run();
-        }
-        this.db.exec('COMMIT');
-      } else {
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      if (visibility === 'facts' && this.db.changed && this.advanceRevisionStatement.run().changes !== 1) {
+        throw new LedgerFactError('Cannot advance ledger revision: run control row missing');
       }
+      this.connection.exec('COMMIT');
       return result;
     } catch (err) {
       const failure = this.noteWriteFailure(err);
-      if (this.db.isTransaction) {
-        if (isOuter) {
-          this.db.exec('ROLLBACK');
-        } else {
-          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-          this.rolledBackChanges = rollbackBefore + this.totalChanges() - before;
+      if (this.connection.isTransaction) {
+        try {
+          this.connection.exec('ROLLBACK');
+        } catch (rollbackError) {
+          this.writeFailure = new AggregateError([failure, rollbackError], 'Ledger transaction and rollback failed');
+          throw this.writeFailure;
         }
       }
       throw failure;
     } finally {
-      this.txDepth -= 1;
+      this.db.endCommand();
     }
   }
 
@@ -875,5 +898,12 @@ export class RunLedger {
         || ('code' in error && String(error.code).includes('SQLITE')))) return error;
     this.writeFailure ??= new Error(`Required run ledger write failed: ${error.message}`, { cause: error });
     return this.writeFailure;
+  }
+
+  private assertSynchronous(value: unknown): void {
+    if ((typeof value === 'object' && value !== null || typeof value === 'function')
+      && 'then' in value && typeof value.then === 'function') {
+      throw new Error('Ledger transactions must be synchronous');
+    }
   }
 }

@@ -178,31 +178,91 @@ describe('owned telemetry writes', () => {
       const stage = span('stage', 'stage');
       const first = span('round-one', 'stage4-round', stage);
       const second = span('round-two', 'stage4-round', stage);
+      const firstCheck = span('first-check', 'stage4-verify', first);
+      const secondCheck = span('second-check', 'stage4-verify', second);
+      expect(ledger.listSpans({ generation: 0 }).find((row) => row.spanId === firstCheck)).toMatchObject({ roundSpanId: first });
       const verify = (spanId: string) => ledger.beginVerification(0, {
         stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: 'same-tree', spanId,
       });
-      const firstVerify = verify(first);
-      const secondVerify = verify(second);
+      const firstVerify = verify(firstCheck);
+      const secondVerify = verify(secondCheck);
       const gate = {
         id: 'check', stage: 4, sessionId: 'original', scopeKind: 'stage', scopeId: 'oracle',
         treeOid: 'same-tree', gateName: 'build', passed: true, findings: [],
         createdAt: '2026-01-01T00:00:01.000Z',
       } as const;
-      ledger.endVerification(0, secondVerify, true, [{ ...gate, id: 'second-gate', spanId: second }]);
-      ledger.endVerification(0, firstVerify, false, [{ ...gate, id: 'first-gate', spanId: first, passed: false }]);
+      ledger.endVerification(0, secondVerify, true, [{ ...gate, id: 'second-gate', spanId: secondCheck }]);
+      ledger.endVerification(0, firstVerify, false, [{ ...gate, id: 'first-gate', spanId: firstCheck, passed: false }]);
+      expect(ledger.getGateResult('first-gate')).toMatchObject({ verificationId: firstVerify, roundSpanId: first, spanId: firstCheck });
+      expect(ledger.listVerifications(0)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: secondVerify, roundSpanId: second }),
+      ]));
       expect((await projectRunState(stateDir))?.stage4?.rounds).toMatchObject([
         { id: first, round: 1, verificationIds: [firstVerify], passed: false, gates: [{ id: 'first-gate' }] },
         { id: second, round: 1, verificationIds: [secondVerify], passed: true, gates: [{ id: 'second-gate' }] },
       ]);
-      const badVerify = verify(first);
+      const disposition = {
+        ...gate, id: 'waived-build', decisionKind: 'assurance', spanId: firstCheck,
+        sourceGateId: 'first-gate',
+      } as const;
+      ledger.recordGateDisposition(0, disposition);
+      expect(ledger.getGateResult('waived-build')).toMatchObject({
+        decisionKind: 'assurance', sourceGateId: 'first-gate', roundSpanId: first, verificationId: undefined, passed: true,
+      });
+      expect(ledger.getGateResult('first-gate')?.passed).toBe(false);
+
+      const badVerify = verify(firstCheck);
       const before = ledger.getRevision();
       expect(() => ledger.endVerification(0, badVerify, false, [
-        { ...gate, id: 'would-be-valid', spanId: first },
-        { ...gate, id: 'wrong-parent', spanId: second },
+        { ...gate, id: 'would-be-valid', spanId: firstCheck },
+        { ...gate, id: 'wrong-parent', spanId: secondCheck },
       ])).toThrow(/mismatched/);
       expect(ledger.getRevision()).toEqual(before);
       expect(ledger.listVerifications(0).at(-1)?.status).toBe('started');
       expect(ledger.getGateResult('would-be-valid')).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('rejects a policy disposition whose source execution belongs to another tree', () => {
+    const ledger = new RunLedger(path);
+    try {
+      ledger.startSession(startSession, 'owned');
+      ledger.initRun({ runId: 'owned', activeCommit: 'commit', planHash: 'plan' });
+      const spanId = ledger.startSpan({ stage: 3, kind: 'unit', unitId: 'unit', generation: 0, sessionId: 'original' });
+      const scope = { stage: 3, spanId, scopeKind: 'unit', scopeId: 'unit' };
+      const verificationId = ledger.beginVerification(0, { ...scope, treeOid: 'original-tree' });
+      ledger.endVerification(0, verificationId, false, [{
+        ...scope, id: 'check', gateName: 'unit-test',
+        treeOid: 'original-tree', sessionId: 'original', passed: false, findings: [],
+      }]);
+
+      const before = ledger.getRevision();
+      expect(() => ledger.recordGateDisposition(0, {
+        ...scope, id: 'decision', decisionKind: 'assurance',
+        sourceGateId: 'check', gateName: 'unit-test', treeOid: 'different-tree',
+        sessionId: 'original', passed: true, findings: [],
+      })).toThrow(/mismatched source gate/);
+      expect(ledger.getGateResult('decision')).toBeUndefined();
+      expect(ledger.getRevision()).toEqual(before);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('rejects a unit check attached to an activity owned by a different unit', () => {
+    const ledger = new RunLedger(path);
+    try {
+      ledger.startSession(startSession, 'owned');
+      ledger.initRun({ runId: 'owned', activeCommit: 'commit', planHash: 'plan' });
+      const spanId = ledger.startSpan({ stage: 3, kind: 'unit', unitId: 'owner', generation: 0, sessionId: 'original' });
+      const before = ledger.getRevision();
+      expect(() => ledger.beginVerification(0, {
+        stage: 3, spanId, scopeKind: 'unit', scopeId: 'other', treeOid: 'tree',
+      })).toThrow(/does not match unit scope/);
+      expect(ledger.listVerifications(0)).toEqual([]);
+      expect(ledger.getRevision()).toEqual(before);
     } finally {
       ledger.close();
     }

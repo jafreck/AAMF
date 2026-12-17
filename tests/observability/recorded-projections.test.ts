@@ -91,46 +91,52 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
     expect(snapshot).toMatchObject({
       runId: 'history', revision, generation: 1, invocations: total + 1, inputTokens: total * 7,
       totalComputeMs: total * 5 + 4, totalGateMs: total * 2,
-      stage4: { rounds: [], nextRoundOffset: 0 }, taskTelemetry: { 'spine:unit': { invocations: 1, computeMs: 4 } },
+      stage4: { rounds: [], nextRoundCursor: expect.any(String) }, taskTelemetry: { 'spine:unit': { invocations: 1, computeMs: 4 } },
     });
     expect(materialized).toEqual({ invocations: 0, spans: 1, gates: 0, obligations: 0 });
 
+    const newest = await loadHistoryPayload(dir, {}, { limit: 1 });
     reset();
-    const history = await loadHistoryPayload(dir, {}, { limit: 3, offset: 1 });
+    const history = await loadHistoryPayload(dir, {}, { limit: 3, cursor: newest.nextCursor });
     expect(history).toMatchObject({
-      runId: 'history', revision, nextOffset: 4, totals: { invocations: total + 1, failures: total / 2 },
+      runId: 'history', revision, nextCursor: expect.any(String), totals: { invocations: total + 1, failures: total / 2 },
       invocations: [{ id: 'historical-0' }, { id: 'historical-1' }, { id: 'historical-2' }],
       obligations: {
         counts: { total: total + 5, open: total, unverified: 5 },
         items: [{ id: 'obligation-001' }, { id: 'obligation-002' }, { id: 'obligation-003' }],
       },
     });
-    expect(materialized).toEqual({ invocations: 3, spans: 0, gates: 0, obligations: 3 });
-    expect(await loadHistoryPayload(dir, {}, { limit: 3, offset: total + 1 })).toMatchObject({
-      revision, invocations: [], nextOffset: total + 4, obligations: { items: [
+    expect(materialized).toEqual({ invocations: 4, spans: 0, gates: 0, obligations: 4 });
+    const start = await loadHistoryPayload(dir, {}, { limit: 200 });
+    const beforeTail = await loadHistoryPayload(dir, {}, { limit: 131, cursor: start.nextCursor });
+    expect(await loadHistoryPayload(dir, {}, { limit: 3, cursor: beforeTail.nextCursor })).toMatchObject({
+      revision, invocations: [], nextCursor: expect.any(String), obligations: { items: [
         { id: 'obligation-331' }, { id: 'obligation-332' }, { id: 'obligation-333' },
       ] },
     });
 
+    const recent = await loadConvergencePayload(dir, 4, { limit: 2, cursor: snapshot?.stage4?.nextRoundCursor });
     reset();
-    const rounds = await loadConvergencePayload(dir, 4, { limit: 2, offset: 2 });
-    expect(rounds).toMatchObject({ revision, totalRounds: 50, nextRoundOffset: 4, rounds: [
+    const rounds = await loadConvergencePayload(dir, 4, { limit: 2, cursor: recent.nextRoundCursor });
+    expect(rounds).toMatchObject({ revision, totalRounds: 50, nextRoundCursor: expect.any(String), rounds: [
       { id: roundIds[46], round: 47, gates: [{ id: 'gate-46' }] }, { id: roundIds[47], round: 48, gates: [{ id: 'gate-47' }] },
     ] });
     expect(materialized).toEqual({ invocations: 2, spans: 2, gates: 2, obligations: 0 });
 
+    const timelineStart = await loadTimelinePayload(dir, {}, { limit: 1 });
     reset();
-    const timeline = await loadTimelinePayload(dir, {}, { limit: 1, offset: 1 });
-    expect(timeline).toMatchObject({ revision, totals: { units: 2 }, units: [{ unitId: 'unit', invocations: 1, nextSpanOffset: 200 }] });
+    const timeline = await loadTimelinePayload(dir, {}, { limit: 1, cursor: timelineStart.nextCursor });
+    expect(timeline).toMatchObject({ revision, totals: { units: 2 }, units: [{ unitId: 'unit', invocations: 1, nextSpanCursor: expect.any(String) }] });
+    expect(timeline.breakdownByModel.find(row => row.key === 'one')).toMatchObject({ invocations: total, durationMs: 0 });
     expect(materialized).toEqual({ invocations: 0, spans: 201, gates: 0, obligations: 0 });
-    const remaining = await loadTimelineUnitSpans(dir, 'unit', { offset: 200, limit: 100 });
+    const remaining = await loadTimelineUnitSpans(dir, 'unit', { cursor: timeline.units[0]?.nextSpanCursor, limit: 100 });
     expect(remaining).toMatchObject({ revision, unitId: 'unit' });
     expect(remaining?.spans.at(-1)?.spanId).toBe(spine);
 
-    const detail = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, offset: 5 });
     const first = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2 });
+    const detail = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, cursor: first.nextCursor });
     const current = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, includePriorGenerations: false });
-    expect(detail).toMatchObject({ revision, nextOffset: 7 });
+    expect(detail).toMatchObject({ revision, nextCursor: expect.any(String) });
     expect(detail.breakdown).toEqual(first.breakdown);
     expect(current).toMatchObject({ revision, invocations: [{ id: 'spine-call' }], gates: [] });
     expect(current.breakdown).toEqual([{ kind: 'spine', label: 'JIT Unit Spine', count: 1, durationMs: 4, costUsd: 0 }]);
@@ -139,7 +145,7 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
     expect(exported).toContain('"id":"obligation-334"');
     expect(exported).toContain(`"id":"${roundIds[0]}"`);
     expect(exported).toContain(`"parentSpanId":"${roundIds[0]}"`);
-    expect(exported).not.toContain('"nextSpanOffset"');
+    expect(exported).not.toContain('"nextSpanCursor":');
 
     for (let i = 0; i < 53; i++) {
       recordFixtureGate(ledger, 1, {

@@ -23,7 +23,7 @@ import { formatUsageCoverage } from './usage.js';
 export interface ReportGeneratorInput {
   readonly verificationProfileId?: string;
   readonly projectName: string;
-  readonly ledger: RunLedger;
+  readonly ledger: Pick<RunLedger, 'readReportFacts'>;
   readonly finalTreeOid?: string;
   readonly generatedAt?: string;
 }
@@ -90,27 +90,7 @@ export class ReportGenerator {
   async generate(
     input: ReportGeneratorInput,
   ): Promise<{ readonly report: ObservabilityReport; readonly markdown: string }> {
-    const recorded = input.ledger.readSnapshot(() => {
-      const meta = input.ledger.getRunMeta();
-      const activeSafePoints = input.ledger.listSafePointHistory().filter(entry => entry.activeLine).map(entry => entry.point);
-      const final = activeSafePoints.find(point => point.name === 'final') ?? activeSafePoints.find(point => point.name === 'verified');
-      const finalTreeOid = input.finalTreeOid ?? final?.treeOid ?? '';
-      return {
-        meta,
-        revision: input.ledger.getRevision()?.revision,
-        safePoints: input.ledger.listSafePoints(),
-        units: input.ledger.listUnits(),
-        tasks: input.ledger.listTasks(),
-        obligations: input.ledger.listObligations(),
-        gateRows: meta && finalTreeOid ? input.ledger.listEffectiveGateResults(meta.generation, finalTreeOid) : [],
-        finalTreeOid,
-        cost: input.ledger.getCostSummary(),
-        merge: input.ledger.getCumulativeMergeMetrics(),
-        sessions: input.ledger.listSessions(),
-        plan: input.ledger.getActivePlan(),
-        failedTaskAttempts: input.ledger.listAttempts({ generation: meta?.generation }).filter(r => r.status === 'failed').length,
-      };
-    });
+    const recorded = input.ledger.readReportFacts(input.finalTreeOid);
     const { meta, safePoints, units, tasks, obligations: obligationRecords, gateRows, finalTreeOid } = recorded;
     const runId = meta?.runId ?? 'unknown';
     const generation = meta?.generation ?? 0;

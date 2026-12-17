@@ -7,7 +7,7 @@
 
 import { join, resolve } from "node:path";
 import { readDiagnosticTail } from '../../logging/diagnostic-file.js';
-import type { RunLedger } from "../../workspace/run-ledger.js";
+import type { readUnitBreakdown } from "../../workspace/ledger/view-queries.js";
 import {
   type MigrationLogFilter,
   type EntityInspectionPayload,
@@ -64,7 +64,7 @@ function classifyUnitActivityKind(
 
 
 export function computeUnitBreakdown(
-  rows: ReturnType<RunLedger['getUnitBreakdown']>,
+  rows: ReturnType<typeof readUnitBreakdown>,
 ): readonly UnitActivityBreakdown[] {
   const buckets = new Map<string, { label: string; count: number; durationMs: number; costUsd: number }>();
   for (const row of rows) {

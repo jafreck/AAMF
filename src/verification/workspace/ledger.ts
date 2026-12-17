@@ -93,13 +93,17 @@ type ExecutionScope = {
   readonly profileId?: string; readonly cold?: boolean;
 };
 
-export async function runRecordedGateExecution<T extends Pick<GateRunSummary, 'passed' | 'results'>>(
+type ExecutionOutcome = Pick<GateRunSummary, 'passed' | 'results'> & {
+  readonly executionResults?: readonly GateResult[];
+};
+
+export async function runRecordedGateExecution<T extends ExecutionOutcome>(
   ctx: GateResultLedgerContext,
   generation: number,
   scope: ExecutionScope,
   run: () => Promise<T>,
   decorate?: (summary: Pick<GateRunSummary, 'passed' | 'results'>, id: string) => readonly GateResult[],
-): Promise<T & GateRunSummary> {
+): Promise<GateRunSummary & Omit<T, keyof GateRunSummary | 'executionResults'>> {
   const activity = ctx.getActivity?.();
   const stage = scope.stage ?? undefined;
   const spanId = activity?.stage === stage ? activity?.spanId : undefined;
@@ -115,13 +119,18 @@ export async function runRecordedGateExecution<T extends Pick<GateRunSummary, 'p
     ctx.ledger.endVerification(generation, id, false, []);
     throw error;
   }
-  const results = (decorate?.(summary, id) ?? summary.results).map((result, index) => ({
+  const { executionResults, results: visibleResults, passed, ...additionalSummary } = summary;
+  const allResults = executionResults ?? visibleResults;
+  const recordedResults = (decorate?.({ ...summary, results: allResults }, id) ?? allResults).map((result, index) => ({
     ...result, verificationId: id, gateReceiptId: `${id}:${index}`,
   }));
-  ctx.ledger.endVerification(generation, id, summary.passed,
-    results.map(result => gateReceiptInput(ctx, scope.kind, scope.id, result, result.gateReceiptId, stage, spanId)));
+  ctx.ledger.endVerification(generation, id, passed,
+    recordedResults.map(result => gateReceiptInput(ctx, scope.kind, scope.id, result, result.gateReceiptId, stage, spanId)));
+  const byResult = executionResults ? new Map(allResults.map((result, index) => [result, recordedResults[index]!])) : undefined;
+  const results = byResult ? visibleResults.map(result => byResult.get(result)!) : recordedResults;
+  const extras = additionalSummary as Omit<T, keyof GateRunSummary | 'executionResults'>;
   return {
-    ...summary, treeOid: scope.treeOid, results, failedResults: results.filter(result => !result.passed),
+    ...extras, passed, treeOid: scope.treeOid, results, failedResults: results.filter(result => !result.passed),
     totalDurationMs: results.reduce((duration, result) => duration + result.durationMs, 0),
   };
 }

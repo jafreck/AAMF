@@ -5,6 +5,7 @@
  * @module visualizer/history-view
  */
 
+import { mergeHistoryPage } from '../../src/observability/projector/merge-pages.js';
 import {
   byId,
   esc,
@@ -21,6 +22,7 @@ import {
   trunc,
 } from './dom.js';
 import type { HistoryPayload, VisualizerState } from './types.js';
+import { handleStalePage, isCurrentView, isExpectedPage, pageUrl } from './revision.js';
 
 export function buildOfflineHistory(state: VisualizerState): HistoryPayload {
   return state.config.offlineViews?.history ?? {
@@ -132,9 +134,7 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
       + `<select class="ctrl-select" id="hist-inv-sort"><option value="newest"${state.invSort === 'newest' ? ' selected' : ''}>Newest</option><option value="duration"${state.invSort === 'duration' ? ' selected' : ''}>Longest</option><option value="cost"${state.invSort === 'cost' ? ' selected' : ''}>Highest cost</option></select>`
       + '</div>';
 
-    const rows = filtered
-      .slice(0, 200)
-      .map(
+    const rows = filtered.map(
         (i) =>
           `<tr class="clickable-row" data-open-output="${esc(i.id)}">`
           + `<td class="mono nowrap">S${i.stage}</td>`
@@ -225,8 +225,8 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
     ? `<div class="panel-card"><div class="panel-card-head"><span>Generation changes</span></div><ul>${data.generations.map(row =>
       `<li>G${row.previousGeneration} → G${row.generation} · ${esc(row.reason ?? row.recoveryId ?? '—')} · ${esc(row.targetCommit)}</li>`,
     ).join('')}</ul></div>` : '';
-  const more = data.nextOffset !== undefined
-    ? `<button type="button" class="ctrl-btn" data-history-offset="${data.nextOffset}">More history</button>` : '';
+  const more = data.nextCursor !== undefined
+    ? `<button type="button" class="ctrl-btn" data-history-cursor="${esc(data.nextCursor)}">More history</button>` : '';
   el.innerHTML = subBar + bodyHtml + generations + recoveries + more;
   if (searchHadFocus) {
     const nextSearch = byId('hist-inv-search') as HTMLInputElement | null;
@@ -248,30 +248,27 @@ const historyRequests = new WeakMap<VisualizerState, number>();
 export async function loadAndRenderHistory(
   state: VisualizerState,
   fetchImpl: typeof fetch = fetch,
-  offset = 0,
+  cursor?: string,
 ): Promise<void> {
   if (isOnline(state.config)) {
+    if (!isExpectedPage(state, state.historyData, cursor)) return;
     const request = (historyRequests.get(state) ?? 0) + 1;
     historyRequests.set(state, request);
     try {
-      const res = await fetchImpl(`/api/history?offset=${offset}`);
-      if (request !== historyRequests.get(state)) return;
+      const res = await fetchImpl(pageUrl('/api/history', cursor));
+      if (request !== historyRequests.get(state) || !isExpectedPage(state, state.historyData, cursor)) return;
+      if (handleStalePage(state, res)) return;
       if (res.ok) {
         const next = await res.json() as HistoryPayload;
-        if (request !== historyRequests.get(state) || !isCurrentView(state, next)) return;
+        if (request !== historyRequests.get(state) || !isCurrentView(state, next)
+          || !isExpectedPage(state, state.historyData, cursor)) return;
         state.historyLedgerError = '';
-        const previous = state.historyData;
-        state.historyData = offset > 0 && previous && previous.runId === next.runId && previous.revision === next.revision
-          ? {
-            ...next,
-            invocations: [...previous.invocations, ...next.invocations], failures: [...previous.failures, ...next.failures],
-            obligations: { counts: next.obligations.counts, items: [...previous.obligations.items, ...next.obligations.items] },
-            sessions: [...next.sessions, ...previous.sessions], safePoints: [...next.safePoints, ...previous.safePoints],
-            recoveries: [...(next.recoveries ?? []), ...(previous.recoveries ?? [])],
-            generations: [...(next.generations ?? []), ...(previous.generations ?? [])],
-          } : next;
+        state.historyData = cursor !== undefined && state.historyData
+          ? mergeHistoryPage(state.historyData, next) : next;
       } else {
-        state.historyLedgerError = await ledgerRequestError(res) ?? `History request failed (${res.status})`;
+        const error = await ledgerRequestError(res);
+        if (request !== historyRequests.get(state)) return;
+        state.historyLedgerError = error ?? `History request failed (${res.status})`;
       }
     } catch (error) {
       if (request !== historyRequests.get(state)) return;
@@ -280,4 +277,3 @@ export async function loadAndRenderHistory(
   }
   renderHistoryView(state, state.historyData ?? buildOfflineHistory(state));
 }
-import { isCurrentView } from './revision.js';

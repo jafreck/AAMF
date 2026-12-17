@@ -285,6 +285,10 @@ export class ObligationLedger {
     return rec ? { ...rec } : undefined;
   }
 
+  synchronizeCommitted(record: ObligationRecord): void {
+    this.records.set(record.id, { ...record });
+  }
+
   list(filter?: ObligationFilter): ObligationRecord[] {
     return Array.from(this.records.values())
       .filter((r) => (!filter?.status || r.status === filter.status) && (!filter?.kind || r.kind === filter.kind) && (!filter?.unitId || r.unitId === filter.unitId) && (!filter?.ownerTaskId || r.ownerTaskId === filter.ownerTaskId))

@@ -17,10 +17,15 @@ import type {
 } from '@cadre-dev/framework/flow';
 import type { PromotionReceipt } from '../../spec/contracts.js';
 import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
-import type { RunLedger } from '../../workspace/run-ledger.js';
+import type { FlowSnapshotRow } from '../../workspace/run-ledger.js';
+
+interface FlowCheckpointStorage {
+  getFlowSnapshot(flowId: string): FlowSnapshotRow | undefined;
+  saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void;
+}
 
 export interface LedgerCheckpointAdapterOptions {
-  readonly ledger: RunLedger;
+  readonly ledger: FlowCheckpointStorage;
   readonly gitRepo: WorkspaceGitRepo;
   readonly getExpectedGeneration: () => number;
 }
@@ -90,7 +95,7 @@ export async function collectActiveLineReceipts(
 export class LedgerCheckpointAdapter<TContext = Record<string, unknown>>
   implements FlowCheckpointAdapter<TContext>
 {
-  private readonly ledger: RunLedger;
+  private readonly ledger: FlowCheckpointStorage;
   private readonly getExpectedGeneration: () => number;
 
   constructor(options: LedgerCheckpointAdapterOptions) {

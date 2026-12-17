@@ -1,7 +1,7 @@
 import { statSync } from 'node:fs';
-import {
-  RunLedger, UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError, type RunMetaRow,
-} from '../workspace/run-ledger.js';
+import { InvalidReadCursorError, StaleReadCursorError } from '../workspace/ledger/read-cursor.js';
+import { readCommittedLedger, type DashboardReader } from '../workspace/ledger/reader.js';
+import { UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError } from '../workspace/ledger/schema.js';
 import type { RunInvalidation } from './progress-types.js';
 
 export type LedgerAvailability =
@@ -20,31 +20,20 @@ export class UnreadableLedgerError extends Error {
 }
 
 export function readLedgerAvailability(dbPath: string): LedgerAvailability {
-  return readOwnedLedger(dbPath, () => undefined).availability;
+  return readDashboardLedger(dbPath, () => undefined).availability;
 }
 
 export function readRunInvalidation(dbPath: string): RunInvalidation {
-  const { availability, data } = readOwnedLedger(dbPath, (_ledger, marker) => marker);
+  const { availability, data } = readDashboardLedger(dbPath, ({ marker: { runId, revision } }) => ({ runId, revision }));
   if (availability.state !== 'ready') return { state: availability.state };
   if (!data) return { state: 'unreadable' };
   return { state: 'ready', ...data };
 }
 
-export function readRunLedger<T>(
+export function readDashboardLedger<T>(
   dbPath: string,
-  read?: (ledger: RunLedger, meta: RunMetaRow) => T,
+  read: (reader: DashboardReader) => T,
 ): { readonly availability: LedgerAvailability; readonly data?: T } {
-  return readOwnedLedger(dbPath, ledger => {
-    const meta = ledger.getRunMeta();
-    return meta && read?.(ledger, meta);
-  });
-}
-
-export function readOwnedLedger<T>(
-  dbPath: string,
-  read: (ledger: RunLedger, marker: NonNullable<ReturnType<RunLedger['getRevision']>>) => T,
-): { readonly availability: LedgerAvailability; readonly data?: T } {
-  let ledger: RunLedger | undefined;
   try {
     let info;
     try {
@@ -58,17 +47,11 @@ export function readOwnedLedger<T>(
     if (!info.isFile()) throw new Error('Not a regular file');
     if (info.size === 0) return { availability: { state: 'uninitialized', path: dbPath } };
 
-    ledger = new RunLedger(dbPath, { readOnly: true });
-    const opened = ledger;
-    return opened.readSnapshot(() => {
-      const marker = opened.getRevision();
-      if (!marker) return { availability: { state: 'uninitialized', path: dbPath } };
-      return {
-        availability: { state: 'ready', path: dbPath },
-        data: read(opened, marker),
-      };
-    });
+    const result = readCommittedLedger(dbPath, read);
+    return result ? { availability: { state: 'ready', path: dbPath }, data: result.data }
+      : { availability: { state: 'uninitialized', path: dbPath } };
   } catch (error) {
+    if (error instanceof InvalidReadCursorError || error instanceof StaleReadCursorError) throw error;
     if (error instanceof UninitializedLedgerSchemaError) {
       return { availability: { state: 'uninitialized', path: dbPath } };
     }
@@ -76,8 +59,6 @@ export function readOwnedLedger<T>(
       return { availability: { state: 'unsupported', path: dbPath, error } };
     }
     return { availability: { state: 'unreadable', path: dbPath, error: new UnreadableLedgerError(dbPath, error) } };
-  } finally {
-    ledger?.close();
   }
 }
 

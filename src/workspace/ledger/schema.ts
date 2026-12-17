@@ -7,8 +7,9 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { READ_INDEX_SQL } from './read-indexes.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 5;
+export const RUN_LEDGER_SCHEMA_VERSION = 6;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -162,6 +163,7 @@ CREATE TABLE IF NOT EXISTS gate_results (
   verification_id TEXT REFERENCES verification_runs(id),
   source_gate_id TEXT REFERENCES gate_results(id),
   decision_kind TEXT CHECK(decision_kind IN ('deferral', 'assurance')),
+  round_span_id TEXT REFERENCES activity_spans(span_id),
   scope_kind TEXT NOT NULL CHECK(scope_kind IN ('stage','task','unit','spine','integrate','adopt')),
   scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
   unit_id TEXT,
@@ -184,12 +186,14 @@ CREATE INDEX IF NOT EXISTS idx_gate_results_scope ON gate_results(scope_kind, sc
 CREATE INDEX IF NOT EXISTS idx_gate_results_verification ON gate_results(verification_id);
 CREATE INDEX IF NOT EXISTS idx_gate_results_span ON gate_results(span_id);
 CREATE INDEX IF NOT EXISTS idx_gate_results_stage ON gate_results(stage, generation, scope_id, gate_name);
+CREATE INDEX IF NOT EXISTS idx_gate_results_round ON gate_results(round_span_id);
 
 CREATE TABLE IF NOT EXISTS verification_runs (
   id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
   session_id TEXT REFERENCES run_sessions(session_id),
   span_id TEXT REFERENCES activity_spans(span_id),
+  round_span_id TEXT REFERENCES activity_spans(span_id),
   stage INTEGER CHECK(stage BETWEEN 0 AND 5),
   scope_kind TEXT NOT NULL CHECK(scope_kind IN ('stage','task','unit','spine','integrate','adopt')),
   scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
@@ -203,6 +207,7 @@ CREATE TABLE IF NOT EXISTS verification_runs (
   interrupted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_verification_runs_span ON verification_runs(span_id);
+CREATE INDEX IF NOT EXISTS idx_verification_runs_round ON verification_runs(round_span_id);
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,
@@ -282,6 +287,7 @@ CREATE TABLE IF NOT EXISTS activity_spans (
   plan_id TEXT REFERENCES plan_bindings(plan_id),
   parent_span_id TEXT,
   previous_span_id TEXT REFERENCES activity_spans(span_id),
+  round_span_id TEXT REFERENCES activity_spans(span_id),
   stage INTEGER NOT NULL,
   kind TEXT NOT NULL,
   label TEXT,
@@ -301,6 +307,8 @@ CREATE INDEX IF NOT EXISTS idx_activity_spans_parent ON activity_spans(parent_sp
 CREATE INDEX IF NOT EXISTS idx_activity_spans_previous ON activity_spans(previous_span_id);
 CREATE INDEX IF NOT EXISTS idx_activity_spans_unit ON activity_spans(unit_id, generation);
 CREATE INDEX IF NOT EXISTS idx_activity_spans_task ON activity_spans(task_id, generation);
+CREATE INDEX IF NOT EXISTS idx_activity_spans_round ON activity_spans(round_span_id);
+${READ_INDEX_SQL}
 `;
 
 export class UnsupportedLedgerSchemaError extends Error {}

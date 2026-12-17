@@ -1,10 +1,10 @@
 import { join } from 'node:path';
-import type { RunLedger } from '../../workspace/run-ledger.js';
-import type {
-  ActivitySpanRow, LedgerPage, ListAttemptsFilter, ListGateResultsFilter, ListInvocationsFilter, ListSpansFilter, RunMetaRow,
-} from '../../workspace/ledger/types.js';
+import { inspectorCursorScope, type InspectionScope, type readInspector } from '../../workspace/ledger/read-queries.js';
+import { readCursor } from '../../workspace/ledger/read-cursor.js';
+import type { ReadPage } from '../../workspace/ledger/read-types.js';
+import type { ActivitySpanRow } from '../../workspace/ledger/types.js';
 import { evaluateRunAssurance } from '../../verification/assurance.js';
-import { readOwnedLedger, throwIfLedgerFailed } from '../ledger-availability.js';
+import { readDashboardLedger, throwIfLedgerFailed } from '../ledger-availability.js';
 import { STAGE_META } from '../projector/ledger-health.js';
 import { taskStatus } from '../projector/stage-projection.js';
 import { computeUnitBreakdown, loadDiagnosticEvidence } from './artifacts.js';
@@ -13,11 +13,7 @@ import { readInvocationTranscript } from './transcript.js';
 import type { EntityInspectionOptions, EntityInspectionPayload, InspectionEntityKind, MigrationLogFilter } from './types.js';
 
 type Facts = Omit<EntityInspectionPayload, 'logs' | 'outputFormatted' | 'outputRaw' | 'outputTruncated' | 'evidenceState'>;
-type Scope = {
-  readonly invocations?: ListInvocationsFilter;
-  readonly attempts?: ListAttemptsFilter;
-  readonly gates?: ListGateResultsFilter;
-  readonly spans?: ListSpansFilter;
+type Scope = InspectionScope & {
   readonly logs?: MigrationLogFilter;
 };
 
@@ -42,6 +38,8 @@ function entityScope(kind: InspectionEntityKind, id: string): Scope {
     }
     case 'invocation':
       return { logs: { invocationId: id } };
+    case 'round':
+    case 'gate':
     case 'safe-point':
       return {};
   }
@@ -51,14 +49,12 @@ function spanStatus(span?: ActivitySpanRow): string | undefined {
   return span?.status === 'running' ? 'unknown' : span?.status;
 }
 
-function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEntityKind, id: string, scope: Scope): Partial<Facts> {
-  const plan = kind === 'unit' || kind === 'task' ? ledger.getActivePlan() : undefined;
+function describeEntity(data: NonNullable<ReturnType<typeof readInspector>>, kind: InspectionEntityKind, id: string, scope: Scope): Partial<Facts> {
+  const { plan, latest } = data;
   switch (kind) {
     case 'task': {
-      const task = ledger.getTask(id);
+      const { task } = data;
       const binding = plan?.tasks.find(task => task.id === id);
-      const latest = ledger.listSpans({ ...scope.spans, generation: meta.generation, page: { limit: 1, offset: 0 },
-        kind: task ? 'task' : scope.spans?.kind })[0];
       return {
         title: binding?.name ?? latest?.label ?? `Task ${id}`,
         status: task ? taskStatus(task, latest) : spanStatus(latest),
@@ -67,9 +63,9 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
       };
     }
     case 'unit': {
-      const unit = ledger.getUnit(id);
-      const binding = (plan?.units ?? ledger.getProposedUnits())?.find(unit => unit.id === id);
-      const tasks = ledger.listTasks({ unitId: id }).map(task => ({
+      const { unit } = data;
+      const binding = (plan?.units ?? data.proposedUnits)?.find(unit => unit.id === id);
+      const tasks = data.tasks.map(task => ({
         taskId: task.taskId, name: plan?.tasks.find(binding => binding.id === task.taskId)?.name ?? task.taskId,
         status: taskStatus(task), wipCompleted: task.wipCompleted,
       }));
@@ -77,24 +73,19 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
         title: binding?.name ?? `Unit ${id}`, status: unit?.status,
         plan: binding && { sourceFiles: binding.sourceFiles, ownedPaths: [binding.targetPath], symbolNames: [], acceptanceCriteria: [] },
         summary: { unitVersion: unit?.unitVersion, targetPath: unit?.targetPath },
-        obligations: ledger.listObligations({ unitId: id }), tasks,
+        obligations: data.obligations, tasks,
       };
     }
     case 'stage': {
       const stage = scope.spans?.stage ?? 0;
-      const latest = ledger.listSpans({ stage, kind: 'stage', generation: meta.generation, page: { offset: 0, limit: 1 } })[0];
       if (stage !== 5) return { title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest) };
-      const final = ledger.getActiveLineSafePoint('final');
-      const verified = ledger.getActiveLineSafePoint('verified');
-      const finalTreeOid = (final ?? verified)?.treeOid ?? '';
-      const sessionId = ledger.getOwnerSessionId();
       const assurance = evaluateRunAssurance({
-        finalTreeOid,
-        verificationProfileId: sessionId ? ledger.getSession(sessionId)?.configuration?.verificationProfileId : undefined,
-        gateResults: finalTreeOid ? ledger.listEffectiveGateResults(meta.generation, finalTreeOid).map(gate => ({ ...gate, tier: 3 })) : [],
-        obligations: ledger.listObligations(),
-        unitCertificates: ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []),
-        historicalUnitEvidence: ledger.getHistoricalUnitEvidence(),
+        finalTreeOid: data.finalTreeOid,
+        verificationProfileId: data.verificationProfileId,
+        gateResults: data.effectiveGates.map(gate => ({ ...gate, tier: 3 })),
+        obligations: data.obligations,
+        unitCertificates: data.certificates,
+        historicalUnitEvidence: data.historicalUnitEvidence,
       });
       return {
         title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest),
@@ -102,78 +93,89 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
       };
     }
     case 'session': {
-      const session = ledger.getSession(id);
+      const { session } = data;
       return {
         title: `Session ${id}`, session, status: session?.exitStatus === 'running' ? 'liveness unknown' : session?.exitStatus,
         summary: { durationMs: session?.endedAt ? Math.max(0, Date.parse(session.endedAt) - Date.parse(session.startedAt)) : undefined },
       };
     }
     case 'safe-point': {
-      const point = ledger.getHistoricalSafePoint(id);
+      const { point } = data;
       return { title: point?.name ?? `Safe point ${id}`, safePoint: point };
     }
+    case 'round': {
+      const { round } = data;
+      const label = round?.meta?.['round'];
+      return {
+        title: round ? `Stage ${round.stage} · Round ${typeof label === 'number' ? label : id}` : `Round ${id}`,
+        status: spanStatus(round),
+        summary: round && { stage: round.stage, generation: round.generation, sessionId: round.sessionId },
+      };
+    }
+    case 'gate': {
+      const gate = data.gates[0];
+      return {
+        title: gate?.gateName ?? `Gate ${id}`,
+        status: gate && (gate.deferred ? 'deferred' : gate.passed ? 'passed' : 'failed'),
+        summary: gate && { stage: gate.stage, generation: gate.generation, verificationId: gate.verificationId, findingCount: gate.findingCount },
+      };
+    }
     case 'invocation': {
-      const inv = ledger.getInvocation(id);
+      const { invocation: inv } = data;
       return { title: inv ? `${inv.role} · Stage ${inv.stage}` : `Invocation ${id}`, status: inv?.status === 'pending' ? 'unknown' : inv?.status,
         subtitle: inv?.model, summary: { attemptId: inv?.attemptId, spanId: inv?.spanId, unitId: inv?.unitId, taskId: inv?.taskId } };
     }
   }
 }
 
-function selectRows(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEntityKind, id: string, scope: Scope, options: EntityInspectionOptions, page?: LedgerPage) {
-  const generation = options.includePriorGenerations === false ? meta.generation : undefined;
-  const invocation = kind === 'invocation' && (!page || page.offset === 0)
-    ? ledger.listInvocations({ id, generation })[0] : undefined;
-  const point = kind === 'safe-point' ? ledger.getHistoricalSafePoint(id) : undefined;
-  const spans = invocation?.spanId ? ledger.listSpans({ spanId: invocation.spanId })
-    : scope.spans ? ledger.listSpans({ ...scope.spans, generation, page }) : [];
-  const invocations = invocation ? [invocation] : scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, page }) : [];
-  const attempts = scope.attempts ? ledger.listAttempts({ ...scope.attempts, generation, page }) : [];
-  const gates = point ? (generation === undefined || generation === point.generation
-    ? ledger.listGateResults({ treeOid: point.treeOid, generation: point.generation, page }) : [])
-    : scope.gates ? ledger.listGateResults({ ...scope.gates, generation, page }) : [];
-  return { invocations, attempts, gates, spans };
-}
-
 export async function loadEntityInspection(
   stateDir: string, kind: InspectionEntityKind, id: string, options: EntityInspectionOptions = {},
 ): Promise<EntityInspectionPayload> {
+  return loadInspection(stateDir, kind, id, options, { limit: options.limit ?? 50, cursor: options.cursor });
+}
+
+export async function loadExportInspection(
+  stateDir: string, kind: InspectionEntityKind, id: string, page: ReadPage,
+): Promise<EntityInspectionPayload> {
+  return loadInspection(stateDir, kind, id, { includeEvidence: false }, page, true);
+}
+
+async function loadInspection(
+  stateDir: string, kind: InspectionEntityKind, id: string, options: EntityInspectionOptions, page: ReadPage, complete = false,
+): Promise<EntityInspectionPayload> {
   const scope = entityScope(kind, id);
-  const limit = Math.max(1, Math.min(200, options.limit ?? 50));
-  const offset = Math.max(0, options.offset ?? 0);
-  const page = { limit: limit + 1, offset };
-  const { availability, data } = readOwnedLedger(join(stateDir, 'run.db'), (ledger, marker) => {
-    const meta = ledger.getRunMeta();
-    if (!meta) return { marker };
-    const raw = selectRows(ledger, meta, kind, id, scope, options, page);
-    const trim = <T>(list: readonly T[]) => list.slice(0, limit);
-    const invocations = trim(raw.invocations).map(mapLedgerInvocation);
-    const attempts = trim(raw.attempts).map(mapLedgerAttempt);
-    const spans = trim(raw.spans);
-    const gates = trim(raw.gates).map(mapLedgerGate);
-    const selected = options.invocationId ?? (kind === 'invocation' ? id : invocations[0]?.id);
-    const generation = options.includePriorGenerations === false ? meta.generation : undefined;
-    const locator = selected === undefined ? undefined
-      : raw.invocations.find(row => row.id === selected)?.transcriptPath
-        ?? (scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, id: selected })[0]?.transcriptPath : undefined);
+  const { availability, data } = readDashboardLedger(join(stateDir, 'run.db'), reader => {
+    const raw = reader.inspector(kind, id, scope, options.includePriorGenerations !== false, options.invocationId, page, complete);
+    if (!raw) return {
+      facts: {
+        kind, id, title: `${kind} ${id}`, runId: reader.marker.runId, revision: reader.marker.revision,
+        invocations: [], attempts: [], gates: [], spans: [], trace: [],
+      } satisfies Facts,
+      locator: undefined,
+    };
+    const invocations = raw.invocations.map(mapLedgerInvocation);
+    const attempts = raw.attempts.map(mapLedgerAttempt);
+    const { spans, selected } = raw;
+    const gates = raw.gates.map(mapLedgerGate);
     const facts: Facts = {
-      kind, id, title: `${kind} ${id}`, ...marker, currentGeneration: meta.generation,
-      ...describeEntity(ledger, meta, kind, id, scope),
+      kind, id, title: `${kind} ${id}`, runId: reader.marker.runId, revision: reader.marker.revision, currentGeneration: raw.meta.generation,
+      ...describeEntity(raw, kind, id, scope),
       invocations, attempts, gates, spans, selectedInvocationId: selected,
-      breakdown: kind === 'unit' ? computeUnitBreakdown(ledger.getUnitBreakdown(id, generation)) : undefined,
-      nextOffset: Object.values(raw).some(list => list.length > limit) ? offset + limit : undefined,
+      breakdown: kind === 'unit' ? computeUnitBreakdown(raw.unitBreakdown) : undefined,
+      nextCursor: raw.nextCursor,
       trace: buildChronologicalTrace({ invocations, attempts, gates, spans }),
     };
-    return { facts, locator, marker };
+    return { facts, locator: raw.locator };
   });
   throwIfLedgerFailed(availability);
+  if (!data) readCursor(page, undefined, inspectorCursorScope(kind, id, options.includePriorGenerations !== false));
   const include = options.includeEvidence !== false;
   const [tail, diagnostics] = await Promise.all([
     include ? readInvocationTranscript(stateDir, data?.locator) : { state: 'not-included' } as const,
     include && scope.logs ? loadDiagnosticEvidence(stateDir, 80, scope.logs) : { logs: [] },
   ]);
   return {
-    ...(data?.facts ?? { ...data?.marker, kind, id, title: `${kind} ${id}`, invocations: [], attempts: [], gates: [], spans: [], trace: [] }),
+    ...(data?.facts ?? { kind, id, title: `${kind} ${id}`, invocations: [], attempts: [], gates: [], spans: [], trace: [] }),
     ...diagnostics, evidenceState: tail.state, outputRaw: tail.state === 'available' ? tail.raw : '',
     outputFormatted: tail.state === 'available' ? tail.formatted : '', outputTruncated: tail.state === 'available' && tail.truncated,
   };

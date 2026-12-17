@@ -4,6 +4,7 @@
  * @module visualizer/timeline-view
  */
 
+import { mergeTimelinePage } from '../../src/observability/projector/merge-pages.js';
 import {
   PALETTE,
   byId,
@@ -16,6 +17,7 @@ import {
   renderLedgerDetailError,
 } from './dom.js';
 import type { TimelineBreakdownEntry, TimelinePayload, VisualizerState } from './types.js';
+import { handleStalePage, isCurrentView, isExpectedPage, pageUrl } from './revision.js';
 
 export function buildOfflineTimeline(state: VisualizerState): TimelinePayload {
   return state.config.offlineViews?.timeline ?? {
@@ -134,7 +136,8 @@ export function renderTimelineView(state: VisualizerState, data: TimelinePayload
                 `<div class="gantt-row" data-inspect-kind="unit" data-inspect-id="${esc(u.unitId)}">`
                 + `<span class="gantt-label" title="${esc(u.name)}">${esc(u.name)}</span>`
                 + `<div class="gantt-track"><div class="gantt-bar" style="left:0;width:${w}%;background:${col}"></div></div>`
-                + `<span class="gantt-meta">${esc(fmtCompact(u.activeWallMs))} · ${esc(fmtCost(u.costUsd))}</span></div>`
+                + `<span class="gantt-meta">${esc(fmtCompact(u.activeWallMs))} · ${esc(fmtCost(u.costUsd))}`
+                + ((u.spanCount ?? 0) > u.spans.length ? ` · ${u.spanCount} spans (inspect unit)` : '') + '</span></div>'
               );
             })
             .join('')
@@ -156,8 +159,8 @@ export function renderTimelineView(state: VisualizerState, data: TimelinePayload
       ? `<select class="ctrl-select" id="tl-sort-select"><option value="start"${state.timelineSort === 'start' ? ' selected' : ''}>Sort: Unit Order</option><option value="duration"${state.timelineSort === 'duration' ? ' selected' : ''}>Sort: Longest Duration</option><option value="cost"${state.timelineSort === 'cost' ? ' selected' : ''}>Sort: Highest Cost</option></select>`
       : '')
     + `</div></div><div class="gantt-list">${ganttRowsHtml}</div></div>`
-    + (data.nextOffset !== undefined
-      ? `<button type="button" class="ctrl-btn" data-timeline-offset="${data.nextOffset}">More timeline entries</button>` : '');
+    + (data.nextCursor !== undefined
+      ? `<button type="button" class="ctrl-btn" data-timeline-cursor="${esc(data.nextCursor)}">More timeline activity</button>` : '');
 }
 
 const timelineRequests = new WeakMap<VisualizerState, number>();
@@ -165,24 +168,27 @@ const timelineRequests = new WeakMap<VisualizerState, number>();
 export async function loadAndRenderTimeline(
   state: VisualizerState,
   fetchImpl: typeof fetch = fetch,
-  offset = 0,
+  cursor?: string,
 ): Promise<void> {
   if (isOnline(state.config)) {
+    if (!isExpectedPage(state, state.timelineData, cursor)) return;
     const request = (timelineRequests.get(state) ?? 0) + 1;
     timelineRequests.set(state, request);
     try {
-      const res = await fetchImpl(`/api/timeline?offset=${offset}`);
-      if (request !== timelineRequests.get(state)) return;
+      const res = await fetchImpl(pageUrl('/api/timeline', cursor));
+      if (request !== timelineRequests.get(state) || !isExpectedPage(state, state.timelineData, cursor)) return;
+      if (handleStalePage(state, res)) return;
       if (res.ok) {
         const next = await res.json() as TimelinePayload;
-        if (request !== timelineRequests.get(state) || !isCurrentView(state, next)) return;
+        if (request !== timelineRequests.get(state) || !isCurrentView(state, next)
+          || !isExpectedPage(state, state.timelineData, cursor)) return;
         state.timelineLedgerError = '';
-        const previous = state.timelineData;
-        state.timelineData = offset > 0 && previous && previous.runId === next.runId && previous.revision === next.revision
-          ? { ...next, units: [...previous.units, ...next.units], sessions: [...previous.sessions, ...next.sessions],
-            pauseGaps: [...previous.pauseGaps, ...next.pauseGaps] } : next;
+        state.timelineData = cursor !== undefined && state.timelineData
+          ? mergeTimelinePage(state.timelineData, next) : next;
       } else {
-        state.timelineLedgerError = await ledgerRequestError(res) ?? `Timeline request failed (${res.status})`;
+        const error = await ledgerRequestError(res);
+        if (request !== timelineRequests.get(state)) return;
+        state.timelineLedgerError = error ?? `Timeline request failed (${res.status})`;
       }
     } catch (error) {
       if (request !== timelineRequests.get(state)) return;
@@ -191,4 +197,3 @@ export async function loadAndRenderTimeline(
   }
   renderTimelineView(state, state.timelineData ?? buildOfflineTimeline(state));
 }
-import { isCurrentView } from './revision.js';

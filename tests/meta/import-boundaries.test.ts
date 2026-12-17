@@ -78,6 +78,23 @@ const isFacade = (target: string): boolean => facades.has(target) || target === 
 const isStage = (target: string): boolean => target === 'pipeline/stages' || target.startsWith('pipeline/stages/');
 
 describe('capability import boundaries', () => {
+  it('keeps SQLite connections and the statement capability inside the run ledger', async () => {
+    const violations: string[] = [];
+    for (const path of await sourceFiles(src)) {
+      const source = relative(src, path);
+      if (source === 'workspace/run-ledger.ts' || source.startsWith('workspace/ledger/')) continue;
+      for (const ref of references(path, await readFile(path, 'utf8'))) {
+        const opensLedger = ref.target === 'workspace/ledger/schema.ts'
+          && (ref.names.length === 0 || !ref.names.every(name =>
+            name === 'UnsupportedLedgerSchemaError' || name === 'UninitializedLedgerSchemaError' || name === 'RUN_LEDGER_SCHEMA_VERSION'));
+        if (ref.target === 'node:sqlite' || ref.target === 'workspace/ledger/sql.ts' || opensLedger) {
+          violations.push(`${source}: ${ref.target}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('recognizes type imports, re-exports, dynamic imports, and import assignments without treating comments as imports', () => {
     const refs = references(join(src, 'workspace', 'probe.ts'), [
       '// import "../pipeline/stages/ignored.js";',

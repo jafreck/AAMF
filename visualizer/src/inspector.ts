@@ -5,6 +5,7 @@
  * @module visualizer/inspector
  */
 
+import { mergeInspectionPage } from '../../src/observability/projector/merge-pages.js';
 import {
   byId,
   esc,
@@ -25,6 +26,7 @@ import {
   renderInspectorTrace,
 } from './inspector-tabs.js';
 import { getActiveGraphLayout, resolveClientRunStatus, restoreDetailsState } from './state.js';
+import { handleStalePage, isCurrentView, isExpectedPage } from './revision.js';
 import type {
   ActiveAgentView,
   BreadcrumbItem,
@@ -96,6 +98,10 @@ export function buildBreadcrumbs(
     }
   } else if (kind === 'session') {
     crumbs.push({ kind: 'session', id, label: `Session ${trunc(id, 14)}` });
+  } else if (kind === 'round') {
+    const stage = detail?.summary?.stage;
+    if (typeof stage === 'number') crumbs.push({ kind: 'stage', id: String(stage), label: `Stage ${stage}` });
+    crumbs.push({ kind: 'round', id, label: detail?.title ?? `Round ${trunc(id, 14)}` });
   } else {
     crumbs.push({ kind: 'safe-point', id, label: `Safe Point: ${id}` });
   }
@@ -170,12 +176,13 @@ export function renderInspector(state: VisualizerState): void {
     return;
   }
 
+  const more = d.nextCursor === undefined ? ''
+    : `<button type="button" class="ctrl-btn" data-inspection-cursor="${esc(d.nextCursor)}">More ${d.kind === 'gate' ? 'findings' : 'activity'}</button>`;
   if (state.inspectorTab === 'overview') {
     body.innerHTML = renderInspectorOverview(state, d);
     restoreDetailsState(state, body);
   } else if (state.inspectorTab === 'trace') {
-    body.innerHTML = renderInspectorTrace(state, d) + (d.nextOffset === undefined ? ''
-      : `<button type="button" class="ctrl-btn" data-inspection-offset="${d.nextOffset}">More activity</button>`);
+    body.innerHTML = renderInspectorTrace(state, d);
     restoreDetailsState(state, body);
   } else if (state.inspectorTab === 'output') {
     body.innerHTML = renderInspectorOutput(state, d);
@@ -186,6 +193,7 @@ export function renderInspector(state: VisualizerState): void {
   } else if (state.inspectorTab === 'logs') {
     body.innerHTML = renderInspectorLogs(state, d);
   }
+  if (more) body.insertAdjacentHTML('beforeend', more);
 }
 
 export async function inspectEntity(
@@ -203,6 +211,7 @@ export async function inspectEntity(
   ) {
     return;
   }
+  if (!isExpectedPage(state, state.inspectedDetail, opts.cursor)) return;
   const reqId = ++state.inspectReqSeq;
   if (!silent) {
     if (opts.tab) state.inspectorTab = opts.tab;
@@ -247,7 +256,7 @@ export async function inspectEntity(
   }
 
   const qs = new URLSearchParams();
-  if (opts.offset !== undefined) qs.set('offset', String(opts.offset));
+  if (opts.cursor !== undefined) qs.set('cursor', opts.cursor);
   qs.set('includePriorGenerations', state.includePriorGenerations ? 'true' : 'false');
   if (state.selectedInvocationId && kind !== 'invocation') {
     qs.set('invocation', state.selectedInvocationId);
@@ -256,20 +265,21 @@ export async function inspectEntity(
     const res = await fetchImpl(
       `/api/inspect/${encodeURIComponent(kind)}/${encodeURIComponent(id)}?${qs.toString()}`,
     );
-    if (reqId !== state.inspectReqSeq) return;
+    if (reqId !== state.inspectReqSeq || !isExpectedPage(state, state.inspectedDetail, opts.cursor)) return;
     if (
       silent
       && (!state.selectedEntity || state.selectedEntity.kind !== kind || state.selectedEntity.id !== id)
     ) {
       return;
     }
+    if (handleStalePage(state, res)) return;
     if (res.ok) {
       const nextJson = await res.text();
-      if (reqId !== state.inspectReqSeq) return;
+      if (reqId !== state.inspectReqSeq || !isExpectedPage(state, state.inspectedDetail, opts.cursor)) return;
       const recoveringLedger = Boolean(state.inspectorLedgerError);
       if (silent && !recoveringLedger && nextJson === state.lastInspectedDetailJson) return;
       const nextDetail = JSON.parse(nextJson) as EntityInspectionPayload;
-      if (!isCurrentView(state, nextDetail)) {
+      if (nextDetail.kind !== kind || nextDetail.id !== id || !isCurrentView(state, nextDetail)) {
         state.inspectorLedgerError = 'Detail is not at the displayed revision; refreshing.';
         renderFn(state);
         return;
@@ -279,15 +289,8 @@ export async function inspectEntity(
         state.selectedInvocationId ?? state.inspectedDetail?.selectedInvocationId ?? null;
       const prevInvocations = state.inspectedDetail?.invocations;
       state.lastInspectedDetailJson = nextJson;
-      const previous = opts.offset && state.inspectedDetail?.revision === nextDetail.revision ? state.inspectedDetail : null;
-      state.inspectedDetail = previous ? {
-        ...nextDetail,
-        invocations: [...previous.invocations, ...nextDetail.invocations],
-        attempts: [...previous.attempts, ...nextDetail.attempts],
-        gates: [...previous.gates, ...nextDetail.gates],
-        spans: [...previous.spans, ...nextDetail.spans],
-        trace: [...previous.trace, ...nextDetail.trace],
-      } : nextDetail;
+      const previous = opts.cursor === undefined ? null : state.inspectedDetail;
+      state.inspectedDetail = previous ? mergeInspectionPage(previous, nextDetail) : nextDetail;
       if (state.inspectedDetail.selectedInvocationId) {
         state.selectedInvocationId = state.inspectedDetail.selectedInvocationId;
       }
@@ -301,6 +304,7 @@ export async function inspectEntity(
       if (
         silent
         && !recoveringLedger
+        && opts.cursor === undefined
         && state.inspectorTab === 'output'
         && typeof document !== 'undefined'
       ) {
@@ -329,4 +333,3 @@ export async function inspectEntity(
     // Keep current detail on transient error
   }
 }
-import { isCurrentView } from './revision.js';

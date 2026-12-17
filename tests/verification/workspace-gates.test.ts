@@ -7,6 +7,7 @@ import { parseMigrationSpec } from '../../src/spec/loader.js';
 import type { CompilationUnitSpec, SandboxExecRequest } from '../../src/spec/contracts.js';
 import { GateRunner, withVerificationTree } from '../../src/verification/gate-runner.js';
 import { runConvergenceGates, runWarmDeterministicGates, VerificationService } from '../../src/verification/workspace/gates.js';
+import { runRecordedGateExecution } from '../../src/verification/workspace/ledger.js';
 import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
 
 const unit: CompilationUnitSpec = { id: 'unit-id', name: 'Unit', targetPath: 'crates/unit', sourceFiles: [], dependsOn: [] };
@@ -198,6 +199,17 @@ describe('verification command service', () => {
     const rejected = await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { failFast: false, assertTreeUnchanged });
     expect(rejected.passed).toBe(false);
     expect(rejected.results[0]?.gateName).toBe('external-deps-guard');
+    const ledger = { beginVerification: vi.fn(() => 'execution'), endVerification: vi.fn(), getGateResult: vi.fn(), recordGateDisposition: vi.fn() };
+    const recorded = await runRecordedGateExecution({ ledger }, 0, { stage: 4, kind: 'stage', id: 'oracle', treeOid: 'candidate' },
+      () => runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], {
+        failFast: false, assertTreeUnchanged, includeExecutionResults: true,
+      }));
+    expect(recorded.results.map((result) => result.gateName)).toEqual(['external-deps-guard']);
+    expect(recorded.results[0]?.gateReceiptId).toBe('execution:1');
+    expect(ledger.endVerification).toHaveBeenCalledWith(0, 'execution', false, [
+      expect.objectContaining({ id: 'execution:0', gateName: 'prohibited-deps', passed: true }),
+      expect.objectContaining({ id: 'execution:1', gateName: 'external-deps-guard', passed: false }),
+    ]);
     expect(build).not.toHaveBeenCalled();
     expect(gitRepo.readBlob).toHaveBeenCalledWith('manifest');
     expect((await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { changedManifestPaths: [], failFast: false, assertTreeUnchanged })).passed).toBe(true);

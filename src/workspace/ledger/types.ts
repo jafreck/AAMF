@@ -104,6 +104,7 @@ export interface ActivitySpanRow {
   readonly planId?: string;
   readonly parentSpanId?: string;
   readonly previousSpanId?: string;
+  readonly roundSpanId?: string;
   readonly stage: number;
   readonly kind: string;
   readonly label?: string;
@@ -261,6 +262,8 @@ export interface GateResultRow {
   readonly stage?: number;
   readonly spanId?: string;
   readonly verificationId?: string;
+  readonly verificationTreeOid?: string;
+  readonly roundSpanId?: string;
   readonly sourceGateId?: string;
   readonly decisionKind?: 'deferral' | 'assurance';
   readonly generation: number;
@@ -283,6 +286,9 @@ export interface GateResultSummaryRow {
   readonly stage?: number;
   readonly spanId?: string;
   readonly verificationId?: string;
+  readonly roundSpanId?: string;
+  readonly sourceGateId?: string;
+  readonly decisionKind?: 'deferral' | 'assurance';
   readonly generation: number;
   readonly scopeKind: string;
   readonly scopeId: string;
@@ -303,6 +309,7 @@ export interface VerificationExecution {
   readonly generation: number;
   readonly sessionId?: string;
   readonly spanId?: string;
+  readonly roundSpanId?: string;
   readonly stage?: number;
   readonly scopeKind: string;
   readonly scopeId: string;
@@ -452,13 +459,10 @@ export interface PendingIntentInput {
   readonly createdAt?: string;
 }
 
-export interface CommitIntentInput {
+export interface CommitPublicationInput {
   readonly opId: string;
   readonly commitOid: string;
-  readonly activeCommit?: string;
   readonly receipt?: PromotionReceipt;
-  readonly committedAt?: string;
-  readonly project?: () => void;
 }
 
 export interface UpsertUnitInput {

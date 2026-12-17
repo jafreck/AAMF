@@ -1,7 +1,7 @@
 import { runWithSpan } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { normalizeSourcePath } from '../../../analysis/index.js';
-import { asTreeOid, type EvidenceClass, type GateFinding, type GateResult, type UnitCertificate } from '../../../spec/index.js';
+import { asTreeOid, type EvidenceClass, type GateFinding, type GateResult, type ReceiptUnitMetadata, type UnitCertificate } from '../../../spec/index.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import {
   CandidateWorkspace,
@@ -32,7 +32,7 @@ export async function publishCertifiedUnit(
   gateOutcome: PublishableUnitGateOutcome,
 ): Promise<UnitCertificate> {
   const {
-    ctx, plan, unit, generation, runPlanHash, unitTasks, branch, state,
+    ctx, plan, unit, generation, runPlanHash, branch, state,
     workspacePackageNames, safeCuts, cutCounter, getUnitLease,
   } = handle;
   const unitVersion = await ctx.gitRepo.nextUnitVersion(unit.id, ctx.ledger.getUnit(unit.id)?.unitVersion);
@@ -43,8 +43,8 @@ export async function publishCertifiedUnit(
     if (depRow?.certTree) prereqContracts[depId] = depRow.certTree;
   }
 
-  let publishedCert: UnitCertificate | undefined;
   const pureTreeOid = asTreeOid(state.currentUnitTreeOid);
+  const unitSourceSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
   const certifiableGates = gateOutcome.checks.filter(
     (g) => !isSemanticAuditGate(g) || g.treeOid === pureTreeOid,
   );
@@ -81,7 +81,7 @@ export async function publishCertifiedUnit(
         cacheKey: ctx.cacheKey,
         subject: `aamf: unit ${unit.id}@v${unitVersion} (${gateOutcome.certStatus})`,
         getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit, branch.forkCommit),
-        buildUnitMeta: ({ dependencyVersions }) => ({
+        buildUnitMeta: ({ dependencyVersions, resultTreeOid }) => ({
           status: gateOutcome.certStatus,
           unitVersion,
           dependencyVersions: { ...dependencyVersions },
@@ -89,6 +89,11 @@ export async function publishCertifiedUnit(
           evidenceClass: gateOutcome.evidenceClass,
           ...(gateOutcome.openAuditDebt.length > 0 ? { openAuditDebt: [...gateOutcome.openAuditDebt] } : {}),
           prerequisiteContracts: prereqContracts,
+          targetPath: unit.targetPath,
+          packageName: unit.packageName,
+          taskAuthoredTreeOid: pureTreeOid,
+          certificatePlanHash: plan.planHash,
+          obligationEffects: publicationObligations(resultTreeOid),
         }),
         recordSafeCut: {
           nextCutName: () => {
@@ -156,73 +161,6 @@ export async function publishCertifiedUnit(
             ...(recheck.passed ? { resolvedTreeOid } : { summary: buildDiagnosticPack(recheck.failedResults).summary }),
           };
         },
-        onProject: ({ commitOid, treeOid, receipt, dependencyVersions }) => {
-          for (const t of unitTasks) {
-            const existing = ctx.ledger.getTask(t.id);
-            ctx.ledger.upsertTask(generation, {
-              taskId: t.id,
-              unitId: unit.id,
-              ownedPaths: existing?.ownedPaths ?? t.ownedPaths,
-              dependsOn: existing?.dependsOn ?? t.dependsOn,
-              status: 'integrated',
-              integratedCommit: commitOid,
-              authoredTree: state.currentUnitTreeOid,
-              lastAttemptId: existing?.lastAttemptId,
-              wipCompleted: false,
-            });
-          }
-
-          const cert: UnitCertificate = {
-            unitId: unit.id,
-            generation,
-            planHash: plan.planHash,
-            treeOid,
-            commitOid,
-            status: gateOutcome.certStatus,
-            unitVersion: receipt.unitMeta?.unitVersion ?? unitVersion,
-            dependencyVersions: { ...dependencyVersions },
-            profileFingerprint,
-            evidenceClass: gateOutcome.evidenceClass,
-            ...(gateOutcome.openAuditDebt.length > 0 ? { openAuditDebt: [...gateOutcome.openAuditDebt] } : {}),
-            prerequisiteContracts: prereqContracts,
-            checks: [...receipt.gateEvidence],
-            certifiedAt: receipt.timestamp,
-          };
-          publishedCert = cert;
-          ctx.ledger.recordUnitCertificate(generation, cert);
-
-          const taskDebtPrefix = `audit-debt:${unit.id}:task:`;
-          for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt', status: 'open', unitId: unit.id })) {
-            if (ob.id.startsWith(taskDebtPrefix)) {
-              const updated = ctx.obligationLedger.discharge(ob.id, {
-                kind: 'unit-certificate',
-                treeOid,
-                unitId: unit.id,
-                unitVersion: cert.unitVersion,
-                certCommitOid: cert.commitOid,
-                evidenceClass: cert.evidenceClass,
-                status: cert.status,
-                summary: `Superseded by Unit Gate audit (${gateOutcome.certStatus}) for unit "${unit.id}"`,
-              });
-              ctx.ledger.upsertObligation(generation, updated);
-            }
-          }
-
-          for (const debt of gateOutcome.openAuditDebt) {
-            const obId = `audit-debt:${unit.id}:${debt.id}`;
-            if (!ctx.obligationLedger.get(obId)) {
-              const seeded = ctx.obligationLedger.seed([
-                {
-                  id: obId,
-                  kind: 'audit-debt',
-                  subject: `[${debt.category}] ${debt.filePath ?? unit.targetPath}: ${debt.message}`,
-                  unitId: unit.id,
-                },
-              ]);
-              for (const rec of seeded) ctx.ledger.upsertObligation(generation, rec);
-            }
-          }
-        },
       }),
   );
 
@@ -237,52 +175,23 @@ export async function publishCertifiedUnit(
     ctx.logger,
   );
 
-  const cert: UnitCertificate = publishedCert ?? ctx.ledger.getUnit(unit.id)!.cert!;
+  const cert = ctx.ledger.getUnit(unit.id)?.cert;
+  if (!cert || cert.commitOid !== publish.commitOid) {
+    throw new Error(`Unit "${unit.id}" publication has no matching committed certificate`);
+  }
+  const unitMeta = publish.receipt.unitMeta;
+  const obligationIds = new Set([
+    ...(unitMeta?.obligationEffects ?? []).map(effect => effect.id),
+    ...(unitMeta?.openAuditDebt ?? []).map(debt => `audit-debt:${unit.id}:${debt.id}`),
+  ]);
+  for (const id of obligationIds) {
+    const record = ctx.ledger.getObligation(id);
+    if (!record) throw new Error(`Unit "${unit.id}" publication has no committed obligation ${id}`);
+    ctx.obligationLedger.synchronizeCommitted(record);
+  }
   const unitLease = getUnitLease();
   if (ctx.languagePack.cacheSeed && ctx.cacheKey && unitLease?.cacheDir) {
     await ctx.worktreePool.promoteSeed(unitLease.cacheDir, ctx.cacheKey, ctx.languagePack.cacheSeed);
-  }
-
-  const unitSourceSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
-  for (const ob of ctx.obligationLedger.list()) {
-    const belongsSource =
-      ob.status === 'open'
-      && ob.kind === 'source-file'
-      && (ob.unitId === unit.id || unitSourceSet.has(normalizeSourcePath(ob.subject)));
-    if (belongsSource) {
-      const updated = ctx.obligationLedger.discharge(ob.id, {
-        kind: 'unit-certificate',
-        treeOid: publish.treeOid,
-        unitId: unit.id,
-        unitVersion: cert.unitVersion,
-        certCommitOid: cert.commitOid,
-        evidenceClass: cert.evidenceClass,
-        status: cert.status,
-        summary: `Unit "${unit.id}@v${cert.unitVersion}" reached ${cert.status} (${cert.evidenceClass})`,
-      });
-      ctx.ledger.upsertObligation(generation, updated);
-      continue;
-    }
-    if (
-      ob.kind === 'skeleton-placeholder'
-      && ob.unitId === unit.id
-      && ob.status === 'discharged'
-      && ob.evidenceTreeOid !== publish.treeOid
-    ) {
-      const originTask = ob.witness?.kind === 'task-completion' ? ob.witness.taskId : ob.ownerTaskId;
-      const updated = ctx.obligationLedger.discharge(ob.id, {
-        kind: 'unit-certificate',
-        treeOid: publish.treeOid,
-        unitId: unit.id,
-        unitVersion: cert.unitVersion,
-        certCommitOid: cert.commitOid,
-        evidenceClass: cert.evidenceClass,
-        status: cert.status,
-        ...(originTask ? { provenance: `task:${originTask}` } : {}),
-        summary: `Placeholder certified in unit "${unit.id}@v${cert.unitVersion}" (${cert.status})`,
-      });
-      ctx.ledger.upsertObligation(generation, updated);
-    }
   }
 
   if (ctx.targetIndex) {
@@ -301,4 +210,22 @@ export async function publishCertifiedUnit(
     `Stage 3 published unit "${unit.id}@v${unitVersion}" (${cert.status}, evidence=${cert.evidenceClass}, commit=${publish.commitOid.slice(0, 8)})`,
   );
   return cert;
+
+  function publicationObligations(treeOid: string): NonNullable<ReceiptUnitMetadata['obligationEffects']> {
+    const taskDebtPrefix = `audit-debt:${unit.id}:task:`;
+    const effects: NonNullable<ReceiptUnitMetadata['obligationEffects']> = [];
+    for (const ob of ctx.ledger.listObligations()) {
+      if (ob.kind === 'source-file' && ob.status === 'open'
+        && (ob.unitId === unit.id || unitSourceSet.has(normalizeSourcePath(ob.subject)))) {
+        effects.push({ kind: ob.kind, id: ob.id });
+      } else if (ob.kind === 'audit-debt' && ob.status === 'open' && ob.unitId === unit.id && ob.id.startsWith(taskDebtPrefix)) {
+        effects.push({ kind: ob.kind, id: ob.id });
+      } else if (ob.kind === 'skeleton-placeholder' && ob.status === 'discharged'
+        && ob.unitId === unit.id && ob.evidenceTreeOid !== treeOid) {
+        const originTask = ob.witness?.kind === 'task-completion' ? ob.witness.taskId : ob.ownerTaskId;
+        effects.push({ kind: ob.kind, id: ob.id, ...(originTask ? { originTask } : {}) });
+      }
+    }
+    return effects;
+  }
 }
