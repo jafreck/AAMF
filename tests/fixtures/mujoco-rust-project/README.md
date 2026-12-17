@@ -104,6 +104,7 @@ node dist/index.js run -c tests/fixtures/mujoco-rust-project/migration.config.js
 node dist/index.js visualize -c tests/fixtures/mujoco-rust-project/migration.config.json
 
 # Resume through Stage 2–4 (skeleton, parallel unit migration, full verification & oracle)
-node dist/index.js resume -c tests/fixtures/mujoco-rust-project/migration.config.json --visualize
+node dist/index.js resume -c tests/fixtures/mujoco-rust-project/migration.config.json
+node dist/index.js visualize -c tests/fixtures/mujoco-rust-project/migration.config.json
 node dist/index.js inspect -c tests/fixtures/mujoco-rust-project/migration.config.json
 ```

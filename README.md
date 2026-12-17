@@ -96,11 +96,11 @@ npm install && npm run build
 # 1. Check prerequisites
 npx aamf preflight -c migration.config.json [--json] [--skip-index]
 
-# 2. Run a migration (optionally preview it or watch it live)
-npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|oracle|verified|final] [--dry-run] [--visualize] [--visualize-port 4173] [--log-level info]
+# 2. Run a migration (optionally preview it)
+npx aamf run -c migration.config.json [--until plan|skeleton|unit:<id>|oracle|verified|final] [--dry-run] [--log-level info]
 
 # 3. Resume an interrupted run or rewind to a checkpoint
-npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>] [--visualize] [--visualize-port 4173]
+npx aamf resume -c migration.config.json [--from-safe-point <name>] [--until <boundary>]
 
 # 4. Retry a task or unit, optionally with new guidance or a different model
 npx aamf retry <target-id> -c migration.config.json [--guidance "<text>"] [--model <model>]
@@ -111,8 +111,10 @@ npx aamf adopt <ref-or-patch> -c migration.config.json [--message "<msg>"]
 # 6. Inspect progress, failures, or cost
 npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c migration.config.json [--json]
 
-# 7. Open or export the migration dashboard
+# 7. In a separate terminal, watch live or historical progress, or export the dashboard
 npx aamf visualize -c migration.config.json [--plan .aamf/plan/frozen-plan.json] [--port 4173] [--host 127.0.0.1] [--open] [--output dashboard.html]
 ```
+
+Start `visualize` before or during `run`/`resume` to follow live progress; it also works after the migration exits. Use `--plan <path>` without `-c` to preview a plan before running.
 
 For full configuration options, policy controls, language pack overrides, and coverage thresholds, see [docs/configuration.md](docs/configuration.md).

@@ -280,42 +280,18 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(h2.exitCodes).toEqual([]);
   });
 
-  it('dispatches --visualize on run and resume and supports standalone visualize live server and --output export', async () => {
-    const runVis = makeHarness({
-      runtime: {
-        run: vi.fn<CliRuntimeHandle['run']>(async (opts): Promise<RuntimeRunResult> => {
-          opts?.onVisualizerStarted?.('http://127.0.0.1:4901');
-          return { runId: 'vis-1', generation: 0, status: 'completed' };
-        }),
-      },
-    });
-    await runVis.cli.parseAsync(
-      ['run', '-c', 'cfg.json', '--visualize', '--visualize-port', '4901'],
-      { from: 'user' },
-    );
-    expect(runVis.runtime.run).toHaveBeenCalledWith(expect.objectContaining({
-      visualize: true,
-      visualizePort: 4901,
-    }));
-    expect(runVis.stdoutLines.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:4901');
-
-    const resumeVis = makeHarness({
-      runtime: {
-        resume: vi.fn<CliRuntimeHandle['resume']>(async (opts): Promise<RuntimeRunResult> => {
-          opts?.onVisualizerStarted?.('http://127.0.0.1:4902');
-          return { runId: 'vis-1', generation: 1, status: 'completed' };
-        }),
-      },
-    });
-    await resumeVis.cli.parseAsync(
-      ['resume', '-c', 'cfg.json', '--visualize', '--visualize-port', '4902'],
-      { from: 'user' },
-    );
-    expect(resumeVis.runtime.resume).toHaveBeenCalledWith(expect.objectContaining({
-      visualize: true,
-      visualizePort: 4902,
-    }));
-    expect(resumeVis.stdoutLines.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:4902');
+  it('rejects embedded visualizer flags on run and resume and supports standalone live and static views', async () => {
+    for (const command of ['run', 'resume']) {
+      for (const flags of [['--visualize'], ['--visualize-port', '4901']]) {
+        const h = makeHarness();
+        await expect(h.cli.parseAsync([command, '-c', 'cfg.json', ...flags], { from: 'user' }))
+          .rejects.toThrow(/unknown option/);
+        expect(h.createRuntime).not.toHaveBeenCalled();
+        expect(h.createVisualizer).not.toHaveBeenCalled();
+      }
+      const help = makeHarness().cli.commands.find((c) => c.name() === command)!.helpInformation();
+      expect(help).not.toContain('--visualize');
+    }
 
     // Standalone `aamf visualize` live server + --open
     const vis = makeHarness();
@@ -333,6 +309,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(vis.waitForShutdown).toHaveBeenCalled();
     expect(vis.visualizer.close).toHaveBeenCalled();
     expect(vis.stdoutLines.join('\n')).toContain('Migration visualizer live at http://127.0.0.1:4173');
+    expect(vis.createRuntime).not.toHaveBeenCalled();
 
     // Standalone `aamf visualize --output <path>` static export
     const exportDir = join(process.cwd(), 'tmp', 'cli-vis-tests', randomUUID().slice(0, 8));

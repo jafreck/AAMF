@@ -2,8 +2,8 @@
 /**
  * AAMF CLI entry point.
  *
- * Exposes the 6 commands (`preflight`, `run`, `resume`, `retry`, `adopt`,
- * `inspect`) through an exported, testable `createCli()` factory.
+ * Exposes the 7 commands (`preflight`, `run`, `resume`, `retry`, `adopt`,
+ * `inspect`, `visualize`) through an exported, testable `createCli()` factory.
  *
  * @module index
  */
@@ -343,15 +343,11 @@ export function createCli(deps: CliDependencies = {}): Command {
     .requiredOption('-c, --config <path>', 'Path to migration.config.json')
     .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|oracle|verified|final')
     .option('--dry-run', 'Validate config and run $0 preflight preview only')
-    .option('--visualize', 'Serve a live left-to-right task graph dashboard during the run')
-    .option('--visualize-port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
     .option('--log-level <level>', 'Log level (debug|info|warn|error)', 'info')
     .action((opts: {
       config: string;
       until?: string;
       dryRun?: boolean;
-      visualize?: boolean;
-      visualizePort: string;
       logLevel: string;
     }) =>
       runAction(async () => {
@@ -359,21 +355,11 @@ export function createCli(deps: CliDependencies = {}): Command {
         if (opts.until !== undefined) {
           parseStopBoundary(opts.until as StopBoundary);
         }
-        const visualizePort = opts.visualize ? parsePort(opts.visualizePort) : undefined;
         const spec = await loadSpec(opts.config);
         const runtime = createRuntime(spec, { logger: buildLogger(spec, level) });
         const result = await runtime.run({
           until: opts.until as StopBoundary | undefined,
           dryRun: Boolean(opts.dryRun),
-          ...(opts.visualize
-            ? {
-              visualize: true,
-              visualizePort,
-              onVisualizerStarted: (url: string) => {
-                stdout(chalk.cyan(`Migration visualizer live at ${url}`));
-              },
-            }
-            : {}),
         });
         stdout(formatRunResult(result));
         if (result.status === 'dry-run' && result.preflight && !result.preflight.ok) {
@@ -388,15 +374,11 @@ export function createCli(deps: CliDependencies = {}): Command {
     .requiredOption('-c, --config <path>', 'Path to migration.config.json')
     .option('--from-safe-point <name>', 'Rewind to a named safe point (e.g. init|plan|skeleton|cut-N|oracle|verified)')
     .option('--until <boundary>', 'Stop cleanly at plan|skeleton|unit:<id>|oracle|verified|final')
-    .option('--visualize', 'Serve a live left-to-right task graph dashboard during the run')
-    .option('--visualize-port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))
     .option('--log-level <level>', 'Log level (debug|info|warn|error)', 'info')
     .action((opts: {
       config: string;
       fromSafePoint?: string;
       until?: string;
-      visualize?: boolean;
-      visualizePort: string;
       logLevel: string;
     }) =>
       runAction(async () => {
@@ -404,21 +386,11 @@ export function createCli(deps: CliDependencies = {}): Command {
         if (opts.until !== undefined) {
           parseStopBoundary(opts.until as StopBoundary);
         }
-        const visualizePort = opts.visualize ? parsePort(opts.visualizePort) : undefined;
         const spec = await loadSpec(opts.config);
         const runtime = createRuntime(spec, { logger: buildLogger(spec, level) });
         const result = await runtime.resume({
           fromSafePoint: opts.fromSafePoint,
           until: opts.until as StopBoundary | undefined,
-          ...(opts.visualize
-            ? {
-              visualize: true,
-              visualizePort,
-              onVisualizerStarted: (url: string) => {
-                stdout(chalk.cyan(`Migration visualizer live at ${url}`));
-              },
-            }
-            : {}),
         });
         stdout(formatRunResult(result));
         return 0;
@@ -484,7 +456,7 @@ export function createCli(deps: CliDependencies = {}): Command {
 
   program
     .command('visualize')
-    .description('Launch a live left-to-right migration task graph visualizer, preview a plan, or export static HTML')
+    .description('Watch a live or historical migration dashboard, preview a plan, or export static HTML')
     .option('-c, --config <path>', 'Path to migration.config.json')
     .option('--plan <path>', 'Path to a frozen-plan.json or architecture-proposal.json to preview before running')
     .option('-p, --port <port>', 'Port for the live visualization server', String(DEFAULT_VISUALIZER_PORT))

@@ -164,12 +164,14 @@ An unrecognized model uses the `default` rates ($5 fresh input / $15 output per 
 | Command | Description |
 |---------|-------------|
 | `aamf preflight -c <config> [--json] [--skip-index] [--log-level <level>]` | Run deterministic `$0` checks (source dir, Git health, OS confinement fail-closed check, SCIP indexers, agent backend CLI, target toolchain). |
-| `aamf run -c <config> [--until <boundary>] [--dry-run] [--visualize] [--visualize-port <port>] [--log-level <level>]` | Execute Stages 0–5 up to `--until` (`plan`, `skeleton`, `unit:<id>`, `oracle`, `verified`, `final`), preview with `--dry-run`, or serve a live task-graph dashboard with `--visualize`. |
-| `aamf resume -c <config> [--from-safe-point <name>] [--until <boundary>] [--visualize] [--visualize-port <port>] [--log-level <level>]` | Reconcile Git + SQLite ledger and resume Ready-DAG, or bump generation and rewind cleanly to a named safe point (`init`, `plan`, `skeleton`, `cut-N`, `oracle`, `verified`). |
+| `aamf run -c <config> [--until <boundary>] [--dry-run] [--log-level <level>]` | Execute Stages 0–5 up to `--until` (`plan`, `skeleton`, `unit:<id>`, `oracle`, `verified`, `final`), or preview with `--dry-run`. |
+| `aamf resume -c <config> [--from-safe-point <name>] [--until <boundary>] [--log-level <level>]` | Reconcile Git + SQLite ledger and resume Ready-DAG, or bump generation and rewind cleanly to a named safe point (`init`, `plan`, `skeleton`, `cut-N`, `oracle`, `verified`). |
 | `aamf retry <target-id> -c <config> [--guidance <text>] [--model <model>] [--log-level <level>]` | Surgically retry a task or unit with transitive invalidation and preimage-checked delta replay, or report the nearest safe point if rewind is required. |
 | `aamf adopt <ref-or-patch> -c <config> [--message <msg>] [--log-level <level>]` | Apply an explicit operator Git commit ref, patch file, or unified diff in an isolated verification worktree, run Tier 0–2 gates, and promote as an `adopted` safe point. |
 | `aamf inspect [view] -c <config> [--json]` | Pure read-only ledger + Git inspection. Views: `overview` (default), `safe-points`, `units`, `tasks`, `obligations`, `cost`, `failures`. |
-| `aamf visualize [-c <config>] [--plan <path>] [--port <port>] [--host <host>] [--open] [--output <path>]` | Serve a live SSE-updated left-to-right task & unit dependency graph with live/historical agent output inspection, preview a `frozen-plan.json` or `architecture-proposal.json` ahead of starting the migration, or export a static HTML snapshot via `--output`. |
+| `aamf visualize [-c <config>] [--plan <path>] [--port <port>] [--host <host>] [--open] [--output <path>]` | In a separate process, serve a live or historical SSE-updated task & unit dependency graph with agent output inspection; preview a `frozen-plan.json` or `architecture-proposal.json` ahead of starting the migration, or export a static HTML snapshot via `--output`. |
+
+Run `aamf visualize -c <config>` in a separate terminal before or during `run`/`resume` for live updates; the same command reads historical state after exit. `--plan <path>` can be used alone for plan preview.
 
 ---
 

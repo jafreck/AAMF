@@ -2,13 +2,9 @@
  * Live HTTP + Server-Sent Events (SSE) visualization server for AAMF
  * migrations.
  *
- * Operates in two synchronized modes:
- * - **Embedded mode** (`aamf run --visualize` / `aamf resume --visualize`):
- *   subscribes directly to `ProgressReporter` for zero-latency live streaming,
- *   enriching read-only telemetry from `run.db` when `stateDir` is configured.
- * - **Standalone watch mode** (`aamf visualize -c <config>`): projects live
- *   state read-only via `RunStateProjector` (`run.db` + `run.lock` + `plan/` +
- *   `progress.json` + `logs/agents/`).
+ * `aamf visualize` projects live or historical state read-only via
+ * `RunStateProjector` (`run.db` + `run.lock` + `plan/` + `progress.json` +
+ * `logs/agents/`), or previews an explicit plan.
  *
  * @module observability/visualizer-server
  */
@@ -24,7 +20,7 @@ import {
 } from 'node:http';
 import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
-import { fileExists, readJson } from '../util/fs.js';
+import { readJson } from '../util/fs.js';
 import type { InspectRunLockOptions } from '../workspace/run-lock.js';
 import {
   computeUnitScopedTaskGraphLayout,
@@ -39,12 +35,7 @@ import {
   type InspectionEntityKind,
   type MigrationLogFilter,
 } from './node-inspector.js';
-import type {
-  ProgressReporter,
-  ProgressSnapshot,
-  TaskProgressEntry,
-  UnitProgressEntry,
-} from './progress.js';
+import type { ProgressSnapshot, TaskProgressEntry, UnitProgressEntry } from './progress.js';
 import { normalizeSnapshotMetering } from './progress.js';
 import {
   buildPlanPreviewSnapshot,
@@ -55,7 +46,6 @@ import {
   type PlanPreviewFile,
   type TimelinePayload,
 } from './run-state-projector.js';
-import { reconcileConvergenceSnapshots } from './convergence/progress.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
@@ -73,8 +63,16 @@ const WATCHED_STATE_REL_PATHS: readonly string[] = [
   'run.db-wal',
   'progress.json',
   'run.lock',
+  'plan',
   join('plan', 'frozen-plan.json'),
   join('plan', 'architecture-proposal.json'),
+  join('logs', 'agents'),
+  'stage4-diagnostics',
+];
+
+const WATCHED_STATE_DIRS: readonly string[] = [
+  '',
+  'plan',
   join('logs', 'agents'),
   'stage4-diagnostics',
 ];
@@ -121,8 +119,6 @@ export interface VisualizerServerAddress {
 }
 
 export interface MigrationVisualizerServerOptions {
-  /** In-process reporter for zero-latency embedded live streaming. */
-  readonly reporter?: ProgressReporter;
   /** Migration state directory containing `progress.json`, `run.db`, and `plan/frozen-plan.json`. */
   readonly stateDir?: string;
   /** Optional explicit `frozen-plan.json` or `architecture-proposal.json` path to preview before running. */
@@ -413,7 +409,6 @@ function computeSnapshotFingerprint(snapshot: ProgressSnapshot, topologyHash: st
 }
 
 export class MigrationVisualizerServer {
-  private readonly reporter?: ProgressReporter;
   private readonly stateDir?: string;
   private readonly planPath?: string;
   private readonly projectName: string;
@@ -427,8 +422,7 @@ export class MigrationVisualizerServer {
 
   private server?: Server;
   private address?: VisualizerServerAddress;
-  private unsubscribe?: () => void;
-  private fsWatcher?: FSWatcher;
+  private readonly fsWatchers = new Map<string, FSWatcher>();
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private watchDebounceTimer?: ReturnType<typeof setTimeout>;
@@ -449,7 +443,6 @@ export class MigrationVisualizerServer {
   private lastTopologyHash = '';
 
   constructor(options: MigrationVisualizerServerOptions = {}) {
-    this.reporter = options.reporter;
     this.stateDir = options.stateDir ? resolve(options.stateDir) : undefined;
     this.planPath = options.planPath ? resolve(options.planPath) : undefined;
     this.projectName = options.projectName ?? 'migration';
@@ -460,11 +453,7 @@ export class MigrationVisualizerServer {
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
     this.clockResyncIntervalMs = options.clockResyncIntervalMs ?? 5_000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
-    this.currentSnapshot = this.withMaxWorkers(
-      options.reporter
-        ? options.reporter.getSnapshot()
-        : createWaitingSnapshot(this.projectName),
-    );
+    this.currentSnapshot = this.withMaxWorkers(createWaitingSnapshot(this.projectName));
     this.currentPayload = createEmptyVisualizerPayload(this.currentSnapshot);
     this.lastPayloadJson = JSON.stringify(this.currentPayload);
     this.lastStateJson = JSON.stringify({
@@ -494,104 +483,8 @@ export class MigrationVisualizerServer {
     return this.currentSnapshot;
   }
 
-  private async enrichEmbeddedSnapshot(snapshot: ProgressSnapshot): Promise<ProgressSnapshot> {
-    if (!this.reporter || !this.stateDir) return snapshot;
-    const resolvedMaxRounds =
-      this.maxConvergenceRounds ?? snapshot.stage5?.maxRounds ?? snapshot.stage4?.maxRounds;
-    const dbPath = join(this.stateDir, 'run.db');
-    if (await fileExists(dbPath)) {
-      const projected = await projectRunState(this.stateDir, {
-        fallbackProjectName: this.projectName,
-        expectedLedgerRunId: snapshot.runId,
-        maxConvergenceRounds: resolvedMaxRounds,
-        embeddedRunStatus: snapshot.runStatus ?? 'running',
-      });
-      if (projected) {
-        const projectedTaskById = new Map(projected.tasks.map((t) => [t.taskId, t]));
-        const mergedTasks: TaskProgressEntry[] = snapshot.tasks.map((t) => {
-          const pt = projectedTaskById.get(t.taskId);
-          if (!pt) return t;
-          if (pt.wipCompleted) {
-            return t.wipCompleted ? t : { ...t, wipCompleted: true };
-          }
-          if (t.wipCompleted && pt.status === 'integrated' && !pt.wipCompleted) {
-            const { wipCompleted: _cleared, ...rest } = t;
-            return rest;
-          }
-          return t;
-        });
-
-        const mergedLifecycle =
-          snapshot.lifecycleTasks || projected.lifecycleTasks
-            ? { ...(projected.lifecycleTasks ?? {}), ...(snapshot.lifecycleTasks ?? {}) }
-            : undefined;
-
-        return {
-          ...snapshot,
-          invocations: projected.invocations,
-          inputTokens: projected.inputTokens,
-          cachedTokens: projected.cachedTokens,
-          outputTokens: projected.outputTokens,
-          cacheHitRate: projected.cacheHitRate,
-          costUsd: projected.costUsd,
-          ...normalizeSnapshotMetering(projected),
-          ...(projected.generation !== undefined ? { generation: projected.generation } : {}),
-          ...(projected.activeWallTimeMs !== undefined ? { activeWallTimeMs: projected.activeWallTimeMs } : {}),
-          ...(projected.calendarSpanMs !== undefined ? { calendarSpanMs: projected.calendarSpanMs } : {}),
-          ...(projected.pausedTimeMs !== undefined ? { pausedTimeMs: projected.pausedTimeMs } : {}),
-          ...(projected.totalComputeMs !== undefined ? { totalComputeMs: projected.totalComputeMs } : {}),
-          ...(projected.totalGateMs !== undefined ? { totalGateMs: projected.totalGateMs } : {}),
-          ...(projected.sessionCount !== undefined ? { sessionCount: projected.sessionCount } : {}),
-          ...(projected.sessions !== undefined ? { sessions: projected.sessions } : {}),
-          ...(projected.activeAgents !== undefined ? { activeAgents: projected.activeAgents } : {}),
-          ...(projected.stages !== undefined ? { stages: projected.stages } : {}),
-          ...(projected.tasksPublished !== undefined ? { tasksPublished: projected.tasksPublished } : {}),
-          ...(projected.tasksWipCompleted !== undefined ? { tasksWipCompleted: projected.tasksWipCompleted } : {}),
-          mergeQueueWaitMs: Math.max(snapshot.mergeQueueWaitMs, projected.mergeQueueWaitMs),
-          rebaseRetries: Math.max(snapshot.rebaseRetries, projected.rebaseRetries),
-          discardedCandidates: Math.max(snapshot.discardedCandidates, projected.discardedCandidates),
-          ...(projected.safePoints.length > 0 ? { safePoints: projected.safePoints } : {}),
-          tasks: mergedTasks,
-          ...(mergedLifecycle !== undefined ? { lifecycleTasks: mergedLifecycle } : {}),
-          ...(projected.unitTelemetry !== undefined ? { unitTelemetry: projected.unitTelemetry } : {}),
-          ...(projected.taskTelemetry !== undefined ? { taskTelemetry: projected.taskTelemetry } : {}),
-          ...(projected.stage4 !== undefined ? { stage4: projected.stage4 } : {}),
-          ...(projected.stage5 !== undefined ? { stage5: projected.stage5 } : {}),
-        };
-      }
-      return snapshot;
-    }
-    if (snapshot.currentStage >= 4) {
-      if (snapshot.stage4 === undefined || (snapshot.currentStage >= 5 && snapshot.stage5 === undefined)) {
-        return reconcileConvergenceSnapshots(snapshot, {
-          stateDir: this.stateDir,
-          maxConvergenceRounds: resolvedMaxRounds,
-        });
-      }
-      if (resolvedMaxRounds !== undefined) {
-        const nextStage4 =
-          snapshot.stage4 && snapshot.stage4.maxRounds === undefined
-            ? { ...snapshot.stage4, maxRounds: resolvedMaxRounds }
-            : snapshot.stage4;
-        const nextStage5 =
-          snapshot.stage5 && snapshot.stage5.maxRounds === undefined
-            ? { ...snapshot.stage5, maxRounds: resolvedMaxRounds }
-            : snapshot.stage5;
-        if (nextStage4 !== snapshot.stage4 || nextStage5 !== snapshot.stage5) {
-          return {
-            ...snapshot,
-            ...(nextStage4 !== undefined ? { stage4: nextStage4 } : {}),
-            ...(nextStage5 !== undefined ? { stage5: nextStage5 } : {}),
-          };
-        }
-      }
-    }
-    return snapshot;
-  }
-
   private async applyPayload(snapshot: ProgressSnapshot, emitSse: boolean): Promise<void> {
-    let normalized = this.withMaxWorkers(snapshot);
-    normalized = await this.enrichEmbeddedSnapshot(normalized);
+    const normalized = this.withMaxWorkers(snapshot);
     const payload = await buildVisualizerPayload(normalized);
     const payloadJson = JSON.stringify(payload);
     if (payloadJson === this.lastPayloadJson) return;
@@ -640,7 +533,7 @@ export class MigrationVisualizerServer {
    * Push a new snapshot to all connected SSE clients (deduplicating identical
    * payloads and preserving FIFO order across async ELK layout passes).
    */
-  broadcast(snapshot: ProgressSnapshot): void {
+  private broadcast(snapshot: ProgressSnapshot): void {
     this.broadcastQueue = this.broadcastQueue
       .then(() => this.applyPayload(snapshot, true))
       .catch(() => undefined);
@@ -654,10 +547,7 @@ export class MigrationVisualizerServer {
 
     let watchStateDir = false;
     let initialSnapshot = this.currentSnapshot;
-    if (this.reporter) {
-      initialSnapshot = this.reporter.getSnapshot();
-      this.unsubscribe = this.reporter.subscribe((snap) => this.broadcast(snap));
-    } else if (this.planPath) {
+    if (this.planPath) {
       initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
     } else if (this.stateDir) {
       this.lastDiskRefreshAtMs = Date.now();
@@ -717,11 +607,8 @@ export class MigrationVisualizerServer {
    * Stop watching, disconnect all SSE clients, and close the HTTP server.
    */
   async close(): Promise<void> {
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
-
-    this.fsWatcher?.close();
-    this.fsWatcher = undefined;
+    for (const watcher of this.fsWatchers.values()) watcher.close();
+    this.fsWatchers.clear();
 
     if (this.watchDebounceTimer) {
       clearTimeout(this.watchDebounceTimer);
@@ -765,25 +652,28 @@ export class MigrationVisualizerServer {
     };
 
     const tryWatch = (): void => {
-      if (this.fsWatcher || !existsSync(dir)) return;
-      try {
-        this.fsWatcher = watch(dir, (_eventType, filename) => {
-          if (
-            !filename
-            || filename === 'progress.json'
-            || filename === 'run.db'
-            || filename === 'run.db-wal'
-            || filename === 'run.lock'
-          ) {
-            scheduleWatchRefresh();
-          }
-        });
-        this.fsWatcher.on('error', () => {
-          this.fsWatcher?.close();
-          this.fsWatcher = undefined;
-        });
-      } catch {
-        // Fallback polling continues cleanly if OS watchers are unavailable
+      for (const rel of WATCHED_STATE_DIRS) {
+        if (this.fsWatchers.has(rel)) continue;
+        const path = join(dir, rel);
+        if (!existsSync(path)) continue;
+        try {
+          const watcher = watch(path, (_eventType, filename) => {
+            if (
+              rel !== ''
+              || !filename
+              || ['progress.json', 'run.db', 'run.db-wal', 'run.lock', 'plan', 'logs', 'stage4-diagnostics'].includes(filename.toString())
+            ) {
+              scheduleWatchRefresh();
+            }
+          });
+          this.fsWatchers.set(rel, watcher);
+          watcher.on('error', () => {
+            watcher.close();
+            if (this.fsWatchers.get(rel) === watcher) this.fsWatchers.delete(rel);
+          });
+        } catch {
+          // Fallback polling continues cleanly if OS watchers are unavailable
+        }
       }
     };
 
