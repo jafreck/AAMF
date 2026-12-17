@@ -3,6 +3,9 @@ import type { GateFinding, GateResult } from '../../src/spec/contracts.js';
 import { buildDiagnosticPack } from '../../src/verification/diagnostic-pack.js';
 import { createCommandGate } from '../../src/verification/gate-runner.js';
 import { extractChangedDiffInfo, filterCausalReauditFindings } from '../../src/verification/unit-audit.js';
+import { VerificationService } from '../../src/verification/workspace/gates.js';
+import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { parseMigrationSpec } from '../../src/spec/index.js';
 
 describe('analysis/verification audit contracts', () => {
   it('extracts nested oracle streams once, preserving command labels, ANSI stripping and bounds', () => {
@@ -55,6 +58,27 @@ describe('analysis/verification audit contracts', () => {
       .droppedUnlinkedFindings.map((f) => f.id)).toEqual(['ambiguous']);
   });
 
+  it('resolves the changed-file prefix before Rust-qualified causal symbols', () => {
+    const patch = [
+      'diff --git a/src/a.rs b/src/a.rs', '--- a/src/a.rs', '+++ b/src/a.rs',
+      '@@ -10,2 +10,2 @@ impl Type {', '+pub fn method() {}',
+      'diff --git a/src/b.rs b/src/b.rs', '--- a/src/b.rs', '+++ b/src/b.rs',
+      '@@ -20,2 +20,2 @@ impl Other {', '+pub fn different() {}',
+    ].join('\n');
+    const diff = extractChangedDiffInfo(patch);
+    const finding = (id: string, filePath: string, causedByChange: string): GateFinding =>
+      ({ id, severity: 'major', category: 'regression', message: id, filePath, causedByChange });
+    const result = filterCausalReauditFindings([
+      finding('qualified', 'src/a.rs', 'src/a.rs::Type::method'),
+      finding('bare-qualified', 'src/a.rs', 'Type::method'),
+      finding('wrong-file', 'src/b.rs', 'src/a.rs::Type::method'),
+      finding('wrong-symbol', 'src/a.rs', 'src/a.rs::Type::different'),
+      finding('wrong-file-prefix', 'src/a.rs', 'src/wrong.rs::Type::method'),
+    ], new Set(), diff.changedFiles, diff.changedSymbols, diff.changedLinesByFile);
+    expect(result.retainedFindings.map((f) => f.id)).toEqual(['qualified', 'bare-qualified']);
+    expect(result.droppedUnlinkedFindings.map((f) => f.id)).toEqual(['wrong-file', 'wrong-symbol', 'wrong-file-prefix']);
+  });
+
   it('shares command execution and expands unit lint without changing strict workspace lint', async () => {
     const commands: string[] = [];
     const sandbox = { confined: true, exec: async (request: { command: string }) => {
@@ -65,5 +89,32 @@ describe('analysis/verification audit contracts', () => {
     await createCommandGate({ ...base, name: 'unit', command: 'cargo clippy -p {unit} -- -D warnings', unitPackageName: 'core' }).run({ treeOid: 'tree' });
     await createCommandGate({ ...base, name: 'workspace', command: 'cargo clippy --workspace -- -D warnings' }).run({ treeOid: 'tree' });
     expect(commands).toEqual(['cargo clippy -p core -- -D warnings', 'cargo clippy --workspace -- -D warnings']);
+  });
+
+  it('rejects unsafe unit lint package names before shared interpolation reaches the sandbox', async () => {
+    const commands: string[] = [];
+    const sandbox = { confined: true, exec: async (request: { command: string }) => {
+      commands.push(request.command);
+      return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false };
+    } };
+    const spec = parseMigrationSpec({
+      projectName: 'unsafe-lint', source: { path: '/source', language: 'c' },
+      target: { outputPath: '/target', language: 'rust', commands: { lint: 'cargo clippy -p {unit} -- -D warnings' } },
+    });
+    const service = new VerificationService({ spec, sandbox, languagePack: resolveTargetLanguagePack('rust') });
+    const unit = { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: [], dependsOn: [] };
+    const gate = service.command({
+      scope: { kind: 'unit', unit }, kind: 'lint', name: 'lint', tier: 2, treeOid: 'tree', worktreePath: '/target',
+      packageName: 'core; echo unsafe',
+    });
+    expect(gate).toBeDefined();
+    await expect(gate!.run()).rejects.toThrow(/Unsafe unit package name/);
+    expect(commands).toEqual([]);
+    const safe = service.command({
+      scope: { kind: 'unit', unit }, kind: 'lint', name: 'lint', tier: 2, treeOid: 'tree', worktreePath: '/target',
+      packageName: 'core',
+    });
+    await safe!.run();
+    expect(commands).toEqual(['cargo clippy -p core -- -D warnings']);
   });
 });

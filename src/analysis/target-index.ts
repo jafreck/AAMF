@@ -75,7 +75,8 @@ export interface TargetIndexServiceOptions {
   readonly getCurrentGeneration: () => number;
   readonly targetLanguage?: string;
   /** Git tree reader; defaults to the Git repository at `targetRoot` (never the checkout contents). */
-  readonly gitRepo?: Pick<WorkspaceGitRepo, 'getCommitTree' | 'diffTrees' | 'materializeTreeToDir'>;
+  readonly gitRepo?: Pick<WorkspaceGitRepo, 'getCommitTree' | 'diffTrees' | 'materializeTreeToDir'>
+    & Partial<Pick<WorkspaceGitRepo, 'isAncestor' | 'getCommitParents'>>;
   readonly customPacks?: LanguagePackOverrides;
   readonly excludeGlobs?: readonly string[];
   readonly startMcpServer?: boolean;
@@ -129,7 +130,7 @@ export class TargetIndexService {
   private readonly dbPath: string;
   private readonly targetRoot: string;
   private readonly snapshotRoot: string;
-  private readonly gitRepo: Pick<WorkspaceGitRepo, 'getCommitTree' | 'diffTrees' | 'materializeTreeToDir'>;
+  private readonly gitRepo: NonNullable<TargetIndexServiceOptions['gitRepo']>;
   private readonly getCurrentGeneration: () => number;
   private readonly excludeGlobs: readonly string[];
   private readonly startMcpServer: boolean;
@@ -140,7 +141,9 @@ export class TargetIndexService {
   private readonly onServerStarted?: (url: string) => void;
 
   private readonly limit = pLimit(1);
+  private decisions: Promise<void> = Promise.resolve();
   private pendingBatch: PendingBatch | null = null;
+  private activeBatch: Pick<PendingBatch, 'generation' | 'commitOid'> | null = null;
   private drainScheduled = false;
   private stagingCounter = 0;
 
@@ -230,18 +233,38 @@ export class TargetIndexService {
       this.discardedStaleCount += 1;
       return Promise.resolve(staleResult(request.generation, request.commitOid));
     }
-    if (!request.forceRebuild && request.changedFiles.length === 0
-      && (!this.hasLiveDb || this.lastCommitOid === request.commitOid)) {
-      return Promise.resolve({
-        status: 'skipped-empty',
-        generation: request.generation,
-        commitOid: request.commitOid,
-        filesIndexed: [],
-        advisoryOnly: true,
-      });
-    }
-
-    return new Promise<TargetIndexUpdateResult>((resolve, reject) => {
+    let resolve!: (result: TargetIndexUpdateResult) => void;
+    let reject!: (error: unknown) => void;
+    const result = new Promise<TargetIndexUpdateResult>((res, rej) => { resolve = res; reject = rej; });
+    const decision = this.decisions.then(async () => {
+      if (this.closed || request.generation !== this.getCurrentGeneration()) {
+        this.discardedStaleCount += 1;
+        resolve(staleResult(request.generation, request.commitOid));
+        return;
+      }
+      const candidates = [
+        this.pendingBatch,
+        this.activeBatch,
+        this.lastIndexedGeneration === request.generation ? { generation: request.generation, commitOid: this.lastCommitOid } : null,
+      ];
+      for (const candidate of candidates) {
+        if (!candidate?.commitOid || candidate.generation !== request.generation || candidate.commitOid === request.commitOid) continue;
+        if (await this.isAncestor(request.commitOid, candidate.commitOid)) {
+          this.discardedStaleCount += 1;
+          resolve(staleResult(request.generation, request.commitOid));
+          return;
+        }
+      }
+      if (this.closed || request.generation !== this.getCurrentGeneration()) {
+        this.discardedStaleCount += 1;
+        resolve(staleResult(request.generation, request.commitOid));
+        return;
+      }
+      if (!request.forceRebuild && request.changedFiles.length === 0
+        && (!this.hasLiveDb || this.lastCommitOid === request.commitOid)) {
+        resolve({ status: 'skipped-empty', generation: request.generation, commitOid: request.commitOid, filesIndexed: [], advisoryOnly: true });
+        return;
+      }
       if (this.pendingBatch && this.pendingBatch.generation !== request.generation) {
         this.discardPendingBatch();
       }
@@ -261,10 +284,13 @@ export class TargetIndexService {
       }
       this.scheduleDrain();
     });
+    this.decisions = decision.catch(reject);
+    return result;
   }
 
   /** Stop the MCP server and remove the advisory DB after rewind/invalidation. */
   async invalidate(): Promise<void> {
+    await this.decisions;
     this.discardPendingBatch();
     await this.limit(async () => {
       await this.stopServer();
@@ -280,6 +306,26 @@ export class TargetIndexService {
   async close(): Promise<void> {
     this.closed = true;
     await this.invalidate();
+  }
+
+  private async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+    if (this.gitRepo.isAncestor) return this.gitRepo.isAncestor(ancestor, descendant).catch(() => false);
+    if (this.gitRepo.getCommitParents) {
+      const seen = new Set<string>();
+      const stack = [descendant];
+      while (stack.length > 0) {
+        const commit = stack.pop()!;
+        if (commit === ancestor) return true;
+        if (seen.has(commit)) continue;
+        seen.add(commit);
+        const parents = await this.gitRepo.getCommitParents(commit).catch(() => []);
+        stack.push(...parents);
+      }
+      return false;
+    }
+    if (!/^[a-f\d]{40}(?:[a-f\d]{24})?$/i.test(ancestor) || !/^[a-f\d]{40}(?:[a-f\d]{24})?$/i.test(descendant)) return false;
+    return new GitWorkspaceRepo({ targetRoot: this.targetRoot, stateDir: dirname(this.dbPath), runId: 'target-index', autoInit: false })
+      .isAncestor(ancestor, descendant).catch(() => false);
   }
 
   private discardPendingBatch(): void {
@@ -299,11 +345,14 @@ export class TargetIndexService {
       while (this.pendingBatch) {
         const batch = this.pendingBatch;
         this.pendingBatch = null;
+        this.activeBatch = batch;
         try {
           const result = await this.executeBatch(batch);
           for (const w of batch.waiters) w.resolve(result);
         } catch (err) {
           for (const w of batch.waiters) w.reject(err);
+        } finally {
+          if (this.activeBatch === batch) this.activeBatch = null;
         }
       }
     });

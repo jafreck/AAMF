@@ -265,6 +265,61 @@ describe('analysis/target-index', () => {
     await svc.close();
   });
 
+  it('keeps a newer descendant when older publications arrive during a base build and after indexing', async () => {
+    const target = join(workDir, 'repo');
+    await mkdir(target, { recursive: true });
+    await git(target, 'init', '--quiet');
+    await git(target, 'config', 'user.name', 'Index Test');
+    await git(target, 'config', 'user.email', 'index@example.invalid');
+    const commit = async (value: string): Promise<string> => {
+      await writeFile(join(target, 'state.ts'), `export const state = '${value}';\n`);
+      await git(target, 'add', '.');
+      await git(target, 'commit', '--quiet', '-m', value);
+      return git(target, 'rev-parse', 'HEAD');
+    };
+    const base = await commit('base');
+    const older = await commit('older');
+    const newer = await commit('newer');
+    const dbPath = join(workDir, 'target.db');
+    const started = deferred();
+    const release = deferred();
+    const indexed: string[] = [];
+    const svc = new TargetIndexService({
+      dbPath, targetRoot: target, getCurrentGeneration: () => 1, startMcpServer: false,
+      builderFactory: async (stagingPath, root) => ({
+        async build() {
+          const content = await readFile(join(root, 'state.ts'), 'utf-8');
+          indexed.push(content);
+          await writeFile(stagingPath, content);
+          started.resolve();
+          await release.promise;
+        },
+        async update() {
+          const content = await readFile(join(root, 'state.ts'), 'utf-8');
+          indexed.push(content);
+          await writeFile(stagingPath, content);
+        },
+      }),
+    });
+    const baseResult = svc.scheduleUpdate({ generation: 1, commitOid: base, changedFiles: [], forceRebuild: true });
+    await started.promise;
+    const newerResult = svc.scheduleUpdate({ generation: 1, commitOid: newer, changedFiles: ['state.ts'] });
+    const olderResult = svc.scheduleUpdate({ generation: 1, commitOid: older, changedFiles: ['state.ts'] });
+    release.resolve();
+    expect((await baseResult).commitOid).toBe(base);
+    expect((await newerResult).commitOid).toBe(newer);
+    expect(await olderResult).toMatchObject({ status: 'discarded-stale', commitOid: older });
+    expect(indexed).toEqual(["export const state = 'base';\n", "export const state = 'newer';\n"]);
+    expect(await readFile(dbPath, 'utf-8')).toContain('newer');
+    expect(svc.getStatus()).toMatchObject({ lastCommitOid: newer, discardedStaleCount: 1 });
+    expect(await svc.scheduleUpdate({ generation: 1, commitOid: older, changedFiles: ['state.ts'] }))
+      .toMatchObject({ status: 'discarded-stale', commitOid: older });
+    expect(await svc.scheduleUpdate({ generation: 1, commitOid: base, changedFiles: [] }))
+      .toMatchObject({ status: 'discarded-stale', commitOid: base });
+    expect(svc.getStatus()).toMatchObject({ lastCommitOid: newer, appliedUpdateCount: 2, discardedStaleCount: 3 });
+    await svc.close();
+  });
+
   it('handles skipped-empty, generation switch in pending queue, and builder error cleanup', async () => {
     const dbPath = join(workDir, 'kb-target.db');
     let gen = 1;

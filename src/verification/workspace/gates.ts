@@ -6,7 +6,7 @@ import { applyOfflineVerifyFlag } from '../../languages/registry.js';
 import { ensureDir } from '../../util/fs.js';
 import { GateRunner, bindGate, createCommandGate, type BoundGateStep, type CommandGateConfig } from '../gate-runner.js';
 import { buildDiagnosticPack } from '../diagnostic-pack.js';
-import { resolveUnitPackageName, expandUnitCommand } from '../../languages/unit-manifest.js';
+import { resolveUnitPackageName } from '../../languages/unit-manifest.js';
 import type { GateResult } from '../../spec/contracts.js';
 
 export interface VerificationContext {
@@ -52,7 +52,7 @@ export class VerificationService {
     const packageName = scope.kind === 'workspace' ? undefined : input.packageName ?? scope.unit.packageName ?? scope.unit.id;
     const command = applyOfflineVerifyFlag(
       this.ctx.spec.target.language,
-      packageName ? expandUnitCommand(raw, packageName) : raw,
+      raw,
       this.ctx.spec.verification.offlineVerify,
       this.ctx.spec.languages,
     );
@@ -63,8 +63,8 @@ export class VerificationService {
       ...(input.env ? { env: input.env } : {}),
       timeoutMs: this.ctx.spec.verification.commandTimeoutMs, signal: this.ctx.signal,
       targetLanguage: this.ctx.spec.target.language, customPacks: this.ctx.spec.languages,
+      ...(scope.kind !== 'workspace' ? { unitPackageName: packageName } : {}),
       ...(scope.kind !== 'workspace' && kind === 'lint' ? {
-        unitPackageName: packageName,
         relaxDeadCode: input.strictDeadCode === undefined ? !this.ctx.spec.policy.strictDeadCodeLint : !input.strictDeadCode,
       } : {}),
     };
@@ -119,7 +119,7 @@ export async function runUnitCommandGates(input: {
   const offline = ctx.spec.verification.offlineVerify;
   const steps: BoundGateStep[] = [];
   const formatCmd = (tpl: string): string =>
-    applyOfflineVerifyFlag(ctx.spec.target.language, expandUnitCommand(tpl, unitPkg), offline, ctx.spec.languages);
+    applyOfflineVerifyFlag(ctx.spec.target.language, tpl, offline, ctx.spec.languages);
 
   const buildTpl = ctx.spec.target.commands.unitBuild ?? ctx.spec.target.commands.build;
   if (buildTpl) {
@@ -138,6 +138,7 @@ export async function runUnitCommandGates(input: {
           signal: ctx.signal,
           targetLanguage: ctx.spec.target.language,
           customPacks: ctx.spec.languages,
+          unitPackageName: unitPkg,
         }),
         { treeOid },
         { gateKind: 'build' },
@@ -162,6 +163,7 @@ export async function runUnitCommandGates(input: {
           signal: ctx.signal,
           targetLanguage: ctx.spec.target.language,
           customPacks: ctx.spec.languages,
+          unitPackageName: unitPkg,
         }),
         { treeOid },
         { gateKind: 'test', waiverScope: unit.id },

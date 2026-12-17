@@ -222,8 +222,8 @@ function hasBoundaryContract(
   cycleBreaks: readonly CycleBreak[],
   boundaryContracts: readonly BoundaryContract[] = [],
 ): boolean {
-  if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract
-    || boundaryContracts.some((bc) => bc.unitId === a || bc.unitId === b)) return true;
+  if (boundaryContracts.some((bc) => bc.unitId === a || bc.unitId === b)) return true;
+  if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract) return true;
   return cycleBreaks.some(
     (cb) =>
       (cb.fromUnit === a && cb.toUnit === b)
@@ -263,7 +263,8 @@ export function validateArchitectureProposal(
   const violations: ProposalViolation[] = [];
   const unitById = new Map<string, ProposedUnit>();
   const cycleBreaks = normalizeCycleBreaks(proposal.cycleBreaks);
-  const boundaryContracts = normalizeBoundaryContracts(proposal);
+  // Explicit proposal contracts and unit externalContract are separate validation inputs.
+  const boundaryContracts = normalizeBoundaryContracts(proposal, []);
   const fail = (
     code: ProposalViolationCode,
     message: string,

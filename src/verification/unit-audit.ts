@@ -433,9 +433,24 @@ export function filterCausalReauditFindings(
       continue;
     }
 
-    const explicitSymbol = /^(.*?)::([^:]+)$/.exec(link);
-    const explicitLine = /^(.*?)(?:#L?(\d+)(?::\d+)?|:(\d+)(?::\d+)?)$/.exec(link);
-    const rawPath = explicitSymbol?.[1] ?? explicitLine?.[1] ?? link;
+    let explicitSymbol: { file: string; symbol: string } | undefined;
+    let symbolSeparator = -1;
+    for (const match of link.matchAll(/::/g)) {
+      const index = match.index;
+      const prefix = link.slice(0, index);
+      if (matchingFile(prefix)) {
+        explicitSymbol = { file: prefix, symbol: link.slice(index + 2) };
+      }
+      if (symbolSeparator === -1) symbolSeparator = index;
+    }
+    if (!explicitSymbol && symbolSeparator >= 0) {
+      const prefix = link.slice(0, symbolSeparator);
+      if (prefix.includes('/') || prefix.includes('\\') || /\.[A-Za-z0-9]+$/.test(prefix)) {
+        explicitSymbol = { file: prefix, symbol: link.slice(symbolSeparator + 2) };
+      }
+    }
+    const explicitLine = explicitSymbol ? null : /^(.*?)(?:#L?(\d+)(?::\d+)?|:(\d+)(?::\d+)?)$/.exec(link);
+    const rawPath = explicitSymbol?.file ?? explicitLine?.[1] ?? link;
     const linkedFile = matchingFile(rawPath);
     const findingFile = finding.filePath ? matchingFile(finding.filePath) : undefined;
     if ((explicitSymbol || explicitLine) && rawPath && !linkedFile) { droppedUnlinkedFindings.push(finding); continue; }
@@ -443,8 +458,9 @@ export function filterCausalReauditFindings(
     if (finding.filePath && !findingFile) { droppedUnlinkedFindings.push(finding); continue; }
     if (linkedFile && findingFile && linkedFile !== findingFile) { droppedUnlinkedFindings.push(finding); continue; }
     const file = linkedFile ?? findingFile;
-    const qualifierLine = explicitLine?.[2] ?? explicitLine?.[3];
-    const symbol = explicitSymbol?.[2];
+    const trailingSymbolLine = explicitSymbol ? /^(.*):(\d+)$/.exec(explicitSymbol.symbol) : null;
+    const qualifierLine = explicitLine?.[2] ?? explicitLine?.[3] ?? trailingSymbolLine?.[2];
+    const symbol = trailingSymbolLine?.[1] ?? explicitSymbol?.symbol;
     const ranges = file ? normalizedRanges.get(file) : undefined;
     const concreteLine = (line: number | undefined): boolean =>
       line !== undefined && Boolean(ranges?.length && lineNearChangedHunk(line, ranges));
@@ -453,13 +469,13 @@ export function filterCausalReauditFindings(
       const syms = symbolsFor(file);
       return [...syms].some((s) => exact ? candidate === s || candidate.endsWith(`::${s}`) : linkContainsSymbol(candidate, s));
     };
-    const matched = qualifierLine !== undefined
-      ? (file !== undefined && concreteLine(Number(qualifierLine)) && (finding.line === undefined || concreteLine(finding.line)))
-      : symbol !== undefined
-        ? concreteSymbol(symbol, true)
-        : linkedFile !== undefined
-          ? concreteLine(finding.line)
-          : file !== undefined && concreteSymbol(link, false);
+    const lineMatches = qualifierLine === undefined || (file !== undefined && concreteLine(Number(qualifierLine))
+      && (finding.line === undefined || concreteLine(finding.line)));
+    const matched = lineMatches && (symbol !== undefined
+      ? concreteSymbol(symbol, true)
+      : qualifierLine !== undefined || (linkedFile !== undefined
+        ? concreteLine(finding.line)
+        : file !== undefined && concreteSymbol(link, symbolSeparator >= 0)));
     (matched ? retainedFindings : droppedUnlinkedFindings).push(finding);
   }
 
