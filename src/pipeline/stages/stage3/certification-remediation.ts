@@ -201,6 +201,31 @@ export async function runAuditRemediationRound(params: {
   const ordered = [...scoped, ...unscoped].sort(
     (a, b) => Number(results.get(a)?.status === 'api-pending') - Number(results.get(b)?.status === 'api-pending'),
   );
+  const overlayRebasedCandidate = async (
+    idx: number,
+    base: string,
+    candidateTree: string,
+    paths: readonly string[],
+  ): Promise<boolean> => {
+    const candidate = await overlayScopedDelta(ctx.gitRepo, base, candidateTree, runtime.activeTreeOid, paths);
+    const lease = await ensureLease(candidate);
+    await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
+    const det = await runDeterministicGates(lease.path, candidate, lease.env, lease.cacheDir);
+    recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
+    if (!det.passed) {
+      updateGroup(idx, {
+        status: 'failed',
+        candidateTree: candidate,
+        candidateBaseTree: runtime.activeTreeOid,
+        failure: buildDiagnosticPack(det.failedResults).summary,
+      });
+      return false;
+    }
+    runtime.activeTreeOid = candidate;
+    runtime.detResults = det.results;
+    runtime.evidenceClass = det.evidenceClass;
+    return true;
+  };
   for (const idx of ordered) {
     const chunkLabel = ` (round ${round}/${maxAuditRounds}, chunk ${idx + 1}/${findingChunks.length})`;
     if (!results.has(idx)) {
@@ -232,27 +257,9 @@ export async function runAuditRemediationRound(params: {
         const settled = await settleAuditApiRequest(runtime, auditWip, requestId);
         auditWip = settled.state;
         if (settled.outcome !== 'rejected') {
-          let overlayPassed = false;
-          if (outcome.candidateTree) {
-            const candidate = await overlayScopedDelta(ctx.gitRepo, base, outcome.candidateTree, runtime.activeTreeOid, outcome.paths);
-            const lease = await ensureLease(candidate);
-            await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
-            const det = await runDeterministicGates(lease.path, candidate, lease.env, lease.cacheDir);
-            recordGateResultsToLedger(ctx, generation, 'unit', unit.id, det.results);
-            if (det.passed) {
-              overlayPassed = true;
-              runtime.activeTreeOid = candidate;
-              runtime.detResults = det.results;
-              runtime.evidenceClass = det.evidenceClass;
-            } else {
-              updateGroup(idx, {
-                status: 'failed',
-                candidateTree: candidate,
-                candidateBaseTree: runtime.activeTreeOid,
-                failure: buildDiagnosticPack(det.failedResults).summary,
-              });
-            }
-          }
+          const overlayPassed = outcome.candidateTree
+            ? await overlayRebasedCandidate(idx, base, outcome.candidateTree, outcome.paths)
+            : false;
           if (!overlayPassed) await verifyRetainedTree(runtime, runtime.activeTreeOid);
           updateGroup(idx, { apiRequestId: undefined });
           auditWip = markAuditApiRequestApplied(auditWip, requestId, runtime.activeTreeOid);
