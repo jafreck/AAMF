@@ -35,8 +35,7 @@ export async function publishCertifiedUnit(
     ctx, plan, unit, generation, runPlanHash, unitTasks, branch, state,
     workspacePackageNames, safeCuts, cutCounter, getUnitLease,
   } = handle;
-  const existingRow = ctx.ledger.getUnit(unit.id);
-  const unitVersion = Math.max(1, (existingRow?.unitVersion ?? 0) + 1);
+  const unitVersion = await ctx.gitRepo.nextUnitVersion(unit.id, ctx.ledger.getUnit(unit.id)?.unitVersion);
   const profileFingerprint = computeProfileFingerprint(ctx);
   const prereqContracts: Record<string, string> = {};
   for (const depId of unit.dependsOn) {
@@ -181,7 +180,7 @@ export async function publishCertifiedUnit(
             treeOid,
             commitOid,
             status: gateOutcome.certStatus,
-            unitVersion,
+            unitVersion: receipt.unitMeta?.unitVersion ?? unitVersion,
             dependencyVersions: { ...dependencyVersions },
             profileFingerprint,
             evidenceClass: gateOutcome.evidenceClass,
