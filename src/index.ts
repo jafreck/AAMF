@@ -170,9 +170,12 @@ export function formatRunResult(result: RuntimeRunResult): string {
     }
     return lines.join('\n');
   }
-  const lines = [
-    chalk.green(`Migration run ${result.runId} completed (generation ${result.generation}).`),
-  ];
+  const header = result.status === 'stopped'
+    ? chalk.yellow(
+        `Migration run ${result.runId} stopped${result.stoppedAt ? ` at --until ${result.stoppedAt}` : ''} (generation ${result.generation}).`,
+      )
+    : chalk.green(`Migration run ${result.runId} completed (generation ${result.generation}).`);
+  const lines = [header];
   if (result.stage3) {
     lines.push(
       `  Tasks integrated: ${result.stage3.integratedTasks.length}, Units certified: ${result.stage3.certifiedUnits.length}`,

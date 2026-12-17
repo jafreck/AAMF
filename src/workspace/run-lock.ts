@@ -17,6 +17,7 @@ import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { Logger } from '../logging/logger.js';
+import { bestEffortCleanup } from '../util/error-policy.js';
 import { ensureDir } from '../util/fs.js';
 
 const CORRUPT_LOCK_GRACE_MS = 50;
@@ -283,7 +284,7 @@ export class RunLock {
       }
       throw new Error(`Failed to acquire run lock at ${this.lockPath}`);
     } finally {
-      await unlink(tmpPath).catch(() => undefined);
+      await bestEffortCleanup(`unlink temp lock file ${tmpPath}`, () => unlink(tmpPath), this.logger);
     }
   }
 
@@ -430,7 +431,11 @@ export class RunLockSet {
     try {
       await targetLock.acquire();
     } catch (err) {
-      await stateLock.release().catch(() => undefined);
+      await bestEffortCleanup(
+        `release state lock after target lock failure`,
+        () => stateLock.release(),
+        options.logger,
+      );
       throw err;
     }
     return new RunLockSet(stateLock, targetLock, canonicalTargetPath);

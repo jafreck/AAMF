@@ -59,8 +59,8 @@ it('resumes with SQLite and atomically written state that never touch the host f
   const ws = await harness.setupWorkspace({ label: 'virtual-state-resume' });
   const dbPath = join(ws.stateDir, 'run.db');
   await expect(ws.makeRuntime().inspect('overview')).rejects.toThrow('No AAMF run ledger');
-  expect((await ws.makeRuntime().run({ until: 'plan' })).status).toBe('completed');
-  expect((await ws.makeRuntime().resume({ until: 'skeleton' })).status).toBe('completed');
+  expect((await ws.makeRuntime().run({ until: 'plan' })).status).toBe('stopped');
+  expect((await ws.makeRuntime().resume({ until: 'skeleton' })).status).toBe('stopped');
   expect(await ws.makeRuntime().inspect('safe-points')).toEqual(expect.arrayContaining([
     expect.objectContaining({ name: 'plan' }),
     expect.objectContaining({ name: 'skeleton' }),
