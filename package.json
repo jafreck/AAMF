@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@cadre-dev/framework": "0.11.0",
-    "@jafreck/lore": "0.8.0",
+    "@jafreck/lore": "0.8.1",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
     "date-fns": "^4.4.0",
