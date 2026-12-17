@@ -13,19 +13,22 @@
 
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   MAX_WORK_PACKAGES_PER_BATCH,
   STAGE4_FLOW_ID,
   STAGE4_STATE_METADATA_KEY,
+  STAGE5_STATE_METADATA_KEY,
   buildSourceContextSection,
   createStage5CrossUnitAuditState,
   hydrateStage5AuditState,
   partitionFindingsDeterministically,
   serializeStage5AuditState,
+  stage5ScopeFlowId,
 } from '../../../src/pipeline/index.js';
 import {
   Stage4FlowStateSchema,
+  Stage5FlowStateSchema,
   parseMigrationSpec,
   type CompilationUnitSpec,
   type GateFinding,
@@ -212,6 +215,79 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
 });
 
 describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resolution runtime behavior', () => {
+  it.each([1, 2])('recovers a Git promotion before batch checkpoint persistence without duplicate promotion (concurrency %i)', async (concurrency) => {
+    const label = `promotion-checkpoint-crash-${concurrency}`;
+    const ws = await harness.setupWorkspace({ label, concurrency, maxConvergenceRounds: 4 });
+    await ws.makeRuntime().run({ until: 'oracle' });
+    const calls: string[] = [];
+    const audit = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      if (!isStage5AuditRequest(req)) return makePassingAudit();
+      const core = await readFile(join(req.cwd, 'crates/core/src/impl_core.rs'), 'utf8');
+      const app = await readFile(join(req.cwd, 'crates/app/src/impl_app.rs'), 'utf8');
+      const findings: GateFinding[] = [];
+      if (!core.includes('PROMOTION_CORE')) findings.push({
+        id: 'parity:core:promotion', severity: 'critical', category: 'parity',
+        filePath: 'crates/core/src/impl_core.rs', repairPaths: ['crates/core/src/impl_core.rs'], message: 'Fix core',
+      });
+      if (!app.includes('PROMOTION_APP')) findings.push({
+        id: 'parity:app:promotion', severity: 'major', category: 'parity',
+        filePath: 'crates/app/src/impl_app.rs', repairPaths: ['crates/app/src/impl_app.rs'], message: 'Fix app',
+      });
+      return makeStage5AuditResponse(req, findings);
+    };
+    const resolver = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      calls.push(req.taskId ?? '');
+      if (req.prompt.includes('`parity:core:promotion`')) {
+        await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* PROMOTION_CORE */ 1 }\n');
+      } else {
+        expect(req.prompt).toContain('`parity:app:promotion`');
+        await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* PROMOTION_APP */ 1 }\n');
+      }
+      return makeResolverOk('Fixed promotion finding');
+    };
+    const createGitRepo = harness.fakeWs.runtimeOptions.createGitRepo;
+    let crashed = false;
+    const spy = vi.spyOn(harness.fakeWs.runtimeOptions, 'createGitRepo').mockImplementation((options) => {
+      const repo = createGitRepo(options);
+      const promote = repo.promote.bind(repo);
+      repo.promote = async (ledger, request) => {
+        const result = await promote(ledger, request);
+        if (!crashed && request.opId?.startsWith('remediation:stage5-batch-verified-r')) {
+          crashed = true;
+          throw new Error('simulated crash after Git promotion before batch checkpoint');
+        }
+        return result;
+      };
+      return repo;
+    });
+    try {
+      await expect(ws.makeRuntime({ auditor: audit, resolver }).resume({ until: 'verified' })).rejects.toThrow('simulated crash');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(crashed).toBe(true);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const snapshot = ledger.getFlowSnapshot(stage5ScopeFlowId('verified'));
+    const persisted = Stage5FlowStateSchema.parse((snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_STATE_METADATA_KEY]);
+    expect(persisted.activeBatch?.packages.every((p) => p.status === 'pending')).toBe(true);
+    const oldFence = persisted.activeBatch!.lastPromotedCommit;
+    const before = ledger.getCommittedReceipts().filter((r) => r.receipt.opId.startsWith('remediation:stage5-batch-verified-r'));
+    expect(before).toHaveLength(1);
+    expect(before[0]!.receipt.expectedParentCommit).toBe(oldFence);
+    ledger.close();
+
+    const resumed = await ws.makeRuntime({ auditor: audit, resolver }).resume({ until: 'verified' });
+    expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(calls.filter((id) => id.includes('wp-1'))).toHaveLength(1);
+    expect(calls.filter((id) => id.includes('wp-2'))).toHaveLength(1);
+    const afterLedger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    const receipts = afterLedger.getCommittedReceipts().filter((r) => r.receipt.opId.startsWith('remediation:stage5-batch-verified-r'));
+    expect(receipts).toHaveLength(concurrency === 1 ? 2 : 1);
+    expect(receipts[0]!.receipt.opId).toContain(concurrency === 1 ? ':package:wp-1' : ':wave:wp-1,wp-2');
+    if (concurrency === 1) expect(receipts[1]!.receipt.opId).toContain(':package:wp-2');
+    afterLedger.close();
+  });
+
   it('blocks a prohibited serial manifest repair before build while preserving targeted lockfile updates', async () => {
     const label = 'guard-serial-manifest';
     const ws = await harness.setupWorkspace({
