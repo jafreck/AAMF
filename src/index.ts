@@ -13,6 +13,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { Command } from 'commander';
+import type { WideUnitModeThresholds } from './analysis/dag-scheduler.js';
 import type { LogLevel } from './logging/events.js';
 import { Logger } from './logging/logger.js';
 import {
@@ -468,21 +469,32 @@ export function createCli(deps: CliDependencies = {}): Command {
         const projectName = spec?.projectName ?? 'migration-plan';
         const stateDir = spec ? resolve(spec.pipeline.stateDir) : undefined;
         const planPath = opts.plan ? resolve(opts.plan) : undefined;
+        const wideUnitThresholds = spec?.pipeline.wideUnit;
+        // The observability plan loader accepts optional thresholds; older implementations may ignore them.
+        const loadPlanSnapshot: (
+          path: string,
+          name?: string,
+          thresholds?: WideUnitModeThresholds,
+        ) => ReturnType<typeof loadSnapshotFromPlanFile> = loadSnapshotFromPlanFile;
 
         if (opts.output) {
           const outPath = resolve(opts.output);
           const loaded = planPath
-            ? await loadSnapshotFromPlanFile(planPath, projectName)
+            ? (wideUnitThresholds
+                ? await loadPlanSnapshot(planPath, projectName, wideUnitThresholds)
+                : await loadSnapshotFromPlanFile(planPath, projectName))
             : (stateDir
                 ? await loadSnapshotFromStateDir(stateDir, projectName, {
                     ...(spec ? { maxConvergenceRounds: spec.verification.maxConvergenceRounds } : {}),
+                    ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
                   })
                 : undefined)
               ?? createWaitingSnapshot(projectName);
-          const snapshot =
-            spec && loaded.maxWorkers === undefined
-              ? { ...loaded, maxWorkers: spec.agents.concurrency }
-              : loaded;
+          const snapshot = {
+            ...loaded,
+            ...(spec && loaded.maxWorkers === undefined ? { maxWorkers: spec.agents.concurrency } : {}),
+            ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
+          };
           await ensureDir(dirname(outPath));
           await atomicWrite(outPath, await renderMigrationVisualizerHtml(snapshot));
           stdout(chalk.green(`Exported migration visualization to ${outPath}`));
@@ -499,6 +511,7 @@ export function createCli(deps: CliDependencies = {}): Command {
                 maxConvergenceRounds: spec.verification.maxConvergenceRounds,
               }
             : {}),
+          ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
           host: opts.host,
           port,
         });
