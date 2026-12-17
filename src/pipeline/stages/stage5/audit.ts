@@ -40,7 +40,14 @@ import { auditorOutputToGateResult } from '../../../verification/workspace/diagn
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 
 const MAX_SHARD_RETRIES = 1;
-const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
+export const MAX_SHARD_OBLIGATIONS_IN_PROMPT = 60;
+const STAGE5_REVERIFIABLE_OBLIGATION_KINDS = new Set<ObligationRecord['kind']>([
+  'entry-point',
+  'non-code-asset',
+  'boundary-contract',
+  'build-profile',
+  'audit-debt',
+]);
 const MAX_MAPPED_SOURCE_REFS_PER_SHARD = 25;
 const MAX_STAGE4_HOTSPOTS_IN_PROMPT = 25;
 const MAX_CONFIRMATION_DIFF_CHARS = 24_000;
@@ -106,6 +113,7 @@ export interface Stage5AuditShardState {
   lastPassed: boolean;
   pendingConfirmation?: boolean;
   debtEvidence?: Record<string, string>;
+  coveredObligationIds?: readonly string[];
   lastCheckedFiles: readonly string[];
   lastCheckedSymbols: readonly string[];
 }
@@ -208,6 +216,7 @@ interface ShardRunContext extends RunShardedCrossUnitAuditInput {
 
 interface ShardLaunchOutcome {
   readonly effectiveOutput?: AuditorOutput;
+  readonly coveredObligationIds?: readonly string[];
   readonly errorMessage?: string;
 }
 
@@ -700,6 +709,9 @@ export function serializeStage5AuditState(
       lastPassed: st.lastPassed,
       ...(st.pendingConfirmation ? { pendingConfirmation: true } : {}),
       ...(st.debtEvidence ? { debtEvidence: { ...st.debtEvidence } } : {}),
+      ...(st.coveredObligationIds && st.coveredObligationIds.length > 0
+        ? { coveredObligationIds: [...st.coveredObligationIds] }
+        : {}),
       lastCheckedFiles: [...st.lastCheckedFiles],
       lastCheckedSymbols: [...st.lastCheckedSymbols],
     });
@@ -729,6 +741,7 @@ export function hydrateStage5AuditState(
     st.lastPassed = snap.lastPassed;
     st.pendingConfirmation = snap.pendingConfirmation;
     st.debtEvidence = snap.debtEvidence ? { ...snap.debtEvidence } : undefined;
+    st.coveredObligationIds = snap.coveredObligationIds ? [...snap.coveredObligationIds] : undefined;
     st.lastCheckedFiles = [...snap.lastCheckedFiles];
     st.lastCheckedSymbols = [...snap.lastCheckedSymbols];
   }
@@ -1065,40 +1078,83 @@ function auditShardObligationPriority(ob: ObligationRecord): number {
   }
 }
 
+function chunkItems<T>(items: readonly T[], size: number): readonly (readonly T[])[] {
+  const safeSize = Math.max(1, size);
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
 /**
- * Select only genuinely open, shard-relevant obligations for a Stage 5
- * cross-unit audit shard.
+ * Collect ALL open (and optionally stale-tree Stage 5 reverifiable) obligations
+ * relevant to `shard` in deterministic priority order — never truncating.
  */
-export function selectStage5AuditShardObligations(
+export function collectStage5AuditShardObligations(
   allObligations: readonly ObligationRecord[],
   shard: Stage5CrossUnitAuditShard,
+  options?: { readonly expectedTreeOid?: string },
 ): readonly ObligationRecord[] {
   const routedIds = new Set(shard.routedObligations.map((ob) => ob.id));
-  const openRelevant = allObligations.filter((ob) =>
-    ob.status === 'open' && (ob.kind !== 'audit-debt' || routedIds.has(ob.id)),
-  );
+  const expectedTreeOid = options?.expectedTreeOid;
+  const relevant = allObligations.filter((ob) => {
+    const needsAudit =
+      ob.status === 'open'
+      || (
+        expectedTreeOid !== undefined
+        && ob.status === 'discharged'
+        && ob.evidenceTreeOid !== expectedTreeOid
+        && STAGE5_REVERIFIABLE_OBLIGATION_KINDS.has(ob.kind)
+      );
+    return needsAudit && (ob.kind !== 'audit-debt' || routedIds.has(ob.id));
+  });
 
   let scoped: ObligationRecord[];
   if (shard.unitId) {
-    scoped = openRelevant.filter(
+    scoped = relevant.filter(
       (ob) =>
         ob.unitId === shard.unitId
         || ob.kind === 'build-profile'
         || (ob.kind === 'boundary-contract' && ob.unitId === undefined),
     );
   } else if (shard.kind === 'workspace-seam' && !shard.watchedPaths.includes('*')) {
-    scoped = openRelevant.filter((ob) => ob.unitId === undefined || routedIds.has(ob.id));
+    scoped = relevant.filter((ob) => ob.unitId === undefined || routedIds.has(ob.id));
   } else {
-    scoped = openRelevant;
+    scoped = relevant;
   }
 
-  return scoped
-    .sort(
-      (a, b) =>
-        auditShardObligationPriority(a) - auditShardObligationPriority(b)
-        || a.id.localeCompare(b.id),
-    )
-    .slice(0, MAX_SHARD_OBLIGATIONS_IN_PROMPT);
+  return scoped.sort(
+    (a, b) =>
+      auditShardObligationPriority(a) - auditShardObligationPriority(b)
+      || a.id.localeCompare(b.id),
+  );
+}
+
+/**
+ * Partition all shard-relevant obligations into prompt-sized batches
+ * (`<= MAX_SHARD_OBLIGATIONS_IN_PROMPT`) so no open obligation is ever
+ * silently dropped past 60.
+ */
+export function partitionStage5AuditShardObligations(
+  allObligations: readonly ObligationRecord[],
+  shard: Stage5CrossUnitAuditShard,
+  options?: { readonly expectedTreeOid?: string; readonly maxPerBatch?: number },
+): readonly (readonly ObligationRecord[])[] {
+  const all = collectStage5AuditShardObligations(allObligations, shard, options);
+  return chunkItems(all, options?.maxPerBatch ?? MAX_SHARD_OBLIGATIONS_IN_PROMPT);
+}
+
+/**
+ * Select the highest-priority single prompt batch of shard-relevant obligations
+ * (`<= MAX_SHARD_OBLIGATIONS_IN_PROMPT`). Use `partitionStage5AuditShardObligations`
+ * when executing all batches to guarantee complete obligation coverage.
+ */
+export function selectStage5AuditShardObligations(
+  allObligations: readonly ObligationRecord[],
+  shard: Stage5CrossUnitAuditShard,
+): readonly ObligationRecord[] {
+  return partitionStage5AuditShardObligations(allObligations, shard)[0] ?? [];
 }
 
 function auditCoverageError(
@@ -1140,24 +1196,21 @@ function discoveryEvidenceError(
   return undefined;
 }
 
-async function launchShardWithRetry(
+async function launchSingleShardBatch(
   env: ShardRunContext,
-  planItem: PlannedShard,
+  batchShard: Stage5CrossUnitAuditShard,
+  batchObligations: readonly ObligationRecord[],
   leasePath: string,
-): Promise<ShardLaunchOutcome> {
+  batchMeta?: { readonly index: number; readonly total: number },
+): Promise<{ readonly effectiveOutput?: AuditorOutput; readonly errorMessage?: string }> {
   const { ctx, scopeLabel, treeOid, generation, attempt, effectivePass, operatorOraclePassed, invalidFindings } = env;
-  const { shard } = planItem;
-  const workspaceUnit = shard.unitId ? undefined : buildStage4WorkspaceUnitPrefix(ctx);
-  const shardObligations = selectStage5AuditShardObligations(
-    ctx.obligationLedger.list(),
-    shard,
-  ).filter((ob) => ob.kind !== 'audit-debt');
+  const workspaceUnit = batchShard.unitId ? undefined : buildStage4WorkspaceUnitPrefix(ctx);
   let launched: Awaited<ReturnType<typeof ctx.launcher.launch<'auditor'>>> | undefined;
   let evidenceError: string | undefined;
 
   for (let retry = 0; retry <= MAX_SHARD_RETRIES; retry++) {
     if (ctx.signal?.aborted) {
-      throw new Error(`Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) cancelled`);
+      throw new Error(`Stage 5 cross-unit audit shard "${batchShard.id}" (${scopeLabel}) cancelled`);
     }
 
     const retryFeedback = evidenceError ?? (
@@ -1171,19 +1224,25 @@ async function launchShardWithRetry(
               : `Previous audit attempt failed (${launched.error}). Complete the seam audit cleanly and return a valid \`aamf-json\` report.`
         : undefined);
 
+    const extraSections = buildStage5AuditShardPromptSections({
+      shard: batchShard,
+      treeOid,
+      discoveryPass: effectivePass,
+      operatorOraclePassed,
+      ...(invalidFindings && invalidFindings.length > 0 ? { invalidFindings } : {}),
+      ...(retryFeedback ? { retryFeedback } : {}),
+    });
+    if (batchMeta && batchMeta.total > 1) {
+      extraSections['Obligation Coverage Batch'] =
+        `Obligation batch ${batchMeta.index + 1}/${batchMeta.total} for shard \`${batchShard.id}\` (${batchObligations.length} obligation(s), ${batchShard.routedObligations.length} routed audit obligation(s)). Verify every obligation listed in this batch.`;
+    }
+
     const prompt = await ctx.promptAssembler.assemble({
       role: 'auditor',
-      ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
+      ...(batchShard.unitId ? { unitId: batchShard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
       taskContext: {
-        ...(shardObligations.length > 0 ? { obligations: shardObligations } : {}),
-        extraSections: buildStage5AuditShardPromptSections({
-          shard,
-          treeOid,
-          discoveryPass: effectivePass,
-          operatorOraclePassed,
-          ...(invalidFindings && invalidFindings.length > 0 ? { invalidFindings } : {}),
-          ...(retryFeedback ? { retryFeedback } : {}),
-        }),
+        ...(batchObligations.length > 0 ? { obligations: batchObligations } : {}),
+        extraSections,
       },
     });
 
@@ -1192,37 +1251,126 @@ async function launchShardWithRetry(
       role: 'auditor',
       stage: 5,
       generation,
-      ...(shard.unitId ? { unitId: shard.unitId } : {}),
+      ...(batchShard.unitId ? { unitId: batchShard.unitId } : {}),
       prompt,
       workspace: leasePath,
       attempt: attempt + retry,
     });
 
     if (launched.ok) {
-      evidenceError = discoveryEvidenceError(launched.output, shard, treeOid);
+      evidenceError = discoveryEvidenceError(launched.output, batchShard, treeOid);
       if (!evidenceError) return { effectiveOutput: launched.output };
       if (retry >= MAX_SHARD_RETRIES) return { errorMessage: evidenceError };
-      ctx.logger.warn(`Stage 5 audit shard "${shard.id}" lacked evidence: ${evidenceError}; retrying once`);
+      ctx.logger.warn(`Stage 5 audit shard "${batchShard.id}" lacked evidence: ${evidenceError}; retrying once`);
       continue;
     }
     if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
       throw new Error(
-        `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) cancelled: ${launched.error}`,
+        `Stage 5 cross-unit audit shard "${batchShard.id}" (${scopeLabel}) cancelled: ${launched.error}`,
       );
     }
     if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
     ctx.logger.warn(
-      `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying shard once`,
+      `Stage 5 cross-unit audit shard "${batchShard.id}" (${scopeLabel}) attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying shard once`,
     );
   }
 
   if (launched && !launched.ok && launched.errorKind === 'semantic' && launched.output
     && !launched.output.passed && launched.output.findings.some(isBlockingFinding)
-    && !discoveryEvidenceError(launched.output, shard, treeOid)) {
+    && !discoveryEvidenceError(launched.output, batchShard, treeOid)) {
     return { effectiveOutput: launched.output };
   }
   return {
     errorMessage: launched && !launched.ok ? launched.error : 'Auditor invocation failed without output',
+  };
+}
+
+function mergeBatchAuditorOutputs(outputs: readonly AuditorOutput[]): AuditorOutput {
+  if (outputs.length === 1) return outputs[0]!;
+  const checkedFiles = new Set<string>();
+  const checkedSymbols = new Set<string>();
+  const outputFiles = new Set<string>();
+  const findings: GateFinding[] = [];
+  const verdicts: AuditorFindingVerdict[] = [];
+  const summaries: string[] = [];
+  let allPassed = true;
+  let status: AuditorOutput['status'] = 'completed';
+
+  for (const out of outputs) {
+    if (!out.passed) allPassed = false;
+    if (out.status !== 'completed' && status === 'completed') status = out.status;
+    if (out.summary.trim()) summaries.push(out.summary.trim());
+    for (const f of out.outputFiles) outputFiles.add(f);
+    for (const cf of out.coverage.checkedFiles) checkedFiles.add(cf);
+    for (const cs of out.coverage.checkedSymbols) checkedSymbols.add(cs);
+    findings.push(...out.findings);
+    if (out.verdicts) verdicts.push(...out.verdicts);
+  }
+
+  return {
+    status,
+    summary: summaries.join(' | ') || 'Merged sharded obligation audit batches',
+    outputFiles: [...outputFiles],
+    passed: allPassed,
+    coverage: {
+      checkedFiles: [...checkedFiles],
+      checkedSymbols: [...checkedSymbols],
+    },
+    findings,
+    ...(verdicts.length > 0 ? { verdicts } : {}),
+  };
+}
+
+async function launchShardWithRetry(
+  env: ShardRunContext,
+  planItem: PlannedShard,
+  leasePath: string,
+): Promise<ShardLaunchOutcome> {
+  const { ctx, treeOid } = env;
+  const { shard } = planItem;
+  const allNonDebt = collectStage5AuditShardObligations(
+    ctx.obligationLedger.list(),
+    shard,
+    { expectedTreeOid: treeOid },
+  ).filter((ob) => ob.kind !== 'audit-debt');
+  const obligationBatches = chunkItems(allNonDebt, MAX_SHARD_OBLIGATIONS_IN_PROMPT);
+  const routedBatches = chunkItems(shard.routedObligations, MAX_SHARD_OBLIGATIONS_IN_PROMPT);
+  const batchCount = Math.max(1, obligationBatches.length, routedBatches.length);
+
+  if (batchCount === 1) {
+    const single = await launchSingleShardBatch(env, shard, obligationBatches[0] ?? [], leasePath);
+    return {
+      ...single,
+      ...(single.effectiveOutput ? { coveredObligationIds: allNonDebt.map((o) => o.id) } : {}),
+    };
+  }
+
+  ctx.logger.info(
+    `Stage 5 audit shard "${shard.id}" partitioning ${allNonDebt.length} open obligation(s) and ${shard.routedObligations.length} routed obligation(s) across ${batchCount} batch(es) so none are truncated`,
+  );
+  const batchOutputs: AuditorOutput[] = [];
+  for (let i = 0; i < batchCount; i++) {
+    const batchObs = obligationBatches[i] ?? [];
+    const batchRouted = routedBatches[i] ?? [];
+    const batchShard: Stage5CrossUnitAuditShard = {
+      ...shard,
+      routedObligations: batchRouted,
+    };
+    const res = await launchSingleShardBatch(env, batchShard, batchObs, leasePath, {
+      index: i,
+      total: batchCount,
+    });
+    if (!res.effectiveOutput) {
+      return {
+        errorMessage: `Obligation batch ${i + 1}/${batchCount} failed: ${res.errorMessage ?? 'unknown error'}`,
+      };
+    }
+    batchOutputs.push(res.effectiveOutput);
+  }
+
+  return {
+    effectiveOutput: mergeBatchAuditorOutputs(batchOutputs),
+    coveredObligationIds: allNonDebt.map((o) => o.id),
   };
 }
 
@@ -1238,6 +1386,7 @@ function evaluateShardOutput(
 
   st.pendingConfirmation = false;
   st.debtEvidence = undefined;
+  st.coveredObligationIds = undefined;
   if (!effectiveOutput) {
     st.lastPassed = false;
     return {
@@ -1313,6 +1462,9 @@ function evaluateShardOutput(
     st.debtEvidence = Object.fromEntries((effectiveOutput.verdicts ?? [])
       .filter((v) => debtIds.has(v.findingId) && v.status !== 'incomplete')
       .map((v) => [v.findingId, v.evidence]));
+    const covered = new Set<string>(outcome.coveredObligationIds ?? []);
+    for (const id of Object.keys(st.debtEvidence)) covered.add(id);
+    st.coveredObligationIds = [...covered].sort((a, b) => a.localeCompare(b));
     st.lastCheckedFiles = checkedFiles;
     st.lastCheckedSymbols = checkedSymbols;
   } else {

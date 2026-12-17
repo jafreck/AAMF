@@ -15,6 +15,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
+  ObligationWitnessSchema,
   PromotionReceiptSchema,
   Stage4PendingSerialHandoffSchema,
   UnitCertificateSchema,
@@ -24,6 +25,7 @@ import {
   type ObligationKind,
   type ObligationRecord,
   type ObligationStatus,
+  type ObligationWitness,
   type PromotionKind,
   type PromotionReceipt,
   type SafePointKind,
@@ -1173,9 +1175,20 @@ export class RunLedger {
             )
             .run(commitOid, parsed.generation, parsed.unitId);
         }
+        const supersedeSummary = `Superseded by Unit Gate audit (${parsed.unitMeta?.status ?? 'certified'}) for unit "${parsed.unitId}"`;
+        const supersedeWitness: ObligationWitness = {
+          kind: 'unit-certificate',
+          treeOid: parsed.resultTreeOid,
+          unitId: parsed.unitId,
+          unitVersion: parsed.unitMeta?.unitVersion ?? 1,
+          certCommitOid: commitOid,
+          ...(parsed.unitMeta?.evidenceClass ? { evidenceClass: parsed.unitMeta.evidenceClass } : {}),
+          ...(parsed.unitMeta?.status ? { status: parsed.unitMeta.status } : {}),
+          summary: supersedeSummary,
+        };
         this.db.prepare(`UPDATE obligations SET status = 'discharged', evidence_tree = ?, evidence_json = ?, generation = ?, updated_at = ?
           WHERE unit_id = ? AND kind = 'audit-debt' AND status = 'open' AND substr(obligation_id, 1, ?) = ?`)
-          .run(parsed.resultTreeOid, JSON.stringify(`Superseded by Unit Gate audit (${parsed.unitMeta?.status ?? 'certified'}) for unit "${parsed.unitId}"`), parsed.generation, now, parsed.unitId, `audit-debt:${parsed.unitId}:task:`.length, `audit-debt:${parsed.unitId}:task:`);
+          .run(parsed.resultTreeOid, serializeObligationEvidence(supersedeSummary, supersedeWitness), parsed.generation, now, parsed.unitId, `audit-debt:${parsed.unitId}:task:`.length, `audit-debt:${parsed.unitId}:task:`);
       } else if (parsed.kind === 'api-evolution' && parsed.unitId) {
         const metaInfo = parsed.unitMeta;
         const existingTargetRow = this.db
@@ -1536,7 +1549,7 @@ export class RunLedger {
           obligation.unitId ?? null,
           obligation.status,
           obligation.evidenceTreeOid ?? null,
-          obligation.evidence !== undefined ? JSON.stringify(obligation.evidence) : null,
+          serializeObligationEvidence(obligation.evidence, obligation.witness),
           obligation.waiverReason ?? null,
           expectedGeneration,
           now,
@@ -2698,6 +2711,7 @@ export class RunLedger {
     const evidenceTreeOid = optStr(row['evidence_tree']);
     const evidenceRaw = optStr(row['evidence_json']);
     const waiverReason = optStr(row['waiver_reason']);
+    const decoded = deserializeObligationEvidence(evidenceRaw);
     return {
       id: str(row['obligation_id']),
       kind: str(row['kind']) as ObligationKind,
@@ -2706,7 +2720,8 @@ export class RunLedger {
       ...(unitId !== undefined ? { unitId } : {}),
       status: str(row['status']) as ObligationStatus,
       ...(evidenceTreeOid !== undefined ? { evidenceTreeOid } : {}),
-      ...(evidenceRaw !== undefined ? { evidence: parseJson<string>(evidenceRaw) } : {}),
+      ...(decoded.evidence !== undefined ? { evidence: decoded.evidence } : {}),
+      ...(decoded.witness !== undefined ? { witness: decoded.witness } : {}),
       ...(waiverReason !== undefined ? { waiverReason } : {}),
     };
   }
@@ -2816,3 +2831,42 @@ export class RunLedger {
     };
   }
 }
+
+function serializeObligationEvidence(
+  evidence: string | undefined,
+  witness: ObligationWitness | undefined,
+): string | null {
+  if (witness !== undefined) {
+    const validated = ObligationWitnessSchema.parse(witness);
+    return JSON.stringify({
+      ...(evidence !== undefined ? { text: evidence } : {}),
+      witness: validated,
+    });
+  }
+  return evidence !== undefined ? JSON.stringify(evidence) : null;
+}
+
+function deserializeObligationEvidence(raw: string | undefined): {
+  readonly evidence?: string;
+  readonly witness?: ObligationWitness;
+} {
+  if (raw === undefined) return {};
+  const parsed = parseJson<unknown>(raw);
+  if (typeof parsed === 'string') {
+    return { evidence: parsed };
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    if ('witness' in obj && obj['witness'] !== undefined) {
+      const witness = ObligationWitnessSchema.parse(obj['witness']);
+      const text = typeof obj['text'] === 'string' ? obj['text'] : witness.summary;
+      return { evidence: text, witness };
+    }
+    if ('kind' in obj) {
+      const witness = ObligationWitnessSchema.parse(obj);
+      return { evidence: witness.summary, witness };
+    }
+  }
+  throw new Error('Invalid persisted obligation evidence_json payload');
+}
+

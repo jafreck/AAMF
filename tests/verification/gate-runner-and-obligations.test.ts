@@ -428,4 +428,97 @@ describe('ObligationLedger', () => {
     expect(() => ledger.discharge('unknown-id', TREE_OID)).toThrow(/not found/);
     expect(typeof vi.fn).toBe('function');
   });
+
+  it('enforces typed attributable ObligationWitness validation and rejects rubber-stamp or mismatched discharges', () => {
+    const ledger = new ObligationLedger();
+    ledger.seed([
+      { id: 'ob-cmd', kind: 'build-profile', subject: 'default' },
+      { id: 'ob-audit', kind: 'entry-point', subject: 'src/main.c' },
+      { id: 'ob-art', kind: 'non-code-asset', subject: 'assets/schema.json' },
+      { id: 'ob-cert', kind: 'source-file', subject: 'src/core.c', unitId: 'core' },
+      { id: 'ob-oracle', kind: 'audit-debt', subject: 'parity debt', unitId: 'core' },
+      { id: 'ob-task', kind: 'skeleton-placeholder', subject: 'stub', unitId: 'core', ownerTaskId: 't1' },
+    ]);
+
+    // Reject rubber-stamp and blank strings
+    expect(() => ledger.discharge('ob-cmd', TREE_OID, 'Verified during Stage 5 certification')).toThrow(/rubber-stamp/);
+    expect(() => ledger.discharge('ob-cmd', TREE_OID, '   ')).toThrow(/non-empty evidence/);
+
+    // Reject witness whose treeOid disagrees with explicit evidenceTreeOid
+    expect(() =>
+      ledger.discharge('ob-cmd', TREE_OID, {
+        kind: 'command',
+        treeOid: OTHER_TREE_OID,
+        gateName: 'verified-build',
+        passed: true,
+        summary: 'build passed',
+      }),
+    ).toThrow(/does not match/);
+
+    // All 6 discriminated witness kinds succeed and store typed witnesses
+    const cmdRec = ledger.discharge('ob-cmd', {
+      kind: 'command',
+      treeOid: TREE_OID,
+      gateName: 'verified-build',
+      command: 'cargo build',
+      exitCode: 0,
+      passed: true,
+      verificationProfileId: 'prof-1',
+      summary: 'Build passed on host',
+    });
+    expect(cmdRec.witness?.kind).toBe('command');
+    expect(cmdRec.evidenceTreeOid).toBe(TREE_OID);
+
+    const auditRec = ledger.discharge('ob-audit', {
+      kind: 'auditor-verdict',
+      treeOid: TREE_OID,
+      shardId: 'workspace-seam',
+      verdict: 'verified',
+      evidenceText: 'Checked crates/app/src/main.rs',
+      summary: 'Entry point verified by workspace-seam shard',
+    });
+    expect(auditRec.witness?.kind).toBe('auditor-verdict');
+
+    const artRec = ledger.discharge('ob-art', {
+      kind: 'verified-artifact',
+      treeOid: TREE_OID,
+      paths: ['assets/schema.json'],
+      blobOids: { 'assets/schema.json': 'b'.repeat(40) },
+      summary: 'Asset verified in Git tree',
+    });
+    expect(artRec.witness?.kind).toBe('verified-artifact');
+
+    const certRec = ledger.discharge('ob-cert', {
+      kind: 'unit-certificate',
+      treeOid: TREE_OID,
+      unitId: 'core',
+      unitVersion: 1,
+      certCommitOid: 'c'.repeat(40),
+      evidenceClass: 'unit-tests-only',
+      status: 'certified',
+      summary: 'Certified in unit core@v1',
+    });
+    expect(certRec.witness?.kind).toBe('unit-certificate');
+
+    const oracleRec = ledger.discharge('ob-oracle', {
+      kind: 'behavioral-oracle',
+      treeOid: TREE_OID,
+      gateName: 'verified-oracle',
+      commandsRun: ['verify', 'differential'],
+      verificationProfileId: 'prof-1',
+      summary: 'Confirmed by differential oracle',
+    });
+    expect(oracleRec.witness?.kind).toBe('behavioral-oracle');
+
+    const taskRec = ledger.discharge('ob-task', {
+      kind: 'task-completion',
+      treeOid: TREE_OID,
+      taskId: 't1',
+      unitId: 'core',
+      summary: 'Implemented by task t1',
+    });
+    expect(taskRec.witness?.kind).toBe('task-completion');
+
+    expect(ledger.assertClosed(TREE_OID).closed).toBe(true);
+  });
 });

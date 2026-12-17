@@ -19,8 +19,7 @@ import type {
 import type { GitWorkspaceRepo } from '../workspace/git-repo.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { CostBreakdown, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
-import { computeObligationClosure, openAuditDebtUnits, type ClosureReport, type ObligationLedger } from '../verification/obligation-ledger.js';
-import { explainAssuranceLevel } from '../verification/oracle.js';
+import { evaluateRunAssurance, type ClosureReport, type ObligationLedger } from '../verification/index.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
 
@@ -130,11 +129,6 @@ export class ReportGenerator {
     const obligationRecords = input.obligationLedger
       ? input.obligationLedger.list()
       : input.ledger.listObligations();
-    const unitEvidenceTrees = new Map(unitCertificates.map((cert) => [cert.unitId, cert.treeOid]));
-    const historicalUnitEvidence = new Map(safePoints.flatMap((sp) => sp.unitCerts.map((cert) => [cert.treeOid, cert.unitId] as const)));
-    const closure = input.obligationLedger
-      ? input.obligationLedger.assertClosed(finalTreeOid || undefined, unitEvidenceTrees, historicalUnitEvidence)
-      : computeObligationClosure(obligationRecords, finalTreeOid || undefined, unitEvidenceTrees, historicalUnitEvidence);
 
     const gateRows = input.ledger.listGateResults({ generation });
     const gateResults: GateResult[] = gateRows.map((row) => ({
@@ -149,13 +143,15 @@ export class ReportGenerator {
       ...(row.deferralReason !== undefined ? { deferralReason: row.deferralReason } : {}),
     }));
 
-    const assurance = explainAssuranceLevel({
-      verificationProfileId: input.verificationProfileId,
+    const assurance = evaluateRunAssurance({
+      ...(input.verificationProfileId !== undefined ? { verificationProfileId: input.verificationProfileId } : {}),
       finalTreeOid,
       gateResults,
-      obligationClosure: closure,
-      openAuditDebtUnits: openAuditDebtUnits(unitCertificates, obligationRecords, finalTreeOid || undefined),
+      obligations: obligationRecords,
+      unitCertificates,
+      safePoints,
     });
+    const closure = assurance.closure;
 
     const unverifiedBuildProfiles = obligationRecords.filter(
       (r) => r.status === 'unverified' && r.kind === 'build-profile',
@@ -262,6 +258,9 @@ export class ReportGenerator {
       `- **Waived**: ${report.obligations.closure.waived}`,
       `- **Unverified**: ${report.obligations.closure.unverified}`,
       `- **Open**: ${report.obligations.closure.open}`,
+      ...(report.obligations.closure.mismatchedTreeIds.length > 0
+        ? [`- **Stale/Mismatched Tree Evidence**: ${report.obligations.closure.mismatchedTreeIds.length} (${report.obligations.closure.mismatchedTreeIds.join(', ')})`]
+        : []),
       '',
     );
 

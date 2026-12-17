@@ -10,6 +10,7 @@ import {
 import type { ClosureReport } from '../../src/verification/obligation-ledger.js';
 import {
   computeAssuranceLevel,
+  explainAssuranceLevel,
   OracleRunner,
   verifyBaselineIntegrity,
 } from '../../src/verification/oracle.js';
@@ -312,6 +313,36 @@ describe('computeAssuranceLevel', () => {
       gateResults: [testGate, auditGate, operatorOracleGate],
       obligationClosure: { ...CLOSED_LEDGER, unverified: 1, unverifiedIds: ['ob-win'] },
     })).toBe('unverified');
+
+    // Mismatched-tree closure failures accurately report stale/mismatched evidence IDs (not just "0 open")
+    const mismatchExplanation = explainAssuranceLevel({
+      finalTreeOid: FINAL_TREE,
+      gateResults: [testGate, auditGate, operatorOracleGate],
+      obligationClosure: {
+        ...CLOSED_LEDGER,
+        closed: false,
+        mismatchedTreeIds: ['entry-point:main', 'non-code-asset:LICENSE'],
+      },
+    });
+    expect(mismatchExplanation.level).toBe('unverified');
+    expect(mismatchExplanation.reasons[0]).toBe(
+      'obligation ledger is not closed (0 open; 2 stale/mismatched tree evidence: entry-point:main, non-code-asset:LICENSE)',
+    );
+
+    // Truncates cleanly past 5 mismatched IDs
+    const manyMismatch = explainAssuranceLevel({
+      finalTreeOid: FINAL_TREE,
+      gateResults: [testGate, auditGate],
+      obligationClosure: {
+        ...CLOSED_LEDGER,
+        closed: false,
+        open: 1,
+        openIds: ['entry-point:cli'],
+        mismatchedTreeIds: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'],
+      },
+    });
+    expect(manyMismatch.reasons[0]).toContain('1 open: entry-point:cli');
+    expect(manyMismatch.reasons[0]).toContain('7 stale/mismatched tree evidence: m1, m2, m3, m4, m5, +2 more');
   });
 });
 

@@ -4,7 +4,14 @@
  * @module verification/obligation-ledger
  */
 
-import type { ObligationKind, ObligationRecord, ObligationStatus, UnitCertificate } from '../spec/contracts.js';
+import {
+  ObligationWitnessSchema,
+  type ObligationKind,
+  type ObligationRecord,
+  type ObligationStatus,
+  type ObligationWitness,
+  type UnitCertificate,
+} from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
 
 export interface SeedObligationInput {
@@ -81,17 +88,19 @@ export function computeObligationClosure(
   for (const rec of records) {
     if (rec.status === 'discharged') {
       discharged++;
-      const unitEvidence = rec.kind === 'source-file' && unitTrees
+      const isUnitScopedArtifact = rec.kind === 'source-file' || rec.kind === 'skeleton-placeholder';
+      const unitEvidence = isUnitScopedArtifact && unitTrees
         ? rec.unitId !== undefined ? unitTrees.get(rec.unitId)
           : [...unitTrees.values()].find((tree) => tree === rec.evidenceTreeOid)
         : undefined;
       const historicalUnit = rec.evidenceTreeOid ? historicalUnits?.get(rec.evidenceTreeOid) : undefined;
-      const recertifiedUnit = rec.kind === 'source-file' && historicalUnit && unitTrees?.has(historicalUnit)
+      const recertifiedUnit = isUnitScopedArtifact && historicalUnit && unitTrees?.has(historicalUnit)
         && (rec.unitId === undefined || rec.unitId === historicalUnit);
       const retiredUnit = taskDeferredAuditUnit(rec);
       const retiredAtUnitCertificate = retiredUnit !== undefined && rec.evidenceTreeOid !== undefined
         && unitTrees?.get(retiredUnit) === rec.evidenceTreeOid;
-      if (!rec.evidenceTreeOid || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid
+      const witnessTreeMismatch = rec.witness !== undefined && rec.witness.treeOid !== rec.evidenceTreeOid;
+      if (!rec.evidenceTreeOid || witnessTreeMismatch || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid
         && rec.evidenceTreeOid !== unitEvidence && !recertifiedUnit && !retiredAtUnitCertificate)) mismatchedTreeIds.push(rec.id);
     } else if (rec.status === 'waived') waived++;
     else if (rec.status === 'unverified') {
@@ -282,12 +291,75 @@ export class ObligationLedger {
       .map((r) => ({ ...r }));
   }
 
-  /** Discharge an obligation with concrete `evidenceTreeOid` (throws if missing). */
-  discharge(id: string, evidenceTreeOid: string, evidence?: string): ObligationRecord {
+  /** Discharge an obligation with a typed attributable witness or concrete `evidenceTreeOid` (throws if missing/invalid). */
+  discharge(id: string, witness: ObligationWitness): ObligationRecord;
+  discharge(id: string, evidenceTreeOid: string, evidence?: string | ObligationWitness): ObligationRecord;
+  discharge(
+    id: string,
+    evidenceTreeOidOrWitness: string | ObligationWitness,
+    evidenceOrWitness?: string | ObligationWitness,
+  ): ObligationRecord {
     const existing = this.requireRecord(id);
-    const trimmed = evidenceTreeOid.trim();
-    if (!trimmed) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
-    return this.put({ ...this.baseFields(existing), status: 'discharged', evidenceTreeOid: trimmed, ...(evidence !== undefined ? { evidence } : {}) });
+    if (typeof evidenceTreeOidOrWitness !== 'string') {
+      const parsed = ObligationWitnessSchema.parse(evidenceTreeOidOrWitness);
+      const trimmedTree = parsed.treeOid.trim();
+      const trimmedSummary = parsed.summary.trim();
+      if (!trimmedTree) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
+      if (!trimmedSummary) throw new Error(`Cannot discharge obligation '${id}': witness summary must be non-empty`);
+      const normalizedWitness: ObligationWitness = { ...parsed, treeOid: trimmedTree, summary: trimmedSummary };
+      return this.put({
+        ...this.baseFields(existing),
+        status: 'discharged',
+        evidenceTreeOid: trimmedTree,
+        evidence: trimmedSummary,
+        witness: normalizedWitness,
+      });
+    }
+
+    const trimmedTree = evidenceTreeOidOrWitness.trim();
+    if (!trimmedTree) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
+
+    if (evidenceOrWitness !== undefined && typeof evidenceOrWitness !== 'string') {
+      const parsed = ObligationWitnessSchema.parse(evidenceOrWitness);
+      const witnessTree = parsed.treeOid.trim();
+      const trimmedSummary = parsed.summary.trim();
+      if (witnessTree !== trimmedTree) {
+        throw new Error(
+          `Cannot discharge obligation '${id}': witness treeOid '${witnessTree}' does not match evidenceTreeOid '${trimmedTree}'`,
+        );
+      }
+      if (!trimmedSummary) throw new Error(`Cannot discharge obligation '${id}': witness summary must be non-empty`);
+      const normalizedWitness: ObligationWitness = { ...parsed, treeOid: witnessTree, summary: trimmedSummary };
+      return this.put({
+        ...this.baseFields(existing),
+        status: 'discharged',
+        evidenceTreeOid: trimmedTree,
+        evidence: trimmedSummary,
+        witness: normalizedWitness,
+      });
+    }
+
+    if (typeof evidenceOrWitness === 'string') {
+      const trimmedEvidence = evidenceOrWitness.trim();
+      if (!trimmedEvidence) {
+        throw new Error(`Cannot discharge obligation '${id}': concrete non-empty evidence is required`);
+      }
+      if (trimmedEvidence === 'Verified during Stage 5 certification') {
+        throw new Error(`Cannot discharge obligation '${id}': generic rubber-stamp evidence is rejected; provide an attributable witness`);
+      }
+      return this.put({
+        ...this.baseFields(existing),
+        status: 'discharged',
+        evidenceTreeOid: trimmedTree,
+        evidence: trimmedEvidence,
+      });
+    }
+
+    return this.put({
+      ...this.baseFields(existing),
+      status: 'discharged',
+      evidenceTreeOid: trimmedTree,
+    });
   }
 
   /** Reopen an obligation back to `'open'` (e.g., when a unit is invalidated during surgical retry). */

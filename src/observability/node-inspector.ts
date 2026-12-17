@@ -17,9 +17,12 @@ import { formatAgentOutputStream } from '@cadre-dev/framework/runtime';
 import type {
   FrozenPlan,
   GateFinding,
+  GateResult,
   ObligationRecord,
   SafePointRecord,
+  UnitCertificate,
 } from '../spec/contracts.js';
+import { evaluateObligationClosure, evaluateRunAssurance, type RunAssuranceEvaluation } from '../verification/index.js';
 import { fileExists, readJson } from '../util/fs.js';
 import {
   RunLedger,
@@ -1754,6 +1757,18 @@ export async function loadEntityInspection(
               ...(wipCompleted ? { wipCompleted: true } : {}),
             };
           });
+          const safePoints = ledger.listSafePoints();
+          const finalSp =
+            safePoints.find((sp) => sp.name === 'final')
+            ?? safePoints.find((sp) => sp.name === 'verified')
+            ?? safePoints[safePoints.length - 1];
+          const expectedTreeOid = finalSp?.treeOid ?? unitRow?.cert?.treeOid;
+          const unitClosure = evaluateObligationClosure({
+            obligations,
+            ...(expectedTreeOid ? { expectedTreeOid } : {}),
+            ...(unitRow?.cert ? { unitCertificates: [unitRow.cert] } : {}),
+            safePoints,
+          });
           summary = {
             unitVersion: unitRow?.unitVersion ?? 0,
             targetPath: unitRow?.targetPath,
@@ -1761,7 +1776,9 @@ export async function loadEntityInspection(
             costUsd: Math.round(detail.invocations.reduce((s, i) => s + i.costUsd, 0) * 1_000_000) / 1_000_000,
             computeMs: detail.invocations.reduce((s, i) => s + (i.durationMs ?? 0), 0),
             gateMs: detail.gates.reduce((s, g) => s + (g.durationMs ?? 0), 0),
-            openObligations: obligations.filter((o) => o.status === 'open').length,
+            obligationClosed: unitClosure.closed,
+            openObligations: unitClosure.open,
+            mismatchedObligations: unitClosure.mismatchedTreeIds.length,
           };
         } else {
           const taskRow = ledger.getTask(id);
@@ -2051,6 +2068,7 @@ export async function loadEntityInspection(
     let spans: ActivitySpanRow[] = [];
     let currentGeneration: number | undefined;
     let activeSessionId: string | undefined;
+    let stage5Assurance: RunAssuranceEvaluation | undefined;
     const allCompletedIds = new Set<string>();
 
     if (await fileExists(dbPath)) {
@@ -2068,13 +2086,44 @@ export async function loadEntityInspection(
         const allInv = ledger.listInvocations();
         for (const inv of allInv) if (!inv.pending) allCompletedIds.add(inv.id);
         dbInvocations = allInv.filter((inv) => inv.stage === stageNum && genOk(inv.generation));
-        gates = ledger
-          .listGateResults()
+        const allLedgerGates = ledger.listGateResults();
+        gates = allLedgerGates
           .filter((g) => genOk(g.generation) && gateBelongsToStage(g, stageNum))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
           .slice(0, 50)
           .map(mapLedgerGate);
         spans = ledger.listSpans({ stage: stageNum }).filter((s) => genOk(s.generation));
+        if (stageNum === 5 && currentGeneration !== undefined) {
+          const safePoints = ledger.listSafePoints();
+          const finalSp =
+            safePoints.find((sp) => sp.name === 'final')
+            ?? safePoints.find((sp) => sp.name === 'verified')
+            ?? safePoints[safePoints.length - 1];
+          const unitCertificates: UnitCertificate[] = ledger
+            .listUnits()
+            .map((u) => u.cert)
+            .filter((c): c is UnitCertificate => c !== undefined);
+          const genGates: GateResult[] = allLedgerGates
+            .filter((g) => g.generation === currentGeneration)
+            .map((row) => ({
+              gateName: row.gateName,
+              tier: 3,
+              passed: row.passed,
+              treeOid: row.treeOid,
+              durationMs: row.durationMs,
+              findings: row.findings,
+              ...(row.evidence !== undefined ? { evidence: row.evidence } : {}),
+              ...(row.deferred ? { deferred: true } : {}),
+              ...(row.deferralReason !== undefined ? { deferralReason: row.deferralReason } : {}),
+            }));
+          stage5Assurance = evaluateRunAssurance({
+            finalTreeOid: finalSp?.treeOid ?? '',
+            gateResults: genGates,
+            obligations: ledger.listObligations(),
+            unitCertificates,
+            safePoints,
+          });
+        }
       } catch (error) {
         rethrowInspectionLedgerError(dbPath, error);
       } finally {
@@ -2125,6 +2174,14 @@ export async function loadEntityInspection(
         gateMs,
         gates: gates.length,
         spans: spans.length,
+        ...(stage5Assurance !== undefined
+          ? {
+              assuranceLevel: stage5Assurance.level,
+              obligationClosed: stage5Assurance.closure.closed,
+              openObligations: stage5Assurance.closure.open,
+              mismatchedObligations: stage5Assurance.closure.mismatchedTreeIds.length,
+            }
+          : {}),
       },
       invocations,
       ...(output.selectedInvocationId !== undefined ? { selectedInvocationId: output.selectedInvocationId } : {}),

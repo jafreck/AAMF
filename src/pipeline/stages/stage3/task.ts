@@ -1522,7 +1522,13 @@ export async function finalizeVerifiedTask(input: {
   for (const obId of res.dischargedObligationIds) {
     const ob = ctx.obligationLedger.get(obId);
     if (ob && ob.status === 'open') {
-      const updated = ctx.obligationLedger.discharge(ob.id, checkpointTreeOid, `Discharged by task ${taskId}`);
+      const updated = ctx.obligationLedger.discharge(ob.id, {
+        kind: 'task-completion',
+        treeOid: checkpointTreeOid,
+        taskId,
+        unitId,
+        summary: `Discharged by verified task ${taskId} in unit "${unitId}"`,
+      });
       ctx.ledger.upsertObligation(generation, updated);
     }
   }

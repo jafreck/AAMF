@@ -16,7 +16,8 @@
 
 import { hostname as osHostname } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { FrozenPlan, ObligationRecord, SafePointRecord } from '../spec/contracts.js';
+import type { FrozenPlan, ObligationRecord, SafePointRecord, UnitCertificate } from '../spec/contracts.js';
+import { evaluateObligationClosure, type ClosureReport } from '../verification/index.js';
 import { fileExists, readJson } from '../util/fs.js';
 import {
   summarizeInvocationCosts,
@@ -254,6 +255,7 @@ export interface HistoryPayload {
       readonly unverified: number;
       readonly total: number;
     };
+    readonly closure?: ClosureReport;
     readonly items: readonly ObligationRecord[];
   };
   readonly failures: readonly HistoryFailureItem[];
@@ -2714,19 +2716,26 @@ export async function loadHistoryPayload(
     }),
   );
 
+  const unitCertificates: UnitCertificate[] = dataset.units
+    .map((u) => u.cert)
+    .filter((c): c is UnitCertificate => c !== undefined);
+  const finalSp =
+    dataset.safePoints.find((sp) => sp.name === 'final')
+    ?? dataset.safePoints.find((sp) => sp.name === 'verified')
+    ?? dataset.safePoints[dataset.safePoints.length - 1];
+  const obligationClosure = evaluateObligationClosure({
+    obligations: dataset.obligations,
+    ...(finalSp?.treeOid ? { expectedTreeOid: finalSp.treeOid } : {}),
+    unitCertificates,
+    safePoints: dataset.safePoints,
+  });
   const counts = {
-    open: 0,
-    discharged: 0,
-    waived: 0,
-    unverified: 0,
-    total: dataset.obligations.length,
+    open: obligationClosure.open,
+    discharged: obligationClosure.discharged,
+    waived: obligationClosure.waived,
+    unverified: obligationClosure.unverified,
+    total: obligationClosure.total,
   };
-  for (const ob of dataset.obligations) {
-    if (ob.status === 'open') counts.open += 1;
-    else if (ob.status === 'discharged') counts.discharged += 1;
-    else if (ob.status === 'waived') counts.waived += 1;
-    else if (ob.status === 'unverified') counts.unverified += 1;
-  }
 
   const failures: HistoryFailureItem[] = [];
   for (const t of snapshot?.tasks ?? []) {
@@ -2784,6 +2793,7 @@ export async function loadHistoryPayload(
     invocations,
     obligations: {
       counts,
+      closure: obligationClosure,
       items: dataset.obligations,
     },
     failures,
