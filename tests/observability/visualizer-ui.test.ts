@@ -151,6 +151,50 @@ describe('observability/visualizer-ui modular renderer', () => {
     expect(escapeHtml(`"<'&'>`)).toBe('&quot;&lt;&#39;&amp;&#39;&gt;');
   });
 
+  it('renders and escapes ledger warnings and handles unavailable detail requests in the live client', async () => {
+    const snapshot = {
+      ...makeRichSnapshot(),
+      ledgerDegradation: { state: 'unreadable' as const, message: 'broken <ledger> & path' },
+    };
+    const html = await renderMigrationVisualizerHtml(snapshot, { liveEndpoint: '/api/events' });
+    expect(html).toContain('Run ledger unreadable');
+    expect(html).toContain('broken &lt;ledger&gt; &amp; path');
+    expect(html).not.toContain('broken <ledger>');
+    const js = renderVisualizerClientScript();
+    expect(() => new Script(js)).not.toThrow();
+    expect(js).toContain('res.status !== 503');
+    expect(js).toContain('renderLedgerDetailError(inspectorLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(timelineLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(historyLedgerError)');
+    expect(js).toContain('renderLedgerDetailError(stageEarlyLedgerError)');
+  });
+
+  it('re-renders an open inspector when ledger recovery returns identical detail', async () => {
+    const js = renderVisualizerClientScript();
+    const inspect = js.slice(js.indexOf('async function inspectEntity('), js.indexOf('function renderInspector()'));
+    const detail = JSON.stringify({ kind: 'stage', id: '5', title: 'Stage 5' });
+    const responses = [
+      new Response(detail),
+      new Response(JSON.stringify({ error: 'Unreadable ledger' }), { status: 503 }),
+      new Response(detail),
+    ];
+    const rendered: string[] = [];
+    await new Script(`
+      (async () => {
+        let selectedEntity = { kind: 'stage', id: '5' };
+        let inspectReqSeq = 0, selectedInvocationId = null, includePriorGenerations = false;
+        let lastInspectedDetailJson = '', inspectedDetail = null, inspectorLedgerError = '', inspectorTab = 'overview';
+        const buildBreadcrumbs = () => [];
+        const isOnline = () => true;
+        const ledgerRequestError = async (res) => (await res.json()).error;
+        const renderInspector = () => rendered.push(inspectorLedgerError || inspectedDetail.title);
+        ${inspect}
+        for (let i = 0; i < 3; i++) await inspectEntity('stage', '5', { silent: true });
+      })()
+    `).runInNewContext({ URLSearchParams, rendered, fetch: () => Promise.resolve(responses.shift()) });
+    expect(rendered).toEqual(['Stage 5', 'Unreadable ledger', 'Stage 5']);
+  });
+
   it('renders rich Unit and Task ELK SVG cards with segmented bars, debt/WIP badges, telemetry footers, and collapsible group headers', async () => {
     const snap = makeRichSnapshot();
     const payload = await buildVisualizerPayload(snap);
