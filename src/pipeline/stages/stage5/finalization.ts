@@ -5,6 +5,7 @@
  * @module pipeline/stages/stage5/finalization
  */
 
+import { formatErrorMessage } from '../../../util/error-policy.js';
 import { randomUUID } from 'node:crypto';
 import {
   FlowExecutionError,
@@ -292,6 +293,7 @@ export async function runGuardedStage5Finalization(input: {
   let unitCerts = [...input.unitCerts];
   let finalizationSucceeded = false;
   let finalizationError: Error | undefined;
+  let rollbackError: unknown;
   const preFinalObligations = ctx.obligationLedger.list();
   let mutatedObligationsInFinal = false;
 
@@ -400,11 +402,11 @@ export async function runGuardedStage5Finalization(input: {
                 restoreObligationSnapshot(ctx, generation, preFinalObligations);
                 mutatedObligationsInFinal = false;
               }
-              await rollbackIntegrationToTree(ctx, verifiedTree, 'final', {
-                stage: 5,
-                clearScopeState: true,
-                throwOnFailure: false,
-              });
+              try {
+                await rollbackIntegrationToTree(ctx, verifiedTree, 'final', { stage: 5, clearScopeState: true });
+              } catch (error) {
+                rollbackError = error;
+              }
             }
           },
         }),
@@ -414,6 +416,13 @@ export async function runGuardedStage5Finalization(input: {
 
   const finalRunner = new FlowRunner<PipelineContext>();
   const finalFlowRes = await finalRunner.run(finalizationFlow, ctx, { signal: ctx.signal });
+  if (rollbackError && finalizationError) {
+    throw new AggregateError(
+      [finalizationError, rollbackError],
+      `${finalizationError.message}; ${formatErrorMessage(rollbackError)}`,
+    );
+  }
+  if (rollbackError) throw rollbackError;
   if (finalizationError) throw finalizationError;
   if (!finalizationSucceeded || finalFlowRes.status === 'cancelled' || ctx.signal?.aborted) {
     if (finalFlowRes.error) {

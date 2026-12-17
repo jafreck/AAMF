@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { basename, extname } from 'node:path';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
@@ -221,17 +220,13 @@ export async function evaluateAndRunTaskAudit(params: {
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = getMigrationPolicy(ctx);
 
-  const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
-  let independentTestsPassed = (task.id.startsWith('spine:') || task.id.startsWith('integrate:'))
-    && typeof testResult?.evidence?.['testsPassed'] === 'number'
-    ? testResult.evidence['testsPassed'] as number
-    : 0;
-  if (testResult?.passed && launchedTestFiles.length > 0) {
-    const names = testResult.evidence?.['testNames'];
-    if (Array.isArray(names) && names.some((name) => typeof name === 'string' && launchedTestFiles.some((path) => name.includes(basename(path, extname(path)))))) {
-      independentTestsPassed = 1;
-    }
-  }
+  const testResult = allResults.find((r) => r.gateName === `task-test:${task.id}`);
+  const names = testResult?.evidence?.['passedTestNames'];
+  const independentlyTested = testResult?.passed && !testResult.deferred && Array.isArray(names)
+    && ctx.languagePack.hasPassingAuthoredTest?.(
+      unifiedDiff, launchedTestFiles, unit.targetPath,
+      names.filter((name): name is string => typeof name === 'string'),
+    );
   const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
   const risk = evaluateTaskRisk({
     planHash: plan.planHash,
@@ -241,7 +236,7 @@ export async function evaluateAndRunTaskAudit(params: {
     sampleRate: ctx.spec.verification.sampleRate,
     authoredDelta,
     unifiedDiff,
-    independentTestsPassed,
+    independentTestsPassed: independentlyTested ? 1 : 0,
     languagePack: ctx.languagePack,
     publicBoundaryPaths,
     preferLiveDiffForConcurrency: true,
