@@ -128,6 +128,8 @@ describe('audit observability projections', () => {
       expect(computeObligationClosure(obligations.list())).toEqual(obligations.assertClosed());
       expect(obligations.assertClosed().closed).toBe(true);
       expect(obligations.assertClosed('final').closed).toBe(false);
+      expect(computeObligationClosure(obligations.list(), 'final', new Map([['u', 'current']]), new Map([['wrong', 'u']])).closed).toBe(true);
+      expect(computeObligationClosure(obligations.list(), 'final', new Map(), new Map([['wrong', 'u']])).closed).toBe(false);
     } finally { ledger.close(); }
   });
 

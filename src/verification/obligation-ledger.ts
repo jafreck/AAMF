@@ -51,6 +51,7 @@ export function computeObligationClosure(
   records: readonly ObligationRecord[],
   expectedTreeOid?: string,
   unitEvidenceTrees?: ReadonlyMap<string, string>,
+  historicalUnitEvidence?: ReadonlyMap<string, string>,
 ): ClosureReport {
   let discharged = 0, waived = 0, unverified = 0, open = 0;
   const openIds: string[] = [];
@@ -63,8 +64,11 @@ export function computeObligationClosure(
         ? rec.unitId !== undefined ? unitEvidenceTrees.get(rec.unitId)
           : [...unitEvidenceTrees.values()].find((tree) => tree === rec.evidenceTreeOid)
         : undefined;
+      const historicalUnit = rec.evidenceTreeOid ? historicalUnitEvidence?.get(rec.evidenceTreeOid) : undefined;
+      const recertifiedUnit = rec.kind === 'source-file' && historicalUnit && unitEvidenceTrees?.has(historicalUnit)
+        && (rec.unitId === undefined || rec.unitId === historicalUnit);
       if (!rec.evidenceTreeOid || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid
-        && rec.evidenceTreeOid !== unitEvidence)) mismatchedTreeIds.push(rec.id);
+        && rec.evidenceTreeOid !== unitEvidence && !recertifiedUnit)) mismatchedTreeIds.push(rec.id);
     } else if (rec.status === 'waived') waived++;
     else if (rec.status === 'unverified') {
       unverified++;
@@ -296,8 +300,8 @@ export class ObligationLedger {
   }
 
   /** Verify zero `'open'` obligations remain before `safe/verified` certification. */
-  assertClosed(expectedTreeOid?: string, unitEvidenceTrees?: ReadonlyMap<string, string>): ClosureReport {
-    return computeObligationClosure([...this.records.values()], expectedTreeOid, unitEvidenceTrees);
+  assertClosed(expectedTreeOid?: string, unitEvidenceTrees?: ReadonlyMap<string, string>, historicalUnitEvidence?: ReadonlyMap<string, string>): ClosureReport {
+    return computeObligationClosure([...this.records.values()], expectedTreeOid, unitEvidenceTrees, historicalUnitEvidence);
   }
 
   private baseFields(rec: ObligationRecord): Pick<ObligationRecord, 'id' | 'kind' | 'subject' | 'ownerTaskId' | 'unitId'> {

@@ -131,9 +131,10 @@ export class ReportGenerator {
       ? input.obligationLedger.list()
       : input.ledger.listObligations();
     const unitEvidenceTrees = new Map(unitCertificates.map((cert) => [cert.unitId, cert.treeOid]));
+    const historicalUnitEvidence = new Map(safePoints.flatMap((sp) => sp.unitCerts.map((cert) => [cert.treeOid, cert.unitId] as const)));
     const closure = input.obligationLedger
-      ? input.obligationLedger.assertClosed(finalTreeOid || undefined, unitEvidenceTrees)
-      : computeObligationClosure(obligationRecords, finalTreeOid || undefined, unitEvidenceTrees);
+      ? input.obligationLedger.assertClosed(finalTreeOid || undefined, unitEvidenceTrees, historicalUnitEvidence)
+      : computeObligationClosure(obligationRecords, finalTreeOid || undefined, unitEvidenceTrees, historicalUnitEvidence);
 
     const gateRows = input.ledger.listGateResults({ generation });
     const gateResults: GateResult[] = gateRows.map((row) => ({
