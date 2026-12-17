@@ -86,16 +86,17 @@ export function renderStage4PanelContentHtml(
     + `<h2 class="stage4-title">Stage ${stage}: ${stage === 4 ? 'Functional &amp; Oracle Convergence' : 'Parity Audit &amp; Finalization'}</h2>`
     + `<span class="pill" id="stage4-status-pill">${escapeHtml(phase)}</span>`
     + `<span class="pill pill-mono" id="stage4-round-pill">${escapeHtml(formatStage4RoundPillLabel(view))}</span></div>`
-    + `<div class="stage4-head-right">Recorded elapsed: ${escapeHtml(formatDuration(view.elapsedMs))} · Estimate: ${escapeHtml(formatCostUsd(view.totalCostUsd))}</div></div>`
+    + `<div class="stage4-head-right">Recorded elapsed: ${escapeHtml(formatDuration(view.elapsedMs))} · Estimate: ${escapeHtml(formatCostUsd(view.totalCostUsd))}`
+    + ` <button type="button" class="ctrl-btn" data-inspect-kind="stage" data-inspect-id="${stage}">Inspect Stage ${stage}</button></div></div>`
     + `<section class="panel-card"><div class="panel-card-head"><span>Latest recorded gates</span></div>`
     + ((view.latestGateCount ?? 0) > view.latestGates.length
-      ? `<p class="muted">Showing ${view.latestGates.length} of ${view.latestGateCount} latest gates. <button type="button" class="ctrl-btn" data-inspect-kind="stage" data-inspect-id="${stage}">Inspect stage</button></p>` : '')
+      ? `<p class="muted">Showing ${view.latestGates.length} of ${view.latestGateCount} latest gates.</p>` : '')
     + `<div class="stage4-gates-grid">${view.latestGates.map(gateCard).join('')}</div></section>`
     + (view.rounds.length ? [...view.rounds].reverse().map(formatRound).join('')
       : `<p class="muted">${view.nextRoundOffset === 0 ? 'Loading recorded rounds on demand.' : 'No rounds recorded.'}</p>`)
     + (view.finalizationInvocations?.length ? `<section class="panel-card"><h3>Finalization invocations</h3>`
       + ((view.finalizationInvocationCount ?? 0) > view.finalizationInvocations.length
-        ? `<p class="muted">Showing ${view.finalizationInvocations.length} of ${view.finalizationInvocationCount} finalization invocations. <button type="button" class="ctrl-btn" data-inspect-kind="stage" data-inspect-id="${stage}">Inspect stage</button></p>` : '')
+        ? `<p class="muted">Showing ${view.finalizationInvocations.length} of ${view.finalizationInvocationCount} finalization invocations.</p>` : '')
       + `${view.finalizationInvocations.map(invocationCard).join('')}</section>` : '')
     + `<section class="panel-card"><div class="panel-card-head"><span>Open or unverified obligations (${openObligations.total})</span></div>`
     + `<div class="card-meta">${openObligations.byUnit.map(unit => `${escapeHtml(unit.unitId)}: ${unit.count}`).join(' · ')}</div>`

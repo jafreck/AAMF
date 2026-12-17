@@ -127,7 +127,10 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
     expect(remaining).toMatchObject({ revision, unitId: 'unit' });
     expect(remaining?.spans.at(-1)?.spanId).toBe(spine);
 
+    reset();
     const detail = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, offset: 5 });
+    expect(materialized.obligations).toBe(3);
+    expect(detail.obligations?.map(row => row.id)).toEqual(['obligation-005', 'obligation-006']);
     const first = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2 });
     const current = await loadEntityInspection(dir, 'unit', 'unit', { limit: 2, includePriorGenerations: false });
     expect(detail).toMatchObject({ revision, nextOffset: 7 });
@@ -135,6 +138,11 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
     expect(current).toMatchObject({ revision, invocations: [{ id: 'spine-call' }], gates: [] });
     expect(current.breakdown).toEqual([{ kind: 'spine', label: 'JIT Unit Spine', count: 1, durationMs: 4, costUsd: 0 }]);
     const exported = await exportRecordedVisualization(snapshot!, dir);
+    const config = JSON.parse(/<script id="aamf-config" type="application\/json">([^<]+)<\/script>/.exec(exported)![1]!);
+    expect(config.offlineViews.inspections[JSON.stringify(['unit', 'unit'])]).toMatchObject({
+      revision, evidenceState: 'not-included', obligations: expect.arrayContaining([{ ...history.obligations.items[0] }]),
+    });
+    expect(config.offlineViews.inspections[JSON.stringify(['unit', 'unit'])].obligations).toHaveLength(total + 5);
     expect(exported).toContain('"id":"historical-329"');
     expect(exported).toContain('"id":"obligation-334"');
     expect(exported).toContain(`"id":"${roundIds[0]}"`);
@@ -163,9 +171,79 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
     } });
     expect(materialized).toEqual({ invocations: 50, spans: 1, gates: 50, obligations: 0 });
     expect(renderStage4PanelContentHtml(updated.stage5!, 5)).toContain('Showing 50 of 53 finalization invocations');
+
+    reset();
+    const stage5 = await loadEntityInspection(dir, 'stage', '5', { limit: 2, includeEvidence: false });
+    expect(stage5.assurance).toBeNull();
+    expect(materialized).toEqual({ invocations: 3, spans: 0, gates: 3, obligations: 0 });
   } finally {
     meter.mockRestore();
     db.close();
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('pages the recorded architectural proposal before a frozen plan exists', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-proposed-timeline-'));
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  try {
+    ledger.initRun({ runId: 'proposed', activeCommit: 'commit', planHash: 'hash' });
+    ledger.recordProposedUnits(0, [plan.units[0]!, { ...plan.units[0]!, id: 'later', name: 'Later Unit', targetPath: 'later' }]);
+    const revision = ledger.getRevision()!.revision;
+    expect(await loadTimelinePayload(dir, {}, { limit: 1, offset: 1 })).toMatchObject({
+      runId: 'proposed', revision, totals: { units: 2 },
+      units: [{ unitId: 'later', name: 'Later Unit', status: 'pending', spans: [], invocations: 0 }],
+    });
+    expect(await loadEntityInspection(dir, 'unit', 'later', { includeEvidence: false })).toMatchObject({
+      revision, title: 'Later Unit', invocations: [],
+    });
+  } finally {
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('counts recorded unit work once even when both spans and gate receipts exist', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-unit-breakdown-'));
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  try {
+    ledger.initRun({ runId: 'breakdown', activeCommit: 'commit', planHash: 'hash' });
+    const activity = { generation: 0, stage: 3, unitId: 'unit', startedAt: '2026-01-01T00:00:00.000Z' };
+    const endedAt = '2026-01-01T00:00:00.100Z';
+    const deterministic = ledger.startSpan({ ...activity, kind: 'unit-gate-det' });
+    recordFixtureGate(ledger, 0, {
+      id: 'check', stage: 3, scopeKind: 'unit', scopeId: 'unit', spanId: deterministic,
+      gateName: 'build', passed: false, treeOid: 'tree', durationMs: 40, findings: [],
+    });
+    ledger.recordGateDisposition(0, {
+      id: 'defer', stage: 3, scopeKind: 'unit', scopeId: 'unit', spanId: deterministic,
+      gateName: 'build', passed: true, deferred: true, treeOid: 'tree', durationMs: 40, findings: [],
+      sourceGateId: 'check', decisionKind: 'deferral',
+    });
+    ledger.endSpan(deterministic, { status: 'ok', endedAt });
+    for (const kind of ['unit-wip-health', 'unit-publish']) {
+      ledger.endSpan(ledger.startSpan({ ...activity, kind }), { status: 'ok', endedAt });
+    }
+    const dispatch = {
+      ...activity, model: 'test', attempt: 1, durationMs: 25, transportRetries: 0, status: 'ok',
+      inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0,
+    } as const;
+    ledger.recordInvocation({ ...dispatch, id: 'audit-leaf', role: 'auditor', taskId: 'task' });
+    ledger.recordInvocation({ ...dispatch, id: 'audit-unit', role: 'auditor' });
+    const evolution = ledger.startSpan({ ...activity, kind: 'api-evolution' });
+    ledger.recordInvocation({ ...dispatch, id: 'evolve-unit', role: 'resolver', spanId: evolution });
+    ledger.endSpan(evolution, { status: 'ok', endedAt });
+    const detail = await loadEntityInspection(dir, 'unit', 'unit', { limit: 1, includeEvidence: false });
+    expect(detail.breakdown).toEqual([
+      { kind: 'unit-publish', label: 'Unit Publish', count: 1, durationMs: 100, costUsd: 0 },
+      { kind: 'unit-wip-health', label: 'WIP Health Checks', count: 1, durationMs: 100, costUsd: 0 },
+      { kind: 'unit-gate-det', label: 'Unit Deterministic Gates', count: 1, durationMs: 40, costUsd: 0 },
+      { kind: 'api-evolution', label: 'API Evolution', count: 1, durationMs: 25, costUsd: 0 },
+      { kind: 'task-audit', label: 'Task Audit', count: 1, durationMs: 25, costUsd: 0 },
+      { kind: 'unit-gate-audit', label: 'Unit Semantic Audit', count: 1, durationMs: 25, costUsd: 0 },
+    ]);
+  } finally {
     ledger.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -273,11 +351,23 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       });
     ledger.endSpan(round, { status: 'ok' });
     ledger.endSpan(stage4, { status: 'ok' });
+    ledger.recordSafePoint(0, {
+      name: 'oracle', kind: 'stage', commitOid: 'commit', treeOid: 'tree', generation: 0,
+      unitCerts: [], createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const pointId = ledger.listSafePointHistory()[0]!.id;
     ledger.bumpGeneration('restored', 'verified rewind');
     const stage5 = span(5, 'stage', undefined, undefined, 1);
-    const audit = span(5, 'stage5-round', stage5, { round: 1, scopeLabel: 'verified' }, 1);
+    const audit = span(5, 'stage5-round', stage5, { round: 2, sessionAttempt: 1, scopeLabel: 'verified' }, 1);
     const batch = span(5, 'stage5-repair-wave', audit, { round: 1 }, 1);
     const pkg = span(5, 'stage5-resolver', batch, { workPackageId: 'wp', workPackageIndex: 0, totalWorkPackages: 1 }, 1);
+    const failed = { ...result, id: 'failed-package', generation: 1, stage: 5, spanId: pkg, status: 'failed', error: '<worker failed>' } as const;
+    ledger.beginInvocation(failed);
+    ledger.recordInvocation(failed);
+    recordFixtureGate(ledger, 1, {
+      id: 'later-result', stage: 5, sessionId: 'owner', scopeKind: 'stage', scopeId: 'verified', spanId: stage5,
+      gateName: 'oracle', treeOid: 'tree', passed: true, findings: [],
+    });
     ledger.endSpan(pkg, { status: 'failed' });
     ledger.endSpan(batch, { status: 'ok' });
     const snapshot = (await projectRunState(dir))!;
@@ -291,8 +381,18 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     expect(stage4Html).toContain('Superseded (G0)');
     expect(stage4Html).toContain('data-open-output="wave-dispatch"');
     expect(stage4Html).toContain('&lt;not available&gt;');
-    expect(renderStage4PanelContentHtml(snapshot.stage5!, 5)).toContain('No terminal verification recorded');
+    const stage5Html = renderStage4PanelContentHtml(snapshot.stage5!, 5);
+    expect(stage5Html).toContain('Inspect Stage 5');
+    expect(stage5Html).toContain('No terminal verification recorded');
+    expect(stage5Html).toContain('Round 2 · session 1');
+    expect(stage5Html).toContain('data-open-output="failed-package"');
+    expect(stage5Html).toContain('&lt;worker failed&gt;');
     expect((await loadHistoryPayload(dir)).generations).toMatchObject([{ reason: 'verified rewind', previousGeneration: 0, generation: 1 }]);
+    const previous = await loadEntityInspection(dir, 'safe-point', pointId, { includeEvidence: false });
+    expect(previous.safePoint).toMatchObject({ generation: 0, treeOid: 'tree' });
+    expect(previous.gates.map(gate => gate.id)).toEqual(['gate', 'gate-execution']);
+    const current = await loadEntityInspection(dir, 'safe-point', pointId, { includePriorGenerations: false, includeEvidence: false });
+    expect(current.gates).toEqual([]);
   } finally {
     ledger.close();
     await rm(dir, { recursive: true, force: true });

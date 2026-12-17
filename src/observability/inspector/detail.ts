@@ -3,7 +3,7 @@ import type { RunLedger } from '../../workspace/run-ledger.js';
 import type {
   ActivitySpanRow, LedgerPage, ListAttemptsFilter, ListGateResultsFilter, ListInvocationsFilter, ListSpansFilter, RunMetaRow,
 } from '../../workspace/ledger/types.js';
-import { evaluateRunAssurance } from '../../verification/assurance.js';
+import { parseScalarWithSchema, Stage5AssuranceReceiptSchema } from '../../workspace/ledger-schemas.js';
 import { readOwnedLedger, throwIfLedgerFailed } from '../ledger-availability.js';
 import { STAGE_META } from '../projector/ledger-health.js';
 import { taskStatus } from '../projector/stage-projection.js';
@@ -77,28 +77,17 @@ function describeEntity(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEnt
         title: binding?.name ?? `Unit ${id}`, status: unit?.status,
         plan: binding && { sourceFiles: binding.sourceFiles, ownedPaths: [binding.targetPath], symbolNames: [], acceptanceCriteria: [] },
         summary: { unitVersion: unit?.unitVersion, targetPath: unit?.targetPath },
-        obligations: ledger.listObligations({ unitId: id }), tasks,
+        tasks,
       };
     }
     case 'stage': {
       const stage = scope.spans?.stage ?? 0;
       const latest = ledger.listSpans({ stage, kind: 'stage', generation: meta.generation, page: { offset: 0, limit: 1 } })[0];
-      if (stage !== 5) return { title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest) };
-      const final = ledger.getActiveLineSafePoint('final');
-      const verified = ledger.getActiveLineSafePoint('verified');
-      const finalTreeOid = (final ?? verified)?.treeOid ?? '';
-      const sessionId = ledger.getOwnerSessionId();
-      const assurance = evaluateRunAssurance({
-        finalTreeOid,
-        verificationProfileId: sessionId ? ledger.getSession(sessionId)?.configuration?.verificationProfileId : undefined,
-        gateResults: finalTreeOid ? ledger.listEffectiveGateResults(meta.generation, finalTreeOid).map(gate => ({ ...gate, tier: 3 })) : [],
-        obligations: ledger.listObligations(),
-        unitCertificates: ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []),
-        historicalUnitEvidence: ledger.getHistoricalUnitEvidence(),
-      });
+      const assurance = latest?.status === 'ok' ? latest.meta?.['assurance'] : undefined;
       return {
         title: STAGE_META[stage]!.fullLabel, status: spanStatus(latest),
-        summary: { assuranceLevel: assurance.level, assuranceReasons: assurance.reasons, obligationClosed: assurance.closure.closed },
+        assurance: stage !== 5 ? undefined : assurance === undefined ? null
+          : parseScalarWithSchema(assurance, Stage5AssuranceReceiptSchema, `Stage 5 assurance (${latest?.spanId})`),
       };
     }
     case 'session': {
@@ -132,7 +121,8 @@ function selectRows(ledger: RunLedger, meta: RunMetaRow, kind: InspectionEntityK
   const gates = point ? (generation === undefined || generation === point.generation
     ? ledger.listGateResults({ treeOid: point.treeOid, generation: point.generation, page }) : [])
     : scope.gates ? ledger.listGateResults({ ...scope.gates, generation, page }) : [];
-  return { invocations, attempts, gates, spans };
+  const obligations = kind === 'unit' ? ledger.listObligations({ unitId: id, page }) : [];
+  return { invocations, attempts, gates, spans, obligations };
 }
 
 export async function loadEntityInspection(
@@ -153,18 +143,19 @@ export async function loadEntityInspection(
     const gates = trim(raw.gates).map(mapLedgerGate);
     const selected = options.invocationId ?? (kind === 'invocation' ? id : invocations[0]?.id);
     const generation = options.includePriorGenerations === false ? meta.generation : undefined;
-    const locator = selected === undefined ? undefined
-      : raw.invocations.find(row => row.id === selected)?.transcriptPath
-        ?? (scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, id: selected })[0]?.transcriptPath : undefined);
+    const selectedRow = options.includeEvidence === false || selected === undefined ? undefined
+      : raw.invocations.find(row => row.id === selected)
+        ?? (scope.invocations ? ledger.listInvocations({ ...scope.invocations, generation, id: selected })[0] : undefined);
     const facts: Facts = {
       kind, id, title: `${kind} ${id}`, ...marker, currentGeneration: meta.generation,
       ...describeEntity(ledger, meta, kind, id, scope),
       invocations, attempts, gates, spans, selectedInvocationId: selected,
+      obligations: kind === 'unit' ? trim(raw.obligations) : undefined,
       breakdown: kind === 'unit' ? computeUnitBreakdown(ledger.getUnitBreakdown(id, generation)) : undefined,
       nextOffset: Object.values(raw).some(list => list.length > limit) ? offset + limit : undefined,
       trace: buildChronologicalTrace({ invocations, attempts, gates, spans }),
     };
-    return { facts, locator, marker };
+    return { facts, locator: selectedRow?.transcriptPath, marker };
   });
   throwIfLedgerFailed(availability);
   const include = options.includeEvidence !== false;

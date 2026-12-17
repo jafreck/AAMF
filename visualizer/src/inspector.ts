@@ -170,12 +170,13 @@ export function renderInspector(state: VisualizerState): void {
     return;
   }
 
+  const moreDetails = d.nextOffset === undefined ? ''
+    : `<button type="button" class="ctrl-btn" data-inspection-offset="${d.nextOffset}">More recorded details</button>`;
   if (state.inspectorTab === 'overview') {
-    body.innerHTML = renderInspectorOverview(state, d);
+    body.innerHTML = renderInspectorOverview(state, d) + (d.kind === 'unit' ? moreDetails : '');
     restoreDetailsState(state, body);
   } else if (state.inspectorTab === 'trace') {
-    body.innerHTML = renderInspectorTrace(state, d) + (d.nextOffset === undefined ? ''
-      : `<button type="button" class="ctrl-btn" data-inspection-offset="${d.nextOffset}">More activity</button>`);
+    body.innerHTML = renderInspectorTrace(state, d) + moreDetails;
     restoreDetailsState(state, body);
   } else if (state.inspectorTab === 'output') {
     body.innerHTML = renderInspectorOutput(state, d);
@@ -286,6 +287,7 @@ export async function inspectEntity(
         attempts: [...previous.attempts, ...nextDetail.attempts],
         gates: [...previous.gates, ...nextDetail.gates],
         spans: [...previous.spans, ...nextDetail.spans],
+        obligations: kind === 'unit' ? [...(previous.obligations ?? []), ...(nextDetail.obligations ?? [])] : undefined,
         trace: [...previous.trace, ...nextDetail.trace],
       } : nextDetail;
       if (state.inspectedDetail.selectedInvocationId) {

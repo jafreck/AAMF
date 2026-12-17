@@ -129,20 +129,22 @@ export async function exportRecordedVisualization(snapshot: ProgressSnapshot, st
     ];
     const inspections: Record<string, EntityInspectionPayload> = {};
     for (const [kind, id] of entities) {
+      const unitObligations: NonNullable<EntityInspectionPayload['obligations']>[number][] = [];
       const merged = { invocations: [] as EntityInspectionPayload['invocations'][number][],
         attempts: [] as EntityInspectionPayload['attempts'][number][], gates: [] as EntityInspectionPayload['gates'][number][],
         spans: [] as NonNullable<EntityInspectionPayload['spans']>[number][] };
       let first!: EntityInspectionPayload;
       for await (const detail of pages(offset => loadEntityInspection(stateDir, kind, id, { includeEvidence: false, offset, limit: EXPORT_PAGE_SIZE }))) {
         if (!first) {
-          first = { ...detail, ...merged, trace: [], nextOffset: undefined };
+          first = { ...detail, ...merged, obligations: kind === 'unit' ? unitObligations : undefined, trace: [], nextOffset: undefined };
           reserve(first);
         }
-        for (const items of [detail.invocations, detail.attempts, detail.gates, detail.spans ?? []]) reserve(items);
+        for (const items of [detail.invocations, detail.attempts, detail.gates, detail.spans, detail.obligations ?? []]) reserve(items);
         merged.invocations.push(...detail.invocations);
         merged.attempts.push(...detail.attempts);
         merged.gates.push(...detail.gates);
-        merged.spans.push(...(detail.spans ?? []));
+        merged.spans.push(...detail.spans);
+        if (detail.obligations) unitObligations.push(...detail.obligations);
       }
       const trace = buildChronologicalTrace(merged);
       reserve(trace);

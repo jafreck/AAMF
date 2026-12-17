@@ -19,10 +19,6 @@ export class UnreadableLedgerError extends Error {
   }
 }
 
-export function readLedgerAvailability(dbPath: string): LedgerAvailability {
-  return readOwnedLedger(dbPath, () => undefined).availability;
-}
-
 export function readRunInvalidation(dbPath: string): RunInvalidation {
   const { availability, data } = readOwnedLedger(dbPath, (_ledger, marker) => marker);
   if (availability.state !== 'ready') return { state: availability.state };
