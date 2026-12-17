@@ -188,26 +188,40 @@ export async function hydratePersistedFailedAttempt(
   const latestAttempt = input.initialMaterialized
     ? undefined
     : ctx.ledger.getLatestAttempt(task.id, generation);
-  if (!latestAttempt || latestAttempt.status !== 'failed' || !latestAttempt.authoredTree) {
+  if (!latestAttempt || latestAttempt.status !== 'failed') {
     return 1;
   }
 
-  try {
-    const treeEntries = await ctx.gitRepo.readTreeEntries(latestAttempt.authoredTree);
-    for (const [relPath, entry] of treeEntries) {
-      if (!allowedWritePaths.some((p) => isPathInsidePrefix(relPath, p))) continue;
-      const absPath = join(worktreePath, relPath);
-      await ensureDir(dirname(absPath));
-      await writeFile(absPath, await ctx.gitRepo.readBlob(entry.oid), 'utf-8');
-      state.priorAttemptFiles.push(relPath);
-    }
-    if (state.priorAttemptFiles.length === 0) return 1;
+  const diag = latestAttempt.diagnostic;
+  const savedRetry = diag?.['taskRetryCheckpoint'];
+  const retry = savedRetry !== undefined ? TaskRetryCheckpointSchema.parse(savedRetry) : undefined;
 
-    const hydratedTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
-    state.lastValidAttemptTreeOid = hydratedTreeOid;
-    const diag = latestAttempt.diagnostic;
-    const savedRetry = diag?.['taskRetryCheckpoint'];
-    const retry = savedRetry !== undefined ? TaskRetryCheckpointSchema.parse(savedRetry) : undefined;
+  try {
+    let hydratedTreeOid: string | undefined;
+    if (latestAttempt.authoredTree) {
+      const [treeEntries, diffs] = await Promise.all([
+        ctx.gitRepo.readTreeEntries(latestAttempt.authoredTree),
+        ctx.gitRepo.diffTrees(state.checkpointTreeOid, latestAttempt.authoredTree),
+      ]);
+      for (const diff of diffs) {
+        if (!allowedWritePaths.some((p) => isPathInsidePrefix(diff.path, p))) continue;
+        const absPath = join(worktreePath, diff.path);
+        if (diff.status === 'D') {
+          await rm(absPath, { force: true });
+          continue;
+        }
+        const entry = treeEntries.get(diff.path);
+        if (!entry) {
+          throw new Error(`Persisted attempt tree is missing changed path "${diff.path}"`);
+        }
+        await ensureDir(dirname(absPath));
+        await writeFile(absPath, await ctx.gitRepo.readBlob(entry.oid), 'utf-8');
+        state.priorAttemptFiles.push(diff.path);
+      }
+      hydratedTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
+      state.lastValidAttemptTreeOid = hydratedTreeOid;
+    }
+
     const reason =
       typeof diag?.['reason'] === 'string' && diag['reason'].length > 0
         ? diag['reason']
@@ -230,11 +244,11 @@ export async function hydratePersistedFailedAttempt(
       : [];
     if (rawFrozen.length > 0) {
       state.frozenTaskAuditQueue = rawFrozen;
-      state.lastAuditedTreeOid = hydratedTreeOid;
+      if (hydratedTreeOid) state.lastAuditedTreeOid = hydratedTreeOid;
     } else if (reason.includes(`task-audit:${task.id}`) && rawFindings.length > 0) {
       const blocking = rawFindings.filter(isBlockingFinding);
       state.frozenTaskAuditQueue = blocking.length > 0 ? blocking : rawFindings;
-      state.lastAuditedTreeOid = hydratedTreeOid;
+      if (hydratedTreeOid) state.lastAuditedTreeOid = hydratedTreeOid;
     }
     state.diagnosticPack = {
       attempt: retry?.attempt ?? 1,
@@ -243,7 +257,8 @@ export async function hydratePersistedFailedAttempt(
       ...(rawFindings.length > 0 ? { findings: rawFindings } : {}),
     };
     ctx.logger.info(
-      `Resuming task "${task.id}" from persisted failed attempt tree (${latestAttempt.authoredTree.slice(0, 12)})`
+      `Resuming task "${task.id}" from persisted failed attempt`
+      + (latestAttempt.authoredTree ? ` tree (${latestAttempt.authoredTree.slice(0, 12)})` : '')
       + (state.frozenTaskAuditQueue ? ` with ${state.frozenTaskAuditQueue.length} frozen task-audit finding(s)` : ''),
     );
     state.taskAuditFailures = Math.max(retry?.taskAuditFailures ?? 0, state.frozenTaskAuditQueue ? 1 : 0);
