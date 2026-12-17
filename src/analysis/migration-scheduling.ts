@@ -207,19 +207,27 @@ export function classifyUnitExecutionMode(
   unitTasks: readonly UnitExecutionTask[],
   thresholds: WideUnitModeThresholds = {},
 ): UnitExecutionModeDecision {
+  return classifyUnitFromDag(unitTasks, thresholds);
+}
+
+function classifyUnitFromDag(
+  unitTasks: readonly UnitExecutionTask[],
+  thresholds: WideUnitModeThresholds,
+  existingDag?: DagPlan,
+): UnitExecutionModeDecision {
   const minParallelWidth = thresholds.minParallelWidth ?? 3;
   const minEstimatedLines = thresholds.minEstimatedLines ?? 10_000;
   const zeroSpineMinLines = thresholds.zeroSpineMinEstimatedLines ?? 3_000;
   const unitTaskIds = new Set(unitTasks.map((t) => t.id));
-  const intraUnitTasks = unitTasks.map((t) => ({
-    ...t,
-    dependsOn: t.dependsOn.filter((d) => unitTaskIds.has(d)),
+  const nodes = unitTasks.map((task) => ({
+    id: task.id,
+    dependsOn: task.dependsOn.filter((id) => unitTaskIds.has(id)),
   }));
-  const width = computeEffectiveParallelWidth(intraUnitTasks);
+  const dag = existingDag ?? planDag({ label: 'Task DAG', nodes });
   const totalEstimatedLines = unitTasks.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0);
 
-  const rootCount = intraUnitTasks.filter((t) => t.dependsOn.length === 0).length;
-  const intraEdgeCount = intraUnitTasks.reduce((sum, t) => sum + t.dependsOn.length, 0);
+  const rootCount = nodes.filter((node) => node.dependsOn.length === 0).length;
+  const intraEdgeCount = nodes.reduce((sum, node) => sum + node.dependsOn.length, 0);
   const ownedByTask: Array<{ readonly taskIdx: number; readonly path: string }> = [];
   let hasDisjointOwnedPaths = unitTasks.length > 0;
   for (let i = 0; i < unitTasks.length; i++) {
@@ -260,9 +268,9 @@ export function classifyUnitExecutionMode(
   // require both width/size thresholds AND that Step A + Step C (+2) does not regress
   // critical-path step count vs running serially (`2 + criticalPathLength <= taskCount`).
   const qualifiesFullWide =
-    width.maxConcurrentTasks >= minParallelWidth
+    dag.maxConcurrentNodes >= minParallelWidth
     && totalEstimatedLines >= minEstimatedLines
-    && (2 + width.criticalPathLength <= unitTasks.length);
+    && (2 + dag.maxDependencyDepth <= unitTasks.length);
 
   // Zero-Spine Parallel Leaf Mode: mid-sized units (`>= 3k LOC` below full wide threshold)
   // with >= 3 independent disjoint roots can run Step B leaves in parallel directly without
@@ -272,7 +280,7 @@ export function classifyUnitExecutionMode(
     && minEstimatedLines >= zeroSpineMinLines
     && unitTasks.length >= 3
     && rootCount >= minParallelWidth
-    && width.criticalPathLength < unitTasks.length
+    && dag.maxDependencyDepth < unitTasks.length
     && totalEstimatedLines >= zeroSpineMinLines
     && hasDisjointOwnedPaths
     && intraEdgeCount <= Math.floor(unitTasks.length / 2);
@@ -282,7 +290,7 @@ export function classifyUnitExecutionMode(
 
   return {
     mode,
-    maxParallelWidth: width.maxConcurrentTasks,
+    maxParallelWidth: dag.maxConcurrentNodes,
     totalEstimatedLines,
     taskCount: unitTasks.length,
     ...(qualifiesZeroSpine ? { zeroSpine: true } : {}),
@@ -340,7 +348,7 @@ export function computeStage3SchedulePriorities(
     const intraTaskPriorities = toIntraUnitPriorities(intraPlan);
     const byTask = new Map(rawTasks.map((task) => [task.id, task]));
     const orderedTasks = intraPlan.readyOrder.map((id) => byTask.get(id)!);
-    const rawModeDecision = classifyUnitExecutionMode(orderedTasks, wideUnitThresholds);
+    const rawModeDecision = classifyUnitFromDag(orderedTasks, wideUnitThresholds ?? {}, intraPlan);
     const overrideMode = unitModeOverrides?.get(unit.id);
     const effectiveMode: UnitExecutionMode = overrideMode ?? rawModeDecision.mode;
     const zeroSpine =
