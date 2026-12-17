@@ -1,3 +1,7 @@
+import { join, posix } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import type { CompilationUnitSpec } from '../spec/contracts.js';
+import type { LanguagePack } from './types.js';
 /**
  * Language-specific compilation-unit manifest parsers and package-name resolvers.
  *
@@ -242,3 +246,36 @@ export const BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS: Readonly<Record<string, Langu
   javascript: resolvePackageJsonUnitPackageName,
   python: resolvePythonUnitPackageName,
 };
+
+/**
+ * Resolve a compilation unit's package name from manifest files on disk via
+ * `LanguagePack.resolveUnitPackageName`, falling back to `unit.packageName` or
+ * `unit.id`.
+ */
+export async function resolveUnitPackageName(
+  pack: LanguagePack,
+  worktreeRoot: string,
+  unit: CompilationUnitSpec,
+): Promise<string> {
+  if (pack.resolveUnitPackageName) {
+    const unitDir = join(worktreeRoot, unit.targetPath);
+    const resolved = await pack.resolveUnitPackageName({
+      readUnitFile: async (relativePath: string) => {
+        const clean = posix.normalize(relativePath.replaceAll('\\', '/'));
+        if (clean.startsWith('..') || clean.startsWith('/')) return undefined;
+        try {
+          return await readFile(join(unitDir, clean), 'utf-8');
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    if (resolved) return resolved;
+  }
+  return unit.packageName ?? unit.id;
+}
+
+/** Expand `{unit}` placeholder in unit-scoped commands safely. */
+export function expandUnitCommand(template: string, packageName: string): string {
+  return template.replaceAll('{unit}', packageName);
+}

@@ -23,7 +23,7 @@ import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../works
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
 import { formatCostUsd } from './node-inspector.js';
-import { reconcileConvergenceSnapshots } from './convergence-progress.js';
+import { reconcileConvergenceSnapshots } from './convergence/progress.js';
 import { renderMigrationVisualizerHtml } from './visualizer-html.js';
 import { formatUsageCoverage } from './usage.js';
 

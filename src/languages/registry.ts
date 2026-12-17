@@ -8,6 +8,7 @@
  */
 
 import { syncRustModuleTree } from './rust-module-sync.js';
+import { mergeCargoManifestWiring, mergeJsManifestWiring } from './wiring.js';
 import type { Logger } from '../logging/logger.js';
 import { BUILT_IN_BARREL_WIRING_MERGERS } from './barrel-wiring.js';
 import {
@@ -23,6 +24,7 @@ import { BUILT_IN_SCAFFOLDERS, scaffoldGeneric } from './scaffolders.js';
 import { BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS } from './unit-manifest.js';
 import type {
   LanguageModuleSyncFn,
+  LanguageManifestWiringFn,
   LanguagePack,
   LanguagePackOverrides,
   ModuleSyncResult,
@@ -31,6 +33,12 @@ import type {
 
 const BUILT_IN_MODULE_SYNCS: Readonly<Record<string, LanguageModuleSyncFn>> = {
   rust: syncRustModuleTree,
+};
+
+const BUILT_IN_MANIFEST_WIRING: Readonly<Record<string, LanguageManifestWiringFn>> = {
+  rust: mergeCargoManifestWiring,
+  typescript: mergeJsManifestWiring,
+  javascript: mergeJsManifestWiring,
 };
 
 const EMPTY_MODULE_SYNC_RESULT: ModuleSyncResult = {
@@ -56,6 +64,7 @@ export function resolveTargetLanguagePack(
     relaxDeadCodeLintCommand: BUILT_IN_DEAD_CODE_LINT_RELAXERS[metadata.id],
     scopeUnitLintCommand: BUILT_IN_UNIT_LINT_SCOPERS[metadata.id],
     mergeBarrelWiring: BUILT_IN_BARREL_WIRING_MERGERS[metadata.id],
+    mergeManifestWiring: BUILT_IN_MANIFEST_WIRING[metadata.id],
     buildSerialTestCommand: BUILT_IN_SERIAL_TEST_BUILDERS[metadata.id],
     buildScopedTestCommand: BUILT_IN_SCOPED_TEST_BUILDERS[metadata.id],
   };

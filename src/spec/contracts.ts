@@ -528,6 +528,7 @@ export const DeclarativeWiringDeltaSchema = z.object({
   exports: z.array(z.string().min(1)).optional(),
   modules: z.array(z.string().min(1)).optional(),
   manifestDeps: z.record(z.string().min(1), z.string().min(1)).optional(),
+  /** Pack-supported safe entries: Rust features; JavaScript/TypeScript scripts and engines. */
   manifestEntries: z.record(z.string().min(1), z.unknown()).optional(),
 }).strict();
 

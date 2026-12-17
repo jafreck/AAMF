@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { AamfRuntime } from '../../src/pipeline/index.js';
+import { AamfRuntime, type AamfRuntimeOptions } from '../../src/pipeline/index.js';
 import {
   parseMigrationSpec,
   type AgentRole,
@@ -298,7 +298,7 @@ export function createStage45Harness(scratchSubdir: string) {
         Record<AgentRole, (ctx: AgentHandlerContext) => Promise<AgentHandlerResponse>>
       >,
       onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
-      extraOpts?: { readonly logger?: ConstructorParameters<typeof AamfRuntime>[1] extends infer O ? O extends { readonly logger?: infer L } ? L : never : never },
+      extraOpts?: Pick<AamfRuntimeOptions, 'logger' | 'recipe'>,
     ) => {
       const handler = makeStandardAgentHandler([...units], {
         auditor: async (req) => makePassingAudit(req.unitId
@@ -328,6 +328,7 @@ export function createStage45Harness(scratchSubdir: string) {
         backend: new MockBackendAdapter(),
         sourceIndexService,
         ...(extraOpts?.logger ? { logger: extraOpts.logger } : {}),
+        ...(extraOpts?.recipe ? { recipe: extraOpts.recipe } : {}),
       });
     };
 

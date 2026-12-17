@@ -192,6 +192,19 @@ export type LanguageBarrelWiringMergeFn = (
   input: BarrelWiringMergeInput,
 ) => BarrelWiringMergeResult;
 
+export interface ManifestWiringInput {
+  readonly languageId: string;
+  readonly worktreeDir: string;
+  readonly unitRoot: string;
+  readonly dependencies: Readonly<Record<string, string>>;
+  readonly entries: Readonly<Record<string, unknown>>;
+  readonly validateLocalPath: (path: string) => string | undefined;
+  readonly disallowedWorkspaceDepNames?: readonly string[];
+  readonly logger?: Logger;
+}
+
+export type LanguageManifestWiringFn = (input: ManifestWiringInput) => Promise<void>;
+
 /**
  * Language-specific hook that rewrites a unit test command to run tests
  * serially (e.g. Cargo `-- --test-threads=1`) to probe whether a failure is
@@ -262,6 +275,7 @@ export interface LanguagePack extends LanguagePackMetadata {
   readonly relaxDeadCodeLintCommand?: LanguageRelaxDeadCodeLintFn;
   readonly scopeUnitLintCommand?: LanguageScopeUnitLintFn;
   readonly mergeBarrelWiring?: LanguageBarrelWiringMergeFn;
+  readonly mergeManifestWiring?: LanguageManifestWiringFn;
   readonly buildSerialTestCommand?: LanguageBuildSerialTestFn;
   readonly buildScopedTestCommand?: LanguageBuildScopedTestFn;
 }

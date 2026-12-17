@@ -8,24 +8,21 @@
  */
 
 import { defineFlow, step, type FlowDefinition } from '@cadre-dev/framework/flow';
-import { runStage0 } from './stage0.js';
-import { runStage1 } from './stage1.js';
-import { runStage2 } from './stage2.js';
-import { runStage3 } from './stage3.js';
-import { runStage4 } from './stage4.js';
-import { runStage5 } from './stage5.js';
-import { parseStopBoundary, type PipelineContext } from './types.js';
+import { runStage0 } from './stages/stage0/index.js';
+import { runStage1 } from './stages/stage1/index.js';
+import { runStage2 } from './stages/stage2/index.js';
+import { runStage3 } from './stages/stage3/index.js';
+import { runStage4 } from './stages/stage4/index.js';
+import { runStage5 } from './stages/stage5/index.js';
+import type { PipelineContext } from './runtime/context.js';
+import { parseStopBoundary } from './runtime/contracts.js';
+import { STAGE_NODE_IDS } from './stages/ids.js';
+import { stageInput } from './runtime/context.js';
+import type { Stage1Output, Stage2Output } from './types.js';
+import { readIntegrationTip } from './convergence/helpers.js';
+export { STAGE_NODE_IDS } from './stages/ids.js';
 
 export const DEFAULT_FLOW_ID = 'aamf-migration';
-
-export const STAGE_NODE_IDS = {
-  stage0: 'stage0-index-baseline',
-  stage1: 'stage1-architect-propose',
-  stage2: 'stage2-scaffold-freeze',
-  stage3: 'stage3-ready-dag',
-  stage4: 'stage4-oracle-convergence',
-  stage5: 'stage5-audit-finalize',
-} as const;
 
 export interface PipelineRecipe {
   readonly id: string;
@@ -54,7 +51,9 @@ export function createDefaultMigrationFlow(
       name: 'Stage 1: Architect & Propose',
       description: 'Architecture proposal, deterministic SCIP graph validation, and bounded repair',
       dependsOn: [STAGE_NODE_IDS.stage0],
-      run: async (execCtx) => runStage1(execCtx.context),
+      run: async (execCtx) => runStage1(execCtx.context, {
+        sourceIndex: stageInput(execCtx.context.sourceIndex, undefined, 'Stage 1'),
+      }),
     }),
   ];
 
@@ -65,7 +64,10 @@ export function createDefaultMigrationFlow(
         name: 'Stage 2: Scaffold & Freeze DAG',
         description: 'Target scaffolding, boundary compilation, cache seed promotion, and one-shot DAG freeze',
         dependsOn: [STAGE_NODE_IDS.stage1],
-        run: async (execCtx) => runStage2(execCtx.context),
+        run: async (execCtx) => runStage2(execCtx.context, {
+          sourceIndex: stageInput(execCtx.context.sourceIndex, undefined, 'Stage 2'),
+          proposal: stageInput(execCtx.getStepOutput<Stage1Output>(STAGE_NODE_IDS.stage1)?.proposal, execCtx.context.proposal, 'Stage 2'),
+        }),
       }),
     );
   }
@@ -77,7 +79,9 @@ export function createDefaultMigrationFlow(
         name: 'Stage 3: Ready-DAG Build',
         description: 'Concurrent Ready-DAG task execution, optimistic merge queue, unit gates, and safe cuts',
         dependsOn: [STAGE_NODE_IDS.stage2],
-        run: async (execCtx) => runStage3(execCtx.context),
+        run: async (execCtx) => runStage3(execCtx.context, {
+          plan: stageInput(execCtx.getStepOutput<Stage2Output>(STAGE_NODE_IDS.stage2)?.plan, execCtx.context.frozenPlan, 'Stage 3'),
+        }),
       }),
     );
   }
@@ -89,7 +93,13 @@ export function createDefaultMigrationFlow(
         name: 'Stage 4: Functional & Oracle Convergence',
         description: 'Full-workspace build, lint, test, policy, and oracle convergence to safe/oracle',
         dependsOn: [STAGE_NODE_IDS.stage3],
-        run: async (execCtx) => runStage4(execCtx.context),
+        run: async (execCtx) => {
+          const tip = await readIntegrationTip(execCtx.context);
+          return runStage4(execCtx.context, {
+            integration: { commitOid: tip.activeCommit, treeOid: tip.activeTree },
+            plan: execCtx.context.frozenPlan,
+          });
+        },
       }),
     );
   }
@@ -101,7 +111,13 @@ export function createDefaultMigrationFlow(
         name: 'Stage 5: Parity Audit & Finalization',
         description: 'Cross-unit parity audit, verify-before-promote remediation, E2E tests, docs, and final report',
         dependsOn: [STAGE_NODE_IDS.stage4],
-        run: async (execCtx) => runStage5(execCtx.context),
+        run: async (execCtx) => {
+          const tip = await readIntegrationTip(execCtx.context);
+          return runStage5(execCtx.context, {
+            integration: { commitOid: tip.activeCommit, treeOid: tip.activeTree },
+            plan: execCtx.context.frozenPlan,
+          });
+        },
       }),
     );
   }

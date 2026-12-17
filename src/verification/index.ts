@@ -12,3 +12,4 @@ export * from './obligation-ledger.js';
 export * from './oracle.js';
 export * from './diagnostic-pack.js';
 export * from './unit-audit.js';
+export * from './workspace/index.js';
