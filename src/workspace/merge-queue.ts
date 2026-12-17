@@ -133,7 +133,10 @@ export interface UnitRebaseVerifyResult {
   readonly resolvedTreeOid?: string;
 }
 
+type PublicationValidation = { readonly ok: true } | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
+
 export interface UnitBranchMergeCandidate {
+  readonly opId?: string;
   readonly generation: number;
   readonly planHash: string;
   readonly kind?: 'unit-publish' | 'api-evolution';
@@ -154,13 +157,13 @@ export interface UnitBranchMergeCandidate {
   readonly reverifyAfterRebase?: (ctx: UnitRebaseVerifyContext) => Promise<UnitRebaseVerifyResult>;
   /** Additional unit refs to advance atomically alongside `unitId` (used by co-evolution). */
   readonly additionalUnitRefUpdates?: readonly { readonly unitId: string; readonly version: number }[];
+  /** Optional asynchronous validation outside `writerLock`, after queued writers have had a turn. */
+  readonly validateBeforePublication?: () => void | PublicationValidation | Promise<void | PublicationValidation>;
   /**
-   * Optional fast (<1ms) invariant validator run inside `writerLock` right before CAS
+   * Optional fast invariant validator run inside `writerLock` right before CAS
    * (e.g., verifying active-dependent set has not grown since empirical verification).
    */
-  readonly validateUnderWriterLock?: () =>
-    | { readonly ok: true }
-    | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
+  readonly validateUnderWriterLock?: () => PublicationValidation | Promise<PublicationValidation>;
   /**
    * Optional crash-recovery metadata embedded on the Git promotion receipt so
    * `reconcile()` replays `unit-publish` / `api-evolution` faithfully.
@@ -578,7 +581,7 @@ export class MergeQueue {
     let verifiedDeps: Record<string, string> = { ...candidate.pinnedDependencyVersions };
     let rebasedOnUpstreamEvolution = false;
     let allGateResults: GateResult[] = [...(candidate.initialGateResults ?? [])];
-    const opId = randomUUID();
+    const opId = candidate.opId ?? randomUUID();
     let cutName: string | undefined;
 
     for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
@@ -650,6 +653,19 @@ export class MergeQueue {
         verifiedDeps = freshDeps;
       }
 
+      if (candidate.validateBeforePublication) {
+        await this.writerLock(async () => undefined);
+        const check = await candidate.validateBeforePublication();
+        if (check && !check.ok) {
+          this.discardedCandidates += 1;
+          if (check.retryable) {
+            this.rebaseRetries += 1;
+            continue;
+          }
+          return { status: 'rejected', reason: check.reason, gateResults: allGateResults, rebaseAttempts: attempt - 1 };
+        }
+      }
+
       // Fast tip + dependency-vector check + Git CAS + SQLite projection ONLY inside writerLock.
       const waitStart = Date.now();
       const publishOutcome = await this.writerLock(async () => {
@@ -668,7 +684,7 @@ export class MergeQueue {
           return { retry: true as const };
         }
         if (candidate.validateUnderWriterLock) {
-          const check = candidate.validateUnderWriterLock();
+          const check = await candidate.validateUnderWriterLock();
           if (!check.ok) {
             this.discardedCandidates += 1;
             if (check.retryable) {
@@ -762,6 +778,7 @@ export class MergeQueue {
         } catch (err) {
           if (err instanceof CasConflictError) {
             this.ledger.discardPromotionCut(candidate.generation, opId);
+            cutName = undefined;
             this.rebaseRetries += 1;
             this.discardedCandidates += 1;
             return { retry: true as const };

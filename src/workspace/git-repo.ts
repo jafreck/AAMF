@@ -662,13 +662,15 @@ export class GitWorkspaceRepo {
         throw new Error(`Promotion operation ${opId} was already committed with a different request`);
       }
       const tip = await this.getTipCommit();
-      if (tip !== existing.commitOid) throw new Error(`Promotion operation ${opId} is committed but integration is at ${tip}`);
+      if (tip !== existing.commitOid && !(await this.isAncestor(existing.commitOid, tip))) throw new Error(`Promotion operation ${opId} is committed but integration is at ${tip}`);
       return { commitOid: existing.commitOid, treeOid: existing.resultTree, receipt: existing.receipt };
     }
-    if (existing && (existing.state !== 'pending' || existing.generation !== request.generation || existing.kind !== request.kind || existing.expectedParent !== request.expectedParentCommit || existing.resultTree !== request.resultTreeOid || existing.taskId !== request.taskId || existing.unitId !== request.unitId)) {
+    if (existing && (existing.state === 'pending'
+      ? existing.generation !== request.generation || existing.kind !== request.kind || existing.expectedParent !== request.expectedParentCommit || existing.resultTree !== request.resultTreeOid || existing.taskId !== request.taskId || existing.unitId !== request.unitId
+      : existing.state !== 'aborted' || existing.generation !== request.generation || existing.kind !== request.kind || existing.taskId !== request.taskId || existing.unitId !== request.unitId)) {
       throw new Error(`Promotion operation ${opId} already exists (${existing.state}) with a different request`);
     }
-    const timestamp = existing?.receipt.timestamp ?? new Date().toISOString();
+    const timestamp = existing?.state === 'pending' ? existing.receipt.timestamp : new Date().toISOString();
     const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
       version: 1,
       opId,
@@ -690,7 +692,7 @@ export class GitWorkspaceRepo {
     });
 
     // Step 1: Write pending intent to SQLite (enforces generation fencing).
-    if (!existing) ledger.recordPendingIntent(request.generation, {
+    if (!existing || existing.state === 'aborted') ledger.recordPendingIntent(request.generation, {
       opId,
       kind: request.kind,
       taskId: request.taskId,

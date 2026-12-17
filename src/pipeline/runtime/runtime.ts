@@ -1203,12 +1203,14 @@ export class AamfRuntime {
         scratchBaseDir: join(this.stateDir, 'sandbox-scratch'),
       });
 
-    const progress = new ProgressReporter({
+    const progressOptions = {
       projectName: spec.projectName,
       runId,
       maxWorkers: spec.agents.concurrency,
       maxConvergenceRounds: spec.verification.maxConvergenceRounds,
-    });
+      wideUnit: spec.pipeline.wideUnit,
+    };
+    const progress = new ProgressReporter(progressOptions);
 
     const promptAssembler = new PromptAssembler(spec, {
       templateRoot: this.options.templateRoot,

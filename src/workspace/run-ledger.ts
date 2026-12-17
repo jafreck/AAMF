@@ -837,13 +837,18 @@ export class RunLedger {
     const receipt = PromotionReceiptSchema.parse(input.receipt);
     this.withImmediateTx(expectedGeneration, () => {
       const createdAt = input.createdAt ?? new Date().toISOString();
-      this.db
+      const result = this.db
         .prepare(
           `INSERT INTO intents (
              op_id, generation, kind, task_id, unit_id, expected_parent,
              candidate_tree, result_tree, receipt_json, state, commit_oid,
              created_at, committed_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+          ON CONFLICT(op_id) DO UPDATE SET
+            generation = excluded.generation, kind = excluded.kind, task_id = excluded.task_id, unit_id = excluded.unit_id,
+            expected_parent = excluded.expected_parent, candidate_tree = excluded.candidate_tree, result_tree = excluded.result_tree,
+            receipt_json = excluded.receipt_json, state = 'pending', commit_oid = NULL, created_at = excluded.created_at, committed_at = NULL
+          WHERE intents.state = 'aborted'`,
         )
         .run(
           input.opId,
@@ -857,6 +862,7 @@ export class RunLedger {
           JSON.stringify(receipt),
           createdAt,
         );
+      if (result.changes === 0) throw new Error(`Intent ${input.opId} already exists and is not aborted`);
     });
   }
 
