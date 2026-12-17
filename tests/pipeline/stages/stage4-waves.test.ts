@@ -34,20 +34,17 @@ import {
   AamfRuntime,
   areDeterministicGatesPassing,
   buildStage4FailureManifestJson,
-  deriveGenericFamilyStem,
-  extractStage4FailureItems,
   filterFindingsForCluster,
   formatStage4FailureSummaryMarkdown,
-  isPureTimeoutOracleFailure,
   mergeOwnershipBlockedFindings,
-  normalizeRepoRelativePath,
   partitionStage4FailureClusters,
   reconcileStage4PendingHandoff,
   resolveClusterPathBoundaries,
   validateOwnershipBlockedFindings,
 } from '../../../src/pipeline/index.js';
-import { buildDiagnosticPack } from '../../../src/verification/index.js';
+import { buildDiagnosticPack, deriveGenericFamilyStem, extractStage4FailureItems, isPureTimeoutOracleFailure } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import { normalizeRepoRelativePath } from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import {
   parseMigrationSpec,

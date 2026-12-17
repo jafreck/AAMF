@@ -14,11 +14,9 @@ import { runStage2 } from './stages/stage2/index.js';
 import { runStage3 } from './stages/stage3/index.js';
 import { runStage4 } from './stages/stage4/index.js';
 import { runStage5 } from './stages/stage5/index.js';
-import type { PipelineContext } from './runtime/context.js';
-import { parseStopBoundary } from './runtime/contracts.js';
+import { stageInput, type PipelineContext } from './runtime/context.js';
+import { parseStopBoundary, type Stage1Output, type Stage2Output, type StopBoundary } from './runtime/contracts.js';
 import { STAGE_NODE_IDS } from './stages/ids.js';
-import { stageInput } from './runtime/context.js';
-import type { Stage1Output, Stage2Output } from './types.js';
 import { readIntegrationTip } from './convergence/helpers.js';
 export { STAGE_NODE_IDS } from './stages/ids.js';
 
@@ -35,7 +33,7 @@ export interface PipelineRecipe {
  * `ctx.until` (`plan`, `skeleton`, `unit:<id>`, `oracle`, `verified`, `final`).
  */
 export function createDefaultMigrationFlow(
-  ctx?: Pick<PipelineContext, 'until'>,
+  ctx?: { readonly until?: StopBoundary },
   flowId = DEFAULT_FLOW_ID,
 ): FlowDefinition<PipelineContext> {
   const boundary = parseStopBoundary(ctx?.until);

@@ -8,7 +8,8 @@ import { verificationService } from '../../verification/workspace/gates.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
-import { applyDeclarativeWiring, isPathInsidePrefix, type DeclarativeWiringOptions } from '../types.js';
+import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
+import { isPathInsidePrefix } from '../../workspace/paths.js';
 
 export async function finalizeScopedUnitEdit(input: {
   readonly ctx: PipelineContext;

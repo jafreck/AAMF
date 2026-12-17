@@ -1,4 +1,4 @@
-import { runWithSpan } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import type { GateFinding, RemediationBatch, RemediationPackage } from '../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
@@ -6,7 +6,7 @@ import type { WorktreeLease } from '../../workspace/index.js';
 import { resolveConvergenceCacheKey } from './helpers.js';
 import type { SnapshotLockfileOptions } from './policy.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
-import { launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../types.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatFindingHistorySection, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext } from './repair-planning.js';
 import { snapshotRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 

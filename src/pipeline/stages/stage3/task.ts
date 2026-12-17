@@ -17,8 +17,10 @@ import {
   GateRunner, bindGate, buildDiagnosticPack, evaluateTaskRisk, extractChangedDiffInfo, filterCausalReauditFindings, formatDiagnosticExcerpt, isBlockingFinding, recordGateResultsToLedger, resolveUnitPublicBoundaryPaths, stubAndFfiPolicyGate, symbolCoverageGate, withVerificationTree, type BoundGateStep, type ChangedDiffInfo, } from '../../../verification/index.js';
 import { CandidateWorkspace, StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
-import {
-  authoredDeltaFromDiffs, applyDeclarativeWiring, applyTemporaryUnitWiring, auditorOutputToGateResult, buildUnitWiringDepConstraints, isPathInsidePrefix, overlayScopedDelta } from '../../types.js';
+import { authoredDeltaFromDiffs, isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
+import { applyDeclarativeWiring, buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
+import { applyTemporaryUnitWiring } from '../../units/wiring.js';
+import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import {
   buildUnitStructuralGuidance,
   normPath,

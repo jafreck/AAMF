@@ -1,7 +1,6 @@
 import { posix } from 'node:path';
-import type { LanguagePackMetadata } from '../languages/types.js';
 import type { ExcludeMatcher, TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
-import { isManifestPath, snapshotWithManifestAwareLockfiles } from './manifests.js';
+import { isManifestPath, snapshotWithManifestAwareLockfiles, type ManifestPack } from './manifests.js';
 import { isPathInsidePrefix, normalizeGitPath } from './paths.js';
 import type { SnapshotLockfileOptions } from './lockfiles.js';
 
@@ -24,7 +23,7 @@ export interface CandidateFile {
 export interface CandidateSnapshotOptions {
   readonly baseTreeOid?: string;
   readonly lockfiles?: SnapshotLockfileOptions;
-  readonly manifestPack?: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>;
+  readonly manifestPack?: ManifestPack;
 }
 
 export interface CandidateVerificationView {
@@ -201,7 +200,7 @@ export class CandidateWorkspace {
     return files;
   }
 
-  async readManifests(pack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>, view: CandidateView = 'pure'): Promise<CandidateFile[]> {
+  async readManifests(pack: ManifestPack, view: CandidateView = 'pure'): Promise<CandidateFile[]> {
     const paths = [...(await this.entryIndex(view === 'pure' ? this.pureTreeOid : this.wiredTreeOid)).keys()].filter((p) => isManifestPath(p, pack));
     return this.readFiles(paths, view, { followSymlinks: true });
   }
