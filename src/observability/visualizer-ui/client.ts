@@ -44,6 +44,7 @@ export function renderVisualizerClientScript(): string {
 
     let selectedEntity = null; // { kind, id, title, crumbs }
     let inspectedDetail = null;
+    let inspectorLedgerError = '';
     let inspectorTab = 'overview';
     let includePriorGenerations = false;
     let selectedInvocationId = null;
@@ -54,10 +55,12 @@ export function renderVisualizerClientScript(): string {
     let activeNowOpen = false;
 
     let timelineData = null;
+    let timelineLedgerError = '';
     let timelineGranularity = 'units';
     let timelineSort = 'start';
 
     let historyData = null;
+    let historyLedgerError = '';
     let historySubTab = 'sessions';
     let invSearch = '';
     let invStageFilter = 'all';
@@ -70,6 +73,7 @@ export function renderVisualizerClientScript(): string {
     let stage4ObKindFilter = 'all';
     let minimapDismissed = false;
     let stageEarlyDetail = null;
+    let stageEarlyLedgerError = '';
     let stageEarlyLoadedStage = null;
     let stageEarlyLoadedSig = '';
     let stageEarlyReqSeq = 0;
@@ -102,6 +106,16 @@ export function renderVisualizerClientScript(): string {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    }
+
+    async function ledgerRequestError(res) {
+      if (res.status !== 503) return '';
+      const payload = await res.json();
+      return typeof payload.error === 'string' ? payload.error : 'Run ledger is unavailable.';
+    }
+
+    function renderLedgerDetailError(message) {
+      return '<div class="panel-card" role="alert"><div class="panel-card-head"><span>Run ledger unavailable</span></div><div class="card-meta">' + esc(message) + '</div></div>';
     }
 
     function trunc(text, max) {
@@ -1165,15 +1179,31 @@ export function renderVisualizerClientScript(): string {
         receiptDataKey(s),
         st.activeDurationMs || 0,
         Array.isArray(st.substeps) ? st.substeps.length : 0,
+        s.ledgerDegradation ? s.ledgerDegradation.state + ':' + s.ledgerDegradation.message : '',
       ].join('|');
 
       if (isOnline() && (stageEarlyLoadedStage !== stageNum || stageEarlyLoadedSig !== stageSig)) {
         const switchingStage = stageEarlyLoadedStage !== stageNum;
         stageEarlyLoadedStage = stageNum;
         stageEarlyLoadedSig = stageSig;
-        if (switchingStage) stageEarlyDetail = null;
+        if (switchingStage) {
+          stageEarlyDetail = null;
+          stageEarlyLedgerError = '';
+        }
         const reqSeq = ++stageEarlyReqSeq;
-        void fetch('/api/inspect/stage/' + stageNum).then((r) => r.ok ? r.json() : null).then((d) => {
+        void fetch('/api/inspect/stage/' + stageNum).then(async (r) => {
+          if (reqSeq !== stageEarlyReqSeq) return null;
+          if (!r.ok) {
+            const error = await ledgerRequestError(r);
+            if (error) {
+              stageEarlyLedgerError = error;
+              if (focusedStage === stageNum) renderEarlyStageWorkspace(stageNum);
+            }
+            return null;
+          }
+          stageEarlyLedgerError = '';
+          return r.json();
+        }).then((d) => {
           if (reqSeq !== stageEarlyReqSeq) return;
           if (d && focusedStage === stageNum) {
             stageEarlyDetail = d;
@@ -1183,6 +1213,10 @@ export function renderVisualizerClientScript(): string {
       }
 
       const d = stageEarlyDetail;
+      if (stageEarlyLedgerError) {
+        el.innerHTML = renderLedgerDetailError(stageEarlyLedgerError);
+        return;
+      }
       const hasSubsteps = (st.substeps || []).length > 0;
       const substepsCard = hasSubsteps
         ? '<div class="panel-card"><div class="panel-card-head"><span>Substeps</span></div>'
@@ -1852,6 +1886,7 @@ export function renderVisualizerClientScript(): string {
         else if (kind === 'invocation') selectedInvocationId = id;
         else selectedInvocationId = null;
 
+        inspectorLedgerError = '';
         lastInspectedDetailJson = '';
         selectedEntity = { kind, id, title: id, crumbs: buildBreadcrumbs(kind, id, null) };
         if (primaryView === 'graph' && focusedStage === 3) {
@@ -1881,6 +1916,7 @@ export function renderVisualizerClientScript(): string {
         if (reqId !== inspectReqSeq) return;
         if (silent && (!selectedEntity || selectedEntity.kind !== kind || selectedEntity.id !== id)) return;
         if (res.ok) {
+          inspectorLedgerError = '';
           const nextJson = await res.text();
           if (reqId !== inspectReqSeq) return;
           if (silent && nextJson === lastInspectedDetailJson) return;
@@ -1907,6 +1943,12 @@ export function renderVisualizerClientScript(): string {
             }
           }
           renderInspector();
+        } else {
+          const error = await ledgerRequestError(res);
+          if (error && reqId === inspectReqSeq) {
+            inspectorLedgerError = error;
+            renderInspector();
+          }
         }
       } catch {
         // Keep current detail on transient error
@@ -1961,6 +2003,10 @@ export function renderVisualizerClientScript(): string {
         + '<button type="button" class="ctrl-btn ctrl-btn-sm" id="insp-close-btn">✕</button>'
         + '</div></div>';
 
+      if (inspectorLedgerError) {
+        body.innerHTML = renderLedgerDetailError(inspectorLedgerError);
+        return;
+      }
       if (!d || d.id !== selectedEntity.id || d.kind !== selectedEntity.kind) {
         body.innerHTML = '<div class="muted">Loading telemetry…</div>';
         return;
@@ -2311,7 +2357,13 @@ export function renderVisualizerClientScript(): string {
       if (isOnline()) {
         try {
           const res = await fetch('/api/timeline');
-          if (res.ok) timelineData = await res.json();
+          if (res.ok) {
+            timelineLedgerError = '';
+            timelineData = await res.json();
+          } else {
+            const error = await ledgerRequestError(res);
+            if (error) timelineLedgerError = error;
+          }
         } catch {
           // fallback below
         }
@@ -2340,6 +2392,10 @@ export function renderVisualizerClientScript(): string {
     function renderTimelineView(data) {
       const el = $('timeline-content');
       if (!el) return;
+      if (timelineLedgerError) {
+        el.innerHTML = renderLedgerDetailError(timelineLedgerError);
+        return;
+      }
 
       // Session strip with collapsed pause-gap markers & proportional duration bars
       const maxSessionDur = Math.max(1, ...data.sessions.map((s) => s.durationMs || 0));
@@ -2433,7 +2489,13 @@ export function renderVisualizerClientScript(): string {
       if (isOnline()) {
         try {
           const res = await fetch('/api/history');
-          if (res.ok) historyData = await res.json();
+          if (res.ok) {
+            historyLedgerError = '';
+            historyData = await res.json();
+          } else {
+            const error = await ledgerRequestError(res);
+            if (error) historyLedgerError = error;
+          }
         } catch {
           // fallback below
         }
@@ -2444,6 +2506,10 @@ export function renderVisualizerClientScript(): string {
     function renderHistoryView(data) {
       const el = $('history-content');
       if (!el) return;
+      if (historyLedgerError) {
+        el.innerHTML = renderLedgerDetailError(historyLedgerError);
+        return;
+      }
 
       const prevSearch = $('hist-inv-search');
       const searchHadFocus = Boolean(prevSearch && document.activeElement === prevSearch);
@@ -2816,6 +2882,7 @@ export function renderVisualizerClientScript(): string {
       if (target.closest('#insp-close-btn')) {
         selectedEntity = null;
         inspectedDetail = null;
+        inspectorLedgerError = '';
         lastInspectedDetailJson = '';
         renderInspector();
         if (primaryView === 'graph' && focusedStage === 3) applyGraphFilteringAndHighlight(getActiveGraphLayout());
@@ -3068,7 +3135,7 @@ export function renderVisualizerClientScript(): string {
           const parent = selectedEntity.crumbs[selectedEntity.crumbs.length - 2];
           void inspectEntity(parent.kind, parent.id, { tab: 'overview' });
         } else if (selectedEntity) {
-          selectedEntity = null; inspectedDetail = null; lastInspectedDetailJson = ''; renderInspector();
+          selectedEntity = null; inspectedDetail = null; inspectorLedgerError = ''; lastInspectedDetailJson = ''; renderInspector();
           if (primaryView === 'graph' && focusedStage === 3) applyGraphFilteringAndHighlight(getActiveGraphLayout());
         } else if (graphScope === 'unit-tasks') {
           ++unitLayoutReqSeq;

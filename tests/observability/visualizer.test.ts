@@ -295,11 +295,46 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       expect((await httpRequestText(`${addr.url}/api/logs`)).status).toBe(200);
 
       await rm(dbPath);
+      await writeFile(dbPath, '');
+      const uninitialized = await sse.waitForSnapshot((s) => s.ledgerDegradation?.state === 'uninitialized');
+      expect(uninitialized.runId).toBe('waiting');
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+
+      await rm(dbPath);
       const recovered = new RunLedger(dbPath);
       recovered.initRun({ runId: 'recovered', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running' });
       recovered.close();
       const healthy = await sse.waitForSnapshot((s) => s.runId === 'recovered');
       expect(healthy.ledgerDegradation).toBeUndefined();
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+    } finally {
+      sse.close();
+    }
+  });
+
+  it('reports unsupported detail requests live and clears degradation when an absent ledger is restored', async () => {
+    const dir = await makeTempDir('live-unsupported');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'healthy', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40) });
+    ledger.close();
+    const server = new MigrationVisualizerServer({ stateDir: dir, port: 0, pollIntervalMs: 40 });
+    activeServers.push(server);
+    const addr = await server.start();
+    const sse = openSseClient(`${addr.url}/api/events`);
+    try {
+      await sse.waitForEvents(1);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA user_version = 2');
+      db.close();
+      await sse.waitForSnapshot((s) => s.ledgerDegradation?.state === 'unsupported');
+      for (const path of ['/api/timeline', '/api/history', '/api/inspect/stage/3', '/api/inspect/safe-point/init', '/api/node/units/u']) {
+        const response = await httpRequestText(`${addr.url}${path}`);
+        expect(response.status).toBe(503);
+        expect(JSON.parse(response.body)).toEqual({ error: expect.stringContaining('Unsupported run ledger schema'), ledgerState: 'unsupported' });
+      }
+      await rm(dbPath);
+      await sse.waitForSnapshot((s) => s.runId === 'waiting' && s.ledgerDegradation === undefined);
       expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
     } finally {
       sse.close();

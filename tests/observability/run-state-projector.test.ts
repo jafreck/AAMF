@@ -521,6 +521,31 @@ describe('observability/run-state-projector', () => {
     await expect(projectRunState(dir)).rejects.toThrow(/no such table: run_meta/);
   });
 
+  it('classifies non-file and nonempty unversioned databases without modifying them', async () => {
+    const dir = await makeTempDir('ledger-files');
+    const dbPath = join(dir, 'run.db');
+    await mkdir(dbPath);
+    const nonFile = await projectRunStateWithAvailability(dir);
+    expect(nonFile).toMatchObject({
+      ledger: { state: 'unreadable', error: { message: expect.stringContaining('Not a regular file') } },
+      degradation: { state: 'unreadable' },
+    });
+    await expect(projectRunState(dir)).rejects.toThrow(/Not a regular file/);
+    await rm(dbPath, { recursive: true });
+
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE unrelated (id TEXT); INSERT INTO unrelated VALUES (\'keep\')');
+    db.close();
+    const before = await readFile(dbPath);
+    const unsupported = await projectRunStateWithAvailability(dir);
+    expect(unsupported).toMatchObject({
+      ledger: { state: 'unsupported', error: expect.any(UnsupportedLedgerSchemaError) },
+      degradation: { state: 'unsupported' },
+    });
+    expect(await readFile(dbPath)).toEqual(before);
+    await expect(projectRunState(dir)).rejects.toBeInstanceOf(UnsupportedLedgerSchemaError);
+  });
+
   it('filters orphaned .meta.json files and exposes authentic active agents + activePhase across all stages', async () => {
     const dir = await makeTempDir('orphan-and-active');
     const plan = makePlan();

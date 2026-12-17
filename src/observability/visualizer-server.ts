@@ -44,11 +44,11 @@ import {
   loadTimelinePayload,
   projectRunState,
   projectRunStateWithAvailability,
-  UnreadableLedgerError,
   type HistoryPayload,
   type PlanPreviewFile,
   type TimelinePayload,
 } from './run-state-projector.js';
+import { UnreadableLedgerError } from './ledger-availability.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
@@ -724,9 +724,9 @@ export class MigrationVisualizerServer {
         maxConvergenceRounds: this.maxConvergenceRounds,
       });
       const ledgerFailed = result.ledger.state === 'unreadable' || result.ledger.state === 'unsupported';
-      const next = result.snapshot ?? (ledgerFailed || (result.degradation && !this.currentSnapshot.ledgerDegradation)
+      const next = result.snapshot ?? (ledgerFailed
         ? this.currentSnapshot
-        : this.currentSnapshot.ledgerDegradation ? createWaitingSnapshot(this.projectName) : undefined);
+        : result.degradation || this.currentSnapshot.ledgerDegradation ? createWaitingSnapshot(this.projectName) : undefined);
       if (next) {
         const degraded = result.degradation ? { ...next, ledgerDegradation: result.degradation } : next;
         const nextActiveIds = (next.activeAgents ?? [])
@@ -736,7 +736,12 @@ export class MigrationVisualizerServer {
           nextActiveIds.length !== activeIds.length
           || nextActiveIds.some((id, i) => id !== activeIds[i])
         ) {
-          this.lastDiskFingerprint = await computeStateDirFingerprint(dir, nextActiveIds);
+          const [baseAfterProjection, nextFingerprint] = await Promise.all([
+            computeStateDirFingerprint(dir, activeIds),
+            computeStateDirFingerprint(dir, nextActiveIds),
+          ]);
+          // A file can change while projecting; do not mark it as observed when it was not in the snapshot.
+          if (baseAfterProjection === fingerprint) this.lastDiskFingerprint = nextFingerprint;
         }
         this.broadcast(degraded);
       }
@@ -924,27 +929,31 @@ export class MigrationVisualizerServer {
     includePriorGenerations: boolean,
     res: ServerResponse,
   ): Promise<void> {
-    if (!await this.requireAvailableLedger(res)) return;
-    const payload: EntityInspectionPayload = this.stateDir
-      ? await loadEntityInspection(this.stateDir, kind, id, {
-          ...(invocationId !== undefined ? { invocationId } : {}),
-          includePriorGenerations,
-        })
-      : {
-          kind,
-          id,
-          title: `${kind} ${id}`,
-          invocations: [],
-          outputFormatted: '',
-          outputRaw: '',
-          outputTruncated: false,
-          attempts: [],
-          gates: [],
-          spans: [],
-          trace: [],
-          logs: [],
-        };
-    sendJson(res, 200, payload);
+    try {
+      if (!await this.requireAvailableLedger(res)) return;
+      const payload: EntityInspectionPayload = this.stateDir
+        ? await loadEntityInspection(this.stateDir, kind, id, {
+            ...(invocationId !== undefined ? { invocationId } : {}),
+            includePriorGenerations,
+          })
+        : {
+            kind,
+            id,
+            title: `${kind} ${id}`,
+            invocations: [],
+            outputFormatted: '',
+            outputRaw: '',
+            outputTruncated: false,
+            attempts: [],
+            gates: [],
+            spans: [],
+            trace: [],
+            logs: [],
+          };
+      sendJson(res, 200, payload);
+    } catch (error) {
+      if (!this.sendLedgerError(res, error)) throw error;
+    }
   }
 
   private async handleTimelineRequest(res: ServerResponse): Promise<void> {
@@ -1007,22 +1016,26 @@ export class MigrationVisualizerServer {
     invocationId: string | undefined,
     res: ServerResponse,
   ): Promise<void> {
-    if (!await this.requireAvailableLedger(res)) return;
-    const detail = this.stateDir
-      ? await loadNodeDetail(this.stateDir, mode, nodeId, invocationId)
-      : {
-        mode,
-        nodeId,
-        invocations: [],
-        outputFormatted: '',
-        outputRaw: '',
-        outputTruncated: false,
-        attempts: [],
-        gates: [],
-        logs: [],
-        trace: [],
-      };
-    sendJson(res, 200, detail);
+    try {
+      if (!await this.requireAvailableLedger(res)) return;
+      const detail = this.stateDir
+        ? await loadNodeDetail(this.stateDir, mode, nodeId, invocationId)
+        : {
+          mode,
+          nodeId,
+          invocations: [],
+          outputFormatted: '',
+          outputRaw: '',
+          outputTruncated: false,
+          attempts: [],
+          gates: [],
+          logs: [],
+          trace: [],
+        };
+      sendJson(res, 200, detail);
+    } catch (error) {
+      if (!this.sendLedgerError(res, error)) throw error;
+    }
   }
 
   private async requireAvailableLedger(res: ServerResponse): Promise<boolean> {

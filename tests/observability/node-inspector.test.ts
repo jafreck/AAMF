@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  UnreadableLedgerError,
   clearAgentMetaCache,
   formatAgentOutputText,
   formatCostUsd,
@@ -15,7 +17,7 @@ import {
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
-import { RunLedger, RunLock } from '../../src/workspace/index.js';
+import { RunLedger, RunLock, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'node-inspector');
 const createdDirs: string[] = [];
@@ -35,6 +37,41 @@ afterEach(async () => {
 });
 
 describe('observability/node-inspector', () => {
+  it('surfaces ledger failures for direct inspection without swallowing data errors or breaking empty-ledger fallback', async () => {
+    const dir = await makeTempDir('ledger-errors');
+    const dbPath = join(dir, 'run.db');
+    const details = [
+      () => loadNodeDetail(dir, 'tasks', 't'),
+      () => loadEntityInspection(dir, 'unit', 'u'),
+      () => loadEntityInspection(dir, 'task', 't'),
+      () => loadEntityInspection(dir, 'stage', '3'),
+      () => loadEntityInspection(dir, 'session', 's'),
+      () => loadEntityInspection(dir, 'invocation', 'i'),
+      () => loadEntityInspection(dir, 'safe-point', 'init'),
+    ];
+    for (const detail of details) await expect(detail()).resolves.toBeDefined();
+    await writeFile(dbPath, '');
+    for (const detail of details) await expect(detail()).resolves.toBeDefined();
+    await writeFile(dbPath, 'not SQLite');
+    for (const detail of details) await expect(detail()).rejects.toBeInstanceOf(UnreadableLedgerError);
+
+    await rm(dbPath);
+    const unsupported = new DatabaseSync(dbPath);
+    unsupported.exec('CREATE TABLE unrelated (id TEXT)');
+    unsupported.close();
+    for (const detail of details) await expect(detail()).rejects.toBeInstanceOf(UnsupportedLedgerSchemaError);
+
+    await rm(dbPath);
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'run', planHash: 'p'.repeat(64), activeCommit: 'a'.repeat(40) });
+    ledger.close();
+    const db = new DatabaseSync(dbPath);
+    db.exec('DROP TABLE invocations');
+    db.close();
+    await expect(loadNodeDetail(dir, 'tasks', 't')).rejects.toThrow(/no such table: invocations/);
+    await expect(loadEntityInspection(dir, 'stage', '3')).rejects.toThrow(/no such table: invocations/);
+  });
+
   it('distinguishes a live pending receipt from an interrupted launch on resume', async () => {
     const dir = await makeTempDir('unsettled');
     const ledger = new RunLedger(join(dir, 'run.db'));

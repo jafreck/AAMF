@@ -14,15 +14,11 @@
  * @module observability/run-state-projector
  */
 
-import { statSync } from 'node:fs';
 import { hostname as osHostname } from 'node:os';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { FrozenPlan, ObligationRecord, SafePointRecord } from '../spec/contracts.js';
 import { fileExists, readJson } from '../util/fs.js';
 import {
-  RunLedger,
-  UnsupportedLedgerSchemaError,
   summarizeInvocationCosts,
   type ActivitySpanRow,
   type AttemptRow,
@@ -45,6 +41,7 @@ import {
   type RunLockInspection,
 } from '../workspace/run-lock.js';
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
+import { readRunLedger, throwIfLedgerFailed, type LedgerAvailability } from './ledger-availability.js';
 import {
   computeInvocationStartedAt,
   isAgentMetaLive,
@@ -70,6 +67,8 @@ import type {
 } from './progress.js';
 import { isSyntheticLifecycleTaskId, normalizeSnapshotMetering } from './progress.js';
 import { STAGE4_LABEL, STAGE5_LABEL, loadConvergenceProgress } from './convergence/progress.js';
+
+export { UnreadableLedgerError, type LedgerAvailability } from './ledger-availability.js';
 
 const PROGRESS_JSON_LOCK_GRACE_MS = 2_000;
 const PROGRESS_JSON_WIP_GRACE_MS = 5_000;
@@ -141,24 +140,10 @@ export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly now?: () => number;
 }
 
-export type LedgerAvailability =
-  | { readonly state: 'absent' | 'uninitialized' | 'ready'; readonly path: string }
-  | { readonly state: 'unreadable'; readonly path: string; readonly error: UnreadableLedgerError }
-  | { readonly state: 'unsupported'; readonly path: string; readonly error: UnsupportedLedgerSchemaError };
-
-export interface ProjectRunStateResult {
-  readonly snapshot?: ProgressSnapshot;
-  readonly ledger: LedgerAvailability;
-  readonly degradation?: LedgerDegradation;
-}
-
-export class UnreadableLedgerError extends Error {
-  constructor(path: string, cause: unknown) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    super(`Unable to read run ledger at ${path}: ${detail}`, { cause });
-    this.name = 'UnreadableLedgerError';
-  }
-}
+export type ProjectRunStateResult =
+  | { readonly ledger: Extract<LedgerAvailability, { state: 'absent' | 'ready' }>; readonly snapshot?: ProgressSnapshot; readonly degradation?: never }
+  | { readonly ledger: Extract<LedgerAvailability, { state: 'uninitialized' }>; readonly snapshot?: ProgressSnapshot; readonly degradation: LedgerDegradation }
+  | { readonly ledger: Extract<LedgerAvailability, { state: 'unreadable' | 'unsupported' }>; readonly snapshot?: never; readonly degradation: LedgerDegradation };
 
 export interface TimelinePauseGap {
   readonly startedAt: string;
@@ -330,82 +315,26 @@ function mapLedgerUnitStatus(status: string, certStatus?: string): UnitProgressS
   return 'pending';
 }
 
-function isEmptyLedger(dbPath: string): boolean {
-  let db: DatabaseSync | undefined;
-  try {
-    // The ledger opener rejects empty databases as unsupported, even though writers may initialize them.
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    const version = db.prepare('PRAGMA user_version').get()?.['user_version'];
-    return version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-  } finally {
-    db?.close();
-  }
-}
-
 function readLedgerDataset(dbPath: string): { readonly availability: LedgerAvailability; readonly dataset?: LedgerDataset } {
-  let ledger: RunLedger | undefined;
-  try {
-    let info;
-    try {
-      info = statSync(dbPath);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-        return { availability: { state: 'absent', path: dbPath } };
-      }
-      throw error;
-    }
-    if (!info.isFile()) throw new Error('Not a regular file');
-    if (info.size === 0) return { availability: { state: 'uninitialized', path: dbPath } };
-
-    ledger = new RunLedger(dbPath, { readOnly: true });
-    const meta = ledger.getRunMeta();
-    if (!meta) return { availability: { state: 'uninitialized', path: dbPath } };
+  const { availability, data } = readRunLedger(dbPath, (ledger, meta) => {
     const invocations = ledger.listInvocations();
     return {
-      availability: { state: 'ready', path: dbPath },
-      dataset: {
-        meta,
-        units: ledger.listUnits(),
-        tasks: ledger.listTasks(),
-        attempts: ledger.listAttempts(),
-        safePoints: ledger.listSafePoints(),
-        invocations,
-        cost: summarizeInvocationCosts(invocations),
-        gates: ledger.listGateResultSummaries(),
-        obligations: ledger.listObligations(),
-        sessions: ledger.listSessions(),
-        spans: ledger.listSpans(),
-        flow: ledger.getLatestFlowStatus(meta.generation),
-        cumulativeMerge: ledger.getCumulativeMergeMetrics(),
-      },
+      meta,
+      units: ledger.listUnits(),
+      tasks: ledger.listTasks(),
+      attempts: ledger.listAttempts(),
+      safePoints: ledger.listSafePoints(),
+      invocations,
+      cost: summarizeInvocationCosts(invocations),
+      gates: ledger.listGateResultSummaries(),
+      obligations: ledger.listObligations(),
+      sessions: ledger.listSessions(),
+      spans: ledger.listSpans(),
+      flow: ledger.getLatestFlowStatus(meta.generation),
+      cumulativeMerge: ledger.getCumulativeMergeMetrics(),
     };
-  } catch (error) {
-    if (error instanceof UnsupportedLedgerSchemaError) {
-      try {
-        if (isEmptyLedger(dbPath)) return { availability: { state: 'uninitialized', path: dbPath } };
-      } catch (probeError) {
-        return { availability: { state: 'unreadable', path: dbPath, error: new UnreadableLedgerError(dbPath, probeError) } };
-      }
-      return { availability: { state: 'unsupported', path: dbPath, error } };
-    }
-    return { availability: { state: 'unreadable', path: dbPath, error: new UnreadableLedgerError(dbPath, error) } };
-  } finally {
-    ledger?.close();
-  }
-}
-
-function ledgerDegradation(ledger: LedgerAvailability): LedgerDegradation | undefined {
-  if (ledger.state === 'uninitialized') {
-    return { state: ledger.state, message: `Run ledger at ${ledger.path} is not initialized; progress is based on other state files only.` };
-  }
-  if (ledger.state === 'unreadable' || ledger.state === 'unsupported') {
-    return { state: ledger.state, message: ledger.error.message };
-  }
-  return undefined;
-}
-
-function throwIfLedgerFailed(ledger: LedgerAvailability): void {
-  if (ledger.state === 'unreadable' || ledger.state === 'unsupported') throw ledger.error;
+  });
+  return { availability, ...(data ? { dataset: data } : {}) };
 }
 
 async function readOptionalJson<T>(filePath: string): Promise<T | undefined> {
@@ -1850,12 +1779,21 @@ export async function projectRunStateWithAvailability(
   options: ProjectRunStateOptions = {},
 ): Promise<ProjectRunStateResult> {
   const res = await projectRunStateInternal(stateDir, options);
-  const degradation = ledgerDegradation(res.ledger);
-  return {
-    ...(res.snapshot ? { snapshot: degradation ? { ...res.snapshot, ledgerDegradation: degradation } : res.snapshot } : {}),
-    ledger: res.ledger,
-    ...(degradation ? { degradation } : {}),
-  };
+  if (res.ledger.state === 'unreadable' || res.ledger.state === 'unsupported') {
+    return { ledger: res.ledger, degradation: { state: res.ledger.state, message: res.ledger.error.message } };
+  }
+  if (res.ledger.state === 'uninitialized') {
+    const uninitialized = {
+      state: res.ledger.state,
+      message: `Run ledger at ${res.ledger.path} is not initialized; progress is based on other state files only.`,
+    } as const;
+    return {
+      ledger: res.ledger,
+      degradation: uninitialized,
+      ...(res.snapshot ? { snapshot: { ...res.snapshot, ledgerDegradation: uninitialized } } : {}),
+    };
+  }
+  return { ledger: res.ledger, ...(res.snapshot ? { snapshot: res.snapshot } : {}) };
 }
 
 /**

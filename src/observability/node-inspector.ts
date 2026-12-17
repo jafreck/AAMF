@@ -36,6 +36,7 @@ import {
   type RunLockInspection,
 } from '../workspace/run-lock.js';
 import { disambiguateUnitTaskLabels } from './graph-layout.js';
+import { rethrowInspectionLedgerError } from './ledger-availability.js';
 import type { ProgressSnapshot } from './progress.js';
 
 export { formatAgentOutputStream, formatAgentOutputStream as formatAgentOutputText };
@@ -1406,8 +1407,8 @@ export async function loadNodeDetail(
       spans = ledger
         .listSpans(mode === 'tasks' ? { taskId: nodeId } : { unitId: nodeId })
         .filter((s) => genOk(s.generation));
-    } catch {
-      // Fall back to empty DB details on unreadable ledger
+    } catch (error) {
+      rethrowInspectionLedgerError(dbPath, error);
     } finally {
       ledger?.close();
     }
@@ -1867,8 +1868,8 @@ export async function loadEntityInspection(
             computeMs: detail.invocations.reduce((s, i) => s + (i.durationMs ?? 0), 0),
           };
         }
-      } catch {
-        // Ignore read failure
+      } catch (error) {
+        rethrowInspectionLedgerError(dbPath, error);
       } finally {
         ledger?.close();
       }
@@ -1929,8 +1930,8 @@ export async function loadEntityInspection(
           if (inv.id === id) dbRow = inv;
         }
         spans = ledger.listSpans().filter((s) => s.invocationId === id);
-      } catch {
-        // Ignore unreadable DB
+      } catch (error) {
+        rethrowInspectionLedgerError(dbPath, error);
       } finally {
         ledger?.close();
       }
@@ -2023,8 +2024,8 @@ export async function loadEntityInspection(
             .slice(0, 30)
             .map(mapLedgerGate);
         }
-      } catch {
-        // Ignore unreadable DB
+      } catch (error) {
+        rethrowInspectionLedgerError(dbPath, error);
       } finally {
         ledger?.close();
       }
@@ -2101,8 +2102,8 @@ export async function loadEntityInspection(
           .slice(0, 50)
           .map(mapLedgerGate);
         spans = ledger.listSpans({ stage: stageNum }).filter((s) => genOk(s.generation));
-      } catch {
-        // Ignore unreadable DB
+      } catch (error) {
+        rethrowInspectionLedgerError(dbPath, error);
       } finally {
         ledger?.close();
       }
@@ -2212,8 +2213,8 @@ export async function loadEntityInspection(
         .slice(0, 50)
         .map(mapLedgerGate);
       spans = ledger.listSpans({ sessionId: id });
-    } catch {
-      // Ignore unreadable DB
+    } catch (error) {
+      rethrowInspectionLedgerError(dbPath, error);
     } finally {
       ledger?.close();
     }
