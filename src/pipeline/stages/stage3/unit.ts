@@ -14,8 +14,10 @@ import {
   CandidateWorkspace, UnitLocalMergeQueue, type UnitRebaseVerifyContext, type UnitRebaseVerifyResult, type WorktreeLease, } from '../../../workspace/index.js';
 import {
   type ApiEvolutionCoordinator, computeUnitApiEvolutionCeiling, ApiEvolutionBudget, } from '../../units/api-evolution.js';
-import {
-  applyDeclarativeWiring, applyTemporaryUnitWiring, buildUnitWiringDepConstraints, overlayScopedDelta, registerUnitPrefixesForPlan, type DeclarativeWiringOptions } from '../../types.js';
+import { applyDeclarativeWiring, buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
+import { applyTemporaryUnitWiring } from '../../units/wiring.js';
+import { overlayScopedDelta } from '../../../workspace/paths.js';
+import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import {
   StepBDrainStopError,
   runTaskOnUnitBranch,

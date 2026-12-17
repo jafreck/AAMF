@@ -1,8 +1,16 @@
 import { join } from 'node:path';
 import type { AuthoredDelta, DeclarativeWiringDelta } from '../../spec/contracts.js';
+import type { LanguagePack } from '../../languages/types.js';
+import type { Logger } from '../../logging/logger.js';
+import type { GitTreeEntryReader } from '../../workspace/git-repo.js';
 import { isPathInsidePrefix } from '../../workspace/paths.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
-import type { PipelineContext } from '../types.js';
+
+export interface TemporaryUnitWiringContext {
+  readonly gitRepo: GitTreeEntryReader;
+  readonly languagePack: LanguagePack;
+  readonly logger: Logger;
+}
 
 function hasManifestWiring(delta: DeclarativeWiringDelta): boolean {
   return Boolean((delta.manifestDeps && Object.keys(delta.manifestDeps).length > 0)
@@ -15,7 +23,7 @@ function hasManifestWiring(delta: DeclarativeWiringDelta): boolean {
  * verification) without mutating committed Git trees.
  */
 export async function applyTemporaryUnitWiring(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: TemporaryUnitWiringContext;
   readonly worktreePath: string;
   readonly unitTargetPath: string;
   readonly treeOid: string;

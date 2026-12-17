@@ -8,7 +8,7 @@
  * @module pipeline/stages/stage4/waves
  */
 
-import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import type { ResolverOutput } from '../../../agents/index.js';
 import type {
@@ -17,18 +17,13 @@ import {
   FindingIndex, type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { boundLine, extractStage4FailureItems, normalizeFailureReason, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
-export { boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
-export { runWarmDeterministicGates } from '../../convergence/policy.js';
-export { buildStage4DeterministicGateSteps } from '../../../verification/workspace/gates.js';
 import {
   buildConflictComponents, effectiveRepairPaths, isPathUnderPrefix, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy,
 } from '../../../workspace/paths.js';
-export { normalizeRepoRelativePath, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { SpanStatus } from '../../../workspace/run-ledger.js';
 import {
   buildSourceContextSection, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, type RepairExecutionPolicy, } from '../../convergence/remediation.js';
-import {
-  launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../../types.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 
 const MIN_PARALLEL_WAVE_ITEMS = 4;
 const DOMINANT_BLOCKER_THRESHOLD = 0.6;

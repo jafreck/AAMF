@@ -1,4 +1,4 @@
-import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import { basename, dirname, join } from 'node:path';
@@ -13,8 +13,9 @@ import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index
 import { matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
 import { type ApiEvolutionCoordinator, type ApiEvolutionBudget } from '../../units/api-evolution.js';
-import {
-  launchStageAgent, auditorOutputToGateResult, buildUnitWiringDepConstraints, isPathInsidePrefix, overlayScopedDelta } from '../../types.js';
+import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
+import { buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
+import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
 import {
   buildUnitStructuralGuidance,
   normPath,

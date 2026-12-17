@@ -1,4 +1,4 @@
-import { runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,7 +9,8 @@ import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
 import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
 import { recordStageGates, runVerificationInLease } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
-import { launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix } from '../types.js';
+import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, type RemediationKind, type RemediationStage } from './repair-planning.js';
 
 export const MAX_MERGE_RESOLUTION_ATTEMPTS = 2;

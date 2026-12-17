@@ -134,6 +134,12 @@ export interface RunIdentity {
 
 export interface PipelineContext extends RunServices, RunIdentity, PipelineStageState {}
 
+export type SpanContext = Pick<RunServices, 'withSpan'>;
+
+export interface StageAgentContext extends Pick<RunServices, 'launcher'>, Pick<RunIdentity, 'signal' | 'getMcpServers'> {
+  readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
+}
+
 type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
   'role' | 'stage' | 'generation' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
 > & {
@@ -143,7 +149,7 @@ type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
 };
 
 export function launchStageAgent<R extends AgentRole>(
-  ctx: PipelineContext,
+  ctx: StageAgentContext,
   { workspace, readOnlyDirs, ...request }: StageAgentRequest<R>,
 ) {
   return ctx.launcher.launch<R>({
@@ -165,7 +171,7 @@ export function launchStageAgent<R extends AgentRole>(
  * contexts.
  */
 export async function runWithSpan<T>(
-  ctx: Pick<PipelineContext, 'withSpan'>,
+  ctx: SpanContext,
   input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
     readonly generation?: number;
   },

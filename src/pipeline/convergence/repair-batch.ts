@@ -1,4 +1,4 @@
-import { runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map, step } from '@cadre-dev/framework/flow';
 import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
@@ -6,7 +6,7 @@ import { buildDiagnosticPack } from '../../verification/index.js';
 import { ReceiptValidationError, type TreeDiffEntry, type WorktreeLease } from '../../workspace/index.js';
 import { recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
-import { launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../types.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
 import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 import { repairCandidatePolicy, runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';

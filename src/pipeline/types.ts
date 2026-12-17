@@ -1,6 +1,6 @@
 /**
- * Public compatibility facade for shared pipeline types and deterministic helpers.
- * Implementation lives under runtime, workspace, languages, agents and verification.
+ * Public compatibility facade for existing pipeline imports. Internal modules
+ * import their owning capabilities directly; new consumers should do likewise.
  *
  * @module pipeline/types
  */

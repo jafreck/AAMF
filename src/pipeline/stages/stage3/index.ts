@@ -20,12 +20,12 @@
  */
 
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
 import { PriorityWorkerPool, computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, runUnitDagStage3, type UnitExecutionMode, } from '../../../analysis/index.js';
 import { type FrozenPlan, type UnitCertificate } from '../../../spec/index.js';
 import { SandboxService } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import {
-  parseStopBoundary, registerUnitPrefixesForPlan, type Stage3Output } from '../../types.js';
+import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {

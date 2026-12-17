@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { posix, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { CompilationUnitSpec, FrozenPlan, GateFinding, RemediationBatch, RemediationFindingAttempt, RemediationPackage } from '../../spec/contracts.js';
+import type { SourceGraphSnapshot } from '../../analysis/source-index.js';
+import type { MigrationSpec } from '../../spec/schema.js';
 import { buildConflictComponents, effectiveRepairPaths, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath } from '../../workspace/paths.js';
 
 export const MAX_WORK_PACKAGES_PER_BATCH = 5;
@@ -37,6 +39,11 @@ export interface BuildSourceContextOptions {
   readonly targetUnitIds?: readonly string[];
   readonly findings?: readonly GateFinding[];
   readonly extraPaths?: readonly string[];
+}
+
+export interface SourceRefContext {
+  readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
+  readonly sourceIndex?: { readonly graph: Pick<SourceGraphSnapshot, 'symbolsByFile'> };
 }
 
 function cleanPathForUnitMatch(rawPath: string): string {
@@ -128,7 +135,7 @@ export function buildSourceContextSection(
   return lines.join('\n');
 }
 
-function defaultVerificationHint(ctx: PipelineContext): string {
+function defaultVerificationHint(ctx: { readonly spec: Pick<MigrationSpec, 'target'> }): string {
   const cmds = [
     ctx.spec.target.commands.build,
     ctx.spec.target.commands.lint,
@@ -198,7 +205,7 @@ export function parseSourceRef(raw: string): ParsedSourceRef | undefined {
  * cleanly to raw `sourceRef` + read-only source root / `aamf-kb` MCP.
  */
 export async function resolveSourceRefSnippetsSection(
-  ctx: Pick<PipelineContext, 'spec' | 'sourceIndex'>,
+  ctx: SourceRefContext,
   findings: readonly GateFinding[],
 ): Promise<string | undefined> {
   const withRefs = findings.filter((f) => Boolean(f.sourceRef?.trim()));
