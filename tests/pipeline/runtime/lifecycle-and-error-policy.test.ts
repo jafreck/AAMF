@@ -622,7 +622,12 @@ describe('unified run() and resume() lifecycle parity', () => {
         defineFlow<PipelineContext>('test-partial', [
           step<PipelineContext>({
             id: STAGE_NODE_IDS.stage0,
-            run: async () => ({ ok: true }),
+            run: async () => ({
+              safePointCommit: 'a'.repeat(40),
+              safePointTree: 'b'.repeat(40),
+              fingerprint: 'fp-partial',
+              obligationsSeeded: 0,
+            }),
           }),
         ]),
     };

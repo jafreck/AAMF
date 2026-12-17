@@ -1,0 +1,118 @@
+/**
+ * Validated Zod schemas for all durable JSON columns persisted in `run.db`.
+ *
+ * Centralizes deserialization validation so `RunLedger` never returns
+ * unchecked `JSON.parse(...) as T` casts from persisted rows.
+ *
+ * @module workspace/ledger-schemas
+ */
+
+import { z } from 'zod';
+import {
+  GateFindingSchema,
+  ObligationWitnessSchema,
+  UnitCertificateSchema,
+} from '../spec/contracts.js';
+
+export class LedgerValidationError extends Error {
+  readonly label: string;
+
+  constructor(label: string, detail: string, options?: { readonly cause?: unknown }) {
+    super(`Invalid persisted ledger payload for ${label}: ${detail}`, options);
+    this.name = 'LedgerValidationError';
+    this.label = label;
+  }
+}
+
+export function parseJsonWithSchema<T>(
+  raw: string,
+  schema: z.ZodType<T>,
+  label: string,
+): T {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new LedgerValidationError(
+      label,
+      `malformed JSON (${err instanceof Error ? err.message : String(err)})`,
+      { cause: err },
+    );
+  }
+  const checked = schema.safeParse(parsed);
+  if (!checked.success) {
+    throw new LedgerValidationError(label, checked.error.message, { cause: checked.error });
+  }
+  return checked.data;
+}
+
+export function parseScalarWithSchema<T>(
+  value: unknown,
+  schema: z.ZodType<T>,
+  label: string,
+): T {
+  const checked = schema.safeParse(value);
+  if (!checked.success) {
+    throw new LedgerValidationError(label, checked.error.message, { cause: checked.error });
+  }
+  return checked.data;
+}
+
+export const StringArraySchema = z.array(z.string());
+export const JsonRecordSchema = z.record(z.string(), z.unknown());
+export const UnitCertificateListSchema = z.array(UnitCertificateSchema);
+export const GateFindingListSchema = z.array(GateFindingSchema);
+
+export const IntentStateSchema = z.enum(['pending', 'committed', 'aborted']);
+export const PromotionCutStateSchema = z.enum(['pending', 'done']);
+export const RecoveryIntentKindSchema = z.enum(['rewind', 'retry']);
+export const RecoveryIntentStateSchema = z.enum(['pending', 'fenced', 'promoted', 'done']);
+
+export const PreservedTaskSpecSchema = z.object({
+  taskId: z.string().min(1),
+  unitId: z.string().min(1),
+  ownedPaths: z.array(z.string()),
+  dependsOn: z.array(z.string()),
+}).strict();
+
+export const RecoveryIntentSchema = z.object({
+  id: z.string().min(1),
+  kind: RecoveryIntentKindSchema,
+  target: z.string().min(1),
+  reason: z.string(),
+  oldTip: z.string().min(1),
+  oldGeneration: z.number().int().nonnegative(),
+  targetCommit: z.string().min(1),
+  treeOid: z.string().min(1),
+  preservedUnitCerts: UnitCertificateListSchema,
+  preservedTasks: z.array(PreservedTaskSpecSchema),
+  invalidatedUnits: z.array(z.string().min(1)).optional(),
+  state: RecoveryIntentStateSchema,
+  generation: z.number().int().nonnegative().optional(),
+  commitOid: z.string().min(1).optional(),
+}).strict();
+
+export const FlowSnapshotPayloadSchema = z.object({
+  flowId: z.string().min(1).optional(),
+  status: z.string().min(1).optional(),
+  startedAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+  completedExecutionIds: z.array(z.string()).optional(),
+  outputs: JsonRecordSchema.optional(),
+  executionOutputs: JsonRecordSchema.optional(),
+  metadata: JsonRecordSchema.optional(),
+  error: z.unknown().optional(),
+}).passthrough();
+
+export type FlowSnapshotPayload = z.infer<typeof FlowSnapshotPayloadSchema>;
+
+export const StageOutputPayloadSchema = JsonRecordSchema;
+
+export const PersistedObligationEvidenceSchema = z.union([
+  z.string(),
+  z.object({
+    text: z.string().optional(),
+    witness: ObligationWitnessSchema,
+  }).strict(),
+  ObligationWitnessSchema,
+]);

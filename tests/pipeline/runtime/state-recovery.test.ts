@@ -1,13 +1,15 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { DatabaseSync } from 'node:sqlite';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
+import { RecoveryValidationError } from '../../../src/pipeline/runtime/recovery.js';
 import { STAGE_NODE_IDS } from '../../../src/pipeline/stages/ids.js';
-import { parseMigrationSpec } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type FrozenPlan } from '../../../src/spec/index.js';
 import { migrationPolicy } from '../../../src/policy/index.js';
 import type { SourceIndexResult } from '../../../src/analysis/index.js';
 import { GitWorkspaceRepo, RunLedger, RunLockSet } from '../../../src/workspace/index.js';
@@ -95,7 +97,14 @@ describe('runtime state recovery', () => {
     const h = await harness();
     let invocations = 0;
     const observed: string[] = [];
-    const runtime = new AamfRuntime(h.spec, { runId: 'outputs', enableTargetIndex: false, recipe: {
+    const sourceIndexService = { index: async () => ({
+      dbPath: '', fingerprint: 'fake', summary: {} as SourceIndexResult['summary'],
+      graph: { branch: 'main', rootDir: h.source, files: [], symbols: [], callEdges: [], typeRefs: [], relationships: [],
+        fileByPath: new Map(), pathByFileId: new Map(), symbolsByFile: new Map(), symbolById: new Map(),
+        symbolMetricsById: new Map(), fileCallAdjacency: new Map(), fileSccs: [] },
+      fileSccs: [], obligations: [], moduleDocsDir: '', mcpUrl: '', close: async () => undefined,
+    }) };
+    const runtime = new AamfRuntime(h.spec, { runId: 'outputs', enableTargetIndex: false, sourceIndexService, recipe: {
       id: 'state-outputs', description: 'output recovery', buildFlow: (ctx) => {
         if (ctx.cacheKey) observed.push(ctx.cacheKey);
         return defineFlow<PipelineContext>('state-outputs', [step<PipelineContext>({ id: STAGE_NODE_IDS.stage2, run: async ({ context }) => {
@@ -162,5 +171,338 @@ describe('runtime state recovery', () => {
     ledger = new RunLedger(join(h.state, 'run.db'));
     expect(ledger.listObligations().find((ob) => ob.id === 'audit-debt:u:again')).toBeUndefined();
     ledger.close();
+  });
+
+  it('derives plan summary, unit prefixes, and WIP tasks when frozenPlan exists only in durable stage_outputs', async () => {
+    const h = await harness();
+    const runId = 'durable-stage2-only';
+    const planHash = 'durable-plan-hash-001';
+    const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+    const init = await repo.initIntegration({ planHash });
+
+    const plan: FrozenPlan = {
+      planHash,
+      units: [
+        { id: 'core', name: 'Core Engine', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      ],
+      tasks: [
+        {
+          id: 'task-core-1',
+          unitId: 'core',
+          name: 'Migrate core.c',
+          description: 'Port core logic',
+          sourceFiles: ['src/core.c'],
+          symbolNames: ['core_init'],
+          ownedPaths: ['crates/core/src/lib.rs'],
+          dependsOn: [],
+          difficulty: 'low',
+          estimatedLines: 20,
+          acceptanceCriteria: ['builds cleanly'],
+        },
+      ],
+      effectiveParallelWidth: 1,
+      serializationRatio: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const ledger = new RunLedger(join(h.state, 'run.db'));
+    ledger.initRun({ runId, planHash, activeCommit: init.commitOid });
+    ledger.upsertUnit(0, { unitId: 'core', targetPath: 'crates/core', status: 'pending' });
+    ledger.upsertTask(0, {
+      taskId: 'task-core-1',
+      unitId: 'core',
+      ownedPaths: ['crates/core/src/lib.rs'],
+      dependsOn: [],
+      status: 'pending',
+    });
+
+    const stage1Output = {
+      safePointCommit: init.commitOid,
+      safePointTree: init.treeOid,
+      proposal: {
+        units: [{ id: 'core', name: 'Core Engine', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+      },
+      patternsMd: '# Patterns\nUse idiomatic Result error handling.',
+      charterMd: '# Charter\nPreserve C error codes exactly.',
+      repairRounds: 0,
+      unitCount: 1,
+    };
+    const stage2Output = {
+      safePointCommit: init.commitOid,
+      safePointTree: init.treeOid,
+      plan,
+      cacheKey: 'durable-cache-key',
+      cacheSeedPromoted: true,
+    };
+    const flowId = 'durable-only-flow';
+    const now = new Date().toISOString();
+    ledger.saveFlowSnapshot(0, flowId, {
+      flowId,
+      status: 'running',
+      startedAt: now,
+      updatedAt: now,
+      completedExecutionIds: [`${flowId}/${STAGE_NODE_IDS.stage1}`, `${flowId}/${STAGE_NODE_IDS.stage2}`],
+      outputs: {
+        [STAGE_NODE_IDS.stage1]: stage1Output,
+        [STAGE_NODE_IDS.stage2]: stage2Output,
+      },
+      executionOutputs: {
+        [`${flowId}/${STAGE_NODE_IDS.stage1}`]: stage1Output,
+        [`${flowId}/${STAGE_NODE_IDS.stage2}`]: stage2Output,
+      },
+    });
+    ledger.close();
+
+    // Persist a valid unit WIP ref completing task-core-1 WITHOUT any plan/frozen-plan.json on disk.
+    const wipDir = join(h.root, 'wip-dir');
+    await mkdir(wipDir, { recursive: true });
+    await writeFile(join(wipDir, 'lib.rs'), 'pub fn core_init() {}\n');
+    const wipTree = await repo.writeTreeFromDir(wipDir);
+    await repo.saveUnitWip({
+      treeOid: wipTree,
+      expectedOldCommit: '',
+      state: {
+        version: 1,
+        runId,
+        generation: 0,
+        planHash,
+        unitId: 'core',
+        mode: 'stateful-unit-branch',
+        forkCommit: init.commitOid,
+        forkTreeOid: init.treeOid,
+        completedTaskIds: ['task-core-1'],
+        spineDone: true,
+        integrateDone: false,
+        wiringDeltas: [],
+        dischargedObligationIds: [],
+        updatedAt: now,
+      },
+    });
+
+    const sourceIndexService = {
+      index: async () => ({
+        dbPath: '',
+        fingerprint: 'fake-fp',
+        summary: {} as SourceIndexResult['summary'],
+        graph: {
+          branch: 'main',
+          rootDir: h.source,
+          files: [],
+          symbols: [],
+          callEdges: [],
+          typeRefs: [],
+          relationships: [],
+          fileByPath: new Map(),
+          pathByFileId: new Map(),
+          symbolsByFile: new Map(),
+          symbolById: new Map(),
+          symbolMetricsById: new Map(),
+          fileCallAdjacency: new Map(),
+          fileSccs: [],
+        },
+        fileSccs: [],
+        obligations: [],
+        moduleDocsDir: '',
+        mcpUrl: '',
+        close: async () => undefined,
+      }),
+    };
+
+    let observedPlanHash: string | undefined;
+    let observedLayer2 = '';
+    let observedProgressUnits = 0;
+    let observedCompletedTasks = 0;
+
+    const runtime = new AamfRuntime(h.spec, {
+      runId,
+      enableTargetIndex: false,
+      sourceIndexService,
+      recipe: {
+        id: flowId,
+        description: 'verify durable-only derived projections',
+        buildFlow: () =>
+          defineFlow<PipelineContext>(flowId, [
+            step<PipelineContext>({
+              id: 'inspect',
+              run: async ({ context }) => {
+                observedPlanHash = context.frozenPlan?.planHash;
+                observedLayer2 = (await context.promptAssembler.assemble({
+                  role: 'implementer',
+                  unitId: 'core',
+                })).unitPrefix;
+                const snap = context.progress.getSnapshot();
+                observedProgressUnits = snap.units.length;
+                observedCompletedTasks = snap.tasksCompleted;
+              },
+            }),
+          ]),
+      },
+    });
+
+    await runtime.resume();
+
+    // Verify all Phase 4 derived projections ran after Phase 3 reconciled durable stage_outputs!
+    expect(observedPlanHash).toBe(planHash);
+    expect(observedProgressUnits).toBe(1);
+    expect(observedCompletedTasks).toBe(1);
+    expect(observedLayer2).toContain('Core Engine');
+    expect(observedLayer2).toContain('Preserve C error codes exactly.');
+    expect(observedLayer2).toContain('Use idiomatic Result error handling.');
+
+    const verifyLedger = new RunLedger(join(h.state, 'run.db'), { readOnly: true });
+    try {
+      expect(verifyLedger.getTask('task-core-1')?.wipCompleted).toBe(true);
+    } finally {
+      verifyLedger.close();
+    }
+
+    const progressJson = JSON.parse(await readFile(join(h.state, 'progress.json'), 'utf-8')) as {
+      units: readonly unknown[];
+      tasksTotal: number;
+      tasksCompleted: number;
+    };
+    expect(progressJson.units).toHaveLength(1);
+    expect(progressJson.tasksTotal).toBe(1);
+    expect(progressJson.tasksCompleted).toBe(1);
+  });
+
+  it('rejects corrupt disk plan artifacts and conflicting planHash between disk and durable stage_outputs', async () => {
+    const stubSourceIndex = (sourceRoot: string) => ({
+      index: async () => ({
+        dbPath: '',
+        fingerprint: 'fake',
+        summary: {} as SourceIndexResult['summary'],
+        graph: {
+          branch: 'main',
+          rootDir: sourceRoot,
+          files: [],
+          symbols: [],
+          callEdges: [],
+          typeRefs: [],
+          relationships: [],
+          fileByPath: new Map(),
+          pathByFileId: new Map(),
+          symbolsByFile: new Map(),
+          symbolById: new Map(),
+          symbolMetricsById: new Map(),
+          fileCallAdjacency: new Map(),
+          fileSccs: [],
+        },
+        fileSccs: [],
+        obligations: [],
+        moduleDocsDir: '',
+        mcpUrl: '',
+        close: async () => undefined,
+      }),
+    });
+
+    const noopRecipe = (id: string) => ({
+      id,
+      description: 'noop',
+      buildFlow: () => defineFlow<PipelineContext>(id, [step<PipelineContext>({ id: 'noop', run: async () => undefined })]),
+    });
+
+    // 1. Corrupt frozen-plan.json (malformed JSON + schema-invalid)
+    {
+      const h = await harness();
+      const runId = 'corrupt-frozen-plan';
+      const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+      const init = await repo.initIntegration({ planHash: 'h1' });
+      const ledger = new RunLedger(join(h.state, 'run.db'));
+      ledger.initRun({ runId, planHash: 'h1', activeCommit: init.commitOid });
+      ledger.close();
+
+      await mkdir(join(h.state, 'plan'), { recursive: true });
+      await writeFile(join(h.state, 'plan', 'frozen-plan.json'), '{not-valid-json');
+      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe('c1') });
+      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
+
+      await writeFile(join(h.state, 'plan', 'frozen-plan.json'), JSON.stringify({ planHash: 'h1', units: 'not-an-array' }));
+      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
+    }
+
+    // 2. Schema-invalid architecture-proposal.json
+    {
+      const h = await harness();
+      const runId = 'corrupt-proposal';
+      const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+      const init = await repo.initIntegration({ planHash: 'h2' });
+      const ledger = new RunLedger(join(h.state, 'run.db'));
+      ledger.initRun({ runId, planHash: 'h2', activeCommit: init.commitOid });
+      ledger.close();
+
+      await mkdir(join(h.state, 'plan'), { recursive: true });
+      await writeFile(join(h.state, 'plan', 'architecture-proposal.json'), JSON.stringify({ units: [] }));
+      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe('c2') });
+      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
+    }
+
+    // 3. Conflicting planHash between disk plan/frozen-plan.json and SQLite stage_outputs
+    {
+      const h = await harness();
+      const runId = 'conflicting-plan-hash';
+      const flowId = 'conflict-flow';
+      const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+      const init = await repo.initIntegration({ planHash: 'hash-durable' });
+      const ledger = new RunLedger(join(h.state, 'run.db'));
+      ledger.initRun({ runId, planHash: 'hash-durable', activeCommit: init.commitOid });
+      const now = new Date().toISOString();
+      const durableStage2 = {
+        safePointCommit: init.commitOid,
+        safePointTree: init.treeOid,
+        plan: {
+          planHash: 'hash-durable',
+          units: [],
+          tasks: [],
+          effectiveParallelWidth: 1,
+          serializationRatio: 1,
+          createdAt: now,
+        },
+        cacheSeedPromoted: false,
+      };
+      ledger.saveFlowSnapshot(0, flowId, {
+        flowId,
+        status: 'running',
+        startedAt: now,
+        updatedAt: now,
+        completedExecutionIds: [`${flowId}/${STAGE_NODE_IDS.stage2}`],
+        outputs: { [STAGE_NODE_IDS.stage2]: durableStage2 },
+        executionOutputs: { [`${flowId}/${STAGE_NODE_IDS.stage2}`]: durableStage2 },
+      });
+      ledger.close();
+
+      await mkdir(join(h.state, 'plan'), { recursive: true });
+      await writeFile(join(h.state, 'plan', 'frozen-plan.json'), JSON.stringify({
+        planHash: 'hash-disk-different',
+        units: [],
+        tasks: [],
+        effectiveParallelWidth: 1,
+        serializationRatio: 1,
+        createdAt: now,
+      }));
+
+      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
+      await expect(rt.resume()).rejects.toThrow(/Conflicting planHash/);
+    }
+
+    // 4. Schema-invalid durable stage_outputs row in SQLite
+    {
+      const h = await harness();
+      const runId = 'corrupt-stage-output';
+      const flowId = 'corrupt-stage-flow';
+      const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+      const init = await repo.initIntegration({ planHash: 'h4' });
+      const ledger = new RunLedger(join(h.state, 'run.db'));
+      ledger.initRun({ runId, planHash: 'h4', activeCommit: init.commitOid });
+      ledger.close();
+
+      const rawDb = new DatabaseSync(join(h.state, 'run.db'));
+      rawDb.prepare('INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)')
+        .run(flowId, STAGE_NODE_IDS.stage2, 0, JSON.stringify({ plan: { bad: true } }));
+      rawDb.close();
+
+      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
+      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
+    }
   });
 });
