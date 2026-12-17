@@ -15,7 +15,7 @@
 
 import { launchStageAgent, type PipelineContext } from '../runtime/context.js';
 import { verificationService } from '../../verification/workspace/gates.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
 import type {
@@ -335,6 +335,7 @@ export class ApiEvolutionCoordinator {
     requestingUnitId: string,
     request: ApiChangeRequest,
     attempt = 1,
+    options?: { readonly replayable?: boolean },
   ): Promise<ApiEvolutionResult> {
     const unitById = new Map(this.plan.units.map((u) => [u.id, u]));
     const targetUnit = unitById.get(request.targetUnit);
@@ -360,6 +361,25 @@ export class ApiEvolutionCoordinator {
       const generation = this.ctx.getGeneration();
       const runPlanHash = this.ctx.getRunPlanHash();
       const maxOuterCompatRetries = 2;
+      const requestId = options?.replayable
+        ? createHash('sha256').update(JSON.stringify([requestingUnitId, ApiEvolutionBudget.normalizeKey(request)])).digest('hex')
+        : undefined;
+      if (requestId) {
+        // Resume reconciles Git promotions into the ledger before Stage 3 runs.
+        const published = this.ctx.ledger.getCommittedReceipts(generation).find(({ receipt }) =>
+          receipt.kind === 'api-evolution' && receipt.unitId === targetUnit.id && receipt.planHash === runPlanHash &&
+          receipt.unitMeta?.apiRequestId === requestId,
+        );
+        if (published) {
+          return {
+            merged: true,
+            targetUnit: targetUnit.id,
+            newVersion: published.receipt.unitMeta?.unitVersion,
+            commitOid: published.commitOid,
+            treeOid: published.receipt.resultTreeOid,
+          };
+        }
+      }
 
       this.ctx.logger.info(
         `ApiEvolutionCoordinator starting evolution of "${targetUnit.id}" requested by "${requestingUnitId}" (kind=${request.kind})`,
@@ -747,6 +767,7 @@ export class ApiEvolutionCoordinator {
                 ? { openAuditDebt: [...existingRow.cert.openAuditDebt] }
                 : {}),
               prerequisiteContracts: existingRow?.cert?.prerequisiteContracts ?? {},
+              ...(requestId ? { apiRequestId: requestId } : {}),
               upgradedDependents: activeDependents.map((d) => ({
                 unitId: d.id,
                 coEvolved: brokenIdSet.has(d.id),

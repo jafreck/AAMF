@@ -22,7 +22,7 @@ import {
 } from '../../../workspace/paths.js';
 import type { SpanStatus } from '../../../workspace/run-ledger.js';
 import {
-  buildSourceContextSection, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, type RepairExecutionPolicy, } from '../../convergence/remediation.js';
+  buildSourceContextSection, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, } from '../../convergence/remediation.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 
 const MIN_PARALLEL_WAVE_ITEMS = 4;
@@ -117,7 +117,6 @@ export interface Stage4ParallelWaveInput {
   readonly failureSummaryPath: string;
   readonly failureManifestPath: string;
   readonly stage4CacheKey: string;
-  readonly policy?: RepairExecutionPolicy;
   readonly parentSpanId?: string;
 }
 
@@ -1029,7 +1028,7 @@ export async function runStage4ParallelWave(
       authoredPaths,
       boundaries.siblingOwnedPaths,
     );
-    if (siblingViolations.length > 0 && input.policy?.ownership !== 'workspace') {
+    if (siblingViolations.length > 0) {
       ctx.logger.warn(
         `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} edited sibling-cluster owned path(s) (${siblingViolations.join(', ')}); deferring cleanly`,
       );
@@ -1068,7 +1067,7 @@ export async function runStage4ParallelWave(
       verifyInLease: async (lease, treeOid, changedManifestPaths, suffix) => {
         return verifyRepairCandidate(
           ctx, 4, 'oracle', lease, treeOid, changedManifestPaths,
-          `wave-r${attempt}-${candidate.cluster.clusterId}${suffix}`, input.policy?.verification === 'full' && input.policy.oracle === 'per-candidate',
+          `wave-r${attempt}-${candidate.cluster.clusterId}${suffix}`, false,
         );
       },
       lockfileOptions: {
@@ -1088,7 +1087,7 @@ export async function runStage4ParallelWave(
             ]
           : [],
       validateResolvedPaths: (deltaPaths) => {
-        const violations = input.policy?.ownership === 'workspace' ? [] : findSiblingOwnedViolations(deltaPaths, boundaries.siblingOwnedPaths);
+        const violations = findSiblingOwnedViolations(deltaPaths, boundaries.siblingOwnedPaths);
         return violations.length > 0
           ? `Merge-resolution strayed into sibling-owned path(s): ${violations.join(', ')}`
           : undefined;

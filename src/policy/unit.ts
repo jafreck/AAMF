@@ -1,4 +1,5 @@
 import type { CompilationUnitSpec, TaskSpec } from '../spec/contracts.js';
+import { isPathInsidePrefix, normalizeRepoRelativePath, normalizeUnitTargetPath } from '../workspace/paths.js';
 
 export type UnitMode = 'stateful-unit-branch' | 'wide-unit';
 export type UnitTransition = 'spine' | 'leaves' | 'integrate' | 'certify';
@@ -48,11 +49,11 @@ export function canSkipWideIntegration(input: {
 }
 
 export function unitRepairPaths(unit: Pick<CompilationUnitSpec, 'targetPath'>, paths: readonly string[]): readonly string[] {
-  const prefix = unit.targetPath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  if (paths.length > 0 && paths.every((raw) => {
-    const path = raw.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-    return path === prefix || path.startsWith(`${prefix}/`);
-  })) return [...new Set(paths)];
+  const prefix = normalizeUnitTargetPath(unit.targetPath);
+  const scoped = paths.map(normalizeRepoRelativePath);
+  if (prefix && scoped.length > 0 && scoped.every((path): path is string => path !== undefined && isPathInsidePrefix(path, prefix))) {
+    return [...new Set(scoped)];
+  }
   return [unit.targetPath];
 }
 

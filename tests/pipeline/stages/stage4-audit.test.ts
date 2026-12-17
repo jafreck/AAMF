@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -50,6 +50,7 @@ import {
 } from '../../../src/spec/index.js';
 import type { AuditFileInfo } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import * as workspacePaths from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
 
@@ -533,9 +534,10 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect([...hotspots]).toEqual(['crates/api/src/lib.rs']);
   });
 
-  it('assigns a root seam only files not owned by more specific units', async () => {
+  it('matches each literal file once and keeps deepest ownership and lexical ties', async () => {
     const units: CompilationUnitSpec[] = [
       { id: 'root', name: 'Root', targetPath: './', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
+      { id: 'z-api', name: 'API alias', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
       { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: [], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
     ];
@@ -543,17 +545,27 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       languagePack: { manifestNames: [], manifestExtensions: [] },
       gitRepo: {
         readTreeEntries: async () => new Map([
-          ['README.md', { oid: 'blob', mode: '100644' }],
+          ['crates/api\\literal.rs', { oid: 'literal', mode: '100644' }],
+          ['README.md', { oid: 'readme', mode: '100644' }],
           ['crates/leaf/src/lib.rs', { oid: 'blob', mode: '100644' }],
-          ['crates/api/src/lib.rs', { oid: 'blob', mode: '100644' }],
+          ['crates/api/src/lib.rs', { oid: 'api', mode: '100644' }],
         ]),
-        readBlob: async () => 'production\n',
+        readBlob: vi.fn(async (_oid: string) => 'production\n'),
       },
-    } as unknown as PipelineContext;
-    const files = await collectStage5UnitAuditFiles(fakeCtx, 'tree', units);
-    expect(files.get('root')?.map((f) => f.path)).toEqual(['README.md']);
-    expect(files.get('api')?.map((f) => f.path)).toEqual(['crates/api/src/lib.rs']);
-    expect(files.has('leaf')).toBe(false);
+    } as const;
+    const match = vi.spyOn(workspacePaths, 'matchPathToCompilationUnit');
+    try {
+      const files = await collectStage5UnitAuditFiles(fakeCtx, 'tree', units);
+      expect([...files.keys()]).toEqual(['root', 'api']);
+      expect(files.get('root')?.map((f) => f.path)).toEqual(['crates/api\\literal.rs', 'README.md']);
+      expect(files.get('api')?.map((f) => f.path)).toEqual(['crates/api/src/lib.rs']);
+      expect(match.mock.calls.filter(([, candidates]) => candidates === units).map(([path]) => path))
+        .toEqual(['crates/api\\literal.rs', 'crates/api/src/lib.rs', 'crates/leaf/src/lib.rs', 'README.md']
+          .sort((a, b) => a.localeCompare(b)));
+      expect(fakeCtx.gitRepo.readBlob.mock.calls).toEqual([['literal'], ['readme'], ['api']]);
+    } finally {
+      match.mockRestore();
+    }
   });
 
   it('invalidates only shards whose watched paths or workspace-root scope changed', () => {

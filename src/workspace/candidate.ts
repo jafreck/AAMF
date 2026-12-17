@@ -1,11 +1,11 @@
 import { posix } from 'node:path';
 import type { ExcludeMatcher, TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
 import { isManifestPath, snapshotWithManifestAwareLockfiles, type ManifestPack } from './manifests.js';
-import { isPathInsidePrefix, normalizeGitPath } from './paths.js';
+import { normalizeGitPath } from './paths.js';
 import type { SnapshotLockfileOptions } from './lockfiles.js';
 
 export type CandidateGit = Pick<WorkspaceGitRepo,
-  'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'readBlobBytes' | 'materializeTreeToDir' | 'diffTrees' | 'diffTreesPatch' | 'buildTreeFromEntries'>;
+  'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'readBlobBytes' | 'materializeTreeToDir' | 'diffTrees' | 'diffTreesPatch'>;
 
 export type CandidateView = 'pure' | 'wired';
 
@@ -221,18 +221,6 @@ export class CandidateWorkspace {
 
   async diffPatch(baseTreeOid: string, paths?: readonly string[], maxChars?: number): Promise<string> {
     return this.git.diffTreesPatch(baseTreeOid, this.pureTreeOid, paths, maxChars);
-  }
-
-  async overlayOnto(fromBaseTree: string, ontoBaseTree: string, allowedPaths: readonly string[]): Promise<string> {
-    const diffs = (await this.diff(fromBaseTree)).filter((d) => allowedPaths.some((p) => isPathInsidePrefix(d.path, p)));
-    if (diffs.length === 0) return ontoBaseTree;
-    const base = new Map(await this.git.readTreeEntries(ontoBaseTree));
-    const entries = await this.entries();
-    for (const diff of diffs) {
-      if (diff.status === 'D') base.delete(diff.path);
-      else base.set(diff.path, entries.get(diff.path) ?? { mode: diff.newMode, oid: diff.newOid });
-    }
-    return this.git.buildTreeFromEntries(base);
   }
 
   async restore(view: CandidateView = 'pure'): Promise<void> {

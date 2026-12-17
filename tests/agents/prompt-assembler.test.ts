@@ -259,6 +259,40 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(assembled.dynamicSuffix).toContain('SCC_FINDING_PRESERVED_INTACT');
   });
 
+  it('keeps a complete compact 1,500-chunk assignment ahead of optional source and diagnostics', async () => {
+    const maxDynamicBytes = 2048;
+    const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes });
+    const filePath = 'src/long-assigned-file.c';
+    const startLine = 17;
+    const endLine = 150_010;
+    const chunks = Array.from({ length: 1_500 }, (_, i) => {
+      const start = startLine + i * 100;
+      const end = Math.min(endLine, start + 99);
+      return { id: `${filePath}:${start}-${end}`, startLine: start, endLine: end };
+    });
+    const result = await assembler.assemble({
+      role: 'implementer',
+      taskContext: {
+        sourceCoverage: [
+          { filePath, startLine, endLine, status: 'retrieval-required', chunks },
+          { filePath, startLine: 150_011, endLine: 150_030, status: 'retrieval-required', chunks: [
+            { id: 'irregular-a', startLine: 150_011, endLine: 150_013 },
+            { id: 'irregular-b', startLine: 150_014, endLine: 150_030 },
+          ] },
+          { filePath: 'src/最後.c', startLine: 10, endLine: 23, status: 'unavailable', indexUnavailable: true },
+        ],
+        sourceFiles: [{ filePath: 'optional.c', content: '界'.repeat(5_000) }],
+      },
+      diagnosticPack: { attempt: 2, reason: 'Retry the missing work', commandOutput: 'important diagnostic' },
+    });
+    expect(Buffer.byteLength(result.dynamicSuffix)).toBeLessThanOrEqual(maxDynamicBytes);
+    expect(result.dynamicSuffix).toContain(`- \`${filePath}\`\n  17-150010: retrieval-required; chunks of 100 lines (1500 chunks)`);
+    expect(result.dynamicSuffix).toContain('150011-150030: retrieval-required; chunks 150011-150013,150014-150030');
+    expect(result.dynamicSuffix).toContain('cap the last chunk at the range end');
+    expect(result.dynamicSuffix).toContain('- `src/最後.c`\n  10-23: unavailable; SCIP unavailable');
+    expect(result.dynamicSuffix).toContain('important diagnostic');
+  });
+
   it('includes crossUnitContracts in Layer 2 prefix and invalidates cache when updated', async () => {
     const assembler = new PromptAssembler(makeSpec());
     const first = assembler.registerUnitPrefix('alpha', {

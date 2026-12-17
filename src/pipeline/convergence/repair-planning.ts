@@ -28,13 +28,6 @@ const WORKSPACE_BUCKET = '<workspace>';
 export type RemediationStage = 4 | 5;
 export type RemediationKind = 'oracle' | 'audit';
 
-export interface RepairExecutionPolicy {
-  readonly parallelism: number;
-  readonly verification: 'deterministic' | 'full';
-  readonly oracle: 'none' | 'per-candidate' | 'wave-end';
-  readonly ownership: 'workspace' | 'cluster';
-}
-
 export interface BuildSourceContextOptions {
   readonly targetUnitIds?: readonly string[];
   readonly findings?: readonly GateFinding[];
@@ -576,7 +569,6 @@ export interface RemediationContext {
   readonly treeOid: string;
   readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
   readonly onPersist: (batch: RemediationBatch) => void;
-  readonly policy?: RepairExecutionPolicy;
   readonly parentSpanId?: string;
   readonly roundLabel?: string;
   readonly pendingOwnershipHandoffSection?: string;
