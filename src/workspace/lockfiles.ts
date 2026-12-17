@@ -29,20 +29,21 @@ export interface SnapshotLockfileOptions {
 export function targetsLockfile(path: string, options?: SnapshotLockfileOptions): boolean {
   const lock = path.replaceAll('\\', '/').toLowerCase();
   const base = posix.basename(lock);
+  const basenameTargeted = !lock.includes('/') || Boolean(options?.ownedPaths?.length);
   const matches = (raw: string) => {
     const norm = raw.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
-    return norm === lock || (!lock.includes('/') && norm === base);
+    return norm === lock || (basenameTargeted && norm === base);
   };
   if (options?.ownedPaths && !options.ownedPaths.some((p) => isPathInsidePrefix(path, p))) return false;
   return Boolean(options?.expectedPaths?.some(matches) || options?.findings?.some((f) =>
     (f.filePath && matches(f.filePath)) || f.repairPaths?.some(matches)
     || f.id.toLowerCase().includes(lock) || f.message.toLowerCase().includes(lock)
-    || (!lock.includes('/') && (f.id.toLowerCase().includes(base) || f.message.toLowerCase().includes(base))),
+    || (basenameTargeted && (f.id.toLowerCase().includes(base) || f.message.toLowerCase().includes(base))),
   ));
 }
 
 /**
- * Restore auto-generated root lockfiles (e.g. `Cargo.lock`) back to their
+ * Restore auto-generated lockfiles (e.g. `Cargo.lock`) back to their
  * `baseTreeOid` state before snapshotting a worktree so toolchain-side lockfile
  * refreshes never trigger ownership violations outside `unit.targetPath`.
  */

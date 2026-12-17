@@ -59,11 +59,12 @@ export class CandidateWorkspace {
   }
 
   async snapshot(options: CandidateSnapshotOptions = {}): Promise<string> {
-    const treeOid = options.lockfiles
+    const baseTreeOid = options.baseTreeOid ?? this.pure;
+    const treeOid = options.lockfiles && baseTreeOid
       ? (await snapshotWithManifestAwareLockfiles({
           gitRepo: this.git, excludeMatcher: this.excludeMatcher,
           languagePack: options.manifestPack ?? { manifestNames: [], manifestExtensions: [] },
-        }, options.baseTreeOid ?? this.pureTreeOid, this.worktreePath, options.lockfiles)).treeOid
+        }, baseTreeOid, this.worktreePath, options.lockfiles)).treeOid
       : await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
     this.pure = treeOid;
     this.wired = undefined;
@@ -78,7 +79,12 @@ export class CandidateWorkspace {
       applied = await apply();
       treeOid = await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
     } catch (error) {
-      await this.restore('pure');
+      this.wired = undefined;
+      try {
+        await this.restore('pure');
+      } catch (restoreError) {
+        throw new AggregateError([error, restoreError], `Candidate verification failed and could not restore pure tree ${this.pureTreeOid}: ${error instanceof Error ? error.message : String(error)}; ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`, { cause: error });
+      }
       throw error;
     }
     this.wired = treeOid;
@@ -106,6 +112,10 @@ export class CandidateWorkspace {
     if (entry.mode === '160000') {
       if (options.skipBinary) return undefined;
       throw new Error(`Cannot read candidate gitlink ${normalized} in ${view} tree ${treeOid}`);
+    }
+    if (entry.mode === '120000') {
+      if (options.skipBinary) return undefined;
+      throw new Error(`Cannot read candidate symlink ${normalized} in ${view} tree ${treeOid}`);
     }
     let content: string;
     try {

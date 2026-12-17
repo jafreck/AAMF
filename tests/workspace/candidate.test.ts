@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -99,12 +99,46 @@ describe('CandidateWorkspace', () => {
     const { path, candidate, set } = await setup();
     await set('src/lib.rs', 'authored');
     await candidate.snapshot();
+    await candidate.snapshotVerificationView(async () => { await set('src/lib.rs', 'previous wiring'); });
     await expect(candidate.snapshotVerificationView(async () => {
       await set('src/lib.rs', 'partial wiring');
       throw new Error('wiring failed');
     })).rejects.toThrow('wiring failed');
     expect(await readFile(join(path, 'src/lib.rs'), 'utf8')).toBe('authored');
     expect(await candidate.read('src/lib.rs', 'wired')).toBe('authored');
+    expect(candidate.wiredTreeOid).toBe(candidate.pureTreeOid);
+  });
+
+  it('reports both errors when wiring and restoration fail', async () => {
+    const { git, candidate, set } = await setup();
+    await set('src/lib.rs', 'authored');
+    await candidate.snapshot();
+    vi.spyOn(git, 'materializeTreeToDir').mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('restore failed'));
+    const wiringError = new Error('wiring failed');
+    await expect(candidate.snapshotVerificationView(() => { throw wiringError; })).rejects.toMatchObject({
+      message: expect.stringContaining('wiring failed'),
+      cause: wiringError,
+      errors: [wiringError, expect.objectContaining({ message: 'restore failed' })],
+    });
+  });
+
+  it('allows an initial snapshot with lockfile options and uses that snapshot as the default base thereafter', async () => {
+    const { candidate, set } = await setup();
+    await set('Cargo.lock', 'initial');
+    const first = await candidate.snapshot({ manifestPack: rust, lockfiles: {} });
+    await set('Cargo.lock', 'incidental');
+    const second = await candidate.snapshot({ manifestPack: rust, lockfiles: {} });
+    expect(second).toBe(first);
+    expect(await candidate.read('Cargo.lock')).toBe('initial');
+  });
+
+  it('does not read a symlink blob as a required manifest', async () => {
+    const { path, candidate, set } = await setup();
+    await set('manifest.txt', 'outside the manifest name');
+    await symlink('manifest.txt', join(path, 'Cargo.toml'));
+    await candidate.snapshot();
+    await expect(candidate.readManifests(rust)).rejects.toThrow('Cannot read candidate symlink Cargo.toml');
+    expect(await candidate.read('Cargo.toml', 'pure', { skipBinary: true })).toBeUndefined();
   });
 
   it('preserves targeted owned lockfiles, reverts incidental and unowned locks, and keeps manifest coupling', async () => {
@@ -140,6 +174,42 @@ describe('CandidateWorkspace', () => {
     expect(coupled.revertedLockfiles).toEqual(['Cargo.lock']);
     expect(await readFile(join(path, 'crates/a/Cargo.lock'), 'utf8')).toBe('coupled');
     expect(isEditableManifestPath('Cargo.lock', rust)).toBe(false);
+  });
+
+  it('couples only matching ancestor lockfiles and permits basename findings only inside explicit ownership', async () => {
+    const { git, path, candidate, set } = await setup();
+    await set('Cargo.lock', 'root base');
+    await set('crates/a/Cargo.toml', '[package]\nname="a"');
+    await set('crates/b/Cargo.lock', 'nested base');
+    await set('crates/b/Cargo.toml', '[package]\nname="b"');
+    const base = await candidate.snapshot();
+    await set('crates/a/Cargo.toml', '[package]\nname="changed"');
+    await set('Cargo.lock', 'workspace refresh');
+    await set('crates/b/Cargo.lock', 'unrelated nested refresh');
+    const coupled = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path);
+    expect(coupled.revertedLockfiles).toEqual(['crates/b/Cargo.lock']);
+    expect(await readFile(join(path, 'Cargo.lock'), 'utf8')).toBe('workspace refresh');
+    expect(await readFile(join(path, 'crates/b/Cargo.lock'), 'utf8')).toBe('nested base');
+
+    await set('crates/b/Cargo.toml', '[package]\nname="changed"');
+    await set('crates/b/Cargo.lock', 'nested refresh');
+    await set('crates/a/Cargo.lock', 'new local lock');
+    const nearest = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path);
+    expect(nearest.revertedLockfiles).toEqual(['Cargo.lock']);
+    expect(await readFile(join(path, 'Cargo.lock'), 'utf8')).toBe('root base');
+    expect(await readFile(join(path, 'crates/b/Cargo.lock'), 'utf8')).toBe('nested refresh');
+
+    const finding = { id: 'lock', severity: 'critical' as const, category: 'lock', message: 'Regenerate Cargo.lock' };
+    await set('Cargo.lock', 'explicit root refresh');
+    const unscoped = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, { findings: [finding] });
+    expect(unscoped.revertedLockfiles).toEqual([]);
+    expect(await readFile(join(path, 'Cargo.lock'), 'utf8')).toBe('explicit root refresh');
+    await set('crates/a/Cargo.lock', 'explicitly owned');
+    const scoped = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, {
+      ownedPaths: ['crates/a'], findings: [finding],
+    });
+    expect(scoped.revertedLockfiles).toEqual(['Cargo.lock', 'crates/b/Cargo.lock']);
+    expect(await readFile(join(path, 'crates/a/Cargo.lock'), 'utf8')).toBe('explicitly owned');
   });
 
   it('records wired provenance without replacing the subject or weakening GateRunner exact-tree enforcement', async () => {
