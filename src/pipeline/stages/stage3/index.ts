@@ -19,9 +19,10 @@
  * @module pipeline/stages/stage3
  */
 
+import { createHash } from 'node:crypto';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { PriorityWorkerPool, computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, runUnitDagStage3, type UnitExecutionMode, } from '../../../analysis/index.js';
-import { type FrozenPlan, type UnitCertificate } from '../../../spec/index.js';
+import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
 import { SandboxService } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import {
@@ -29,9 +30,34 @@ import {
 import * as unitStage from './unit.js';
 
 type LoadedUnitWip = unitStage.LoadedUnitWip;
-const cleanupPublishedUnitWip = (unitStage as typeof unitStage & {
-  cleanupPublishedUnitWip?: (ctx: PipelineContext, unitId: string, generation: number) => Promise<void>;
-}).cleanupPublishedUnitWip;
+
+async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, generation: number): Promise<void> {
+  const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() });
+  if (!wip) return;
+  const operationId = `unit-publish:${createHash('sha256').update(JSON.stringify([ctx.runId, generation, unitId, wip.treeOid])).digest('hex')}`;
+  const matches = (receipt: PromotionReceipt): boolean => receipt.kind === 'unit-publish' && receipt.unitId === unitId
+    && (receipt.opId === operationId || receipt.gateEvidence.some((gate) => gate.evidence?.['operationId'] === operationId)
+      || ctx.ledger.getIntent(receipt.opId)?.candidateTree === wip.treeOid);
+  const cert = ctx.ledger.getUnit(unitId)?.cert;
+  let published = cert?.treeOid === wip.treeOid;
+  if (!published && cert?.commitOid) {
+    try {
+      published = matches(await ctx.gitRepo.readReceipt(cert.commitOid));
+    } catch {
+      // Certificates without a Git receipt can still match the legacy tree fallback.
+    }
+  }
+  if (!published) {
+    const tip = await ctx.gitRepo.getTipCommit();
+    try {
+      const receipts = await ctx.gitRepo.listReceiptsSince(wip.state.forkCommit, tip);
+      published = receipts.some((entry) => matches(entry.receipt));
+    } catch {
+      return;
+    }
+  }
+  if (published) await ctx.gitRepo.clearUnitWip(unitId, generation, wip.commitOid);
+}
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
   const unitById = new Map(plan.units.map((u) => [u.id, u]));
@@ -136,7 +162,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     if (row?.cert && (row.status === 'certified' || row.status === 'provisional')) {
       const refCommit = await ctx.gitRepo.getUnitTip(unit.id);
       if (refCommit || row.certCommit) {
-        await cleanupPublishedUnitWip?.(ctx, unit.id, ctx.getGeneration());
+        await cleanupPublishedUnitWip(ctx, unit.id, ctx.getGeneration());
         // Ensure source-file obligations are discharged on resume (e.g. crash right after Git CAS)
         const unitSources = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
         for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
