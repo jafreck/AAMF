@@ -2049,6 +2049,21 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     expect(leafDSawSiblingModulesInBuild).toBe(true);
     expect(leafDSawPriorManifestDepInBuild).toBe(true);
     expect(leafDSawStrippedExportAbsent).toBe(true);
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const gates = ledger.listGateResults({ scopeKind: 'task' })
+        .filter((gate) => gate.gateName.startsWith('task-build:') && gate.evidence?.['verificationTreeOid']);
+      expect(gates.length).toBeGreaterThan(0);
+      for (const gate of gates) {
+        expect(gate.evidence?.['verificationTreeOid']).not.toBe(gate.treeOid);
+        const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-sibling-wiring' });
+        const pure = await repo.readTreeEntries(gate.treeOid);
+        const wired = await repo.readTreeEntries(gate.evidence!['verificationTreeOid'] as string);
+        expect(pure.get('crates/engine/src/lib.rs')?.oid).not.toBe(wired.get('crates/engine/src/lib.rs')?.oid);
+      }
+    } finally {
+      ledger.close();
+    }
   });
 
   it.concurrent('sanitizeStepBLeafWiringDelta strips exports, scopes modules to owned existing files, skips TS/JS modules, and preserves manifestDeps', () => {
@@ -3992,6 +4007,14 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       // Initial failed health check + resolver round 1 failed check + resolver round 2 passed check
       expect(wipHealthGates.filter((g) => !g.passed).length).toBeGreaterThanOrEqual(2);
       expect(wipHealthGates.some((g) => g.passed)).toBe(true);
+      const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-health-obs' });
+      for (const gate of wipHealthGates) {
+        if (!gate.evidence?.['verificationTreeOid']) continue;
+        const pure = await repo.readTreeEntries(gate.treeOid);
+        const wired = await repo.readTreeEntries(gate.evidence['verificationTreeOid'] as string);
+        expect(pure.get('crates/wide/src/lib.rs')?.oid).not.toBe(wired.get('crates/wide/src/lib.rs')?.oid);
+      }
+      expect(wipHealthGates.some((gate) => gate.evidence?.['verificationTreeOid'])).toBe(true);
     } finally {
       ledger.close();
     }

@@ -1,0 +1,160 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CandidateWorkspace, GitWorkspaceRepo, isEditableManifestPath, snapshotWithManifestAwareLockfiles } from '../../src/workspace/index.js';
+import { GateRunner, withVerificationTree } from '../../src/verification/gate-runner.js';
+
+const dirs: string[] = [];
+const rust = { manifestNames: ['Cargo.toml', 'Cargo.lock'], manifestExtensions: [] };
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), 'aamf-candidate-'));
+  dirs.push(root);
+  const path = join(root, 'work');
+  await mkdir(path);
+  const git = new GitWorkspaceRepo({ targetRoot: join(root, 'git'), stateDir: join(root, 'state'), runId: 'candidate' });
+  const candidate = new CandidateWorkspace(git, path);
+  const set = async (rel: string, content: string) => {
+    const abs = join(path, rel);
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, content);
+  };
+  return { path, git, candidate, set };
+}
+
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+describe('CandidateWorkspace', () => {
+  it('keeps pure snapshots immutable through mutations and wired verification, and restores either explicit view', async () => {
+    const { path, candidate, set } = await setup();
+    await set('src/lib.rs', 'authored');
+    const pure = await candidate.snapshot();
+    await set('src/lib.rs', 'uncommitted');
+    expect(await candidate.read('src/lib.rs')).toBe('authored');
+    const wired = await candidate.snapshotVerificationView(async () => {
+      await set('src/lib.rs', 'wired');
+      await set('src/root.rs', 'temporary');
+    });
+    expect(wired.applied).toBe(true);
+    expect(wired.treeOid).not.toBe(pure);
+    expect(await candidate.read('src/lib.rs', 'pure')).toBe('authored');
+    expect(await candidate.read('src/lib.rs', 'wired')).toBe('wired');
+    expect(await candidate.read('src/root.rs', 'pure', { optional: true })).toBeUndefined();
+    expect((await candidate.diff(pure, 'wired')).map((d) => d.path)).toEqual(['src/lib.rs', 'src/root.rs']);
+    await set('src/lib.rs', 'build mutation');
+    expect(await candidate.read('src/lib.rs', 'wired')).toBe('wired');
+    await candidate.restore('wired');
+    expect(await readFile(join(path, 'src/lib.rs'), 'utf8')).toBe('wired');
+    await candidate.restore();
+    expect(await readFile(join(path, 'src/lib.rs'), 'utf8')).toBe('authored');
+    expect(await candidate.read('src/root.rs', 'wired')).toBe('temporary');
+    await expect(candidate.read('src/root.rs')).rejects.toThrow('Missing required candidate file');
+  });
+
+  it('overlays only scoped pure edits onto a fresh base and never overlays a wired tree', async () => {
+    const { git, candidate, set } = await setup();
+    await set('src/lib.rs', 'base');
+    await set('src/old.rs', 'remove');
+    await set('other.rs', 'base');
+    const base = await candidate.snapshot();
+    await set('src/lib.rs', 'authored');
+    await rm(join(candidate.worktreePath, 'src/old.rs'));
+    await set('other.rs', 'unowned');
+    const pure = await candidate.snapshot();
+    await candidate.snapshotVerificationView(async () => { await set('src/temporary.rs', 'wire'); });
+    await candidate.restore();
+    await set('other.rs', 'new upstream');
+    await set('upstream.rs', 'fresh');
+    const onto = await git.writeTreeFromDir(candidate.worktreePath);
+    const overlaid = await candidate.overlayOnto(base, onto, ['src']);
+    const entries = await git.readTreeEntries(overlaid);
+    expect(entries.has('src/old.rs')).toBe(false);
+    expect(entries.has('src/temporary.rs')).toBe(false);
+    expect(await git.readBlob(entries.get('src/lib.rs')!.oid)).toBe('authored');
+    expect(await git.readBlob(entries.get('other.rs')!.oid)).toBe('new upstream');
+    expect(entries.has('upstream.rs')).toBe(true);
+    expect(candidate.pureTreeOid).toBe(pure);
+  });
+
+  it('fails explicitly for required absent or unreadable manifests and only skips deliberately optional binary/absence', async () => {
+    const { git, candidate, set } = await setup();
+    await set('crates/a/Cargo.toml', 'manifest');
+    await set('crates/a/asset.bin', 'binary\0bytes');
+    await candidate.snapshot();
+    await rm(join(candidate.worktreePath, 'crates/a/Cargo.toml'));
+    expect(await candidate.read('crates/a/Cargo.toml')).toBe('manifest');
+    await expect(candidate.read('crates/a/missing.rs')).rejects.toThrow('Missing required candidate file crates/a/missing.rs');
+    expect(await candidate.read('crates/a/missing.rs', 'pure', { optional: true })).toBeUndefined();
+    await expect(candidate.read('crates/a/asset.bin')).rejects.toThrow('Cannot read binary candidate file');
+    expect(await candidate.read('crates/a/asset.bin', 'pure', { skipBinary: true })).toBeUndefined();
+    vi.spyOn(git, 'readBlob').mockRejectedValueOnce(new Error('blob unavailable'));
+    await expect(candidate.readManifests(rust)).rejects.toThrow('Cannot read required candidate file crates/a/Cargo.toml');
+    await expect(candidate.read('../escape')).rejects.toThrow('Invalid candidate path');
+  });
+
+  it('restores a pure candidate when wiring fails without hiding the wiring error', async () => {
+    const { path, candidate, set } = await setup();
+    await set('src/lib.rs', 'authored');
+    await candidate.snapshot();
+    await expect(candidate.snapshotVerificationView(async () => {
+      await set('src/lib.rs', 'partial wiring');
+      throw new Error('wiring failed');
+    })).rejects.toThrow('wiring failed');
+    expect(await readFile(join(path, 'src/lib.rs'), 'utf8')).toBe('authored');
+    expect(await candidate.read('src/lib.rs', 'wired')).toBe('authored');
+  });
+
+  it('preserves targeted owned lockfiles, reverts incidental and unowned locks, and keeps manifest coupling', async () => {
+    const { git, path, candidate, set } = await setup();
+    await set('Cargo.lock', 'root base');
+    await set('crates/a/Cargo.lock', 'nested base');
+    await set('crates/a/Cargo.toml', '[package]\nname="a"');
+    const base = await candidate.snapshot();
+    await set('Cargo.lock', 'root incidental');
+    await set('crates/a/Cargo.lock', 'nested targeted');
+    const targeted = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, {
+      ownedPaths: ['crates/a'],
+      expectedPaths: ['crates/a/Cargo.lock'],
+    });
+    expect(targeted.revertedLockfiles).toEqual(['Cargo.lock']);
+    expect(await readFile(join(path, 'Cargo.lock'), 'utf8')).toBe('root base');
+    const targetedEntries = await git.readTreeEntries(targeted.treeOid);
+    expect(await git.readBlob(targetedEntries.get('crates/a/Cargo.lock')!.oid)).toBe('nested targeted');
+
+    await set('Cargo.lock', 'root targeted');
+    const root = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, {
+      findings: [{ id: 'lock', severity: 'critical', category: 'lock', message: 'Regenerate Cargo.lock', filePath: 'Cargo.lock' }],
+    });
+    expect(root.revertedLockfiles).toEqual(['crates/a/Cargo.lock']);
+    expect((await git.readTreeEntries(root.treeOid)).get('Cargo.lock')).toBeDefined();
+    expect(await readFile(join(path, 'crates/a/Cargo.lock'), 'utf8')).toBe('nested base');
+
+    await set('crates/a/Cargo.toml', '[package]\nname="changed"');
+    await set('crates/a/Cargo.lock', 'coupled');
+    await set('Cargo.lock', 'unowned even with manifest');
+    const coupled = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, { ownedPaths: ['crates/a'] });
+    expect(coupled.changedManifestPaths).toEqual(['crates/a/Cargo.toml']);
+    expect(coupled.revertedLockfiles).toEqual(['Cargo.lock']);
+    expect(await readFile(join(path, 'crates/a/Cargo.lock'), 'utf8')).toBe('coupled');
+    expect(isEditableManifestPath('Cargo.lock', rust)).toBe(false);
+  });
+
+  it('records wired provenance without replacing the subject or weakening GateRunner exact-tree enforcement', async () => {
+    const { candidate, set } = await setup();
+    await set('src/lib.rs', 'pure');
+    const pure = await candidate.snapshot();
+    const wired = await candidate.snapshotVerificationView(async () => { await set('src/lib.rs', 'wired'); });
+    const base = { gateName: 'build', tier: 1 as const, passed: true, treeOid: pure, durationMs: 1, findings: [], evidence: { gateKind: 'build', exitCode: 0 } };
+    const runner = new GateRunner();
+    const result = await runner.runAll(pure, [{ name: 'build', tier: 1, gateKind: 'build', run: async () => withVerificationTree(base, wired.treeOid) }]);
+    expect(result.passed).toBe(true);
+    expect(result.results[0]?.treeOid).toBe(pure);
+    expect(result.results[0]?.evidence).toEqual({ gateKind: 'build', exitCode: 0, verificationTreeOid: wired.treeOid });
+    expect(withVerificationTree(base, pure)).toBe(base);
+    const mismatch = await runner.runAll(pure, [{ name: 'build', tier: 1, gateKind: 'build', run: async () => ({ ...base, treeOid: wired.treeOid }) }]);
+    expect(mismatch.failedResults[0]?.findings[0]?.category).toBe('tree-oid-mismatch');
+  });
+});

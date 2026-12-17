@@ -104,6 +104,7 @@ export async function runUnitCommandGates(input: {
   readonly namePrefix: string;
   readonly tier: 1 | 2;
   readonly includeLint?: boolean;
+  readonly packageName?: string;
 }): Promise<{
   readonly passed: boolean;
   readonly results: readonly GateResult[];
@@ -114,7 +115,7 @@ export async function runUnitCommandGates(input: {
   if (cacheDir) {
     await ensureDir(cacheDir);
   }
-  const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
+  const unitPkg = input.packageName ?? await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
   const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
   const offline = ctx.spec.verification.offlineVerify;
   const steps: BoundGateStep[] = [];
