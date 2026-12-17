@@ -54,6 +54,8 @@ tests/
 
 Workspace-scoped verification is grouped under `src/verification/workspace/`; Stage 4/5 observability is grouped under `src/observability/convergence/`. Existing public barrels remain the preferred imports for callers outside a capability; internal pipeline code imports the owning capability module directly. [Architecture tests](../tests/meta/import-boundaries.test.ts), [language isolation tests](../tests/meta/language-isolation.test.ts), and [code quality guardrails](../tests/meta/code-quality-guardrails.test.ts) enforce these invariants automatically.
 
+The import-boundary tests parse TypeScript so type imports, re-exports, import assignments, and literal dynamic imports are checked alongside ordinary imports.
+
 ## Run State
 
 Writers and read-only tools use one SQLite layout for `run.db`. Its version covers serialized checkpoints as well as tables, so version 2 runs require a fresh `pipeline.stateDir`. Only an empty database is initialized. AAMF will not upgrade an incompatible ledger or invent sessions and spans for missing telemetry. To keep an older run, preserve its state directory and use the AAMF revision that created it. Resuming reuses cold verification only when the tree and verification configuration match.
