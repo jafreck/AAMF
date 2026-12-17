@@ -238,10 +238,9 @@ export function relaxRustDeadCodeLintCommand(command: string): string | undefine
  * `cargo clippy --workspace ...` invocation by replacing `--workspace` with
  * `-p <packageName>`.
  *
- * Returns `undefined` when `packageName` fails shell-safety validation,
- * `command` is not a simple single `cargo clippy --workspace` command, or
- * conflicting package-selection flags (`-p`/`--package`/`--exclude`/`--all`)
- * are already present.
+ * An explicit selector for the same package is already scoped. Returns
+ * `undefined` when the command is not simple, package selection conflicts,
+ * or it cannot be scoped to this unit.
  */
 export function scopeRustUnitLintCommand(
   command: string,
@@ -260,22 +259,27 @@ export function scopeRustUnitLintCommand(
 
   const cargoArgEnd = structure.dashDashIndex >= 0 ? structure.dashDashIndex : tokens.length;
   let workspaceToken: ShellToken | undefined;
+  let selectedPackage: string | undefined;
 
   for (let i = structure.subcommandIndex + 1; i < cargoArgEnd; i++) {
     const tok = tokens[i]!;
     const val = tok.value;
-    if (
-      val === '-p'
-      || (val.startsWith('-p') && !val.startsWith('--'))
-      || val === '--package'
-      || val.startsWith('--package=')
-      || val === '--exclude'
+    if (val === '-p' || val === '--package') {
+      if (selectedPackage !== undefined || i + 1 >= cargoArgEnd) return undefined;
+      selectedPackage = tokens[++i]!.value;
+    } else if (val.startsWith('--package=')) {
+      if (selectedPackage !== undefined) return undefined;
+      selectedPackage = val.slice('--package='.length);
+    } else if (val.startsWith('-p') && !val.startsWith('--')) {
+      if (selectedPackage !== undefined) return undefined;
+      selectedPackage = val.slice(2);
+    } else if (
+      val === '--exclude'
       || val.startsWith('--exclude=')
       || val === '--all'
     ) {
       return undefined;
-    }
-    if (val === '--workspace') {
+    } else if (val === '--workspace') {
       if (workspaceToken) {
         return undefined;
       }
@@ -283,6 +287,9 @@ export function scopeRustUnitLintCommand(
     }
   }
 
+  if (selectedPackage !== undefined) {
+    return selectedPackage === packageName && !workspaceToken ? trimmed : undefined;
+  }
   if (!workspaceToken) {
     return undefined;
   }

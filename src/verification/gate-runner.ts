@@ -7,8 +7,6 @@
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../languages/registry.js';
-import type { LanguagePackOverrides } from '../languages/types.js';
 import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
 
@@ -22,6 +20,12 @@ export interface PositiveEvidencePolicy {
   readonly waiverScopes?: readonly string[];
   /** Optional list of assigned shard/task files that a passing semantic audit must cover in `checkedFiles`. */
   readonly expectedCheckedFiles?: readonly string[];
+}
+
+/** Preserve the candidate subject; a wired tree is provenance, never the subject of a gate. */
+export function withVerificationTree(result: GateResult, verificationTreeOid: string | undefined): GateResult {
+  if (!verificationTreeOid || verificationTreeOid === result.treeOid) return result;
+  return { ...result, evidence: { ...result.evidence, verificationTreeOid } };
 }
 
 function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string, scopes: readonly string[] = []): boolean {
@@ -301,10 +305,6 @@ export interface CommandGateConfig {
   readonly readableRoots?: readonly string[];
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
-  readonly targetLanguage?: string;
-  readonly customPacks?: LanguagePackOverrides;
-  readonly unitPackageName?: string;
-  readonly relaxDeadCode?: boolean;
   readonly testRunner?: TestRunnerKind;
 }
 
@@ -339,18 +339,8 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
     name: config.name,
     tier: config.tier,
     async run(input: CommandGateInput): Promise<GateResult> {
-      let effectiveCommand = config.command;
-      if (config.kind === 'lint' && config.targetLanguage) {
-        if (config.unitPackageName) {
-          effectiveCommand = scopeUnitLintCommand(config.targetLanguage, effectiveCommand, config.unitPackageName, config.customPacks) ?? effectiveCommand;
-        }
-        if (config.relaxDeadCode) {
-          effectiveCommand = relaxDeadCodeLintCommand(config.targetLanguage, effectiveCommand, config.customPacks) ?? effectiveCommand;
-        }
-      }
-
       const res = await config.sandbox.exec({
-        command: effectiveCommand,
+        command: config.command,
         shell: true,
         cwd: config.cwd,
         profile: 'offline-verify',
@@ -369,7 +359,7 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
         message: `${res.timedOut ? `${config.kind} timed out (${res.durationMs}ms)` : res.cancelled ? `${config.kind} cancelled` : `${config.kind} exited ${res.exitCode}`}: ${buildExcerpt(res.stdout, res.stderr)}`,
       }];
 
-      const evidence: Record<string, unknown> = { gateKind: config.kind, effectiveCommand, exitCode: res.exitCode, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr };
+      const evidence: Record<string, unknown> = { gateKind: config.kind, effectiveCommand: config.command, exitCode: res.exitCode, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr };
       const diagnosticPaths = extractDiagnosticPaths(res.stdout, res.stderr);
       if (diagnosticPaths.length > 0) evidence['diagnosticPaths'] = diagnosticPaths;
       if (diagnosticPaths.length > 0 && findings[0]) {
@@ -436,13 +426,15 @@ export function createContractWitnessGate(config: ContractWitnessGateConfig): Ve
       });
 
       const passed = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const diagnosticPaths = extractDiagnosticPaths(res.stdout, res.stderr);
       const findings: GateFinding[] = passed ? [] : [{
         id: `${gateName}:witness-failed`,
         severity: 'critical',
         category: 'contract-witness-failure',
         message: `Public boundary witness '${config.boundaryId}' failed (exit ${res.exitCode}): ${buildExcerpt(res.stdout, res.stderr)}`,
+        ...(diagnosticPaths.length > 0 ? { filePath: diagnosticPaths[0], repairPaths: diagnosticPaths } : {}),
       }];
-      return { gateName, tier, passed, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, exitCode: res.exitCode, timedOut: res.timedOut, checkedContracts: config.contractPaths ?? [], stdout: res.stdout, stderr: res.stderr } };
+      return { gateName, tier, passed, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, exitCode: res.exitCode, timedOut: res.timedOut, checkedContracts: config.contractPaths ?? [], stdout: res.stdout, stderr: res.stderr, ...(diagnosticPaths.length > 0 ? { diagnosticPaths } : {}) } };
     },
   };
 }

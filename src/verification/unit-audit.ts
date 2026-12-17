@@ -16,7 +16,7 @@
  * @module verification/unit-audit
  */
 
-import { basename, dirname, posix } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type { AuditorOutput } from '../agents/role-schemas.js';
 import type {
   CompilationUnitSpec,
@@ -29,7 +29,12 @@ import {
   findMatchingObligationWaiver,
   type ObligationWaiverTarget,
 } from './obligation-ledger.js';
+import { FindingIndex } from './finding-index.js';
 import { computeDeterministicSampleValue, isCommentOnlyLine } from './risk-gate.js';
+import {
+  buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit,
+  normalizeRelPath, normalizeUnitTargetPath, pathsOverlapHierarchy,
+} from '../workspace/paths.js';
 
 export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
 export const DEFAULT_SHARD_FILE_TRIGGER = 16;
@@ -86,18 +91,19 @@ export function reconcileAuditVerdicts(
   reported: readonly GateFinding[],
   audit: Pick<AuditorOutput, 'status' | 'passed' | 'coverage' | 'verdicts'>,
 ): GateFinding[] {
-  const byId = new Map(reported.map((finding) => [finding.id, finding]));
+  const byId = new FindingIndex<GateFinding>();
+  for (const finding of reported) byId.add({ id: finding.id, value: finding });
   const remaining = new Map<string, GateFinding>();
   for (const finding of prior) {
     const verdicts = audit.verdicts?.filter((v) => v.findingId === finding.id) ?? [];
     const verdict = verdicts.length === 1 ? verdicts[0] : undefined;
-    const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+    const paths = effectiveRepairPaths(finding);
     if (audit.status === 'completed' && audit.passed && verdict && verdict.status !== 'incomplete'
-      && !byId.has(finding.id) && audit.coverage.checkedFiles.some((file) =>
+      && !byId.get(finding.id) && audit.coverage.checkedFiles.some((file) =>
         file.trim() && verdict.evidence.includes(file)
-        && (!paths.length || paths.some((path) => isPathInsideUnit(file, path))),
+        && (!paths.length || paths.some((path) => isPathInsidePrefix(file, path))),
       )) continue;
-    remaining.set(finding.id, byId.get(finding.id) ?? finding);
+    remaining.set(finding.id, byId.get(finding.id)?.value ?? finding);
   }
 
   for (const finding of reported) remaining.set(finding.id, finding);
@@ -105,26 +111,20 @@ export function reconcileAuditVerdicts(
 }
 
 export function partitionUnitAuditRepairs(findings: readonly GateFinding[], unitPath: string): GateFinding[][] {
-  const normalized = (value: string): string => normalizePath(value);
-  const paths = (finding: GateFinding): string[] => finding.repairPaths?.length ? finding.repairPaths.map(normalized) : finding.filePath ? [normalized(finding.filePath)] : [];
   const barrier = (path: string): boolean => /(?:^|\/)(?:lib|mod|index|__init__)\.[^/]+$|(?:^|\/)(?:Cargo\.toml|package\.json|go\.mod|pyproject\.toml)$/.test(path);
-  const overlaps = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-  const groups: GateFinding[][] = [];
   const unscoped: GateFinding[] = [];
+  const scoped: GateFinding[] = [];
   for (const finding of [...findings].sort((a, b) => a.id.localeCompare(b.id))) {
-    const own = paths(finding);
-    if (own.length === 0 || own.some((path) => !isPathInsideUnit(path, unitPath))) { unscoped.push(finding); continue; }
-    const matching = groups.filter((group) => group.some((item) => paths(item).some((a) => own.some((b) => overlaps(a, b) || (barrier(a) && barrier(b))))));
-    if (matching.length === 0) groups.push([finding]);
-    else {
-      const first = matching[0]!;
-      first.push(finding);
-      for (const other of matching.slice(1)) {
-        first.push(...other);
-        groups.splice(groups.indexOf(other), 1);
-      }
-    }
+    const own = effectiveRepairPaths(finding);
+    if (own.length === 0 || own.some((path) => !isPathInsideUnit(path, unitPath))) unscoped.push(finding);
+    else scoped.push(finding);
   }
+  const groups = buildConflictComponents(scoped, {
+    paths: effectiveRepairPaths,
+    connect: (a, b) => effectiveRepairPaths(a).some((ap) => barrier(ap)
+      && effectiveRepairPaths(b).some((bp) => barrier(bp))),
+    mergeOrder: true,
+  });
   if (unscoped.length > 0) groups.push(unscoped);
   return groups.sort((a, b) => a[0]!.id.localeCompare(b[0]!.id))
     .flatMap((group) => group.length <= 8 ? [group] : Array.from({ length: Math.ceil(group.length / 8) }, (_, idx) => group.slice(idx * 8, idx * 8 + 8)));
@@ -135,9 +135,6 @@ export interface ChangedDiffInfo {
   readonly changedSymbols: ReadonlySet<string>;
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
 }
-
-const normalizePath = (p: string): string =>
-  posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, '')).replace(/\/+$/, '');
 
 const DECL_SYMBOL_RE =
   /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
@@ -183,7 +180,7 @@ export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
     if (line.startsWith('diff --git ')) {
       const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
       if (m?.[2]) {
-        currentFile = normalizePath(m[2]);
+        currentFile = normalizeRelPath(m[2]);
         changedFiles.add(currentFile);
       }
       continue;
@@ -191,7 +188,7 @@ export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
     if (line.startsWith('+++ ')) {
       const raw = line.slice(4).trim();
       if (raw !== '/dev/null') {
-        currentFile = normalizePath(raw.replace(/^b\//, ''));
+        currentFile = normalizeRelPath(raw.replace(/^b\//, ''));
         changedFiles.add(currentFile);
       }
       continue;
@@ -233,10 +230,7 @@ function linkContainsSymbol(link: string, symbol: string): boolean {
 }
 
 function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
-  const nf = normalizePath(filePath);
-  const nu = normalizePath(unitTargetPath);
-  if (!nu || nu === '.') return true;
-  return nf === nu || nf.startsWith(`${nu}/`);
+  return isPathInsidePrefix(filePath, unitTargetPath) || (filePath === '.' && normalizeUnitTargetPath(unitTargetPath) === '.');
 }
 
 /**
@@ -256,7 +250,7 @@ export function buildUnitAuditShards(
   const maxFilesPerShard = options.maxFilesPerShard ?? DEFAULT_MAX_FILES_PER_SHARD;
 
   const sorted = [...files]
-    .map((f) => ({ path: normalizePath(f.path), estimatedLines: Math.max(1, Math.round(f.estimatedLines)) }))
+    .map((f) => ({ path: f.path, estimatedLines: Math.max(1, Math.round(f.estimatedLines)) }))
     .sort((a, b) => a.path.localeCompare(b.path));
 
   if (sorted.length === 0) {
@@ -351,23 +345,28 @@ export function routeAuditFindings(
   const inUnitFindings: GateFinding[] = [];
   const outOfUnitFindings: RoutedOutOfUnitFinding[] = [];
 
-  // Prefer longest targetPath match when matching owning units
-  const sortedUnits = [...allUnits].sort(
-    (a, b) => normalizePath(b.targetPath).length - normalizePath(a.targetPath).length,
-  );
-
   for (const finding of findings) {
-    const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+    const paths = effectiveRepairPaths(finding);
     if (paths.length === 0) {
       inUnitFindings.push(finding);
       continue;
     }
-    const outside = paths.filter((path) => !isPathInsideUnit(path, unitTargetPath));
+    const ownerFor = (path: string) => {
+      const owner = matchPathToCompilationUnit(path, allUnits);
+      if (!owner || normalizeUnitTargetPath(owner.targetPath) === normalizeUnitTargetPath(unitTargetPath)) return undefined;
+      return owner;
+    };
+    const outside = paths.filter((path) => {
+      if (!isPathInsideUnit(path, unitTargetPath)) return true;
+      const owner = ownerFor(path);
+      return owner !== undefined && pathsOverlapHierarchy(path, owner.targetPath)
+        && (normalizeUnitTargetPath(unitTargetPath) === '.' || isPathInsideUnit(owner.targetPath, unitTargetPath));
+    });
     if (outside.length === 0) { inUnitFindings.push(finding); continue; }
-    const inside = paths.filter((path) => isPathInsideUnit(path, unitTargetPath));
+    const inside = paths.filter((path) => !outside.includes(path));
     if (inside.length > 0) inUnitFindings.push({ ...finding, repairPaths: inside });
     for (const path of outside) {
-      const owner = sortedUnits.find((u) => normalizePath(u.targetPath) !== normalizePath(unitTargetPath) && isPathInsideUnit(path, u.targetPath));
+      const owner = ownerFor(path);
       outOfUnitFindings.push({ finding: finding.repairPaths?.length ? { ...finding, repairPaths: [path] } : finding, target: owner ? 'owning-unit' : 'stage4-external', ...(owner ? { owningUnitId: owner.id } : {}) });
     }
   }
@@ -390,7 +389,7 @@ export function filterCausalReauditFindings(
   resolverChangedSymbols: ReadonlySet<string> = new Set(),
   changedLinesByFile?: ReadonlyMap<string, readonly (readonly [number, number])[]>,
 ): CausalReauditFilterResult {
-  const normalizedChanged = new Set([...resolverChangedFiles].map(normalizePath));
+  const normalizedChanged = new Set([...resolverChangedFiles].map(normalizeRelPath));
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
   const hasDiffLineEvidence = changedLinesByFile !== undefined && changedLinesByFile.size > 0;
@@ -407,9 +406,9 @@ export function filterCausalReauditFindings(
       continue;
     }
 
-    const linkNorm = normalizePath(link);
+    const linkNorm = normalizeRelPath(link);
     const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
-    const linkPathPart = rawPathPart.length > 0 ? normalizePath(rawPathPart) : '';
+    const linkPathPart = rawPathPart.length > 0 ? normalizeRelPath(rawPathPart) : '';
     const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
     const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
     const matchesFileLink = [...normalizedChanged].some((changed) => {
@@ -434,7 +433,7 @@ export function filterCausalReauditFindings(
       if (hasDiffLineEvidence) {
         const hasLinkQualifier = link.includes('::') || link.includes('#') || /:\d+/.test(link);
         const ranges = finding.filePath !== undefined
-          ? changedLinesByFile.get(normalizePath(finding.filePath))
+          ? changedLinesByFile.get(normalizeRelPath(finding.filePath))
           : undefined;
         if (ranges && ranges.length > 0) {
           if (finding.line !== undefined) {
@@ -547,8 +546,8 @@ export function chunkAuditFindings(
     return findings.length > 0 ? [[...findings]] : [];
   }
   const sorted = [...findings].sort((a, b) => {
-    const fa = a.filePath ? normalizePath(a.filePath) : '\uffff';
-    const fb = b.filePath ? normalizePath(b.filePath) : '\uffff';
+    const fa = a.filePath ? normalizeRelPath(a.filePath) : '\uffff';
+    const fb = b.filePath ? normalizeRelPath(b.filePath) : '\uffff';
     return fa.localeCompare(fb) || a.id.localeCompare(b.id);
   });
   const chunks: GateFinding[][] = [];
@@ -590,8 +589,8 @@ export function partitionSinglePassUnitAuditFiles(input: {
     return { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
   }
 
-  const rootBarrels = new Set(unitRootBarrels.map(normalizePath));
-  const normTarget = normalizePath(unit.targetPath);
+  const rootBarrels = new Set(unitRootBarrels.map(normalizeRelPath));
+  const normTarget = normalizeRelPath(unit.targetPath);
   const debtSubjects = openUnitObligations
     .filter((ob) => ob.kind === 'audit-debt')
     .map((ob) => ob.subject);
@@ -600,7 +599,7 @@ export function partitionSinglePassUnitAuditFiles(input: {
   const skippedCleanAuditedFiles: string[] = [];
 
   for (const file of auditFiles) {
-    const nf = normalizePath(file.path);
+    const nf = normalizeRelPath(file.path);
     const currentBlob = currentBlobOids.get(file.path) ?? currentBlobOids.get(nf);
     const auditedBlob = auditedFileBlobs[nf];
     const relInUnit = nf.startsWith(`${normTarget}/`) ? nf.slice(normTarget.length + 1) : nf;

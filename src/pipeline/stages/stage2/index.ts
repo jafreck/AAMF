@@ -13,17 +13,19 @@
  */
 
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { Stage2Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
 import {
   buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
-import { applyOfflineVerifyFlag } from '../../../languages/registry.js';
 import type { ScaffoldResult } from '../../../languages/types.js';
 import type { CompilationUnitSpec } from '../../../spec/contracts.js';
 import { ensureDir, writeJson } from '../../../util/fs.js';
-import { bindGate, createCommandGate, GateRunner } from '../../../verification/index.js';
+import { GateRunner } from '../../../verification/index.js';
+import { verificationService } from '../../../verification/workspace/gates.js';
 import { computeCacheSeedKey, hashLockfiles } from '../../../workspace/index.js';
-import {
-  authoredDeltaFromDiffs, materializeDeclaredAssets, registerUnitPrefixesForPlan, type Stage2Output } from '../../types.js';
+import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { materializeDeclaredAssets } from '../../../workspace/assets.js';
+import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 
 function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnitSpec[] {
   return units.map((u) => ({
@@ -130,16 +132,12 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
         baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
 
         // Verify materialized scaffold builds cleanly under offline-verify confinement
-        const rawBuildCmd = ctx.spec.target.commands.build;
-        const buildCmd = rawBuildCmd
-          ? applyOfflineVerifyFlag(
-              ctx.spec.target.language,
-              rawBuildCmd,
-              ctx.spec.verification.offlineVerify,
-              ctx.spec.languages,
-            )
-          : undefined;
-        if (buildCmd) {
+        const buildGate = verificationService(ctx).command({
+          scope: { kind: 'workspace', operation: 'scaffold' }, kind: 'build', name: 'stage2-scaffold-build',
+          tier: 1, treeOid: baselineTreeOid, worktreePath: scaffoldLease.path, env: scaffoldLease.env,
+          cacheDir: scaffoldLease.cacheDir,
+        });
+        if (buildGate) {
           await runWithSpan(
             ctx,
             {
@@ -168,24 +166,7 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
                   });
                 },
               });
-              const buildGate = createCommandGate({
-                name: 'stage2-scaffold-build',
-                tier: 1,
-                kind: 'build',
-                command: buildCmd,
-                cwd: scaffoldLease.path,
-                sandbox: ctx.sandbox,
-                env: scaffoldLease.env,
-                writableRoots: [scaffoldLease.path, ...(scaffoldLease.cacheDir ? [scaffoldLease.cacheDir] : [])],
-                timeoutMs: ctx.spec.verification.commandTimeoutMs,
-                signal: ctx.signal,
-                targetLanguage: ctx.spec.target.language,
-                customPacks: ctx.spec.languages,
-              });
-
-              const summary = await gateRunner.runAll(baselineTreeOid, [
-                bindGate(buildGate, { treeOid: baselineTreeOid }, { gateKind: 'build' }),
-              ]);
+              const summary = await gateRunner.runAll(baselineTreeOid, [buildGate]);
               if (!summary.passed) {
                 const msg = summary.failedResults
                   .flatMap((r) => r.findings.map((f) => f.message))

@@ -6,7 +6,7 @@ import { Logger } from '../../src/logging/logger.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
-import { boundLine } from '../../src/pipeline/index.js';
+import { boundLine } from '../../src/verification/index.js';
 import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
 import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace/gates.js';
 import { formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../src/verification/workspace/index.js';
