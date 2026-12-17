@@ -138,7 +138,7 @@ export interface MigrationVisualizerServerOptions {
   readonly port?: number;
   /** Poll fallback interval (ms) in watch mode (defaults to `500`). */
   readonly pollIntervalMs?: number;
-  /** Periodic SSE clock resync interval (ms) while running with unchanged state (defaults to `5000`). */
+  /** Refresh interval (ms) for unchanged running state or an unreadable ledger (defaults to `5000`). */
   readonly clockResyncIntervalMs?: number;
   /** SSE keep-alive heartbeat interval (ms) (defaults to `15000`). */
   readonly heartbeatIntervalMs?: number;
@@ -709,7 +709,7 @@ export class MigrationVisualizerServer {
         this.lastDiskFingerprint !== undefined && fingerprint === this.lastDiskFingerprint;
 
       if (unchanged) {
-        if (this.currentSnapshot.runStatus !== 'running') {
+        if (this.currentSnapshot.runStatus !== 'running' && this.currentSnapshot.ledgerDegradation?.state !== 'unreadable') {
           return;
         }
         if (now - this.lastDiskRefreshAtMs < this.clockResyncIntervalMs) {

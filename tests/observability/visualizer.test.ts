@@ -312,6 +312,36 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
     }
   });
 
+  it('retries transient ledger reads for a stopped run without a file change', async () => {
+    const dir = await makeTempDir('live-transient-ledger-lock');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'stopped', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40), status: 'complete' });
+    ledger.close();
+    const server = new MigrationVisualizerServer({ stateDir: dir, port: 0, pollIntervalMs: 40, clockResyncIntervalMs: 100 });
+    activeServers.push(server);
+    const addr = await server.start();
+    const read = vi.spyOn(RunLedger.prototype, 'getRunMeta').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    try {
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(503);
+      await mkdir(join(dir, 'plan'));
+      await vi.waitFor(async () => {
+        const state = await httpRequestText(`${addr.url}/api/state`);
+        expect(JSON.parse(state.body)).toMatchObject({ snapshot: { ledgerDegradation: { state: 'unreadable' } } });
+      }, { timeout: 2_000 });
+    } finally {
+      read.mockRestore();
+    }
+    expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+    await vi.waitFor(async () => {
+      const state = await httpRequestText(`${addr.url}/api/state`);
+      expect(JSON.parse(state.body)).toMatchObject({ snapshot: { runStatus: 'stopped' } });
+      expect(state.body).not.toContain('ledgerDegradation');
+    }, { timeout: 2_000 });
+  });
+
   it('reports unsupported detail requests live and clears degradation when an absent ledger is restored', async () => {
     const dir = await makeTempDir('live-unsupported');
     const dbPath = join(dir, 'run.db');
