@@ -43,6 +43,9 @@ jobs:
       - name: Type check production
         run: npm run typecheck:prod
 
+      - name: Type check visualizer
+        run: npm run typecheck:visualizer
+
       - name: Type check tests
         run: npm run typecheck:test
 

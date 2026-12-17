@@ -103,6 +103,12 @@ export {
 } from './migration-scheduling.js';
 
 export {
+  CrossUnitCallEdgeSummarySchema,
+  CrossUnitTypeEdgeSummarySchema,
+  HeaderConstantHubSchema,
+  InvertedBoundaryEdgeSchema,
+  ProposalBoundaryReviewSchema,
+  UnresolvedMacroCallbackEdgeSchema,
   computePreProposalBoundarySummary,
   computeProposalBoundaryReview,
   type CrossUnitCallEdgeSummary,

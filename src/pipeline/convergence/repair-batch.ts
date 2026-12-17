@@ -1,4 +1,5 @@
-import { launchStageAgent, runWithSpan, type PipelineContext, type RunIdentity } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type { RemediationExecutionContext, RunPlanContext } from '../runtime/capabilities.js';
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map, step } from '@cadre-dev/framework/flow';
 import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
@@ -11,7 +12,8 @@ import { formatFullStage4Diagnostics } from '../../verification/workspace/diagno
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
 import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
-import { repairCandidatePolicy, runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
+import { runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
+import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
 
 export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
   const batch = buildDeterministicRemediationBatch(input);
@@ -56,7 +58,7 @@ function remediationWaveKey(batchId: string, packageIds: readonly string[]): str
   return `remediation:${batchId}:wave:${[...packageIds].sort().join(',')}`;
 }
 
-export interface RemediationFenceContext extends Pick<RunIdentity, 'getGeneration' | 'getRunPlanHash'> {
+export interface RemediationFenceContext extends RunPlanContext {
   readonly gitRepo: GitReceiptReader;
   readonly logger: Pick<Logger, 'info'>;
 }
@@ -239,13 +241,17 @@ async function executeRemediationBatch(
     .map((pkg, idx) => (pkg.status === 'pending' ? idx : -1))
     .filter((idx) => idx >= 0);
 
-  const policy = repairCandidatePolicy(input, pendingIndices.length);
-  const workerConcurrency = policy.concurrency;
-  const runInParallel = policy.parallel;
+  const workerConcurrency = Math.min(
+    pendingIndices.length,
+    ctx.spec.agents.concurrency,
+    stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency,
+  );
+  const runInParallel = !input.forceSerial && workerConcurrency >= 2;
   // Parallel Stage 5 waves run deterministic gates (build/lint/test) in workers
   // and during staged merges, then run a single uncontended oracle once at wave
   // end before promoting so parallel workers never oversubscribe CPU on oracle runs.
-  const deferOracleToWaveEnd = runInParallel && (input.policy?.oracle ?? (stage === 5 ? 'wave-end' : 'none')) === 'wave-end';
+  const deferOracleToWaveEnd = runInParallel && stage === 5;
+  const verifyCandidateOracle = stage === 5 && !deferOracleToWaveEnd;
 
   const verifyTreeInLease = (
     lease: WorktreeLease,
@@ -255,7 +261,7 @@ async function executeRemediationBatch(
     suffix: string,
   ): Promise<CandidateVerificationResult> => verifyRepairCandidate(
     ctx, stage, scopeLabel, lease, treeOid, changedManifestPaths,
-    `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`, policy.oracle,
+    `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`, verifyCandidateOracle,
   );
 
   const totalPackages = mutablePackages.length;
@@ -352,10 +358,10 @@ async function executeRemediationBatch(
       `Stage ${stage} ${kind} remediation batch ${batch.batchId}: executing ${pendingIndices.length} connected-component group(s) concurrently in isolated warm CoW worktrees (concurrency=${workerConcurrency})`,
     );
 
-    const parallelFlow = defineFlow<PipelineContext>(
+    const parallelFlow = defineFlow<RemediationExecutionContext>(
       `${stageTag}-remediation-parallel-${batch.batchId}`,
       [
-        map<PipelineContext, unknown, WorkPackageWorkerOutcome>({
+        map<RemediationExecutionContext, unknown, WorkPackageWorkerOutcome>({
           id: 'remediation-parallel-workers',
           items: pendingIndices,
           concurrency: workerConcurrency,
@@ -435,7 +441,7 @@ async function executeRemediationBatch(
           extraContextPaths: pkg.affectedPaths,
           ...(roundDiagDir ? { diagDir: roundDiagDir, extraReadOnlyDirs: [roundDiagDir] } : {}),
           ...(parentSpanId ? { parentSpanId } : {}),
-          oracleInVerification: policy.oracle,
+          oracleInVerification: verifyCandidateOracle,
         });
 
         if (mergeOutcome.status === 'merged') {
@@ -707,21 +713,29 @@ async function executeRemediationBatch(
         }
       }
 
-      if (lastCheckLeaseBuildPassed && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
-        await ctx.worktreePool
-          .promoteSeed(checkLease.cacheDir, cacheKey, ctx.languagePack.cacheSeed)
-          .catch(() => undefined);
+      const checkCacheDir = checkLease?.cacheDir;
+      const cacheSeed = ctx.languagePack.cacheSeed;
+      if (lastCheckLeaseBuildPassed && checkCacheDir && cacheSeed) {
+        await bestEffortCleanup(
+          `promote Stage ${stage} batch check-lease cache seed`,
+          () => ctx.worktreePool.promoteSeed(checkCacheDir, cacheKey, cacheSeed),
+          ctx.logger,
+        );
       }
     } finally {
       if (checkLease) {
         await checkLease.release();
       }
-      await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+      await bestEffortObservability(
+        `Stage ${stage} remediation batch progress snapshot`,
+        () => ctx.progress.writeSnapshot(ctx.stateDir),
+        ctx.logger,
+      );
     }
   } else if (pendingIndices.length > 0) {
     const wpNodes = pendingIndices.map((wpIdx) => {
       const initialPkg = mutablePackages[wpIdx]!;
-      return step<PipelineContext>({
+      return step<RemediationExecutionContext>({
         id: initialPkg.id,
         name: `Stage ${stage} WP ${wpIdx + 1}/${totalPackages}: ${initialPkg.title}`,
         run: async () => {
@@ -740,7 +754,7 @@ async function executeRemediationBatch(
       });
     });
 
-    const wpFlow = defineFlow<PipelineContext>(
+    const wpFlow = defineFlow<RemediationExecutionContext>(
       `${stageTag}-remediation-batch-${batch.batchId}`,
       wpNodes,
       `Stage ${stage} sequential remediation queue`,

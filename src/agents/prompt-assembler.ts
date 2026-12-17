@@ -98,7 +98,7 @@ export interface AssemblePromptRequest {
   readonly buildProfiles?: readonly SourceBuildProfile[];
   /** Retry diagnostics (failed diff, command output, stable finding IDs) for Layer 3. */
   readonly diagnosticPack?: DiagnosticPack;
-  /** Optional byte budget capping Layer 3 (`dynamicSuffix`). Defaults to 96 KiB. */
+  /** Layer 3 byte cap, which must fit the assigned source coverage. Defaults to 96 KiB. */
   readonly maxDynamicBytes?: number;
 }
 
@@ -169,9 +169,15 @@ function compilePolicySection(spec: MigrationSpec): string {
 }
 
 function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMetadata): string {
+  const sourceLanguages = [...new Set(
+    (spec.source.languages ?? [spec.source.language]).map((l) => l.trim()).filter(Boolean),
+  )];
+  const sourceLangLabel = sourceLanguages.length > 1
+    ? `${spec.source.language} (polyglot: ${sourceLanguages.join(', ')})`
+    : spec.source.language;
   const lines: string[] = [
     '## Target Language Conventions',
-    `- **Source Language**: ${spec.source.language}`,
+    `- **Source Language**: ${sourceLangLabel}`,
     `- **Target Language**: ${spec.target.language} (pack: \`${pack.id}\`)`,
   ];
 
@@ -331,15 +337,6 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
     );
     sections.push(`### Source Context\n\n${blocks.join('\n\n')}`);
   }
-  if (packet.sourceCoverage?.length) {
-    const lines = ['### Assigned Source Coverage', 'Paths and ranges are inclusive. Retrieve every assigned chunk before claiming completion; use lore_snippet with path, start_line and end_line (or an unambiguous symbol_id). Direct read-only source access is a fallback. Do not infer coverage from a path or signature. On retries, re-fetch missing chunks.'];
-    for (const s of packet.sourceCoverage) {
-      lines.push(`- \`${s.filePath}:${s.startLine}-${s.endLine}\`: ${s.status}`);
-      if (s.indexUnavailable) lines.push('  - SCIP symbols could not be resolved; the assigned file/range is retained for direct inspection.');
-      for (const chunk of s.chunks ?? []) lines.push(`  - \`${chunk.id}\`: \`lore_snippet(path="${s.filePath}", start_line=${chunk.startLine}, end_line=${chunk.endLine})\``);
-    }
-    sections.push(lines.join('\n'));
-  }
   if (packet.symbolSignatures && packet.symbolSignatures.length > 0) {
     sections.push(`### Dependency Declarations (optional)\n\`\`\`\n${packet.symbolSignatures.join('\n')}\n\`\`\``);
   }
@@ -398,12 +395,50 @@ function compileDiagnosticPackSection(pack: DiagnosticPack): string {
   return sections.join('\n\n');
 }
 
+function compileAssignedCoverage(coverage: NonNullable<TaskContextPacket['sourceCoverage']>): string {
+  const byPath = new Map<string, string[]>();
+  for (const span of coverage) {
+    const range = `${span.startLine}-${span.endLine}`;
+    let retrieval = '';
+    const chunks = span.chunks;
+    if (chunks && chunks.length > 1) {
+      const step = chunks[0]!.endLine - chunks[0]!.startLine + 1;
+      const regular = step > 0 && chunks.every((chunk, index) =>
+        chunk.startLine <= chunk.endLine &&
+        chunk.startLine === span.startLine + step * index &&
+        chunk.endLine === Math.min(chunk.startLine + step - 1, span.endLine),
+      ) && chunks.at(-1)!.endLine === span.endLine;
+      retrieval = regular
+        ? `; chunks of ${step} lines (${chunks.length} chunks)`
+        : `; chunks ${chunks.map(({ startLine, endLine }) => `${startLine}-${endLine}`).join(',')}`;
+    } else if (chunks?.length === 1 && (chunks[0]!.startLine !== span.startLine || chunks[0]!.endLine !== span.endLine)) {
+      retrieval = `; chunk ${chunks[0]!.startLine}-${chunks[0]!.endLine}`;
+    }
+    const ranges = byPath.get(span.filePath) ?? [];
+    ranges.push(`${range}: ${span.status}${retrieval}${span.indexUnavailable ? '; SCIP unavailable' : ''}`);
+    byPath.set(span.filePath, ranges);
+  }
+  return [
+    '### Assigned Source Coverage',
+    'Ranges are inclusive. Retrieve every assigned chunk with lore_snippet(path, start_line, end_line), or use direct read-only source access if unavailable. For “chunks of N lines”, start at the range start, advance by N, and cap the last chunk at the range end. Otherwise retrieve the listed chunks or the whole range if none are listed. “inline” counts only if the entire range is shown; retrieve any missing lines, including on retries. Do not infer coverage from a path or signature.',
+    ...Array.from(byPath, ([path, ranges]) => `- \`${path}\`\n  ${ranges.join('\n  ')}`),
+  ].join('\n');
+}
+
 function compileLayer3(
   spec: MigrationSpec,
   request: AssemblePromptRequest,
   defaultMaxBytes: number,
 ): string {
   const maxBytes = request.maxDynamicBytes ?? defaultMaxBytes;
+  const coverage = request.taskContext?.sourceCoverage;
+  const assignment = coverage?.length ? compileAssignedCoverage(coverage) : '';
+  const assignmentBytes = Buffer.byteLength(assignment, 'utf-8');
+  if (assignmentBytes > maxBytes) {
+    throw new RangeError(`Assigned source coverage requires ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
+  }
+  const optionalBudget = maxBytes - (assignment ? assignmentBytes + 2 : 0);
+  if (optionalBudget <= 0) return assignment;
   const nonDiagSections: string[] = [];
 
   if (request.taskContext) {
@@ -418,12 +453,13 @@ function compileLayer3(
   const diagSection = request.diagnosticPack
     ? compileDiagnosticPackSection(request.diagnosticPack)
     : undefined;
+  const optional = boundLayer3Context(nonDiagSections.join('\n\n'), diagSection, optionalBudget);
+  return [assignment, optional].filter(Boolean).join('\n\n');
+}
 
-  if (!diagSection) {
-    return truncateUtf8(nonDiagSections.join('\n\n'), maxBytes);
-  }
+function boundLayer3Context(nonDiagRaw: string, diagSection: string | undefined, maxBytes: number): string {
+  if (!diagSection) return truncateUtf8(nonDiagRaw, maxBytes);
 
-  const nonDiagRaw = nonDiagSections.join('\n\n');
   const combinedRaw = nonDiagRaw.length > 0 ? `${nonDiagRaw}\n\n${diagSection}` : diagSection;
   if (Buffer.byteLength(combinedRaw, 'utf-8') <= maxBytes) {
     return combinedRaw;
@@ -452,7 +488,7 @@ function compileLayer3(
   }
 
   const boundedContext = truncateUtf8(nonDiagRaw, remainingContextBudget);
-  return `${boundedContext}\n\n${protectedDiag}`;
+  return [boundedContext, protectedDiag].filter(Boolean).join('\n\n');
 }
 
 function computeUnitFingerprint(unit: UnitPrefixInput): string {

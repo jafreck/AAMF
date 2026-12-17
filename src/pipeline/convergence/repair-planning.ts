@@ -1,4 +1,4 @@
-import type { PipelineContext, PipelineStageState } from '../runtime/context.js';
+import type { PlanReadContext, RemediationExecutionContext } from '../runtime/capabilities.js';
 import { readFile } from 'node:fs/promises';
 import { posix, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -27,13 +27,6 @@ const WORKSPACE_BUCKET = '<workspace>';
 
 export type RemediationStage = 4 | 5;
 export type RemediationKind = 'oracle' | 'audit';
-
-export interface RepairExecutionPolicy {
-  readonly parallelism: number;
-  readonly verification: 'deterministic' | 'full';
-  readonly oracle: 'none' | 'per-candidate' | 'wave-end';
-  readonly ownership: 'workspace' | 'cluster';
-}
 
 export interface BuildSourceContextOptions {
   readonly targetUnitIds?: readonly string[];
@@ -569,14 +562,13 @@ function makeDeterministicPackage(
 }
 
 export interface RemediationContext {
-  readonly ctx: PipelineContext;
+  readonly ctx: RemediationExecutionContext;
   readonly stage: RemediationStage;
   readonly scopeLabel: string;
   readonly commitOid: string;
   readonly treeOid: string;
   readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
   readonly onPersist: (batch: RemediationBatch) => void;
-  readonly policy?: RepairExecutionPolicy;
   readonly parentSpanId?: string;
   readonly roundLabel?: string;
   readonly pendingOwnershipHandoffSection?: string;
@@ -594,7 +586,7 @@ export interface NewRemediationBatch extends RemediationContext {
 }
 
 export function buildRemediationSourceContext(
-  ctx: Pick<PipelineStageState, 'frozenPlan'>,
+  ctx: Pick<PlanReadContext, 'frozenPlan'>,
   kind: RemediationKind,
   options: BuildSourceContextOptions,
 ): string | undefined {

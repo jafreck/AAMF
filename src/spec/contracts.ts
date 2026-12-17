@@ -161,6 +161,84 @@ export const ObligationStatusSchema = z.enum([
 
 export type ObligationStatus = z.infer<typeof ObligationStatusSchema>;
 
+export const UnitCertStatusSchema = z.enum(['certified', 'provisional', 'blocked']);
+
+export type UnitCertStatus = z.infer<typeof UnitCertStatusSchema>;
+
+export const EvidenceClassSchema = z.enum([
+  'differential-oracle',
+  'unit-oracle',
+  'unit-tests-only',
+]);
+
+export type EvidenceClass = z.infer<typeof EvidenceClassSchema>;
+
+const ObligationWitnessBaseFields = {
+  treeOid: z.string().min(1),
+  summary: z.string().min(1),
+  verificationProfileId: z.string().min(1).optional(),
+  provenance: z.string().min(1).optional(),
+};
+
+export const CommandObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('command'),
+  gateName: z.string().min(1),
+  command: z.string().min(1).optional(),
+  exitCode: z.number().int().optional(),
+  passed: z.literal(true),
+}).strict();
+
+export const AuditorVerdictObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('auditor-verdict'),
+  shardId: z.string().min(1),
+  verdict: z.enum(['confirmed-fixed', 'invalid', 'verified']),
+  evidenceText: z.string().min(1),
+}).strict();
+
+export const VerifiedArtifactObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('verified-artifact'),
+  paths: z.array(z.string().min(1)).min(1),
+  blobOids: z.record(z.string().min(1), z.string().min(1)).optional(),
+}).strict();
+
+export const UnitCertificateObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('unit-certificate'),
+  unitId: z.string().min(1),
+  unitVersion: z.number().int().min(1),
+  certCommitOid: z.string().min(1).optional(),
+  evidenceClass: EvidenceClassSchema.optional(),
+  status: UnitCertStatusSchema.optional(),
+}).strict();
+
+export const BehavioralOracleObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('behavioral-oracle'),
+  gateName: z.string().min(1),
+  commandsRun: z.array(z.string().min(1)).min(1),
+}).strict();
+
+export const TaskCompletionObligationWitnessSchema = z.object({
+  ...ObligationWitnessBaseFields,
+  kind: z.literal('task-completion'),
+  taskId: z.string().min(1),
+  unitId: z.string().min(1).optional(),
+}).strict();
+
+export const ObligationWitnessSchema = z.discriminatedUnion('kind', [
+  CommandObligationWitnessSchema,
+  AuditorVerdictObligationWitnessSchema,
+  VerifiedArtifactObligationWitnessSchema,
+  UnitCertificateObligationWitnessSchema,
+  BehavioralOracleObligationWitnessSchema,
+  TaskCompletionObligationWitnessSchema,
+]);
+
+export type ObligationWitness = z.infer<typeof ObligationWitnessSchema>;
+
 export const ObligationRecordSchema = z.object({
   id: z.string().min(1),
   kind: ObligationKindSchema,
@@ -170,6 +248,7 @@ export const ObligationRecordSchema = z.object({
   status: ObligationStatusSchema,
   evidenceTreeOid: z.string().min(1).optional(),
   evidence: z.string().optional(),
+  witness: ObligationWitnessSchema.optional(),
   waiverReason: z.string().min(1).optional(),
 }).strict();
 
@@ -343,6 +422,7 @@ export const Stage5AuditShardSnapshotSchema = z.object({
   lastPassed: z.boolean(),
   pendingConfirmation: z.boolean().optional(),
   debtEvidence: z.record(z.string(), z.string().min(1)).optional(),
+  coveredObligationIds: z.array(z.string().min(1)).optional(),
   lastCheckedFiles: z.array(z.string()),
   lastCheckedSymbols: z.array(z.string()),
 }).strict();
@@ -405,18 +485,6 @@ export const UnitStatusSchema = z.enum([
 ]);
 
 export type UnitStatus = z.infer<typeof UnitStatusSchema>;
-
-export const UnitCertStatusSchema = z.enum(['certified', 'provisional', 'blocked']);
-
-export type UnitCertStatus = z.infer<typeof UnitCertStatusSchema>;
-
-export const EvidenceClassSchema = z.enum([
-  'differential-oracle',
-  'unit-oracle',
-  'unit-tests-only',
-]);
-
-export type EvidenceClass = z.infer<typeof EvidenceClassSchema>;
 
 export const UnitCertificateSchema = z.object({
   unitId: z.string().min(1),
@@ -498,6 +566,7 @@ export const ReceiptUnitMetadataSchema = z.object({
   openAuditDebt: z.array(GateFindingSchema).optional(),
   prerequisiteContracts: z.record(z.string().min(1), z.string().min(1)).default({}),
   upgradedDependents: z.array(ReceiptUpgradedDependentSchema).optional(),
+  apiRequestId: z.string().min(1).optional(),
 }).strict();
 
 export type ReceiptUnitMetadata = z.infer<typeof ReceiptUnitMetadataSchema>;
@@ -543,6 +612,14 @@ export const UnitWipWiringEntrySchema = z.object({
 
 export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
 
+export const ApiChangeRequestSchema = z.object({
+  targetUnit: z.string().min(1),
+  kind: z.enum(['additive', 'breaking']),
+  reason: z.string().min(1),
+  proposedApi: z.string().min(1),
+}).strict();
+export type ApiChangeRequest = z.infer<typeof ApiChangeRequestSchema>;
+
 export const UnitAuditWipSchema = z.object({
   checkpointTree: z.string().min(1),
   round: z.number().int().nonnegative(),
@@ -550,6 +627,7 @@ export const UnitAuditWipSchema = z.object({
   remainingFindings: z.array(GateFindingSchema),
   waveBaseTree: z.string().min(1),
   shardReceipts: z.array(GateResultSchema),
+  pendingApiChangeRequests: z.array(ApiChangeRequestSchema).optional(),
   shardAssignments: z.array(z.object({
     shardIndex: z.number().int().nonnegative(),
     totalShards: z.number().int().positive(),
@@ -598,6 +676,23 @@ export const InvocationStatusSchema = z.enum(['ok', 'failed', 'cancelled']);
 
 export type InvocationStatus = z.infer<typeof InvocationStatusSchema>;
 
+export const InvocationUsageStatusSchema = z.enum(['complete', 'partial', 'unavailable']);
+
+export type InvocationUsageStatus = z.infer<typeof InvocationUsageStatusSchema>;
+
+export const InvocationUsageByModelEntrySchema = z.object({
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cachedInput: z.number().int().nonnegative().optional(),
+  cacheWriteInput: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative(),
+}).strict();
+
+export const InvocationUsageByModelSchema = z.record(
+  z.string().min(1),
+  InvocationUsageByModelEntrySchema,
+);
+
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
@@ -612,14 +707,8 @@ export const InvocationRecordSchema = z.object({
   cachedTokens: z.number().int().nonnegative(),
   cacheWriteTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative(),
-  usageStatus: z.enum(['complete', 'partial', 'unavailable']).optional(),
-  usageByModel: z.record(z.string().min(1), z.object({
-    input: z.number().int().nonnegative(),
-    output: z.number().int().nonnegative(),
-    cachedInput: z.number().int().nonnegative().optional(),
-    cacheWriteInput: z.number().int().nonnegative().optional(),
-    costUsd: z.number().nonnegative(),
-  }).strict()).optional(),
+  usageStatus: InvocationUsageStatusSchema.optional(),
+  usageByModel: InvocationUsageByModelSchema.optional(),
   costUsd: z.number().nonnegative(),
   durationMs: z.number().nonnegative(),
   transportRetries: z.number().int().nonnegative(),

@@ -10,7 +10,10 @@
 import { syncRustModuleTree } from './rust-module-sync.js';
 import { mergeCargoManifestWiring, mergeJsManifestWiring } from './wiring.js';
 import type { Logger } from '../logging/logger.js';
-import { BUILT_IN_BARREL_WIRING_MERGERS } from './barrel-wiring.js';
+import {
+  BUILT_IN_BARREL_WIRING_MERGERS,
+  BUILT_IN_MODULE_CANDIDATE_RESOLVERS,
+} from './barrel-wiring.js';
 import {
   BUILT_IN_DEAD_CODE_LINT_RELAXERS,
   BUILT_IN_UNIT_LINT_SCOPERS,
@@ -25,6 +28,7 @@ import { BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS } from './unit-manifest.js';
 import type {
   LanguageModuleSyncFn,
   LanguageManifestWiringFn,
+  LanguageOfflineVerifyFlagFn,
   LanguagePack,
   LanguagePackOverrides,
   ModuleSyncResult,
@@ -39,6 +43,32 @@ const BUILT_IN_MANIFEST_WIRING: Readonly<Record<string, LanguageManifestWiringFn
   rust: mergeCargoManifestWiring,
   typescript: mergeJsManifestWiring,
   javascript: mergeJsManifestWiring,
+};
+
+function appendOfflineToCargoSegment(segment: string): string {
+  if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
+  // Match optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`)
+  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:build|test|clippy|check)\b.*)$/.exec(segment);
+  if (!cargoMatch) return segment;
+  const prefix = cargoMatch[1]!;
+  const cargoCmd = cargoMatch[2]!;
+  const sepIdx = cargoCmd.indexOf(' -- ');
+  if (sepIdx >= 0) {
+    return `${prefix}${cargoCmd.slice(0, sepIdx)} --offline${cargoCmd.slice(sepIdx)}`;
+  }
+  return `${prefix}${cargoCmd} --offline`;
+}
+
+function applyCargoOfflineVerifyFlag(command: string): string {
+  // Split on shell command separators while keeping separators intact
+  const parts = command.split(/(\s*(?:&&|\|\||;)\s*)/);
+  return parts
+    .map((part, idx) => (idx % 2 === 0 ? appendOfflineToCargoSegment(part) : part))
+    .join('');
+}
+
+const BUILT_IN_OFFLINE_VERIFY_HOOKS: Readonly<Record<string, LanguageOfflineVerifyFlagFn>> = {
+  rust: applyCargoOfflineVerifyFlag,
 };
 
 const EMPTY_MODULE_SYNC_RESULT: ModuleSyncResult = {
@@ -67,6 +97,8 @@ export function resolveTargetLanguagePack(
     mergeManifestWiring: BUILT_IN_MANIFEST_WIRING[metadata.id],
     buildSerialTestCommand: BUILT_IN_SERIAL_TEST_BUILDERS[metadata.id],
     buildScopedTestCommand: BUILT_IN_SCOPED_TEST_BUILDERS[metadata.id],
+    resolveModuleCandidates: BUILT_IN_MODULE_CANDIDATE_RESOLVERS[metadata.id],
+    applyOfflineVerifyFlag: BUILT_IN_OFFLINE_VERIFY_HOOKS[metadata.id],
   };
 }
 
@@ -82,24 +114,9 @@ export function relaxDeadCodeLintCommand(
   return pack.relaxDeadCodeLintCommand?.(command);
 }
 
-function appendOfflineToCargoSegment(segment: string): string {
-  if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
-  // Match optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`)
-  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:build|test|clippy|check)\b.*)$/.exec(segment);
-  if (!cargoMatch) return segment;
-  const prefix = cargoMatch[1]!;
-  const cargoCmd = cargoMatch[2]!;
-  const sepIdx = cargoCmd.indexOf(' -- ');
-  if (sepIdx >= 0) {
-    return `${prefix}${cargoCmd.slice(0, sepIdx)} --offline${cargoCmd.slice(sepIdx)}`;
-  }
-  return `${prefix}${cargoCmd} --offline`;
-}
-
 /**
- * Append `--offline` to every Cargo `build|test|clippy|check` segment in a
- * verification command (handling leading env assignments, `--` passthrough args,
- * and `&&` / `||` / `;` chains) when offline verification is active.
+ * Append language-specific offline verification flags (e.g. Cargo `--offline`)
+ * to a verification command when offline verification is active.
  */
 export function applyOfflineVerifyFlag(
   targetLanguage: string,
@@ -108,13 +125,8 @@ export function applyOfflineVerifyFlag(
   customPacks?: LanguagePackOverrides,
 ): string {
   if (!offlineVerify) return command;
-  const pack = resolveLanguageMetadata(targetLanguage, customPacks);
-  if (pack.id !== 'rust') return command;
-  // Split on shell command separators while keeping separators intact
-  const parts = command.split(/(\s*(?:&&|\|\||;)\s*)/);
-  return parts
-    .map((part, idx) => (idx % 2 === 0 ? appendOfflineToCargoSegment(part) : part))
-    .join('');
+  const pack = resolveTargetLanguagePack(targetLanguage, customPacks);
+  return pack.applyOfflineVerifyFlag ? pack.applyOfflineVerifyFlag(command) : command;
 }
 
 /**

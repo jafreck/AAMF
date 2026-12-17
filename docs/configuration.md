@@ -183,10 +183,11 @@ If `run.db` is absent, the visualizer can still show `progress.json` or plan pre
 ## Development & Coverage
 
 ```bash
-npm run lint       # typecheck:prod + typecheck:test + oxlint --type-aware
-npm run build      # tsc -> dist/
-npm test           # vitest run
-npm run ci:local   # lint + build + CLI help smoke + vitest --coverage
+npm run lint               # typecheck:prod + typecheck:visualizer + typecheck:test + oxlint --type-aware
+npm run build              # tsc + bundle visualizer/src/ -> dist/
+npm test                   # vitest run (includes 8-invariant suite, quality benchmarks, and guardrails)
+npm run benchmark:quality  # run the deterministic migration quality benchmark corpus
+npm run ci:local           # lint + build + CLI help smoke + vitest --coverage
 ```
 
 For in-process pipeline orchestration tests, use `createKeyedFakeWorkspace()` for Git and `newMemoryWorkspaceRoot()` for fixture files and pipeline state. The virtual root keeps atomic writes, plans, progress snapshots, and mock-agent logs off disk. Vitest routes `run.db` under a virtual root to a named in-memory SQLite database so separate runtime sessions can reopen the same ledger. Mock source indexes can build their synthetic graph with Lore's `openDb(':memory:')` and close it once the graph is extracted.

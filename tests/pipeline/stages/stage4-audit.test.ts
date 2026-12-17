@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -31,6 +31,7 @@ import {
   didChangesInvalidateShard,
   hydrateStage5AuditState,
   partitionStage4FailureClusters,
+  partitionStage5AuditShardObligations,
   runShardedCrossUnitAudit,
   selectStage5AuditShardObligations,
   serializeStage5AuditState,
@@ -50,6 +51,7 @@ import {
 } from '../../../src/spec/index.js';
 import type { AuditFileInfo } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import * as workspacePaths from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
 
@@ -533,9 +535,10 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect([...hotspots]).toEqual(['crates/api/src/lib.rs']);
   });
 
-  it('assigns a root seam only files not owned by more specific units', async () => {
+  it('matches each literal file once and keeps deepest ownership and lexical ties', { concurrent: false }, async () => {
     const units: CompilationUnitSpec[] = [
       { id: 'root', name: 'Root', targetPath: './', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
+      { id: 'z-api', name: 'API alias', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
       { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: [], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
     ];
@@ -543,17 +546,27 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       languagePack: { manifestNames: [], manifestExtensions: [] },
       gitRepo: {
         readTreeEntries: async () => new Map([
-          ['README.md', { oid: 'blob', mode: '100644' }],
+          ['crates/api\\literal.rs', { oid: 'literal', mode: '100644' }],
+          ['README.md', { oid: 'readme', mode: '100644' }],
           ['crates/leaf/src/lib.rs', { oid: 'blob', mode: '100644' }],
-          ['crates/api/src/lib.rs', { oid: 'blob', mode: '100644' }],
+          ['crates/api/src/lib.rs', { oid: 'api', mode: '100644' }],
         ]),
-        readBlob: async () => 'production\n',
+        readBlob: vi.fn(async (_oid: string) => 'production\n'),
       },
-    } as unknown as PipelineContext;
-    const files = await collectStage5UnitAuditFiles(fakeCtx, 'tree', units);
-    expect(files.get('root')?.map((f) => f.path)).toEqual(['README.md']);
-    expect(files.get('api')?.map((f) => f.path)).toEqual(['crates/api/src/lib.rs']);
-    expect(files.has('leaf')).toBe(false);
+    } as const;
+    const match = vi.spyOn(workspacePaths, 'matchPathToCompilationUnit');
+    try {
+      const files = await collectStage5UnitAuditFiles(fakeCtx, 'tree', units);
+      expect([...files.keys()]).toEqual(['root', 'api']);
+      expect(files.get('root')?.map((f) => f.path)).toEqual(['crates/api\\literal.rs', 'README.md']);
+      expect(files.get('api')?.map((f) => f.path)).toEqual(['crates/api/src/lib.rs']);
+      expect(match.mock.calls.filter(([, candidates]) => candidates === units).map(([path]) => path))
+        .toEqual(['crates/api\\literal.rs', 'crates/api/src/lib.rs', 'crates/leaf/src/lib.rs', 'README.md']
+          .sort((a, b) => a.localeCompare(b)));
+      expect(fakeCtx.gitRepo.readBlob.mock.calls).toEqual([['literal'], ['readme'], ['api']]);
+    } finally {
+      match.mockRestore();
+    }
   });
 
   it('invalidates only shards whose watched paths or workspace-root scope changed', () => {
@@ -920,7 +933,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(resolverCalls).toBe(1);
 
@@ -1162,7 +1175,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(workspaceAuditorInvocations).toBe(1);
     // 1 transient failure + 1 retry (Pass 1) + Pass 2 = 3 discovery launches; 2 confirmations
     expect(engineAuditorInvocations).toBe(3);
@@ -1930,7 +1943,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(resolverPrompts).toHaveLength(1);
     // Resolver received the real healthy-shard finding and NEVER the synthetic audit-error crash
     expect(resolverPrompts[0]).toContain('Missing C export public_entry');
@@ -2042,6 +2055,13 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
       'routed-audit:leaf-a:edge',
       'build-profile:default',
     ]);
+
+    // Partitioning preserves ALL >60 obligations across consecutive batches with zero silent drops
+    const wsBatches = partitionStage5AuditShardObligations(mixedManyObs, workspaceSeamShard);
+    expect(wsBatches).toHaveLength(2);
+    expect(wsBatches[0]).toHaveLength(60);
+    expect(wsBatches[1]).toHaveLength(22);
+    expect(wsBatches.flat().map((o) => o.id)).toContain('non-code-asset:asset-079');
 
     // buildStage4WorkspaceUnitPrefix builds compact run-invariant Layer 2 without sourceFiles bloat
     const wsPrefix = buildStage4WorkspaceUnitPrefix({

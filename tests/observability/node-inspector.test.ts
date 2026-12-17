@@ -17,6 +17,7 @@ import {
   readCleanAgentOutputTail,
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
+import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, RunLock, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
 
@@ -198,8 +199,8 @@ describe('observability/node-inspector', () => {
       });
       ledger.recordAttempt(0, {
         attemptId: 'core-t1:g0:a1',
-        taskId: 'core-t1',
-        baseCommit: 'a'.repeat(40),
+        taskId: asTaskId('core-t1'),
+        baseTreeOid: asTreeOid('a'.repeat(40)),
         status: 'failed',
         diagnostic: {
           summary: 'task-build failed',
@@ -290,8 +291,8 @@ describe('observability/node-inspector', () => {
     try {
       ledger2.recordAttempt(0, {
         attemptId: 'core-t1:g0:a2',
-        taskId: 'core-t1',
-        baseCommit: 'a'.repeat(40),
+        taskId: asTaskId('core-t1'),
+        baseTreeOid: asTreeOid('a'.repeat(40)),
         status: 'passed',
         createdAt: '2026-12-12T10:03:00.000Z',
       });
@@ -1062,8 +1063,8 @@ describe('observability/node-inspector', () => {
       });
       ledger.recordAttempt(0, {
         attemptId: 'vdbe-t1:g0:a1',
-        taskId: 'vdbe-t1',
-        baseCommit: 'a'.repeat(40),
+        taskId: asTaskId('vdbe-t1'),
+        baseTreeOid: asTreeOid('a'.repeat(40)),
         status: 'passed',
         diagnostic: { summary: 'all checks passed', findings: [] },
         createdAt: '2026-12-14T10:01:05.000Z',
@@ -1356,5 +1357,96 @@ describe('observability/node-inspector', () => {
       isPidAlive: () => true,
     });
     expect(pendingTask.status).toBe('pending');
+  });
+
+  it('closes unit obligations discharged on final safe-point tree and historical recertified unit trees', async () => {
+    const stateDir = await makeTempDir('unit-obligation-closure');
+    const historicalTreeOid = '1'.repeat(40);
+    const recertifiedTreeOid = '2'.repeat(40);
+    const finalTreeOid = '3'.repeat(40);
+
+    const historicalCert: UnitCertificate = {
+      unitId: 'core',
+      generation: 0,
+      planHash: 'c'.repeat(64),
+      treeOid: historicalTreeOid,
+      commitOid: 'a'.repeat(40),
+      unitVersion: 1,
+      dependencyVersions: {},
+      evidenceClass: 'unit-tests-only',
+      prerequisiteContracts: {},
+      checks: [],
+      certifiedAt: '2026-12-14T10:00:00.000Z',
+      status: 'provisional',
+    };
+    const recertifiedCert: UnitCertificate = {
+      ...historicalCert,
+      treeOid: recertifiedTreeOid,
+      commitOid: 'b'.repeat(40),
+      unitVersion: 2,
+      certifiedAt: '2026-12-14T10:05:00.000Z',
+      status: 'certified',
+    };
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      ledger.initRun({
+        runId: 'run-closure-1',
+        planHash: 'c'.repeat(64),
+        activeCommit: 'f'.repeat(40),
+        status: 'completed',
+        generation: 0,
+      });
+      ledger.upsertUnit(0, {
+        unitId: 'core',
+        targetPath: 'crates/core',
+        status: 'certified',
+        unitVersion: 2,
+        cert: recertifiedCert,
+      });
+      ledger.recordSafePoint(0, {
+        name: 'cut-1',
+        generation: 0,
+        kind: 'cut',
+        commitOid: 'a'.repeat(40),
+        treeOid: historicalTreeOid,
+        unitCerts: [historicalCert],
+        createdAt: '2026-12-14T10:01:00.000Z',
+      });
+      ledger.recordSafePoint(0, {
+        name: 'final',
+        generation: 0,
+        kind: 'stage',
+        commitOid: 'f'.repeat(40),
+        treeOid: finalTreeOid,
+        unitCerts: [recertifiedCert],
+        createdAt: '2026-12-14T10:10:00.000Z',
+      });
+      ledger.upsertObligation(0, {
+        id: 'ob-source-hist',
+        kind: 'source-file',
+        unitId: 'core',
+        subject: 'src/core.cpp',
+        status: 'discharged',
+        evidence: 'recertified after historical safe point',
+        evidenceTreeOid: historicalTreeOid,
+      });
+      ledger.upsertObligation(0, {
+        id: 'ob-audit-debt',
+        kind: 'audit-debt',
+        unitId: 'core',
+        subject: 'core semantic debt',
+        status: 'discharged',
+        evidence: 'discharged during Stage 5 on final tree',
+        evidenceTreeOid: finalTreeOid,
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const insp = await loadEntityInspection(stateDir, 'unit', 'core');
+    expect(insp.summary?.['openObligations']).toBe(0);
+    expect(insp.summary?.['mismatchedObligations']).toBe(0);
+    expect(insp.summary?.['obligationClosed']).toBe(true);
   });
 });

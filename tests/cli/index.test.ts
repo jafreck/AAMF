@@ -9,6 +9,7 @@ import {
   createCli,
   formatInspectResult,
   formatPreflightReport,
+  formatRunResult,
   isMainModule,
   parsePort,
   waitForProcessSignal,
@@ -25,7 +26,7 @@ import type {
   RuntimeRunResult,
 } from '../../src/pipeline/index.js';
 import * as visualizer from '../../src/observability/visualizer-server.js';
-import { parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
+import { asRunId, asUnitId, parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
 import type { CostSummary } from '../../src/workspace/index.js';
 
 function makeSpec(): MigrationSpec {
@@ -85,7 +86,7 @@ function makeHarness(overrides: {
     }),
     inspect: vi.fn<CliRuntimeHandle['inspect']>().mockResolvedValue({
       meta: {
-        runId: 'cli-demo-1',
+        runId: asRunId('cli-demo-1'),
         planHash: 'p'.repeat(64),
         activeCommit: 'e'.repeat(40),
         status: 'completed',
@@ -250,6 +251,30 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(h.stdoutLines.join('\n')).toContain('Tasks integrated: 2');
     expect(h.stdoutLines.join('\n')).toContain('Assurance level: built-and-audited');
     expect(h.exitCodes).toEqual([]);
+
+    // Partial --until stopped result formats as stopped (never completed) and exits 0
+    const stoppedHarness = makeHarness({
+      runtime: {
+        run: vi.fn(async (): Promise<RuntimeRunResult> => ({
+          runId: 'demo-stopped',
+          generation: 1,
+          status: 'stopped',
+          stoppedAt: 'verified',
+          stopReason: 'Stopped cleanly at --until verified',
+        })),
+      },
+    });
+    await stoppedHarness.cli.parseAsync(
+      ['run', '-c', 'migration.config.json', '--until', 'verified'],
+      { from: 'user' },
+    );
+    const stoppedOutput = stoppedHarness.stdoutLines.join('\n');
+    expect(stoppedOutput).toContain('Migration run demo-stopped stopped at --until verified (generation 1).');
+    expect(stoppedOutput).not.toContain('completed');
+    expect(stoppedHarness.exitCodes).toEqual([]);
+    expect(formatRunResult({ runId: 'demo-2', generation: 0, status: 'stopped' })).toContain(
+      'Migration run demo-2 stopped (generation 0).',
+    );
 
     // Dry-run failing preflight exits 1
     const dryFail = makeHarness({
@@ -501,7 +526,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     const viewFixtures: InspectResultByView = {
       overview: {
         meta: {
-          runId: 'run-1',
+          runId: asRunId('run-1'),
           planHash: 'p'.repeat(64),
           activeCommit: '1'.repeat(40),
           status: 'running',
@@ -535,7 +560,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       ],
       units: [
         {
-          unitId: 'core',
+          unitId: asUnitId('core'),
           generation: 0,
           packageName: 'core',
           targetPath: 'crates/core',

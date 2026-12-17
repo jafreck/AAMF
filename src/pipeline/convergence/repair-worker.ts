@@ -9,22 +9,12 @@ import { formatFullStage4Diagnostics } from '../../verification/workspace/diagno
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatFindingHistorySection, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext } from './repair-planning.js';
 import { snapshotRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
+import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
 
 export interface RepairWorkerInput extends RemediationContext {
   readonly batch: RemediationBatch;
   readonly deferOracleToWaveEnd: boolean;
   readonly verifyTreeInLease: (lease: WorktreeLease, treeOid: string, changedManifestPaths: readonly string[], pkgId: string, suffix: string) => Promise<CandidateVerificationResult>;
-}
-
-export function repairCandidatePolicy(input: RemediationContext, pendingCount: number): { parallel: boolean; concurrency: number; oracle: boolean } {
-  const policy = input.policy ?? {
-    parallelism: input.stage === 4 ? input.ctx.spec.verification.stage4ParallelWidth : input.ctx.spec.agents.concurrency,
-    verification: input.stage === 4 ? 'deterministic' : 'full',
-    oracle: input.stage === 4 ? 'none' : 'wave-end',
-  };
-  const concurrency = Math.min(input.ctx.spec.agents.concurrency, policy.parallelism, pendingCount);
-  const parallel = !input.forceSerial && concurrency >= 2;
-  return { parallel, concurrency, oracle: policy.verification === 'full' && (policy.oracle === 'per-candidate' || (policy.oracle === 'wave-end' && !parallel)) };
 }
 
 export type WorkPackageWorkerOutcome =
@@ -391,9 +381,11 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
         }
 
         if (lease.cacheDir && ctx.languagePack.cacheSeed) {
-          await ctx.worktreePool
-            .promoteSeed(lease.cacheDir, cacheKey, ctx.languagePack.cacheSeed)
-            .catch(() => undefined);
+          await bestEffortCleanup(
+            `promote Stage ${stage} worker cache seed`,
+            () => ctx.worktreePool.promoteSeed(lease.cacheDir!, cacheKey, ctx.languagePack.cacheSeed!),
+            ctx.logger,
+          );
         }
 
         return {
@@ -409,7 +401,11 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
         };
       } finally {
         await lease.release();
-        await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+        await bestEffortObservability(
+          `Stage ${stage} worker progress snapshot`,
+          () => ctx.progress.writeSnapshot(ctx.stateDir),
+          ctx.logger,
+        );
       }
     },
   );

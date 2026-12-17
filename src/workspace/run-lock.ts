@@ -16,12 +16,35 @@ import { link, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/p
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { z } from 'zod';
 import type { Logger } from '../logging/logger.js';
+import { bestEffortCleanup } from '../util/error-policy.js';
 import { ensureDir } from '../util/fs.js';
 
 const CORRUPT_LOCK_GRACE_MS = 50;
 const MAX_ACQUIRE_ATTEMPTS = 3;
 const execFileAsync = promisify(execFile);
+
+const PartialRunLockMetadataSchema = z.object({
+  version: z.literal(1).optional(),
+  projectName: z.string().optional(),
+  runId: z.string().optional(),
+  pid: z.number().int().optional(),
+  hostname: z.string().optional(),
+  acquiredAt: z.string().optional(),
+  targetPath: z.string().optional(),
+}).passthrough();
+
+function parseRunLockMetadata(raw: string): Partial<RunLockMetadata> | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const checked = PartialRunLockMetadataSchema.safeParse(parsed);
+  return checked.success ? checked.data : undefined;
+}
 
 export interface RunLockMetadata {
   readonly version: 1;
@@ -115,18 +138,11 @@ export async function inspectRunLock(
     return { state: 'corrupt' };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
+  const metadata = parseRunLockMetadata(raw);
+  if (!metadata) {
     return { state: 'corrupt' };
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { state: 'corrupt' };
-  }
-
-  const metadata = parsed as Partial<RunLockMetadata>;
   const localHost = options.hostname ?? hostname();
   const checkPid = options.isPidAlive ?? isPidAlive;
   return isActiveRunLockMetadata(metadata, localHost, checkPid)
@@ -283,7 +299,7 @@ export class RunLock {
       }
       throw new Error(`Failed to acquire run lock at ${this.lockPath}`);
     } finally {
-      await unlink(tmpPath).catch(() => undefined);
+      await bestEffortCleanup(`unlink temp lock file ${tmpPath}`, () => unlink(tmpPath), this.logger);
     }
   }
 
@@ -357,15 +373,11 @@ export class RunLock {
       return { kind: 'corrupt', raw: '', mtimeMs, dev, ino };
     }
 
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { kind: 'valid', metadata: parsed as Partial<RunLockMetadata>, dev, ino };
-      }
-      return { kind: 'corrupt', raw, mtimeMs, dev, ino };
-    } catch {
-      return { kind: 'corrupt', raw, mtimeMs, dev, ino };
+    const metadata = parseRunLockMetadata(raw);
+    if (metadata) {
+      return { kind: 'valid', metadata, dev, ino };
     }
+    return { kind: 'corrupt', raw, mtimeMs, dev, ino };
   }
 
   private async readLockFile(): Promise<Partial<RunLockMetadata> | undefined> {
@@ -375,12 +387,7 @@ export class RunLock {
 
   private readLockFileSync(): Partial<RunLockMetadata> | undefined {
     try {
-      const raw = readFileSync(this.lockPath, 'utf-8');
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Partial<RunLockMetadata>;
-      }
-      return undefined;
+      return parseRunLockMetadata(readFileSync(this.lockPath, 'utf-8'));
     } catch {
       return undefined;
     }
@@ -430,7 +437,11 @@ export class RunLockSet {
     try {
       await targetLock.acquire();
     } catch (err) {
-      await stateLock.release().catch(() => undefined);
+      await bestEffortCleanup(
+        `release state lock after target lock failure`,
+        () => stateLock.release(),
+        options.logger,
+      );
       throw err;
     }
     return new RunLockSet(stateLock, targetLock, canonicalTargetPath);

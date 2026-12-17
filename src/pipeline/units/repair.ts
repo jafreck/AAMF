@@ -1,4 +1,9 @@
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type {
+  UnitEditFinalizeContext,
+  UnitRepairContext,
+  UnitResolverLaunchContext,
+} from '../runtime/capabilities.js';
 import { stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { AssembledPrompt } from '../../agents/index.js';
@@ -7,12 +12,13 @@ import { buildDiagnosticPack, formatDiagnosticExcerpt, recordGateResultsToLedger
 import { verificationService } from '../../verification/workspace/gates.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
+import { requireWorkspaceRestore } from '../../util/error-policy.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
-import { isPathInsidePrefix } from '../../workspace/paths.js';
+import { isPathInsidePrefix, overlayScopedDelta } from '../../workspace/paths.js';
 
 export async function finalizeScopedUnitEdit(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: UnitEditFinalizeContext;
   readonly unit: CompilationUnitSpec;
   readonly worktreePath: string;
   readonly baseTreeOid: string;
@@ -45,12 +51,6 @@ export async function finalizeScopedUnitEdit(input: {
   return { treeOid, diffs, ...(violation ? { violation } : {}) };
 }
 
-export function isPreservablePartialResolver(
-  result: { readonly ok: boolean; readonly errorKind?: string; readonly output?: unknown },
-): boolean {
-  return !result.ok && result.errorKind === 'semantic' && result.output !== undefined;
-}
-
 export function validateUnitScopedDiffs(
   unit: CompilationUnitSpec,
   diffs: readonly { readonly path: string; readonly oldMode: string; readonly newMode: string }[],
@@ -78,7 +78,7 @@ export function validateUnitScopedDiffs(
 }
 
 export async function launchUnitResolver(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: UnitResolverLaunchContext;
   readonly unitId: string;
   readonly generation: number;
   readonly prompt: AssembledPrompt;
@@ -133,7 +133,7 @@ export async function launchUnitResolver(input: {
  * temp-wiring leakage), and fails closed by restoring `pureTreeOid` on error.
  */
 export async function runBoundedUnitResolver(input: {
-  readonly ctx: PipelineContext;
+  readonly ctx: UnitRepairContext;
   readonly unit: CompilationUnitSpec;
   readonly label: string;
   readonly gatePrefix: string;
@@ -184,15 +184,25 @@ export async function runBoundedUnitResolver(input: {
     });
     const disposition = getMigrationPolicy(ctx).repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
     if (disposition === 'cancelled') {
-      await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
-      throw new Error(`${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
+      const cancelError = new Error(
+        `${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`,
+      );
+      await requireWorkspaceRestore(
+        `${label} pure-tree restore on cancellation for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
+        { worktreePath, originalError: cancelError, logger: ctx.logger },
+      );
+      throw cancelError;
     }
-    const canPreservePartial = isPreservablePartialResolver(resolved);
     if (disposition === 'skip') {
       lastError = resolved.ok ? 'Resolver skipped' : resolved.error;
       lastCommandOutput = undefined;
       lastFindings = undefined;
-      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} wired-tree restore after skipped round for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       continue;
     }
     if (disposition === 'reject-api') {
@@ -200,7 +210,11 @@ export async function runBoundedUnitResolver(input: {
       lastCommandOutput = undefined;
       lastFindings = undefined;
       ctx.logger.warn(lastError);
-      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} wired-tree restore after rejected apiChangeRequest for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       continue;
     }
 
@@ -216,18 +230,22 @@ export async function runBoundedUnitResolver(input: {
       ?? (temporaryEdits.length > 0
         ? `Resolver edited temporary verification wiring in unit "${unit.id}": ${temporaryEdits.join(', ')}`
         : undefined);
-    if (violation || (input.requireDiff && diffs.length === 0) || (canPreservePartial && roundDiffs.length === 0)) {
+    if (violation || (input.requireDiff && diffs.length === 0) || (!resolved.ok && roundDiffs.length === 0)) {
       lastError =
         violation
         ?? (!resolved.ok ? resolved.error : `Resolver produced no edits inside "${unit.targetPath}"`);
       lastCommandOutput = undefined;
       lastFindings = undefined;
       ctx.logger.warn(`${label} round ${round}/${maxRounds} for unit "${unit.id}": ${lastError}`);
-      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} wired-tree restore after invalid edit for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       continue;
     }
 
-    const evolvedPureTreeOid = await candidate.overlayOnto(wiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
+    const evolvedPureTreeOid = await overlayScopedDelta(ctx.gitRepo, wiredTreeOid, candidateWiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
     const gates = await verificationService(ctx).unit({
       ctx,
       unit,
@@ -245,7 +263,11 @@ export async function runBoundedUnitResolver(input: {
       recordGateResultsToLedger(ctx, generation, 'unit', unit.id, results);
     }
     if (gates.passed) {
-      await ctx.gitRepo.materializeTreeToDir(evolvedPureTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} pure-tree restore after passing repair for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(evolvedPureTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       return evolvedPureTreeOid;
     }
 
@@ -260,13 +282,20 @@ export async function runBoundedUnitResolver(input: {
     lastFindings = pack.findings;
   }
 
-  await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
-  throw new Error(`${label} failed for unit "${unit.id}" after ${maxRounds} round(s): ${lastError}`);
+  const exhaustError = new Error(
+    `${label} failed for unit "${unit.id}" after ${maxRounds} round(s): ${lastError}`,
+  );
+  await requireWorkspaceRestore(
+    `${label} pure-tree restore after exhausting rounds for unit "${unit.id}"`,
+    () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
+    { worktreePath, originalError: exhaustError, logger: ctx.logger },
+  );
+  throw exhaustError;
 }
 
 /** Unit repair policy: bounded resolver, strict ownership, pure-tree overlay, and fail-closed restoration. */
 export class UnitRepairEngine {
-  constructor(private readonly ctx: PipelineContext) {}
+  constructor(private readonly ctx: UnitRepairContext) {}
 
   launch(input: Omit<Parameters<typeof launchUnitResolver>[0], 'ctx'>) {
     return launchUnitResolver({ ...input, ctx: this.ctx });
@@ -284,7 +313,4 @@ export class UnitRepairEngine {
     return validateUnitScopedDiffs(unit, diffs, allowedPaths);
   }
 
-  preservable(result: Parameters<typeof isPreservablePartialResolver>[0]) {
-    return isPreservablePartialResolver(result);
-  }
 }

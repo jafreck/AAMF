@@ -10,6 +10,7 @@ export * from './risk-gate.js';
 export * from './gate-runner.js';
 export * from './obligation-ledger.js';
 export * from './oracle.js';
+export * from './assurance.js';
 export * from './diagnostic-pack.js';
 export * from './finding-index.js';
 export * from './unit-audit.js';

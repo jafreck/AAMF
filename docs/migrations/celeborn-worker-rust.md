@@ -84,7 +84,11 @@ Add Stage 3 slices using the frozen unit IDs and operator fixtures; partial slic
 
 ### AAMF configuration
 
-[`celeborn-worker-rust.migration.config.json`](celeborn-worker-rust.migration.config.json) is the starting `MigrationSpec`. Copy it next to a checkout of the pinned Celeborn tag (`../celeborn`). Then provide the operator harness under `../celeborn-oracle/` (outside every agent-writable root) and replace the slice unit IDs with the ones frozen at Stage 2. It indexes the Worker together with `common`, `service`, `spi` and `multipart-uploader` sources. The proto, REST schema, configuration reference and dashboards are read-only schema/reference assets, and the JVM test suites are references. Its `policyCommand` must enforce what AAMF's direct-manifest dependency gate cannot: a transitive `unsafe`/native-link inventory against the operator allowlist, and `forbid(unsafe_code)` in every first-party crate root. Run `npx aamf preflight -c <config>` with `scip-java` installed before Stage 0.
+[`celeborn-worker-rust.migration.config.json`](celeborn-worker-rust.migration.config.json) is the starting `MigrationSpec`. Put it in an operator directory whose sibling `celeborn/` is the pinned checkout. Place `celeborn-oracle/oracle.mjs` alongside the checkout, outside every agent-writable root. The oracle commands resolve the harness from `$AAMF_SOURCE_PATH`, so they work from both the source checkout and temporary target worktrees. Replace the slice unit IDs with the ones frozen at Stage 2.
+
+The config indexes the Worker together with `common`, `service`, `spi` and `multipart-uploader` sources. The proto, REST schema, configuration reference and dashboards are read-only schema/reference assets, and the JVM test suites are references. Its `policyCommand` must enforce what AAMF's direct-manifest dependency gate cannot: a transitive `unsafe`/native-link inventory against the operator allowlist, and `forbid(unsafe_code)` in every first-party crate root. Run `npx aamf preflight -c <config>` with `scip-java` installed before Stage 0.
+
+The starter Cargo commands permit lockfile creation because a fresh Stage 2 scaffold has no `Cargo.lock`. For release qualification, commit the target lockfile, provision the offline cache, and use `--locked` in the operator harness.
 
 ## 5. Oracle and decision gates
 

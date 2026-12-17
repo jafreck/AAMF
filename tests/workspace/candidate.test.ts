@@ -1,8 +1,28 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CandidateWorkspace, GitWorkspaceRepo, isEditableManifestPath, snapshotWithManifestAwareLockfiles } from '../../src/workspace/index.js';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import {
+  CandidateWorkspace,
+  GitWorkspaceRepo,
+  MergeQueue,
+  RunLedger,
+  WorktreePool,
+  assertVerifiedCandidate,
+  certifyCandidate,
+  isEditableManifestPath,
+  isVerifiedCandidate,
+  publishCandidate,
+  snapshotWithManifestAwareLockfiles,
+  type AuthoredCandidate,
+  type PublishedCandidate,
+  type UnitBranchMergeCandidate,
+  type VerifiedCandidate,
+  type VerifiedUnitBranchMergeCandidate,
+  type WiredCandidate,
+} from '../../src/workspace/index.js';
+import { asCommitOid, asTreeOid, type GateResult } from '../../src/spec/index.js';
+import { overlayScopedDelta } from '../../src/workspace/paths.js';
 import { GateRunner, withVerificationTree } from '../../src/verification/gate-runner.js';
 
 const dirs: string[] = [];
@@ -94,7 +114,7 @@ describe('CandidateWorkspace', () => {
     await set('other.rs', 'new upstream');
     await set('upstream.rs', 'fresh');
     const onto = await git.writeTreeFromDir(candidate.worktreePath);
-    const overlaid = await candidate.overlayOnto(base, onto, ['src']);
+    const overlaid = await overlayScopedDelta(git, base, candidate.pureTreeOid, onto, ['src']);
     const entries = await git.readTreeEntries(overlaid);
     expect(entries.has('src/old.rs')).toBe(false);
     expect(entries.has('src/temporary.rs')).toBe(false);
@@ -215,7 +235,7 @@ describe('CandidateWorkspace', () => {
     await set('unit/source.rs ', 'different file');
     await candidate.snapshot();
     expect(await candidate.read('unit/source.rs ')).toBe('different file');
-    const overlay = await candidate.overlayOnto(base, base, ['unit/source.rs']);
+    const overlay = await overlayScopedDelta(git, base, candidate.pureTreeOid, base, ['unit/source.rs']);
     expect(await git.diffTrees(base, overlay)).toEqual([]);
   });
 
@@ -304,5 +324,201 @@ describe('CandidateWorkspace', () => {
     expect(withVerificationTree(base, pure)).toBe(base);
     const mismatch = await runner.runAll(pure, [{ name: 'build', tier: 1, gateKind: 'build', run: async () => ({ ...base, treeOid: wired.treeOid }) }]);
     expect(mismatch.failedResults[0]?.findings[0]?.category).toBe('tree-oid-mismatch');
+  });
+
+  it('enforces Authored -> Wired -> Verified -> Published candidate typestate transitions and rejects invalid promotions', async () => {
+    const { candidate, set } = await setup();
+    await set('src/lib.rs', 'base');
+    const baseTree = await candidate.snapshot();
+    await set('src/lib.rs', 'authored');
+    const pureTree = await candidate.snapshot({ baseTreeOid: baseTree });
+
+    const authored = candidate.authoredCandidate();
+    expect(authored).toEqual({ kind: 'authored', pureTreeOid: pureTree, baseTreeOid: baseTree });
+
+    const view = await candidate.snapshotVerificationView(async () => {
+      await set('src/lib.rs', 'wired');
+      await set('src/temp.rs', 'temporary');
+    });
+    expect(view.wired).toEqual({ kind: 'wired', pureTreeOid: pureTree, wiredTreeOid: view.treeOid });
+
+    // Compile-time guarantees: WiredCandidate is never assignable to AuthoredCandidate or VerifiedCandidate,
+    // and publication boundaries reject WiredCandidate at compile time.
+    expectTypeOf<WiredCandidate>().not.toExtend<AuthoredCandidate>();
+    expectTypeOf<WiredCandidate>().not.toExtend<VerifiedCandidate>();
+    expectTypeOf<WiredCandidate>().not.toExtend<Parameters<typeof publishCandidate>[0]>();
+    expectTypeOf<WiredCandidate>().not.toExtend<VerifiedUnitBranchMergeCandidate['candidate']>();
+    expectTypeOf<WiredCandidate>().not.toExtend<Extract<UnitBranchMergeCandidate, { candidate: VerifiedCandidate }>['candidate']>();
+
+    const passingGate: GateResult = withVerificationTree(
+      { gateName: 'unit-build', tier: 1, passed: true, treeOid: pureTree, durationMs: 10, findings: [], evidence: { gateKind: 'build', exitCode: 0 } },
+      view.treeOid,
+    );
+    const failingGate: GateResult = {
+      gateName: 'unit-test', tier: 1, passed: false, treeOid: pureTree, durationMs: 10,
+      findings: [{ id: 'f1', severity: 'critical', category: 'test', message: 'assertion failed' }],
+    };
+
+    // Failing or empty gates cannot construct a VerifiedCandidate.
+    expect(() => candidate.certify([])).toThrow('at least one passing gate is required');
+    expect(() => candidate.certify([passingGate, failingGate])).toThrow('failing gate(s): unit-test');
+
+    // A WiredCandidate or wired tree cannot be certified as promotable pureTreeOid.
+    expect(() => certifyCandidate(view.wired as unknown as AuthoredCandidate, [passingGate])).toThrow('WiredCandidate cannot be certified');
+    expect(() => certifyCandidate({ kind: 'authored', pureTreeOid: view.treeOid }, [passingGate])).toThrow('Cannot certify wired tree');
+    const otherTreeGate: GateResult = { ...passingGate, treeOid: baseTree, evidence: { gateKind: 'build' } };
+    expect(() => certifyCandidate(authored, [otherTreeGate])).toThrow(`attested tree ${baseTree}`);
+
+    // Unsealed / forged VerifiedCandidate objects are rejected at runtime.
+    const forged = {
+      kind: 'verified' as const,
+      pureTreeOid: pureTree,
+      verificationTreeOid: view.treeOid,
+      gates: [passingGate],
+      verifiedAt: '2026-12-17T00:00:00.000Z',
+    };
+    expect(isVerifiedCandidate(forged)).toBe(false);
+    expect(isVerifiedCandidate(view.wired)).toBe(false);
+    expect(isVerifiedCandidate(null)).toBe(false);
+    expect(() => assertVerifiedCandidate(view.wired)).toThrow('kind: wired');
+    expect(() => assertVerifiedCandidate('not-an-object')).toThrow('kind: string');
+    expect(() => publishCandidate(view.wired as unknown as VerifiedCandidate, asCommitOid('commit-1'))).toThrow('non-verified candidate');
+
+    // Valid certification and publication succeed cleanly.
+    const verified = candidate.certify([passingGate], { verifiedAt: '2026-12-17T00:00:00.000Z' });
+    expect(isVerifiedCandidate(verified)).toBe(true);
+    expect(verified).toEqual({
+      kind: 'verified',
+      pureTreeOid: pureTree,
+      verificationTreeOid: view.treeOid,
+      gates: [passingGate],
+      verifiedAt: '2026-12-17T00:00:00.000Z',
+    });
+
+    const published = publishCandidate(verified, asCommitOid('commit-abc'));
+    expectTypeOf(published).toEqualTypeOf<PublishedCandidate>();
+    expect(published).toEqual({ kind: 'published', pureTreeOid: pureTree, commitOid: asCommitOid('commit-abc') });
+
+    // Provisional mode allows failed semantic-audit gates while still rejecting
+    // failed deterministic gates or audit-only gate sets.
+    const failedAuditGate: GateResult = {
+      gateName: 'unit-audit:core',
+      tier: 2,
+      passed: false,
+      treeOid: pureTree,
+      durationMs: 12,
+      findings: [{ id: 'debt-1', severity: 'major', category: 'parity', message: 'open semantic debt' }],
+      evidence: { gateKind: 'semantic-audit', status: 'failed' },
+    };
+    expect(() => candidate.certify([passingGate, failedAuditGate])).toThrow('failing gate(s): unit-audit:core');
+    expect(() => candidate.certify([failedAuditGate], { allowProvisionalAuditDebt: true })).toThrow(
+      'at least one passing deterministic gate is required',
+    );
+    expect(() => candidate.certify([passingGate, failingGate, failedAuditGate], { allowProvisionalAuditDebt: true })).toThrow(
+      'failing deterministic gate(s): unit-test',
+    );
+    const provisional = candidate.certify([passingGate, failedAuditGate], {
+      allowProvisionalAuditDebt: true,
+      verifiedAt: '2026-12-17T00:00:00.000Z',
+    });
+    expect(isVerifiedCandidate(provisional)).toBe(true);
+    expect(provisional.gates).toEqual([passingGate, failedAuditGate]);
+  });
+
+  it('publishes VerifiedCandidate through MergeQueue and blocks WiredCandidate / wired trees at runtime', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-candidate-mq-'));
+    dirs.push(root);
+    const targetRoot = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await mkdir(targetRoot, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(join(targetRoot, 'crates', 'core'), { recursive: true });
+    await writeFile(join(targetRoot, 'crates', 'core', 'lib.rs'), 'pub fn init() {}\n');
+
+    const git = new GitWorkspaceRepo({ targetRoot, stateDir, runId: 'run-cand-mq' });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      const init = await git.initIntegration({ planHash: 'plan-1' });
+      const gitDir = await git.getGitDir();
+      const worktreePool = new WorktreePool({ gitDir, stateDir, runId: 'run-cand-mq' });
+      ledger.initRun({ runId: 'run-cand-mq', planHash: 'plan-1', activeCommit: init.commitOid });
+      const queue = new MergeQueue({ gitRepo: git, ledger, worktreePool });
+
+      const lease = await worktreePool.acquire(init.commitOid);
+      let pureTree: ReturnType<typeof asTreeOid>;
+      let wiredView: Awaited<ReturnType<CandidateWorkspace['snapshotVerificationView']>>;
+      let passingGate: GateResult;
+      let verified: VerifiedCandidate;
+      try {
+        const cw = new CandidateWorkspace(git, lease.path);
+        await mkdir(join(lease.path, 'crates', 'core'), { recursive: true });
+        await writeFile(join(lease.path, 'crates', 'core', 'lib.rs'), 'pub fn pure_fn() {}\n');
+        pureTree = await cw.snapshot({ baseTreeOid: init.treeOid });
+        wiredView = await cw.snapshotVerificationView(async () => {
+          await writeFile(join(lease.path, 'crates', 'core', 'temp_wire.rs'), '// temp\n');
+        });
+        passingGate = withVerificationTree(
+          { gateName: 'unit-build', tier: 1, passed: true, treeOid: pureTree, durationMs: 5, findings: [], evidence: { gateKind: 'build' } },
+          wiredView.treeOid,
+        );
+        verified = cw.certify([passingGate]);
+      } finally {
+        await lease.release();
+      }
+
+      const common = {
+        generation: 0,
+        planHash: 'plan-1',
+        unitId: 'core',
+        unitVersion: 1,
+        baseCommit: init.commitOid,
+        ownedUnitPaths: ['crates/core'],
+        pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+      };
+
+      // Runtime guards reject WiredCandidate, wired treeOid, and missing treeOid.
+      await expect(
+        queue.submitVerifiedCandidate({
+          ...common,
+          candidate: wiredView.wired as unknown as VerifiedCandidate,
+        }),
+      ).rejects.toThrow('non-verified candidate');
+
+      await expect(
+        queue.submitUnitBranch({
+          ...common,
+          ...wiredView.wired,
+        } as unknown as UnitBranchMergeCandidate),
+      ).rejects.toThrow('Cannot publish a WiredCandidate');
+
+      await expect(
+        queue.submitUnitBranch({
+          ...common,
+          pureTreeOid: wiredView.treeOid,
+          initialGateResults: [passingGate],
+        }),
+      ).rejects.toThrow('Cannot publish temporary wired tree');
+
+      await expect(
+        queue.submitUnitBranch(common as unknown as UnitBranchMergeCandidate),
+      ).rejects.toThrow('missing pureTreeOid / verified candidate');
+
+      // Submitting the VerifiedCandidate promotes the pure tree (never the wired tree).
+      const merged = await queue.submitVerifiedCandidate({ ...common, candidate: verified });
+      expect(merged.status).toBe('merged');
+      if (merged.status === 'merged') {
+        expect(merged.published).toEqual({
+          kind: 'published',
+          pureTreeOid: merged.treeOid,
+          commitOid: merged.commitOid,
+        });
+        const entries = await git.readTreeEntries(merged.treeOid);
+        expect(entries.has('crates/core/temp_wire.rs')).toBe(false);
+        expect(await git.readBlob(entries.get('crates/core/lib.rs')!.oid)).toBe('pub fn pure_fn() {}\n');
+      }
+    } finally {
+      ledger.close();
+    }
   });
 });

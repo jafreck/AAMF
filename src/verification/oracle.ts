@@ -422,10 +422,27 @@ export function isPassingBehavioralOracle(
     && (commands.includes('verify') || commands.includes('differential'));
 }
 
+export function formatObligationClosureReason(closure: ClosureReport): string {
+  const parts: string[] = [];
+  if (closure.openIds.length > 0) {
+    const preview = closure.openIds.slice(0, 5).join(', ');
+    parts.push(`${closure.open} open: ${preview}${closure.openIds.length > 5 ? `, +${closure.openIds.length - 5} more` : ''}`);
+  } else {
+    parts.push(`${closure.open} open`);
+  }
+  if (closure.mismatchedTreeIds.length > 0) {
+    const preview = closure.mismatchedTreeIds.slice(0, 5).join(', ');
+    parts.push(
+      `${closure.mismatchedTreeIds.length} stale/mismatched tree evidence: ${preview}${closure.mismatchedTreeIds.length > 5 ? `, +${closure.mismatchedTreeIds.length - 5} more` : ''}`,
+    );
+  }
+  return `obligation ledger is not closed (${parts.join('; ')})`;
+}
+
 export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLevelExplanation {
   const reasons: string[] = [];
   if (!input.finalTreeOid.trim()) return { level: 'unverified', reasons: ['missing finalTreeOid'] };
-  if (!input.obligationClosure.closed) reasons.push(`obligation ledger is not closed (${input.obligationClosure.open} open)`);
+  if (!input.obligationClosure.closed) reasons.push(formatObligationClosureReason(input.obligationClosure));
   if (input.obligationClosure.unverified > 0) reasons.push(`${input.obligationClosure.unverified} obligation(s) remain explicitly unverified`);
 
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);

@@ -300,6 +300,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       const uninitialized = await sse.waitForSnapshot((s) => s.ledgerDegradation?.state === 'uninitialized');
       expect(uninitialized.runId).toBe('waiting');
       expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+      expect((await httpRequestText(`${addr.url}/api/node/tasks/t1`)).status).toBe(200);
 
       await rm(dbPath);
       const recovered = new RunLedger(dbPath);
@@ -367,8 +368,35 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
       await rm(dbPath);
       await sse.waitForSnapshot((s) => s.runId === 'waiting' && s.ledgerDegradation === undefined);
       expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+      expect((await httpRequestText(`${addr.url}/api/inspect/stage/3`)).status).toBe(200);
     } finally {
       sse.close();
+    }
+  });
+
+  it('serves narrow inspection without reading the full ledger dataset', async () => {
+    const dir = await makeTempDir('visualizer-narrow-inspection');
+    const planPath = join(dir, 'frozen-plan.json');
+    await writeJson(planPath, makePlan());
+    const ledger = new RunLedger(join(dir, 'run.db'));
+    ledger.initRun({ runId: 'narrow', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40) });
+    ledger.close();
+    const server = new MigrationVisualizerServer({ stateDir: dir, planPath, port: 0 });
+    activeServers.push(server);
+    const addr = await server.start();
+    const broadRead = vi.spyOn(RunLedger.prototype, 'getCumulativeMergeMetrics');
+    try {
+      for (const [path, expected] of [
+        ['/api/node/tasks/t1', { mode: 'tasks', nodeId: 't1' }],
+        ['/api/inspect/task/t1', { kind: 'task', id: 't1' }],
+      ] as const) {
+        const response = await httpRequestText(`${addr.url}${path}`);
+        expect(response.status).toBe(200);
+        expect(JSON.parse(response.body)).toMatchObject(expected);
+      }
+      expect(broadRead).not.toHaveBeenCalled();
+    } finally {
+      broadRead.mockRestore();
     }
   });
 

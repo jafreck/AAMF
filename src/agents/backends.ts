@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { z } from 'zod';
 import {
   classifyTransientFailure as frameworkClassifyTransientFailure,
   isCopilotCliInvocationError,
@@ -23,7 +24,7 @@ import {
   reconcileTokenUsage,
   type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
-import type { AgentCapability, AgentRole } from '../spec/contracts.js';
+import { InvocationUsageStatusSchema, type AgentCapability, type AgentRole } from '../spec/contracts.js';
 import type { AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
@@ -567,6 +568,32 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
 
 // ─── Deterministic Replay Adapter ────────────────────────────────────────────
 
+const ReplayFixtureUsageSchema = z.object({
+  inputTokens: z.number(),
+  cachedTokens: z.number().optional(),
+  cacheWriteTokens: z.number().optional(),
+  outputTokens: z.number(),
+});
+
+const ReplayUsageByModelEntrySchema = z.object({
+  input: z.number(),
+  output: z.number(),
+  cachedInput: z.number().optional(),
+  cacheWriteInput: z.number().optional(),
+});
+
+const ReplayFixtureSchema = z.object({
+  textContent: z.string().optional(),
+  usage: ReplayFixtureUsageSchema.optional(),
+  usageStatus: InvocationUsageStatusSchema.optional(),
+  usageByModel: z.record(z.string(), ReplayUsageByModelEntrySchema).optional(),
+  exitCode: z.number().int().optional(),
+  error: z.string().optional(),
+  failureKind: z.enum(['rate-limit', 'transport', 'safety-refusal', 'malformed-request']).optional(),
+  retryAfterMs: z.number().nonnegative().optional(),
+  model: z.string().optional(),
+});
+
 export interface ReplayFixture {
   readonly textContent: string;
   readonly usage?: {
@@ -684,35 +711,38 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
 
     const trimmed = stdout.trim();
     if (trimmed.startsWith('{')) {
+      let rawParsed: unknown;
       try {
-        const parsed = JSON.parse(trimmed) as Partial<ReplayFixture>;
-        if (typeof parsed.textContent === 'string' || parsed.error !== undefined) {
-          const usage = parsed.usage
-            ? {
-                inputTokens: parsed.usage.inputTokens,
-                cachedTokens: parsed.usage.cachedTokens ?? 0,
-                ...(parsed.usage.cacheWriteTokens !== undefined
-                  ? { cacheWriteTokens: parsed.usage.cacheWriteTokens }
-                  : {}),
-                outputTokens: parsed.usage.outputTokens,
-              }
-            : undefined;
-          const fixtureExit = parsed.exitCode ?? 0;
-          const success = fixtureExit === 0 && !parsed.error && !parsed.failureKind;
-          const counts = accounting(usage, parsed.usageStatus ?? 'complete', parsed.usageByModel);
-          const model = parsed.model ?? declaredModel;
-          return {
-            success,
-            textContent: parsed.textContent ?? '',
-            ...counts,
-            ...(parsed.error !== undefined ? { error: parsed.error } : {}),
-            ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
-            ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
-            ...(model !== undefined ? { model } : {}),
-          };
-        }
+        rawParsed = JSON.parse(trimmed);
       } catch {
-        // Fall through to raw text replay
+        rawParsed = undefined;
+      }
+      const checked = rawParsed !== undefined ? ReplayFixtureSchema.safeParse(rawParsed) : undefined;
+      if (checked?.success && (checked.data.textContent !== undefined || checked.data.error !== undefined)) {
+        const parsed = checked.data;
+        const usage = parsed.usage
+          ? {
+              inputTokens: parsed.usage.inputTokens,
+              cachedTokens: parsed.usage.cachedTokens ?? 0,
+              ...(parsed.usage.cacheWriteTokens !== undefined
+                ? { cacheWriteTokens: parsed.usage.cacheWriteTokens }
+                : {}),
+              outputTokens: parsed.usage.outputTokens,
+            }
+          : undefined;
+        const fixtureExit = parsed.exitCode ?? 0;
+        const success = fixtureExit === 0 && !parsed.error && !parsed.failureKind;
+        const counts = accounting(usage, parsed.usageStatus ?? 'complete', parsed.usageByModel);
+        const model = parsed.model ?? declaredModel;
+        return {
+          success,
+          textContent: parsed.textContent ?? '',
+          ...counts,
+          ...(parsed.error !== undefined ? { error: parsed.error } : {}),
+          ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
+          ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
+          ...(model !== undefined ? { model } : {}),
+        };
       }
     }
 

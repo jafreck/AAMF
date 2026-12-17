@@ -114,4 +114,29 @@ describe('capability import boundaries', () => {
       expect(await read(path)).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['auditorOutputToGateResult']) }));
     }
   });
+
+  it('keeps decoupled pipeline helpers free of full PipelineContext god-object coupling', async () => {
+    const decoupledHelpers = [
+      'pipeline/convergence/helpers.ts',
+      'pipeline/convergence/repair-planning.ts',
+      'pipeline/convergence/repair-merge.ts',
+      'pipeline/convergence/repair-batch.ts',
+      'pipeline/convergence/repair-worker.ts',
+      'pipeline/units/repair.ts',
+      'pipeline/units/api-evolution.ts',
+      'pipeline/stages/stage3/shared.ts',
+      'pipeline/stages/stage3/task-wiring.ts',
+      'pipeline/stages/stage3/certification-audit.ts',
+      'pipeline/stages/stage4/waves.ts',
+      'pipeline/stages/stage5/audit.ts',
+    ];
+    const violations: string[] = [];
+    for (const rel of decoupledHelpers) {
+      const text = await readFile(join(src, rel), 'utf8');
+      if (/\bPipelineContext\b/.test(text)) {
+        violations.push(`${rel}: depends on full PipelineContext`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

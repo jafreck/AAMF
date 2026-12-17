@@ -8,22 +8,24 @@
     "aamf": "./dist/index.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/build-visualizer.mjs",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
+    "benchmark:quality": "vitest run tests/benchmarks/migration-benchmarks.test.ts",
     "typecheck:prod": "tsc --noEmit",
+    "typecheck:visualizer": "tsc -p tsconfig.visualizer.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
-    "typecheck": "npm run typecheck:prod && npm run typecheck:test",
-    "lint:static": "oxlint --type-aware src tests",
+    "typecheck": "npm run typecheck:prod && npm run typecheck:visualizer && npm run typecheck:test",
+    "lint:static": "oxlint --type-aware src visualizer tests",
     "lint": "npm run typecheck && npm run lint:static",
     "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
     "demo:generate": "node scripts/generate-demo.mjs"
   },
   "dependencies": {
     "@cadre-dev/framework": "0.11.0",
-    "@jafreck/lore": "0.8.0",
+    "@jafreck/lore": "0.8.1",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
     "date-fns": "^4.4.0",
@@ -37,7 +39,7 @@
     "memfs": "^4.80.1",
     "oxlint": "^1.96.0",
     "oxlint-tsgolint": "^7.0.2009",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },

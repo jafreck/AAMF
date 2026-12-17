@@ -1,4 +1,4 @@
-import type { CostSummary, UsageCoverage } from '../workspace/run-ledger.js';
+import type { CostSummary, UsageCoverage } from '../workspace/ledger/types.js';
 
 export function formatUsageCoverage(coverage: UsageCoverage): string {
   return `${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.unknown} unknown`;

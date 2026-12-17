@@ -7,6 +7,7 @@ import { RunLedger } from '../../src/workspace/index.js';
 import { ObligationLedger } from '../../src/verification/index.js';
 import { formatInspectCost, ProgressReporter, ReportGenerator } from '../../src/observability/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
+import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'report-v2');
 const createdDirs: string[] = [];
@@ -339,9 +340,9 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       // Failed task attempts in the active generation are included in discardedCandidates
       ledger1.recordAttempt(0, {
         attemptId: 't1:g0:a1',
-        taskId: 't1',
-        baseCommit: treeOid,
-        authoredTree: treeOid,
+        taskId: asTaskId('t1'),
+        baseTreeOid: asTreeOid(treeOid),
+        authoredTree: asTreeOid(treeOid),
         status: 'failed',
         diagnostic: { reason: 'audit failed' },
       });
@@ -535,6 +536,8 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       expect(resWithGit.report.cost.cacheHitRate).toBe(0);
       expect(resWithGit.report.obligations.closure.closed).toBe(false);
       expect(resWithGit.report.obligations.closure.mismatchedTreeIds).toContain('ob-discharged-missing-tree');
+      expect(resWithGit.report.assuranceReasons.some((r) => r.includes('stale/mismatched tree evidence'))).toBe(true);
+      expect(resWithGit.markdown).toContain('Stale/Mismatched Tree Evidence');
       expect(resWithGit.report.obligations.unverifiedOther).toHaveLength(1);
       expect(resWithGit.report.obligations.openObligations).toHaveLength(1);
       expect(resWithGit.markdown).toContain('### Other Unverified Obligations');

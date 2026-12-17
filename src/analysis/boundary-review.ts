@@ -10,6 +10,7 @@
  */
 
 import { extname } from 'node:path';
+import { z } from 'zod';
 import type { SourceGraphSnapshot } from './source-index.js';
 import { normalizeSourcePath } from './source-index.js';
 import type { ArchitectureProposal } from './task-decomposer.js';
@@ -19,6 +20,15 @@ const CONSTANT_KINDS = new Set(['constant', 'const', 'enum', 'enum_member', 'mac
 const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const MACRO_OR_CALLBACK_KINDS = new Set(['macro', 'preprocessor', 'callback', 'function_pointer', 'indirect']);
 
+export const HeaderConstantHubSchema = z.object({
+  filePath: z.string().min(1),
+  unitId: z.string().min(1).optional(),
+  symbolName: z.string(),
+  kind: z.string(),
+  referencedByFiles: z.array(z.string().min(1)),
+  referencedByUnits: z.array(z.string().min(1)).optional(),
+}).strict();
+
 export interface HeaderConstantHub {
   readonly filePath: string;
   readonly unitId?: string;
@@ -27,6 +37,16 @@ export interface HeaderConstantHub {
   readonly referencedByFiles: readonly string[];
   readonly referencedByUnits?: readonly string[];
 }
+
+export const UnresolvedMacroCallbackEdgeSchema = z.object({
+  fromFile: z.string().min(1),
+  toFile: z.string().min(1).optional(),
+  fromUnit: z.string().min(1).optional(),
+  toUnit: z.string().min(1).optional(),
+  symbolName: z.string(),
+  refKind: z.string(),
+  resolutionMethod: z.string(),
+}).strict();
 
 export interface UnresolvedMacroCallbackEdge {
   readonly fromFile: string;
@@ -38,6 +58,15 @@ export interface UnresolvedMacroCallbackEdge {
   readonly resolutionMethod: string;
 }
 
+export const CrossUnitCallEdgeSummarySchema = z.object({
+  fromUnit: z.string().min(1),
+  toUnit: z.string().min(1),
+  fromFile: z.string().min(1),
+  toFile: z.string().min(1),
+  calleeName: z.string(),
+  count: z.number().int().nonnegative(),
+}).strict();
+
 export interface CrossUnitCallEdgeSummary {
   readonly fromUnit: string;
   readonly toUnit: string;
@@ -47,6 +76,15 @@ export interface CrossUnitCallEdgeSummary {
   readonly count: number;
 }
 
+export const CrossUnitTypeEdgeSummarySchema = z.object({
+  fromUnit: z.string().min(1),
+  toUnit: z.string().min(1),
+  fromFile: z.string().min(1),
+  toFile: z.string().min(1),
+  typeName: z.string(),
+  refKind: z.string(),
+}).strict();
+
 export interface CrossUnitTypeEdgeSummary {
   readonly fromUnit: string;
   readonly toUnit: string;
@@ -55,6 +93,17 @@ export interface CrossUnitTypeEdgeSummary {
   readonly typeName: string;
   readonly refKind: string;
 }
+
+export const InvertedBoundaryEdgeSchema = z.object({
+  fromUnit: z.string().min(1),
+  toUnit: z.string().min(1),
+  kind: z.enum(['call', 'type']),
+  symbolName: z.string(),
+  fromFile: z.string().min(1),
+  toFile: z.string().min(1),
+  strictInversion: z.boolean(),
+  documentedByContract: z.boolean().optional(),
+}).strict();
 
 export interface InvertedBoundaryEdge {
   readonly fromUnit: string;
@@ -75,6 +124,15 @@ export interface PreProposalBoundaryReport {
   readonly topCrossFileHubs: readonly { readonly filePath: string; readonly inboundFileCount: number; readonly outboundFileCount: number }[];
   readonly summaryMarkdown: string;
 }
+
+export const ProposalBoundaryReviewSchema = z.object({
+  crossUnitCallEdges: z.array(CrossUnitCallEdgeSummarySchema),
+  crossUnitTypeEdges: z.array(CrossUnitTypeEdgeSummarySchema),
+  invertedEdges: z.array(InvertedBoundaryEdgeSchema),
+  headerOwnedConstants: z.array(HeaderConstantHubSchema),
+  unresolvedMacroOrCallbackEdges: z.array(UnresolvedMacroCallbackEdgeSchema),
+  summaryMarkdown: z.string(),
+}).strict();
 
 export interface ProposalBoundaryReview {
   readonly crossUnitCallEdges: readonly CrossUnitCallEdgeSummary[];

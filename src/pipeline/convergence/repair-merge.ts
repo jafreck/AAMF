@@ -1,9 +1,22 @@
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type {
+  ConvergenceVerificationContext,
+  GitRepoContext,
+  GitTreeContext,
+  LanguagePackContext,
+  LedgerContext,
+  RemediationExecutionContext,
+  RunPlanContext,
+  SessionContext,
+} from '../runtime/capabilities.js';
+import type { ProgressReporter } from '../../observability/progress.js';
+import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { GateFinding, GateResult } from '../../spec/contracts.js';
 import { ensureDir } from '../../util/fs.js';
+import { bestEffortCleanup, formatErrorMessage } from '../../util/error-policy.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
 import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
 import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
@@ -18,12 +31,13 @@ const MAX_INLINE_MERGE_PATCH_CHARS = 12_000;
 const MAX_FULL_MERGE_PATCH_CHARS = 256 * 1024;
 
 export interface CandidateVerificationResult {
+  readonly treeOid: string;
   readonly passed: boolean;
   readonly results: readonly GateResult[];
 }
 
 export function snapshotRepairCandidate(
-  ctx: PipelineContext,
+  ctx: GitTreeContext & LanguagePackContext,
   baseTree: string,
   lease: WorktreeLease,
   options: SnapshotLockfileOptions,
@@ -31,8 +45,8 @@ export function snapshotRepairCandidate(
   return snapshotWithManifestAwareLockfiles(ctx, baseTree, lease.path, options);
 }
 
-export function verifyRepairCandidate(
-  ctx: PipelineContext,
+export async function verifyRepairCandidate(
+  ctx: ConvergenceVerificationContext,
   stage: RemediationStage,
   scopeLabel: string,
   lease: WorktreeLease,
@@ -42,16 +56,18 @@ export function verifyRepairCandidate(
   oracle: boolean,
 ): Promise<CandidateVerificationResult> {
   if (oracle) {
-    return runVerificationInLease(ctx, lease, treeOid, scopeLabel, {
+    const result = await runVerificationInLease(ctx, lease, treeOid, scopeLabel, {
       stage,
       warmCache: true,
       changedManifestPaths,
       recordInLedger: false,
       promoteCacheSeed: true,
     });
+    return { ...result, treeOid };
   }
   const waiver = convergenceWaiverOptions(stage);
-  return runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, waiver.waiverScopes);
+  const result = await runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, waiver.waiverScopes);
+  return { ...result, treeOid };
 }
 
 export interface RepairPromotionInput {
@@ -61,7 +77,7 @@ export interface RepairPromotionInput {
   readonly resultTree: string;
   readonly subject: string;
   readonly diffs?: readonly TreeDiffEntry[];
-  readonly verification?: CandidateVerificationResult;
+  readonly verification: CandidateVerificationResult;
   readonly recordGates?: boolean;
   readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
   readonly scopeLabel?: string;
@@ -75,11 +91,14 @@ export function repairPromotionKey(opId: string): string | undefined {
 
 /** Sole integration authority for verified repair candidates; workers and merge reconciliation never promote. */
 export class RepairPromotionCoordinator {
-  constructor(private readonly ctx: PipelineContext) {}
+  constructor(private readonly ctx: LedgerContext & RunPlanContext & SessionContext & {
+    readonly gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'promote'>;
+    readonly progress: Pick<ProgressReporter, 'notify'>;
+  }) {}
 
   async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
-    if (input.verification && !input.verification.passed) {
-      throw new Error(`Cannot promote unverified repair ${input.operationKey}`);
+    if (!input.verification.passed || input.verification.treeOid !== input.resultTree) {
+      throw new Error(`Cannot promote repair ${input.operationKey}: verification did not pass on tree ${input.resultTree}`);
     }
     const diffs = input.diffs ?? await this.ctx.gitRepo.diffTrees(input.baseTree, input.resultTree);
     const promoted = await this.ctx.gitRepo.promote(this.ctx.ledger, {
@@ -92,10 +111,10 @@ export class RepairPromotionCoordinator {
       resultTreeOid: input.resultTree,
       authoredDelta: authoredDeltaFromDiffs(diffs),
       ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
-      ...(input.recordGates && input.verification ? { gateEvidence: [...input.verification.results] } : {}),
+      ...(input.recordGates ? { gateEvidence: [...input.verification.results] } : {}),
       subject: input.subject,
     });
-    if (input.recordGates && input.verification && input.stage && input.scopeLabel) {
+    if (input.recordGates && input.stage && input.scopeLabel) {
       recordStageGates(this.ctx, input.stage, this.ctx.getGeneration(), input.scopeLabel, input.verification.results);
     }
     return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
@@ -103,7 +122,7 @@ export class RepairPromotionCoordinator {
 }
 
 export interface MergeCandidateWithResolutionInput {
-  readonly ctx: PipelineContext;
+  readonly ctx: RemediationExecutionContext;
   readonly stage: RemediationStage;
   readonly kind: RemediationKind;
   readonly label: string;
@@ -179,7 +198,7 @@ function isLintOnlyFailure(results: readonly GateResult[]): boolean {
 }
 
 export async function listChangedManifestPaths(
-  ctx: PipelineContext,
+  ctx: GitRepoContext & LanguagePackContext,
   fromTree: string,
   toTree: string,
 ): Promise<string[]> {
@@ -281,7 +300,7 @@ export async function mergeCandidateWithResolution(
     if (candidateTree === mergedTree) {
       return { status: 'no-edits', durationMs: 0, costUsd: 0 };
     }
-    if (preVerifiedCheck?.passed) {
+    if (preVerifiedCheck?.passed && preVerifiedCheck.treeOid === candidateTree) {
       return verifiedTree(candidateTree, preVerifiedCheck, false, false, 0, 0);
     }
     proposedTree = candidateTree;
@@ -326,9 +345,19 @@ export async function mergeCandidateWithResolution(
 
   // Merge conflict or post-merge verification failure -> launch bounded
   // Merge-Resolution `resolver` agent instead of silently discarding work!
-  const candidateDiffFull = await ctx.gitRepo
-    .diffTreesPatch(baseTree, candidateTree, undefined, MAX_FULL_MERGE_PATCH_CHARS)
-    .catch(() => '');
+  let candidateDiffFull = '';
+  try {
+    candidateDiffFull = await ctx.gitRepo.diffTreesPatch(
+      baseTree,
+      candidateTree,
+      undefined,
+      MAX_FULL_MERGE_PATCH_CHARS,
+    );
+  } catch (err) {
+    ctx.logger.warn(
+      `Merge resolution diff patch failed between ${baseTree.slice(0, 12)} and ${candidateTree.slice(0, 12)}: ${formatErrorMessage(err)}`,
+    );
+  }
   const diffExceedsInline = candidateDiffFull.length > MAX_INLINE_MERGE_PATCH_CHARS;
   const inlinePatch = diffExceedsInline
     ? `${candidateDiffFull.slice(0, MAX_INLINE_MERGE_PATCH_CHARS)}\n... [truncated ${candidateDiffFull.length - MAX_INLINE_MERGE_PATCH_CHARS} chars; see full patch file]`
@@ -618,7 +647,11 @@ export async function mergeCandidateWithResolution(
     };
   } finally {
     if (ephemeralPatchDir) {
-      await rm(ephemeralPatchDir, { recursive: true, force: true }).catch(() => undefined);
+      await bestEffortCleanup(
+        `remove ephemeral merge patch directory ${ephemeralPatchDir}`,
+        () => rm(ephemeralPatchDir, { recursive: true, force: true }),
+        ctx.logger,
+      );
     }
   }
 }

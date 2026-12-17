@@ -1,0 +1,507 @@
+import { basename, dirname } from 'node:path';
+import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import type { UnitAuditSweepContext, UnitTargetSignatureContext } from '../../runtime/capabilities.js';
+import type { Stage3SchedulePriorities } from '../../../analysis/index.js';
+import type { ApiChangeRequest, AuditorOutput } from '../../../agents/index.js';
+import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult } from '../../../spec/index.js';
+import {
+  GateRunner,
+  buildUnitAuditShards,
+  filterCausalReauditFindings,
+  isBlockingFinding,
+  partitionSinglePassUnitAuditFiles,
+  reconcileAuditVerdicts,
+  routeAuditFindings,
+  type AuditFileInfo,
+  type ChangedDiffInfo,
+  type UnitAuditShard,
+} from '../../../verification/index.js';
+import { CandidateWorkspace } from '../../../workspace/index.js';
+import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
+import type { Stage3WorkerPool } from './ready-units.js';
+import { buildUnitStructuralGuidance, candidateTextReadOptions, normPath } from './shared.js';
+
+export const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
+
+export const NON_CODE_AUDIT_CATEGORIES: ReadonlySet<string> = new Set([
+  'audit-error',
+  'semantic-audit-incomplete-coverage',
+  'semantic-audit-empty-coverage',
+  'semantic-audit-not-checked',
+]);
+
+export type UnitAuditGateResultFormatter = (
+  gateName: string,
+  tier: 1 | 2 | 3,
+  treeOid: string,
+  durationMs: number,
+  output: AuditorOutput,
+) => GateResult;
+
+export interface AuditSweepOptions {
+  readonly stableShards?: readonly UnitAuditShard[];
+  readonly frozenQueue?: readonly GateFinding[];
+  /** Still-unresolved findings entering this re-audit round (defaults to `frozenQueue`). */
+  readonly activeFindings?: readonly GateFinding[];
+  readonly resolverChangedFiles?: ReadonlySet<string>;
+  readonly resolverDiffInfo?: ChangedDiffInfo;
+  readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+  /** Retry individual shards that fail with non-code auditor errors once before finalizing. */
+  readonly retryFailedShardsOnce?: boolean;
+  readonly workerPool: Stage3WorkerPool;
+  readonly schedulePriorities: Stage3SchedulePriorities;
+  /** Releases the caller's held unit slot (invoked once shard 0 completes in multi-shard sweeps). */
+  readonly releaseSlot?: () => void;
+  /** True when the caller currently holds a unit worker slot on entry. */
+  readonly callerHoldsSlot?: boolean;
+  readonly formatAuditResult: UnitAuditGateResultFormatter;
+}
+
+export interface AuditSweepResult {
+  readonly shards: readonly UnitAuditShard[];
+  readonly gateResults: readonly GateResult[];
+  readonly inUnitBlockingFindings: readonly GateFinding[];
+  readonly apiChangeRequests: readonly ApiChangeRequest[];
+}
+
+export async function collectUnitAuditFiles(
+  ctx: UnitTargetSignatureContext,
+  unit: CompilationUnitSpec,
+  worktreePath: string,
+  treeOid: string,
+  units: readonly CompilationUnitSpec[],
+): Promise<AuditFileInfo[]> {
+  const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
+  const entries = await candidate.entries();
+  const files: AuditFileInfo[] = [];
+  for (const relPath of [...entries.keys()].sort()) {
+    if (matchPathToCompilationUnit(relPath, units)?.id !== unit.id) continue;
+    const base = basename(relPath);
+    if (ctx.languagePack.manifestNames.includes(base)) continue;
+    const text = await candidate.read(relPath, 'pure', candidateTextReadOptions(ctx, relPath));
+    if (text !== undefined) files.push({ path: relPath, estimatedLines: text.split(/\r?\n/).length });
+  }
+  return files;
+}
+
+export async function runShardedUnitAuditSweep(
+  ctx: UnitAuditSweepContext,
+  plan: FrozenPlan,
+  unit: CompilationUnitSpec,
+  worktreePath: string,
+  treeOid: string,
+  attempt: number,
+  options: AuditSweepOptions,
+): Promise<AuditSweepResult> {
+  return runWithSpan(
+    ctx,
+    {
+      stage: 3,
+      kind: 'unit-gate-audit',
+      unitId: unit.id,
+      label: `Unit audit sweep ${attempt}: ${unit.id}`,
+      meta: { attempt },
+    },
+    (auditSpanId) => runShardedUnitAuditSweepImpl(ctx, plan, unit, worktreePath, treeOid, attempt, options, auditSpanId),
+  );
+}
+
+async function runShardedUnitAuditSweepImpl(
+  ctx: UnitAuditSweepContext,
+  plan: FrozenPlan,
+  unit: CompilationUnitSpec,
+  worktreePath: string,
+  treeOid: string,
+  attempt: number,
+  options: AuditSweepOptions,
+  auditSpanId: string,
+): Promise<AuditSweepResult> {
+  const generation = ctx.getGeneration();
+  const auditFiles = await collectUnitAuditFiles(ctx, unit, worktreePath, treeOid, plan.units);
+  const isReaudit = options.frozenQueue !== undefined && options.frozenQueue.length > 0;
+  const openUnitObligations = ctx.obligationLedger.list({ unitId: unit.id, status: 'open' });
+
+  let filesForFullAudit: readonly AuditFileInfo[] = auditFiles;
+  let skippedCleanAuditedFiles: readonly string[] = [];
+  if (!isReaudit && options.auditedFileBlobs && Object.keys(options.auditedFileBlobs).length > 0) {
+    const treeEntries = await ctx.gitRepo.readTreeEntries(treeOid);
+    const blobOids = new Map<string, string>();
+    for (const [rel, entry] of treeEntries) blobOids.set(rel, entry.oid);
+    const partitioned = partitionSinglePassUnitAuditFiles({
+      planHash: plan.planHash,
+      unit,
+      auditFiles,
+      currentBlobOids: blobOids,
+      auditedFileBlobs: options.auditedFileBlobs,
+      unitRootBarrels: ctx.languagePack.unitRootBarrels,
+      openUnitObligations,
+      recallSampleRate: UNIT_AUDIT_RECALL_SAMPLE_RATE,
+    });
+    filesForFullAudit = partitioned.fullAuditFiles;
+    skippedCleanAuditedFiles = partitioned.skippedCleanAuditedFiles;
+    if (skippedCleanAuditedFiles.length > 0) {
+      ctx.logger.info(
+        `Stage 3 unit "${unit.id}" Sweep 1 single-pass partition: ${filesForFullAudit.length} file(s) in full audit, ${skippedCleanAuditedFiles.length} unchanged task-audited file(s) covered by Seam Audit (+${Math.round(UNIT_AUDIT_RECALL_SAMPLE_RATE * 100)}% recall sample)`,
+      );
+    }
+  }
+
+  const baseShards: Array<Omit<UnitAuditShard, 'files'> & { files: string[] }> = options.stableShards
+    ? options.stableShards.map((shard) => ({
+        ...shard,
+        files: [...shard.files.filter((path) => auditFiles.some((file) => file.path === path))],
+      }))
+    : filesForFullAudit.length > 0
+      ? buildUnitAuditShards(filesForFullAudit).map((shard) => ({ ...shard, files: [...shard.files] }))
+      : [];
+  if (options.stableShards) {
+    const assigned = new Set(baseShards.flatMap((shard) => shard.files));
+    for (const file of auditFiles.filter((f) => !assigned.has(f.path))) {
+      const sameDir = baseShards.find((shard) => shard.files.some((path) => dirname(path) === dirname(file.path)));
+      const shard = sameDir ?? baseShards[0];
+      if (shard) shard.files.push(file.path);
+    }
+  }
+
+  type InternalShard = {
+    readonly shardIndex: number;
+    readonly totalShards: number;
+    readonly label: string;
+    readonly files: readonly string[];
+    readonly estimatedLines: number;
+    readonly isSeamAudit?: boolean;
+  };
+  const allShards: InternalShard[] = baseShards.map((s) => ({ ...s }));
+  if (skippedCleanAuditedFiles.length > 0) {
+    const seamIndex = allShards.length;
+    const total = seamIndex + 1;
+    allShards.push({
+      shardIndex: seamIndex,
+      totalShards: total,
+      label: `integration-seam (${total}/${total})`,
+      files: [unit.targetPath],
+      estimatedLines: 0,
+      isSeamAudit: true,
+    });
+  }
+  const shards: InternalShard[] =
+    allShards.length > 0
+      ? allShards.map((s, idx) => ({ ...s, shardIndex: idx, totalShards: allShards.length }))
+      : buildUnitAuditShards(auditFiles);
+
+  const gateResults: GateResult[] = [];
+  const rawInUnitFindings: GateFinding[] = [];
+  const explicitlyClosed = new Set<string>();
+  const apiChangeRequests: ApiChangeRequest[] = [];
+  const activeReauditFindings = options.activeFindings ?? options.frozenQueue ?? [];
+
+  let shardsToRun = shards;
+  if (isReaudit && shards.length > 1) {
+    const hasUnscopedActive = activeReauditFindings.some((f) => !f.filePath);
+    if (!hasUnscopedActive) {
+      const relevant = [
+        ...activeReauditFindings.map((f) => normPath(f.filePath!)),
+        ...[...(options.resolverChangedFiles ?? [])].map(normPath),
+      ];
+      const matched = shards.filter((shard) =>
+        shard.files.some((f) => {
+          const nf = normPath(f);
+          return relevant.some(
+            (rel) => nf === rel || isPathInsidePrefix(nf, rel) || isPathInsidePrefix(rel, nf),
+          );
+        }),
+      );
+      if (matched.length > 0) shardsToRun = matched;
+    }
+  }
+
+  if (shardsToRun.length > 1) {
+    ctx.logger.info(`Stage 3 unit "${unit.id}" running ${shardsToRun.length} audit shard(s) concurrently`);
+  } else if (isReaudit && shards.length > 1 && shardsToRun.length === 1) {
+    ctx.logger.info(
+      `Stage 3 unit "${unit.id}" re-auditing 1/${shards.length} affected shard (${shardsToRun[0]!.label})`,
+    );
+  }
+
+  const prepareShard = async (shard: InternalShard, shardAttempt: number, isShardRetry: boolean) => {
+    const gateName = shard.isSeamAudit
+      ? `unit-audit:${unit.id}:seam`
+      : shards.length === 1
+        ? `unit-audit:${unit.id}`
+        : `unit-audit:${unit.id}:shard-${shard.shardIndex + 1}`;
+    const prepared = { shard, gateName, shardAttempt, isShardRetry, auditStart: Date.now() };
+    if (ctx.signal?.aborted) return { ...prepared, prompt: undefined };
+
+    const extraSections: Record<string, string> = {
+      'Unit Gate Scope': shard.isSeamAudit
+        ? [
+            `Cross-Task Integration & Seam Audit for compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` on pinned tree ${treeOid}.`,
+            `The following ${skippedCleanAuditedFiles.length} file(s) already passed immediate task-level audit unchanged: ${skippedCleanAuditedFiles.join(', ')}.`,
+            'Focus strictly on cross-module integration seams, public barrel re-exports, shared types/state consistency across sibling files, wiring completeness, and any unit-wide contract gaps rather than repeating single-file line-by-line reviews.',
+          ].join('\n')
+        : [
+            `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` — shard ${shard.label} on pinned tree ${treeOid}.`,
+            `Inspect ONLY files inside \`${unit.targetPath}\` (assigned shard files: ${shard.files.join(', ') || unit.targetPath}).`,
+            isReaudit
+              ? 'Re-audit ONLY the frozen finding queue F_0 below. Return one verdict per assigned ID. Cite the exact checked repair file in evidence for confirmed-fixed or invalid. Report a new finding ONLY with a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
+              : 'Sweep 1: inspect EVERY assigned shard file and list all of them in `coverage.checkedFiles`; report EVERY genuine critical/major defect in this shard together in one complete batch.',
+          ].join('\n'),
+      ...buildUnitStructuralGuidance(unit),
+    };
+    if (isReaudit) {
+      extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = activeReauditFindings
+        .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+        .join('\n');
+    }
+    if (isShardRetry) {
+      extraSections['Audit Retry Context'] =
+        'The previous read-only audit invocation for this shard failed with a transient runtime or provider error. Perform a standard defensive code-migration parity audit of the assigned shard files.';
+    }
+
+    const prompt = await ctx.promptAssembler.assemble({
+      role: 'auditor',
+      unitId: unit.id,
+      taskContext: {
+        targetFiles: shard.files.length > 0 ? [...shard.files] : [unit.targetPath],
+        obligations: openUnitObligations,
+        extraSections,
+      },
+    });
+    return { ...prepared, prompt };
+  };
+
+  type PreparedShard = Awaited<ReturnType<typeof prepareShard>>;
+
+  const executePreparedShard = async (prepared: PreparedShard, slot: 'held' | 'queued') => {
+    const { shard, gateName, shardAttempt, isShardRetry, auditStart, prompt } = prepared;
+    const run = async () => {
+      if (!prompt || ctx.signal?.aborted) return undefined;
+      return runWithSpan(
+        ctx,
+        {
+          stage: 3,
+          kind: 'unit-audit-shard',
+          ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
+          unitId: unit.id,
+          label: `Audit shard ${shard.label}: ${unit.id}`,
+          meta: {
+            shardIndex: shard.shardIndex,
+            totalShards: shard.totalShards,
+            attempt: shardAttempt,
+            retry: isShardRetry,
+          },
+        },
+        () => launchStageAgent(ctx, {
+          role: 'auditor',
+          stage: 3,
+          generation,
+          prompt,
+          workspace: worktreePath,
+          unitId: unit.id,
+          attempt: shardAttempt,
+        }),
+      );
+    };
+    let launched;
+    try {
+      if (slot === 'held') {
+        launched = await run();
+      } else if (!ctx.signal?.aborted) {
+        const priority = options.schedulePriorities.getUnitGatePriority(
+          unit.id,
+          `audit:${shardAttempt}:${shard.shardIndex}${isShardRetry ? ':retry' : ''}`,
+        );
+        launched = await options.workerPool.run(priority, run, ctx.signal);
+      }
+    } catch (error) {
+      if (!ctx.signal?.aborted) throw error;
+    }
+    return { shard, gateName, launched, durationMs: Date.now() - auditStart };
+  };
+
+  const evaluateShardOutcome = async (outcome: Awaited<ReturnType<typeof executePreparedShard>>) => {
+    const { shard, gateName, launched, durationMs } = outcome;
+    if (!launched || !launched.ok) {
+      const errMessage = launched ? launched.error : 'Audit shard cancelled';
+      const errFinding: GateFinding = {
+        id: `${gateName}:error`,
+        severity: 'critical',
+        category: 'audit-error',
+        message: errMessage,
+        ...(shard.files.length > 0 ? { filePath: shard.files[0] } : {}),
+      };
+      const failedResult: GateResult = {
+        gateName,
+        tier: 2,
+        passed: false,
+        treeOid,
+        durationMs,
+        findings: [errFinding],
+        evidence: { gateKind: 'semantic-audit', status: 'failed' },
+      };
+      const cancelled = launched?.errorKind === 'cancelled' || Boolean(ctx.signal?.aborted);
+      return {
+        gateResults: [failedResult] as readonly GateResult[],
+        blockingFindings: (isReaudit && activeReauditFindings.length > 0
+          ? activeReauditFindings
+          : [errFinding]) as readonly GateFinding[],
+        outOfUnitFindings: [] as ReturnType<typeof routeAuditFindings>['outOfUnitFindings'],
+        apiChangeRequest: undefined as ApiChangeRequest | undefined,
+        retryableNonCodeCategories: cancelled ? [] : ['audit-error'],
+      };
+    }
+
+    const rawResult = options.formatAuditResult(gateName, 2, treeOid, durationMs, launched.output);
+    const routed = routeAuditFindings(rawResult.findings, unit.targetPath, plan.units);
+
+    let effectiveInUnit = routed.inUnitFindings;
+    if (isReaudit) {
+      const frozenIds = new Set([
+        ...(options.frozenQueue ?? []).map((f) => f.id),
+        ...activeReauditFindings.map((f) => f.id),
+      ]);
+      effectiveInUnit = filterCausalReauditFindings(
+        routed.inUnitFindings,
+        frozenIds,
+        options.resolverChangedFiles ?? new Set<string>(),
+        options.resolverDiffInfo?.changedSymbols ?? new Set<string>(),
+        options.resolverDiffInfo?.changedLinesByFile,
+      ).retainedFindings;
+    }
+
+    const assigned = activeReauditFindings.filter((finding) => {
+      if (finding.category === 'audit-error') return finding.id.startsWith(`${gateName}:`);
+      if (shardsToRun.length === 1) return true;
+      const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+      return !paths.length || paths.some((path) => shard.files.some((file) => isPathInsidePrefix(file, path)));
+    });
+    const effectiveFindings: GateFinding[] = isReaudit
+      ? reconcileAuditVerdicts(assigned.filter((f) => f.category !== 'audit-error'), effectiveInUnit, launched.output)
+      : [...effectiveInUnit];
+    if (!rawResult.passed && !rawResult.findings.length && !effectiveFindings.some(isBlockingFinding)) {
+      effectiveFindings.push({
+        id: `${gateName}:error`,
+        category: 'audit-error',
+        severity: 'critical',
+        message: `Audit failed without a blocking finding: ${launched.output.summary}`,
+      });
+    }
+    const blockingInUnit = effectiveFindings.filter(isBlockingFinding);
+    const enforceFullShardCoverage = !isReaudit && !shard.isSeamAudit && shard.files.length > 6;
+    const enforced = await new GateRunner({ waivers: ctx.spec.policy.waivers }).runAll(treeOid, [
+      {
+        name: gateName,
+        tier: 2,
+        gateKind: 'semantic-audit',
+        ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
+        run: async () => ({
+          ...rawResult,
+          passed: blockingInUnit.length === 0,
+          findings: [...effectiveFindings],
+        }),
+      },
+    ]);
+
+    const enforcedBlocking = enforced.results.flatMap((r) => r.findings.filter(isBlockingFinding));
+    if (
+      isReaudit
+      && enforced.passed
+      && launched.output.status === 'completed'
+      && launched.output.coverage.checkedFiles.length > 0
+    ) {
+      for (const finding of assigned) explicitlyClosed.add(finding.id);
+    }
+    const retryableNonCodeCategories =
+      enforcedBlocking.length > 0 && enforcedBlocking.every((f) => NON_CODE_AUDIT_CATEGORIES.has(f.category))
+        ? enforcedBlocking.map((f) => f.category)
+        : [];
+
+    return {
+      gateResults: enforced.results,
+      blockingFindings: enforcedBlocking,
+      outOfUnitFindings: routed.outOfUnitFindings,
+      apiChangeRequest: launched.output.apiChangeRequest,
+      retryableNonCodeCategories,
+    };
+  };
+
+  let slotStillHeld = Boolean(options.callerHoldsSlot);
+  const launchShards = (prepared: readonly PreparedShard[]) => {
+    const queued = (item: PreparedShard) => executePreparedShard(item, 'queued');
+    if (!slotStillHeld || prepared.length === 0) return prepared.map(queued);
+
+    const siblings = prepared.slice(1).map(queued);
+    const first = executePreparedShard(prepared[0]!, 'held');
+    if (siblings.length === 0) return [first];
+    return [first.finally(() => {
+      slotStillHeld = false;
+      options.releaseSlot?.();
+    }), ...siblings];
+  };
+
+  const preparedShards = await Promise.all(shardsToRun.map((shard) => prepareShard(shard, attempt, false)));
+  const shardLaunchPromises = launchShards(preparedShards);
+  const evaluatedShards = await Promise.all(
+    shardLaunchPromises.map(async (launchPromise, idx) => ({
+      shard: shardsToRun[idx]!,
+      evaluated: await evaluateShardOutcome(await launchPromise),
+    })),
+  );
+
+  if (options.retryFailedShardsOnce && !ctx.signal?.aborted) {
+    const failedIndices = evaluatedShards
+      .map((entry, idx) => (entry.evaluated.retryableNonCodeCategories.length > 0 ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    if (failedIndices.length > 0) {
+      const failedCategories = new Set(
+        failedIndices.flatMap((idx) => evaluatedShards[idx]!.evaluated.retryableNonCodeCategories),
+      );
+      ctx.logger.warn(
+        `Unit "${unit.id}" audit sweep ${attempt} hit non-code auditor failure on ${failedIndices.length}/${evaluatedShards.length} shard(s) (${[...failedCategories].join(', ')}); retrying failed shard(s) once without invoking resolver`,
+      );
+      const retriedPrepared = await Promise.all(
+        failedIndices.map((idx) => prepareShard(evaluatedShards[idx]!.shard, attempt + 1, true)),
+      );
+      const retryLaunchPromises = launchShards(retriedPrepared);
+      const retried = await Promise.all(retryLaunchPromises.map(async (p) => evaluateShardOutcome(await p)));
+      for (let i = 0; i < failedIndices.length; i++) {
+        evaluatedShards[failedIndices[i]!]!.evaluated = retried[i]!;
+      }
+    }
+  }
+
+  for (const { evaluated } of evaluatedShards) {
+    if (evaluated.apiChangeRequest) apiChangeRequests.push(evaluated.apiChangeRequest);
+
+    for (const outFinding of evaluated.outOfUnitFindings) {
+      if (outFinding.finding.severity === 'minor') continue;
+      const obId = `routed-audit:${outFinding.target}:${outFinding.owningUnitId ?? 'stage4'}:${outFinding.finding.id}`;
+      if (!ctx.obligationLedger.get(obId)) {
+        const seeded = ctx.obligationLedger.seed([
+          {
+            id: obId,
+            kind: 'audit-debt',
+            subject: `${outFinding.finding.filePath ?? 'workspace'}: ${outFinding.finding.message}`,
+            ...(outFinding.owningUnitId ? { unitId: outFinding.owningUnitId } : {}),
+          },
+        ]);
+        for (const rec of seeded) ctx.ledger.upsertObligation(generation, rec);
+      }
+    }
+
+    gateResults.push(...evaluated.gateResults);
+    for (const f of evaluated.blockingFindings) {
+      if (!rawInUnitFindings.some((x) => x.id === f.id)) rawInUnitFindings.push(f);
+    }
+  }
+
+  if (isReaudit) {
+    for (const finding of activeReauditFindings) {
+      if (!explicitlyClosed.has(finding.id) && !rawInUnitFindings.some((f) => f.id === finding.id)) {
+        rawInUnitFindings.push(finding);
+      }
+    }
+  }
+  return { gateResults, inUnitBlockingFindings: rawInUnitFindings, apiChangeRequests, shards: baseShards };
+}
