@@ -14,7 +14,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { basename, extname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { FlowRunner, type FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import {
@@ -28,9 +28,9 @@ import type {
   AuthoredDelta, FrozenPlan, GateResult, MigrationSpec, SafePointRecord, SandboxExecutor, UnitCertificate, } from '../../spec/index.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
 import {
-  BASELINE_MANIFEST_FILENAME, GateRunner, ObligationLedger, OracleRunner, bindGate, prohibitedDepsGate, stubAndFfiPolicyGate, type AuthoredFileContent, type ManifestFileContent, } from '../../verification/index.js';
+  BASELINE_MANIFEST_FILENAME, GateRunner, ObligationLedger, OracleRunner, bindGate, stubAndFfiPolicyGate, type AuthoredFileContent, } from '../../verification/index.js';
 import {
-  GitWorkspaceRepo, MergeQueue, RunLedger, RunLockSet, SandboxService, WorktreePool, type CostSummary, type FailureSummary, type FaultInjector, type GitWorkspaceRepoOptions, type RunMetaRow, type SessionCommand, type SessionExitStatus, type TaskRow, type TreeEntry, type UnitRow, type WorkspaceGitRepo, type WorkspaceWorktreePool, type WorktreePoolOptions, } from '../../workspace/index.js';
+  CandidateWorkspace, GitWorkspaceRepo, MergeQueue, RunLedger, RunLockSet, SandboxService, WorktreePool, type CostSummary, type FailureSummary, type FaultInjector, type GitWorkspaceRepoOptions, type RunMetaRow, type SessionCommand, type SessionExitStatus, type TaskRow, type TreeEntry, type UnitRow, type WorkspaceGitRepo, type WorkspaceWorktreePool, type WorktreePoolOptions, } from '../../workspace/index.js';
 import { atomicWrite, ensureDir, fileExists, readJson } from '../../util/fs.js';
 import {
   LedgerCheckpointAdapter, collectActiveLineReceipts, } from './checkpoint-adapter.js';
@@ -39,9 +39,9 @@ import {
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from '../stages/stage3/index.js';
 import { completedStageIndexForSafePoint, hydrateCumulativeMergeMetrics, hydratePersistedState, prepareOrdinaryResumeCheckpoint, stageIndexForSafePoint } from './recovery.js';
-import { VerificationService, verificationService } from '../../verification/workspace/gates.js';
-import {
-  authoredDeltaFromDiffs, createLanguageExcludeMatcher, type Stage0Output, type Stage1Output, type Stage2Output, type Stage3Output, type Stage4Output, type Stage5Output, type StopBoundary } from '../types.js';
+import { manifestPolicyGates, VerificationService, verificationService } from '../../verification/workspace/gates.js';
+import { authoredDeltaFromDiffs, createLanguageExcludeMatcher } from '../../workspace/paths.js';
+import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 
 const execFileAsync = promisify(execFile);
 const SESSION_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -830,35 +830,14 @@ export class AamfRuntime {
             // Skip binary/unreadable
           }
         }
-        const treeEntries = await resources.gitRepo.readTreeEntries(adoptedTree);
-        const manifests: ManifestFileContent[] = [];
-        for (const p of treeEntries.keys()) {
-          const base = basename(p);
-          const ext = extname(base);
-          if (
-            resources.ctx.languagePack.manifestNames.includes(base)
-            || (ext.length > 0 && resources.ctx.languagePack.manifestExtensions.includes(ext))
-          ) {
-            try {
-              manifests.push({ path: p, content: await readFile(join(lease.path, p), 'utf-8') });
-            } catch {
-              // Skip unreadable
-            }
-          }
-        }
+        const candidate = new CandidateWorkspace(resources.gitRepo, lease.path, resources.ctx.excludeMatcher, adoptedTree);
+        const manifests = await candidate.readManifests(resources.ctx.languagePack);
+        const frozenPlanPath = join(this.stateDir, 'plan', 'frozen-plan.json');
+        const frozenPlan = await fileExists(frozenPlanPath) ? await readJson<FrozenPlan>(frozenPlanPath) : undefined;
+        const workspacePackageNames = frozenPlan?.units.map((unit) => unit.packageName ?? unit.id);
 
         const steps = [
-          bindGate(
-            prohibitedDepsGate,
-            {
-              treeOid: adoptedTree,
-              manifests,
-              prohibitedDependencies: policy.prohibitedDependencies,
-              languagePack: resources.ctx.languagePack,
-              waivers: policy.waivers,
-            },
-            { gateKind: 'static' },
-          ),
+          ...manifestPolicyGates(resources.ctx, adoptedTree, manifests, workspacePackageNames),
           bindGate(
             stubAndFfiPolicyGate,
             {
@@ -928,10 +907,7 @@ export class AamfRuntime {
           unitCerts: existingCerts,
         });
 
-        const frozenPlanPath = join(this.stateDir, 'plan', 'frozen-plan.json');
-        if (await fileExists(frozenPlanPath)) {
-          resources.ctx.progress.setPlanSummary(await readJson<FrozenPlan>(frozenPlanPath));
-        }
+        if (frozenPlan) resources.ctx.progress.setPlanSummary(frozenPlan);
         resources.ctx.progress.hydrateFromLedger(resources.ledger);
         await resources.ctx.progress.writeSnapshot(this.stateDir);
 

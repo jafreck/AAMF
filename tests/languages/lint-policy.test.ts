@@ -97,6 +97,13 @@ describe('Language Pack lint policy', () => {
       expect(
         scopeRustUnitLintCommand("cargo clippy --manifest-path 'Cargo.toml' --workspace --all-targets", 'my-crate'),
       ).toBe("cargo clippy --manifest-path 'Cargo.toml' -p my-crate --all-targets");
+      for (const selector of ['-p core', '-pcore', '--package core', '--package=core']) {
+        const cmd = `cargo clippy ${selector} -- -D warnings`;
+        expect(scopeRustUnitLintCommand(cmd, 'core')).toBe(cmd);
+        expect(scopeRustUnitLintCommand(cmd, 'other')).toBeUndefined();
+      }
+      expect(scopeRustUnitLintCommand('cargo clippy -p core -p core', 'core')).toBeUndefined();
+      expect(scopeRustUnitLintCommand('cargo clippy -p core --all', 'core')).toBeUndefined();
     });
 
     it('rejects unsafe package names and non-workspace or conflicting commands', () => {

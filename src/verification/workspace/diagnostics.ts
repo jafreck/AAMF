@@ -3,7 +3,7 @@ import { posix } from 'node:path';
 import type { CompilationUnitSpec, GateResult } from '../../spec/contracts.js';
 import { computeFindingId, normalizeDiagnosticMessage } from '../diagnostic-pack.js';
 import type { DiagnosticPack } from '../diagnostic-pack.js';
-import { matchPathToCompilationUnit, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths } from '../../workspace/paths.js';
+import { effectiveRepairPaths, matchPathToCompilationUnit, normalizeRepoRelativePath } from '../../workspace/paths.js';
 
 const MAX_LINE_LEN = 260;
 
@@ -313,7 +313,7 @@ export function extractStage4FailureItems(
     if (seenKeys.has(dedupKey)) return;
     seenKeys.add(dedupKey);
 
-    const repairPaths = normalizeUniqueRepoRelativePaths(item.repairPaths);
+    const repairPaths = item.repairPaths?.length ? effectiveRepairPaths(item) : [];
     let targetUnit: string | undefined;
     let targetUnits: string[] | undefined;
     let family: string;
@@ -338,9 +338,10 @@ export function extractStage4FailureItems(
       }
     } else {
       const stem = deriveGenericFamilyStem(item.subject);
+      const fileUnit = item.filePath ? matchPathToCompilationUnit(item.filePath, units) : undefined;
       const matchedUnit = item.forcedUnitId
         ? units?.find((u) => u.id === item.forcedUnitId)
-        : matchCompilationUnit(item.subject, item.rawLine, units, stem);
+        : fileUnit ?? matchCompilationUnit(item.subject, item.rawLine, units, stem);
       targetUnit = matchedUnit?.id ?? item.forcedUnitId;
       if (targetUnit) targetUnits = [targetUnit];
       family = targetUnit ? `unit:${targetUnit}` : stem;

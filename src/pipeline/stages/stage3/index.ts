@@ -3,7 +3,7 @@
  * Versioned API Evolution, Sharded Bounded Causal Auditing & Safe Cuts.
  *
  * - Schedules compilation units strictly bottom-up by weighted critical-path
- *   tail (`runUnitDagStage3`), eliminating cross-unit speculation and hub
+ *   tail (`runReadyUnits`), eliminating cross-unit speculation and hub
  *   starvation.
  * - Executes each unit on an isolated unit branch (`stateful-unit-branch`
  *   default with full `unit.targetPath/**` write ownership and local task
@@ -21,15 +21,14 @@
 
 import { createHash } from 'node:crypto';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
-import { PriorityWorkerPool, computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, runUnitDagStage3, type UnitExecutionMode, } from '../../../analysis/index.js';
+import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
+import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, type UnitExecutionMode, } from '../../../analysis/index.js';
 import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
 import { SandboxService } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import {
-  parseStopBoundary, registerUnitPrefixesForPlan, type Stage3Output } from '../../types.js';
-import * as unitStage from './unit.js';
-
-type LoadedUnitWip = unitStage.LoadedUnitWip;
+import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
+import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
+import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
 
 async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, generation: number): Promise<void> {
   const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() });
@@ -85,8 +84,8 @@ function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): Frozen
 }
 
 /**
- * Execute Stage 3 via the priority-inversion-free critical-path unit
- * scheduler (`runUnitDagStage3`) with unit-scoped Git branches, two-tier
+ * Execute Stage 3 via the Cadre ready-unit adapter (`runReadyUnits`)
+ * with unit-scoped Git branches, two-tier
  * concurrency, per-unit API evolution, and sharded causal unit certification.
  */
 export async function runStage3(ctx: PipelineContext, input?: import('../../runtime/context.js').Stage3Input): Promise<Stage3Output> {
@@ -231,7 +230,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     }
   }
 
-  // Shared global priority work-slot scheduler across all concurrent Stage 3 units so
+  // Shared global priority work-slot pool across all concurrent Stage 3 units so
   // total running tasks + unit-gate agents never exceeds `spec.agents.concurrency` and
   // the most-serialized remaining critical-path work always wins contested slots.
   const schedulePriorities = computeStage3SchedulePriorities(
@@ -239,7 +238,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     ctx.spec.pipeline.wideUnit,
     unitModeOverrides.size > 0 ? unitModeOverrides : undefined,
   );
-  const workerPool = new PriorityWorkerPool(ctx.spec.agents.concurrency);
+  const workerPool = createStage3WorkerPool(ctx.spec.agents.concurrency);
 
   // Decouple ready-unit admission from worker capacity for multi-worker runs (`concurrency > 1`):
   // Stage 3 concurrency is globally bounded by `workerPool` and worktrees are acquired lazily upon
@@ -248,12 +247,12 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
   // worktrees/build caches mid-unit between sibling units with zero parallelism gain.
   const unitAdmissionConcurrency =
     ctx.spec.agents.concurrency <= 1 ? 1 : Math.max(1, effectivePlan.units.length);
-  const unitCerts = await runUnitDagStage3(
+  const unitCerts = await runReadyUnits(
     effectivePlan,
     (unit) => runWithSpan(
       ctx,
       { stage: 3, kind: 'unit', parentSpanId: stageSpanId, unitId: unit.id, label: `Unit ${unit.id}` },
-      () => unitStage.executeUnitBranch({
+      () => executeUnitBranch({
         ctx,
         plan: effectivePlan,
         unit,
