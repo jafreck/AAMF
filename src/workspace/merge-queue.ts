@@ -583,6 +583,7 @@ export class MergeQueue {
     let allGateResults: GateResult[] = [...(candidate.initialGateResults ?? [])];
     const opId = candidate.opId ?? randomUUID();
     let cutName: string | undefined;
+    let wipRevisionReason: string | undefined;
 
     for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
       this.assertGenerationCurrent(candidate.generation, `unit-branch:${candidate.unitId}:a${attempt}`);
@@ -654,12 +655,31 @@ export class MergeQueue {
       }
 
       if (candidate.validateBeforePublication) {
-        await this.writerLock(async () => undefined);
-        const check = await candidate.validateBeforePublication();
+        const ready = await this.writerLock(async () => {
+          if (await this.gitRepo.getTipCommit() !== tipCommit) return false;
+          const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
+          return findStaleUpstreams(verifiedDeps, liveUpstreams).length === 0;
+        });
+        if (!ready) {
+          this.rebaseRetries += 1;
+          this.discardedCandidates += 1;
+          continue;
+        }
+        let check: void | PublicationValidation;
+        try {
+          check = await candidate.validateBeforePublication();
+        } catch (error) {
+          if (!(error instanceof Error) || (error.name !== 'WipDependentsChangedError' && !error.message.startsWith('wip-dependents-changed:'))) throw error;
+          wipRevisionReason = error.message.startsWith('wip-dependents-changed:') ? error.message : `wip-dependents-changed:${error.message}`;
+          check = { ok: false, retryable: true, reason: wipRevisionReason };
+        }
         if (check && !check.ok) {
           this.discardedCandidates += 1;
           if (check.retryable) {
             this.rebaseRetries += 1;
+            if (wipRevisionReason && attempt === this.maxRebaseAttempts) {
+              return { status: 'rejected', reason: wipRevisionReason, gateResults: allGateResults, rebaseAttempts: attempt - 1 };
+            }
             continue;
           }
           return { status: 'rejected', reason: check.reason, gateResults: allGateResults, rebaseAttempts: attempt - 1 };

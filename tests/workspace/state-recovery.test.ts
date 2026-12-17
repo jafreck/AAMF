@@ -91,6 +91,29 @@ describe('durable state recovery', () => {
     }
   });
 
+  it('reuses an explicit rewind for the same target after fencing or Git CAS', async () => {
+    for (const phase of ['fence', 'cas'] as const) {
+      const h = await stack(`repeat-rewind-${phase}`);
+      try {
+        await h.repo.recordSafePoint(h.ledger, { generation: 0, name: 'init', kind: 'stage', commitOid: h.init.commitOid, treeOid: h.init.treeOid, unitCerts: [] });
+        const oldTip = await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage', expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid });
+        h.repo.setFaultInjector({
+          afterFence: () => { if (phase === 'fence') throw new Error('crash'); },
+          afterGitCas: ({ kind }) => { if (phase === 'cas' && kind === 'rewind') throw new Error('crash'); },
+        });
+        await expect(h.repo.rewindToSafePoint(h.ledger, 'init')).rejects.toThrow('crash');
+        const pending = h.ledger.getRecovery()!;
+        expect(pending.state).toBe('fenced');
+        h.repo.setFaultInjector();
+        const repeated = await h.repo.rewindToSafePoint(h.ledger, 'init');
+        expect(repeated.generation).toBe(1);
+        expect(repeated.commitOid).not.toBe(oldTip.commitOid);
+        expect(h.ledger.getRecovery()).toMatchObject({ id: pending.id, generation: 1, state: 'done', commitOid: repeated.commitOid });
+        expect((await h.repo.reconcile(h.ledger)).status).toBe('clean');
+      } finally { h.ledger.close(); }
+    }
+  });
+
   it('repairs missing refs and durable cuts at equal Git/ledger tips and preserves immutable versions', async () => {
     const h = await stack('promotion');
     try {
@@ -115,6 +138,35 @@ describe('durable state recovery', () => {
       expect(await h.repo.getUnitTip('u')).toBe(await h.repo.getTipCommit());
       expect(await h.repo.getRef(h.repo.unitCertRef('u'))).toBe(await h.repo.getTipCommit());
       expect(await h.repo.getRef(h.repo.safePointRef('cut-1'))).toBe(await h.repo.getTipCommit());
+      for (const ref of [h.repo.unitRef('u'), h.repo.unitCertRef('u')]) {
+        await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', ref, h.init.commitOid]);
+      }
+      await h.repo.reconcile(h.ledger);
+      expect(await h.repo.getUnitTip('u')).toBe(await h.repo.getTipCommit());
+      expect(await h.repo.getRef(h.repo.unitCertRef('u'))).toBe(await h.repo.getTipCommit());
+      await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', h.repo.unitVersionRef('u', 1), h.init.commitOid]);
+      await expect(h.repo.reconcile(h.ledger)).rejects.toBeInstanceOf(ImmutableRefConflictError);
+      expect(await h.repo.getRef(h.repo.unitVersionRef('u', 1))).toBe(h.init.commitOid);
+    } finally { h.ledger.close(); }
+  });
+
+  it('replays preserved tasks with the durable recovery tree as authored candidate', async () => {
+    const h = await stack('preserved-tree');
+    try {
+      h.ledger.upsertTask(0, { taskId: 't', unitId: 'u', ownedPaths: ['u'], dependsOn: [], status: 'pending' });
+      const recovery = h.ledger.beginRecovery({
+        id: 'retry:target:0', kind: 'retry', target: 'target', reason: 'retry', oldTip: h.init.commitOid, oldGeneration: 0,
+        targetCommit: h.init.commitOid, treeOid: h.init.treeOid, preservedUnitCerts: [],
+        preservedTasks: [{ taskId: 't', unitId: 'u', ownedPaths: ['u'], dependsOn: [] }],
+      });
+      h.repo.setFaultInjector({ afterGitCas: ({ kind }) => { if (kind === 'task') throw new Error('crash'); } });
+      await expect(h.repo.finishRecovery(h.ledger, recovery)).rejects.toThrow('crash');
+      expect(h.ledger.getRecovery()?.state).toBe('promoted');
+      const op = `${recovery.id}:task:t`;
+      expect(h.ledger.getIntent(op)?.candidateTree).toBe(h.init.treeOid);
+      h.repo.setFaultInjector();
+      await h.repo.reconcile(h.ledger);
+      expect(h.ledger.getTask('t')).toMatchObject({ status: 'integrated', authoredTree: h.init.treeOid });
     } finally { h.ledger.close(); }
   });
 
@@ -145,25 +197,57 @@ describe('durable state recovery', () => {
       let reads = 0;
       let guards = 0;
       let before = 0;
+      const events: string[] = [];
       const result = await queue.submitUnitBranch({
         opId: 'stable-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => {
           reads++;
-          if (reads === 2) await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage',
+          events.push('tips');
+          if (reads === 3) await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage',
             expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid, subject: 'advance while queued' });
           return {};
         },
-        validateBeforePublication: async () => { before++; },
+        validateBeforePublication: async () => { before++; events.push('guard'); },
         validateUnderWriterLock: async () => { guards++; return { ok: true }; },
         recordSafeCut: { nextCutName: () => 'cut-1' },
       });
       expect(result.status).toBe('merged');
       expect(guards).toBe(2);
       expect(before).toBe(2);
+      expect(events.indexOf('tips')).toBeLessThan(events.indexOf('guard'));
       expect(h.ledger.getIntent('stable-publication')?.state).toBe('committed');
       expect(h.ledger.getSafePoint('cut-1')).toBeDefined();
       if (result.status === 'merged') expect(result.receipt.opId).toBe('stable-publication');
+    } finally { h.ledger.close(); }
+  });
+
+  it('retries a WIP revision change from the prepublication guard without promoting it', async () => {
+    const h = await stack('wip-revision');
+    try {
+      const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
+      const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
+      let guards = 0;
+      const result = await queue.submitUnitBranch({
+        opId: 'wip-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        validateBeforePublication: async () => ++guards === 1 ? { ok: false, retryable: true, reason: 'WIP revision changed' } : { ok: true },
+      });
+      expect(result.status).toBe('merged');
+      expect(guards).toBe(2);
+      expect(h.ledger.getCommittedReceipts().filter((entry) => entry.receipt.opId === 'wip-publication')).toHaveLength(1);
+      guards = 0;
+      const thrown = await queue.submitUnitBranch({
+        opId: 'wip-thrown', generation: 0, planHash: 'plan', unitId: 'v', unitVersion: 1,
+        baseCommit: await h.repo.getTipCommit(), authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['v'], pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => ({}),
+        validateBeforePublication: async () => {
+          if (++guards === 1) throw Object.assign(new Error('revision changed'), { name: 'WipDependentsChangedError' });
+        },
+      });
+      expect(thrown.status).toBe('merged');
+      expect(guards).toBe(2);
     } finally { h.ledger.close(); }
   });
 
