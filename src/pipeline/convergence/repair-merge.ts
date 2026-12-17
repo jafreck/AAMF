@@ -1,0 +1,615 @@
+import { runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { randomUUID } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { GateFinding, GateResult } from '../../spec/contracts.js';
+import { ensureDir } from '../../util/fs.js';
+import { buildDiagnosticPack } from '../../verification/index.js';
+import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
+import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
+import { recordStageGates, runVerificationInLease } from './helpers.js';
+import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
+import { launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix } from '../types.js';
+import { buildRemediationSourceContext, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, type RemediationKind, type RemediationStage } from './repair-planning.js';
+
+export const MAX_MERGE_RESOLUTION_ATTEMPTS = 2;
+const MAX_INLINE_MERGE_PATCH_CHARS = 12_000;
+const MAX_FULL_MERGE_PATCH_CHARS = 256 * 1024;
+
+export interface CandidateVerificationResult {
+  readonly passed: boolean;
+  readonly results: readonly GateResult[];
+}
+
+export function snapshotRepairCandidate(
+  ctx: PipelineContext,
+  baseTree: string,
+  lease: WorktreeLease,
+  options: SnapshotLockfileOptions,
+) {
+  return snapshotWithManifestAwareLockfiles(ctx, baseTree, lease.path, options);
+}
+
+export function verifyRepairCandidate(
+  ctx: PipelineContext,
+  stage: RemediationStage,
+  scopeLabel: string,
+  lease: WorktreeLease,
+  treeOid: string,
+  changedManifestPaths: readonly string[],
+  label: string,
+  oracle: boolean,
+): Promise<CandidateVerificationResult> {
+  if (oracle) {
+    return runVerificationInLease(ctx, lease, treeOid, scopeLabel, {
+      stage,
+      warmCache: true,
+      changedManifestPaths,
+      recordInLedger: false,
+      promoteCacheSeed: true,
+    });
+  }
+  const waiver = convergenceWaiverOptions(stage);
+  return runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, waiver.waiverScopes);
+}
+
+export interface RepairPromotionInput {
+  readonly opId: string;
+  readonly baseCommit: string;
+  readonly baseTree: string;
+  readonly resultTree: string;
+  readonly subject: string;
+  readonly diffs?: readonly TreeDiffEntry[];
+  readonly verification?: CandidateVerificationResult;
+  readonly recordGates?: boolean;
+  readonly scopeLabel?: string;
+  readonly stage?: RemediationStage;
+}
+
+/** Sole integration authority for verified repair candidates; workers and merge reconciliation never promote. */
+export class RepairPromotionCoordinator {
+  constructor(private readonly ctx: PipelineContext) {}
+
+  async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
+    if (input.verification && !input.verification.passed) {
+      throw new Error(`Cannot promote unverified repair ${input.opId}`);
+    }
+    const diffs = input.diffs ?? await this.ctx.gitRepo.diffTrees(input.baseTree, input.resultTree);
+    const promoted = await this.ctx.gitRepo.promote(this.ctx.ledger, {
+      opId: input.opId,
+      generation: this.ctx.getGeneration(),
+      planHash: this.ctx.getRunPlanHash(),
+      kind: 'repair',
+      expectedParentCommit: input.baseCommit,
+      resultTreeOid: input.resultTree,
+      authoredDelta: authoredDeltaFromDiffs(diffs),
+      ...(input.recordGates && input.verification ? { gateEvidence: [...input.verification.results] } : {}),
+      subject: input.subject,
+    });
+    if (input.recordGates && input.verification && input.stage && input.scopeLabel) {
+      recordStageGates(this.ctx, input.stage, this.ctx.getGeneration(), input.scopeLabel, input.verification.results);
+    }
+    return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
+  }
+}
+
+export interface MergeCandidateWithResolutionInput {
+  readonly ctx: PipelineContext;
+  readonly stage: RemediationStage;
+  readonly kind: RemediationKind;
+  readonly label: string;
+  readonly candidateId: string;
+  readonly scopeLabel: string;
+  readonly round: number;
+  readonly baseTree: string;
+  readonly mergedCommit: string;
+  readonly mergedTree: string;
+  readonly candidateTree: string;
+  /**
+   * Optional verification result already obtained on `baseTree -> candidateTree`.
+   * Reused on the fast path (`mergedTree === baseTree`) to avoid redundant runs.
+   */
+  readonly preVerifiedCheck?: CandidateVerificationResult;
+  /** Lazily acquired warm check lease provider (reused across candidates). */
+  readonly getCheckLease: () => Promise<WorktreeLease>;
+  /** Full verification inside the check lease (manifest Tier 0 guards + build/lint/test/+oracle). */
+  readonly verifyInLease: (
+    lease: WorktreeLease,
+    treeOid: string,
+    changedManifestPaths: readonly string[],
+    suffix: string,
+  ) => Promise<CandidateVerificationResult>;
+  readonly lockfileOptions?: SnapshotLockfileOptions;
+  readonly assignedFindings?: readonly GateFinding[];
+  readonly targetUnitIds?: readonly string[];
+  readonly extraContextPaths?: readonly string[];
+  readonly diagDir?: string;
+  readonly extraReadOnlyDirs?: readonly string[];
+  readonly parentSpanId?: string;
+  readonly extraContractLines?: readonly string[];
+  /** Optional post-snapshot check (e.g. sibling-boundary guard); return error message to reject. */
+  readonly validateResolvedPaths?: (changedPaths: readonly string[]) => string | undefined;
+  readonly cancelMessage?: string;
+  readonly oracleInVerification?: boolean;
+}
+
+export type MergeCandidateWithResolutionResult =
+  | {
+      readonly status: 'merged';
+      readonly commitOid: string;
+      readonly treeOid: string;
+      readonly modifiedFiles: readonly string[];
+      readonly diffs: readonly TreeDiffEntry[];
+      readonly resolvedByAgent: boolean;
+      readonly initialFailureWasLintOnly: boolean;
+      readonly verify: CandidateVerificationResult;
+      readonly durationMs: number;
+      readonly costUsd: number;
+    }
+  | {
+      readonly status: 'no-edits';
+      readonly durationMs: number;
+      readonly costUsd: number;
+    }
+  | {
+      readonly status: 'conflicted' | 'regressed';
+      readonly conflictedPaths?: readonly string[];
+      readonly failedGates?: readonly string[];
+      readonly verify?: CandidateVerificationResult;
+      readonly error: string;
+      readonly durationMs: number;
+      readonly costUsd: number;
+    };
+
+function isLintOnlyFailure(results: readonly GateResult[]): boolean {
+  const failed = results.filter((r) => !r.passed);
+  return (
+    failed.length > 0
+    && failed.every((r) => r.evidence?.['gateKind'] === 'lint' || /-lint$/.test(r.gateName))
+  );
+}
+
+export async function listChangedManifestPaths(
+  ctx: PipelineContext,
+  fromTree: string,
+  toTree: string,
+): Promise<string[]> {
+  const diffs = await ctx.gitRepo.diffTrees(fromTree, toTree);
+  return diffs
+    .filter((d) => d.status !== 'D' && isEditableManifestPath(d.path, ctx.languagePack))
+    .map((d) => d.path);
+}
+
+/**
+ * Shared merge-and-reconcile helper used by BOTH Stage 4 parallel waves and
+ * Stage 4/5 parallel remediation batches:
+ *   1. Fast-path when `mergedTree === baseTree` (no 3-way merge needed).
+ *   2. `$0` `git merge-tree` when `mergedTree !== baseTree`, followed by full
+ *      in-lease verification before promotion.
+ *   3. On `git merge-tree` conflict OR post-merge verification failure, NEVER
+ *      silently discards the worker's work — launches a bounded Merge-Resolution
+ *      `resolver` agent (up to `MAX_MERGE_RESOLUTION_ATTEMPTS = 2`) with the
+ *      candidate diff patch, conflict/gate diagnostics, assigned findings, and
+ *      `Upstream Source Context`, verifies inside the lease, and returns the
+ *      reconciled tree preserving BOTH workers' edits for the coordinator.
+ */
+export async function mergeCandidateWithResolution(
+  input: MergeCandidateWithResolutionInput,
+): Promise<MergeCandidateWithResolutionResult> {
+  const {
+    ctx,
+    stage,
+    kind,
+    label,
+    candidateId,
+    scopeLabel,
+    round,
+    baseTree,
+    mergedCommit,
+    mergedTree,
+    candidateTree,
+    preVerifiedCheck,
+    getCheckLease,
+    verifyInLease,
+    lockfileOptions,
+    assignedFindings = [],
+    targetUnitIds,
+    extraContextPaths,
+    diagDir,
+    extraReadOnlyDirs = [],
+    parentSpanId,
+    extraContractLines = [],
+    validateResolvedPaths,
+    cancelMessage,
+    oracleInVerification = false,
+  } = input;
+
+  const cancelledError = (detail?: string): Error =>
+    new Error(
+      cancelMessage
+        ?? `Stage ${stage} merge reconciliation (${label}) cancelled${detail ? `: ${detail}` : ''}`,
+    );
+
+  if (ctx.signal?.aborted) {
+    throw cancelledError();
+  }
+
+  const stageTag = `stage${stage}`;
+  const generation = ctx.getGeneration();
+
+  const verifiedTree = async (
+    resultTreeOid: string,
+    verify: CandidateVerificationResult,
+    resolvedByAgent: boolean,
+    initialFailureWasLintOnly: boolean,
+    durationMs: number,
+    costUsd: number,
+  ): Promise<MergeCandidateWithResolutionResult> => {
+    const diffs = await ctx.gitRepo.diffTrees(mergedTree, resultTreeOid);
+    const modifiedFiles = diffs.map((d) => d.path);
+    return {
+      status: 'merged',
+      commitOid: mergedCommit,
+      treeOid: resultTreeOid,
+      modifiedFiles,
+      diffs,
+      resolvedByAgent,
+      initialFailureWasLintOnly,
+      verify,
+      durationMs,
+      costUsd,
+    };
+  };
+
+  let trigger: 'merge-conflict' | 'post-merge-verification-failed' | undefined;
+  let conflictedPaths: readonly string[] = [];
+  let proposedTree: string | undefined;
+  let latestVerify: CandidateVerificationResult | undefined;
+  let initialFailureWasLintOnly = false;
+  let checkLease: WorktreeLease | undefined;
+
+  if (mergedTree === baseTree) {
+    if (candidateTree === mergedTree) {
+      return { status: 'no-edits', durationMs: 0, costUsd: 0 };
+    }
+    if (preVerifiedCheck?.passed) {
+      return verifiedTree(candidateTree, preVerifiedCheck, false, false, 0, 0);
+    }
+    proposedTree = candidateTree;
+    checkLease = await getCheckLease();
+    await ctx.gitRepo.materializeTreeToDir(proposedTree, checkLease.path);
+    const changedManifests = await listChangedManifestPaths(ctx, mergedTree, proposedTree);
+    latestVerify = await verifyInLease(checkLease, proposedTree, changedManifests, '');
+    if (ctx.signal?.aborted) {
+      throw cancelledError();
+    }
+    if (latestVerify.passed) {
+      return verifiedTree(proposedTree, latestVerify, false, false, 0, 0);
+    }
+    trigger = 'post-merge-verification-failed';
+    initialFailureWasLintOnly = isLintOnlyFailure(latestVerify.results);
+  } else {
+    const mergeRes = await ctx.gitRepo.mergeTrees(baseTree, mergedTree, candidateTree);
+    if (mergeRes.clean && mergeRes.treeOid) {
+      if (mergeRes.treeOid === mergedTree) {
+        return { status: 'no-edits', durationMs: 0, costUsd: 0 };
+      }
+      proposedTree = mergeRes.treeOid;
+      checkLease = await getCheckLease();
+      await ctx.gitRepo.materializeTreeToDir(proposedTree, checkLease.path);
+      const changedManifests = await listChangedManifestPaths(ctx, mergedTree, proposedTree);
+      latestVerify = await verifyInLease(checkLease, proposedTree, changedManifests, '');
+      if (ctx.signal?.aborted) {
+        throw cancelledError();
+      }
+      if (latestVerify.passed) {
+        return verifiedTree(proposedTree, latestVerify, false, false, 0, 0);
+      }
+      trigger = 'post-merge-verification-failed';
+      initialFailureWasLintOnly = isLintOnlyFailure(latestVerify.results);
+    } else {
+      trigger = 'merge-conflict';
+      conflictedPaths = mergeRes.conflictedPaths;
+      checkLease = await getCheckLease();
+      await ctx.gitRepo.materializeTreeToDir(mergedTree, checkLease.path);
+    }
+  }
+
+  // Merge conflict or post-merge verification failure -> launch bounded
+  // Merge-Resolution `resolver` agent instead of silently discarding work!
+  const candidateDiffFull = await ctx.gitRepo
+    .diffTreesPatch(baseTree, candidateTree, undefined, MAX_FULL_MERGE_PATCH_CHARS)
+    .catch(() => '');
+  const diffExceedsInline = candidateDiffFull.length > MAX_INLINE_MERGE_PATCH_CHARS;
+  const inlinePatch = diffExceedsInline
+    ? `${candidateDiffFull.slice(0, MAX_INLINE_MERGE_PATCH_CHARS)}\n... [truncated ${candidateDiffFull.length - MAX_INLINE_MERGE_PATCH_CHARS} chars; see full patch file]`
+    : candidateDiffFull;
+
+  let ephemeralPatchDir: string | undefined;
+  let fullPatchFilePath: string | undefined;
+  if (diffExceedsInline && candidateDiffFull.length > 0) {
+    const targetDir =
+      diagDir ?? join(ctx.stateDir, 'merge-diagnostics', `${stageTag}-${randomUUID().slice(0, 8)}`);
+    if (!diagDir) {
+      ephemeralPatchDir = targetDir;
+    }
+    await ensureDir(targetDir);
+    const safeId = candidateId.replace(/[^A-Za-z0-9._-]+/g, '_');
+    fullPatchFilePath = join(targetDir, `candidate-${safeId}-r${round}.patch`);
+    await writeFile(fullPatchFilePath, candidateDiffFull, 'utf-8');
+  }
+
+  const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+  const candidateAuthoredPaths = (await ctx.gitRepo.diffTrees(baseTree, candidateTree)).map(
+    (d) => d.path,
+  );
+  const earlierDiffs = mergedTree === baseTree ? [] : await ctx.gitRepo.diffTrees(baseTree, mergedTree);
+  const candidatePaths = new Set(candidateAuthoredPaths);
+  const earlierPaths = new Set(earlierDiffs.map((d) => d.path));
+  const assertPreservedEdits = async (resultTree: string): Promise<string | undefined> => {
+    if (earlierPaths.size === 0) return undefined;
+    const remaining = new Set((await ctx.gitRepo.diffTrees(baseTree, resultTree)).map((d) => d.path));
+    const reverted = [...earlierPaths].filter((path) => !remaining.has(path));
+    if (reverted.length > 0) return `Merge-resolution reverted earlier edits: ${reverted.join(', ')}`;
+    const conflicts = conflictedPaths.filter((path) => earlierPaths.has(path) && candidatePaths.has(path));
+    if (conflicts.length === 0) return undefined;
+    const earlierUnchanged = new Set((await ctx.gitRepo.diffTrees(mergedTree, resultTree)).map((d) => d.path));
+    const candidateUnchanged = new Set((await ctx.gitRepo.diffTrees(candidateTree, resultTree)).map((d) => d.path));
+    const chosen = conflicts.filter((path) => !earlierUnchanged.has(path) || !candidateUnchanged.has(path));
+    return chosen.length > 0 ? `Merge-resolution chose only one side of conflicted edits: ${chosen.join(', ')}` : undefined;
+  };
+  const sourceContextSection = buildRemediationSourceContext(ctx, kind, {
+    targetUnitIds,
+    findings: assignedFindings,
+    extraPaths: [...(extraContextPaths ?? []), ...candidateAuthoredPaths],
+  });
+  const mergeSpanKind = stage === 4 ? 'stage4-merge-resolve' : 'stage5-merge-resolve';
+
+  let totalDurationMs = 0;
+  let totalCostUsd = 0;
+  let lastError =
+    trigger === 'merge-conflict'
+      ? `3-way merge conflict${conflictedPaths.length > 0 ? `: ${conflictedPaths.slice(0, 4).join(', ')}` : ''}`
+      : `Post-merge verification failed (${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ') || 'unknown'})`;
+
+  ctx.logger.warn(
+    `Stage ${stage} (${scopeLabel}, round ${round}) candidate "${label}" hit ${trigger === 'merge-conflict' ? `3-way merge conflict (${conflictedPaths.join(', ') || 'unknown paths'})` : `post-merge verification failure [${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ')}]`}; launching bounded merge-resolution agent (up to ${MAX_MERGE_RESOLUTION_ATTEMPTS} attempt(s))`,
+  );
+
+  const accumulatedMergeVerifyFindings: GateFinding[] = [];
+  try {
+    for (
+      let mergeAttempt = 1;
+      mergeAttempt <= MAX_MERGE_RESOLUTION_ATTEMPTS && !ctx.signal?.aborted;
+      mergeAttempt++
+    ) {
+      if (latestVerify) {
+        accumulatedMergeVerifyFindings.push(
+          ...latestVerify.results.filter((r) => !r.passed).flatMap((r) => r.findings),
+        );
+      }
+      const failedGatesNow = (latestVerify?.results ?? [])
+        .filter((r) => !r.passed)
+        .map((r) => r.gateName);
+      const gateDiagnostics = latestVerify
+        ? formatFullStage4Diagnostics(latestVerify.results, MAX_GATE_ERROR_CHARS)
+        : '';
+      const gatePack = latestVerify ? buildDiagnosticPack(latestVerify.results) : undefined;
+
+      const reasonSummary =
+        trigger === 'merge-conflict' && mergeAttempt === 1
+          ? `3-way git merge-tree conflicted on path(s): ${conflictedPaths.join(', ') || '(see candidate diff)'}. The worktree currently holds the clean already-landed \`mergedTree\` with zero conflict markers.`
+          : `Post-merge verification failed on gate(s): ${failedGatesNow.join(', ') || 'unknown'}. The worktree currently holds the merged candidate code.`;
+
+      const contractLines = [
+        `You are executing in **Stage ${stage} Merge-Resolution Mode** (attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) for candidate \`${label}\` (\`${candidateId}\`).`,
+        '**CRITICAL CONTRACT — PRESERVE ALREADY-LANDED CHANGES**: The current worktree contains already-verified changes from earlier parallel workers in `mergedTree`. You MUST **preserve ALL already-landed changes** while integrating this worker\'s verified fix from the Candidate Diff below.',
+        `Reason reconciliation is required: ${reasonSummary}`,
+        '**NEVER revert earlier sibling fixes, NEVER weaken assertions, and NEVER emit `apiChangeRequest`.**',
+        ...(fullPatchFilePath
+          ? [`Full untruncated candidate patch is available read-only at: \`${fullPatchFilePath}\``]
+          : []),
+        ...extraContractLines,
+        `Verify all workspace gates (${oracleInVerification ? 'build, lint, test, and oracle' : 'build, lint, and test'}) pass cleanly before finishing.`,
+      ];
+
+      const extraSections: Record<string, string> = {
+        [`Stage ${stage} Merge-Resolution Mode`]: contractLines.join('\n'),
+      };
+      if (inlinePatch.trim().length > 0) {
+        extraSections['Verified Candidate Diff Patch (Integrate onto Current Worktree)'] =
+          `\`\`\`diff\n${inlinePatch.trimEnd()}\n\`\`\``;
+      }
+      if (assignedFindings.length > 0) {
+        extraSections['Assigned Findings for This Candidate'] = assignedFindings
+          .map(formatRawFindingBlock)
+          .join('\n');
+      }
+      if (sourceContextSection) {
+        extraSections['Upstream Source Context'] = sourceContextSection;
+      }
+
+      const diagFindings =
+        gatePack && gatePack.findings.length > 0
+          ? gatePack.findings.map((f) => ({
+              id: f.id,
+              severity: f.severity,
+              category: f.category,
+              message: f.message,
+              ...(f.filePath ? { filePath: f.filePath } : {}),
+              ...(f.line !== undefined ? { line: f.line } : {}),
+              ...(f.suggestedFix ? { suggestedFix: f.suggestedFix } : {}),
+            }))
+          : assignedFindings;
+
+      const prompt = await ctx.promptAssembler.assemble({
+        role: 'resolver',
+        ...(workspaceUnit ? { unit: workspaceUnit } : {}),
+        taskContext: { extraSections },
+        diagnosticPack: {
+          attempt: mergeAttempt,
+          reason:
+            trigger === 'merge-conflict' && mergeAttempt === 1
+              ? `Stage ${stage} merge conflict integrating candidate "${label}" (${conflictedPaths.join(', ') || 'shared files'})`
+              : `Stage ${stage} post-merge verification failure integrating candidate "${label}" (${failedGatesNow.join(', ') || 'verification failed'})`,
+          commandOutput:
+            gateDiagnostics
+            || gatePack?.commandOutput
+            || gatePack?.summary
+            || (conflictedPaths.length > 0
+              ? `Conflicted paths during 3-way merge: ${conflictedPaths.join(', ')}`
+              : '3-way merge conflict'),
+          findings: diagFindings,
+        },
+      });
+
+      const resolved = await runWithSpan(
+        ctx,
+        {
+          stage,
+          kind: mergeSpanKind,
+          ...(parentSpanId ? { parentSpanId } : {}),
+          label: `Stage ${stage} merge-resolve ${label} (${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS})`,
+          meta: {
+            round,
+            attempt: mergeAttempt,
+            scopeLabel,
+            candidateId,
+            label,
+            trigger,
+            ...(conflictedPaths.length > 0 ? { conflictedPaths: [...conflictedPaths] } : {}),
+          },
+        },
+        async () => {
+          ctx.progress.notify();
+          return launchStageAgent(ctx, {
+            role: 'resolver',
+            stage,
+            generation,
+            taskId: `${stageTag}-merge-resolve-${candidateId}-r${round}-a${mergeAttempt}`,
+            prompt,
+            workspace: checkLease!,
+            readOnlyDirs: [
+              ...extraReadOnlyDirs,
+              ...(diagDir ? [diagDir] : []),
+              ...(ephemeralPatchDir ? [ephemeralPatchDir] : []),
+            ],
+            attempt: mergeAttempt,
+            retryKind: 'localized-fix',
+          });
+        },
+      );
+
+      totalDurationMs += resolved.invocation.durationMs;
+      totalCostUsd += resolved.invocation.costUsd;
+
+      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
+        throw cancelledError(resolved.error);
+      }
+      const canPreservePartial =
+        !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
+      if (!resolved.ok && !canPreservePartial) {
+        lastError = `Merge-resolution agent failed: ${resolved.error}`;
+        ctx.logger.warn(
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) failed: ${resolved.error}`,
+        );
+        continue;
+      }
+
+      const mergeLockfileOptions: SnapshotLockfileOptions = {
+        ...(lockfileOptions?.expectedPaths ? { expectedPaths: lockfileOptions.expectedPaths } : {}),
+        findings: [
+          ...(lockfileOptions?.findings ?? []),
+          ...accumulatedMergeVerifyFindings,
+        ],
+      };
+      const snap = await snapshotRepairCandidate(
+        ctx,
+        mergedTree,
+        checkLease!,
+        mergeLockfileOptions,
+      );
+      if (snap.treeOid === mergedTree) {
+        lastError = 'Merge-resolution agent produced zero promotable edits relative to mergedTree';
+        ctx.logger.warn(
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) made zero edits; keeping earlier edits`,
+        );
+        continue;
+      }
+
+      const preservationError = await assertPreservedEdits(snap.treeOid);
+      if (preservationError) {
+        lastError = preservationError;
+        ctx.logger.warn(`Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) rejected: ${preservationError}`);
+        await ctx.gitRepo.materializeTreeToDir(proposedTree ?? mergedTree, checkLease!.path);
+        continue;
+      }
+
+      if (validateResolvedPaths) {
+        const deltaPaths = (await ctx.gitRepo.diffTrees(mergedTree, snap.treeOid)).map(
+          (d) => d.path,
+        );
+        const violation = validateResolvedPaths(deltaPaths);
+        if (violation) {
+          lastError = violation;
+          ctx.logger.warn(
+            `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) rejected: ${violation}`,
+          );
+          break;
+        }
+      }
+
+      const recheck = await verifyInLease(
+        checkLease!,
+        snap.treeOid,
+        snap.changedManifestPaths,
+        `-merge-resolve-a${mergeAttempt}`,
+      );
+      if (ctx.signal?.aborted) {
+        throw cancelledError();
+      }
+
+      latestVerify = recheck;
+      if (recheck.passed) {
+        ctx.logger.info(
+          `Stage ${stage} merge-resolution (${label}) succeeded on attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}; verified reconciled tree`,
+        );
+        return verifiedTree(
+          snap.treeOid,
+          recheck,
+          true,
+          initialFailureWasLintOnly,
+          totalDurationMs,
+          totalCostUsd,
+        );
+      }
+
+      const failedNames = recheck.results
+        .filter((r) => !r.passed)
+        .map((r) => r.gateName)
+        .join(', ');
+      lastError = `Post-reconciliation verification failed [${failedNames || 'unknown'}]`;
+      ctx.logger.warn(
+        `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) still failed verification [${failedNames}]`,
+      );
+    }
+
+    const failedGates = (latestVerify?.results ?? [])
+      .filter((r) => !r.passed)
+      .map((r) => r.gateName);
+
+    return {
+      status: trigger === 'merge-conflict' ? 'conflicted' : 'regressed',
+      ...(conflictedPaths.length > 0 ? { conflictedPaths } : {}),
+      ...(failedGates.length > 0 ? { failedGates } : {}),
+      ...(latestVerify ? { verify: latestVerify } : {}),
+      error: lastError,
+      durationMs: totalDurationMs,
+      costUsd: totalCostUsd,
+    };
+  } finally {
+    if (ephemeralPatchDir) {
+      await rm(ephemeralPatchDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
