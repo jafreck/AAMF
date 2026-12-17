@@ -5,7 +5,7 @@ import { ArchitectOutputSchema } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
-import { MockAdapter, createFailCapableMockSandbox as createMockSandbox, createFakeSourceIndex, createStage3Harness, writeTargetFile } from '../helpers/stage3-harness.js';
+import { MockAdapter, createFailCapableMockSandbox as createMockSandbox, createFakeSourceIndex, createStage3Harness, passingTaskAudit, writeTargetFile } from '../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-regressions');
 
@@ -61,6 +61,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
           return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
         }
         if (req.role === 'auditor') {
+          if (req.taskId) return { json: passingTaskAudit };
           auditCalls += 1;
           if (auditCalls === 1) {
             return {

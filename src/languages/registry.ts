@@ -21,6 +21,7 @@ import {
 import {
   BUILT_IN_SCOPED_TEST_BUILDERS,
   BUILT_IN_SERIAL_TEST_BUILDERS,
+  hasPassingAuthoredRustTest,
 } from './test-policy.js';
 import { resolveLanguageMetadata } from './metadata.js';
 import { BUILT_IN_SCAFFOLDERS, scaffoldGeneric } from './scaffolders.js';
@@ -30,6 +31,7 @@ import type {
   LanguageManifestWiringFn,
   LanguageOfflineVerifyFlagFn,
   LanguagePack,
+  LanguageAuthoredTestAttributionFn,
   LanguagePackOverrides,
   ModuleSyncResult,
   SyncModuleTreeOptions,
@@ -37,6 +39,10 @@ import type {
 
 const BUILT_IN_MODULE_SYNCS: Readonly<Record<string, LanguageModuleSyncFn>> = {
   rust: syncRustModuleTree,
+};
+
+const BUILT_IN_AUTHORED_TEST_ATTRIBUTION: Readonly<Record<string, LanguageAuthoredTestAttributionFn>> = {
+  rust: hasPassingAuthoredRustTest,
 };
 
 const BUILT_IN_MANIFEST_WIRING: Readonly<Record<string, LanguageManifestWiringFn>> = {
@@ -97,6 +103,7 @@ export function resolveTargetLanguagePack(
     mergeManifestWiring: BUILT_IN_MANIFEST_WIRING[metadata.id],
     buildSerialTestCommand: BUILT_IN_SERIAL_TEST_BUILDERS[metadata.id],
     buildScopedTestCommand: BUILT_IN_SCOPED_TEST_BUILDERS[metadata.id],
+    hasPassingAuthoredTest: BUILT_IN_AUTHORED_TEST_ATTRIBUTION[metadata.id],
     resolveModuleCandidates: BUILT_IN_MODULE_CANDIDATE_RESOLVERS[metadata.id],
     applyOfflineVerifyFlag: BUILT_IN_OFFLINE_VERIFY_HOOKS[metadata.id],
   };
