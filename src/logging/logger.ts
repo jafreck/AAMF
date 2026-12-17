@@ -2,7 +2,7 @@ import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import chalk from 'chalk';
 import { format } from 'date-fns';
-import { LogLevel, LogEntry, RuntimeEvent } from './events.js';
+import type { LogLevel, LogEntry } from './events.js';
 
 const LEVEL_PRIORITY: Record<LogLevel, number> = {
   debug: 0,
@@ -32,13 +32,7 @@ export class Logger {
   private readonly logDir: string;
   private readonly minLevel: number;
   private readonly consoleEnabled: boolean;
-  private source = 'runtime';
-  private phase?: number;
-  private taskId?: string;
-  private runId?: string;
-  private invocationId?: string;
-  private agent?: string;
-  private attempt?: number;
+  private readonly source: string;
   private dirReady = false;
 
   /**
@@ -57,50 +51,15 @@ export class Logger {
       this.consoleEnabled = optsOrParent.consoleEnabled;
       this.dirReady = optsOrParent.dirReady;
       this.source = source!;
-      this.runId = optsOrParent.runId;
-      this.invocationId = optsOrParent.invocationId;
-      this.agent = optsOrParent.agent;
-      this.attempt = optsOrParent.attempt;
-      this.phase = optsOrParent.phase;
-      this.taskId = optsOrParent.taskId;
       // Share the write state with parent so all children serialize through one queue.
       this.writeState = optsOrParent.writeState;
     } else {
       this.logDir = optsOrParent.logDir;
       this.minLevel = LEVEL_PRIORITY[optsOrParent.level];
       this.consoleEnabled = optsOrParent.console;
+      this.source = 'runtime';
       this.writeState = { chain: Promise.resolve() };
     }
-  }
-
-  /* ── context setters ─────────────────────────────────────── */
-
-  setSource(source: string): void {
-    this.source = source;
-  }
-
-  setPhase(phase: number): void {
-    this.phase = phase;
-  }
-
-  setTaskId(taskId?: string): void {
-    this.taskId = taskId;
-  }
-
-  setRunId(runId: string): void {
-    this.runId = runId;
-  }
-
-  setInvocationId(invocationId: string): void {
-    this.invocationId = invocationId;
-  }
-
-  setAgent(agent: string): void {
-    this.agent = agent;
-  }
-
-  setAttempt(attempt: number): void {
-    this.attempt = attempt;
   }
 
   /* ── level helpers ───────────────────────────────────────── */
@@ -119,13 +78,6 @@ export class Logger {
 
   error(message: string, data?: Record<string, unknown>): void {
     this.log('error', message, data);
-  }
-
-  /* ── typed events ────────────────────────────────────────── */
-
-  event(ev: RuntimeEvent): void {
-    const { type, ...rest } = ev;
-    this.log('info', type, rest as Record<string, unknown>);
   }
 
   /* ── child logger ────────────────────────────────────────── */
@@ -155,12 +107,6 @@ export class Logger {
       timestamp: now.toISOString(),
       level,
       source: this.source,
-      ...(this.phase !== undefined && { phase: this.phase }),
-      ...(this.taskId !== undefined && { taskId: this.taskId }),
-      ...(this.runId !== undefined && { runId: this.runId }),
-      ...(this.invocationId !== undefined && { invocationId: this.invocationId }),
-      ...(this.agent !== undefined && { agent: this.agent }),
-      ...(this.attempt !== undefined && { attempt: this.attempt }),
       message,
       ...(data !== undefined && { data }),
     };
@@ -169,14 +115,7 @@ export class Logger {
       const time = format(now, 'HH:mm:ss');
       const tag = level.toUpperCase().padEnd(5);
       const colorize = LEVEL_COLOR[level];
-      const tags: string[] = [];
-      if (this.runId) tags.push(`run=${this.runId}`);
-      if (this.invocationId) tags.push(`inv=${this.invocationId}`);
-      if (this.phase !== undefined) tags.push(`phase=${this.phase}`);
-      if (this.taskId) tags.push(`task=${this.taskId}`);
-      if (this.agent) tags.push(`agent=${this.agent}`);
-      const corr = tags.length > 0 ? ' ' + chalk.dim(tags.join(' ')) : '';
-      const line = `${chalk.dim(`[${time}]`)} ${colorize(tag)} ${chalk.cyan(this.source)}${corr}: ${message}`;
+      const line = `${chalk.dim(`[${time}]`)} ${colorize(tag)} ${chalk.cyan(this.source)}: ${message}`;
       // eslint-disable-next-line no-console
       console.log(line);
     }
