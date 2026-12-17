@@ -47,6 +47,32 @@ describe('Language Pack lint policy', () => {
     expect(relaxRustDeadCodeLintCommand('cargo clippy --message "$(echo x)"')).toBeUndefined();
   });
 
+  it('keeps shell comments inside ordinary substitutions through newline without confusing quoted or embedded hashes', () => {
+    const example = 'echo $(echo hi # ) && cargo check\n) && cargo build';
+    expect(applyOfflineVerifyFlag('rust', example, true)).toBe(`${example} --offline`);
+    const nested = 'echo "$(echo hi # ) && cargo check\n$(echo nested # ) && cargo test\n))" && cargo clippy';
+    expect(applyOfflineVerifyFlag('rust', nested, true)).toBe(`${nested} --offline`);
+    for (const command of [
+      'echo $(echo hi # )\n) && cargo build',
+      'echo $(echo hi # ) && cargo check\n) && cargo build',
+      'echo $(echo hi # )\n# ) && cargo check\n) && cargo build',
+      'echo $(echo hi;# ) && cargo check\n) && cargo build',
+      'echo $(echo hi | # ) && cargo check\ncat) && cargo build',
+      'echo $(echo hi # ) && cargo check\n) && cargo build # cargo test',
+      'echo $(echo "quoted # ) && cargo check") && cargo build',
+      "echo $(echo 'quoted # ) && cargo check') && cargo build",
+      'echo $(echo word#literal) && cargo build',
+      'echo $(echo word\\#literal) && cargo build',
+      'echo $((16#FF)) && cargo build',
+    ]) {
+      expect(applyOfflineVerifyFlag('rust', command, true), command).toBe(
+        command.includes('# cargo test') ? command.replace('cargo build', 'cargo build --offline') : `${command} --offline`,
+      );
+    }
+    const unterminated = 'echo $(echo hi # ) && cargo check';
+    expect(applyOfflineVerifyFlag('rust', unterminated, true)).toBe(unterminated);
+  });
+
   describe('relaxRustDeadCodeLintCommand', () => {
     it('appends -A dead_code after -- for cargo clippy commands', () => {
       expect(

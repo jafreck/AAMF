@@ -36,19 +36,37 @@ function shellSubstitutionEnd(command: string, start: number): number {
   }
   let depth = 1;
   let quote: '\'' | '"' | null = null;
+  let tokenStart = true;
+  const ordinary = command[start + 2] !== '(';
   for (let i = start + 2; i < command.length; i++) {
     const ch = command[i]!;
-    if (ch === '\\' && quote !== '\'') { i++; continue; }
+    if (ch === '\\' && quote !== '\'') {
+      if (command[i + 1] !== '\n') tokenStart = false;
+      i++;
+      continue;
+    }
     if (quote === '\'') { if (ch === '\'') quote = null; continue; }
     if (quote === '"') {
       if (ch === '"') quote = null;
       else if (ch === '`' || (ch === '$' && command[i + 1] === '(')) i = shellSubstitutionEnd(command, i) - 1;
       continue;
     }
-    if (ch === '\'' || ch === '"') { quote = ch; continue; }
-    if (ch === '`' || (ch === '$' && command[i + 1] === '(')) { i = shellSubstitutionEnd(command, i) - 1; continue; }
+    if (ch === '#' && ordinary && tokenStart) {
+      const end = command.indexOf('\n', i);
+      if (end < 0) return command.length;
+      i = end;
+      tokenStart = true;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; tokenStart = false; continue; }
+    if (ch === '`' || (ch === '$' && command[i + 1] === '(')) {
+      i = shellSubstitutionEnd(command, i) - 1;
+      tokenStart = false;
+      continue;
+    }
     if (ch === '(') depth++;
     else if (ch === ')' && --depth === 0) return i + 1;
+    tokenStart = /\s/.test(ch) || /[;|&()<>]/.test(ch);
   }
   return command.length;
 }
