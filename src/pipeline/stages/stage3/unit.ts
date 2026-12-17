@@ -8,7 +8,7 @@ import {
   type PriorityWorkerPool, buildScipSharedTypeInventory, normalizeSourcePath, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
 import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
-  type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type TaskSpec, type UnitCertificate, type UnitAuditWip, type UnitWipState, type UnitWipWiringEntry, } from '../../../spec/index.js';
+  type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type GateResult, type PromotionReceipt, type TaskSpec, type UnitCertificate, type UnitAuditWip, type UnitWipState, type UnitWipWiringEntry, } from '../../../spec/index.js';
 import { buildDiagnosticPack, formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../../verification/index.js';
 import {
   UnitLocalMergeQueue, type UnitRebaseVerifyContext, type UnitRebaseVerifyResult, type WorktreeLease, } from '../../../workspace/index.js';
@@ -30,6 +30,58 @@ import {
 } from './shared.js';
 
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;
+const UNIT_PUBLICATION_GATE = 'unit-publication-operation';
+
+function unitPublicationOperationId(runId: string, generation: number, unitId: string, candidateTree: string): string {
+  return `unit-publish:${createHash('sha256').update(JSON.stringify([runId, generation, unitId, candidateTree])).digest('hex')}`;
+}
+
+function markUnitPublication(gates: readonly GateResult[], operationId: string, unitId: string, treeOid: string): GateResult[] {
+  if (gates.length === 0) return [{
+    gateName: `${UNIT_PUBLICATION_GATE}:${unitId}`, tier: 2, passed: true, treeOid, durationMs: 0,
+    findings: [], evidence: { operationId },
+  }];
+  return gates.map((gate, index) => index === 0 ? { ...gate, evidence: { ...gate.evidence, operationId } } : gate);
+}
+
+function matchesUnitPublication(receipt: PromotionReceipt, operationId: string, unitId: string): boolean {
+  return receipt.kind === 'unit-publish' && receipt.unitId === unitId
+    && (receipt.opId === operationId || receipt.gateEvidence.some((gate) => gate.evidence?.['operationId'] === operationId));
+}
+
+/** Clear only the WIP revision whose candidate was actually published (also safe after reconcile). */
+export async function cleanupPublishedUnitWip(
+  ctx: PipelineContext,
+  unitId: string,
+  generation: number,
+  expectedCommit?: string,
+  published?: PromotionReceipt,
+): Promise<void> {
+  const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() });
+  if (!wip || (expectedCommit !== undefined && wip.commitOid !== expectedCommit)) return;
+  const operationId = unitPublicationOperationId(ctx.runId, generation, unitId, wip.treeOid);
+  if (published && matchesUnitPublication(published, operationId, unitId)) {
+    await ctx.gitRepo.clearUnitWip(unitId, generation, wip.commitOid);
+    return;
+  }
+  const cert = ctx.ledger.getUnit(unitId)?.cert;
+  if (cert?.commitOid) {
+    const receipt = await ctx.gitRepo.readReceipt(cert.commitOid).catch(() => undefined);
+    if (receipt && matchesUnitPublication(receipt, operationId, unitId)) {
+      await ctx.gitRepo.clearUnitWip(unitId, generation, wip.commitOid);
+      return;
+    }
+    if (cert.treeOid === wip.treeOid) {
+      await ctx.gitRepo.clearUnitWip(unitId, generation, wip.commitOid);
+      return;
+    }
+  }
+  const tip = await ctx.gitRepo.getTipCommit();
+  const receipts = await ctx.gitRepo.listReceiptsSince(wip.state.forkCommit, tip).catch(() => []);
+  if (receipts.some(({ receipt }) => matchesUnitPublication(receipt, operationId, unitId))) {
+    await ctx.gitRepo.clearUnitWip(unitId, generation, wip.commitOid);
+  }
+}
 
 function computeProfileFingerprint(ctx: PipelineContext): string {
   return createHash('sha256')
@@ -1337,6 +1389,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
     // with ZERO TOCTOU dependency-vector rebase/re-verify!
     const existingRow = ctx.ledger.getUnit(unit.id);
     const unitVersion = Math.max(1, (existingRow?.unitVersion ?? 0) + 1);
+    const operationId = unitPublicationOperationId(ctx.runId, generation, unit.id, currentUnitTreeOid);
     const profileFingerprint = computeProfileFingerprint(ctx);
     const prereqContracts: Record<string, string> = {};
     for (const depId of unit.dependsOn) {
@@ -1358,6 +1411,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
         ctx.mergeQueue.submitUnitBranch({
       generation,
       planHash: runPlanHash,
+      ...{ opId: operationId },
       kind: 'unit-publish',
       unitId: unit.id,
       unitVersion,
@@ -1365,7 +1419,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       authoredTreeOid: currentUnitTreeOid,
       ownedUnitPaths: [unit.targetPath],
       pinnedDependencyVersions,
-      initialGateResults: gateOutcome.checks,
+      initialGateResults: markUnitPublication(gateOutcome.checks, operationId, unit.id, currentUnitTreeOid),
       cacheKey: ctx.cacheKey,
       subject: `aamf: unit ${unit.id}@v${unitVersion} (${gateOutcome.certStatus})`,
       getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit, branch.forkCommit),
@@ -1546,7 +1600,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
     }
 
     // Delete durable WIP ref ONLY after publication succeeded (CAS-fenced).
-    await ctx.gitRepo.clearUnitWip(unit.id, generation, checkpoint.commit).catch(() => undefined);
+    await cleanupPublishedUnitWip(ctx, unit.id, generation, checkpoint.commit, publish.receipt).catch(() => undefined);
 
     const cert: UnitCertificate = publishedCert ?? ctx.ledger.getUnit(unit.id)!.cert!;
 
@@ -1595,6 +1649,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
     try {
       await releaseUnitLease();
     } finally {
+      await cleanupPublishedUnitWip(ctx, unit.id, generation, checkpoint.commit).catch(() => undefined);
       releaseUnitSlot();
     }
   }

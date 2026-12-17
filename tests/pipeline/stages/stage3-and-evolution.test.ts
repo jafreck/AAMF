@@ -37,6 +37,7 @@ import { AamfRuntime, sanitizeStepBLeafWiringDelta } from '../../../src/pipeline
 import { ApiEvolutionCoordinator } from '../../../src/pipeline/units/api-evolution.js';
 import { UnitBranch } from '../../../src/pipeline/units/branch.js';
 import { withScopedUnitWiring } from '../../../src/pipeline/units/wiring.js';
+import { cleanupPublishedUnitWip } from '../../../src/pipeline/stages/stage3/unit.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import {
   FakeGitWorkspaceRepo,
@@ -227,6 +228,101 @@ afterAll(async () => {
 });
 
 describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
+  it('normal unit publication uses a stable candidate operation and clears WIP safely after Git CAS', async () => {
+    const root = await makeTempDir('unit-publish-cas-wip');
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(int x) { return x; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'unit-publish-cas-wip', source: { path: sourceDir, language: 'c' },
+      target: { outputPath: targetDir, language: 'rust', commands: { build: 'mock-build', test: 'mock-test' } },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      agents: { runtime: 'replay', concurrency: 1 }, pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const candidateIds: string[] = [];
+    let publicationCount = 0;
+    let implementerCalls = 0;
+    let crash = true;
+    let publicationCommit = '';
+    let orphan: Awaited<ReturnType<FakeGitWorkspaceRepo['loadUnitWip']>>;
+    const original = Object.getOwnPropertyDescriptor(MergeQueue.prototype, 'submitUnitBranch')!.value as MergeQueue['submitUnitBranch'];
+    const spy = vi.spyOn(MergeQueue.prototype, 'submitUnitBranch').mockImplementation(function (this: MergeQueue, candidate) {
+      if (candidate.unitId === 'pubcore') {
+        const id = (candidate as typeof candidate & { readonly opId?: string }).opId;
+        if (id) candidateIds.push(id);
+      }
+      return original.call(this, candidate);
+    });
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions, runId: 'run-unit-publish-cas-wip', backend: new MockAdapter(),
+      faultInjector: { afterGitCas: async ({ kind, unitId, commitOid }) => {
+        if (kind !== 'unit-publish' || unitId !== 'pubcore') return;
+        publicationCount++;
+        publicationCommit = commitOid;
+        if (crash) {
+          crash = false;
+          const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-unit-publish-cas-wip' });
+          const ledger = new RunLedger(join(stateDir, 'run.db'));
+          try {
+            const meta = ledger.getRunMeta()!;
+            orphan = await repo.loadUnitWip('pubcore', { generation: meta.generation, planHash: meta.planHash });
+          } finally {
+            ledger.close();
+          }
+          throw new Error('crash after normal unit Git CAS');
+        }
+      } },
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      sandbox: createMockSandbox(async (req) => {
+        if (req.role === 'architect') return {
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          units: [{ id: 'pubcore', name: 'Pub Core', targetPath: 'crates/pubcore', sourceFiles: ['src/core.c'], dependsOn: [] }],
+        };
+        if (req.role === 'implementer') {
+          implementerCalls++;
+          const file = 'crates/pubcore/src/core.rs';
+          await writeTargetFile(req.cwd, file, 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
+          return implDone(req.taskId, [file]);
+        }
+        return { status: 'completed', summary: 'clean', passed: true, coverage: { checkedFiles: ['crates/pubcore/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] };
+      }),
+    });
+    try {
+      await expect(runtime().run({ until: 'unit:pubcore' })).rejects.toThrow(/crash after normal unit Git CAS/);
+      expect(publicationCount).toBe(1);
+      const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-unit-publish-cas-wip' });
+      expect(await repo.loadUnitWip('pubcore', { generation: 0, planHash: (await repo.readReceipt(publicationCommit)).planHash })).toBeUndefined();
+      const receipt = await repo.readReceipt(publicationCommit);
+      expect(candidateIds).toHaveLength(1);
+      expect(receipt.gateEvidence.some((gate) => gate.evidence?.['operationId'] === candidateIds[0])).toBe(true);
+      if (receipt.opId.startsWith('unit-publish:')) expect(receipt.opId).toBe(candidateIds[0]);
+      expect(orphan).toBeDefined();
+      await repo.saveUnitWip({ state: orphan!.state, treeOid: orphan!.treeOid, expectedOldCommit: '', subject: 'restore orphaned publication WIP' });
+      const resumed = await runtime().resume({ until: 'unit:pubcore' });
+      expect(resumed.status).toBe('completed');
+      expect(publicationCount).toBe(1);
+      expect(implementerCalls).toBe(1);
+      expect(candidateIds).toHaveLength(1);
+      const ledger = new RunLedger(join(stateDir, 'run.db'));
+      try {
+        await cleanupPublishedUnitWip({
+          gitRepo: repo, ledger, runId: 'run-unit-publish-cas-wip',
+          getRunPlanHash: () => receipt.planHash,
+        } as unknown as PipelineContext, 'pubcore', 0);
+        await cleanupPublishedUnitWip({
+          gitRepo: repo, ledger, runId: 'run-unit-publish-cas-wip',
+          getRunPlanHash: () => receipt.planHash,
+        } as unknown as PipelineContext, 'pubcore', 0);
+        expect(await repo.loadUnitWip('pubcore', { generation: 0, planHash: receipt.planHash })).toBeUndefined();
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it.each(['sweep', 'reaudit', 'git-cas'] as const)('replays a pending audit API request across the %s boundary', async (mode) => {
     const root = await makeTempDir(`audit-api-wip-${mode}`);
     const sourceDir = join(root, 'source');
