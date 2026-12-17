@@ -140,7 +140,7 @@ export function partitionUnitAuditRepairs(
 
 export interface ChangedDiffInfo {
   readonly changedFiles: ReadonlySet<string>;
-  readonly changedSymbols: ReadonlySet<string>;
+  readonly changedSymbolsByFile: ReadonlyMap<string, ReadonlySet<string>>;
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
 }
 
@@ -175,7 +175,7 @@ function patchPath(raw: string, prefix: string): string | undefined {
  */
 export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPack): ChangedDiffInfo {
   const changedFiles = new Set<string>();
-  const changedSymbols = new Set<string>();
+  const changedSymbolsByFile = new Map<string, Set<string>>();
   const rangesMap = new Map<string, Array<readonly [number, number]>>();
   let oldFile: string | undefined;
   let newFile: string | undefined;
@@ -183,8 +183,11 @@ export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPa
   let newExtractor: DeclarationSymbolPack['extractDeclarationSymbol'];
   let remainingOld = 0;
   let remainingNew = 0;
-  const recordSymbol = (symbol: string | undefined) => {
-    if (symbol) changedSymbols.add(symbol);
+  const recordSymbol = (file: string | undefined, symbol: string | undefined) => {
+    if (!file || !symbol) return;
+    const names = changedSymbolsByFile.get(file);
+    if (names) names.add(symbol);
+    else changedSymbolsByFile.set(file, new Set([symbol]));
   };
 
   for (const line of patch.split(/\r?\n/)) {
@@ -212,16 +215,16 @@ export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPa
         else rangesMap.set(currentFile, [[start, end]]);
       }
       const contextExtractor = oldFile ? oldExtractor : newExtractor;
-      recordSymbol(contextExtractor?.(hunk[4]!.trim()));
+      recordSymbol(oldFile ?? newFile, contextExtractor?.(hunk[4]!.trim()));
       continue;
     }
     if (remainingOld > 0 || remainingNew > 0) {
       if (line.startsWith('-') && remainingOld > 0) {
         remainingOld--;
-        recordSymbol(oldExtractor?.(line.slice(1)));
+        recordSymbol(oldFile, oldExtractor?.(line.slice(1)));
       } else if (line.startsWith('+') && remainingNew > 0) {
         remainingNew--;
-        recordSymbol(newExtractor?.(line.slice(1)));
+        recordSymbol(newFile, newExtractor?.(line.slice(1)));
       } else if (line.startsWith(' ')) {
         remainingOld--;
         remainingNew--;
@@ -235,7 +238,7 @@ export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPa
     if (file) changedFiles.add(file);
   }
 
-  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap };
+  return { changedFiles, changedSymbolsByFile, changedLinesByFile: rangesMap };
 }
 
 function lineNearChangedHunk(
@@ -250,6 +253,22 @@ function linkContainsSymbol(link: string, symbol: string): boolean {
   if (symbol.length < 2) return false;
   const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|[^A-Za-z0-9_])${escaped}(?:$|[^A-Za-z0-9_])`).test(link);
+}
+
+function matchesChangedSymbol(
+  link: string, changedFiles: ReadonlySet<string>, symbolsByFile: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const qualifier = /^(.+?)(?:::|#)(.+)$/.exec(link);
+  if (qualifier) {
+    const path = normalizeRelPath(qualifier[1]!);
+    if (changedFiles.has(path) || /[/.]/.test(path)) {
+      const candidates = changedFiles.has(path) ? [path] : [...changedFiles].filter((file) => file.endsWith(`/${path}`));
+      const names = candidates.length === 1 ? symbolsByFile.get(candidates[0]!) : undefined;
+      return names !== undefined && [...names].some((name) => linkContainsSymbol(qualifier[2]!, name));
+    }
+  }
+  const files = [...symbolsByFile.values()].filter((names) => [...names].some((name) => linkContainsSymbol(link, name)));
+  return files.length === 1;
 }
 
 function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
@@ -409,9 +428,9 @@ export function filterCausalReauditFindings(
   findings: readonly GateFinding[],
   frozenQueueIds: ReadonlySet<string>,
   resolverChangedFiles: ReadonlySet<string>,
-  resolverChangedSymbols: ReadonlySet<string> = new Set(),
-  changedLinesByFile?: ReadonlyMap<string, readonly (readonly [number, number])[]>,
+  diffInfo?: Pick<ChangedDiffInfo, 'changedSymbolsByFile' | 'changedLinesByFile'>,
 ): CausalReauditFilterResult {
+  const changedLinesByFile = diffInfo?.changedLinesByFile;
   const normalizedChanged = new Set([...resolverChangedFiles].map(normalizeRelPath));
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
@@ -433,7 +452,7 @@ export function filterCausalReauditFindings(
     const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
     const linkPathPart = rawPathPart.length > 0 ? normalizeRelPath(rawPathPart) : '';
     const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
-    const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
+    const matchesSymbol = diffInfo && matchesChangedSymbol(link, normalizedChanged, diffInfo.changedSymbolsByFile);
     const matchesFileLink = [...normalizedChanged].some((changed) => {
       const changedBase = changed.split('/').pop() ?? changed;
       return (

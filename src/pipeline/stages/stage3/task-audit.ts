@@ -338,8 +338,7 @@ export async function evaluateAndRunTaskAudit(params: {
         rawAudit.findings,
         frozenIds,
         retryChangedFiles,
-        diffInfo?.changedSymbols ?? new Set<string>(),
-        diffInfo?.changedLinesByFile,
+        diffInfo,
       );
       const blockingRetained = causal.retainedFindings.filter(isBlockingFinding);
       rawAudit = {

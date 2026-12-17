@@ -22,7 +22,7 @@ export const rustDeclarationSymbol = declaration(
 );
 
 export const jsDeclarationSymbol = declaration(
-  /^\s*(?:\/\*.*?\*\/\s*)?(?:(?:export|default|declare|abstract|async)\s+)*(?:function\s*\*?|class|interface|type|enum|const|let|var)\s+([$A-Za-z_][$\w]*)(?=\s|[<(=:;{]|$)/,
+  /^\s*(?:\/\*.*?\*\/\s*)?(?:(?:export|default|declare|abstract|async)\s+)*(?:function(?:\s*\*\s*|\s+)|(?:class|interface|type|enum|const|let|var)\s+)([$A-Za-z_][$\w]*)(?=\s|[<(=:;{,]|$)/,
 );
 
 export const goDeclarationSymbol = declaration(

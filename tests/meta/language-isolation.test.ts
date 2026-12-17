@@ -88,7 +88,7 @@ describe('language pack isolation boundaries', () => {
       },
       {
         label: 'direct import of a pack implementation',
-        re: /['"][^'"]*\/languages\/(?:packs\/|wiring\/|api-syntax\.js|manifest-formats\.js|test-reporters\.js|rust-module-sync\.js)/g,
+        re: /['"][^'"]*\/languages\/(?:packs\/|wiring\/|api-syntax\.js|manifest-formats\.js|symbol-patterns\.js|test-reporters\.js|rust-module-sync\.js)/g,
       },
     ];
 

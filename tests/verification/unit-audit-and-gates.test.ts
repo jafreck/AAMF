@@ -152,14 +152,25 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       '@@ -1 +0,0 @@', '-pub fn old_code() {}',
       'diff --git a/unknown.txt b/unknown.txt', '--- a/unknown.txt', '+++ b/unknown.txt',
       '@@ -0,0 +1 @@', '+pub fn fabricated() {}',
+      'diff --git a/stream.js b/stream.js', '--- a/stream.js', '+++ b/stream.js',
+      '@@ -0,0 +1,2 @@', '+function*stream() { yield 1; }', '+let first, second;',
     ].join('\n');
     const result = extractChangedDiffInfo(patch, {
       sourceExtension: '.toy',
       extractDeclarationSymbol: (line) => /^expose (\w+)/.exec(line)?.[1],
     });
-    expect([...result.changedSymbols]).toEqual(['earlier', 'removed', 'added', 'caller', 'handle', 'old_code']);
-    expect([...result.changedFiles]).toEqual(['api.toy', 'lib/café.py', 'deleted.rs', 'unknown.txt']);
+    expect([...result.changedSymbolsByFile].map(([path, names]) => [path, [...names]])).toEqual([
+      ['api.toy', ['earlier', 'removed', 'added']], ['lib/café.py', ['caller', 'handle']],
+      ['deleted.rs', ['old_code']], ['stream.js', ['stream', 'first']],
+    ]);
+    expect([...result.changedFiles]).toEqual(['api.toy', 'lib/café.py', 'deleted.rs', 'unknown.txt', 'stream.js']);
     expect(result.changedLinesByFile.get('lib/café.py')).toEqual([[3, 5]]);
+
+    const findings = ['src/elsewhere.rs::handle', 'src/elsewhere.rs#handle', 'lib/café.py::handle'].map((causedByChange): GateFinding => ({
+      id: causedByChange, severity: 'major', category: 'parity', message: 'regression', causedByChange,
+    }));
+    expect(filterCausalReauditFindings(findings, new Set(), result.changedFiles, result).retainedFindings)
+      .toEqual([findings[2]]);
   });
 
   it('routes out-of-unit audit findings away from the unit resolver and drops unlinked nitpicks on causal re-audit', () => {
@@ -222,15 +233,9 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       '+    x.saturating_add(1)',
     ].join('\n');
     const diffInfo = extractChangedDiffInfo(diffPatch);
-    expect(diffInfo.changedSymbols.has('fix_overflow')).toBe(true);
-    expect(diffInfo.changedSymbols.has('decode_varint')).toBe(true);
-    expect(diffInfo.changedSymbols.has('GLOBAL_STATE')).toBe(true);
-    expect(diffInfo.changedSymbols.has('Engine')).toBe(true);
-    expect(diffInfo.changedSymbols.has('inline_doc_fn')).toBe(true);
-    expect(diffInfo.changedSymbols.has('crate')).toBe(false);
-    expect(diffInfo.changedSymbols.has('fn')).toBe(false);
-    expect(diffInfo.changedSymbols.has('mut')).toBe(false);
-    expect(diffInfo.changedSymbols.has('of')).toBe(false);
+    expect(diffInfo.changedSymbolsByFile.get('crates/core/src/a.rs')).toEqual(new Set([
+      'fix_overflow', 'decode_varint', 'GLOBAL_STATE', 'Engine', 'inline_doc_fn',
+    ]));
     const strictFiltered = filterCausalReauditFindings(
       [
         {
@@ -271,8 +276,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       ],
       frozenQueueIds,
       new Set([...diffInfo.changedFiles, 'crates/core/src/lib.rs']),
-      diffInfo.changedSymbols,
-      diffInfo.changedLinesByFile,
+      diffInfo,
     );
     expect(strictFiltered.retainedFindings.map((f) => f.id)).toEqual(['f-real-symbol-regression']);
     expect(strictFiltered.droppedUnlinkedFindings.map((f) => f.id)).toEqual([
