@@ -31,7 +31,7 @@ import * as unitStage from './unit.js';
 
 type LoadedUnitWip = unitStage.LoadedUnitWip;
 const cleanupPublishedUnitWip = (unitStage as typeof unitStage & {
-  cleanupPublishedUnitWip?: (ctx: PipelineContext, unitId: string, generation: number, expectedCommit?: string, published?: boolean) => Promise<void>;
+  cleanupPublishedUnitWip?: (ctx: PipelineContext, unitId: string, generation: number) => Promise<void>;
 }).cleanupPublishedUnitWip;
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
@@ -137,7 +137,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     if (row?.cert && (row.status === 'certified' || row.status === 'provisional')) {
       const refCommit = await ctx.gitRepo.getUnitTip(unit.id);
       if (refCommit || row.certCommit) {
-        await cleanupPublishedUnitWip?.(ctx, unit.id, ctx.getGeneration(), row.cert.commitOid, true);
+        await cleanupPublishedUnitWip?.(ctx, unit.id, ctx.getGeneration());
         // Ensure source-file obligations are discharged on resume (e.g. crash right after Git CAS)
         const unitSources = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
         for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
