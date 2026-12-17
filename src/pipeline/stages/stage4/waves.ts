@@ -8,7 +8,7 @@
  * @module pipeline/stages/stage4/waves
  */
 
-import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { randomUUID } from 'node:crypto';
 import type { ResolverOutput } from '../../../agents/index.js';
 import type {
@@ -17,19 +17,13 @@ import {
   FindingIndex, type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { boundLine, extractStage4FailureItems, normalizeFailureReason, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
-export { boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
-export { runWarmDeterministicGates } from '../../convergence/policy.js';
-export { buildStage4DeterministicGateSteps } from '../../../verification/workspace/gates.js';
 import {
   buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, normalizeGitPath, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy,
 } from '../../../workspace/paths.js';
-export { normalizeRepoRelativePath, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { SpanStatus } from '../../../workspace/run-ledger.js';
-import { runWarmDeterministicGates, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
 import {
-  buildSourceContextSection, mergeCandidateWithResolution, } from '../../convergence/remediation.js';
-import {
-  launchStageAgent, buildStage4WorkspaceUnitPrefix } from '../../types.js';
+  buildSourceContextSection, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, type RepairExecutionPolicy, } from '../../convergence/remediation.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 
 const MIN_PARALLEL_WAVE_ITEMS = 4;
 const DOMINANT_BLOCKER_THRESHOLD = 0.6;
@@ -123,6 +117,7 @@ export interface Stage4ParallelWaveInput {
   readonly failureSummaryPath: string;
   readonly failureManifestPath: string;
   readonly stage4CacheKey: string;
+  readonly policy?: RepairExecutionPolicy;
   readonly parentSpanId?: string;
 }
 
@@ -954,6 +949,7 @@ export async function runStage4ParallelWave(
   const totalWorkers = clusters.length;
   const boundariesByCluster = resolveClusterPathBoundaries(clusters, ctx.frozenPlan?.units);
   const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+  const promotion = new RepairPromotionCoordinator(ctx);
 
   ctx.logger.info(
     `Stage 4 ${roundLabel}: launching parallel convergence wave with ${totalWorkers} cluster worker(s) [${clusters.map((c) => `${c.label}(${c.items.length})`).join(', ')}]`,
@@ -1033,7 +1029,7 @@ export async function runStage4ParallelWave(
       authoredPaths,
       boundaries.siblingOwnedPaths,
     );
-    if (siblingViolations.length > 0) {
+    if (siblingViolations.length > 0 && input.policy?.ownership !== 'workspace') {
       ctx.logger.warn(
         `Stage 4 wave round ${attempt} cluster ${candidate.cluster.label} edited sibling-cluster owned path(s) (${siblingViolations.join(', ')}); deferring cleanly`,
       );
@@ -1070,13 +1066,9 @@ export async function runStage4ParallelWave(
       candidateTree: candidate.candidateTreeOid,
       getCheckLease,
       verifyInLease: async (lease, treeOid, changedManifestPaths, suffix) => {
-        return runWarmDeterministicGates(
-          ctx,
-          lease,
-          treeOid,
-          `wave-r${attempt}-${candidate.cluster.clusterId}${suffix}`,
-          changedManifestPaths,
-          'stage4',
+        return verifyRepairCandidate(
+          ctx, 4, 'oracle', lease, treeOid, changedManifestPaths,
+          `wave-r${attempt}-${candidate.cluster.clusterId}${suffix}`, input.policy?.verification === 'full' && input.policy.oracle === 'per-candidate',
         );
       },
       lockfileOptions: {
@@ -1096,13 +1088,12 @@ export async function runStage4ParallelWave(
             ]
           : [],
       validateResolvedPaths: (deltaPaths) => {
-        const violations = findSiblingOwnedViolations(deltaPaths, boundaries.siblingOwnedPaths);
+        const violations = input.policy?.ownership === 'workspace' ? [] : findSiblingOwnedViolations(deltaPaths, boundaries.siblingOwnedPaths);
         return violations.length > 0
           ? `Merge-resolution strayed into sibling-owned path(s): ${violations.join(', ')}`
           : undefined;
       },
       cancelMessage: 'Stage 4 parallel wave cancelled',
-      promoteSubject: `aamf: stage4 wave round ${attempt} cluster ${candidate.cluster.label}`,
     });
 
     const totalDurationMs = candidate.durationMs + mergeOutcome.durationMs;
@@ -1126,8 +1117,17 @@ export async function runStage4ParallelWave(
     }
 
     if (mergeOutcome.status === 'merged') {
-      mergedCommit = mergeOutcome.commitOid;
-      mergedTree = mergeOutcome.treeOid;
+      const promoted = await promotion.promote({
+        operationKey: `remediation:stage4-wave:${attempt}:${candidate.cluster.clusterId}`,
+        baseCommit: mergedCommit,
+        baseTree: mergedTree,
+        resultTree: mergeOutcome.treeOid,
+        subject: `aamf: stage4 wave round ${attempt} cluster ${candidate.cluster.label}`,
+        verification: mergeOutcome.verify,
+        diffs: mergeOutcome.diffs,
+      });
+      mergedCommit = promoted.commitOid;
+      mergedTree = promoted.treeOid;
       promotedCount += 1;
       outcomeByCluster.set(candidate.cluster.clusterIndex, {
         clusterId: candidate.cluster.clusterId,
@@ -1407,7 +1407,7 @@ export async function runStage4ParallelWave(
                     }
                   : {};
 
-              const snap = await snapshotWithManifestAwareLockfiles(ctx, verifiedTree, lease.path, {
+              const snap = await snapshotRepairCandidate(ctx, verifiedTree, lease, {
                 expectedPaths: boundaries.ownedPaths,
                 findings: promptFindings,
               });

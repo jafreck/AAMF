@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { GateResult } from '../../spec/contracts.js';
 import type { RunLedger } from '../../workspace/run-ledger.js';
 
+export type GateResultRecorder = Pick<RunLedger, 'recordGateResult'>;
+
 export interface GateResultLedgerContext {
-  readonly ledger: Pick<RunLedger, 'recordGateResult'>;
+  readonly ledger: GateResultRecorder;
   readonly sessionId?: string;
 }
 

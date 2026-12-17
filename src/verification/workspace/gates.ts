@@ -1,7 +1,7 @@
 import type { CompilationUnitSpec, FrozenPlan, GateResult, GateTier, SandboxExecutor } from '../../spec/contracts.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import type { LanguagePack, UnitManifestReader } from '../../languages/types.js';
-import type { WorktreeLease, WorkspaceGitRepo } from '../../workspace/index.js';
+import type { GitTreeReader, WorktreeLease } from '../../workspace/index.js';
 import { isEditableManifestPath } from '../../workspace/manifests.js';
 import { applyOfflineVerifyFlag, relaxDeadCodeLintCommand, scopeUnitLintCommand } from '../../languages/registry.js';
 import { ensureDir } from '../../util/fs.js';
@@ -282,7 +282,7 @@ export function buildStage4DeterministicGateSteps(
 }
 
 export interface ManifestPolicyContext extends VerificationContext {
-  readonly gitRepo: Pick<WorkspaceGitRepo, 'readTreeEntries' | 'readBlob'>;
+  readonly gitRepo: GitTreeReader;
   readonly frozenPlan?: Pick<FrozenPlan, 'units'>;
 }
 

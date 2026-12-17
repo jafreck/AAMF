@@ -249,6 +249,7 @@ export interface PromoteRequest {
   readonly authoredDelta?: AuthoredDelta;
   readonly wiringPaths?: readonly string[];
   readonly gateEvidence?: readonly GateResult[];
+  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
   readonly unitMeta?: ReceiptUnitMetadata;
   readonly subject?: string;
   readonly onProject?: (ctx: {
@@ -418,6 +419,11 @@ export type WorkspaceGitRepo = Pick<
   | 'readBlobBytes'
   | 'mergeTrees'
 >;
+
+export type GitTreeEntryReader = Pick<WorkspaceGitRepo, 'readTreeEntries'>;
+export type GitTreeReader = GitTreeEntryReader & Pick<WorkspaceGitRepo, 'readBlob'>;
+export type GitTreeDiffReader = Pick<WorkspaceGitRepo, 'diffTrees'>;
+export type GitReceiptReader = Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAncestor' | 'listReceiptsSince'>;
 
 export class GitWorkspaceRepo {
   readonly targetRoot: string;
@@ -646,6 +652,7 @@ export class GitWorkspaceRepo {
       authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
       wiringPaths: [...(request.wiringPaths ?? [])],
       gateEvidence: [...(request.gateEvidence ?? [])],
+      ...(request.repairPackageFiles ? { repairPackageFiles: request.repairPackageFiles } : {}),
       ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
       timestamp,
     });

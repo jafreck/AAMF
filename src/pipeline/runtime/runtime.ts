@@ -40,8 +40,8 @@ import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from '../stages/stage3/index.js';
 import { completedStageIndexForSafePoint, hydrateCumulativeMergeMetrics, hydratePersistedState, prepareOrdinaryResumeCheckpoint, stageIndexForSafePoint } from './recovery.js';
 import { manifestPolicyGates, VerificationService, verificationService } from '../../verification/workspace/gates.js';
-import {
-  authoredDeltaFromDiffs, createLanguageExcludeMatcher, type Stage0Output, type Stage1Output, type Stage2Output, type Stage3Output, type Stage4Output, type Stage5Output, type StopBoundary } from '../types.js';
+import { authoredDeltaFromDiffs, createLanguageExcludeMatcher } from '../../workspace/paths.js';
+import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 
 const execFileAsync = promisify(execFile);
 const SESSION_HEARTBEAT_INTERVAL_MS = 10_000;
