@@ -47,7 +47,7 @@ import {
   resolveUnitPackageName,
 } from '../../../src/pipeline/index.js';
 import { externalDepsGuardGate } from '../../../src/verification/index.js';
-import { RunLedger, SandboxService } from '../../../src/workspace/index.js';
+import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
@@ -736,6 +736,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      policy: { allowExternalDependencies: false },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
     });
@@ -744,6 +745,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       { id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] },
     ];
 
+    const offlineCommands: string[] = [];
     const sandbox = createMockSandbox(async (req) => {
       if (req.role === 'architect') {
         return {
@@ -809,6 +811,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
         };
       }
       return { json: { status: 'completed', summary: 'ok' } };
+    }, async (req) => {
+      if (req.profile === 'offline-verify') offlineCommands.push(req.command);
+      return undefined;
     });
 
     const rt = new AamfRuntime(spec, {
@@ -842,6 +847,32 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const adoptRes1 = await rt.adopt(inlinePatch, { safePointName: 'adopted-inline', message: 'inline fix' });
     expect(adoptRes1.safePoint.kind).toBe('adopted');
     expect(adoptRes1.authoredDelta.modified).toContain('README.md');
+
+    const git = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-edge-s4' });
+    const tip = await git.getTipCommit();
+    const tipTree = await git.getCommitTree(tip);
+    const manifestEntry = (await git.readTreeEntries(tipTree)).get('crates/u1/Cargo.toml')!;
+    expect(manifestEntry).toBeDefined();
+    const manifest = await git.readBlob(manifestEntry.oid);
+    const manifestLines = manifest.split('\n');
+    const trailingNewline = manifest.endsWith('\n');
+    if (trailingNewline) manifestLines.pop();
+    const lastLine = manifestLines.pop()!;
+    const externalPatch = [
+      'diff --git a/crates/u1/Cargo.toml b/crates/u1/Cargo.toml',
+      '--- a/crates/u1/Cargo.toml',
+      '+++ b/crates/u1/Cargo.toml',
+      `@@ -1,${manifestLines.length + 1} +1,${manifestLines.length + 2} @@`,
+      ...manifestLines.map((line) => ` ${line}`),
+      `-${lastLine}`,
+      ...(!trailingNewline ? ['\\ No newline at end of file'] : []),
+      `+${lastLine}`,
+      '+external = "1"',
+      '',
+    ].join('\n');
+    offlineCommands.length = 0;
+    await expect(rt.adopt(externalPatch)).rejects.toThrow(/external-deps-guard|External non-workspace dependency/);
+    expect(offlineCommands).toEqual([]);
 
     // adopt() from patch file on disk that violates stub policy is REJECTED
     const badPatchPath = join(root, 'bad-stub.patch');

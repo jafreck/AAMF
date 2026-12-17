@@ -18,13 +18,11 @@
     "typecheck": "npm run typecheck:prod && npm run typecheck:test",
     "lint:static": "oxlint --type-aware src tests",
     "lint": "npm run typecheck && npm run lint:static",
-    "ci:prepush": "npm run lint",
     "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
-    "demo:generate": "node scripts/generate-demo.mjs",
-    "hooks:install": "git config core.hooksPath .githooks"
+    "demo:generate": "node scripts/generate-demo.mjs"
   },
   "dependencies": {
-    "@cadre-dev/framework": "^0.9.0",
+    "@cadre-dev/framework": "0.11.0",
     "@jafreck/lore": "0.8.0",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",

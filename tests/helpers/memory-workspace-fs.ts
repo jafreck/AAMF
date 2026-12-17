@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { createFsFromVolume, Volume } from 'memfs';
 import { afterAll } from 'vitest';
 
-const root = join(tmpdir(), `aamf-memory-workspaces-${randomUUID()}`);
+// Keep paths routed to memfs when callers canonicalize the host temp directory.
+const root = join(nodeFs.realpathSync(tmpdir()), `aamf-memory-workspaces-${randomUUID()}`);
 export const workspaceFs = createFsFromVolume(new Volume());
 const { copyFile: diskCopyFile, rename: diskRename, link: diskLink } = nodePromises;
 

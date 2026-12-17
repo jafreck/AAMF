@@ -12,22 +12,23 @@
  * @module pipeline/convergence/helpers
  */
 
-import { runWithSpan, type PipelineContext } from '../runtime/context.js';
+import { runWithSpan, type PipelineContext, type PipelineStageState } from '../runtime/context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
+import type { ProgressReporter } from '../../observability/progress.js';
 import {
   FlowExecutionError, FlowRunner, type FlowCheckpointSnapshot, type FlowDefinition, type FlowExecutionContext, type FlowRunResult, type FlowRunnerOptions, } from '@cadre-dev/framework/flow';
 import { countConvergenceRounds } from '../../observability/convergence/progress.js';
 import type { ConvergenceFailureSignature, GateResult } from '../../spec/contracts.js';
 import {
-  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, } from '../../verification/index.js';
+  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
 import { verificationService } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
-import { authoredDeltaFromDiffs } from '../types.js';
+import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
 
@@ -37,7 +38,7 @@ export interface FullVerifyOutcome {
   readonly operatorOraclePassed: boolean;
 }
 
-export function resolveConvergenceCacheKey(ctx: PipelineContext): string {
+export function resolveConvergenceCacheKey(ctx: Pick<PipelineStageState, 'cacheKey'>): string {
   return ctx.cacheKey ?? 'stage4-verify';
 }
 
@@ -433,7 +434,7 @@ export async function runCadreFlowUnwrapped(
  * `stage5:` ID prefixes for accurate observability attribution.
  */
 export function recordStageGates(
-  ctx: PipelineContext,
+  ctx: GateResultLedgerContext & { readonly progress: Pick<ProgressReporter, 'notify'> },
   stage: 4 | 5,
   generation: number,
   scopeId: string,

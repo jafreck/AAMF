@@ -13,7 +13,8 @@
  * @module pipeline/stages/stage4
  */
 
-import { IntegrationCursor, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { IntegrationCursor, launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { Stage4Output } from '../../runtime/contracts.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
@@ -24,6 +25,7 @@ import {
   Stage4FlowStateSchema, type CompilationUnitSpec, type GateFinding, type GateResult, type Stage4FlowState, type Stage4OwnershipBlockedFinding, type Stage4PendingSerialHandoff, type UnitCertificate, } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { ensureDir } from '../../../util/fs.js';
+import { normalizeRepoRelativePath } from '../../../workspace/paths.js';
 import {
   buildDiagnosticPack, computeFindingId, normalizeDiagnosticMessage, } from '../../../verification/index.js';
 import {
@@ -32,9 +34,11 @@ import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../c
 import {
   buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from '../../convergence/remediation.js';
 import {
-  areDeterministicGatesPassing, buildStage4FailureManifestJson, extractStage4FailureItems, formatFullStage4Diagnostics, formatStage4FailureSummaryMarkdown, mergeOwnershipBlockedFindings, partitionStage4FailureClusters, runStage4ParallelWave, } from './waves.js';
-import {
-  launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, materializeDeclaredAssets, type Stage4Output } from '../../types.js';
+  areDeterministicGatesPassing, buildStage4FailureManifestJson, formatStage4FailureSummaryMarkdown, mergeOwnershipBlockedFindings, partitionStage4FailureClusters, runStage4ParallelWave, } from './waves.js';
+import { extractStage4FailureItems, formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
+import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { materializeDeclaredAssets } from '../../../workspace/assets.js';
 
 export const STAGE4_FLOW_ID = 'aamf-migration/stage4';
 export const STAGE4_STATE_METADATA_KEY = 'stage4State';
@@ -81,13 +85,14 @@ export function reconcileStage4PendingHandoff(
     allActiveFindingIds.add(id);
   };
   const addGateSubject = (gateName: string, subject: string): void => {
+    const normalized = normalizeRepoRelativePath(subject) ?? subject;
     let set = activeSubjectsByGate.get(gateName);
     if (!set) {
       set = new Set<string>();
       activeSubjectsByGate.set(gateName, set);
     }
-    set.add(subject);
-    allActiveSubjects.add(subject);
+    set.add(normalized);
+    allActiveSubjects.add(normalized);
   };
 
   for (const gate of failedGatesByName.values()) {
@@ -139,7 +144,7 @@ export function reconcileStage4PendingHandoff(
     const subjectMatch =
       b.rawFindingId === undefined
       && b.subject !== undefined
-      && Boolean(gateSubjects?.has(b.subject));
+      && Boolean(gateSubjects?.has(normalizeRepoRelativePath(b.subject) ?? b.subject));
     const coarseGateMatch = Boolean(
       failedGate
       && failedGate.findings.length === 0
@@ -370,6 +375,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               findingHistory: flowState.findingHistory,
               onPersist: (updated) => checkpointState(execCtx, updated),
               parentSpanId: stageSpanId,
+              policy: { parallelism: ctx.spec.verification.stage4ParallelWidth, verification: 'deterministic', ownership: 'workspace', oracle: 'none' },
             }, batch);
             resumed = result !== undefined;
             if (result?.promotedCount) integration.advance(result.commitOid, result.treeOid);
@@ -869,6 +875,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         failureSummaryPath,
                         failureManifestPath,
                         stage4CacheKey: cacheKey,
+                        policy: { parallelism: failurePartition.clusters.length, verification: 'deterministic', ownership: 'cluster', oracle: 'none' },
                         ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
                       });
                       await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
@@ -947,6 +954,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   findingHistory: flowState.findingHistory,
                   onPersist: (updated) => checkpointState(execCtx, updated),
                   forceSerial: wasForcedSerial,
+                  policy: { parallelism: ctx.spec.verification.stage4ParallelWidth, verification: 'deterministic', ownership: 'workspace', oracle: 'none' },
                   ...(ownershipHandoffSection
                     ? { pendingOwnershipHandoffSection: ownershipHandoffSection }
                     : {}),

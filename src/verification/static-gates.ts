@@ -3,9 +3,9 @@
  * @module verification/static-gates
  */
 
-import { basename, extname, posix } from 'node:path';
-import { GENERIC_MANIFEST_NAMES } from '../languages/metadata.js';
+import { basename, posix } from 'node:path';
 import type { LanguagePackMetadata } from '../languages/types.js';
+import { isProtectedManifest } from '../workspace/manifests.js';
 import type {
   AuthoredDelta,
   GateFinding,
@@ -14,6 +14,8 @@ import type {
   VerificationGate,
 } from '../spec/contracts.js';
 import type { OperatorWaiver, ResolvedPolicySpec } from '../spec/schema.js';
+
+export { isProtectedManifest } from '../workspace/manifests.js';
 
 // ─── Generic Semantic Diff Classifier (~90 LoC, fail-closed) ─────────────────
 
@@ -212,12 +214,6 @@ function matchesOwnedPath(filePath: string, ownedPath: string): boolean {
   const normFile = normalizeRepoPath(filePath);
   const normOwned = normalizeRepoPath(ownedPath.replace(/\/\*\*$/, '').replace(/\/\*$/, '').replace(/\/$/, ''));
   return normFile === normOwned || normFile.startsWith(`${normOwned}/`);
-}
-
-export function isProtectedManifest(filePath: string, pack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions'>): boolean {
-  const base = basename(filePath);
-  const ext = extname(base);
-  return pack.manifestNames.includes(base) || GENERIC_MANIFEST_NAMES.includes(base) || (ext.length > 0 && pack.manifestExtensions.includes(ext));
 }
 
 function isProtectedBarrel(filePath: string, pack: Pick<LanguagePackMetadata, 'unitRootBarrels'>): boolean {

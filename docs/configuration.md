@@ -136,6 +136,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 - Within a discovery pass, progress means a new low for the number of blockers, or fewer critical findings at the same best blocker count. Three rounds without improvement stop the loop. A failed audit after cold repair must be resolved on that tree before certification. Rewinding to `oracle` reopens provisional and routed debt for review.
 - A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without a behavioral oracle.
 - Verification must leave the deliverable tree unchanged. Commit required lockfile updates as part of the repair. For Rust workspaces with a committed lockfile, `--locked` on Cargo verification commands catches drift early; `offlineVerify` alone does not prevent lockfile updates.
+- Unit build, test and boundary commands expand `{unit}` from the target manifest's package name, falling back to the unit's declared `packageName` and then its ID. `unitBoundaryCheck` runs only on public-boundary or external-contract units and receives `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE` and `AAMF_UNIT_PATH`. When configured it is required; otherwise a passing unit build can provide the witness, but a public boundary without either command fails closed. Task lint is opt-in when the Language Pack can scope it to a unit (including an explicit Rust package selector matching that unit); workspace lint remains strict even when unit/task dead-code lint is relaxed.
 
 ### Optional oracle mutation check
 
@@ -172,6 +173,8 @@ An unrecognized model uses the `default` rates ($5 fresh input / $15 output per 
 | `aamf visualize [-c <config>] [--plan <path>] [--port <port>] [--host <host>] [--open] [--output <path>]` | In a separate process, serve a live or historical SSE-updated task & unit dependency graph with agent output inspection; preview a `frozen-plan.json` or `architecture-proposal.json` ahead of starting the migration, or export a static HTML snapshot via `--output`. |
 
 Run `aamf visualize -c <config>` in a separate terminal before or during `run`/`resume` for live updates; the same command reads historical state after exit. `--plan <path>` can be used alone for plan preview.
+
+If `run.db` is absent, the visualizer can still show `progress.json` or plan previews. An uninitialized ledger is marked in the dashboard; an unreadable or unsupported ledger is reported as an error instead of silently showing a plan preview. Startup and static `--output` exports fail for these ledger errors; an already-running dashboard shows a warning, returns HTTP 503 for ledger-backed detail requests, and displays the error in those detail views until the ledger is readable again. It periodically retries unreadable ledgers even for stopped runs whose files haven't changed.
 
 ---
 
