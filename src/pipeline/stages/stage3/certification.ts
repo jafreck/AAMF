@@ -4,7 +4,8 @@ import { getMigrationPolicy } from '../../../policy/index.js';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
-  type Stage3WorkerPool, type PriorityWorkerLease, type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
+  type Stage3SchedulePriorities, type WorkPriorityKey, } from '../../../analysis/index.js';
+import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
 import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   resolvePolicySpec, type CompilationUnitSpec, type EvidenceClass, type FrozenPlan, type GateFinding, type GateResult, type UnitAuditWip, } from '../../../spec/index.js';
@@ -847,7 +848,7 @@ export async function runUnitGateOnBranch(input: {
   readonly acquireOrYieldSlot: (
     priority: WorkPriorityKey,
     onBeforeWait?: () => Promise<void> | void,
-  ) => Promise<PriorityWorkerLease>;
+  ) => Promise<Stage3WorkerLease>;
   readonly releaseSlot: () => void;
   readonly currentTreeOid: string;
   readonly apiEvolution: ApiEvolutionCoordinator;

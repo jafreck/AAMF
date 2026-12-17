@@ -1,20 +1,15 @@
 /**
- * Stage 3 Priority-Inversion-Free Unit DAG Scheduler & Width Metrics.
+ * Migration scheduling policy and planning metrics.
  *
- * Schedules compilation units strictly bottom-up by weighted critical-path
- * tail, classifies units into `stateful-unit-branch` vs `wide-unit` mode,
- * and computes effective parallel width metrics for frozen plans.
+ * Defines task costs, unit execution modes, and weighted priorities used by
+ * Stage 3. Cadre supplies graph planning and execution primitives.
  *
- * @module analysis/dag-scheduler
+ * @module analysis/migration-scheduling
  */
 
 import { posix } from 'node:path';
-import {
-  FlowExecutionError, FlowRunner, PriorityWorkerPool as CadrePriorityWorkerPool, defineFlow, planDag, step,
-  type DagPlan,
-  type PriorityWorkerLease as CadrePriorityWorkerLease,
-} from '@cadre-dev/framework/flow';
-import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../spec/index.js';
+import { planDag, type DagPlan } from '@cadre-dev/framework/flow';
+import type { FrozenPlan, TaskSpec } from '../spec/index.js';
 
 export interface ParallelWidthReport {
   readonly totalTasks: number;
@@ -135,16 +130,6 @@ export interface Stage3SchedulePriorities {
   getWideLeafPriority(unitId: string, taskId: string): WorkPriorityKey;
   getWideIntegratePriority(unitId: string): WorkPriorityKey;
   getUnitGatePriority(unitId: string, suffix?: string): WorkPriorityKey;
-}
-
-export interface UnitDagSchedulerOptions {
-  readonly concurrency: number;
-  readonly signal?: AbortSignal;
-  /** Units already certified or provisional on resume (skipped cleanly). */
-  readonly preCompletedUnitIds?: ReadonlySet<string>;
-  readonly wideUnitThresholds?: WideUnitModeThresholds;
-  /** Optional precomputed Stage 3 schedule priorities to avoid recomputing unit priorities. */
-  readonly schedulePriorities?: Stage3SchedulePriorities;
 }
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -770,74 +755,4 @@ export function computeUnitPriorities(
   wideUnitThresholds?: WideUnitModeThresholds,
 ): UnitPriorityInfo[] {
   return [...computeStage3SchedulePriorities(plan, wideUnitThresholds).unitPriorities];
-}
-
-export type Stage3WorkerPool = CadrePriorityWorkerPool<WorkPriorityKey>;
-export type PriorityWorkerLease = CadrePriorityWorkerLease<WorkPriorityKey>;
-
-export function createStage3WorkerPool(capacity: number): Stage3WorkerPool {
-  return new CadrePriorityWorkerPool<WorkPriorityKey>({ capacity, compare: compareWorkPriority });
-}
-
-/**
- * Adapt frozen migration units to Cadre's ready-DAG. AAMF owns weighted unit
- * ordering and resume eligibility; Cadre owns admission and dependency completion.
- */
-export async function runUnitDagStage3<TUnitOut>(
-  plan: FrozenPlan,
-  runUnit: (unit: CompilationUnitSpec, priority: UnitPriorityInfo) => Promise<TUnitOut>,
-  options: UnitDagSchedulerOptions,
-): Promise<Map<string, TUnitOut>> {
-  const priorities = options.schedulePriorities?.unitPriorities
-    ?? computeUnitPriorities(plan, options.wideUnitThresholds);
-  const priorityById = new Map(priorities.map((p) => [p.unitId, p]));
-  const preCompleted = options.preCompletedUnitIds ?? new Set<string>();
-  const eligibleIds = preCompleted.size > 0
-    ? new Set(planDag({
-        label: 'Unit DAG',
-        nodes: plan.units.map((unit) => ({ id: unit.id, dependsOn: unit.dependsOn })),
-        completed: preCompleted,
-      }).readyOrder)
-    : undefined;
-  const eligible = eligibleIds ? plan.units.filter((unit) => eligibleIds.has(unit.id)) : plan.units;
-  const nodeIds = new Map(eligible.map((u, idx) => [u.id, `unit-${idx}`]));
-  const ranks = new Map(priorities.map((p, idx) => [p.unitId, idx]));
-  const nodeUnits = new Map(eligible.map((u) => [nodeIds.get(u.id)!, u]));
-  const results = new Map<string, TUnitOut>();
-  const flow = defineFlow('aamf-stage3-unit-dag', eligible.map((unit) => step({
-    id: nodeIds.get(unit.id)!,
-    dependsOn: unit.dependsOn.flatMap((dep) => {
-      const id = nodeIds.get(dep);
-      return id ? [id] : [];
-    }),
-    run: async () => {
-      const info = priorityById.get(unit.id);
-      if (!info) throw new Error(`Missing Stage 3 schedule info for unit "${unit.id}"`);
-      results.set(unit.id, await runUnit(unit, info));
-    },
-  })));
-
-  try {
-    const outcome = await new FlowRunner().run(flow, {}, {
-      concurrentNodes: true,
-      concurrency: options.concurrency,
-      signal: options.signal,
-      readyNodeComparator: (a, b) => {
-        const aUnit = nodeUnits.get(a.id)!;
-        const bUnit = nodeUnits.get(b.id)!;
-        const aRank = ranks.get(aUnit.id) ?? Number.POSITIVE_INFINITY;
-        const bRank = ranks.get(bUnit.id) ?? Number.POSITIVE_INFINITY;
-        return aRank === bRank ? 0 : aRank < bRank ? -1 : 1;
-      },
-    });
-    if (outcome.status === 'cancelled' || options.signal?.aborted) throw new Error('Stage 3 unit scheduler aborted');
-    if (outcome.status !== 'completed') {
-      throw outcome.error?.cause instanceof Error ? outcome.error.cause : (outcome.error ?? new Error(`Stage 3 unit scheduler ended with status "${outcome.status}"`));
-    }
-  } catch (error) {
-    if (options.signal?.aborted) throw new Error('Stage 3 unit scheduler aborted');
-    if (error instanceof FlowExecutionError && error.cause instanceof Error) throw error.cause;
-    throw error;
-  }
-  return results;
 }

@@ -12,8 +12,8 @@ import {
   extractSourceGraphSnapshot,
   type SourceIndexResult,
   type SourceIndexService,
-  type Stage3WorkerPool,
 } from '../../../src/analysis/index.js';
+import type { Stage3WorkerPool } from '../../../src/pipeline/stages/stage3/ready-units.js';
 import type {
   AgentBackendAdapter,
   BackendCommandRequest,

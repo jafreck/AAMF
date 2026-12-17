@@ -17,8 +17,8 @@ import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
 import {
   classifyUnitExecutionMode,
   computeUnitPriorities,
-  runUnitDagStage3,
 } from '../../src/analysis/index.js';
+import { runReadyUnits } from '../../src/pipeline/stages/stage3/ready-units.js';
 import { resolveSourceAssetRole, type FrozenPlan, type GateFinding, type TaskSpec } from '../../src/spec/index.js';
 
 function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>): TaskSpec {
@@ -536,7 +536,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
 
     // Even with concurrency=1, hub-core MUST execute before big-leaf (no hub starvation!)
     const startOrder: string[] = [];
-    await runUnitDagStage3(
+    await runReadyUnits(
       plan,
       async (unit) => {
         startOrder.push(unit.id);
