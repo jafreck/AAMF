@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import {
   COMMON_GITIGNORE,
   getBuildOutputMarkers,
@@ -10,6 +10,7 @@ import {
   getTargetExcludedDirs,
   getTargetIndexExcludeGlobs,
   getUnitRootBarrelRelPaths,
+  isScaffoldStatePath,
   isExcludedManagedDir,
   isProtectedManifestFilename,
   listBuiltInLanguageIds,
@@ -26,6 +27,10 @@ import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
 import type { SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
 import { Logger } from '../../src/logging/logger.js';
 import { spawnWithTimeout } from '../../src/util/process.js';
+import { GitWorkspaceRepo } from '../../src/workspace/git-repo.js';
+import { createLanguageExcludeMatcher } from '../../src/workspace/paths.js';
+import { runStage2 } from '../../src/pipeline/stages/stage2/index.js';
+import type { PipelineContext } from '../../src/pipeline/runtime/context.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'languages-tests', 'language-packs');
 
@@ -337,7 +342,7 @@ describe('Declarative Language Pack Registry', () => {
     const root = JSON.parse(await readFile(join(jsDir, 'package.json'), 'utf-8'));
     expect(root).toMatchObject({ type: 'module', main: 'src/index.js', exports: './src/index.js', workspaces: ['packages/core', 'packages/cli'] });
     expect(root.scripts.build).toContain('node --check');
-    expect(JSON.parse(await readFile(join(jsDir, 'packages/cli/package.json'), 'utf-8'))).toMatchObject({ main: 'src/index.js', dependencies: { '@demo/core': 'workspace:*' } });
+    expect(JSON.parse(await readFile(join(jsDir, 'packages/cli/package.json'), 'utf-8'))).toMatchObject({ main: 'src/index.js', dependencies: { '@demo/core': '*' } });
     expect(await readFile(join(jsDir, 'packages/core/src/index.js'), 'utf-8')).toBe('');
     await expect(readFile(join(jsDir, 'tsconfig.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(readFile(join(jsDir, 'packages/core/tsconfig.json'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -348,6 +353,131 @@ describe('Declarative Language Pack Registry', () => {
     await resolveTargetLanguagePack('js').scaffold!({ outputPath: single, targetLanguage: 'js', projectName: 'single', compilationUnits: [units[0]!] }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
     expect(JSON.parse(await readFile(join(single, 'package.json'), 'utf-8'))).toMatchObject({ name: 'single', scripts: { build: 'node --check src/index.js' } });
     expect(await readFile(join(single, 'src/index.js'), 'utf-8')).toBe('');
+  });
+
+  it('excludes hook state from target Git snapshots without hiding generated target files', async () => {
+    const output = join(tempDir, 'target');
+    const gitRoot = join(tempDir, 'repo');
+    await mkdir(output);
+    await mkdir(gitRoot);
+    const repo = new GitWorkspaceRepo({ targetRoot: gitRoot, stateDir: join(tempDir, 'git-state'), runId: 'scaffold-state', autoInit: true });
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 0 }),
+    };
+    const pack = resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: 'true' } });
+    await pack.scaffold!({ outputPath: output, targetLanguage: 'rust', projectName: 'demo', compilationUnits: [], sandbox }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    await writeFile(join(output, 'generated.txt'), 'keep');
+    await mkdir(join(output, 'nested', '.aamf'), { recursive: true });
+    await writeFile(join(output, 'nested', '.aamf', 'owned.txt'), 'keep nested');
+    const state = await readdir(join(output, '.aamf'));
+    expect(state).toHaveLength(2);
+    expect(state).toEqual(expect.arrayContaining([expect.stringMatching(/^scaffold-/), 'compilation-units.json']));
+    const baseMatcher = createLanguageExcludeMatcher(pack);
+    const unfiltered = await repo.readTreeEntries(await repo.writeTreeFromDir(output, baseMatcher));
+    expect(unfiltered.has('.aamf/compilation-units.json')).toBe(true);
+    expect(isScaffoldStatePath('.aamf/compilation-units.json')).toBe(true);
+    expect(isScaffoldStatePath('nested/.aamf/owned.txt')).toBe(false);
+    let snapshot: string[] = [];
+    let released = false;
+    const context = {
+      sourceIndex: {}, proposal: { units: [] }, stateDir: join(tempDir, 'stage-state'),
+      spec: { projectName: 'demo', source: { path: tempDir, assets: [] }, target: { language: 'rust', commands: {} }, verification: { commandTimeoutMs: 1000 } },
+      languagePack: pack, sandbox, logger, excludeMatcher: baseMatcher,
+      progress: { setStage: () => {} },
+      getGeneration: () => 0, getRunPlanHash: () => 'plan',
+      gitRepo: {
+        getTipCommit: async () => 'base', getCommitTree: async () => 'base-tree',
+        writeTreeFromDir: async (dir: string, matcher: (path: string, isDir: boolean) => boolean) => {
+          const oid = await repo.writeTreeFromDir(dir, matcher);
+          snapshot = [...(await repo.readTreeEntries(oid)).keys()];
+          throw new Error('snapshot reached');
+        },
+      },
+      worktreePool: { acquire: async () => ({ path: output, env: {}, release: async () => { released = true; } }) },
+    } as unknown as PipelineContext;
+    await expect(runStage2(context)).rejects.toThrow('snapshot reached');
+    expect(snapshot).toEqual(['generated.txt', 'nested/.aamf/owned.txt']);
+    expect(released).toBe(true);
+  });
+
+  it('honors per-call custom scaffold commands with unconfigured built-in and generic packs', async () => {
+    const units = [{ id: 'core', name: 'Core', targetPath: '.', sourceFiles: [], dependsOn: [] }];
+    const calls: SandboxExecRequest[] = [];
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      exec: async request => {
+        calls.push(request);
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 0 };
+      },
+    };
+    for (const language of ['rust', 'custom']) {
+      const dir = join(tempDir, language);
+      await mkdir(dir);
+      await resolveTargetLanguagePack(language).scaffold!({
+        outputPath: dir, targetLanguage: language, projectName: 'demo', compilationUnits: units,
+        customPacks: { [language]: { scaffoldCommand: 'echo hook' } }, sandbox,
+      }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+      expect(await readdir(dir)).toEqual(['.aamf']);
+    }
+    expect(calls.map(call => call.command)).toEqual(['echo hook', 'echo hook']);
+  });
+
+  it('refreshes a changed units-file destination without reusing an earlier marker', async () => {
+    const calls: SandboxExecRequest[] = [];
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      exec: async request => {
+        calls.push(request);
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 0 };
+      },
+    };
+    const opts = { outputPath: tempDir, targetLanguage: 'rust', projectName: 'demo', compilationUnits: [{ id: 'core', name: 'Core', targetPath: '.', sourceFiles: [], dependsOn: [] }], sandbox };
+    const pack = resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: 'echo hook' } });
+    const first = join(tempDir, 'first.json');
+    const second = join(tempDir, 'second.json');
+    await pack.scaffold!({ ...opts, compilationUnitsFile: first }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    await pack.scaffold!({ ...opts, compilationUnitsFile: second }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(calls).toHaveLength(2);
+    expect(await readFile(first, 'utf-8')).toBe(await readFile(second, 'utf-8'));
+    expect(JSON.parse(await readFile(second, 'utf-8'))).toEqual(opts.compilationUnits);
+    await rm(second);
+    await pack.scaffold!({ ...opts, compilationUnitsFile: second }, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
+    expect(await readFile(second, 'utf-8')).toBe(await readFile(first, 'utf-8'));
+    expect(calls).toHaveLength(2);
+  });
+
+  it('rejects hard links and symlinks and pins overwrite writes without corrupting shared inodes', async () => {
+    const output = join(tempDir, 'target');
+    await mkdir(output);
+    const outside = join(tempDir, 'outside');
+    await writeFile(outside, 'original');
+    const units = [{ id: 'core', name: 'Core', targetPath: '.', sourceFiles: [], dependsOn: [] }];
+    const opts = { outputPath: output, targetLanguage: 'rust', projectName: 'demo', compilationUnits: units };
+    const result = () => ({ filesCreated: 0, dirsCreated: 0, filesSkipped: 0 });
+    const manifest = join(output, 'Cargo.toml');
+    await link(outside, manifest);
+    await expect(resolveTargetLanguagePack('rust').scaffold!(opts, result(), logger)).rejects.toThrow(/single regular inode/);
+    expect(await readFile(outside, 'utf-8')).toBe('original');
+    await rm(manifest);
+    await symlink(outside, manifest);
+    await expect(resolveTargetLanguagePack('rust').scaffold!(opts, result(), logger)).rejects.toThrow(/symlink/);
+    await rm(manifest);
+
+    const sandbox: SandboxExecutor = { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 0 }) };
+    const pack = resolveTargetLanguagePack('rust', { rust: { scaffoldCommand: 'true' } });
+    const unitsFile = join(output, 'units.json');
+    await link(outside, unitsFile);
+    await expect(pack.scaffold!({ ...opts, sandbox, compilationUnitsFile: unitsFile }, result(), logger)).rejects.toThrow(/single regular inode/);
+    expect(await readFile(outside, 'utf-8')).toBe('original');
+    await rm(unitsFile);
+    await symlink(outside, unitsFile);
+    await expect(pack.scaffold!({ ...opts, sandbox, compilationUnitsFile: unitsFile }, result(), logger)).rejects.toThrow(/symlink/);
+    await rm(unitsFile);
+    await writeFile(unitsFile, 'old-content-that-is-longer-than-the-new-content');
+    await pack.scaffold!({ ...opts, sandbox, compilationUnitsFile: unitsFile }, result(), logger);
+    expect(JSON.parse(await readFile(unitsFile, 'utf-8'))).toEqual(units);
+    expect(await readFile(outside, 'utf-8')).toBe('original');
   });
 
   it('shares Rust lexical and top-level scans without letting raw strings, chars, or nested comments suppress modules', async () => {

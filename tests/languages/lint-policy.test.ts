@@ -28,6 +28,25 @@ describe('Language Pack lint policy', () => {
     expect(applyOfflineVerifyFlag('go', 'cargo test && cargo check', true)).toBe('cargo test && cargo check');
   });
 
+  it('distinguishes literal substitutions in single quotes from active shell substitutions', () => {
+    const literals = "cargo test --message 'literal `ticks` and $(command) && cargo check'";
+    expect(applyOfflineVerifyFlag('rust', literals, true)).toBe(`${literals} --offline`);
+    const escaped = 'cargo test --message "\\$(literal) and \\`ticks\\`"';
+    expect(applyOfflineVerifyFlag('rust', escaped, true)).toBe(`${escaped} --offline`);
+    for (const command of [
+      'cargo test --message "$(echo x && cargo check)"',
+      'cargo test --message "`echo x; cargo check`"',
+      'cargo test $(echo "$(echo nested; cargo check)")',
+      'cargo test `echo $(echo nested; cargo check)`',
+    ]) {
+      expect(applyOfflineVerifyFlag('rust', `${command} && cargo build`, true)).toBe(`${command} && cargo build --offline`);
+    }
+    expect(relaxRustDeadCodeLintCommand("cargo clippy --message 'literal `ticks` and $(command)'")).toBe(
+      "cargo clippy --message 'literal `ticks` and $(command)' -- -A dead_code",
+    );
+    expect(relaxRustDeadCodeLintCommand('cargo clippy --message "$(echo x)"')).toBeUndefined();
+  });
+
   describe('relaxRustDeadCodeLintCommand', () => {
     it('appends -A dead_code after -- for cargo clippy commands', () => {
       expect(

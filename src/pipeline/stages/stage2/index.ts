@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import {
   buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
 import { applyOfflineVerifyFlag } from '../../../languages/registry.js';
+import { isScaffoldStatePath } from '../../../languages/scaffolders.js';
 import type { ScaffoldResult } from '../../../languages/types.js';
 import type { CompilationUnitSpec } from '../../../spec/contracts.js';
 import { ensureDir, writeJson } from '../../../util/fs.js';
@@ -130,7 +131,10 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
           },
         );
 
-        baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(scaffoldLease.path, ctx.excludeMatcher);
+        baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(
+          scaffoldLease.path,
+          (path, isDir) => isScaffoldStatePath(path) || (ctx.excludeMatcher?.(path, isDir) ?? false),
+        );
 
         // Verify materialized scaffold builds cleanly under offline-verify confinement
         const rawBuildCmd = ctx.spec.target.commands.build;

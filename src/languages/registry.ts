@@ -62,7 +62,7 @@ export function resolveTargetLanguagePack(
   const fallbackScaffold = BUILT_IN_SCAFFOLDERS[metadata.id] ?? scaffoldGeneric;
   return {
     ...metadata,
-    scaffold: metadata.scaffoldCommand !== undefined ? withScaffoldCommand(metadata.scaffoldCommand, fallbackScaffold) : fallbackScaffold,
+    scaffold: withScaffoldCommand(metadata.scaffoldCommand, fallbackScaffold),
     syncModuleTree: BUILT_IN_MODULE_SYNCS[metadata.id],
     resolveUnitPackageName: BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS[metadata.id],
     relaxDeadCodeLintCommand: BUILT_IN_DEAD_CODE_LINT_RELAXERS[metadata.id],

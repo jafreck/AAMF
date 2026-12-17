@@ -86,7 +86,7 @@ export interface ScaffoldOptions {
   buildCommand?: string;
   /** Optional custom or overridden language packs from `migration.config.json`. */
   customPacks?: LanguagePackOverrides;
-  /** Optional path to the serialized units; defaults to `.aamf/compilation-units.json` inside the output. An explicit path is also appended when no placeholder is used. */
+  /** Optional path to the serialized units; defaults to `.aamf/compilation-units.json` (excluded from Stage 2 snapshots). An explicit path is also appended when no placeholder is used. */
   compilationUnitsFile?: string;
   /** Host-owned confinement executor; required when a scaffoldCommand is configured. */
   sandbox?: SandboxExecutor;

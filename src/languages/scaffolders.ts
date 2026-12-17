@@ -7,11 +7,12 @@
  */
 
 import { basename, dirname, join, posix, relative, resolve } from 'node:path';
-import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
+import { constants, type BigIntStats } from 'node:fs';
+import { lstat, mkdir, open, readdir, realpath, type FileHandle } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
-import { fileExists, isPathInsideRoot } from '../util/fs.js';
+import { isPathInsideRoot } from '../util/fs.js';
 import { resolveLanguageMetadata } from './metadata.js';
 import type { LanguageScaffoldFn, ScaffoldOptions, ScaffoldResult } from './types.js';
 
@@ -24,6 +25,12 @@ const BASE_TS_COMPILER_OPTIONS = {
   esModuleInterop: true,
   skipLibCheck: true,
 } as const;
+
+/** Root-only state reserved for scaffold hooks; never promote it to target Git snapshots. */
+export function isScaffoldStatePath(path: string): boolean {
+  const normalized = path.replaceAll('\\', '/').replace(/^\.\//, '');
+  return normalized === '.aamf' || normalized.startsWith('.aamf/');
+}
 
 /** Prefer a configured command; unconfigured built-ins (or generic fallback) retain their idempotent behavior. */
 export function withScaffoldCommand(command: string | undefined, fallback: LanguageScaffoldFn): LanguageScaffoldFn {
@@ -44,24 +51,22 @@ export function withScaffoldCommand(command: string | undefined, fallback: Langu
       : join(stateDir, 'compilation-units.json');
     if (!isPathInsideRoot(output, unitsFile)) throw new Error(`Scaffold compilation units outside the target worktree: ${unitsFile}`);
     await ensureScaffoldParent(output, dirname(unitsFile));
-    await ensureScaffoldFile(output, unitsFile);
+    await scaffoldFileStat(output, unitsFile);
     const key = createHash('sha256').update(JSON.stringify([
       command, options.targetLanguage, options.targetFramework, options.projectName, options.compilationUnits,
+      relative(output, unitsFile).replaceAll('\\', '/'),
     ])).digest('hex');
     const marker = join(stateDir, `scaffold-${key}`);
     await ensureScaffoldParent(output, stateDir);
-    await ensureScaffoldFile(output, marker);
-    if (await fileExists(marker)) {
+    await mkdir(dirname(unitsFile), { recursive: true });
+    const unitsJson = `${JSON.stringify(options.compilationUnits, null, 2)}\n`;
+    await writeScaffoldFile(output, unitsFile, unitsJson, false);
+    if (await scaffoldFileStat(output, marker)) {
       result.filesSkipped++;
       return;
     }
 
     const before = await scaffoldTree(output);
-    await mkdir(dirname(unitsFile), { recursive: true });
-    const unitsJson = `${JSON.stringify(options.compilationUnits, null, 2)}\n`;
-    if (!await fileExists(unitsFile) || await readFile(unitsFile, 'utf-8') !== unitsJson) {
-      await writeFile(unitsFile, unitsJson, 'utf-8');
-    }
     const values: Record<string, string> = {
       compilationUnitsFile: unitsFile,
       compilationUnits: unitsFile,
@@ -107,9 +112,9 @@ export function withScaffoldCommand(command: string | undefined, fallback: Langu
       else result.dirsCreated++;
     }
     await ensureScaffoldParent(output, stateDir);
-    await ensureScaffoldFile(output, marker);
+    await scaffoldFileStat(output, marker);
     await mkdir(stateDir, { recursive: true });
-    await writeFile(marker, `${key}\n`, 'utf-8');
+    await writeScaffoldFile(output, marker, `${key}\n`, true);
     logger.debug(`Executed Language Pack scaffoldCommand for ${options.targetLanguage}`);
   };
 }
@@ -172,29 +177,96 @@ function expandScaffoldCommand(command: string, values: Readonly<Record<string, 
 }
 
 async function ensureScaffoldParent(root: string, dir: string): Promise<void> {
-  if (!isPathInsideRoot(root, dir)) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
-  let current = dir;
-  while (true) {
-    if (await fileExists(current)) {
-      if (!isPathInsideRoot(root, await realpath(current))) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
-      return;
+  const rootAbs = resolve(root);
+  const dirAbs = resolve(dir);
+  if (!isPathInsideRoot(rootAbs, dirAbs)) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
+  let current = dirAbs;
+  let found = false;
+  while (isPathInsideRoot(rootAbs, current)) {
+    try {
+      const info = await lstat(current);
+      if (current !== rootAbs && info.isSymbolicLink()) throw new Error(`Unsafe scaffold symlink: ${current}`);
+      if (info.isDirectory() || (current === rootAbs && info.isSymbolicLink())) {
+        if (!found) {
+          const canonical = await realpath(current);
+          const canonicalRoot = current === rootAbs ? canonical : join(canonical, relative(current, rootAbs));
+          const canonicalDir = current === dirAbs ? canonical : join(canonical, relative(current, dirAbs));
+          if (!isPathInsideRoot(canonicalRoot, canonicalDir)) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
+          found = true;
+        }
+      } else throw new Error(`Unsafe scaffold parent: ${current}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    const parent = dirname(current);
-    if (parent === current) throw new Error(`Scaffold path outside the target worktree: ${dir}`);
-    current = parent;
+    if (current === rootAbs) break;
+    current = dirname(current);
   }
 }
 
-async function ensureScaffoldFile(root: string, file: string): Promise<void> {
+async function scaffoldFileStat(root: string, file: string): Promise<BigIntStats | undefined> {
   if (!isPathInsideRoot(root, file)) throw new Error(`Scaffold path outside the target worktree: ${file}`);
   await ensureScaffoldParent(root, dirname(file));
   try {
-    const info = await lstat(file);
-    if (info.isSymbolicLink() || !isPathInsideRoot(root, await realpath(file))) {
-      throw new Error(`Scaffold path outside the target worktree: ${file}`);
-    }
+    const info = await lstat(file, { bigint: true });
+    if (info.isSymbolicLink()) throw new Error(`Unsafe scaffold symlink: ${file}`);
+    if (!info.isFile() || info.nlink !== 1n) throw new Error(`Unsafe scaffold destination (expected a single regular inode): ${file}`);
+    return info;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+async function assertPinnedScaffoldFile(root: string, file: string, handle: FileHandle): Promise<void> {
+  await ensureScaffoldParent(root, dirname(file));
+  const pinned = await handle.stat({ bigint: true });
+  const current = await scaffoldFileStat(root, file);
+  if (!pinned.isFile() || pinned.nlink !== 1n || !current || pinned.dev !== current.dev || pinned.ino !== current.ino) {
+    throw new Error(`Unsafe scaffold destination: ${file}`);
+  }
+}
+
+async function writePinnedScaffoldContent(handle: FileHandle, content: string): Promise<void> {
+  const bytes = Buffer.from(content, 'utf-8');
+  let offset = 0;
+  while (offset < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, offset);
+    if (bytesWritten === 0) throw new Error('Scaffold destination write made no progress');
+    offset += bytesWritten;
+  }
+}
+
+async function writeScaffoldFile(root: string, file: string, content: string, exclusive: boolean): Promise<boolean> {
+  const existing = await scaffoldFileStat(root, file);
+  if (existing && exclusive) return false;
+  if (existing) {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      await assertPinnedScaffoldFile(root, file, handle);
+      if (await handle.readFile('utf-8') === content) return false;
+    } finally { await handle.close(); }
+    const writable = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      await assertPinnedScaffoldFile(root, file, writable);
+      const pinned = await writable.stat({ bigint: true });
+      if (pinned.dev !== existing.dev || pinned.ino !== existing.ino) throw new Error(`Unsafe scaffold destination: ${file}`);
+      await assertPinnedScaffoldFile(root, file, writable);
+      await writable.truncate(0);
+      await writePinnedScaffoldContent(writable, content);
+    } finally { await writable.close(); }
+    return true;
+  }
+  try {
+    const handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o666);
+    try {
+      await assertPinnedScaffoldFile(root, file, handle);
+      await writePinnedScaffoldContent(handle, content);
+    } finally { await handle.close(); }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    await scaffoldFileStat(root, file);
+    return exclusive ? false : writeScaffoldFile(root, file, content, exclusive);
   }
 }
 
@@ -202,7 +274,7 @@ async function scaffoldTree(root: string): Promise<Map<string, 'file' | 'dir'>> 
   const tree = new Map<string, 'file' | 'dir'>();
   const visit = async (dir: string): Promise<void> => {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
-      if (entry.name === '.git' || entry.name === '.aamf') continue;
+      if (entry.name === '.git' || (dir === root && entry.name === '.aamf')) continue;
       const path = join(dir, entry.name);
       if (entry.isDirectory()) {
         tree.set(path, 'dir');
@@ -230,7 +302,7 @@ export async function scaffoldRust(
   if (subUnits.length === 0) {
     const unit = rootUnits[0];
     if (!unit) return;
-    await mkdirSafe(join(outputPath, 'src'), result);
+    await mkdirSafe(join(outputPath, 'src'), result, outputPath);
 
     const rootPkgName = packageNames.get(unit.id) ?? resolveRustPackageName(unit, projectName);
     const rootCargo = `[package]
@@ -240,8 +312,8 @@ edition = "2021"
 
 [dependencies]
 `;
-    await writeFileSafe(join(outputPath, 'Cargo.toml'), rootCargo, result);
-    await writeFileSafe(join(outputPath, 'src', 'lib.rs'), `//! ${unit.name}\n`, result);
+    await writeFileSafe(join(outputPath, 'Cargo.toml'), rootCargo, result, outputPath);
+    await writeFileSafe(join(outputPath, 'src', 'lib.rs'), `//! ${unit.name}\n`, result, outputPath);
 
     logger.debug(`Scaffolded single-unit Rust crate at root (${unit.name})`);
     return;
@@ -281,17 +353,17 @@ edition.workspace = true
 
 [dependencies]
 ${rootDeps ? `${rootDeps}\n` : ''}`;
-    await mkdirSafe(join(outputPath, 'src'), result);
-    await writeFileSafe(join(outputPath, 'src', 'lib.rs'), `//! ${rootUnit.name}\n`, result);
+    await mkdirSafe(join(outputPath, 'src'), result, outputPath);
+    await writeFileSafe(join(outputPath, 'src', 'lib.rs'), `//! ${rootUnit.name}\n`, result, outputPath);
   }
 
-  await writeFileSafe(join(outputPath, 'Cargo.toml'), rootCargo, result);
+  await writeFileSafe(join(outputPath, 'Cargo.toml'), rootCargo, result, outputPath);
 
   for (const unit of subUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const cratePath = join(outputPath, normalizedPath);
-    await mkdirSafe(cratePath, result);
-    await mkdirSafe(join(cratePath, 'src'), result);
+    await mkdirSafe(cratePath, result, outputPath);
+    await mkdirSafe(join(cratePath, 'src'), result, outputPath);
 
     const deps = formatRustDependencies(
       unit,
@@ -309,8 +381,8 @@ edition.workspace = true
 
 [dependencies]
 ${deps ? `${deps}\n` : ''}`;
-    await writeFileSafe(join(cratePath, 'Cargo.toml'), crateCargo, result);
-    await writeFileSafe(join(cratePath, 'src', 'lib.rs'), `//! ${unit.name}\n`, result);
+    await writeFileSafe(join(cratePath, 'Cargo.toml'), crateCargo, result, outputPath);
+    await writeFileSafe(join(cratePath, 'src', 'lib.rs'), `//! ${unit.name}\n`, result, outputPath);
 
     logger.debug(`Scaffolded Rust crate: ${normalizedPath} (${unit.name})`);
   }
@@ -367,13 +439,13 @@ ${slnProjects}
 Global
 EndGlobal
 `;
-    await writeFileSafe(join(outputPath, `${projectName}.sln`), sln, result);
+    await writeFileSafe(join(outputPath, `${projectName}.sln`), sln, result, outputPath);
   }
 
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const projPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
-    await mkdirSafe(projPath, result);
+    await mkdirSafe(projPath, result, outputPath);
 
     const projName = resolveUnitName(unit.targetPath, projectName);
     const projRefs = unit.dependsOn
@@ -399,7 +471,7 @@ EndGlobal
   </PropertyGroup>
 ${projRefs ? `  <ItemGroup>\n${projRefs}\n  </ItemGroup>\n` : ''}</Project>
 `;
-    await writeFileSafe(join(projPath, `${projName}.csproj`), csproj, result);
+    await writeFileSafe(join(projPath, `${projName}.csproj`), csproj, result, outputPath);
 
     logger.debug(`Scaffolded C# project: ${normalizedPath} (${unit.name})`);
   }
@@ -416,13 +488,13 @@ export async function scaffoldGo(
 
 go 1.23
 `;
-  await writeFileSafe(join(outputPath, 'go.mod'), goMod, result);
+  await writeFileSafe(join(outputPath, 'go.mod'), goMod, result, outputPath);
 
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     if (normalizedPath !== '.') {
       const pkgPath = join(outputPath, normalizedPath);
-      await mkdirSafe(pkgPath, result);
+      await mkdirSafe(pkgPath, result, outputPath);
     }
 
     logger.debug(`Scaffolded Go package directory: ${normalizedPath} (${unit.name})`);
@@ -444,7 +516,7 @@ export async function scaffoldTypeScript(
   if (subUnits.length === 0) {
     const rootUnit = rootUnits[0];
     if (!rootUnit) return;
-    await mkdirSafe(join(outputPath, 'src'), result);
+    await mkdirSafe(join(outputPath, 'src'), result, outputPath);
 
     const rootPkg = JSON.stringify({
       name: packageNames.get(rootUnit.id) ?? rootPkgName,
@@ -458,7 +530,7 @@ export async function scaffoldTypeScript(
         test: 'vitest run',
       },
     }, null, 2) + '\n';
-    await writeFileSafe(join(outputPath, 'package.json'), rootPkg, result);
+    await writeFileSafe(join(outputPath, 'package.json'), rootPkg, result, outputPath);
 
     const rootTsConfig = JSON.stringify({
       compilerOptions: {
@@ -468,7 +540,7 @@ export async function scaffoldTypeScript(
       },
       include: ['src'],
     }, null, 2) + '\n';
-    await writeFileSafe(join(outputPath, 'tsconfig.json'), rootTsConfig, result);
+    await writeFileSafe(join(outputPath, 'tsconfig.json'), rootTsConfig, result, outputPath);
 
     logger.debug(`Scaffolded single-unit TypeScript package at root (${rootUnit.name})`);
     return;
@@ -486,11 +558,11 @@ export async function scaffoldTypeScript(
       test: 'vitest run',
     },
   }, null, 2) + '\n';
-  await writeFileSafe(join(outputPath, 'package.json'), rootPkg, result);
+  await writeFileSafe(join(outputPath, 'package.json'), rootPkg, result, outputPath);
 
   const hasRootUnit = rootUnits.length > 0;
   if (hasRootUnit) {
-    await mkdirSafe(join(outputPath, 'src'), result);
+    await mkdirSafe(join(outputPath, 'src'), result, outputPath);
   }
 
   const rootTsConfig = JSON.stringify(
@@ -515,13 +587,13 @@ export async function scaffoldTypeScript(
     null,
     2,
   ) + '\n';
-  await writeFileSafe(join(outputPath, 'tsconfig.json'), rootTsConfig, result);
+  await writeFileSafe(join(outputPath, 'tsconfig.json'), rootTsConfig, result, outputPath);
 
   for (const unit of subUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const pkgPath = join(outputPath, normalizedPath);
-    await mkdirSafe(pkgPath, result);
-    await mkdirSafe(join(pkgPath, 'src'), result);
+    await mkdirSafe(pkgPath, result, outputPath);
+    await mkdirSafe(join(pkgPath, 'src'), result, outputPath);
 
     const pkgName = packageNames.get(unit.id) ?? resolveNpmPackageName(unit, projectName);
     const resolvedDeps = unit.dependsOn
@@ -548,7 +620,7 @@ export async function scaffoldTypeScript(
       },
       dependencies,
     }, null, 2) + '\n';
-    await writeFileSafe(join(pkgPath, 'package.json'), pkg, result);
+    await writeFileSafe(join(pkgPath, 'package.json'), pkg, result, outputPath);
 
     const pkgRefs = resolvedDeps.map(dep => ({
       path: toPosixPath(relative(pkgPath, join(outputPath, normalizeTargetPath(dep.targetPath)))),
@@ -564,7 +636,7 @@ export async function scaffoldTypeScript(
       include: ['src'],
       ...(pkgRefs.length > 0 ? { references: pkgRefs } : {}),
     }, null, 2) + '\n';
-    await writeFileSafe(join(pkgPath, 'tsconfig.json'), pkgTsConfig, result);
+    await writeFileSafe(join(pkgPath, 'tsconfig.json'), pkgTsConfig, result, outputPath);
 
     logger.debug(`Scaffolded TypeScript package: ${normalizedPath} (${unit.name})`);
   }
@@ -595,20 +667,20 @@ export async function scaffoldJavaScript(
       test: 'node --test',
     },
   };
-  await writeFileSafe(join(outputPath, 'package.json'), `${JSON.stringify(rootPkg, null, 2)}\n`, result);
+  await writeFileSafe(join(outputPath, 'package.json'), `${JSON.stringify(rootPkg, null, 2)}\n`, result, outputPath);
   if (rootUnit) {
-    await mkdirSafe(join(outputPath, 'src'), result);
-    await writeFileSafe(join(outputPath, 'src', 'index.js'), '', result);
+    await mkdirSafe(join(outputPath, 'src'), result, outputPath);
+    await writeFileSafe(join(outputPath, 'src', 'index.js'), '', result, outputPath);
   }
   for (const unit of subUnits) {
     const path = normalizeTargetPath(unit.targetPath);
     const pkgPath = join(outputPath, path);
-    await mkdirSafe(pkgPath, result);
-    await mkdirSafe(join(pkgPath, 'src'), result);
+    await mkdirSafe(pkgPath, result, outputPath);
+    await mkdirSafe(join(pkgPath, 'src'), result, outputPath);
     const dependencies = Object.fromEntries(unit.dependsOn
       .map(id => compilationUnits.find(dep => dep.id === id))
       .filter((dep): dep is CompilationUnitSpec => dep !== undefined && dep.id !== unit.id && !isRootTargetPath(dep.targetPath))
-      .map(dep => [names.get(dep.id) ?? resolveNpmPackageName(dep, projectName), 'workspace:*']));
+      .map(dep => [names.get(dep.id) ?? resolveNpmPackageName(dep, projectName), '*']));
     const pkg = {
       name: names.get(unit.id) ?? resolveNpmPackageName(unit, projectName),
       version: '0.1.0',
@@ -618,8 +690,8 @@ export async function scaffoldJavaScript(
       scripts: { build: 'node --check src/index.js', test: 'node --test' },
       dependencies,
     };
-    await writeFileSafe(join(pkgPath, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, result);
-    await writeFileSafe(join(pkgPath, 'src', 'index.js'), '', result);
+    await writeFileSafe(join(pkgPath, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, result, outputPath);
+    await writeFileSafe(join(pkgPath, 'src', 'index.js'), '', result, outputPath);
     logger.debug(`Scaffolded JavaScript package: ${path} (${unit.name})`);
   }
 }
@@ -644,15 +716,15 @@ dependencies = []
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 `;
-  await writeFileSafe(join(outputPath, 'pyproject.toml'), pyproject, result);
-  await mkdirSafe(join(outputPath, 'tests'), result);
+  await writeFileSafe(join(outputPath, 'pyproject.toml'), pyproject, result, outputPath);
+  await mkdirSafe(join(outputPath, 'tests'), result, outputPath);
 
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const unitPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
-    await mkdirSafe(unitPath, result);
+    await mkdirSafe(unitPath, result, outputPath);
     if (normalizedPath !== '.') {
-      await writeFileSafe(join(unitPath, '__init__.py'), `"""${unit.name}."""\n`, result);
+      await writeFileSafe(join(unitPath, '__init__.py'), `"""${unit.name}."""\n`, result, outputPath);
     }
     logger.debug(`Scaffolded Python package: ${normalizedPath} (${unit.name})`);
   }
@@ -668,7 +740,7 @@ export async function scaffoldGeneric(
   for (const unit of compilationUnits) {
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const unitPath = normalizedPath === '.' ? outputPath : join(outputPath, normalizedPath);
-    await mkdirSafe(unitPath, result);
+    await mkdirSafe(unitPath, result, outputPath);
 
     const readme = `# ${unit.name}
 
@@ -682,7 +754,7 @@ ${unit.dependsOn.length > 0 ? unit.dependsOn.map(d => `- ${d}`).join('\n') : 'No
 
 ${unit.sourceFiles.length} source file(s) assigned to this unit.
 `;
-    await writeFileSafe(join(unitPath, 'README.md'), readme, result);
+    await writeFileSafe(join(unitPath, 'README.md'), readme, result, outputPath);
 
     logger.debug(`Scaffolded generic unit: ${normalizedPath} (${unit.name})`);
   }
@@ -813,17 +885,25 @@ async function writeFileSafe(
   filePath: string,
   content: string,
   result: ScaffoldResult,
+  root: string,
 ): Promise<void> {
-  if (await fileExists(filePath)) {
+  if (await scaffoldFileStat(root, filePath)) {
     result.filesSkipped++;
     return;
   }
-  await writeFile(filePath, content, 'utf-8');
-  result.filesCreated++;
+  if (await writeScaffoldFile(root, filePath, content, true)) result.filesCreated++;
+  else result.filesSkipped++;
 }
 
-async function mkdirSafe(dirPath: string, result: ScaffoldResult): Promise<void> {
-  if (await fileExists(dirPath)) return;
+async function mkdirSafe(dirPath: string, result: ScaffoldResult, root: string): Promise<void> {
+  await ensureScaffoldParent(root, dirPath);
+  try {
+    const info = await lstat(dirPath);
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`Unsafe scaffold directory: ${dirPath}`);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   await mkdir(dirPath, { recursive: true });
   result.dirsCreated++;
 }

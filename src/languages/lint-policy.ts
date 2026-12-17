@@ -18,12 +18,43 @@ export interface ShellToken {
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const CARGO_TOOLCHAIN_RE = /^\+[A-Za-z0-9._-]+$/;
-const FORBIDDEN_UNCONDITIONAL_RE = /[`\r\0]|\$\(/;
+const FORBIDDEN_UNCONDITIONAL_RE = /[\r\0]/;
 const UNQUOTED_COMPOUND_OR_REDIRECT_RE = /[;|&<>()]/;
 
 export interface ShellCommandSegment {
   readonly text: string;
   readonly separator: string;
+}
+
+function shellSubstitutionEnd(command: string, start: number): number {
+  if (command[start] === '`') {
+    for (let i = start + 1; i < command.length; i++) {
+      if (command[i] === '\\') i++;
+      else if (command[i] === '`') return i + 1;
+    }
+    return command.length;
+  }
+  let depth = 1;
+  let quote: '\'' | '"' | null = null;
+  for (let i = start + 2; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === '\\' && quote !== '\'') { i++; continue; }
+    if (quote === '\'') { if (ch === '\'') quote = null; continue; }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === '`' || (ch === '$' && command[i + 1] === '(')) i = shellSubstitutionEnd(command, i) - 1;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; continue; }
+    if (ch === '`' || (ch === '$' && command[i + 1] === '(')) { i = shellSubstitutionEnd(command, i) - 1; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i + 1;
+  }
+  return command.length;
+}
+
+function startsShellSubstitution(command: string, i: number): boolean {
+  return command[i] === '`' || (command[i] === '$' && command[i + 1] === '(');
 }
 
 /** Split shell lists/pipelines without interpreting quoted, escaped, or commented separators. */
@@ -45,10 +76,16 @@ export function splitShellCommandSegments(command: string): ShellCommandSegment[
     }
     if (quote) {
       if (ch === quote) quote = null;
+      else if (quote === '"' && startsShellSubstitution(command, i)) i = shellSubstitutionEnd(command, i) - 1;
       continue;
     }
     if (ch === '\'' || ch === '"') {
       quote = ch;
+      tokenStart = false;
+      continue;
+    }
+    if (startsShellSubstitution(command, i)) {
+      i = shellSubstitutionEnd(command, i) - 1;
       tokenStart = false;
       continue;
     }
@@ -142,6 +179,7 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
           i++;
           continue;
         }
+        if (startsShellSubstitution(command, i)) return undefined;
         value += ch;
         i++;
         continue;
@@ -154,6 +192,7 @@ export function parseSimpleShellCommand(command: string): ShellToken[] | undefin
       if (UNQUOTED_COMPOUND_OR_REDIRECT_RE.test(ch) || (ch === '#' && i === start)) {
         return undefined;
       }
+      if (startsShellSubstitution(command, i)) return undefined;
       if (ch === '\\') {
         escaped = true;
         i++;
