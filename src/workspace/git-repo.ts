@@ -334,28 +334,47 @@ function formatReceiptCommitMessage(subject: string, receipt: PromotionReceipt):
   return `${firstLine}\n\n${RECEIPT_BEGIN}\n${canonicalJson(receipt)}\n${RECEIPT_END}\n`;
 }
 
-function extractReceiptFromMessage(commitOid: string, message: string): PromotionReceipt {
-  const startIdx = message.indexOf(RECEIPT_BEGIN);
+function extractEmbeddedMarkerJson<T>(
+  commitOid: string,
+  message: string,
+  beginMarker: string,
+  endMarker: string,
+  label: string,
+  schema: { safeParse(input: unknown): { success: true; data: T } | { success: false; error: { message: string } } },
+): T {
+  const startIdx = message.indexOf(beginMarker);
   if (startIdx === -1) {
-    throw new ReceiptValidationError(commitOid, 'missing AAMF receipt begin marker');
+    throw new ReceiptValidationError(commitOid, `missing AAMF ${label} begin marker`);
   }
-  const afterBegin = startIdx + RECEIPT_BEGIN.length;
-  const endIdx = message.indexOf(RECEIPT_END, afterBegin);
+  const afterBegin = startIdx + beginMarker.length;
+  const endIdx = message.indexOf(endMarker, afterBegin);
   if (endIdx === -1) {
-    throw new ReceiptValidationError(commitOid, 'missing AAMF receipt end marker');
+    throw new ReceiptValidationError(commitOid, `missing AAMF ${label} end marker`);
   }
   const jsonText = message.slice(afterBegin, endIdx).trim();
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
   } catch (err) {
-    throw new ReceiptValidationError(commitOid, `malformed JSON: ${(err as Error).message}`);
+    const prefix = label === 'receipt' ? 'malformed JSON' : `malformed ${label} JSON`;
+    throw new ReceiptValidationError(commitOid, `${prefix}: ${(err as Error).message}`);
   }
-  const checked = PromotionReceiptSchema.safeParse(parsed);
+  const checked = schema.safeParse(parsed);
   if (!checked.success) {
     throw new ReceiptValidationError(commitOid, checked.error.message);
   }
   return checked.data;
+}
+
+function extractReceiptFromMessage(commitOid: string, message: string): PromotionReceipt {
+  return extractEmbeddedMarkerJson(
+    commitOid,
+    message,
+    RECEIPT_BEGIN,
+    RECEIPT_END,
+    'receipt',
+    PromotionReceiptSchema,
+  );
 }
 
 function formatUnitWipCommitMessage(subject: string, state: UnitWipState): string {
@@ -364,27 +383,14 @@ function formatUnitWipCommitMessage(subject: string, state: UnitWipState): strin
 }
 
 function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipState {
-  const startIdx = message.indexOf(UNIT_WIP_BEGIN);
-  if (startIdx === -1) {
-    throw new ReceiptValidationError(commitOid, 'missing AAMF unit WIP begin marker');
-  }
-  const afterBegin = startIdx + UNIT_WIP_BEGIN.length;
-  const endIdx = message.indexOf(UNIT_WIP_END, afterBegin);
-  if (endIdx === -1) {
-    throw new ReceiptValidationError(commitOid, 'missing AAMF unit WIP end marker');
-  }
-  const jsonText = message.slice(afterBegin, endIdx).trim();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch (err) {
-    throw new ReceiptValidationError(commitOid, `malformed unit WIP JSON: ${(err as Error).message}`);
-  }
-  const checked = UnitWipStateSchema.safeParse(parsed);
-  if (!checked.success) {
-    throw new ReceiptValidationError(commitOid, checked.error.message);
-  }
-  return checked.data;
+  return extractEmbeddedMarkerJson(
+    commitOid,
+    message,
+    UNIT_WIP_BEGIN,
+    UNIT_WIP_END,
+    'unit WIP',
+    UnitWipStateSchema,
+  );
 }
 
 export type WorkspaceGitRepo = Pick<

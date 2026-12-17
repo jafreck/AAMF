@@ -15,8 +15,12 @@ import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   GateFindingSchema,
+  InvocationUsageByModelSchema,
+  InvocationUsageStatusSchema,
   ObligationWitnessSchema,
+  PromotionKindSchema,
   PromotionReceiptSchema,
+  SafePointKindSchema,
   Stage4PendingSerialHandoffSchema,
   UnitCertificateSchema,
   type AgentRole,
@@ -28,12 +32,28 @@ import {
   type ObligationWitness,
   type PromotionKind,
   type PromotionReceipt,
-  type SafePointKind,
   type SafePointRecord,
   type Stage4PendingSerialHandoff,
   type UnitCertificate,
 } from '../spec/contracts.js';
+import {
+  FlowSnapshotPayloadSchema,
+  GateFindingListSchema,
+  IntentStateSchema,
+  JsonRecordSchema,
+  LedgerValidationError,
+  PersistedObligationEvidenceSchema,
+  PromotionCutStateSchema,
+  RecoveryIntentSchema,
+  StageOutputPayloadSchema,
+  StringArraySchema,
+  UnitCertificateListSchema,
+  parseJsonWithSchema,
+  parseScalarWithSchema,
+} from './ledger-schemas.js';
 import { isPidAlive } from './run-lock.js';
+
+export { LedgerValidationError };
 
 export class StaleGenerationError extends Error {
   readonly expectedGeneration: number;
@@ -718,10 +738,6 @@ function optNum(value: unknown): number | undefined {
   return undefined;
 }
 
-function parseJson<T>(raw: string): T {
-  return JSON.parse(raw) as T;
-}
-
 export type InvocationMetering = Pick<InvocationLedgerRow,
   'requestedModel' | 'cacheWriteTokens' | 'usageStatus' | 'usageByModel' | 'pending'>;
 
@@ -730,9 +746,19 @@ export function decodeInvocationMetering(row: RawRow): InvocationMetering {
     ...(row['pending'] === 1 ? { pending: true } : {}),
     ...(row['requested_model'] != null ? { requestedModel: str(row['requested_model']) } : {}),
     ...(row['cache_write_tokens'] != null ? { cacheWriteTokens: num(row['cache_write_tokens']) } : {}),
-    ...(row['usage_status'] != null ? { usageStatus: str(row['usage_status']) as InvocationRecord['usageStatus'] } : {}),
+    ...(row['usage_status'] != null ? {
+      usageStatus: parseScalarWithSchema(
+        row['usage_status'],
+        InvocationUsageStatusSchema,
+        'invocations.usage_status',
+      ),
+    } : {}),
     ...(row['usage_by_model_json'] != null ? {
-      usageByModel: parseJson<InvocationRecord['usageByModel']>(str(row['usage_by_model_json'])),
+      usageByModel: parseJsonWithSchema(
+        str(row['usage_by_model_json']),
+        InvocationUsageByModelSchema,
+        'invocations.usage_by_model_json',
+      ),
     } : {}),
   };
 }
@@ -950,7 +976,9 @@ export class RunLedger {
 
   getRecovery(): RecoveryIntent | undefined {
     const row = this.db.prepare('SELECT data_json FROM recovery_intents WHERE id = ?').get('active') as RawRow | undefined;
-    return row ? parseJson<RecoveryIntent>(str(row['data_json'])) : undefined;
+    return row
+      ? parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json')
+      : undefined;
   }
 
   beginRecovery(input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>): RecoveryIntent {
@@ -1029,11 +1057,36 @@ export class RunLedger {
 
   getStageOutputs(flowId: string, generation: number): Record<string, unknown> {
     const rows = this.db.prepare('SELECT stage_id, output_json FROM stage_outputs WHERE flow_id = ? AND generation = ?').all(flowId, generation) as RawRow[];
-    return Object.fromEntries(rows.map((row) => [str(row['stage_id']), parseJson<unknown>(str(row['output_json']))]));
+    return Object.fromEntries(rows.map((row) => {
+      const stageId = str(row['stage_id']);
+      return [
+        stageId,
+        parseJsonWithSchema(
+          str(row['output_json']),
+          StageOutputPayloadSchema,
+          `stage_outputs.output_json (${flowId}/${stageId})`,
+        ),
+      ];
+    }));
   }
 
   private mapPromotionCut(row: RawRow): PromotionCut {
-    return { opId: str(row['op_id']), generation: num(row['generation']), name: str(row['name']), unitCerts: parseJson<UnitCertificate[]>(str(row['certs_json'])), state: str(row['state']) as PromotionCut['state'] };
+    const opId = str(row['op_id']);
+    return {
+      opId,
+      generation: num(row['generation']),
+      name: str(row['name']),
+      unitCerts: parseJsonWithSchema(
+        str(row['certs_json']),
+        UnitCertificateListSchema,
+        `promotion_cuts.certs_json (${opId})`,
+      ),
+      state: parseScalarWithSchema(
+        row['state'],
+        PromotionCutStateSchema,
+        `promotion_cuts.state (${opId})`,
+      ),
+    };
   }
 
   /**
@@ -1992,7 +2045,9 @@ export class RunLedger {
       let nextMetaJson = optStr(existing['meta_json']) ?? null;
       if (input.meta !== undefined) {
         const prevMeta =
-          nextMetaJson !== null ? parseJson<Record<string, unknown>>(nextMetaJson) : {};
+          nextMetaJson !== null
+            ? parseJsonWithSchema(nextMetaJson, JsonRecordSchema, `activity_spans.meta_json (${spanId})`)
+            : {};
         nextMetaJson = JSON.stringify({ ...prevMeta, ...input.meta });
       }
 
@@ -2391,7 +2446,11 @@ export class RunLedger {
     if (!row) return undefined;
     let snapshot: unknown;
     try {
-      snapshot = parseJson<unknown>(str(row['snapshot_json']));
+      snapshot = parseJsonWithSchema(
+        str(row['snapshot_json']),
+        FlowSnapshotPayloadSchema,
+        `flow_snapshots.snapshot_json (${flowId})`,
+      );
     } catch (err) {
       this.onWarn?.(
         `Failed to parse flow_snapshots JSON for flow "${flowId}": ${err instanceof Error ? err.message : String(err)}`,
@@ -2418,14 +2477,18 @@ export class RunLedger {
       )
       .get(scopeLabel, generation) as RawRow | undefined;
     if (!row) return undefined;
-    let raw: unknown;
     try {
-      raw = parseJson<unknown>(str(row['handoff_json']));
-    } catch {
+      return parseJsonWithSchema(
+        str(row['handoff_json']),
+        Stage4PendingSerialHandoffSchema,
+        `stage4_pending_handoffs.handoff_json (${scopeLabel})`,
+      );
+    } catch (err) {
+      this.onWarn?.(
+        `Failed to parse stage4_pending_handoffs JSON for scope "${scopeLabel}": ${err instanceof Error ? err.message : String(err)}`,
+      );
       return undefined;
     }
-    const parsed = Stage4PendingSerialHandoffSchema.safeParse(raw);
-    return parsed.success ? parsed.data : undefined;
   }
 
   /**
@@ -2478,12 +2541,19 @@ export class RunLedger {
     const rows = this.db
       .prepare('SELECT flow_id, generation, snapshot_json, updated_at FROM flow_snapshots ORDER BY updated_at DESC')
       .all() as RawRow[];
-    return rows.map((row) => ({
-      flowId: str(row['flow_id']),
-      generation: num(row['generation']),
-      snapshot: parseJson<unknown>(str(row['snapshot_json'])),
-      updatedAt: str(row['updated_at']),
-    }));
+    return rows.map((row) => {
+      const flowId = str(row['flow_id']);
+      return {
+        flowId,
+        generation: num(row['generation']),
+        snapshot: parseJsonWithSchema(
+          str(row['snapshot_json']),
+          FlowSnapshotPayloadSchema,
+          `flow_snapshots.snapshot_json (${flowId})`,
+        ),
+        updatedAt: str(row['updated_at']),
+      };
+    });
   }
 
   listInvocations(): InvocationLedgerRow[] {
@@ -2555,7 +2625,11 @@ export class RunLedger {
     ) as RawRow[];
     return rows.map((row) => ({
       commitOid: str(row['commit_oid']),
-      receipt: PromotionReceiptSchema.parse(parseJson<unknown>(str(row['receipt_json']))),
+      receipt: parseJsonWithSchema(
+        str(row['receipt_json']),
+        PromotionReceiptSchema,
+        `intents.receipt_json (${str(row['commit_oid'])})`,
+      ),
     }));
   }
 
@@ -2617,22 +2691,27 @@ export class RunLedger {
   }
 
   private mapIntent(row: RawRow): IntentRow {
+    const opId = str(row['op_id']);
     const taskId = optStr(row['task_id']);
     const unitId = optStr(row['unit_id']);
     const candidateTree = optStr(row['candidate_tree']);
     const commitOid = optStr(row['commit_oid']);
     const committedAt = optStr(row['committed_at']);
     return {
-      opId: str(row['op_id']),
+      opId,
       generation: num(row['generation']),
-      kind: str(row['kind']) as PromotionKind,
+      kind: parseScalarWithSchema(row['kind'], PromotionKindSchema, `intents.kind (${opId})`),
       ...(taskId !== undefined ? { taskId } : {}),
       ...(unitId !== undefined ? { unitId } : {}),
       expectedParent: str(row['expected_parent']),
       ...(candidateTree !== undefined ? { candidateTree } : {}),
       resultTree: str(row['result_tree']),
-      receipt: PromotionReceiptSchema.parse(parseJson<unknown>(str(row['receipt_json']))),
-      state: str(row['state']) as IntentState,
+      receipt: parseJsonWithSchema(
+        str(row['receipt_json']),
+        PromotionReceiptSchema,
+        `intents.receipt_json (${opId})`,
+      ),
+      state: parseScalarWithSchema(row['state'], IntentStateSchema, `intents.state (${opId})`),
       ...(commitOid !== undefined ? { commitOid } : {}),
       createdAt: str(row['created_at']),
       ...(committedAt !== undefined ? { committedAt } : {}),
@@ -2640,13 +2719,14 @@ export class RunLedger {
   }
 
   private mapUnit(row: RawRow): UnitRow {
+    const unitId = str(row['unit_id']);
     const packageName = optStr(row['package_name']);
     const unitCommit = optStr(row['unit_commit']);
     const certCommit = optStr(row['cert_commit']);
     const certTree = optStr(row['cert_tree']);
     const certRaw = optStr(row['cert_json']);
     return {
-      unitId: str(row['unit_id']),
+      unitId,
       generation: num(row['generation']),
       ...(packageName !== undefined ? { packageName } : {}),
       targetPath: str(row['target_path']),
@@ -2655,20 +2735,31 @@ export class RunLedger {
       ...(unitCommit !== undefined ? { unitCommit } : {}),
       ...(certCommit !== undefined ? { certCommit } : {}),
       ...(certTree !== undefined ? { certTree } : {}),
-      ...(certRaw !== undefined ? { cert: UnitCertificateSchema.parse(parseJson<unknown>(certRaw)) } : {}),
+      ...(certRaw !== undefined
+        ? { cert: parseJsonWithSchema(certRaw, UnitCertificateSchema, `units.cert_json (${unitId})`) }
+        : {}),
     };
   }
 
   private mapTask(row: RawRow): TaskRow {
+    const taskId = str(row['task_id']);
     const integratedCommit = optStr(row['integrated_commit']);
     const authoredTree = optStr(row['authored_tree']);
     const lastAttemptId = optStr(row['last_attempt_id']);
     return {
-      taskId: str(row['task_id']),
+      taskId,
       unitId: str(row['unit_id']),
       generation: num(row['generation']),
-      ownedPaths: parseJson<string[]>(str(row['owned_paths_json'])),
-      dependsOn: parseJson<string[]>(str(row['depends_on_json'])),
+      ownedPaths: parseJsonWithSchema(
+        str(row['owned_paths_json']),
+        StringArraySchema,
+        `tasks.owned_paths_json (${taskId})`,
+      ),
+      dependsOn: parseJsonWithSchema(
+        str(row['depends_on_json']),
+        StringArraySchema,
+        `tasks.depends_on_json (${taskId})`,
+      ),
       status: str(row['status']),
       ...(integratedCommit !== undefined ? { integratedCommit } : {}),
       ...(authoredTree !== undefined ? { authoredTree } : {}),
@@ -2678,29 +2769,36 @@ export class RunLedger {
   }
 
   private mapAttempt(row: RawRow): AttemptRow {
+    const attemptId = str(row['attempt_id']);
     const authoredTree = optStr(row['authored_tree']);
     const diagRaw = optStr(row['diagnostic_json']);
     return {
-      attemptId: str(row['attempt_id']),
+      attemptId,
       taskId: str(row['task_id']),
       generation: num(row['generation']),
       baseCommit: str(row['base_commit']),
       ...(authoredTree !== undefined ? { authoredTree } : {}),
       status: str(row['status']),
-      ...(diagRaw !== undefined ? { diagnostic: parseJson<Record<string, unknown>>(diagRaw) } : {}),
+      ...(diagRaw !== undefined
+        ? { diagnostic: parseJsonWithSchema(diagRaw, JsonRecordSchema, `attempts.diagnostic_json (${attemptId})`) }
+        : {}),
       createdAt: str(row['created_at']),
     };
   }
 
   private mapSafePoint(row: RawRow): SafePointRecord {
-    const certsRaw = parseJson<unknown[]>(str(row['unit_certs_json']));
+    const name = str(row['name']);
     return {
-      name: str(row['name']),
+      name,
       generation: num(row['generation']),
-      kind: str(row['kind']) as SafePointKind,
+      kind: parseScalarWithSchema(row['kind'], SafePointKindSchema, `safe_points.kind (${name})`),
       commitOid: str(row['commit_oid']),
       treeOid: str(row['tree_oid']),
-      unitCerts: certsRaw.map((c) => UnitCertificateSchema.parse(c)),
+      unitCerts: parseJsonWithSchema(
+        str(row['unit_certs_json']),
+        UnitCertificateListSchema,
+        `safe_points.unit_certs_json (${name})`,
+      ),
       createdAt: str(row['created_at']),
     };
   }
@@ -2727,20 +2825,26 @@ export class RunLedger {
   }
 
   private mapGateResult(row: RawRow): GateResultRow {
+    const id = str(row['id']);
     const evidenceRaw = optStr(row['evidence_json']);
     const deferralReason = optStr(row['deferral_reason']);
     const sessionId = optStr(row['session_id']);
-    const findingsRaw = parseJson<unknown[]>(str(row['findings_json']));
     return {
-      id: str(row['id']),
+      id,
       generation: num(row['generation']),
       scopeKind: str(row['scope_kind']),
       scopeId: str(row['scope_id']),
       gateName: str(row['gate_name']),
       treeOid: str(row['tree_oid']),
       passed: num(row['passed']) === 1,
-      findings: findingsRaw.map((f) => GateFindingSchema.parse(f)),
-      ...(evidenceRaw !== undefined ? { evidence: parseJson<Record<string, unknown>>(evidenceRaw) } : {}),
+      findings: parseJsonWithSchema(
+        str(row['findings_json']),
+        GateFindingListSchema,
+        `gate_results.findings_json (${id})`,
+      ),
+      ...(evidenceRaw !== undefined
+        ? { evidence: parseJsonWithSchema(evidenceRaw, JsonRecordSchema, `gate_results.evidence_json (${id})`) }
+        : {}),
       deferred: num(row['deferred']) === 1,
       ...(deferralReason !== undefined ? { deferralReason } : {}),
       durationMs: num(row['duration_ms'] ?? 0),
@@ -2827,7 +2931,9 @@ export class RunLedger {
       startedAt: str(row['started_at']),
       ...(endedAt !== undefined ? { endedAt } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
-      ...(metaRaw !== undefined ? { meta: parseJson<Record<string, unknown>>(metaRaw) } : {}),
+      ...(metaRaw !== undefined
+        ? { meta: parseJsonWithSchema(metaRaw, JsonRecordSchema, `activity_spans.meta_json (${str(row['span_id'])})`) }
+        : {}),
     };
   }
 }
@@ -2851,22 +2957,17 @@ function deserializeObligationEvidence(raw: string | undefined): {
   readonly witness?: ObligationWitness;
 } {
   if (raw === undefined) return {};
-  const parsed = parseJson<unknown>(raw);
+  const parsed = parseJsonWithSchema(
+    raw,
+    PersistedObligationEvidenceSchema,
+    'obligations.evidence_json',
+  );
   if (typeof parsed === 'string') {
     return { evidence: parsed };
   }
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    const obj = parsed as Record<string, unknown>;
-    if ('witness' in obj && obj['witness'] !== undefined) {
-      const witness = ObligationWitnessSchema.parse(obj['witness']);
-      const text = typeof obj['text'] === 'string' ? obj['text'] : witness.summary;
-      return { evidence: text, witness };
-    }
-    if ('kind' in obj) {
-      const witness = ObligationWitnessSchema.parse(obj);
-      return { evidence: witness.summary, witness };
-    }
+  if ('witness' in parsed) {
+    return { evidence: parsed.text ?? parsed.witness.summary, witness: parsed.witness };
   }
-  throw new Error('Invalid persisted obligation evidence_json payload');
+  return { evidence: parsed.summary, witness: parsed };
 }
 
