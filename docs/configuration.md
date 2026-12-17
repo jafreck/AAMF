@@ -128,6 +128,8 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
+Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Set `agents.allowGenericReplayFallback` to `true` to also try role, attempt, and prompt-hash fixtures for a task. A fixture that reports another task ID is rejected.
+
 Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
 
 ### Convergence and certification

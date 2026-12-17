@@ -310,6 +310,37 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       }
     });
 
+    it('uses a distinct task namespace and requires opt-in for generic replay candidates', async () => {
+      const req = { role: 'implementer' as const, taskId: 'attempt-2', attempt: 2, prompt: await makePrompt('implementer') };
+      expect(getReplayCandidateFilenames(req)).toEqual([
+        'implementer__task__attempt-2__attempt-2.json', 'implementer__task__attempt-2.json',
+      ]);
+      expect(getReplayCandidateFilenames({ ...req, allowGenericReplayFallback: true })).toContain('implementer__attempt-2.json');
+      expect(getReplayCandidateFilenames({ ...req, taskId: undefined })).toContain('implementer.json');
+      expect(getReplayCandidateFilenames({ ...req, taskId: 'a/b' })).not.toEqual(getReplayCandidateFilenames({ ...req, taskId: 'a_b' }));
+    });
+
+    it('rejects replay output for a different task even with generic fallback enabled', async () => {
+      const launcher = new AgentLauncher({
+        spec: makeSpec({ runtime: 'replay', replayDir: '/fixtures', allowGenericReplayFallback: true }),
+        sandbox: {
+          confined: true,
+          async exec(req) {
+            expect(req.args).toContain('implementer.json');
+            const output = {
+              status: 'completed', summary: 'wrong task', taskId: 'different',
+              implementedFiles: [], testFiles: [], dischargedPlaceholders: [],
+            };
+            return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(output)}\n\`\`\``, stderr: '', durationMs: 1, timedOut: false };
+          },
+        },
+      });
+      await expect(launcher.launch({
+        role: 'implementer', stage: 3, generation: 1, prompt: await makePrompt('implementer'),
+        cwd: process.cwd(), taskId: 'expected',
+      })).resolves.toMatchObject({ ok: false, errorKind: 'schema', error: expect.stringContaining('does not match requested task') });
+    });
+
     it('reads recorded replay fixtures from replayDir via sandbox.exec without spawning directly', async () => {
       const replayDir = join(process.cwd(), `.test-replay-v2-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       scratchDirs.push(replayDir);
@@ -321,7 +352,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
         attempt: 1,
         prompt,
       });
-      expect(candidates[0]).toBe('implementer__task-42__attempt-1.json');
+      expect(candidates[0]).toBe('implementer__task__task-42__attempt-1.json');
 
       await writeReplayFixture(replayDir, candidates[0]!, {
         textContent: [
