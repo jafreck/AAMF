@@ -104,14 +104,17 @@ function findStaleUpstreams(
 async function readCurrentUpstreams(
   gitRepo: WorkspaceGitRepo,
   getter: () => Promise<Readonly<Record<string, string>>>,
-): Promise<Readonly<Record<string, string>>> {
+  pinned: Readonly<Record<string, string>>,
+): Promise<Readonly<Record<string, string>> | undefined> {
   const current = await getter();
+  findStaleUpstreams(pinned, current);
+  let moved = false;
   for (const [unitId, oid] of Object.entries(current)) {
     const actual = await gitRepo.getUnitTip(unitId);
     if (!actual) throw new Error(`Dependency ref disappeared: ${unitId}`);
-    if (actual !== oid) throw new Error(`Dependency ref changed while reading ${unitId}: expected ${oid}, found ${actual}`);
+    if (actual !== oid) moved = true;
   }
-  return current;
+  return moved ? undefined : current;
 }
 
 export class MergeQueue {
@@ -191,7 +194,12 @@ export class MergeQueue {
 
       const tipCommit = await this.gitRepo.getTipCommit();
       const tipTreeOid = await this.gitRepo.getCommitTree(tipCommit);
-      const currentUpstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
+      const currentUpstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
+      if (!currentUpstreamTips) {
+        this.rebaseRetries += 1;
+        this.discardedCandidates += 1;
+        continue;
+      }
       const staleUpstreams = findStaleUpstreams(verifiedDeps, currentUpstreamTips);
 
       // Compose unit's owned-path delta onto current integration tip (OUTSIDE writerLock).
@@ -258,8 +266,8 @@ export class MergeQueue {
       if (candidate.validateBeforePublication) {
         const ready = await this.writerLock(async () => {
           if (await this.gitRepo.getTipCommit() !== tipCommit) return false;
-          const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
-          return findStaleUpstreams(verifiedDeps, liveUpstreams).length === 0;
+          const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
+          return liveUpstreams !== undefined && findStaleUpstreams(verifiedDeps, liveUpstreams).length === 0;
         });
         if (!ready) {
           this.rebaseRetries += 1;
@@ -298,8 +306,8 @@ export class MergeQueue {
           this.discardedCandidates += 1;
           return { retry: true as const };
         }
-        const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips);
-        if (findStaleUpstreams(verifiedDeps, liveUpstreams).length > 0) {
+        const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
+        if (!liveUpstreams || findStaleUpstreams(verifiedDeps, liveUpstreams).length > 0) {
           this.rebaseRetries += 1;
           this.discardedCandidates += 1;
           return { retry: true as const };

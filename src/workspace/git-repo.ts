@@ -114,6 +114,7 @@ export type WorkspaceGitRepo = Pick<
   | 'unitCertRef'
   | 'unitRef'
   | 'unitVersionRef'
+  | 'nextUnitVersion'
   | 'baselineRef'
   | 'attemptRef'
   | 'unitWipRef'
@@ -214,6 +215,18 @@ export class GitWorkspaceRepo {
   unitVersionRef(unitId: string, version: number): string {
     if (!Number.isInteger(version) || version < 1) throw new Error(`Invalid unit version: ${version}`);
     return `${refPath(`${this.runRefPrefix}/unit-versions`, unitId)}/v${version}`;
+  }
+
+  async nextUnitVersion(unitId: string, currentVersion = 0): Promise<number> {
+    const namespace = refPath(`${this.runRefPrefix}/unit-versions`, unitId);
+    const prefix = `${namespace}/v`;
+    const refs = await this.runGit(['for-each-ref', '--format=%(refname)', namespace]);
+    for (const ref of refs.trim().split('\n')) {
+      if (!ref.startsWith(prefix)) continue;
+      const suffix = ref.slice(prefix.length);
+      if (/^[1-9]\d*$/.test(suffix)) currentVersion = Math.max(currentVersion, Number(suffix));
+    }
+    return currentVersion + 1;
   }
 
   baselineRef(name: string): string {
@@ -559,7 +572,6 @@ export class GitWorkspaceRepo {
   private reconcileHost(): GitReconcileHost {
     return {
       ...this.promoteHost(),
-      unitVersionRef: (unitId, version) => this.unitVersionRef(unitId, version),
       unitWipRef: (unitId, generation) => this.unitWipRef(unitId, generation),
       getCommitParents: (oid) => this.getCommitParents(oid),
       listReceiptsSince: (a, b) => this.listReceiptsSince(a, b),

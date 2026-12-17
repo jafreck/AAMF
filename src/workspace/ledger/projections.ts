@@ -252,7 +252,7 @@ export function fenceRecoveryOp(db: DatabaseSync, meta: RunMetaRow, id: string):
 export function updateRecoveryOp(
   db: DatabaseSync,
   id: string,
-  patch: Pick<Partial<RecoveryIntent>, 'state' | 'commitOid'>,
+  patch: Pick<Partial<RecoveryIntent>, 'state' | 'commitOid' | 'retryObligationsCleaned'>,
 ): RecoveryIntent {
   const existing = getRecoveryRow(db);
   if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);

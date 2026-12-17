@@ -39,7 +39,7 @@ import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
-import { verificationService } from '../../verification/workspace/gates.js';
+import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
@@ -489,6 +489,7 @@ export async function runVerificationInLease(
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
+  const assertTreeUnchanged = workspaceTreeGuard(ctx, lease, treeOid);
 
   const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
 
@@ -519,6 +520,7 @@ export async function runVerificationInLease(
           && isPureTimeoutOracleFailure(first)
           && first.durationMs < oracleTimeoutMs * 0.5
         ) {
+          await assertTreeUnchanged(`${scopeLabel}-oracle`);
           ctx.logger.warn(
             `Stage ${stage} oracle (${scopeLabel}) failed solely due to wall-clock timeout(s); retrying once to rule out transient host contention`,
           );
@@ -539,6 +541,7 @@ export async function runVerificationInLease(
   const summary = await runConvergenceGates(ctx, treeOid, steps, {
     failFast: false,
     changedManifestPaths: options?.changedManifestPaths,
+    assertTreeUnchanged,
   });
   const coldCertified = options?.freshCheckout === true && !warmCache && summary.passed;
   const verificationRunId = randomUUID();

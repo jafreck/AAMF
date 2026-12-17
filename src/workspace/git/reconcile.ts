@@ -16,7 +16,6 @@ import {
 import { bestEffortCleanup } from '../../util/error-policy.js';
 import type { RecoveryIntent, RunLedger } from '../run-ledger.js';
 import {
-  ImmutableRefConflictError,
   LedgerDivergenceError,
   extractUnitWipFromMessage,
   formatUnitWipCommitMessage,
@@ -34,7 +33,6 @@ export interface GitReconcileHost {
   safePointRef(name: string): string;
   unitCertRef(unitId: string): string;
   unitRef(unitId: string): string;
-  unitVersionRef(unitId: string, version: number): string;
   unitWipRef(unitId: string, generation: number): string;
   ensureRepository(): Promise<string>;
   getRef(ref: string): Promise<string | undefined>;
@@ -409,6 +407,12 @@ export async function finishRecoveryOp(
 ): Promise<RecoveryIntent> {
   let recovery = initial;
   if (recovery.state === 'done') return recovery;
+  if (recovery.state !== 'promoted') {
+    for (const cert of recovery.preservedUnitCerts) {
+      await host.getCommitTree(cert.commitOid);
+      await host.versionRefCommands(cert.unitId, cert.unitVersion, cert.commitOid);
+    }
+  }
   if (recovery.state === 'pending') {
     recovery = ledger.fenceRecovery(recovery.id);
     await host.faultInjector?.afterFence?.({
@@ -560,8 +564,6 @@ export async function resetUnitAndCertRefsForSafePointOp(
   const prefixes = [
     `${host.runRefPrefix}/units`,
     `${host.runRefPrefix}/units-encoded`,
-    `${host.runRefPrefix}/unit-versions`,
-    `${host.runRefPrefix}/unit-versions-encoded`,
     `${host.runRefPrefix}/certs`,
     `${host.runRefPrefix}/certs-encoded`,
   ];
@@ -571,7 +573,7 @@ export async function resetUnitAndCertRefsForSafePointOp(
   for (const cert of preservedUnitCerts) {
     preserved.set(host.unitCertRef(cert.unitId), cert.commitOid);
     preserved.set(host.unitRef(cert.unitId), cert.commitOid);
-    preserved.set(host.unitVersionRef(cert.unitId, cert.unitVersion), cert.commitOid);
+    commands.push(...await host.versionRefCommands(cert.unitId, cert.unitVersion, cert.commitOid));
   }
   if (raw) {
     for (const ref of new Set(raw.split('\n'))) {
@@ -581,16 +583,7 @@ export async function resetUnitAndCertRefsForSafePointOp(
     }
   }
   for (const [ref, oid] of preserved) {
-    if (
-      ref.startsWith(`${host.runRefPrefix}/unit-versions/`)
-      || ref.startsWith(`${host.runRefPrefix}/unit-versions-encoded/`)
-    ) {
-      const existing = await host.getRef(ref);
-      if (existing && existing !== oid) throw new ImmutableRefConflictError(ref, oid, existing);
-      if (!existing) commands.push(`create ${ref} ${oid}`);
-    } else {
-      commands.push(`update ${ref} ${oid}`);
-    }
+    commands.push(`update ${ref} ${oid}`);
   }
   await host.updateRefsBatch(commands);
 }

@@ -420,6 +420,8 @@ describe('MergeQueue & WorktreePool', () => {
 
       let sawStaleUpstream: readonly string[] = [];
       let sawChangelog = '';
+      let currentCore: string = coreV2.commitOid;
+      let publishedDuringRead = false;
       const appRes = await queue.submitUnitBranch({
         generation: 0,
         planHash: 'plan-mq',
@@ -429,7 +431,20 @@ describe('MergeQueue & WorktreePool', () => {
         authoredTreeOid: appTree,
         ownedUnitPaths: ['packages/app'],
         pinnedDependencyVersions: { core: base.commitOid },
-        getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        getCurrentUpstreamTips: async () => {
+          const snapshot = currentCore;
+          if (!publishedDuringRead) {
+            publishedDuringRead = true;
+            const updated = await repo.promote(ledger, {
+              generation: 0, planHash: 'plan-mq', kind: 'api-evolution', unitId: 'core',
+              expectedParentCommit: coreV2.commitOid, resultTreeOid: coreV2.treeOid,
+              unitMeta: { unitVersion: 3, status: 'certified', evidenceClass: 'unit-tests-only', dependencyVersions: {}, prerequisiteContracts: {} },
+            });
+            await repo.updateUnitRef('core', updated.commitOid, 3);
+            currentCore = updated.commitOid;
+          }
+          return { core: snapshot };
+        },
         initialGateResults: [passingGate(appTree, 'app-init')],
         reverifyAfterRebase: async (ctx) => {
           sawStaleUpstream = ctx.staleUpstreamUnits;
@@ -445,7 +460,7 @@ describe('MergeQueue & WorktreePool', () => {
           pureTreeOid: appRes.treeOid,
           commitOid: appRes.commitOid,
         });
-        expect(appRes.dependencyVersions).toEqual({ core: coreV2.commitOid });
+        expect(appRes.dependencyVersions).toEqual({ core: currentCore });
         const entries = await repo.readTreeEntries(appRes.treeOid);
         expect(entries.has('packages/app/src/obsolete.ts')).toBe(false);
         expect(entries.has('packages/app/src/app.ts')).toBe(true);
@@ -467,12 +482,12 @@ describe('MergeQueue & WorktreePool', () => {
         authoredTreeOid: failTree,
         ownedUnitPaths: ['packages/app'],
         pinnedDependencyVersions: { core: base.commitOid },
-        getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        getCurrentUpstreamTips: async () => ({ core: currentCore }),
         initialGateResults: [passingGate(failTree, 'app-v2-init')],
         reverifyAfterRebase: async (ctx) => ({
           passed: false,
           gateResults: [failingGate(ctx.treeOid)],
-          summary: 'incompatible with core v2',
+          summary: 'incompatible with current core',
         }),
       });
       expect(rejected.status).toBe('rejected');
@@ -486,8 +501,8 @@ describe('MergeQueue & WorktreePool', () => {
           baseCommit: tipNow,
           authoredTreeOid: failTree,
           ownedUnitPaths: ['packages/app'],
-          pinnedDependencyVersions: { core: coreV2.commitOid },
-          getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+          pinnedDependencyVersions: { core: currentCore },
+          getCurrentUpstreamTips: async () => ({ core: currentCore }),
           initialGateResults: [passingGate(failTree, 'app-v2-init')],
           validateUnderWriterLock: () => ({ ok: false, retryable: true, reason: 'concurrent dep grew' }),
         }),
