@@ -181,7 +181,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       },
     ];
 
-    const filtered = filterCausalReauditFindings(reauditFindings, frozenQueueIds, resolverChangedFiles);
+    const filtered = filterCausalReauditFindings(reauditFindings, frozenQueueIds, resolverChangedFiles, { changedSymbols: new Set(['fix_overflow']) });
     expect(filtered.retainedFindings.map((f) => f.id)).toEqual(['f-in', 'f-regressed']);
     expect(filtered.droppedUnlinkedFindings.map((f) => f.id)).toEqual(['f-unlinked-nit']);
 
@@ -250,8 +250,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       ],
       frozenQueueIds,
       new Set([...diffInfo.changedFiles, 'crates/core/src/lib.rs']),
-      diffInfo.changedSymbols,
-      diffInfo.changedLinesByFile,
+      diffInfo,
     );
     expect(strictFiltered.retainedFindings.map((f) => f.id)).toEqual(['f-real-symbol-regression']);
     expect(strictFiltered.droppedUnlinkedFindings.map((f) => f.id)).toEqual([
@@ -269,6 +268,39 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(headerShards).toHaveLength(2);
     expect(headerShards[0]?.files.length).toBe(16);
     expect(headerShards[1]?.files.length).toBe(4);
+  });
+
+  it('scopes causal re-audit links to the finding file, its changed symbols and its changed hunks', () => {
+    const patch = [
+      'diff --git a/src/a.rs b/src/a.rs', '--- a/src/a.rs', '+++ b/src/a.rs',
+      '@@ -10,2 +10,2 @@ impl Type {', '+pub fn same() {}',
+      'diff --git a/src/b.rs b/src/b.rs', '--- a/src/b.rs', '+++ b/src/b.rs',
+      '@@ -40,2 +40,2 @@ fn other() {', '+pub fn other() {}',
+    ].join('\n');
+    const diff = extractChangedDiffInfo(patch);
+    expect(diff.changedSymbolsByFile.get('src/a.rs')).toEqual(new Set(['Type', 'same']));
+    const finding = (id: string, filePath: string, causedByChange: string, line?: number): GateFinding =>
+      ({ id, severity: 'major', category: 'regression', message: id, filePath, causedByChange, ...(line ? { line } : {}) });
+    const result = filterCausalReauditFindings([
+      finding('frozen', 'src/wrong.rs', 'nonsense'),
+      finding('same-wrong-file', 'src/b.rs', 'same'),
+      finding('arbitrary-qualifier', 'src/a.rs', 'src/a.rs::nonsense'),
+      finding('qualified-wrong-file', 'src/b.rs', 'src/a.rs::same'),
+      finding('qualified', 'src/a.rs', 'src/a.rs::same'),
+      finding('rust-qualified', 'src/a.rs', 'src/a.rs::Type::same'),
+      finding('bare-rust-qualified', 'src/a.rs', 'Type::same'),
+      finding('unknown-file-prefix', 'src/a.rs', 'src/wrong.rs::Type::same'),
+      finding('concrete-hunk', 'src/b.rs', 'src/b.rs#L41', 41),
+      finding('outside-hunk', 'src/b.rs', 'src/b.rs', 400),
+      finding('wrong-hunk', 'src/a.rs', 'src/a.rs:41', 41),
+    ], new Set(['frozen']), diff.changedFiles, diff);
+    expect(result.retainedFindings.map((f) => f.id)).toEqual(['frozen', 'qualified', 'rust-qualified', 'bare-rust-qualified', 'concrete-hunk']);
+    expect(result.droppedUnlinkedFindings.map((f) => f.id)).toEqual([
+      'same-wrong-file', 'arbitrary-qualifier', 'qualified-wrong-file', 'unknown-file-prefix', 'outside-hunk', 'wrong-hunk',
+    ]);
+    // Unscoped symbols cannot be attributed to one of several changed files.
+    expect(filterCausalReauditFindings([finding('ambiguous', 'src/a.rs', 'same')], new Set(), diff.changedFiles, { changedSymbols: diff.changedSymbols })
+      .droppedUnlinkedFindings.map((f) => f.id)).toEqual(['ambiguous']);
   });
 
   it('enforces three-state unit certification and blocks Stage 4 verified assurance when provisional audit debt lacks a passing differential oracle', () => {

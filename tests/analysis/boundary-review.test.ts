@@ -88,6 +88,15 @@ function makeGraph(): SourceGraphSnapshot {
 }
 
 describe('Pillar 1: $0 Lore Boundary Review Report & Layer 2 Charter', () => {
+  it('rejects unknown boundary and cycle-break units without hiding known inversions', () => {
+    const graph = makeGraph();
+    const proposal: ArchitectureProposal = { units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: [], dependsOn: [] }] };
+    expect(() => computeProposalBoundaryReview({ ...proposal, boundaryContracts: [{ unitId: 'missing', contract: 'x' }] }, graph))
+      .toThrow(/unknown unit: missing/);
+    expect(() => computeProposalBoundaryReview({ ...proposal, cycleBreaks: [{ fromUnit: 'core', toUnit: 'missing', contract: 'x' }] }, graph))
+      .toThrow(/unknown unit: missing/);
+  });
+
   it('computes pre-proposal header hubs, unresolved macro/callback edges, and post-proposal inverted edges', () => {
     const graph = makeGraph();
 

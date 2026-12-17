@@ -38,7 +38,8 @@ import type { MigrationSpec } from '../../spec/schema.js';
 import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, type GateResultLedgerContext, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
-import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
+import { extractGateRawStreams } from '../../verification/diagnostic-pack.js';
+import { isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
 import { verificationService } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';

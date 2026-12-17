@@ -58,6 +58,7 @@ export type ArchitectureProposal = z.infer<typeof ArchitectureProposalSchema>;
 export type ProposalViolationCode =
   | 'duplicate-unit-id'
   | 'unknown-dependency'
+  | 'unknown-boundary-unit'
   | 'uncovered-source-file'
   | 'unknown-source-file'
   | 'duplicate-source-owner'
@@ -168,9 +169,6 @@ export const DEFAULT_MAX_FILES_PER_TASK = 8;
 export const SCC_STRONG_EDGE_MIN_WEIGHT = 15;
 export const SCC_STRONG_EDGE_MIN_SHARE = 0.20;
 export const SCC_SMALL_CLUSTER_MERGE_FLOOR = 400;
-export const WEAK_REF_KINDS = new Set(['macro', 'forward_declaration', 'forward_decl', 'comment', 'doc']);
-export const WEAK_SYMBOL_KINDS = new Set(['macro', 'preprocessor']);
-export const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 
 export const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 export const norm = (p: string): string => normalizeSourcePath(p);

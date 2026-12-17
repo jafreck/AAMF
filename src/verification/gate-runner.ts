@@ -7,7 +7,7 @@
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
+import type { GateFinding, GateResult, GateTier, SandboxExecResult, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
 
 export type VerificationGateKind = 'static' | 'build' | 'lint' | 'test' | 'semantic-audit' | 'oracle' | 'contract-witness';
@@ -333,6 +333,11 @@ function buildExcerpt(stdout: string, stderr: string, maxChars = 3000): string {
   return `${text.slice(0, headLen)}\n... (truncated ${text.length - maxChars} chars) ...\n${text.slice(-tailLen)}`;
 }
 
+/** Shared success predicate for sandboxed verification commands: exit 0 without timeout, cancellation or signal. */
+export function sandboxCommandSucceeded(res: SandboxExecResult): boolean {
+  return res.exitCode === 0 && !res.timedOut && !res.cancelled && !res.signal;
+}
+
 /** Create a build/lint/test gate executing exclusively through `SandboxExecutor` (`offline-verify`). */
 export function createCommandGate(config: CommandGateConfig): VerificationGate<CommandGateInput> {
   return {
@@ -351,12 +356,12 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
         signal: config.signal,
       });
 
-      const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const ok = sandboxCommandSucceeded(res);
       const findings: GateFinding[] = ok ? [] : [{
         id: `${config.name}:command-failed`,
         severity: 'critical',
         category: `${config.kind}-failure`,
-        message: `${res.timedOut ? `${config.kind} timed out (${res.durationMs}ms)` : res.cancelled ? `${config.kind} cancelled` : `${config.kind} exited ${res.exitCode}`}: ${buildExcerpt(res.stdout, res.stderr)}`,
+        message: `${res.timedOut ? `${config.kind} timed out (${res.durationMs}ms)` : res.cancelled ? `${config.kind} cancelled` : res.signal ? `${config.kind} terminated by ${res.signal}` : `${config.kind} exited ${res.exitCode}`}: ${buildExcerpt(res.stdout, res.stderr)}`,
       }];
 
       const evidence: Record<string, unknown> = { gateKind: config.kind, effectiveCommand: config.command, exitCode: res.exitCode, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr };
@@ -425,13 +430,13 @@ export function createContractWitnessGate(config: ContractWitnessGateConfig): Ve
         signal: config.signal,
       });
 
-      const passed = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      const passed = sandboxCommandSucceeded(res);
       const diagnosticPaths = extractDiagnosticPaths(res.stdout, res.stderr);
       const findings: GateFinding[] = passed ? [] : [{
         id: `${gateName}:witness-failed`,
         severity: 'critical',
         category: 'contract-witness-failure',
-        message: `Public boundary witness '${config.boundaryId}' failed (exit ${res.exitCode}): ${buildExcerpt(res.stdout, res.stderr)}`,
+        message: `Public boundary witness '${config.boundaryId}' failed (${res.signal ? `signal ${res.signal}` : `exit ${res.exitCode}`}): ${buildExcerpt(res.stdout, res.stderr)}`,
         ...(diagnosticPaths.length > 0 ? { filePath: diagnosticPaths[0], repairPaths: diagnosticPaths } : {}),
       }];
       return { gateName, tier, passed, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, exitCode: res.exitCode, timedOut: res.timedOut, checkedContracts: config.contractPaths ?? [], stdout: res.stdout, stderr: res.stderr, ...(diagnosticPaths.length > 0 ? { diagnosticPaths } : {}) } };

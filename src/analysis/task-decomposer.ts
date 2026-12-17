@@ -36,6 +36,7 @@ export {
   type ProposedUnit,
   type SubmoduleSplit,
 } from './decomposer/types.js';
+export { normalizeBoundaryContracts, normalizeCycleBreaks } from './decomposer/boundary-contracts.js';
 export { validateArchitectureProposal } from './decomposer/proposal-validation.js';
 export { computeOversizedUnitSccs } from './decomposer/task-splitting.js';
 export { buildFreezePlanOptions, freezeExecutablePlan } from './decomposer/plan-freezer.js';

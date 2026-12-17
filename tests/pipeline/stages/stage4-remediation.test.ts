@@ -412,8 +412,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     });
     const calls = { u1: 0, u2: 0 };
     const resolver = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
-      const unit = req.prompt.includes('crates/u1/src/impl_u1.rs') ? 'u1' : 'u2';
-      if (unit === 'u2') expect(req.prompt).toContain('crates/u2/src/impl_u2.rs');
+      // Shared oracle output names every failing unit; classify by the package-specific prompt content.
+      const packagePrompt = req.prompt.replace(/### Verification Output\n\n```[\s\S]*?\n```/, '');
+      const unit = packagePrompt.includes('crates/u1/src/impl_u1.rs') ? 'u1' : 'u2';
+      if (unit === 'u2') expect(packagePrompt).toContain('crates/u2/src/impl_u2.rs');
       calls[unit] += 1;
       await writeTargetFile(req.cwd, `crates/${unit}/src/impl_${unit}.rs`, `pub fn run_${unit}() -> i32 { /* ${unit.toUpperCase()}_OK */ 1 }\n`);
       return makeResolverOk(`Fixed ${unit}`);

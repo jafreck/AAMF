@@ -134,7 +134,11 @@ export interface ChangedDiffInfo {
   readonly changedFiles: ReadonlySet<string>;
   readonly changedSymbols: ReadonlySet<string>;
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
+  readonly changedSymbolsByFile: ReadonlyMap<string, ReadonlySet<string>>;
 }
+
+/** Diff evidence used to verify causal re-audit links; omitted fields provide no evidence. */
+export type CausalDiffEvidence = Partial<Pick<ChangedDiffInfo, 'changedSymbols' | 'changedLinesByFile' | 'changedSymbolsByFile'>>;
 
 const DECL_SYMBOL_RE =
   /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|default|export|static|extern\s+"[^"]+")\s+)*(?:fn|function|func|def|struct|enum|trait|interface|class|type|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
@@ -173,8 +177,16 @@ function extractDeclarationSymbol(body: string): string | undefined {
 export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
   const changedFiles = new Set<string>();
   const changedSymbols = new Set<string>();
+  const symbolsByFile = new Map<string, Set<string>>();
   const rangesMap = new Map<string, Array<readonly [number, number]>>();
   let currentFile: string | undefined;
+  const addSymbol = (symbol: string | undefined): void => {
+    if (!symbol || !currentFile) return;
+    changedSymbols.add(symbol);
+    const symbols = symbolsByFile.get(currentFile) ?? new Set<string>();
+    symbols.add(symbol);
+    symbolsByFile.set(currentFile, symbols);
+  };
 
   for (const line of patch.split(/\r?\n/)) {
     if (line.startsWith('diff --git ')) {
@@ -202,17 +214,15 @@ export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
       if (list) list.push([start, end]);
       else rangesMap.set(currentFile, [[start, end]]);
       const ctx = hunk[3]?.trim() ?? '';
-      const sym = ctx ? extractDeclarationSymbol(ctx) : undefined;
-      if (sym) changedSymbols.add(sym);
+      addSymbol(ctx ? extractDeclarationSymbol(ctx) : undefined);
       continue;
     }
     if ((line.startsWith('+') && !line.startsWith('+++ ')) || (line.startsWith('-') && !line.startsWith('--- '))) {
-      const sym = extractDeclarationSymbol(line.slice(1));
-      if (sym) changedSymbols.add(sym);
+      addSymbol(extractDeclarationSymbol(line.slice(1)));
     }
   }
 
-  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap };
+  return { changedFiles, changedSymbols, changedLinesByFile: rangesMap, changedSymbolsByFile: symbolsByFile };
 }
 
 function lineNearChangedHunk(
@@ -378,91 +388,93 @@ export function routeAuditFindings(
  * Host-enforced causal re-audit filter:
  * - Any finding whose `id` is in the frozen Sweep 1 queue `F_0` is retained.
  * - Any NEW finding (not in `F_0`) is retained ONLY if it supplies a concrete
- *   `causedByChange` link referencing a symbol or file/hunk actually modified by
- *   the retry/resolver diff — never via a bare non-empty string on a modified file.
+ *   `causedByChange` link referencing a symbol or hunk actually modified by the
+ *   retry/resolver diff in the finding's own changed file — never via a bare
+ *   non-empty string, a same-named symbol in another file, or an arbitrary
+ *   `file::qualifier` / `file:line` on a modified file.
  * - Unlinked pre-existing findings surfaced on re-audit are mechanically dropped.
+ *
+ * Accepted link forms: `path::Symbol[::Nested][:line]`, `path#L<n>`, `path:<n>`,
+ * a bare changed `path` (requires `finding.line` near a changed hunk), or free text
+ * naming a symbol changed in the finding's file.
  */
 export function filterCausalReauditFindings(
   findings: readonly GateFinding[],
   frozenQueueIds: ReadonlySet<string>,
   resolverChangedFiles: ReadonlySet<string>,
-  resolverChangedSymbols: ReadonlySet<string> = new Set(),
-  changedLinesByFile?: ReadonlyMap<string, readonly (readonly [number, number])[]>,
+  diff: CausalDiffEvidence = {},
 ): CausalReauditFilterResult {
-  const normalizedChanged = new Set([...resolverChangedFiles].map(normalizeRelPath));
+  const changed = new Set([...resolverChangedFiles].map(normalizeRelPath));
+  const rangesByFile = new Map([...(diff.changedLinesByFile ?? [])].map(([file, ranges]) => [normalizeRelPath(file), ranges]));
+  const symbolsByFile = new Map([...(diff.changedSymbolsByFile ?? [])].map(([file, symbols]) => [normalizeRelPath(file), symbols]));
+  // Without per-file symbol evidence, unscoped symbols are only attributable to a sole changed file.
+  const symbolsFor = (file: string): ReadonlySet<string> =>
+    symbolsByFile.get(file) ?? (symbolsByFile.size === 0 && changed.size === 1 ? diff.changedSymbols ?? new Set() : new Set());
+  const matchingFile = (raw: string): string | undefined => {
+    const path = normalizeRelPath(raw.trim());
+    if (changed.has(path)) return path;
+    const matches = [...changed].filter((file) => file.endsWith(`/${path}`));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const looksLikePath = (text: string): boolean => /[/\\]/.test(text) || /\.[A-Za-z0-9]+$/.test(text);
+
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
-  const hasDiffLineEvidence = changedLinesByFile !== undefined && changedLinesByFile.size > 0;
-
   for (const finding of findings) {
     if (frozenQueueIds.has(finding.id)) {
       retainedFindings.push(finding);
       continue;
     }
-
     const link = finding.causedByChange?.trim();
     if (!link) {
       droppedUnlinkedFindings.push(finding);
       continue;
     }
 
-    const linkNorm = normalizeRelPath(link);
-    const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
-    const linkPathPart = rawPathPart.length > 0 ? normalizeRelPath(rawPathPart) : '';
-    const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
-    const matchesSymbol = [...resolverChangedSymbols].some((sym) => linkContainsSymbol(link, sym));
-    const matchesFileLink = [...normalizedChanged].some((changed) => {
-      const changedBase = changed.split('/').pop() ?? changed;
-      return (
-        linkNorm === changed
-        || linkNorm.startsWith(`${changed}::`)
-        || linkNorm.startsWith(`${changed}#`)
-        || linkNorm.startsWith(`${changed}:`)
-        || linkNorm.includes(`/${changed}`)
-        || (hasValidPathPart && (changed === linkPathPart || changed.endsWith(`/${linkPathPart}`)))
-        || (hasValidPathPart && linkPathPart === changedBase && link.includes('::'))
-      );
-    });
-
-    if (matchesSymbol) {
-      retainedFindings.push(finding);
+    // `path::Symbol`: prefer the longest prefix naming a changed file (Rust paths nest `::`).
+    let qualified: { file: string; symbol: string } | undefined;
+    const firstSeparator = link.indexOf('::');
+    for (const match of link.matchAll(/::/g)) {
+      const prefix = link.slice(0, match.index);
+      if (matchingFile(prefix)) qualified = { file: prefix, symbol: link.slice(match.index + 2) };
+    }
+    if (!qualified && firstSeparator >= 0 && looksLikePath(link.slice(0, firstSeparator))) {
+      qualified = { file: link.slice(0, firstSeparator), symbol: link.slice(firstSeparator + 2) };
+    }
+    const lineLink = qualified ? null : /^(.*?)(?:#L?(\d+)(?::\d+)?|:(\d+)(?::\d+)?)$/.exec(link);
+    const rawPath = qualified?.file ?? lineLink?.[1] ?? link;
+    const linkedFile = matchingFile(rawPath);
+    const findingFile = finding.filePath ? matchingFile(finding.filePath) : undefined;
+    const unresolvedLinkPath = !linkedFile && ((qualified || lineLink) ? rawPath.length > 0 : rawPath.includes('/'));
+    if (
+      unresolvedLinkPath
+      || (finding.filePath !== undefined && !findingFile)
+      || (linkedFile !== undefined && findingFile !== undefined && linkedFile !== findingFile)
+    ) {
+      droppedUnlinkedFindings.push(finding);
       continue;
     }
 
-    if (matchesFileLink) {
-      if (hasDiffLineEvidence) {
-        const hasLinkQualifier = link.includes('::') || link.includes('#') || /:\d+/.test(link);
-        const ranges = finding.filePath !== undefined
-          ? changedLinesByFile.get(normalizeRelPath(finding.filePath))
-          : undefined;
-        if (ranges && ranges.length > 0) {
-          if (finding.line !== undefined) {
-            if (lineNearChangedHunk(finding.line, ranges)) {
-              retainedFindings.push(finding);
-            } else {
-              droppedUnlinkedFindings.push(finding);
-            }
-            continue;
-          }
-          if (hasLinkQualifier) {
-            retainedFindings.push(finding);
-          } else {
-            droppedUnlinkedFindings.push(finding);
-          }
-          continue;
-        }
-        // Cross-file or unlocated finding with diff evidence still requires a symbol/hunk qualifier
-        if (hasLinkQualifier) {
-          retainedFindings.push(finding);
-        } else {
-          droppedUnlinkedFindings.push(finding);
-        }
-        continue;
-      }
-      retainedFindings.push(finding);
-    } else {
-      droppedUnlinkedFindings.push(finding);
-    }
+    const file = linkedFile ?? findingFile;
+    const symbolWithLine = qualified ? /^(.*):(\d+)$/.exec(qualified.symbol) : null;
+    const qualifierLine = lineLink?.[2] ?? lineLink?.[3] ?? symbolWithLine?.[2];
+    const symbol = symbolWithLine?.[1] ?? qualified?.symbol;
+    const ranges = file ? rangesByFile.get(file) : undefined;
+    const nearHunk = (line: number | undefined): boolean =>
+      line !== undefined && ranges !== undefined && ranges.length > 0 && lineNearChangedHunk(line, ranges);
+    const namesChangedSymbol = (candidate: string, exact: boolean): boolean =>
+      file !== undefined && [...symbolsFor(file)].some((sym) =>
+        exact ? candidate === sym || candidate.endsWith(`::${sym}`) : linkContainsSymbol(candidate, sym));
+
+    const lineMatches = qualifierLine === undefined
+      || (nearHunk(Number(qualifierLine)) && (finding.line === undefined || nearHunk(finding.line)));
+    const matched = lineMatches && (
+      symbol !== undefined ? namesChangedSymbol(symbol, true)
+        : qualifierLine !== undefined ? true
+          : linkedFile !== undefined ? nearHunk(finding.line)
+            : namesChangedSymbol(link, firstSeparator >= 0)
+    );
+    (matched ? retainedFindings : droppedUnlinkedFindings).push(finding);
   }
 
   return { retainedFindings, droppedUnlinkedFindings };

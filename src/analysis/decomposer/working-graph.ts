@@ -10,7 +10,7 @@ import { resolveLanguageMetadata } from '../../languages/metadata.js';
 import type { LanguagePackMetadata } from '../../languages/types.js';
 import type { CompilationUnitSpec, MigrationSpec } from '../../spec/index.js';
 import { topologicalOrderOrThrow } from '../migration-scheduling.js';
-import { normalizeSourcePath, type SourceGraphSnapshot } from '../source-index.js';
+import { isReliableCallEdge, isStrongTypeEdge, normalizeSourcePath, type SourceGraphSnapshot } from '../source-index.js';
 import {
   clusterRemainingFiles,
   coalesceUnitTasks,
@@ -26,7 +26,6 @@ import {
   DEFAULT_MIN_LINES,
   SCC_STRONG_EDGE_MIN_SHARE,
   SCC_STRONG_EDGE_MIN_WEIGHT,
-  WEAK_REF_KINDS,
   canReach,
   cmp,
   estimateLines,
@@ -403,14 +402,14 @@ export function buildProvisionalWorkingGraph(
   };
 
   for (const e of graph.callEdges) {
-    if (e.callee_id === null) continue;
+    if (e.callee_id === null || !isReliableCallEdge(e)) continue;
     recordDirectedEdge(
       findSymbolTask(taskBySym, e.caller_id, e.call_line)?.id,
       findSymbolTask(taskBySym, e.callee_id)?.id,
     );
   }
   for (const r of graph.typeRefs) {
-    if (r.symbol_id === null || r.type_id === null || WEAK_REF_KINDS.has(r.ref_kind.toLowerCase())) continue;
+    if (r.symbol_id === null || r.type_id === null || !isStrongTypeEdge({ refKind: r.ref_kind, targetKind: r.type_kind, method: r.resolution_method })) continue;
     recordDirectedEdge(
       findSymbolTask(taskBySym, r.symbol_id, r.ref_line)?.id,
       findSymbolTask(taskBySym, r.type_id)?.id,

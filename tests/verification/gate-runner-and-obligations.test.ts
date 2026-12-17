@@ -17,7 +17,7 @@ const TREE_OID = 'c'.repeat(40);
 const OTHER_TREE_OID = 'd'.repeat(40);
 
 function makeMockSandbox(
-  handler: (req: SandboxExecRequest) => { exitCode: number; stdout?: string; stderr?: string; timedOut?: boolean },
+  handler: (req: SandboxExecRequest) => { exitCode: number; stdout?: string; stderr?: string; timedOut?: boolean; signal?: string },
 ): { sandbox: SandboxExecutor; requests: SandboxExecRequest[] } {
   const requests: SandboxExecRequest[] = [];
   const sandbox: SandboxExecutor = {
@@ -31,6 +31,7 @@ function makeMockSandbox(
         stderr: out.stderr ?? '',
         durationMs: 12,
         timedOut: out.timedOut ?? false,
+        ...(out.signal ? { signal: out.signal } : {}),
       };
     },
   };
@@ -107,6 +108,16 @@ describe('enforcePositiveEvidence', () => {
 });
 
 describe('parseTestCounts & createCommandGate', () => {
+  it('fails command and witness gates terminated by a signal even when the exit code reads 0', async () => {
+    const { sandbox } = makeMockSandbox(() => ({ exitCode: 0, stderr: 'killed', signal: 'SIGKILL' }));
+    const gate = await createCommandGate({ name: 'build', tier: 1, kind: 'build', command: 'cargo build', cwd: '/work', sandbox }).run({ treeOid: TREE_OID });
+    expect(gate.passed).toBe(false);
+    expect(gate.findings[0]!.message).toContain('build terminated by SIGKILL');
+    const witness = await createContractWitnessGate({ boundaryId: 'api', cwd: '/work', witnessCommand: 'cargo check', sandbox }).run({ treeOid: TREE_OID });
+    expect(witness.passed).toBe(false);
+    expect(witness.findings[0]!.message).toContain('signal SIGKILL');
+  });
+
   it('parses test counts for cargo, vitest, jest, pytest, go test, and dotnet test', () => {
     const cargo = parseTestCounts(
       'test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n'

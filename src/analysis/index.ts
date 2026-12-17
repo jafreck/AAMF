@@ -49,6 +49,8 @@ export {
   buildFreezePlanOptions,
   computeOversizedUnitSccs,
   freezeExecutablePlan,
+  normalizeBoundaryContracts,
+  normalizeCycleBreaks,
   validateArchitectureProposal,
   type ArchitectureProposal,
   type BoundaryContract,

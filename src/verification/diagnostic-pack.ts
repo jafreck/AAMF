@@ -83,10 +83,52 @@ function splitDiffByFile(unifiedDiff: string): Map<string, string> {
   return new Map(Array.from(byFile.entries(), ([p, ls]) => [p, ls.join('\n')]));
 }
 
+export interface GateRawStream {
+  readonly label: string;
+  readonly stderr: string;
+  readonly stdout: string;
+}
+
+/** Top-level and nested (e.g. oracle `outputs[label]`) command streams, ANSI-stripped and trimmed. */
+export function extractGateRawStreams(gate: GateResult): readonly GateRawStream[] {
+  const streams: GateRawStream[] = [];
+  const topStderr =
+    typeof gate.evidence?.['stderr'] === 'string'
+      ? stripVTControlCharacters(gate.evidence['stderr']).trim()
+      : '';
+  const topStdout =
+    typeof gate.evidence?.['stdout'] === 'string'
+      ? stripVTControlCharacters(gate.evidence['stdout']).trim()
+      : '';
+  if (topStderr || topStdout) {
+    streams.push({ label: gate.gateName, stderr: topStderr, stdout: topStdout });
+  }
+  const outputs = gate.evidence?.['outputs'];
+  if (outputs && typeof outputs === 'object' && !Array.isArray(outputs)) {
+    for (const key of Object.keys(outputs as Record<string, unknown>).sort()) {
+      const entry = (outputs as Record<string, unknown>)[key];
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const stderr =
+        typeof rec['stderr'] === 'string' ? stripVTControlCharacters(rec['stderr']).trim() : '';
+      const stdout =
+        typeof rec['stdout'] === 'string' ? stripVTControlCharacters(rec['stdout']).trim() : '';
+      if (stderr || stdout) {
+        streams.push({ label: `${gate.gateName}:${key}`, stderr, stdout });
+      }
+    }
+  }
+  return streams;
+}
+
+function formatGateStreams(gate: GateResult): string[] {
+  return extractGateRawStreams(gate).flatMap((stream) => (['stderr', 'stdout'] as const)
+    .filter((key) => stream[key])
+    .map((key) => (stream.label === gate.gateName ? stream[key] : `[${stream.label}] ${key}:\n${stream[key]}`)));
+}
+
 function extractFallbackMessage(gate: GateResult, maxLines: number): string {
-  const stderr = typeof gate.evidence?.['stderr'] === 'string' ? gate.evidence['stderr'] : '';
-  const stdout = typeof gate.evidence?.['stdout'] === 'string' ? gate.evidence['stdout'] : '';
-  const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n');
+  const combined = formatGateStreams(gate).join('\n');
   return combined ? combined.split(/\r?\n/).slice(0, maxLines).join('\n') : `Gate '${gate.gateName}' failed with no diagnostic output`;
 }
 
@@ -169,10 +211,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
     : `${failedGates.length} failed gate(s) [${failedGates.join(', ')}]: ${sorted.length} unique finding(s) (${totalRawFindings} total${truncatedFindings > 0 ? `, ${truncatedFindings} omitted` : ''})`;
 
   const rawCommandOutput = onlyFailed.flatMap((gate) => {
-    const output = ['stderr', 'stdout']
-      .map((key) => gate.evidence?.[key])
-      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-      .map((value) => stripVTControlCharacters(value).trim());
+    const output = formatGateStreams(gate);
     return output.length > 0 ? [`[${gate.gateName}]\n${output.join('\n')}`] : [];
   }).join('\n\n');
   let commandOutput = rawCommandOutput.slice(0, maxCommandOutputChars);

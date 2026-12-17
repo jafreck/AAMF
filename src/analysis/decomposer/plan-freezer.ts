@@ -9,9 +9,6 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import {
   FrozenPlanSchema,
-  type BoundaryContract,
-  type CompilationUnitSpec,
-  type CycleBreak,
   type MigrationSpec,
   type TaskDifficulty,
   type TaskSpec,
@@ -19,6 +16,7 @@ import {
 import { isPathInsidePrefix } from '../../workspace/paths.js';
 import { computeEffectiveParallelWidth } from '../migration-scheduling.js';
 import type { LoreDatabase, SourceGraphSnapshot } from '../source-index.js';
+import { assertKnownBoundaryUnits, normalizeBoundaryContracts, normalizeCycleBreaks } from './boundary-contracts.js';
 import { validateArchitectureProposal } from './proposal-validation.js';
 import { findSymbolTask } from './task-splitting.js';
 import {
@@ -123,62 +121,6 @@ export function buildFreezePlanOptions(
   };
 }
 
-function normalizeCycleBreaks(cycleBreaks?: readonly CycleBreak[]): CycleBreak[] {
-  if (!cycleBreaks || cycleBreaks.length === 0) return [];
-  const seen = new Set<string>();
-  const out: CycleBreak[] = [];
-  for (const cb of cycleBreaks) {
-    const units = cb.units && cb.units.length > 0 ? [...new Set(cb.units)].sort(cmp) : undefined;
-    const key = `${cb.fromUnit}\0${cb.toUnit}\0${cb.contract}\0${units?.join(',') ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({
-      fromUnit: cb.fromUnit,
-      toUnit: cb.toUnit,
-      contract: cb.contract,
-      ...(units ? { units } : {}),
-    });
-  }
-  return out.sort(
-    (a, b) =>
-      cmp(a.fromUnit, b.fromUnit)
-      || cmp(a.toUnit, b.toUnit)
-      || cmp(a.contract, b.contract),
-  );
-}
-
-function normalizeBoundaryContracts(
-  proposal: ArchitectureProposal,
-  units: readonly CompilationUnitSpec[],
-): BoundaryContract[] {
-  const seen = new Set<string>();
-  const out: BoundaryContract[] = [];
-  for (const bc of proposal.boundaryContracts ?? []) {
-    const sharedTypes = bc.sharedTypes && bc.sharedTypes.length > 0
-      ? [...new Set(bc.sharedTypes)].sort(cmp)
-      : undefined;
-    const key = `${bc.unitId}\0${bc.contract}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({
-      unitId: bc.unitId,
-      contract: bc.contract,
-      ...(sharedTypes ? { sharedTypes } : {}),
-    });
-  }
-  for (const unit of units) {
-    if (!unit.externalContract) continue;
-    const key = `${unit.id}\0${unit.externalContract}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({
-      unitId: unit.id,
-      contract: unit.externalContract,
-    });
-  }
-  return out.sort((a, b) => cmp(a.unitId, b.unitId) || cmp(a.contract, b.contract));
-}
-
 /**
  * Deterministically freeze an executable task DAG directly from the validated
  * Stage 1 ArchitectureProposal and Lore SourceGraphSnapshot, returning a
@@ -190,6 +132,7 @@ export function freezeExecutablePlan(
   spec: MigrationSpec,
   options: FreezePlanOptions = {},
 ): FreezePlanResult {
+  assertKnownBoundaryUnits(proposal);
   const targetViolations = validateArchitectureProposal(proposal, graph, spec).violations
     .filter((v) => v.code === 'invalid-target-ownership' || v.code === 'target-path-collision');
   if (targetViolations.length > 0) {

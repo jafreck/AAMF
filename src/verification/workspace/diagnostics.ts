@@ -1,17 +1,11 @@
 import { stripVTControlCharacters } from 'node:util';
 import { posix } from 'node:path';
 import type { CompilationUnitSpec, GateResult } from '../../spec/contracts.js';
-import { computeFindingId, normalizeDiagnosticMessage } from '../diagnostic-pack.js';
+import { computeFindingId, extractGateRawStreams, normalizeDiagnosticMessage } from '../diagnostic-pack.js';
 import type { DiagnosticPack } from '../diagnostic-pack.js';
 import { effectiveRepairPaths, matchPathToCompilationUnit, normalizeRepoRelativePath } from '../../workspace/paths.js';
 
 const MAX_LINE_LEN = 260;
-
-export interface GateRawStream {
-  readonly label: string;
-  readonly stderr: string;
-  readonly stdout: string;
-}
 
 export interface Stage4FailureItem {
   readonly gateName: string;
@@ -84,37 +78,6 @@ export function normalizeStage4DiagnosticText(text: string): string {
     .replace(/\b\d+m\s*\d+(?:\.\d+)?s\b/gi, '<DUR>')
     .replace(/\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns)\b/gi, '<DUR>')
     .trim();
-}
-
-export function extractGateRawStreams(gate: GateResult): readonly GateRawStream[] {
-  const streams: GateRawStream[] = [];
-  const topStderr =
-    typeof gate.evidence?.['stderr'] === 'string'
-      ? stripVTControlCharacters(gate.evidence['stderr']).trim()
-      : '';
-  const topStdout =
-    typeof gate.evidence?.['stdout'] === 'string'
-      ? stripVTControlCharacters(gate.evidence['stdout']).trim()
-      : '';
-  if (topStderr || topStdout) {
-    streams.push({ label: gate.gateName, stderr: topStderr, stdout: topStdout });
-  }
-  const outputs = gate.evidence?.['outputs'];
-  if (outputs && typeof outputs === 'object' && !Array.isArray(outputs)) {
-    for (const key of Object.keys(outputs as Record<string, unknown>).sort()) {
-      const entry = (outputs as Record<string, unknown>)[key];
-      if (!entry || typeof entry !== 'object') continue;
-      const rec = entry as Record<string, unknown>;
-      const stderr =
-        typeof rec['stderr'] === 'string' ? stripVTControlCharacters(rec['stderr']).trim() : '';
-      const stdout =
-        typeof rec['stdout'] === 'string' ? stripVTControlCharacters(rec['stdout']).trim() : '';
-      if (stderr || stdout) {
-        streams.push({ label: `${gate.gateName}:${key}`, stderr, stdout });
-      }
-    }
-  }
-  return streams;
 }
 
 export function normalizeFailureReason(reason: string): string {

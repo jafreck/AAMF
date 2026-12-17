@@ -13,9 +13,8 @@ import {
   findStronglyConnectedComponents,
   type LineSpan,
 } from '@jafreck/lore';
-import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
+import { isStrongCallEdge, isUncertainCallEdge, normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
 
-const WEAK_RESOLUTION_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const DEFAULT_MAX_CLUSTERS = 3;
 const DEFAULT_MIN_CLUSTER_FILES = 2;
 const DEFAULT_MIN_LINE_SHARE = 0.05;
@@ -175,16 +174,14 @@ export function buildDirectedFileCallGraph(graph: SourceGraphSnapshot): Directed
   let unresolvedCallEdgeCount = 0;
 
   for (const edge of graph.callEdges) {
-    const method = (edge.resolution_method ?? '').toLowerCase();
-    const isWeak = WEAK_RESOLUTION_METHODS.has(method);
     const rawFrom = edge.caller_file_path ? normalizeSourcePath(edge.caller_file_path, graph.rootDir) : '';
     const rawTo = edge.callee_file_path ? normalizeSourcePath(edge.callee_file_path, graph.rootDir) : '';
 
-    if (edge.callee_id === null || !rawTo || isWeak) {
+    if (isUncertainCallEdge(edge)) {
       unresolvedCallEdgeCount += 1;
       continue;
     }
-    if (!rawFrom || rawFrom === rawTo) continue;
+    if (!rawFrom || !rawTo || rawFrom === rawTo || !isStrongCallEdge(edge)) continue;
 
     // Keep partition graph anchored to indexed files when graph.files is populated
     if (indexedFileSet.size > 0 && (!indexedFileSet.has(rawFrom) || !indexedFileSet.has(rawTo))) {
@@ -212,7 +209,7 @@ export function buildDirectedFileCallGraph(graph: SourceGraphSnapshot): Directed
       pairSeams = new Map<string, InternalCallSiteAgg>();
       seamAgg.set(pairKey, pairSeams);
     }
-    const calleeSym = graph.symbolById.get(edge.callee_id);
+    const calleeSym = graph.symbolById.get(edge.callee_id!);
     const calleeName = calleeSym?.name || edge.callee_name;
     const rawSig = calleeSym?.signature?.replace(/\s+/g, ' ').trim();
     const signature =

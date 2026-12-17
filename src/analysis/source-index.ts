@@ -114,6 +114,72 @@ export interface ScipIndexConfigBundle {
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+// ─── Shared Graph Edge Evidence Policy ───────────────────────────────────────
+
+const WEAK_GRAPH_METHODS: ReadonlySet<string> = new Set(['unresolved', 'heuristic', 'fuzzy', 'ambiguous_definition', 'overlay_stale']);
+const WEAK_GRAPH_KINDS: ReadonlySet<string> = new Set(['macro', 'preprocessor', 'callback', 'function_pointer', 'indirect', 'forward_declaration', 'forward_decl', 'comment', 'doc']);
+const WEAK_GRAPH_SYMBOL_KINDS: ReadonlySet<string> = new Set(['macro', 'preprocessor']);
+
+/** Resolution methods that never count as partition evidence. */
+export function isWeakResolutionMethod(method: string | null | undefined): boolean {
+  return WEAK_GRAPH_METHODS.has((method ?? '').toLowerCase());
+}
+
+type CallEdgeEvidence = Pick<ResolvedEdge, 'callee_id' | 'caller_file_path' | 'callee_file_path' | 'resolution_method' | 'call_kind'>;
+
+/** Resolved call with concrete confidence; same-file calls still count for intra-file task splits. */
+export function isReliableCallEdge(edge: Pick<ResolvedEdge, 'callee_id' | 'resolution_method' | 'call_kind'>): boolean {
+  return edge.callee_id !== null
+    && !isWeakResolutionMethod(edge.resolution_method)
+    && !WEAK_GRAPH_KINDS.has((edge.call_kind ?? '').toLowerCase());
+}
+
+/** A call is cross-file partition evidence only when both indexed endpoints and confidence are concrete. */
+export function isStrongCallEdge(edge: CallEdgeEvidence): boolean {
+  return isReliableCallEdge(edge) && Boolean(edge.caller_file_path && edge.callee_file_path)
+    && edge.caller_file_path !== edge.callee_file_path;
+}
+
+/** Uncertain calls stay in the snapshot but are never promoted to partition edges. */
+export function isUncertainCallEdge(edge: Pick<ResolvedEdge, 'callee_id' | 'callee_file_path' | 'resolution_method' | 'call_kind'>): boolean {
+  return !edge.callee_file_path || !isReliableCallEdge(edge);
+}
+
+/** Type-reference and relationship edges share one uncertainty policy across graph consumers. */
+export function isStrongTypeEdge(edge: { readonly refKind: string; readonly targetKind?: string | null; readonly method: string | null }): boolean {
+  return !WEAK_GRAPH_KINDS.has(edge.refKind.toLowerCase())
+    && !(edge.targetKind && WEAK_GRAPH_SYMBOL_KINDS.has(edge.targetKind.toLowerCase()))
+    && !isWeakResolutionMethod(edge.method);
+}
+
+/** Strong cross-file call counts keyed by normalized caller then callee file. */
+export function fileCallEdgeWeights(graph: Pick<SourceGraphSnapshot, 'callEdges'> & { readonly rootDir?: string }): Map<string, Map<string, number>> {
+  const weights = new Map<string, Map<string, number>>();
+  for (const edge of graph.callEdges) {
+    if (!isStrongCallEdge(edge)) continue;
+    const from = normalizeSourcePath(edge.caller_file_path, graph.rootDir);
+    const to = normalizeSourcePath(edge.callee_file_path!, graph.rootDir);
+    if (from === to) continue;
+    const targets = weights.get(from) ?? new Map<string, number>();
+    targets.set(to, (targets.get(to) ?? 0) + 1);
+    weights.set(from, targets);
+  }
+  return weights;
+}
+
+/** Sorted strong file-call adjacency over every indexed file. */
+export function buildFileCallAdjacency(
+  graph: Pick<SourceGraphSnapshot, 'callEdges' | 'files'> & { readonly rootDir?: string },
+): Map<string, readonly string[]> {
+  const adjacency = new Map<string, Set<string>>(graph.files.map((file) => [normalizeSourcePath(file.path, graph.rootDir), new Set<string>()]));
+  for (const [from, targets] of fileCallEdgeWeights(graph)) {
+    const neighbors = adjacency.get(from) ?? new Set<string>();
+    for (const to of targets.keys()) neighbors.add(to);
+    adjacency.set(from, neighbors);
+  }
+  return new Map([...adjacency].map(([from, targets]) => [from, [...targets].sort(cmp)]));
+}
+
 /** Normalize a file path to clean root-relative POSIX form. */
 export function normalizeSourcePath(filePath: string, rootDir?: string): string {
   const clean = filePath.replaceAll('\\', '/');
@@ -274,19 +340,7 @@ export function extractSourceGraphSnapshot(
     }))
     .sort((a, b) => cmp(a.source_file_path ?? '', b.source_file_path ?? '') || ((a.line ?? 0) - (b.line ?? 0)) || cmp(a.target_symbol_name, b.target_symbol_name) || (a.ref_id - b.ref_id));
 
-  const adjSets = new Map<string, Set<string>>(files.map((f) => [f.path, new Set()]));
-  for (const e of callEdges) {
-    if (e.callee_id === null || !e.callee_file_path || e.caller_file_path === e.callee_file_path) continue;
-    let neighbors = adjSets.get(e.caller_file_path);
-    if (!neighbors) {
-      neighbors = new Set();
-      adjSets.set(e.caller_file_path, neighbors);
-    }
-    neighbors.add(e.callee_file_path);
-  }
-  const fileCallAdjacency = new Map<string, readonly string[]>(
-    [...adjSets.entries()].map(([p, ns]) => [p, [...ns].sort(cmp)]),
-  );
+  const fileCallAdjacency = buildFileCallAdjacency({ files, callEdges });
   const fileSccs = findStronglyConnectedComponents(files.map((f) => f.path), fileCallAdjacency, { includeSelfLoops: false })
     .map((scc) => [...scc].sort(cmp))
     .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));

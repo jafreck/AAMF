@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { isShellSafePackageName } from '../languages/unit-manifest.js';
+import { sandboxCommandSucceeded } from './gate-runner.js';
 import type { AssuranceLevel, GateFinding, GateResult, SandboxExecutor, SandboxExecResult } from '../spec/contracts.js';
 import type { OracleSpec } from '../spec/schema.js';
 import { atomicWrite, ensureDir, isPathInsideRoot, readJson } from '../util/fs.js';
@@ -209,7 +210,7 @@ export class OracleRunner {
       timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
       signal: opts.signal,
     });
-    if (res.exitCode !== 0 || res.timedOut || res.cancelled) {
+    if (!sandboxCommandSucceeded(res)) {
       return fail(res.timedOut ? `oracle capture timed out after ${res.durationMs}ms` : `oracle capture failed (exit code ${res.exitCode}): ${summarizeOutput(res.stdout, res.stderr)}`, res.stdout, res.stderr, res.durationMs);
     }
 
@@ -308,7 +309,7 @@ export class OracleRunner {
     for (const item of commands) {
       const res = await execute(item.command, resolvedTarget);
       outputs[item.label] = { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
-      if (res.exitCode !== 0 || res.timedOut || res.cancelled || res.signal) {
+      if (!sandboxCommandSucceeded(res)) {
         findings.push({
           id: `${gateName}:${item.label}-failed`,
           severity: 'critical',

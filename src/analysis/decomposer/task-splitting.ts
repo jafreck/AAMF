@@ -10,7 +10,7 @@ import {
   findStronglyConnectedComponents,
   type SymbolRow,
 } from '@jafreck/lore';
-import type { LoreDatabase, SourceGraphSnapshot } from '../source-index.js';
+import { fileCallEdgeWeights, isStrongCallEdge, type LoreDatabase, type SourceGraphSnapshot } from '../source-index.js';
 import {
   DEFAULT_MAX_FILES_PER_TASK,
   SCC_SMALL_CLUSTER_MERGE_FLOOR,
@@ -31,20 +31,6 @@ import {
   type ProposedUnit,
   type WorkingTask,
 } from './types.js';
-
-function buildFileCallWeights(graph: SourceGraphSnapshot): Map<string, Map<string, number>> {
-  const weights = new Map<string, Map<string, number>>();
-  for (const e of graph.callEdges) {
-    if (e.callee_id === null || !e.callee_file_path || e.caller_file_path === e.callee_file_path) continue;
-    let inner = weights.get(e.caller_file_path);
-    if (!inner) {
-      inner = new Map<string, number>();
-      weights.set(e.caller_file_path, inner);
-    }
-    inner.set(e.callee_file_path, (inner.get(e.callee_file_path) ?? 0) + 1);
-  }
-  return weights;
-}
 
 function clusterPairWeight(
   fromFiles: readonly string[],
@@ -185,7 +171,7 @@ export function computeOversizedUnitSccs(
   maxFilesPerTask: number = DEFAULT_MAX_FILES_PER_TASK,
   excludedFiles?: ReadonlySet<string>,
 ): OversizedSccCutResult {
-  const fileWeights = buildFileCallWeights(graph);
+  const fileWeights = fileCallEdgeWeights(graph);
   const cutsByUnit = new Map<string, OversizedSccCut[]>();
   const allCuts: OversizedSccCut[] = [];
   const softTargetLines = Math.floor(maxLines * 0.55);
@@ -329,15 +315,15 @@ export function computeOversizedUnitSccs(
       const seenSeams = new Set<string>();
       const seams: OversizedSccSeam[] = [];
       for (const e of graph.callEdges) {
-        if (e.callee_id === null || !e.callee_file_path) continue;
+        if (!isStrongCallEdge(e)) continue;
         if (!brokenFilePairs.has(`${e.caller_file_path}\0${e.callee_file_path}`)) continue;
         const seamKey = `${e.caller_file_path}\0${e.callee_file_path}\0${e.callee_name}`;
         if (seenSeams.has(seamKey)) continue;
         seenSeams.add(seamKey);
-        const sig = graph.symbolById.get(e.callee_id)?.signature ?? undefined;
+        const sig = graph.symbolById.get(e.callee_id!)?.signature ?? undefined;
         seams.push({
           fromFile: e.caller_file_path,
-          toFile: e.callee_file_path,
+          toFile: e.callee_file_path!,
           calleeName: e.callee_name,
           ...(sig ? { signature: sig } : {}),
         });

@@ -347,6 +347,26 @@ describe('computeAssuranceLevel', () => {
 });
 
 describe('buildDiagnosticPack', () => {
+  it('surfaces nested oracle command streams with labels, ANSI stripping and bounds', () => {
+    const gate: GateResult = {
+      gateName: 'oracle-verify', tier: 3, passed: false, treeOid: FINAL_TREE, durationMs: 1, findings: [],
+      evidence: { gateKind: 'oracle', commandsRun: ['policy', 'verify', 'differential'], outputs: {
+        differential: { exitCode: 1, stderr: '\u001b[31mdifferential failure\u001b[0m', stdout: 'differential stdout' },
+        verify: { exitCode: 0, stderr: '', stdout: 'verify stdout' },
+        policy: { exitCode: 0, stderr: 'policy stderr', stdout: '' },
+      } },
+    };
+    const pack = buildDiagnosticPack([gate]);
+    expect(pack.findings[0]!.message).toContain('[oracle-verify:differential] stderr: differential failure');
+    expect(pack.findings[0]!.message).toContain('[oracle-verify:policy] stderr: policy stderr');
+    expect(pack.commandOutput).toContain('[oracle-verify:differential] stderr:\ndifferential failure');
+    expect(pack.commandOutput).toContain('[oracle-verify:verify] stdout:\nverify stdout');
+    expect(pack.commandOutput).not.toContain('\u001b');
+    const bounded = buildDiagnosticPack([gate], { maxCommandOutputChars: 75 });
+    expect(bounded.commandOutput!.length).toBeLessThanOrEqual(75);
+    expect(bounded.commandOutput).toContain('command output truncated');
+  });
+
   it('retains compiler details separately from compact messages and bounds command output without losing its tail', () => {
     const stderr = 'Compiling dependency\n'.repeat(80)
       + 'error[E0432]: unresolved import `crate::fts::Registry`\n';

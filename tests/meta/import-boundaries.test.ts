@@ -2,7 +2,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { GateRawStream, Stage4FailureItem } from '../../src/pipeline/index.js';
-import type { GateRawStream as VerificationGateRawStream, Stage4FailureItem as VerificationStage4FailureItem } from '../../src/verification/workspace/diagnostics.js';
+import type { GateRawStream as VerificationGateRawStream } from '../../src/verification/diagnostic-pack.js';
+import type { Stage4FailureItem as VerificationStage4FailureItem } from '../../src/verification/workspace/diagnostics.js';
 
 const src = resolve(import.meta.dirname, '../../src');
 
@@ -66,12 +67,13 @@ describe('capability import boundaries', () => {
     const pipeline = await import('../../src/pipeline/index.js');
     const compatibility = await import('../../src/pipeline/types.js');
     const diagnostics = await import('../../src/verification/workspace/diagnostics.js');
+    const diagnosticPack = await import('../../src/verification/diagnostic-pack.js');
     const gates = await import('../../src/verification/workspace/gates.js');
     const paths = await import('../../src/workspace/paths.js');
     const runtime = await import('../../src/pipeline/runtime/context.js');
     expect(pipeline).toMatchObject({
       boundLine: diagnostics.boundLine, deriveGenericFamilyStem: diagnostics.deriveGenericFamilyStem,
-      extractGateRawStreams: diagnostics.extractGateRawStreams, extractStage4FailureItems: diagnostics.extractStage4FailureItems,
+      extractGateRawStreams: diagnosticPack.extractGateRawStreams, extractStage4FailureItems: diagnostics.extractStage4FailureItems,
       formatFullStage4Diagnostics: diagnostics.formatFullStage4Diagnostics, isPureTimeoutOracleFailure: diagnostics.isPureTimeoutOracleFailure,
       normalizeStage4DiagnosticText: diagnostics.normalizeStage4DiagnosticText, buildStage4DeterministicGateSteps: gates.buildStage4DeterministicGateSteps,
       normalizeRepoRelativePath: paths.normalizeRepoRelativePath, matchPathToCompilationUnit: paths.matchPathToCompilationUnit,

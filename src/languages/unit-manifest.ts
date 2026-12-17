@@ -276,7 +276,9 @@ export async function resolveUnitPackageName(
   return unit.packageName ?? unit.id;
 }
 
-/** Expand `{unit}` placeholder in unit-scoped commands safely. */
+/** Expand `{unit}` in unit-scoped shell commands; unsafe package names are rejected before interpolation. */
 export function expandUnitCommand(template: string, packageName: string): string {
+  if (!template.includes('{unit}')) return template;
+  if (!isShellSafePackageName(packageName)) throw new Error(`Unsafe unit package name '${packageName}' for command template`);
   return template.replaceAll('{unit}', packageName);
 }

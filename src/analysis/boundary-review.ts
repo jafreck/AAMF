@@ -11,13 +11,24 @@
 
 import { extname } from 'node:path';
 import { z } from 'zod';
-import type { SourceGraphSnapshot } from './source-index.js';
-import { normalizeSourcePath } from './source-index.js';
+import {
+  assertKnownBoundaryUnits,
+  isDocumentedBoundaryPair,
+  normalizeBoundaryContracts,
+  normalizeCycleBreaks,
+} from './decomposer/boundary-contracts.js';
+import {
+  isStrongCallEdge,
+  isStrongTypeEdge,
+  isUncertainCallEdge,
+  isWeakResolutionMethod,
+  normalizeSourcePath,
+  type SourceGraphSnapshot,
+} from './source-index.js';
 import type { ArchitectureProposal } from './task-decomposer.js';
 
 const HEADER_EXTENSIONS = new Set(['.h', '.hpp', '.hh', '.hxx', '.d.ts', '.inc']);
 const CONSTANT_KINDS = new Set(['constant', 'const', 'enum', 'enum_member', 'macro', 'type_alias', 'typedef', 'struct', 'interface', 'trait']);
-const WEAK_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const MACRO_OR_CALLBACK_KINDS = new Set(['macro', 'preprocessor', 'callback', 'function_pointer', 'indirect']);
 
 export const HeaderConstantHubSchema = z.object({
@@ -184,8 +195,7 @@ function collectUnresolvedMacroOrCallbackEdges(
 
   for (const edge of graph.callEdges) {
     const method = (edge.resolution_method ?? '').toLowerCase();
-    const isWeak = WEAK_METHODS.has(method) || MACRO_OR_CALLBACK_KINDS.has(method);
-    if (!isWeak) continue;
+    if (!isUncertainCallEdge(edge) && !MACRO_OR_CALLBACK_KINDS.has(method)) continue;
     const fromFile = normalizeSourcePath(edge.caller_file_path);
     const toFile = edge.callee_file_path ? normalizeSourcePath(edge.callee_file_path) : undefined;
     const key = `call:${fromFile}:${toFile ?? ''}:${edge.callee_name}:${method}`;
@@ -207,7 +217,8 @@ function collectUnresolvedMacroOrCallbackEdges(
     const refKind = (ref.ref_kind ?? '').toLowerCase();
     const typeKind = (ref.type_kind ?? '').toLowerCase();
     const isMacroOrUnresolved =
-      WEAK_METHODS.has(method)
+      ref.type_id === null
+      || isWeakResolutionMethod(method)
       || MACRO_OR_CALLBACK_KINDS.has(refKind)
       || MACRO_OR_CALLBACK_KINDS.has(typeKind);
     if (!isMacroOrUnresolved) continue;
@@ -416,23 +427,16 @@ export function computeProposalBoundaryReview(
   graph: SourceGraphSnapshot,
 ): ProposalBoundaryReview {
   const ownerOf = new Map<string, string>();
-  const unitById = new Map(proposal.units.map((u) => [u.id, u]));
+  assertKnownBoundaryUnits(proposal);
   for (const unit of proposal.units) {
     for (const f of unit.sourceFiles) {
       ownerOf.set(normalizeSourcePath(f), unit.id);
     }
   }
   const reachable = buildTransitiveDeps(proposal);
-  const cycleBreaks = proposal.cycleBreaks ?? [];
-  const isDocumentedPair = (a: string, b: string): boolean => {
-    if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract) return true;
-    return cycleBreaks.some(
-      (cb) =>
-        (cb.fromUnit === a && cb.toUnit === b)
-        || (cb.fromUnit === b && cb.toUnit === a)
-        || Boolean(cb.units?.includes(a) && cb.units?.includes(b)),
-    );
-  };
+  const cycleBreaks = normalizeCycleBreaks(proposal.cycleBreaks);
+  const boundaryContracts = normalizeBoundaryContracts(proposal);
+  const isDocumentedPair = (a: string, b: string): boolean => isDocumentedBoundaryPair(a, b, boundaryContracts, cycleBreaks);
 
   // 1. Cross-unit call edges + inverted call edges
   const callAgg = new Map<string, CrossUnitCallEdgeSummary>();
@@ -440,8 +444,7 @@ export function computeProposalBoundaryReview(
   const invertedEdges: InvertedBoundaryEdge[] = [];
 
   for (const edge of graph.callEdges) {
-    const method = (edge.resolution_method ?? '').toLowerCase();
-    if (WEAK_METHODS.has(method)) continue;
+    if (!isStrongCallEdge(edge)) continue;
     const fromFile = normalizeSourcePath(edge.caller_file_path);
     const toFile = edge.callee_file_path ? normalizeSourcePath(edge.callee_file_path) : undefined;
     if (!toFile) continue;
@@ -493,9 +496,10 @@ export function computeProposalBoundaryReview(
     typeName: string,
     refKind: string,
     method: string,
+    targetKind: string | null,
   ): void => {
     if (!rawFrom || !rawTo) return;
-    if (WEAK_METHODS.has(method.toLowerCase()) || MACRO_OR_CALLBACK_KINDS.has(refKind.toLowerCase())) return;
+    if (!isStrongTypeEdge({ refKind, targetKind, method }) || MACRO_OR_CALLBACK_KINDS.has(refKind.toLowerCase())) return;
     const fromFile = normalizeSourcePath(rawFrom);
     const toFile = normalizeSourcePath(rawTo);
     const fromUnit = ownerOf.get(fromFile);
@@ -528,12 +532,12 @@ export function computeProposalBoundaryReview(
 
   for (const r of graph.typeRefs) {
     if (r.type_id !== null) {
-      visitType(r.symbol_file_path, r.type_file_path, r.type_name, r.ref_kind, r.resolution_method);
+      visitType(r.symbol_file_path, r.type_file_path, r.type_name, r.ref_kind, r.resolution_method, r.type_kind);
     }
   }
   for (const r of graph.relationships) {
     if (r.target_symbol_id !== null) {
-      visitType(r.source_file_path, r.target_file_path, r.target_symbol_name, r.relationship_type, r.resolution_method);
+      visitType(r.source_file_path, r.target_file_path, r.target_symbol_name, r.relationship_type, r.resolution_method, r.target_kind);
     }
   }
 

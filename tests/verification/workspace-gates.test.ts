@@ -92,6 +92,18 @@ describe('verification command service', () => {
     expect(sandbox.exec.mock.calls.map(([request]) => request.command)).toEqual([serial.command, leaf.command]);
   });
 
+  it('rejects shell-unsafe unit package names before {unit} interpolation reaches the sandbox', () => {
+    const { service, sandbox } = setup({ commands: { lint: 'cargo clippy -p {unit} -- -D warnings', unitBuild: 'cargo check -p {unit}' } });
+    const scope = { kind: 'unit', unit } as const;
+    for (const kind of ['lint', 'build'] as const) {
+      expect(() => service.command({ ...common, scope, kind, name: kind, packageName: 'core; echo pwned' }))
+        .toThrow(/Unsafe unit package name 'core; echo pwned'/);
+    }
+    expect(sandbox.exec).not.toHaveBeenCalled();
+    expect(service.command({ ...common, scope, kind: 'lint', name: 'lint', packageName: 'core' })?.command)
+      .toBe('cargo clippy -p core -- -D warnings');
+  });
+
   it('resolves a supplied candidate manifest exactly once for a batch of unit commands', async () => {
     const { service, sandbox } = setup();
     const readUnitFile = vi.fn(async (path: string) => path === 'Cargo.toml' ? '[package]\nname = "actual"\n' : undefined);

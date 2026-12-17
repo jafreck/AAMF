@@ -5,13 +5,11 @@
  */
 
 import { findStronglyConnectedComponents } from '@jafreck/lore';
-import type { CycleBreak, MigrationSpec } from '../../spec/index.js';
+import type { MigrationSpec } from '../../spec/index.js';
+import { isDocumentedBoundaryPair, normalizeBoundaryContracts, normalizeCycleBreaks, unknownBoundaryUnitIds } from './boundary-contracts.js';
 import { isPathInsidePrefix } from '../../workspace/paths.js';
-import type { SourceGraphSnapshot } from '../source-index.js';
+import { isStrongTypeEdge, type SourceGraphSnapshot } from '../source-index.js';
 import {
-  WEAK_METHODS,
-  WEAK_REF_KINDS,
-  WEAK_SYMBOL_KINDS,
   cmp,
   norm,
   pushMap,
@@ -22,21 +20,6 @@ import {
   type ProposalViolationCode,
   type ProposedUnit,
 } from './types.js';
-
-function hasBoundaryContract(
-  a: string,
-  b: string,
-  unitById: ReadonlyMap<string, ProposedUnit>,
-  cycleBreaks: readonly CycleBreak[],
-): boolean {
-  if (unitById.get(a)?.externalContract || unitById.get(b)?.externalContract) return true;
-  return cycleBreaks.some(
-    (cb) =>
-      (cb.fromUnit === a && cb.toUnit === b)
-      || (cb.fromUnit === b && cb.toUnit === a)
-      || Boolean(cb.units?.includes(a) && cb.units?.includes(b)),
-  );
-}
 
 function formatRepairSummary(violations: readonly ProposalViolation[]): string {
   const errors = violations.filter((v) => v.severity === 'error');
@@ -59,7 +42,8 @@ export function validateArchitectureProposal(
 ): ProposalValidationResult {
   const violations: ProposalViolation[] = [];
   const unitById = new Map<string, ProposedUnit>();
-  const cycleBreaks = proposal.cycleBreaks ?? [];
+  const cycleBreaks = normalizeCycleBreaks(proposal.cycleBreaks);
+  const boundaryContracts = normalizeBoundaryContracts(proposal);
   const fail = (
     code: ProposalViolationCode,
     message: string,
@@ -70,6 +54,9 @@ export function validateArchitectureProposal(
   for (const unit of proposal.units) {
     if (unitById.has(unit.id)) fail('duplicate-unit-id', `Duplicate unit ID "${unit.id}".`, { unitIds: [unit.id] });
     else unitById.set(unit.id, unit);
+  }
+  for (const id of unknownBoundaryUnitIds(proposal)) {
+    fail('unknown-boundary-unit', `Boundary contract or cycle break references unknown unit "${id}".`, { unitIds: [id] });
   }
 
   const unitDeps = new Map<string, string[]>();
@@ -175,7 +162,7 @@ export function validateArchitectureProposal(
     let covered = true;
     for (let i = 0; i < units.length && covered; i++) {
       for (let j = i + 1; j < units.length; j++) {
-        if (!hasBoundaryContract(units[i]!, units[j]!, unitById, cycleBreaks)) { covered = false; break; }
+        if (!isDocumentedBoundaryPair(units[i]!, units[j]!, boundaryContracts, cycleBreaks)) { covered = false; break; }
       }
     }
     if (!covered) {
@@ -191,11 +178,11 @@ export function validateArchitectureProposal(
     dstKind: string | null, method: string, name: string,
   ) => {
     if (!srcFile || !dstFile || srcFile === dstFile) return;
-    if (WEAK_REF_KINDS.has(refKind.toLowerCase()) || (dstKind && WEAK_SYMBOL_KINDS.has(dstKind.toLowerCase())) || WEAK_METHODS.has(method.toLowerCase())) return;
+    if (!isStrongTypeEdge({ refKind, targetKind: dstKind, method })) return;
     const srcUnit = ownerOf.get(srcFile);
     const dstUnit = ownerOf.get(dstFile);
     if (!srcUnit || !dstUnit || srcUnit === dstUnit) return;
-    if (reachable.get(srcUnit)?.has(dstUnit) || hasBoundaryContract(srcUnit, dstUnit, unitById, cycleBreaks)) return;
+    if (reachable.get(srcUnit)?.has(dstUnit) || isDocumentedBoundaryPair(srcUnit, dstUnit, boundaryContracts, cycleBreaks)) return;
     const pairKey = `${srcUnit}->${dstUnit}`;
     if (seenTypePairs.has(pairKey)) return;
     seenTypePairs.add(pairKey);

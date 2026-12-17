@@ -364,8 +364,7 @@ async function runShardedUnitAuditSweepImpl(
         routed.inUnitFindings,
         frozenIds,
         options.resolverChangedFiles ?? new Set<string>(),
-        options.resolverDiffInfo?.changedSymbols ?? new Set<string>(),
-        options.resolverDiffInfo?.changedLinesByFile,
+        options.resolverDiffInfo,
       ).retainedFindings;
     }
 

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import {
+  normalizeBoundaryContracts,
   computeOversizedUnitSccs,
   extractSourceGraphSnapshot,
   freezeExecutablePlan,
@@ -98,6 +99,43 @@ describe('analysis/task-decomposer', () => {
   });
 
   describe('Stage 1 validateArchitectureProposal', () => {
+    it('honors an explicit boundary contract for a two-unit call SCC without inferring externalContract', () => {
+      const files = graph.files.filter((file) => file.path === 'src/core_a.c' || file.path === 'src/core_b.c');
+      const filePaths = new Set(files.map((file) => file.path));
+      const minimalGraph: SourceGraphSnapshot = {
+        ...graph, files, fileByPath: new Map(files.map((file) => [file.path, file])),
+        callEdges: graph.callEdges.filter((edge) => filePaths.has(edge.caller_file_path) && edge.callee_file_path && filePaths.has(edge.callee_file_path)),
+        typeRefs: [], relationships: [],
+      };
+      const units = [
+        { id: 'a', name: 'A', targetPath: 'crates/a', sourceFiles: ['src/core_a.c'], dependsOn: [] },
+        { id: 'b', name: 'B', targetPath: 'crates/b', sourceFiles: ['src/core_b.c'], dependsOn: [] },
+      ];
+      expect(validateArchitectureProposal({ units }, minimalGraph, createSpec()).violations.map((v) => v.code))
+        .toEqual(['cross-unit-call-scc']);
+      for (const unitId of ['a', 'b']) {
+        const proposal = { units, boundaryContracts: [{ unitId, contract: 'Callback seam', sharedTypes: ['Shared'] }] };
+        expect(validateArchitectureProposal(proposal, minimalGraph, createSpec()).valid).toBe(true);
+        expect(proposal.units.every((unit) => !('externalContract' in unit))).toBe(true);
+      }
+    });
+
+    it('rejects unknown boundary and cycle-break units and canonicalizes duplicate shared types once', () => {
+      const units = [
+        { id: 'a', name: 'A', targetPath: 'crates/a', sourceFiles: graph.files.map((f) => f.path), dependsOn: [], externalContract: 'contract' },
+      ];
+      const proposal: ArchitectureProposal = { units, boundaryContracts: [
+        { unitId: 'a', contract: 'contract', sharedTypes: ['Z', 'A'] },
+        { unitId: 'a', contract: 'contract', sharedTypes: ['A', 'B'] },
+      ] };
+      expect(normalizeBoundaryContracts(proposal)).toEqual([{ unitId: 'a', contract: 'contract', sharedTypes: ['A', 'B', 'Z'] }]);
+      expect(validateArchitectureProposal({ ...proposal, boundaryContracts: [{ unitId: 'missing', contract: 'x' }] }, graph, createSpec())
+        .violations.some((v) => v.code === 'unknown-boundary-unit' && v.unitIds?.includes('missing'))).toBe(true);
+      expect(() => freezeExecutablePlan({ ...proposal, boundaryContracts: [{ unitId: 'missing', contract: 'x' }] }, graph, createSpec())).toThrow(/unknown unit/);
+      expect(validateArchitectureProposal({ ...proposal, cycleBreaks: [{ fromUnit: 'a', toUnit: 'a', contract: 'x', units: ['ghost'] }] }, graph, createSpec())
+        .violations.some((v) => v.code === 'unknown-boundary-unit' && v.unitIds?.includes('ghost'))).toBe(true);
+    });
+
     it('accepts root and trailing-slash owners but rejects overlapping generated write scopes', () => {
       const owner = { id: 'core', name: 'Core', sourceFiles: graph.files.map((f) => f.path), dependsOn: [] };
       for (const targetPath of ['.', 'pkg/']) {
