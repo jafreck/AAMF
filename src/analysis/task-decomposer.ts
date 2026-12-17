@@ -91,6 +91,8 @@ export type ProposalViolationCode =
   | 'unit-dag-cycle'
   | 'cross-unit-call-scc'
   | 'missing-type-prerequisite'
+  | 'invalid-target-ownership'
+  | 'target-path-collision'
   | 'invalid-submodule-split';
 
 export interface ProposalViolation {
@@ -299,6 +301,53 @@ export function validateArchitectureProposal(
   const ownerOf = new Map<string, string>(
     [...ownersByFile.entries()].filter(([, o]) => o.length === 1).map(([f, o]) => [f, o[0]!]),
   );
+
+  const targetOwners = new Map<string, Set<string>>();
+  const addTarget = (path: string, owner: string): void => {
+    const normalized = norm(path);
+    const owners = targetOwners.get(normalized) ?? new Set<string>();
+    owners.add(owner);
+    targetOwners.set(normalized, owners);
+  };
+  const targetInside = (path: string, root: string): boolean => {
+    const p = norm(path);
+    const r = norm(root);
+    return p === r || p.startsWith(`${r}/`);
+  };
+  for (const [rawFile, rawTarget] of Object.entries(proposal.fileMappings ?? {})) {
+    const file = norm(rawFile);
+    const owner = ownerOf.get(file);
+    const target = norm(rawTarget);
+    if (owner) addTarget(target, owner);
+    if (owner && !targetInside(target, unitById.get(owner)!.targetPath)) {
+      fail('invalid-target-ownership', `Mapped target "${target}" for "${file}" is outside owning unit "${owner}" (${unitById.get(owner)!.targetPath}).`, { unitIds: [owner], sourceFiles: [file] });
+    }
+  }
+  for (const [rawFile, splits] of Object.entries(proposal.submoduleSplits ?? {})) {
+    const owner = ownerOf.get(norm(rawFile));
+    if (!owner) continue;
+    for (const split of splits) {
+      const target = norm(split.targetPath);
+      addTarget(target, owner);
+      if (!targetInside(target, unitById.get(owner)!.targetPath)) {
+        fail('invalid-target-ownership', `Split target "${target}" is outside owning unit "${owner}" (${unitById.get(owner)!.targetPath}).`, { unitIds: [owner], sourceFiles: [norm(rawFile)] });
+      }
+    }
+  }
+  const sortedTargets = [...targetOwners].sort(([a], [b]) => cmp(a, b));
+  for (let i = 0; i < sortedTargets.length; i++) {
+    const [path, owners] = sortedTargets[i]!;
+    if (owners.size > 1) {
+      const ids = [...owners].sort(cmp);
+      fail('target-path-collision', `Target path "${path}" is claimed by units ${ids.join(', ')}.`, { unitIds: ids });
+    }
+    for (const [other, otherOwners] of sortedTargets.slice(i + 1)) {
+      if (path === other || targetInside(other, path) || targetInside(path, other)) {
+        const ids = [...new Set([...owners, ...otherOwners])].sort(cmp);
+        if (ids.length > 1) fail('target-path-collision', `Target paths "${path}" and "${other}" collide across units ${ids.join(', ')}.`, { unitIds: ids });
+      }
+    }
+  }
 
   // 3. Strong call SCC integrity across unit boundaries
   for (const scc of graph.fileSccs) {
@@ -1729,6 +1778,9 @@ export function freezeExecutablePlan(
   spec: MigrationSpec,
   options: FreezePlanOptions = {},
 ): FreezePlanResult {
+  const targetViolations = validateArchitectureProposal(proposal, graph, spec).violations
+    .filter((v) => v.code === 'invalid-target-ownership' || v.code === 'target-path-collision');
+  if (targetViolations.length > 0) throw new Error(`Invalid target ownership: ${targetViolations.map((v) => v.message).join('; ')}`);
   const built = buildProvisionalWorkingGraph(proposal, graph, spec, options);
   const {
     units,
@@ -1947,6 +1999,7 @@ export function freezeExecutablePlan(
       sourceFiles: [...w.chunk.sourceFiles],
       ...(w.chunk.sourceRanges ? { sourceRanges: w.chunk.sourceRanges } : {}),
       symbolNames: [...new Set(w.chunk.symbols.map((s) => s.name))].sort(cmp),
+      ...(w.chunk.symbols.length > 0 ? { symbolIds: [...new Set(w.chunk.symbols.map((s) => s.id))].sort((a, b) => a - b) } : {}),
       ownedPaths: [...w.chunk.ownedPaths],
       dependsOn: [...w.deps].sort(cmp),
       difficulty,

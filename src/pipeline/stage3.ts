@@ -62,6 +62,7 @@ import {
   type GateResult,
   type TaskSpec,
   type UnitCertificate,
+  type UnitAuditWip,
   type UnitWipState,
   type UnitWipWiringEntry,
 } from '../spec/index.js';
@@ -70,7 +71,6 @@ import {
   bindGate,
   buildDiagnosticPack,
   buildUnitAuditShards,
-  chunkAuditFindings,
   createCommandGate,
   determineUnitCertificationStatus,
   evaluateTaskRisk,
@@ -79,7 +79,9 @@ import {
   filterCausalReauditFindings,
   getStructuralBlockingAuditFindings,
   partitionSinglePassUnitAuditFiles,
+  partitionUnitAuditRepairs,
   prohibitedDepsGate,
+  reconcileAuditVerdicts,
   resolveUnitPublicBoundaryPaths,
   routeAuditFindings,
   stubAndFfiPolicyGate,
@@ -88,6 +90,7 @@ import {
   type AuthoredFileContent,
   type BoundGateStep,
   type ChangedDiffInfo,
+  type UnitAuditShard,
   type DiagnosticPack,
   type ManifestFileContent,
 } from '../verification/index.js';
@@ -121,11 +124,28 @@ import {
 
 const MAX_CONSECUTIVE_FAILED_EVOLUTIONS = 2;
 const MAX_NON_SEMANTIC_SCHEMA_RETRIES = 2;
-const UNIT_AUDIT_RESOLVER_CHUNK_SIZE = 8;
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
 const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;
 const GLOB_REEXPORT_MODULE_PACKS: ReadonlySet<string> = new Set(['typescript', 'javascript']);
+const baselineProbes = new WeakMap<PipelineContext, Map<string, Promise<GateResult>>>();
+const baselineRepairs = new WeakMap<PipelineContext, Map<string, Promise<string | undefined>>>();
+
+function probeUnitBaseline(ctx: PipelineContext, key: string, run: () => Promise<GateResult>): Promise<GateResult> {
+  let probes = baselineProbes.get(ctx);
+  if (!probes) { probes = new Map(); baselineProbes.set(ctx, probes); }
+  let promise = probes.get(key);
+  if (!promise) {
+    promise = run().catch((error: unknown) => { probes!.delete(key); throw error; });
+    probes.set(key, promise);
+  }
+  return promise;
+}
+
+function diagnosticPaths(result: GateResult): string[] {
+  const paths = result.evidence?.['diagnosticPaths'];
+  return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
+}
 
 export function computeUnitApiEvolutionCeiling(
   unit: Pick<CompilationUnitSpec, 'dependsOn'>,
@@ -133,7 +153,6 @@ export function computeUnitApiEvolutionCeiling(
 ): number {
   return override ?? Math.max(8, unit.dependsOn.length * 2);
 }
-
 export interface ApiEvolutionBudgetCheck {
   readonly allowed: boolean;
   readonly reason?: string;
@@ -624,16 +643,6 @@ async function readManifestFiles(
   return manifests;
 }
 
-function buildSyntheticUnifiedDiff(files: readonly AuthoredFileContent[]): string {
-  if (files.length === 0) return '';
-  return files
-    .map((f) => {
-      const lines = f.content.split(/\r?\n/).map((l) => `+${l}`).join('\n');
-      return `diff --git a/${f.path} b/${f.path}\n+++ b/${f.path}\n@@ -0,0 +1,${f.content.split(/\r?\n/).length} @@\n${lines}`;
-    })
-    .join('\n');
-}
-
 function recordGateResultsToLedger(
   ctx: PipelineContext,
   generation: number,
@@ -776,6 +785,7 @@ function launchUnitResolver(input: {
   readonly attempt: number;
   readonly label: string;
   readonly meta?: Readonly<Record<string, unknown>>;
+  readonly writablePaths?: readonly string[];
 }) {
   return runWithSpan(
     input.ctx,
@@ -786,21 +796,27 @@ function launchUnitResolver(input: {
       label: input.label,
       ...(input.meta ? { meta: input.meta } : {}),
     },
-    () =>
-      input.ctx.launcher.launch({
+    async () => {
+      const writableDirs = input.writablePaths ? await Promise.all(input.writablePaths.map(async (path) => {
+        let candidate = path;
+        while (!await stat(candidate).catch(() => undefined) && candidate !== input.worktreePath && candidate !== dirname(candidate)) candidate = dirname(candidate);
+        return candidate;
+      })) : [input.worktreePath];
+      return input.ctx.launcher.launch({
         role: 'resolver',
         stage: 'stage3',
         generation: input.generation,
         prompt: input.prompt,
         cwd: input.worktreePath,
-        writableDirs: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
+        writableDirs: [...writableDirs, ...(input.cacheDir ? [input.cacheDir] : [])],
         readOnlyDirs: [input.ctx.spec.source.path],
         unitId: input.unitId,
         attempt: input.attempt,
         mcpServers: input.ctx.getMcpServers(),
         signal: input.ctx.signal,
         extraEnv: input.env,
-      }),
+      });
+    },
   );
 }
 
@@ -819,6 +835,7 @@ async function runBoundedUnitResolver(input: {
   readonly initialCommandOutput: string;
   readonly initialFindings?: readonly GateFinding[];
   readonly requireDiff?: boolean;
+  readonly allowedPaths?: readonly string[];
 }): Promise<string> {
   const { ctx, unit, label, gatePrefix, worktreePath, env, cacheDir, pureTreeOid, wiredTreeOid } = input;
   const generation = ctx.getGeneration();
@@ -832,7 +849,7 @@ async function runBoundedUnitResolver(input: {
     const prompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
-      taskContext: { targetFiles: [unit.targetPath], extraSections: input.extraSections },
+      taskContext: { targetFiles: input.allowedPaths ?? [unit.targetPath], extraSections: input.extraSections },
       diagnosticPack: {
         attempt: round,
         reason: `${label} for unit "${unit.id}" (round ${round}/${maxRounds}): ${lastError}`,
@@ -878,7 +895,7 @@ async function runBoundedUnitResolver(input: {
     const candidateWiredTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
     const diffs = await ctx.gitRepo.diffTrees(wiredTreeOid, candidateWiredTreeOid);
     const roundDiffs = await ctx.gitRepo.diffTrees(currentWiredTreeOid, candidateWiredTreeOid);
-    const violation = validateUnitScopedDiffs(unit, diffs, [unit.targetPath]);
+    const violation = validateUnitScopedDiffs(unit, diffs, input.allowedPaths ?? [unit.targetPath]);
     if (violation || (input.requireDiff && diffs.length === 0) || (canPreservePartial && roundDiffs.length === 0)) {
       lastError =
         violation
@@ -1305,6 +1322,7 @@ interface RunTaskOnBranchInput {
   readonly workspacePackageNames: readonly string[];
   /** Live getter for Step B prior leaf wiring deltas. */
   readonly getPriorLeafWiringDeltas?: () => readonly DeclarativeWiringDelta[];
+  readonly onBaselineRepair?: (key: string, result: GateResult, paths: readonly string[]) => Promise<string | undefined>;
   /** Optional cooperative drain check for Wide-Unit Step B sibling leaves. */
   readonly shouldStop?: () => boolean;
   /** Optional already-materialized rebased tree for Step B leaf re-adaptation. */
@@ -1324,6 +1342,7 @@ interface RunTaskOnBranchResult {
   readonly dischargedObligationIds: readonly string[];
   readonly wiringDelta?: DeclarativeWiringDelta;
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+  readonly stableShards?: readonly UnitAuditShard[];
   readonly deferredParallelTestRaceNote?: string;
 }
 
@@ -1462,15 +1481,25 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     ? sliceTaskContext(task, ctx.sourceIndex.graph, {
         sourceRoot: ctx.spec.source.path,
         spec: ctx.spec,
+        includeNeighborSignatures: false,
+        assignedInlineBytes: ctx.spec.pipeline.assignedSourceInlineBytes,
+        assignedChunkLines: ctx.spec.pipeline.assignedSourceChunkLines,
       })
     : undefined;
   const sourceFiles = (sliced?.sourceSpans ?? [])
     .filter((sp) => sp.snippet !== undefined)
-    .map((sp) => ({ filePath: sp.filePath, content: sp.snippet! }));
+    .map((sp) => ({ filePath: sp.filePath, startLine: sp.startLine, endLine: sp.endLine, content: sp.snippet! }));
+  const sourceCoverage = sliced?.assignedSourceCoverage.map((s) => ({
+    ...s,
+    chunks: sliced.sourceSpans.find((sp) => sp.filePath === s.filePath && sp.startLine === s.startLine && sp.endLine === s.endLine)?.chunks,
+  })) ?? task.sourceFiles.map((filePath) => {
+    const range = task.sourceRanges?.find((r) => normalizeSourcePath(r.filePath) === normalizeSourcePath(filePath));
+    return { filePath, startLine: range?.startLine ?? 1, endLine: range?.endLine ?? 1, status: 'unavailable' as const };
+  });
   const symbolSignatures = [
     ...(sliced?.sourceSpans.flatMap((sp) => sp.signatures) ?? []),
-    ...(sliced?.oneHopCallees.map((c) => `${c.symbolName}: ${c.signature ?? c.kind}`) ?? []),
-    ...(sliced?.referencedTypes.map((t) => `${t.symbolName}: ${t.signature ?? t.kind}`) ?? []),
+    ...(sliced?.oneHopCallees.filter((c) => c.signature).map((c) => `${c.sourceFile}:${c.line} ${c.symbolName}: ${c.signature}`) ?? []),
+    ...(sliced?.referencedTypes.filter((t) => t.signature).map((t) => `${t.sourceFile}:${t.line} ${t.symbolName}: ${t.signature}`) ?? []),
   ];
 
   const ownsFullUnit = allowedWritePaths.some((p) => normPath(p) === normPath(unit.targetPath));
@@ -1610,6 +1639,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       taskContext: {
         task,
         sourceFiles,
+        ...(sourceCoverage ? { sourceCoverage } : {}),
         symbolSignatures,
         targetFiles: [...allowedWritePaths],
         obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
@@ -1844,10 +1874,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     };
 
     // Tier 0 deterministic gates (including pre-build externalDepsGuardGate!) + Tier 1 unitBuild & unitTest
-    const changedFiles = await readFilesFromWorktree(worktreePath, [
-      ...authoredDelta.added,
-      ...authoredDelta.modified,
-    ]);
+    const changedFiles = await readFilesFromWorktree(worktreePath, [...authoredDelta.added, ...authoredDelta.modified]);
     const candidateEntries = !ownsFullUnit
       ? await ctx.gitRepo.readTreeEntries(candidateTreeOid)
       : undefined;
@@ -1863,7 +1890,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           taskId: task.id,
         });
     let manifests = await readManifestFiles(ctx, worktreePath, candidateTreeOid);
-    const unifiedDiff = buildSyntheticUnifiedDiff(changedFiles);
+    const unifiedDiff = await ctx.gitRepo.diffTreesPatch(checkpointTreeOid, candidateTreeOid, allowedWritePaths, Number.MAX_SAFE_INTEGER);
     const unitPkg = await resolveUnitPackageName(ctx.languagePack, worktreePath, unit);
     const writableRoots = [worktreePath, ...(cacheDir ? [cacheDir] : [])];
     const hasDeferredCycle = Boolean(task.deferredCycleDeps && task.deferredCycleDeps.length > 0);
@@ -2165,7 +2192,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       && remainingFailedResults.length === 1
       && remainingFailedResults[0]!.gateName === `task-lint:${task.id}`
       && !remainingFailedResults[0]!.evidence?.['timedOut'];
-    if (onlyFailedTaskLint) {
+    if (onlyFailedTaskLint && !diagnosticPaths(remainingFailedResults[0]!).some((path) => allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned)))) {
       await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
       await applyTemporaryUnitWiring({
         ctx,
@@ -2175,14 +2202,15 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         wiringDeltas: livePriorLeafWiringDeltas,
         options: wiringOptions,
       });
-      const lintProbe = await createScopedTaskLintGate(`base-lint-probe:${task.id}`, true).run({
-        treeOid: checkpointTreeOid,
-      });
+      const lintKey = `${unit.id}:lint:${checkpointTreeOid}:${JSON.stringify(livePriorLeafWiringDeltas)}:${ctx.cacheKey ?? ''}`;
+      const lintProbe = await probeUnitBaseline(ctx, lintKey, () => createScopedTaskLintGate(`base-lint-probe:${task.id}`, true).run({ treeOid: checkpointTreeOid }));
       await ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath);
       if (tempLeafWiringApplied) {
         await applyCandidateTempWiring();
       }
-      if (!lintProbe.passed && !ctx.signal?.aborted && !lintProbe.evidence?.['timedOut']) {
+      const lintPaths = diagnosticPaths(remainingFailedResults[0]!);
+      const baselineLintPaths = diagnosticPaths(lintProbe);
+      if (!lintProbe.passed && !ctx.signal?.aborted && !lintProbe.evidence?.['timedOut'] && (lintPaths.length === 0 || baselineLintPaths.length === 0 || lintPaths.some((path) => baselineLintPaths.includes(path)))) {
         ctx.logger.info(
           `Step B leaf "${task.id}" deferred task-lint to Unit Gate due to pre-existing sibling/spine lint debt on base tree ${checkpointTreeOid.slice(0, 12)}`,
         );
@@ -2207,12 +2235,17 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       // wiring already fails to compile without this leaf's changes so we fail fast
       // instead of burning retries on an innocent leaf.
       const buildFailed = remainingFailedResults.some((r) => r.gateName === `task-build:${task.id}`);
+      const failedBuild = remainingFailedResults.find((r) => r.gateName === `task-build:${task.id}`);
+      const failurePaths = failedBuild ? diagnosticPaths(failedBuild) : [];
+      const unownedFailure = failurePaths.length > 0 && failurePaths.some((path) => !allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned)));
+      const authoredFailure = failurePaths.some((path) => allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned)));
       if (
         !ownsFullUnit
         && attempt === 1
         && buildFailed
         && buildTpl
-        && livePriorLeafWiringDeltas.length > 0
+        && !authoredFailure
+        && (livePriorLeafWiringDeltas.length > 0 || tempLeafWiringApplied || unownedFailure)
       ) {
         await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath);
         await applyTemporaryUnitWiring({
@@ -2237,8 +2270,19 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           targetLanguage: ctx.spec.target.language,
           customPacks: ctx.spec.languages,
         });
-        const probeResult = await probeGate.run({ treeOid: checkpointTreeOid });
-        if (!probeResult.passed) {
+        const key = `${unit.id}:build:${checkpointTreeOid}:${JSON.stringify(livePriorLeafWiringDeltas)}:${applyOffline(ctx, expandUnitCommand(buildTpl, unitPkg))}:${ctx.cacheKey ?? ''}`;
+        const probeResult = await probeUnitBaseline(ctx, key, () => probeGate.run({ treeOid: checkpointTreeOid }));
+        const probePaths = diagnosticPaths(probeResult);
+        if (!probeResult.passed && !probeResult.evidence?.['timedOut'] && (failurePaths.length === 0 || probePaths.length === 0 || failurePaths.some((path) => probePaths.includes(path)))) {
+          if (input.onBaselineRepair && probePaths.length > 0) {
+            const repaired = await input.onBaselineRepair(key, probeResult, probePaths);
+            if (repaired && repaired !== checkpointTreeOid) {
+              checkpointTreeOid = repaired;
+              await ctx.gitRepo.materializeTreeToDir(repaired, worktreePath);
+              attempt -= 1;
+              continue;
+            }
+          }
           await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
           skipTempWiringRestore = true;
           const probeDiag = buildDiagnosticPack([probeResult]);
@@ -2295,10 +2339,14 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
 
     // Calibrated Pillar 4 task risk evaluation (hard-risk signals only!)
     const testResult = allResults.find((r) => r.evidence?.['gateKind'] === 'test');
-    const independentTestsPassed =
-      typeof testResult?.evidence?.['testsPassed'] === 'number'
-        ? (testResult.evidence['testsPassed'] as number)
-        : 0;
+    let independentTestsPassed = (task.id.startsWith('spine:') || task.id.startsWith('integrate:'))
+      && typeof testResult?.evidence?.['testsPassed'] === 'number' ? testResult.evidence['testsPassed'] as number : 0;
+    if (testResult?.passed && launched.output.testFiles.length > 0) {
+      const names = testResult.evidence?.['testNames'];
+      if (Array.isArray(names) && names.some((name) => typeof name === 'string' && launched.output.testFiles.some((path) => name.includes(basename(path, extname(path)))))) {
+        independentTestsPassed = 1;
+      }
+    }
     const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);
     const risk = evaluateTaskRisk({
       planHash: plan.planHash,
@@ -2343,6 +2391,7 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         taskContext: {
           task,
           ...(sourceFiles.length > 0 ? { sourceFiles } : {}),
+          ...(sourceCoverage ? { sourceCoverage } : {}),
           targetFiles: [...authoredDelta.added, ...authoredDelta.modified],
           extraSections: auditExtraSections,
         },
@@ -2682,6 +2731,7 @@ async function runAndMergeStepBLeaf(input: {
     readonly error?: string;
   }>;
   readonly onPersistLeafMerge: (leafRes: RunTaskOnBranchResult, nextTreeOid: string) => Promise<string>;
+  readonly onPersistBaselineRepair?: (treeOid: string) => Promise<string>;
   readonly shouldStop?: () => boolean;
 }): Promise<void> {
   const {
@@ -2763,6 +2813,41 @@ async function runAndMergeStepBLeaf(input: {
       workspacePackageNames,
       getPriorLeafWiringDeltas,
       shouldStop,
+      onBaselineRepair: async (key, result, paths) => {
+        let repairs = baselineRepairs.get(ctx);
+        if (!repairs) { repairs = new Map(); baselineRepairs.set(ctx, repairs); }
+        const existing = repairs.get(key);
+        if (existing) return existing.then((repaired) => {
+          if (repaired) { leafBaseTreeOid = repaired; leafEpoch = localQueue.getTip().epoch; }
+          return repaired;
+        });
+        const repair = (async () => {
+          const owner = plan.tasks.find((candidate) => candidate.unitId === unit.id && candidate.id !== task.id && candidate.ownedPaths.some((owned) => paths.some((path) => isPathInsidePrefix(path, owned))));
+          const seam = paths.filter((path) => isPathInsidePrefix(path, unit.targetPath) && /(?:^|\/)(?:lib|mod)\.[^/]+$/.test(path));
+          if (!owner && seam.length === 0) return undefined;
+          const ownedPaths = owner?.ownedPaths.filter((owned) => paths.some((path) => isPathInsidePrefix(path, owned))) ?? seam;
+          const base = localQueue.getTip();
+          await ctx.gitRepo.materializeTreeToDir(base.treeOid, leafLease.path);
+          await applyTemporaryUnitWiring({ ctx, worktreePath: leafLease.path, unitTargetPath: unit.targetPath, treeOid: base.treeOid, wiringDeltas: getPriorLeafWiringDeltas(), options: wiringOptions });
+          const wired = await ctx.gitRepo.writeTreeFromDir(leafLease.path, ctx.excludeMatcher);
+          const repaired = await runBoundedUnitResolver({
+            ctx, unit, label: 'Shared baseline repair', gatePrefix: 'baseline-repair', worktreePath: leafLease.path,
+            env: leafLease.env, cacheDir: leafLease.cacheDir, pureTreeOid: base.treeOid, wiredTreeOid: wired,
+            extraSections: { 'Shared Baseline': 'Repair only the attributed owning task or shared seam; do not modify the innocent leaf.' },
+            initialReason: `Shared baseline failure: ${buildDiagnosticPack([result]).summary}`, initialCommandOutput: buildDiagnosticPack([result]).commandOutput ?? '',
+            initialFindings: result.findings, requireDiff: true, allowedPaths: ownedPaths,
+          });
+          const merged = await localQueue.mergeLeafDelta({
+            taskId: owner?.id ?? `spine:${unit.id}`, baseTreeOid: base.treeOid, leafTreeOid: repaired, ownedPaths,
+            ...(input.onPersistBaselineRepair ? { onBeforeAdvance: ({ nextTreeOid }) => input.onPersistBaselineRepair!(nextTreeOid) } : {}),
+          });
+          leafBaseTreeOid = merged.treeOid;
+          leafEpoch = localQueue.getTip().epoch;
+          return merged.treeOid;
+        })();
+        repairs.set(key, repair);
+        return repair;
+      },
     });
 
     for (let epochAttempt = 0; epochAttempt <= maxEpochRetries; epochAttempt++) {
@@ -3296,6 +3381,7 @@ async function runShardedUnitAuditSweep(
   readonly gateResults: readonly GateResult[];
   readonly inUnitBlockingFindings: readonly GateFinding[];
   readonly apiChangeRequests: readonly ApiChangeRequest[];
+  readonly shards: readonly UnitAuditShard[];
 }> {
   return runWithSpan(
     ctx,
@@ -3325,6 +3411,7 @@ async function runShardedUnitAuditSweepImpl(
     readonly resolverChangedFiles?: ReadonlySet<string>;
     readonly resolverDiffInfo?: ChangedDiffInfo;
     readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+    readonly stableShards?: readonly UnitAuditShard[];
     /** Retry individual shards that fail with non-code auditor errors once before finalizing. */
     readonly retryFailedShardsOnce?: boolean;
     readonly workerPool: PriorityWorkerPool;
@@ -3337,6 +3424,7 @@ async function runShardedUnitAuditSweepImpl(
   readonly gateResults: readonly GateResult[];
   readonly inUnitBlockingFindings: readonly GateFinding[];
   readonly apiChangeRequests: readonly ApiChangeRequest[];
+  readonly shards: readonly UnitAuditShard[];
 }> {
   const generation = ctx.getGeneration();
   const auditFiles = await collectUnitAuditFiles(ctx, unit, worktreePath, treeOid);
@@ -3368,7 +3456,17 @@ async function runShardedUnitAuditSweepImpl(
     }
   }
 
-  const baseShards = filesForFullAudit.length > 0 ? buildUnitAuditShards(filesForFullAudit) : [];
+  const baseShards: Array<Omit<UnitAuditShard, 'files'> & { files: string[] }> = options.stableShards ? options.stableShards.map((shard) => ({
+    ...shard, files: [...shard.files.filter((path) => auditFiles.some((file) => file.path === path))],
+  })) : filesForFullAudit.length > 0 ? buildUnitAuditShards(filesForFullAudit).map((shard) => ({ ...shard, files: [...shard.files] })) : [];
+  if (options.stableShards) {
+    const assigned = new Set(baseShards.flatMap((shard) => shard.files));
+    for (const file of auditFiles.filter((f) => !assigned.has(f.path))) {
+      const sameDir = baseShards.find((shard) => shard.files.some((path) => dirname(path) === dirname(file.path)));
+      const shard = sameDir ?? baseShards[0];
+      if (shard) shard.files.push(file.path);
+    }
+  }
   type InternalShard = {
     readonly shardIndex: number;
     readonly totalShards: number;
@@ -3396,6 +3494,7 @@ async function runShardedUnitAuditSweepImpl(
       : buildUnitAuditShards(auditFiles);
   const gateResults: GateResult[] = [];
   const rawInUnitFindings: GateFinding[] = [];
+  const explicitlyClosed = new Set<string>();
   const apiChangeRequests: ApiChangeRequest[] = [];
 
   const activeReauditFindings = options.activeFindings ?? options.frozenQueue ?? [];
@@ -3716,6 +3815,14 @@ async function runShardedUnitAuditSweepImpl(
     }
 
     const rawResult = auditorOutputToGateResult(gateName, 2, treeOid, durationMs, launched.output);
+    if (isReaudit && rawResult.passed && launched.output.coverage.checkedFiles.length > 0) {
+      for (const finding of activeReauditFindings) {
+        if (finding.category === 'audit-error' && finding.id.startsWith(`${gateName}:`)) explicitlyClosed.add(finding.id);
+      }
+    }
+    for (const verdict of launched.output.verdicts ?? []) {
+      if (verdict.status !== 'incomplete' && verdict.evidence.trim() && !launched.output.findings.some((finding) => finding.id === verdict.findingId)) explicitlyClosed.add(verdict.findingId);
+    }
     // Host-enforced finding routing: route ONLY critical/major out-of-unit findings (Issue 7)
     // BEFORE reaching this unit's resolver!
     const routed = routeAuditFindings(rawResult.findings, unit.targetPath, plan.units);
@@ -3736,7 +3843,16 @@ async function runShardedUnitAuditSweepImpl(
       ).retainedFindings;
     }
 
-    const blockingInUnit = effectiveInUnit.filter(
+    const assignedFindings = activeReauditFindings.filter((finding) => {
+      if (explicitlyClosed.has(finding.id) && finding.category === 'audit-error') return false;
+      if (shardsToRun.length === 1) return true;
+      const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
+      return paths.length === 0 || paths.some((path) => shard.files.some((file) => normPath(path) === normPath(file) || isPathInsidePrefix(normPath(path), normPath(file)) || isPathInsidePrefix(normPath(file), normPath(path))));
+    });
+    const effectiveFindings = isReaudit
+      ? reconcileAuditVerdicts(assignedFindings, effectiveInUnit, launched.output.verdicts)
+      : effectiveInUnit;
+    const blockingInUnit = effectiveFindings.filter(
       (f) => f.severity === 'critical' || f.severity === 'major',
     );
     const enforceFullShardCoverage = !isReaudit && !shard.isSeamAudit && shard.files.length > 6;
@@ -3748,8 +3864,8 @@ async function runShardedUnitAuditSweepImpl(
         ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
         run: async () => ({
           ...rawResult,
-          passed: blockingInUnit.length === 0,
-          findings: [...effectiveInUnit],
+          passed: rawResult.passed && blockingInUnit.length === 0,
+          findings: [...effectiveFindings],
         }),
       },
     ]);
@@ -3869,7 +3985,12 @@ async function runShardedUnitAuditSweepImpl(
     }
   }
 
-  return { gateResults, inUnitBlockingFindings: rawInUnitFindings, apiChangeRequests };
+  if (isReaudit) {
+    for (const finding of activeReauditFindings) {
+      if (!explicitlyClosed.has(finding.id) && !rawInUnitFindings.some((f) => f.id === finding.id)) rawInUnitFindings.push(finding);
+    }
+  }
+  return { gateResults, inUnitBlockingFindings: rawInUnitFindings, apiChangeRequests, shards: baseShards };
 }
 
 async function runUnitGateOnBranch(input: {
@@ -3887,11 +4008,14 @@ async function runUnitGateOnBranch(input: {
   readonly apiEvolution: ApiEvolutionCoordinator;
   readonly apiBudget: ApiEvolutionBudget;
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
-  readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string) => Promise<void>;
+  readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string, auditWip?: UnitAuditWip) => Promise<void>;
   readonly workspacePackageNames: readonly string[];
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
   readonly workerPool: PriorityWorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
+  readonly auditWip?: UnitAuditWip;
+  readonly saveAuditWip?: (state: UnitAuditWip) => Promise<void>;
+  readonly withIsolatedLease?: <T>(baseTreeOid: string, fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
 }): Promise<UnitGateOutcome> {
   const {
     ctx,
@@ -4150,7 +4274,9 @@ async function runUnitGateOnBranch(input: {
     releaseLease,
   );
   const sweep1Lease = await ensureLease(activeTreeOid);
-  const sweep1 = await runShardedUnitAuditSweep(ctx, plan, unit, sweep1Lease.path, activeTreeOid, 1, {
+  const sweep1 = input.auditWip ? {
+    gateResults: [], inUnitBlockingFindings: input.auditWip.remainingFindings, apiChangeRequests: [], shards: input.auditWip.shardAssignments ?? [],
+  } : await runShardedUnitAuditSweep(ctx, plan, unit, sweep1Lease.path, activeTreeOid, 1, {
     ...(auditedFileBlobs ? { auditedFileBlobs } : {}),
     retryFailedShardsOnce: true,
     workerPool,
@@ -4160,8 +4286,17 @@ async function runUnitGateOnBranch(input: {
   });
   recordGateResultsToLedger(ctx, generation, 'unit', unit.id, sweep1.gateResults);
   let latestAuditResults = sweep1.gateResults;
-  let remainingFindings = sweep1.inUnitBlockingFindings;
-  const frozenQueue = sweep1.inUnitBlockingFindings;
+  let remainingFindings = input.auditWip?.remainingFindings ?? sweep1.inUnitBlockingFindings;
+  const frozenQueue = input.auditWip?.frozenFindings ?? sweep1.inUnitBlockingFindings;
+  let auditWip = input.auditWip;
+  const shardReceipts = sweep1.gateResults.map((result) => ({
+    id: result.gateName, passed: result.passed,
+    checkedFiles: Array.isArray(result.evidence?.['checkedFiles']) ? (result.evidence!['checkedFiles'] as unknown[]).filter((value): value is string => typeof value === 'string') : [],
+  }));
+  if (!auditWip && frozenQueue.length > 0) {
+    auditWip = { round: 1, frozenFindings: [...frozenQueue], remainingFindings: [...remainingFindings], waveBaseTree: activeTreeOid, groups: [], ...(shardReceipts.length > 0 ? { shardReceipts } : {}), ...(sweep1.shards.length > 0 ? { shardAssignments: sweep1.shards.map((shard) => ({ ...shard, files: [...shard.files] })) } : {}) };
+    await input.saveAuditWip?.(auditWip);
+  }
 
   // Dispatch any auditor-emitted apiChangeRequest from Sweep 1 before handing findings to resolver (Issue 8)
   for (const auditReq of sweep1.apiChangeRequests) {
@@ -4179,6 +4314,9 @@ async function runUnitGateOnBranch(input: {
     round: number,
     chunkLabel: string,
     allowConstraintRetry = true,
+    isolated = false,
+    baseTreeOid = activeTreeOid,
+    isolatedLease?: WorktreeLease,
   ): Promise<
     | {
         readonly status: 'rebased';
@@ -4187,6 +4325,7 @@ async function runUnitGateOnBranch(input: {
         readonly evidenceClass?: EvidenceClass;
       }
     | { readonly status: 'skipped' }
+    | { readonly status: 'api-pending'; readonly request: ApiChangeRequest; readonly candidateTree?: string; readonly paths: readonly string[] }
     | {
         readonly status: 'landed';
         readonly treeOid: string;
@@ -4197,16 +4336,19 @@ async function runUnitGateOnBranch(input: {
         readonly evidenceClass: EvidenceClass;
       }
   > => {
-    await acquireOrYieldSlot(
-      schedulePriorities.getUnitGatePriority(unit.id, `audit-resolver:${round}:${chunkLabel}`),
-      releaseLease,
+    if (!isolated) await acquireOrYieldSlot(
+      schedulePriorities.getUnitGatePriority(unit.id, `audit-resolver:${round}:${chunkLabel}`), releaseLease,
     );
-    const chunkLease = await ensureLease(activeTreeOid);
+    const getLease = (treeOid: string): Promise<WorktreeLease> => isolatedLease ? Promise.resolve(isolatedLease) : ensureLease(treeOid);
+    const chunkLease = await getLease(baseTreeOid);
+    if (isolated) await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
+    const paths = [...new Set(chunkFindings.flatMap((finding) => finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : []))];
+    const allowedPaths = paths.length > 0 && paths.every((path) => isPathInsidePrefix(path, unit.targetPath)) ? paths : [unit.targetPath];
     const resolverPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
       unitId: unit.id,
       taskContext: {
-        targetFiles: [unit.targetPath],
+        targetFiles: allowedPaths,
         ...buildApiEvolutionConstraintSection(apiEvolutionNotes),
       },
       diagnosticPack: {
@@ -4226,6 +4368,7 @@ async function runUnitGateOnBranch(input: {
       attempt: round,
       label: `Unit audit resolver: ${unit.id}${chunkLabel}`,
       meta: { round, phase: 'audit' },
+      ...(isolated ? { writablePaths: allowedPaths.map((path) => join(chunkLease.path, path)) } : {}),
     });
 
     if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
@@ -4241,7 +4384,7 @@ async function runUnitGateOnBranch(input: {
       && resolved.output !== undefined
       && resolved.output.resolvedFindingIds.length > 0;
     if (!resolved.ok && !isPartial && !hasApiChangeRequest) {
-      await ctx.gitRepo.materializeTreeToDir(activeTreeOid, chunkLease.path);
+      await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
       return { status: 'skipped' };
     }
 
@@ -4250,13 +4393,17 @@ async function runUnitGateOnBranch(input: {
       ctx,
       unit,
       worktreePath: chunkLease.path,
-      baseTreeOid: activeTreeOid,
-      allowedPaths: [unit.targetPath],
+      baseTreeOid,
+      allowedPaths,
       wiringDelta: resolverOut.wiringDelta,
       wiringOptions,
     });
 
     if (resolverOut.apiChangeRequest) {
+      if (isolated) {
+        await ctx.gitRepo.materializeTreeToDir(baseTreeOid, chunkLease.path);
+        return { status: 'api-pending', request: resolverOut.apiChangeRequest, paths: allowedPaths, ...(finalized.violation === undefined && finalized.treeOid !== baseTreeOid ? { candidateTree: finalized.treeOid } : {}) };
+      }
       const hasValidScopedEdits =
         finalized.violation === undefined && finalized.treeOid !== activeTreeOid;
       const evo = await dispatchUnitGateApiEvolution(
@@ -4266,7 +4413,7 @@ async function runUnitGateOnBranch(input: {
       );
       if (evo.merged && evo.rebasedTreeOid) {
         if (hasValidScopedEdits) {
-          const postEvoLease = await ensureLease(evo.rebasedTreeOid);
+          const postEvoLease = await getLease(evo.rebasedTreeOid);
           const candidateWithEdits = await overlayScopedDelta(
             ctx.gitRepo,
             activeTreeOid,
@@ -4305,7 +4452,7 @@ async function runUnitGateOnBranch(input: {
       }
 
       if (hasValidScopedEdits) {
-        const postEvoLease = await ensureLease(finalized.treeOid);
+        const postEvoLease = await getLease(finalized.treeOid);
         const recheckDet = await runUnitDeterministicGates(
           ctx,
           unit,
@@ -4336,7 +4483,7 @@ async function runUnitGateOnBranch(input: {
         }
       }
 
-      const resetLease = await ensureLease(activeTreeOid);
+      const resetLease = await getLease(activeTreeOid);
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, resetLease.path);
       if (allowConstraintRetry) {
         ctx.logger.info(
@@ -4370,11 +4517,12 @@ async function runUnitGateOnBranch(input: {
       !recheckDet.passed && repairAttempt <= MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS;
       repairAttempt++
     ) {
-      await acquireOrYieldSlot(
+      if (!isolated) await acquireOrYieldSlot(
         schedulePriorities.getUnitGatePriority(unit.id, `audit-det-repair:${round}:${repairAttempt}`),
         releaseLease,
       );
-      const repairLease = await ensureLease(finalized.treeOid);
+      const repairLease = await getLease(finalized.treeOid);
+      if (isolated) await ctx.gitRepo.materializeTreeToDir(finalized.treeOid, repairLease.path);
       const failPack = buildDiagnosticPack(recheckDet.failedResults);
       ctx.logger.warn(
         `Unit "${unit.id}" audit resolver edit${chunkLabel} failed deterministic recheck (${failPack.summary}); running localized deterministic repair ${repairAttempt}/${MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS} on candidate tree`,
@@ -4422,7 +4570,7 @@ async function runUnitGateOnBranch(input: {
         unit,
         worktreePath: repairLease.path,
         baseTreeOid: activeTreeOid,
-        allowedPaths: [unit.targetPath],
+        allowedPaths,
         wiringDelta: repairOut.wiringDelta,
         wiringOptions,
       });
@@ -4447,7 +4595,7 @@ async function runUnitGateOnBranch(input: {
       ctx.logger.warn(
         `Unit "${unit.id}" rolling back audit resolver chunk${chunkLabel} after deterministic repair failed`,
       );
-      const rollbackLease = await ensureLease(activeTreeOid);
+      const rollbackLease = await getLease(activeTreeOid);
       await ctx.gitRepo.materializeTreeToDir(activeTreeOid, rollbackLease.path);
       return { status: 'skipped' };
     }
@@ -4468,7 +4616,7 @@ async function runUnitGateOnBranch(input: {
   const cumulativeRoundPatches: string[] = [];
   const landedFindingIds = new Set<string>();
 
-  for (let round = 1; round <= maxAuditRounds && remainingFindings.length > 0; round++) {
+  for (let round = auditWip?.round ?? 1; round <= maxAuditRounds && remainingFindings.length > 0; round++) {
     // Non-code auditor errors (e.g., provider refusals or incomplete coverage) cannot be fixed by
     // the code resolver; keep them in `remainingFindings` as fail-closed debt / re-audit targets
     // while sending only actionable code findings to the resolver.
@@ -4480,22 +4628,113 @@ async function runUnitGateOnBranch(input: {
     }
     const pendingFindings = actionableFindings.filter((f) => !landedFindingIds.has(f.id));
     const activeBatch = pendingFindings.length > 0 ? pendingFindings : actionableFindings;
-    const findingChunks = chunkAuditFindings(activeBatch, UNIT_AUDIT_RESOLVER_CHUNK_SIZE);
+    const findingChunks = partitionUnitAuditRepairs(activeBatch, unit.targetPath);
     let triggeredApiEvoRebase = false;
     let landedAnyChunk = cumulativeRoundChangedFiles.size > 0 || landedFindingIds.size > 0;
+    const waveBase = activeTreeOid;
+    const groupId = (group: readonly GateFinding[]): string => group.map((f) => f.id).sort().join('+');
+    const groups = findingChunks.map((group) => ({
+      id: groupId(group), findingIds: group.map((f) => f.id), repairPaths: [...new Set(group.flatMap((f) => f.repairPaths?.length ? f.repairPaths : f.filePath ? [f.filePath] : []))], status: 'pending' as const,
+    }));
+    if (auditWip?.round === round && auditWip.groups.length > 0) {
+      for (const group of auditWip.groups) if (group.status === 'landed') for (const id of group.findingIds) landedFindingIds.add(id);
+      landedAnyChunk = landedAnyChunk || landedFindingIds.size > 0;
+    } else {
+      const priorGroups = auditWip?.groups ?? [];
+      auditWip = { round, frozenFindings: [...frozenQueue], remainingFindings: [...remainingFindings], waveBaseTree: waveBase, groups: groups.map((group) => {
+        const failed = priorGroups.find((prior) => prior.id === group.id && prior.status === 'failed');
+        return failed ? { ...group, ...(failed.candidateTree ? { candidateTree: failed.candidateTree } : {}), ...(failed.failure ? { failure: failed.failure } : {}) } : group;
+      }), ...(auditWip?.shardReceipts ? { shardReceipts: auditWip.shardReceipts } : {}), ...(auditWip?.shardAssignments ? { shardAssignments: auditWip.shardAssignments } : {}) };
+      await input.saveAuditWip?.(auditWip);
+    }
 
     if (findingChunks.length > 1) {
       ctx.logger.info(
-        `Stage 3 unit "${unit.id}" audit round ${round}/${maxAuditRounds}: resolving ${activeBatch.length} finding(s) in ${findingChunks.length} incremental chunk(s) of <= ${UNIT_AUDIT_RESOLVER_CHUNK_SIZE}`,
+        `Stage 3 unit "${unit.id}" audit round ${round}/${maxAuditRounds}: resolving ${activeBatch.length} finding(s) in ${findingChunks.length} repair-footprint group(s)`,
       );
     }
 
-    for (let chunkIdx = 0; chunkIdx < findingChunks.length; chunkIdx++) {
+    const runGroup = async (chunkIdx: number, isolated: boolean, lease?: WorktreeLease, base = waveBase) => {
       const chunkLabel =
         findingChunks.length > 1
           ? ` (round ${round}/${maxAuditRounds}, chunk ${chunkIdx + 1}/${findingChunks.length})`
           : ` (round ${round}/${maxAuditRounds})`;
-      const outcome = await resolveAuditFindingChunk(findingChunks[chunkIdx]!, round, chunkLabel);
+      return resolveAuditFindingChunk(findingChunks[chunkIdx]!, round, chunkLabel, true, isolated, base, lease);
+    };
+    const pendingIndexes = findingChunks.map((_, idx) => idx).filter((idx) =>
+      !auditWip?.groups.some((group) => group.id === groupId(findingChunks[idx]!) && group.status === 'landed'));
+    const unscoped = pendingIndexes.filter((idx) => findingChunks[idx]!.some((f) => !(f.repairPaths?.length ? f.repairPaths : f.filePath ? [f.filePath] : []).length));
+    const scoped = pendingIndexes.filter((idx) => !unscoped.includes(idx));
+    const spare = workerPool.capacityCount - workerPool.activeCount + 1;
+    const conflicts = (left: readonly GateFinding[], right: readonly GateFinding[]): boolean =>
+      left.some((a) => right.some((b) => {
+        const ap = a.repairPaths?.length ? a.repairPaths : a.filePath ? [a.filePath] : [];
+        const bp = b.repairPaths?.length ? b.repairPaths : b.filePath ? [b.filePath] : [];
+        return ap.some((p) => bp.some((q) => normPath(p) === normPath(q) || isPathInsidePrefix(p, q) || isPathInsidePrefix(q, p)));
+      }));
+    const parallel = workerPool.pendingCount === 0 ? Math.min(4, spare, scoped.length) : 1;
+    const results = new Map<number, Awaited<ReturnType<typeof resolveAuditFindingChunk>>>();
+    const baseByIdx = new Map<number, string>();
+    const scheduled = new Set<number>();
+    while (scheduled.size < scoped.length) {
+      const first = scoped.find((idx) => !scheduled.has(idx))!;
+      const batch = [first];
+      const remaining = scoped.filter((idx) => !scheduled.has(idx) && idx !== first);
+      for (const idx of remaining) {
+        if (batch.some((other) => conflicts(findingChunks[other]!, findingChunks[idx]!))) continue;
+        if (batch.length >= Math.max(1, parallel)) break;
+        batch.push(idx);
+      }
+      for (const idx of batch) scheduled.add(idx);
+      for (const idx of scoped.filter((idx) => !scheduled.has(idx) && batch.some((other) => conflicts(findingChunks[other]!, findingChunks[idx]!)))) scheduled.add(idx);
+      await Promise.all(batch.map(async (idx, position) => {
+        baseByIdx.set(idx, waveBase);
+        if (batch.length === 1 || !input.withIsolatedLease) {
+          results.set(idx, await runGroup(idx, false));
+          return;
+        }
+        const run = async () => input.withIsolatedLease!(waveBase, async (lease) => runGroup(idx, true, lease));
+        if (position === 0) results.set(idx, await run());
+        else {
+          const slot = await workerPool.acquire(schedulePriorities.getUnitGatePriority(unit.id, `audit-group:${round}:${idx}`), ctx.signal);
+          try { results.set(idx, await run()); } finally { slot.release(); }
+        }
+      }));
+    }
+    const ordered = [...scoped, ...unscoped].sort((a, b) => Number(results.get(a)?.status === 'api-pending') - Number(results.get(b)?.status === 'api-pending'));
+    for (const idx of ordered) {
+      const chunkLabel = ` (round ${round}/${maxAuditRounds}, chunk ${idx + 1}/${findingChunks.length})`;
+      if (!results.has(idx)) {
+        baseByIdx.set(idx, activeTreeOid);
+        results.set(idx, await runGroup(idx, false, undefined, activeTreeOid));
+      }
+      let outcome = results.get(idx)!;
+      if (outcome.status === 'api-pending') {
+        const evo = await dispatchUnitGateApiEvolution(outcome.request, round, `audit group ${idx + 1}`);
+        if (evo.merged && evo.rebasedTreeOid) {
+          activeTreeOid = evo.rebasedTreeOid;
+          if (outcome.candidateTree) {
+            const candidate = await overlayScopedDelta(ctx.gitRepo, baseByIdx.get(idx) ?? waveBase, outcome.candidateTree, activeTreeOid, outcome.paths);
+            const lease = await ensureLease(candidate);
+            await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
+            const det = await runUnitDeterministicGates(ctx, unit, lease.path, candidate, lease.env, lease.cacheDir, workspacePackageNames);
+            if (det.passed) {
+              activeTreeOid = candidate;
+              detResults = det.results;
+              evidenceClass = det.evidenceClass;
+            } else {
+              if (auditWip) {
+                auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: candidate, failure: buildDiagnosticPack(det.failedResults).summary } : g) };
+                await input.saveAuditWip?.(auditWip);
+              }
+            }
+          }
+          await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-rebase', auditWip);
+          triggeredApiEvoRebase = true;
+          break;
+        }
+        outcome = await runGroup(idx, false, undefined, activeTreeOid);
+      }
       if (outcome.status === 'rebased') {
         activeTreeOid = outcome.treeOid;
         if (outcome.detResults) detResults = outcome.detResults;
@@ -4504,15 +4743,46 @@ async function runUnitGateOnBranch(input: {
         triggeredApiEvoRebase = true;
         break;
       }
+      if (outcome.status === 'skipped' && auditWip) {
+        auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', failure: 'Resolver produced no verified candidate' } : g) };
+        await input.saveAuditWip?.(auditWip);
+      }
       if (outcome.status === 'landed') {
+        const combined = await ctx.gitRepo.mergeTrees(baseByIdx.get(idx) ?? waveBase, activeTreeOid, outcome.treeOid);
+        if (!combined.clean || !combined.treeOid) {
+          ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} conflicts; preserving candidate ${outcome.treeOid}`);
+          if (auditWip) {
+            auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: outcome.treeOid, failure: combined.conflictedPaths.join(', ') } : g) };
+            await input.saveAuditWip?.(auditWip);
+          }
+          continue;
+        }
+        const mergedTree = combined.treeOid;
+        if (mergedTree !== activeTreeOid) {
+          const lease = await ensureLease(mergedTree);
+          await ctx.gitRepo.materializeTreeToDir(mergedTree, lease.path);
+          const mergedDet = await runUnitDeterministicGates(ctx, unit, lease.path, mergedTree, lease.env, lease.cacheDir, workspacePackageNames);
+          if (!mergedDet.passed) {
+            ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} regressed combined verification; preserving candidate ${outcome.treeOid}`);
+            if (auditWip) {
+              auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: outcome.treeOid, failure: buildDiagnosticPack(mergedDet.failedResults).summary } : g) };
+              await input.saveAuditWip?.(auditWip);
+            }
+            await ctx.gitRepo.materializeTreeToDir(activeTreeOid, lease.path);
+            continue;
+          }
+        }
         for (const p of outcome.changedPaths) cumulativeRoundChangedFiles.add(p);
         if (outcome.patch) cumulativeRoundPatches.push(outcome.patch);
         for (const id of outcome.resolvedIds) landedFindingIds.add(id);
-        activeTreeOid = outcome.treeOid;
+        activeTreeOid = mergedTree;
         detResults = outcome.detResults;
         evidenceClass = outcome.evidenceClass;
         landedAnyChunk = true;
-        await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-resolver');
+        if (auditWip) {
+          auditWip = { ...auditWip, groups: auditWip.groups.map((g) => g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'landed', candidateTree: outcome.treeOid } : g) };
+        }
+        await input.onUnitTreeUpdated?.(activeTreeOid, 'unit-gate-audit-resolver', auditWip);
         ctx.logger.info(
           `Stage 3 unit "${unit.id}" landed audit resolver chunk${chunkLabel}: resolved ${outcome.resolvedIds.length} finding(s), ${outcome.changedPaths.length} file(s) changed`,
         );
@@ -4545,6 +4815,7 @@ async function runUnitGateOnBranch(input: {
       round + 1,
       {
         frozenQueue,
+        ...(sweep1.shards.length > 0 ? { stableShards: sweep1.shards } : {}),
         activeFindings: remainingFindings,
         resolverChangedFiles: new Set(cumulativeRoundChangedFiles),
         resolverDiffInfo,
@@ -4560,6 +4831,15 @@ async function runUnitGateOnBranch(input: {
     recordGateResultsToLedger(ctx, generation, 'unit', unit.id, reaudit.gateResults);
     latestAuditResults = reaudit.gateResults;
     remainingFindings = reaudit.inUnitBlockingFindings;
+    if (auditWip) {
+      const receipts = new Map((auditWip.shardReceipts ?? []).map((receipt) => [receipt.id, receipt]));
+      for (const result of reaudit.gateResults) receipts.set(result.gateName, {
+        id: result.gateName, passed: result.passed,
+        checkedFiles: Array.isArray(result.evidence?.['checkedFiles']) ? (result.evidence!['checkedFiles'] as unknown[]).filter((value): value is string => typeof value === 'string') : [],
+      });
+      auditWip = { ...auditWip, round: round + 1, remainingFindings: [...remainingFindings], waveBaseTree: activeTreeOid, groups: [], shardReceipts: [...receipts.values()] };
+      await input.saveAuditWip?.(auditWip);
+    }
 
     for (const auditReq of reaudit.apiChangeRequests) {
       const evo = await dispatchUnitGateApiEvolution(auditReq, round + 1, `re-audit round ${round} auditor`);
@@ -4711,6 +4991,7 @@ async function executeUnitBranchImpl(
   const dischargedObligationSet = new Set<string>(loadedWip?.state.dischargedObligationIds ?? []);
   const auditedFileBlobsMap: Record<string, string> = { ...(loadedWip?.state.auditedFileBlobs ?? {}) };
   const collectedParallelTestRaceNotes: string[] = [...(loadedWip?.state.parallelTestRaceNotes ?? [])];
+  let auditWip = loadedWip?.state.auditWip;
 
   const persistWipCheckpoint = async (
     treeOid: string,
@@ -4725,6 +5006,7 @@ async function executeUnitBranchImpl(
       readonly dischargedObligationIds?: readonly string[];
       readonly auditedFileBlobs?: Readonly<Record<string, string>>;
       readonly parallelTestRaceNotes?: readonly string[];
+      readonly auditWip?: UnitAuditWip;
     },
   ): Promise<string> => {
     const mergedAuditedBlobs = overrides?.auditedFileBlobs
@@ -4757,6 +5039,7 @@ async function executeUnitBranchImpl(
       ...(mergedParallelTestRaceNotes.length > 0
         ? { parallelTestRaceNotes: mergedParallelTestRaceNotes }
         : {}),
+      ...(overrides?.auditWip ?? auditWip ? { auditWip: overrides?.auditWip ?? auditWip } : {}),
       updatedAt: new Date().toISOString(),
     };
     const saved = await ctx.gitRepo.saveUnitWip({
@@ -5360,6 +5643,7 @@ async function executeUnitBranchImpl(
                     rebaseUnitStepB,
                     evolveLocalSpine,
                     shouldStop: shouldStopStepB,
+                    onPersistBaselineRepair: (treeOid) => persistWipCheckpoint(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
                     onPersistLeafMerge: async (leafRes, nextTreeOid) => {
                       const candidateCompleted = completedTaskSet.has(task.id)
                         ? [...completedTaskSet]
@@ -5620,13 +5904,24 @@ async function executeUnitBranchImpl(
       apiEvolution,
       apiBudget: unitApiBudget,
       onUnitRebased,
-      onUnitTreeUpdated: async (updatedTreeOid, reason) => {
+      onUnitTreeUpdated: async (updatedTreeOid, reason, state) => {
         currentUnitTreeOid = updatedTreeOid;
+        if (state) auditWip = state;
         currentUnitCommit = await persistWipCheckpoint(
           updatedTreeOid,
           `aamf: unit-wip ${unit.id} ${reason}`,
+          state ? { auditWip: state } : undefined,
         );
       },
+      ...(auditWip ? { auditWip } : {}),
+      saveAuditWip: async (state) => {
+        auditWip = state;
+        currentUnitCommit = await persistWipCheckpoint(currentUnitTreeOid, `aamf: unit-wip ${unit.id} audit-${state.round}`, { auditWip: state });
+      },
+      withIsolatedLease: (baseTreeOid, fn) => withTempUnitLease(forkCommit, 'audit-repair', async (lease) => {
+        await ctx.gitRepo.materializeTreeToDir(baseTreeOid, lease.path);
+        return fn(lease);
+      }),
       workspacePackageNames,
       ...(Object.keys(auditedFileBlobsMap).length > 0 ? { auditedFileBlobs: auditedFileBlobsMap } : {}),
       workerPool,

@@ -99,6 +99,8 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       stateDir: resolve(workDir, '.aamf'),
       maxLinesPerTask: 1500,
       coalesceSmallTasks: true,
+      assignedSourceInlineBytes: 12_288,
+      assignedSourceChunkLines: 300,
       wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
       polish: { enabled: false },
       confinement: { enabled: true },

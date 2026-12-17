@@ -297,6 +297,17 @@ export interface CommandGateConfig {
   readonly testRunner?: TestRunnerKind;
 }
 
+export function extractDiagnosticPaths(stdout: string, stderr: string): string[] {
+  const paths = new Set<string>();
+  for (const text of [stderr, stdout]) {
+    for (const line of text.split(/\r?\n/)) {
+      const match = /(?:-->\s*|(?:^|\s)(?:at\s+)?)([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|go|py|cs|java|c|h|cpp|hpp)):(\d+)(?::\d+)?/.exec(line);
+      if (match?.[1]) paths.add(match[1]!.replaceAll('\\', '/').replace(/^\.\//, ''));
+    }
+  }
+  return [...paths].sort();
+}
+
 export interface CommandGateInput {
   readonly treeOid: string;
 }
@@ -348,9 +359,16 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
       }];
 
       const evidence: Record<string, unknown> = { gateKind: config.kind, effectiveCommand, exitCode: res.exitCode, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr };
+      const diagnosticPaths = extractDiagnosticPaths(res.stdout, res.stderr);
+      if (diagnosticPaths.length > 0) evidence['diagnosticPaths'] = diagnosticPaths;
+      if (diagnosticPaths.length > 0 && findings[0]) {
+        findings[0] = { ...findings[0], filePath: diagnosticPaths[0], repairPaths: diagnosticPaths };
+      }
       if (config.kind === 'test') {
         const counts = parseTestCounts(res.stdout, res.stderr, config.testRunner ?? 'auto');
         Object.assign(evidence, { testRunner: counts.runner, testsDiscovered: counts.testsDiscovered, testsPassed: counts.testsPassed, testsFailed: counts.testsFailed, testsSkipped: counts.testsSkipped });
+        const testNames = [...new Set([res.stdout, res.stderr].flatMap((text) => [...text.matchAll(/^\s*test\s+([^\s]+)\s+\.\.\.\s+(?:ok|FAILED)/gm)].map((m) => m[1]!)))];
+        if (testNames.length > 0) evidence['testNames'] = testNames;
       }
       return { gateName: config.name, tier: config.tier, passed: ok, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence };
     },

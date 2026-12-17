@@ -291,26 +291,23 @@ describe('analysis/task-decomposer', () => {
           { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core_a.c', 'src/core_b.c'], dependsOn: ['types'] },
           { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/big_engine.c', 'src/cli.c'], dependsOn: ['core'] },
         ],
-        // Force two independent tasks in different units or same unit to target the same Rust file
+        // Two independent units cannot own the same target.
         fileMappings: {
           'src/types.h': 'crates/shared/src/lib.rs',
           'src/cli.c': 'crates/shared/src/lib.rs',
         },
       };
 
-      const res = freezeExecutablePlan(proposal, graph, createSpec(), {
-        maxLinesPerTask: 250,
-      });
+      expect(() => freezeExecutablePlan(proposal, graph, createSpec(), { maxLinesPerTask: 250 })).toThrow(/Invalid target ownership/);
+      expect(validateArchitectureProposal(proposal, graph, createSpec()).violations.map((v) => v.code)).toContain('target-path-collision');
+      const valid = { ...proposal, fileMappings: { 'src/types.h': 'crates/types/src/lib.rs', 'src/cli.c': 'crates/engine/src/lib.rs' } };
+      const res = freezeExecutablePlan(valid, graph, createSpec(), { maxLinesPerTask: 250 });
 
-      const sharingTasks = res.plan.tasks.filter((t) => t.ownedPaths.includes('crates/shared/src/lib.rs'));
-      expect(sharingTasks).toHaveLength(2);
+      const sharingTasks = res.plan.tasks.filter((t) => t.ownedPaths.includes('crates/types/src/lib.rs'));
+      expect(sharingTasks.length).toBeGreaterThan(0);
 
-      const second = sharingTasks.find((t) => t.dependsOn.length > 0);
-      const first = sharingTasks.find((t) => t.id !== second?.id);
-      expect(second).toBeDefined();
-      expect(first).toBeDefined();
-      expect(second!.dependsOn).toContain(first!.id);
-      expect(second!.isFacadeOrShared).toBe(true);
+      expect(sharingTasks[0]!.ownedPaths).toContain('crates/types/src/lib.rs');
+      expect(validateArchitectureProposal(valid, graph, createSpec()).violations.filter((v) => v.code === 'invalid-target-ownership')).toEqual([]);
 
       // Automatic splitting of big_engine.c (600 lines > 250 maxLinesPerTask) produced disjoint submodules
       const bigTasks = res.plan.tasks.filter((t) => t.sourceFiles.includes('src/big_engine.c'));

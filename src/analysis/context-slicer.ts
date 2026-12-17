@@ -15,7 +15,8 @@ import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec }
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
 
 export const DEFAULT_CONTEXT_MAX_BYTES = 64 * 1024;
-const DEFAULT_MAX_SNIPPET_LINES = 300;
+export const DEFAULT_ASSIGNED_SOURCE_INLINE_BYTES = 12 * 1024;
+export const DEFAULT_ASSIGNED_SOURCE_CHUNK_LINES = 300;
 export const DEFAULT_TARGET_API_SIGNATURES_MAX_BYTES = 16 * 1024;
 
 export interface ContextSourceSpan {
@@ -23,9 +24,13 @@ export interface ContextSourceSpan {
   readonly startLine: number;
   readonly endLine: number;
   readonly symbolNames: readonly string[];
+  readonly symbolIds?: readonly number[];
   readonly signatures: readonly string[];
   readonly snippet?: string;
   readonly truncated?: boolean;
+  readonly chunks?: readonly { readonly filePath: string; readonly startLine: number; readonly endLine: number; readonly id: string }[];
+  readonly unavailable?: boolean;
+  readonly indexUnavailable?: boolean;
 }
 
 export interface ContextNeighborRef {
@@ -37,6 +42,7 @@ export interface ContextNeighborRef {
   readonly line: number;
   readonly signature?: string;
   readonly refKind?: string;
+  readonly symbolId?: number;
 }
 
 export interface PreprocessorProfileHint {
@@ -52,7 +58,9 @@ export interface ContextSlicerOptions {
   readonly spec?: Pick<MigrationSpec, 'source'>;
   readonly buildProfiles?: readonly SourceBuildProfile[];
   readonly maxBytes?: number;
-  readonly maxSnippetLinesPerSpan?: number;
+  readonly assignedInlineBytes?: number;
+  readonly assignedChunkLines?: number;
+  readonly includeNeighborSignatures?: boolean;
   readonly fileMappings?: Readonly<Record<string, string>>;
   readonly readFileText?: (relativePath: string) => string | undefined;
 }
@@ -69,6 +77,7 @@ export interface TaskContextPacket {
   readonly oneHopCallees: readonly ContextNeighborRef[];
   readonly referencedTypes: readonly ContextNeighborRef[];
   readonly buildProfileHints: readonly PreprocessorProfileHint[];
+  readonly assignedSourceCoverage: readonly { readonly filePath: string; readonly startLine: number; readonly endLine: number; readonly status: 'inline' | 'retrieval-required' | 'unavailable'; readonly indexUnavailable?: boolean }[];
   readonly outOfLineDeclarations?: readonly {
     readonly symbolName: string;
     readonly declarationFile: string;
@@ -156,23 +165,37 @@ function extractPreprocessorHints(
   return hints;
 }
 
-function sliceLines(content: string | undefined, startLine: number, endLine: number, maxLines: number) {
+function sliceLines(content: string | undefined, startLine: number, endLine: number) {
   if (content === undefined) return { truncated: false };
   const all = content.split(/\r?\n/);
   const slice = all.slice(Math.max(0, startLine - 1), Math.min(all.length, Math.max(startLine, endLine)));
-  if (slice.length > maxLines) {
-    return { snippet: `${slice.slice(0, maxLines).join('\n')}\n/* ... truncated (${slice.length - maxLines} more lines) ... */`, truncated: true };
-  }
   return { snippet: slice.join('\n'), truncated: false };
 }
 
+function mergeAssignedRanges(ranges: readonly { readonly startLine: number; readonly endLine: number }[]): Array<{ startLine: number; endLine: number }> {
+  const merged: Array<{ startLine: number; endLine: number }> = [];
+  for (const range of [...ranges].sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine)) {
+    const prev = merged[merged.length - 1];
+    if (prev && range.startLine <= prev.endLine + 1) prev.endLine = Math.max(prev.endLine, range.endLine);
+    else merged.push({ startLine: range.startLine, endLine: range.endLine });
+  }
+  return merged;
+}
+
+function declarationSignature(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  const text = value.trim();
+  if (!text || text.includes('\n') || /no documentation available|^placeholder(?:s)?$|^\s*(?:\/\/|\/\*|\*)/i.test(text)) return undefined;
+  return text.length <= 240 ? text : undefined;
+}
+
 function buildSpans(
-  filePath: string, symbols: readonly SymbolRow[], content: string | undefined, maxSnippetLines: number,
+  filePath: string, symbols: readonly SymbolRow[], content: string | undefined,
   ranges?: TaskSpec['sourceRanges'],
 ): ContextSourceSpan[] {
   if (symbols.length === 0 && !ranges?.length) {
     const total = content ? content.split(/\r?\n/).length : 1;
-    const sliced = sliceLines(content, 1, total, maxSnippetLines);
+    const sliced = sliceLines(content, 1, total);
     return [{
       filePath, startLine: 1, endLine: Math.max(1, total), symbolNames: [], signatures: [],
       ...(sliced.snippet !== undefined ? { snippet: sliced.snippet } : {}),
@@ -181,25 +204,26 @@ function buildSpans(
   }
   const sorted = [...symbols].sort((a, b) => (a.start_line - b.start_line) || (a.end_line - b.end_line) || cmp(a.name, b.name));
   const merged: Array<{ startLine: number; endLine: number; symbols: SymbolRow[] }> =
-    (ranges ?? []).map((range) => ({
-      startLine: range.startLine,
-      endLine: range.endLine,
+    mergeAssignedRanges(ranges ?? []).map((range) => ({
+      ...range,
       symbols: sorted.filter((s) => s.start_line <= range.endLine && s.end_line >= range.startLine),
     }));
   for (const s of ranges?.length ? [] : sorted) {
-    const endLine = Math.max(s.start_line, s.end_line);
+    const startLine = Math.max(1, s.start_line);
+    const endLine = Math.max(startLine, s.end_line);
     const prev = merged[merged.length - 1];
-    if (prev && s.start_line <= prev.endLine + 1) { prev.endLine = Math.max(prev.endLine, endLine); prev.symbols.push(s); }
-    else merged.push({ startLine: s.start_line, endLine, symbols: [s] });
+    if (prev && startLine <= prev.endLine + 1) { prev.endLine = Math.max(prev.endLine, endLine); prev.symbols.push(s); }
+    else merged.push({ startLine, endLine, symbols: [s] });
   }
   return merged.map((g) => {
-    const sliced = sliceLines(content, g.startLine, g.endLine, maxSnippetLines);
+    const sliced = sliceLines(content, g.startLine, g.endLine);
     return {
       filePath,
       startLine: g.startLine,
       endLine: g.endLine,
       symbolNames: [...new Set(g.symbols.map((s) => s.name))].sort(cmp),
-      signatures: [...new Set(g.symbols.map((s) => s.signature ?? s.resolved_type_signature).filter((v): v is string => !!v?.trim()))].sort(cmp),
+      ...(g.symbols.length > 0 ? { symbolIds: [...new Set(g.symbols.map((s) => s.id))].sort((a, b) => a - b) } : {}),
+      signatures: [...new Set(g.symbols.map((s) => declarationSignature(s.signature) ?? declarationSignature(s.resolved_type_signature)).filter((v): v is string => v !== undefined))].sort(cmp),
       ...(sliced.snippet !== undefined ? { snippet: sliced.snippet } : {}),
       ...(sliced.truncated ? { truncated: true } : {}),
     };
@@ -216,7 +240,9 @@ export function sliceTaskContext(
   options: ContextSlicerOptions = {},
 ): TaskContextPacket {
   const maxBytes = Math.max(512, options.maxBytes ?? DEFAULT_CONTEXT_MAX_BYTES);
-  const maxSnippetLines = options.maxSnippetLinesPerSpan ?? DEFAULT_MAX_SNIPPET_LINES;
+  const includeNeighbors = options.includeNeighborSignatures ?? true;
+  const inlineBytes = Math.max(1, options.assignedInlineBytes ?? DEFAULT_ASSIGNED_SOURCE_INLINE_BYTES);
+  const chunkLines = Math.max(1, options.assignedChunkLines ?? DEFAULT_ASSIGNED_SOURCE_CHUNK_LINES);
   const readText = (relPath: string): string | undefined => {
     if (options.readFileText) return options.readFileText(relPath);
     if (!options.sourceRoot) return undefined;
@@ -247,9 +273,10 @@ export function sliceTaskContext(
 
   for (const fp of pinnedSourcePaths) {
     const fileSyms = graph.symbolsByFile.get(fp) ?? [];
-    const matched = taskSymNames.size > 0 ? fileSyms.filter((s) => taskSymNames.has(s.name)) : fileSyms;
+    const matched = task.symbolIds?.length ? fileSyms.filter((s) => task.symbolIds!.includes(s.id)) : taskSymNames.size > 0 ? fileSyms.filter((s) => taskSymNames.has(s.name)) : fileSyms;
     const ranges = rangesByFile.get(fp);
-    const assigned = (matched.length > 0 ? matched : fileSyms).filter((s) =>
+    const indexUnavailable = Boolean(task.symbolIds?.length || taskSymNames.size > 0) && matched.length === 0;
+    const assigned = (matched.length > 0 || task.symbolIds?.length ? matched : indexUnavailable ? [] : fileSyms).filter((s) =>
       !ranges || ranges.some((range) => s.start_line <= range.endLine && s.end_line >= range.startLine),
     );
     for (const s of assigned) taskSymIds.add(s.id);
@@ -263,7 +290,8 @@ export function sliceTaskContext(
     }
 
     const content = readText(fp);
-    sourceSpans.push(...buildSpans(fp, assigned, content, maxSnippetLines, ranges));
+    const spans = buildSpans(fp, assigned, content, ranges);
+    sourceSpans.push(...spans.map((span) => indexUnavailable ? { ...span, indexUnavailable: true } : span));
     if (content !== undefined && declaredProfiles.length > 0) {
       buildProfileHints.push(...extractPreprocessorHints(fp, content, declaredProfiles));
     }
@@ -273,6 +301,27 @@ export function sliceTaskContext(
     cmp(a.filePath, b.filePath) || (a.startLine - b.startLine) || (a.endLine - b.endLine)
     || cmp(a.symbolNames[0] ?? '', b.symbolNames[0] ?? ''),
   );
+  const sourceCoverage: Array<{ readonly filePath: string; readonly startLine: number; readonly endLine: number; readonly status: 'inline' | 'retrieval-required' | 'unavailable'; readonly indexUnavailable?: boolean }> = [];
+  const assignedBytes = sourceSpans.reduce((total, span) => total + Buffer.byteLength(span.snippet ?? '', 'utf-8'), 0);
+  const inline = assignedBytes <= inlineBytes && assignedBytes <= maxBytes;
+  for (let i = 0; i < sourceSpans.length; i++) {
+    const span = sourceSpans[i]!;
+    const chunks = [];
+    if (span.endLine - span.startLine + 1 > chunkLines) {
+      for (let start = span.startLine; start <= span.endLine; start += chunkLines) {
+        const end = Math.min(span.endLine, start + chunkLines - 1);
+        chunks.push({ filePath: span.filePath, startLine: start, endLine: end, id: `${span.filePath}:${start}-${end}` });
+      }
+    }
+    const status = span.snippet === undefined ? 'unavailable' : inline ? 'inline' : 'retrieval-required';
+    sourceCoverage.push({ filePath: span.filePath, startLine: span.startLine, endLine: span.endLine, status, ...(span.indexUnavailable ? { indexUnavailable: true } : {}) });
+    sourceSpans[i] = {
+      ...span,
+      ...(inline ? {} : { snippet: undefined }),
+      ...(status !== 'inline' && chunks.length > 0 ? { chunks } : {}),
+      ...(status === 'unavailable' ? { unavailable: true } : {}),
+    };
+  }
 
   const callersMap = new Map<string, ContextNeighborRef>();
   const calleesMap = new Map<string, ContextNeighborRef>();
@@ -283,11 +332,12 @@ export function sliceTaskContext(
     symbolName: string, kind: string, sourceFile: string, line: number,
     sym: SymbolRow | undefined, refKind?: string,
   ) => {
-    const key = `${sourceFile}:${line}:${symbolName}`;
+    const key = sym ? String(sym.id) : `${sourceFile}:${line}:${symbolName}`;
     if (map.has(key)) return;
-    const signature = sym?.signature ?? sym?.resolved_type_signature ?? undefined;
+    const signature = includeNeighbors ? declarationSignature(sym?.signature) ?? declarationSignature(sym?.resolved_type_signature) : undefined;
     map.set(key, {
       direction, symbolName, kind, sourceFile, line,
+      ...(sym ? { symbolId: sym.id } : {}),
       ...(sourceFile && fileMappings[sourceFile] ? { targetFile: fileMappings[sourceFile] } : {}),
       ...(signature ? { signature } : {}),
       ...(refKind ? { refKind } : {}),
@@ -298,10 +348,10 @@ export function sliceTaskContext(
     if (e.callee_id === null) continue;
     const callerIn = taskSymIds.has(e.caller_id) && includesLine(e.caller_file_path, e.call_line);
     const calleeIn = taskSymIds.has(e.callee_id);
-    if (calleeIn && !callerIn) {
+    if (calleeIn && !callerIn && includeNeighbors) {
       const sym = graph.symbolById.get(e.caller_id);
       addNeighbor(callersMap, 'caller', e.caller_name, e.caller_kind, e.caller_file_path, sym?.start_line ?? e.call_line, sym, e.call_kind);
-    } else if (callerIn && !calleeIn) {
+    } else if (callerIn && !calleeIn && includeNeighbors) {
       const sym = graph.symbolById.get(e.callee_id);
       addNeighbor(calleesMap, 'callee', e.callee_name, e.callee_kind ?? sym?.kind ?? 'function', e.callee_file_path ?? '', sym?.start_line ?? e.call_line, sym, e.call_kind);
     }
@@ -309,7 +359,7 @@ export function sliceTaskContext(
 
   const pinnedSourceSet = new Set(pinnedSourcePaths);
   for (const r of graph.typeRefs) {
-    if (r.type_id === null || taskSymIds.has(r.type_id)) continue;
+    if (!includeNeighbors || r.type_id === null || taskSymIds.has(r.type_id)) continue;
     const fromTask = (r.symbol_id !== null && taskSymIds.has(r.symbol_id))
       || (r.symbol_id === null && r.symbol_file_path !== null && pinnedSourceSet.has(r.symbol_file_path));
     if (!fromTask || !includesLine(r.symbol_file_path ?? '', r.ref_line)) continue;
@@ -317,7 +367,7 @@ export function sliceTaskContext(
     addNeighbor(typesMap, 'type', r.type_name, r.type_kind ?? sym?.kind ?? 'type', r.type_file_path ?? sym?.file_path ?? '', sym?.start_line ?? r.ref_line, sym, r.ref_kind);
   }
   for (const r of graph.relationships) {
-    if (r.source_symbol_id === null || r.target_symbol_id === null) continue;
+    if (!includeNeighbors || r.source_symbol_id === null || r.target_symbol_id === null) continue;
     if (!taskSymIds.has(r.source_symbol_id) || taskSymIds.has(r.target_symbol_id)) continue;
     if (r.line !== null && !includesLine(graph.symbolById.get(r.source_symbol_id)?.file_path ?? '', r.line)) continue;
     const sym = graph.symbolById.get(r.target_symbol_id);
@@ -339,6 +389,7 @@ export function sliceTaskContext(
     truncated,
     pinnedSourcePaths,
     sourceSpans: mutableSpans,
+    assignedSourceCoverage: sourceCoverage,
     oneHopCallers: mutableCallers,
     oneHopCallees: mutableCallees,
     referencedTypes: mutableTypes,
@@ -346,28 +397,25 @@ export function sliceTaskContext(
     ...(declarations.length > 0 ? { outOfLineDeclarations: declarations } : {}),
   });
 
-  // Step 1: Progressively truncate or drop source snippets while keeping line ranges and signatures.
-  if (byteSize(makePacket(maxBytes)) > maxBytes) {
-    truncated = true;
-    for (let i = mutableSpans.length - 1; i >= 0 && byteSize(makePacket(maxBytes)) > maxBytes; i--) {
-      const span = mutableSpans[i]!;
-      if (span.snippet === undefined) continue;
-      const excess = byteSize(makePacket(maxBytes)) - maxBytes;
-      const keep = Math.max(0, span.snippet.length - excess - 64);
-      if (keep >= 80) {
-        mutableSpans[i] = { ...span, snippet: `${span.snippet.slice(0, keep)}\n/* ... truncated to fit ${maxBytes}B budget ... */`, truncated: true };
-      } else {
-        const { snippet: _removed, ...rest } = span;
-        mutableSpans[i] = { ...rest, truncated: true };
-      }
-    }
-  }
-
-  // Step 2: Drop trailing non-pinned items if still over budget.
-  for (const queue of [mutableCallers, mutableCallees, mutableTypes, mutableHints, mutableSpans, declarations] as unknown[][]) {
+  // Optional context never evicts assignment ranges or their chunk manifest.
+  for (const queue of [mutableCallers, mutableCallees, mutableTypes, mutableHints, declarations] as unknown[][]) {
     while (queue.length > 0 && byteSize(makePacket(maxBytes)) > maxBytes) {
       truncated = true;
       queue.pop();
+    }
+  }
+  if (byteSize(makePacket(maxBytes)) > maxBytes) {
+    for (const span of mutableSpans) {
+      if (span.signatures.length > 0) mutableSpans[mutableSpans.indexOf(span)] = { ...span, signatures: [] };
+    }
+  }
+  if (byteSize(makePacket(maxBytes)) > maxBytes) {
+    for (let i = 0; i < mutableSpans.length; i++) {
+      const span = mutableSpans[i]!;
+      if (span.snippet === undefined) continue;
+      mutableSpans[i] = { ...span, snippet: undefined };
+      sourceCoverage[i] = { ...sourceCoverage[i]!, status: 'retrieval-required' };
+      truncated = true;
     }
   }
 

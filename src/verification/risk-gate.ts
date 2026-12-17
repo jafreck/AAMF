@@ -71,6 +71,7 @@ export interface RiskDecision {
 }
 
 const CFG_TEST_LINE_RE = /^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
+const INLINE_TEST_RE = /(?:^|\s|[{};])#\[\s*(?:test|tokio::test|async_std::test)(?:\s*\([^)]*\))?\s*\]|\b(?:fn|function)\s+test_[A-Za-z0-9_]+\s*\(|(?:it|test|describe)\s*\(/;
 const HARD_WIRE_OR_ABI_FORMAT_RE =
   /#\[repr\s*\([^)]*\b(?:C|packed|align)\b|\bpub\s+extern\b|#\[(?:no_mangle|export_name)\b|#\w*export\b|__declspec\s*\(\s*dllexport|@Export\b|\bproto[23]\b|\bwire_format\b|\bwireType\b|\b(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|checksum|crc\d*|page_?hdr|wal_?frame)\b/i;
 const PRIMITIVE_OR_TRANSPARENT_REPR_RE =
@@ -246,6 +247,9 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const testFilePaths = new Set(
     diffClass.files.filter((f) => f.isTestFile).map((f) => normalizePath(f.path)),
   );
+  const hasInlineTests = input.unifiedDiff.split(/\r?\n/).some((line) =>
+    line.startsWith('+') && !line.startsWith('+++') && INLINE_TEST_RE.test(line.slice(1)),
+  );
   const diffHardRisk = detectProductionDiffHardRisk(
     input.unifiedDiff,
     input.languagePack,
@@ -291,7 +295,7 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
     reasons.push('operator-waiver-used');
     riskScore += 20;
   }
-  if (diffClass.hasProductionChanges && !diffClass.hasTestChanges && (input.independentTestsPassed ?? 0) <= 0) {
+  if (diffClass.hasProductionChanges && !diffClass.hasTestChanges && !hasInlineTests && (input.independentTestsPassed ?? 0) <= 0) {
     hasHardTrigger = true;
     reasons.push('missing-independent-test-evidence');
     riskScore += 25;

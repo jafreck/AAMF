@@ -91,6 +91,7 @@ export const TaskSpecSchema = z.object({
     message: 'Source range endLine must be at least startLine',
   })).optional(),
   symbolNames: z.array(z.string().min(1)),
+  symbolIds: z.array(z.number().int().positive()).optional(),
   ownedPaths: z.array(z.string().min(1)),
   dependsOn: z.array(z.string().min(1)),
   difficulty: TaskDifficultySchema,
@@ -544,6 +545,34 @@ export const UnitWipWiringEntrySchema = z.object({
 
 export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
 
+export const UnitAuditWipSchema = z.object({
+  round: z.number().int().nonnegative(),
+  frozenFindings: z.array(GateFindingSchema),
+  remainingFindings: z.array(GateFindingSchema),
+  waveBaseTree: z.string().min(1),
+  shardReceipts: z.array(z.object({
+    id: z.string().min(1),
+    passed: z.boolean(),
+    checkedFiles: z.array(z.string().min(1)),
+  }).strict()).optional(),
+  shardAssignments: z.array(z.object({
+    shardIndex: z.number().int().nonnegative(),
+    totalShards: z.number().int().positive(),
+    label: z.string(),
+    files: z.array(z.string()),
+    estimatedLines: z.number().nonnegative(),
+  }).strict()).optional(),
+  groups: z.array(z.object({
+    id: z.string().min(1),
+    findingIds: z.array(z.string().min(1)),
+    repairPaths: z.array(z.string().min(1)),
+    status: z.enum(['pending', 'landed', 'failed']),
+    candidateTree: z.string().min(1).optional(),
+    failure: z.string().optional(),
+  }).strict()),
+}).strict();
+export type UnitAuditWip = z.infer<typeof UnitAuditWipSchema>;
+
 export const UnitWipStateSchema = z.object({
   version: z.literal(1),
   runId: z.string().min(1),
@@ -562,6 +591,7 @@ export const UnitWipStateSchema = z.object({
   auditedFileBlobs: z.record(z.string().min(1), z.string().min(1)).optional(),
   /** Cross-module parallel test-race notes deferred from Wide-Unit Step B leaves to Step C. */
   parallelTestRaceNotes: z.array(z.string().min(1)).optional(),
+  auditWip: UnitAuditWipSchema.optional(),
   updatedAt: z.string().min(1),
 }).strict();
 

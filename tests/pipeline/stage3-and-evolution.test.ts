@@ -1010,6 +1010,11 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     });
 
     let resolverPromptSeen = '';
+    let activeResolvers = 0;
+    let maxConcurrentResolvers = 0;
+    const resolverWorktrees = new Set<string>();
+    let releaseResolvers!: () => void;
+    const bothResolversEntered = new Promise<void>((resolve) => { releaseResolvers = resolve; });
     let activeReauditShards = 0;
     let maxConcurrentReauditShards = 0;
     let reauditEntered = 0;
@@ -1077,9 +1082,15 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             }
 
             if (role === 'resolver') {
-              resolverPromptSeen = prompt;
-              await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', '// fixed shard 1\npub fn f_1(x: i32) -> i32 { x + 1 }\n');
-              await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', '// fixed shard 3\npub fn f_14(x: i32) -> i32 { x + 14 }\n');
+              resolverPromptSeen += prompt;
+              activeResolvers += 1;
+              maxConcurrentResolvers = Math.max(maxConcurrentResolvers, activeResolvers);
+              resolverWorktrees.add(req.cwd);
+              if (activeResolvers === 2) releaseResolvers();
+              await Promise.race([bothResolversEntered, new Promise((resolve) => setTimeout(resolve, 500))]);
+              activeResolvers -= 1;
+              if (prompt.includes('parity:shard1:bug')) await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', '// fixed shard 1\npub fn f_1(x: i32) -> i32 { x + 1 }\n');
+              if (prompt.includes('parity:shard3:bug')) await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', '// fixed shard 3\npub fn f_14(x: i32) -> i32 { x + 14 }\n');
               return {
                 exitCode: 0,
                 stdout: `\`\`\`aamf-json\n${JSON.stringify({
@@ -1087,7 +1098,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                   summary: 'fixed shard 1 and shard 3',
                   resolvedFindingIds: ['parity:shard1:bug', 'parity:shard3:bug'],
                   unresolvedFindingIds: [],
-                  modifiedFiles: ['crates/core/src/mod_01.rs', 'crates/core/src/mod_14.rs'],
+                  modifiedFiles: prompt.includes('parity:shard1:bug') ? ['crates/core/src/mod_01.rs'] : ['crates/core/src/mod_14.rs'],
                 })}\n\`\`\``,
                 stderr: '',
                 durationMs: 5,
@@ -1232,7 +1243,9 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
     const idx1 = resolverPromptSeen.indexOf('parity:shard1:bug');
     const idx3 = resolverPromptSeen.indexOf('parity:shard3:bug');
     expect(idx1).toBeGreaterThan(-1);
-    expect(idx3).toBeGreaterThan(idx1);
+    expect(idx3).toBeGreaterThan(-1);
+    expect(maxConcurrentResolvers).toBe(2);
+    expect(resolverWorktrees.size).toBe(2);
 
     // Re-audit ran matching shards (1 & 3) concurrently
     expect(maxConcurrentReauditShards).toBe(2);
@@ -1249,8 +1262,8 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       'unit-audit:core:shard-3',
     ]);
     expect(reauditChecks[0]?.passed).toBe(false);
-    expect(reauditChecks[1]?.passed).toBe(true);
-    expect(reauditChecks[1]?.findings).toEqual([]);
+    expect(reauditChecks[1]?.passed).toBe(false);
+    expect(reauditChecks[1]?.findings.map((f) => f.id)).toEqual(['parity:shard3:bug']);
   });
 
   it.concurrent('resumes an unpublished stateful unit from its Git WIP ref without re-running or re-auditing previously passed tasks', async () => {
@@ -4007,6 +4020,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [],
+              verdicts: Array.from({ length: 10 }, (_, i) => ({ findingId: `parity:core:bug_${String(i + 1).padStart(2, '0')}`, status: 'confirmed-fixed', evidence: 'verified resolver edits' })),
             };
           }
           if (req.role === 'resolver') {
@@ -4858,6 +4872,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               passed: true,
               coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
               findings: [],
+              verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }],
             };
           }
 
@@ -4870,15 +4885,19 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
             findings: [],
+            verdicts: [{ findingId: 'parity:s3:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }],
           };
         }
         if (req.role === 'resolver') {
           if (req.attempt === 1) {
-            const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
+            if (req.prompt.includes('parity:s1:bug')) {
+              const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
+              await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
+              return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_01.rs'] };
+            }
             const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
-            await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
             await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// partial s3\n${p14}`);
-            return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_01.rs', 'crates/core/src/mod_14.rs'] };
+            return { status: 'completed', summary: 'r1', resolvedFindingIds: [], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_14.rs'] };
           }
           const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
           await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// fixed s3\n${p14}`);
@@ -4979,7 +4998,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               outputFiles: [],
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
-              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
+              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs', 'crates/core/src/mod_07.rs'], line: 1 }],
             };
           }
           return {
@@ -5000,7 +5019,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
               outputFiles: [],
               passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
-              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
+              findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs', 'crates/core/src/mod_07.rs'], line: 1 }],
             };
           }
           return {
@@ -5010,6 +5029,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
             findings: [],
+            verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }],
           };
         }
 
@@ -5025,11 +5045,14 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
       }
       if (req.role === 'resolver') {
         if (req.attempt === 1) {
-          const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
+          if (req.prompt.includes('parity:s1:bug')) {
+            const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
+            await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
+            return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_01.rs'] };
+          }
           const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
-          await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
           await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// partial s3\n${p14}`);
-          return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_01.rs', 'crates/core/src/mod_14.rs'] };
+          return { status: 'completed', summary: 'r1', resolvedFindingIds: [], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_14.rs'] };
         }
         // Round-2 resolver edits both shard 3 (mod_14.rs) and previously untouched clean shard 2 (mod_07.rs)
         const p7 = await readFile(join(req.cwd, 'crates/core/src/mod_07.rs'), 'utf-8');
@@ -5168,7 +5191,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
                 category: 'parity',
                 message: 'shard 1 parity bug',
                 filePath: 'crates/core/src/mod_01.rs',
-                repairPaths: ['crates/core/src/mod_01.rs'],
+                repairPaths: ['crates/core/src/mod_01.rs', 'crates/core/src/actions/mod.rs', 'crates/core/src/actions/parity_tests.rs', 'crates/core/src/dispatch_tests.rs'],
                 line: 1,
               },
             ],
@@ -5203,6 +5226,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
             checkedSymbols: ['f_1'],
           },
           findings: [],
+          ...(shardNum === 1 && req.attempt === 2 ? { verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified resolver edit' }] } : {}),
         };
       }
       if (req.role === 'resolver') {

@@ -2178,6 +2178,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               passed: sawPartialFixOnNextAudit,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [],
+              ...(sawPartialFixOnNextAudit ? { verdicts: [{ findingId: 'parity:crates/core/src/core.rs:core_fn', status: 'confirmed-fixed', evidence: 'verified partial resolver edit' }] } : {}),
             },
           };
         }
