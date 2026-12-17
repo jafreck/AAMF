@@ -576,7 +576,12 @@ export async function mergeJsManifestWiring(input: ManifestWiringInput): Promise
             continue;
           }
           const current = pkg[key];
+          if (current !== undefined && (!current || typeof current !== 'object' || Array.isArray(current))) {
+            logger?.warn(`Manifest wiring (${languageId}): skipping non-object manifest entry "${key}"`);
+            continue;
+          }
           const target = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
+          let entryChanged = false;
           for (const [name, setting] of Object.entries(value)) {
             if (!name || hasControlChars(name) || FORBIDDEN_JS_DEP_KEYS.has(name) || typeof setting !== 'string' || hasControlChars(setting)) {
               logger?.warn(`Manifest wiring (${languageId}): invalid ${key} entry "${name}"`);
@@ -584,9 +589,12 @@ export async function mergeJsManifestWiring(input: ManifestWiringInput): Promise
             }
             if (Object.prototype.hasOwnProperty.call(target, name)) continue;
             Object.defineProperty(target, name, { value: setting, enumerable: true, configurable: true, writable: true });
+            entryChanged = true;
+          }
+          if (entryChanged) {
+            pkg[key] = target;
             changed = true;
           }
-          if (changed) pkg[key] = target;
         }
         if (changed) await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf-8');
       } catch (err) {

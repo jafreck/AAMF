@@ -1,12 +1,11 @@
 import type { PipelineContext } from '../../runtime/context.js';
-import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, join, posix } from 'node:path';
 import { extractTargetApiSignatures } from '../../../analysis/index.js';
 import { applyOfflineVerifyFlag } from '../../../languages/index.js';
-import { type CompilationUnitSpec, type GateResult } from '../../../spec/index.js';
+import { type CompilationUnitSpec } from '../../../spec/index.js';
 import {
-  type DiagnosticPack, type AuthoredFileContent, type ManifestFileContent, } from '../../../verification/index.js';
+  type AuthoredFileContent, type ManifestFileContent, } from '../../../verification/index.js';
 import {
   isPathInsidePrefix } from '../../types.js';
 
@@ -109,13 +108,6 @@ export async function readTargetApiSignaturesForPrefixes(
   return rendered.length > 0 ? rendered : undefined;
 }
 
-export function formatDiagnosticExcerpt(pack: DiagnosticPack, maxChars = 600): string {
-  const raw = pack.commandOutput?.trim();
-  if (!raw) return '';
-  if (raw.length <= maxChars) return raw;
-  return `${raw.slice(0, maxChars).trimEnd()}...`;
-}
-
 export function applyOffline(ctx: PipelineContext, command: string): string {
   return applyOfflineVerifyFlag(
     ctx.spec.target.language,
@@ -164,29 +156,4 @@ export async function readManifestFiles(
     }
   }
   return manifests;
-}
-
-export function recordGateResultsToLedger(
-  ctx: PipelineContext,
-  generation: number,
-  scopeKind: string,
-  scopeId: string,
-  results: readonly GateResult[],
-): void {
-  for (const r of results) {
-    ctx.ledger.recordGateResult(generation, {
-      id: `${scopeKind}:${scopeId}:${r.gateName}:${randomUUID().slice(0, 8)}`,
-      scopeKind,
-      scopeId,
-      gateName: r.gateName,
-      treeOid: r.treeOid,
-      passed: r.passed,
-      findings: r.findings,
-      evidence: r.evidence,
-      deferred: r.deferred,
-      deferralReason: r.deferralReason,
-      durationMs: r.durationMs,
-      sessionId: ctx.sessionId,
-    });
-  }
 }

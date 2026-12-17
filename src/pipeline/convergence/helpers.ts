@@ -21,12 +21,12 @@ import {
 import { countConvergenceRounds } from '../../observability/convergence/progress.js';
 import type { ConvergenceFailureSignature, GateResult } from '../../spec/contracts.js';
 import {
-  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../../verification/index.js';
+  buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, recordGateResultsToLedger, type BoundGateStep, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
 import { verificationService } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
-import { runConvergenceGates } from './policy.js';
+import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../types.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
@@ -439,23 +439,7 @@ export function recordStageGates(
   scopeId: string,
   results: readonly GateResult[],
 ): void {
-  const prefix = `stage${stage}`;
-  for (const r of results) {
-    ctx.ledger.recordGateResult(generation, {
-      id: `${prefix}:${scopeId}:${r.gateName}:${randomUUID().slice(0, 8)}`,
-      scopeKind: 'stage',
-      scopeId,
-      gateName: r.gateName,
-      treeOid: r.treeOid,
-      passed: r.passed,
-      findings: r.findings,
-      evidence: r.evidence,
-      deferred: r.deferred,
-      deferralReason: r.deferralReason,
-      durationMs: r.durationMs,
-      sessionId: ctx.sessionId,
-    });
-  }
+  recordGateResultsToLedger(ctx, generation, 'stage', scopeId, results, { idPrefix: `stage${stage}` });
   ctx.progress.notify();
 }
 
@@ -485,7 +469,7 @@ export async function runVerificationInLease(
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
 
-  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope: `stage${stage}` });
+  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
 
   if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');

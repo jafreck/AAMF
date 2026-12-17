@@ -9,7 +9,7 @@ import {
 import { type ApiChangeRequest } from '../../../agents/index.js';
 import {
   type CompilationUnitSpec, type DeclarativeWiringDelta, type FrozenPlan, type TaskSpec, type UnitCertificate, type UnitAuditWip, type UnitWipState, type UnitWipWiringEntry, } from '../../../spec/index.js';
-import { buildDiagnosticPack } from '../../../verification/index.js';
+import { buildDiagnosticPack, formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../../verification/index.js';
 import {
   UnitLocalMergeQueue, type UnitRebaseVerifyContext, type UnitRebaseVerifyResult, type WorktreeLease, } from '../../../workspace/index.js';
 import {
@@ -27,8 +27,6 @@ import { UnitBranch } from '../../units/branch.js';
 import { UnitRepairEngine } from '../../units/repair.js';
 import {
   readTargetApiSignaturesForPrefixes,
-  formatDiagnosticExcerpt,
-  recordGateResultsToLedger,
 } from './shared.js';
 
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;

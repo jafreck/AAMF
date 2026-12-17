@@ -134,10 +134,7 @@ const AGENT_SPAN_ROLES: Readonly<Record<string, string>> = Object.freeze({
 
 export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly fallbackProjectName?: string;
-  /** Embedded reporters must never be enriched from stale files or a different run. */
-  readonly expectedLedgerRunId?: string;
   readonly maxConvergenceRounds?: number;
-  readonly embeddedRunStatus?: RunProcessStatus;
   readonly now?: () => number;
 }
 
@@ -1810,9 +1807,6 @@ async function projectRunStateInternal(
   ]);
 
   const dataset = (await fileExists(dbPath)) ? readLedgerDataset(dbPath) : undefined;
-  if (options.expectedLedgerRunId !== undefined && dataset?.meta.runId !== options.expectedLedgerRunId) {
-    return { lock, nowMs };
-  }
 
   if (dataset) {
     const { meta } = dataset;
@@ -1880,6 +1874,9 @@ async function projectRunStateInternal(
       && (currentGeneration === 0
         || (Number.isFinite(progressUpdatedMs)
           && (!Number.isFinite(metaUpdatedMs) || progressUpdatedMs >= metaUpdatedMs - PROGRESS_JSON_WIP_GRACE_MS)));
+    const progressStage = canSupplementProgressWip && progressJson
+      ? progressJson.currentStage
+      : undefined;
 
     const progressTaskById = new Map(
       (progressJson?.tasks ?? [])
@@ -2060,6 +2057,9 @@ async function projectRunStateInternal(
         maxCurrentGenStage = sp.stage;
       }
     }
+    if (progressStage !== undefined && Number.isInteger(progressStage) && progressStage >= 0 && progressStage <= 5) {
+      maxCurrentGenStage = Math.max(maxCurrentGenStage, progressStage);
+    }
 
     const tasksPublished = tasks.filter((t) => t.status === 'integrated' && !t.wipCompleted).length;
     const tasksWipCompleted = tasks.filter((t) => t.status === 'integrated' && t.wipCompleted).length;
@@ -2096,7 +2096,7 @@ async function projectRunStateInternal(
       baselineUpdatedAt,
     });
 
-    const effectiveRunStatus = options.embeddedRunStatus ?? liveness.runStatus;
+    const effectiveRunStatus = liveness.runStatus;
     const convergenceBase = {
       stateDir: resolvedDir,
       dbPath,

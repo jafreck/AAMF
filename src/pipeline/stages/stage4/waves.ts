@@ -17,7 +17,7 @@ import {
   type DiagnosticPack, type NormalizedDiagnosticFinding, } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { boundLine, extractStage4FailureItems, normalizeFailureReason, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
-export { deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
+export { boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem } from '../../../verification/workspace/diagnostics.js';
 export { runWarmDeterministicGates } from '../../convergence/policy.js';
 export { buildStage4DeterministicGateSteps } from '../../../verification/workspace/gates.js';
 import { isPathUnderPrefix, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy } from '../../../workspace/paths.js';

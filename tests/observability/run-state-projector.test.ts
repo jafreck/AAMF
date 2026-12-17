@@ -1006,6 +1006,7 @@ describe('observability/run-state-projector', () => {
       ...createWaitingSnapshot('rw-proj'),
       runId: 'run-rw-1',
       runStatus: 'completed',
+      currentStage: 5,
       updatedAt: '2026-12-14T12:00:00.000Z',
       tasks: [
         { taskId: 't1', unitId: 'core', name: 'Core Types', dependsOn: [], status: 'integrated' },
@@ -1021,6 +1022,8 @@ describe('observability/run-state-projector', () => {
     expect(rwSnap).toBeDefined();
     expect(rwSnap!.generation).toBe(1);
     expect(rwSnap!.runStatus).toBe('stopped'); // NOT 'completed'!
+    expect(rwSnap!.currentStage).toBe(3);
+    expect(rwSnap!.stage5).toBeUndefined();
     // Un-versioned progress.json MUST NOT leak Gen-0 WIP for t2 into Gen-1
     expect(rwSnap!.tasks.find((t) => t.taskId === 't2')?.status).toBe('pending');
     expect(rwSnap!.tasks.find((t) => t.taskId === 't2')?.wipCompleted).toBeUndefined();

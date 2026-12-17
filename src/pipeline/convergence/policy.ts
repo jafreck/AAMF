@@ -113,6 +113,11 @@ export async function runConvergenceGates(
   return runner.runAll(treeOid, steps);
 }
 
+export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: string; readonly waiverScopes?: readonly string[] } {
+  // Stage 5 historically shared Stage 4's workspace waiver scope.
+  return stage === 5 ? { waiverScope: 'stage5', waiverScopes: ['stage4'] } : { waiverScope: 'stage4' };
+}
+
 /**
  * Run fast warm deterministic workspace gates (`build`, `lint`, `test` — NO
  * oracle) inside an existing warm worktree lease to guard 3-way merges during
@@ -125,10 +130,11 @@ export async function runWarmDeterministicGates(
   scopeLabel: string,
   changedManifestPaths?: readonly string[],
   waiverScope?: string,
+  waiverScopes?: readonly string[],
 ): Promise<{ readonly passed: boolean; readonly results: readonly GateResult[] }> {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
   const steps = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, {
-    waiverScope,
+    waiverScope, waiverScopes,
   });
   return runConvergenceGates(ctx, treeOid, steps, { changedManifestPaths, failFast: true });
 }

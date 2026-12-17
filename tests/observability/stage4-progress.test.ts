@@ -1025,31 +1025,17 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       expect(updated.stage5?.status).toBe('auditing');
     } finally {
       sse.close();
-      await lock.release();
     }
 
-    // Embedded reporter mode also reconciles Stage 5 from stateDir when currentStage >= 5
+    // The same standalone viewer also reconciles ledger-only Stage 5 updates.
     const reporter = new ProgressReporter({
-      projectName: 'embedded-s4-proj',
+      projectName: 'standalone-s4-proj',
       runId: 'run-s4-sse',
       maxConvergenceRounds: 12,
     });
     reporter.setStage(5, 'Stage 5: Cross-Unit Parity Audit & Finalization');
-    const embeddedSrv = new MigrationVisualizerServer({
-      reporter,
-      stateDir: dir,
-      projectName: 'embedded-s4-proj',
-      maxConvergenceRounds: 12,
-      port: 0,
-      heartbeatIntervalMs: 60_000,
-    });
-    activeServers.push(embeddedSrv);
-    const embeddedAddr = await embeddedSrv.start();
-    expect(embeddedSrv.getCurrentSnapshot().stage5?.currentRound).toBe(2);
-
-    // Embedded --visualize pushes live Stage 5 SSE updates on reporter.notify() without waiting for recordInvocation
-    const embeddedSse = waitForSseSnapshot(
-      `${embeddedAddr.url}/api/events`,
+    const nextSse = waitForSseSnapshot(
+      `${addr.url}/api/events`,
       (s) => s.stage5?.currentRound === 3,
     );
     try {
@@ -1064,12 +1050,12 @@ describe('observability/stage4-progress (read-only Stage 4 reconciliation + visu
       } finally {
         ledger3.close();
       }
-      reporter.notify();
-      const pushed = await embeddedSse.promise;
+      const pushed = await nextSse.promise;
       expect(pushed.stage5?.currentRound).toBe(3);
       expect(pushed.stage5?.status).toBe('resolving');
     } finally {
-      embeddedSse.close();
+      nextSse.close();
+      await lock.release();
     }
 
     // writeSnapshot reconciles live Stage 5 data into static progress.json + progress.html

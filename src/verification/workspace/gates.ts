@@ -32,6 +32,7 @@ export interface VerificationCommand {
   readonly cacheDir?: string;
   readonly strictDeadCode?: boolean;
   readonly waiverScope?: string;
+  readonly waiverScopes?: readonly string[];
   readonly command?: string;
   readonly packageName?: string;
 }
@@ -72,6 +73,7 @@ export class VerificationService {
       waiverScope: kind === 'test'
         ? input.waiverScope ?? (scope.kind === 'task' ? scope.taskId : scope.kind === 'unit' ? scope.unit.id : scope.operation)
         : undefined,
+      waiverScopes: kind === 'test' ? input.waiverScopes : undefined,
     });
   }
 
@@ -224,6 +226,7 @@ export function buildWorkspaceDeterministicGateSteps(
   gateEnv?: Readonly<Record<string, string | undefined>>,
   options?: {
     readonly waiverScope?: string;
+    readonly waiverScopes?: readonly string[];
     readonly tiers?: Partial<Record<'build' | 'lint' | 'test', GateTier>>;
   },
 ): BoundGateStep[] {
@@ -311,7 +314,7 @@ export function buildWorkspaceDeterministicGateSteps(
           customPacks: ctx.spec.languages,
         }),
         { treeOid },
-        { gateKind: 'test', waiverScope: options?.waiverScope },
+        { gateKind: 'test', waiverScope: options?.waiverScope, waiverScopes: options?.waiverScopes },
       ),
     );
   }

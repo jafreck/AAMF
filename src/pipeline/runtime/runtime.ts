@@ -23,8 +23,7 @@ import {
   AgentLauncher, PromptAssembler, reconcileOrphanedAgentMetaFiles, type AgentBackendAdapter, type McpServerConfig, } from '../../agents/index.js';
 import { resolveTargetLanguagePack } from '../../languages/registry.js';
 import { Logger } from '../../logging/logger.js';
-import {
-  MigrationVisualizerServer, ProgressReporter, } from '../../observability/index.js';
+import { ProgressReporter } from '../../observability/index.js';
 import type {
   AuthoredDelta, FrozenPlan, GateResult, MigrationSpec, SafePointRecord, SandboxExecutor, UnitCertificate, } from '../../spec/index.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
@@ -79,20 +78,13 @@ export interface AamfRuntimeOptions {
   readonly createWorktreePool?: (options: WorktreePoolOptions) => WorkspaceWorktreePool;
 }
 
-export interface VisualizerRunOptions {
-  readonly visualize?: boolean;
-  readonly visualizePort?: number;
-  readonly visualizeHost?: string;
-  readonly onVisualizerStarted?: (url: string) => void;
-}
-
-export interface RunOptions extends VisualizerRunOptions {
+export interface RunOptions {
   readonly until?: StopBoundary;
   readonly dryRun?: boolean;
   readonly signal?: AbortSignal;
 }
 
-export interface ResumeOptions extends VisualizerRunOptions {
+export interface ResumeOptions {
   readonly fromSafePoint?: string;
   readonly until?: StopBoundary;
   readonly signal?: AbortSignal;
@@ -251,11 +243,9 @@ export class AamfRuntime {
       sessionId,
     });
 
-    let visualizer: MigrationVisualizerServer | undefined;
     let session: ActiveSessionHandle | undefined;
     try {
       await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
-      visualizer = await this.maybeStartVisualizer(resources.ctx.progress, opts);
       const init = await resources.gitRepo.initIntegration({
         planHash: computeSpecPlanHash(this.spec, runId),
         generation: 0,
@@ -351,7 +341,6 @@ export class AamfRuntime {
       throw err;
     } finally {
       session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-      await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
       await locks.release();
     }
@@ -379,11 +368,9 @@ export class AamfRuntime {
       ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
     });
 
-    let visualizer: MigrationVisualizerServer | undefined;
     let session: ActiveSessionHandle | undefined;
     try {
       await this.reconcilePriorTelemetry(resources.ledger, sessionId, lockAcquiredAt);
-      visualizer = await this.maybeStartVisualizer(resources.ctx.progress, opts);
       if (opts.fromSafePoint) {
         await resources.gitRepo.rewindToSafePoint(
           resources.ledger,
@@ -521,7 +508,6 @@ export class AamfRuntime {
       throw err;
     } finally {
       session?.end(opts.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-      await visualizer?.close().catch(() => undefined);
       await this.closeResources(resources);
       await locks.release();
     }
@@ -1364,26 +1350,6 @@ export class AamfRuntime {
     };
 
     return { gitRepo, ledger, worktreePool, targetIndex, ctx };
-  }
-
-  private async maybeStartVisualizer(
-    reporter: ProgressReporter,
-    opts: VisualizerRunOptions,
-  ): Promise<MigrationVisualizerServer | undefined> {
-    if (!opts.visualize) return undefined;
-    const server = new MigrationVisualizerServer({
-      reporter,
-      stateDir: this.stateDir,
-      projectName: this.spec.projectName,
-      maxWorkers: this.spec.agents.concurrency,
-      maxConvergenceRounds: this.spec.verification.maxConvergenceRounds,
-      host: opts.visualizeHost,
-      port: opts.visualizePort,
-    });
-    const addr = await server.start();
-    this.logger.info(`Migration visualizer live at ${addr.url}`);
-    opts.onVisualizerStarted?.(addr.url);
-    return server;
   }
 
   private async closeResources(resources: {

@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
   MAX_SOURCE_REF_LINES_TOTAL,
@@ -23,6 +24,9 @@ import {
   resolveSourceRefSnippetsSection,
   stage5ScopeFlowId,
 } from '../../../src/pipeline/index.js';
+import { convergenceWaiverOptions, runWarmDeterministicGates } from '../../../src/pipeline/convergence/policy.js';
+import { runVerificationInLease } from '../../../src/pipeline/convergence/helpers.js';
+import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import {
   Stage5FlowStateSchema,
   type GateFinding,
@@ -49,6 +53,50 @@ afterAll(async () => {
 });
 
 describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceRef snippets, burn-down stall & atomic cold certification)', () => {
+  it('honors primary and legacy zero-test waiver scopes during full Stage 5 verification', async () => {
+    for (const [label, scope] of [['primary', 'stage5'], ['legacy', 'zero-tests:stage4']]) {
+      const ws = await harness.setupWorkspace({
+        label: `stage5-waiver-${label}`, withOracle: false,
+        policy: { waivers: [{ id: 'w', scope, reason: 'known empty workspace suite' }] },
+      });
+      let zeroTestCalls = 0;
+      const runtime = ws.makeRuntime(undefined, async (req) => {
+        if (req.command !== 'mock-test') return undefined;
+        zeroTestCalls++;
+        return { exitCode: 0, stdout: 'running 0 tests\ntest result: ok. 0 passed; 0 failed;', stderr: '', durationMs: 1, timedOut: false };
+      }, {
+        recipe: {
+          id: 'test-stage5-waiver',
+          description: 'Exercise full and warm Stage 5 verification with a real runtime context',
+          buildFlow: () => defineFlow<PipelineContext>('test-stage5-waiver', [
+            step<PipelineContext>({
+              id: 'check-waiver',
+              run: async ({ context: ctx }) => {
+                const commit = await ctx.gitRepo.getTipCommit();
+                const tree = await ctx.gitRepo.getCommitTree(commit);
+                const lease = await ctx.worktreePool.acquire(commit);
+                try {
+                  const full = await runVerificationInLease(ctx, lease, tree, 'verified', { stage: 5, changedManifestPaths: [] });
+                  expect(full.passed).toBe(true);
+                  expect(full.results.find((gate) => gate.gateName === 'verified-test')).toMatchObject({ passed: true, evidence: { testsDiscovered: 0, testsPassed: 0 } });
+                  const waiver = convergenceWaiverOptions(5);
+                  const warm = await runWarmDeterministicGates(ctx, lease, tree, 'verified-warm', [], waiver.waiverScope, waiver.waiverScopes);
+                  expect(warm.passed).toBe(true);
+                  const gate = ctx.ledger.listGateResults({ treeOid: tree }).find((row) => row.gateName === 'verified-test');
+                  expect(gate).toMatchObject({ passed: true, scopeKind: 'stage', scopeId: 'verified', evidence: { testsDiscovered: 0, testsPassed: 0 } });
+                } finally {
+                  await lease.release();
+                }
+              },
+            }),
+          ]),
+        },
+      });
+      await runtime.run();
+      expect(zeroTestCalls).toBe(2);
+    }
+  });
+
   it('renders Resolver Feedback and enforces diff-anchored confirmation guardrails (omitted fail-closed, constrained invalid, mechanical changedFiles diff-scope)', () => {
     const openFindings: GateFinding[] = [
       {
