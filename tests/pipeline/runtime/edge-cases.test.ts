@@ -1774,7 +1774,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
   });
 
   it('enables TargetIndexService by default for non-replay runtimes, registers loopback port on SandboxService, and degrades gracefully on start error', async () => {
-    const root = await makeTempDir('target-index-default');
+    const root = await makeTempDir('target-index-default', SCRATCH_ROOT);
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -1801,11 +1801,11 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       }
     }
 
-    const makeRuntimeSpec = (runtime: 'copilot' | 'replay', subStateDir: string) =>
+    const makeRuntimeSpec = (runtime: 'copilot' | 'replay', subStateDir: string, outputPath: string) =>
       parseMigrationSpec({
         projectName: 'tidx-default',
         source: { path: sourceDir, language: 'c' },
-        target: { outputPath: targetDir, language: 'rust', commands: {} },
+        target: { outputPath, language: 'rust', commands: {} },
         agents: { runtime, concurrency: 1 },
         pipeline: { stateDir: subStateDir, confinement: { enabled: false } },
         verification: { auditMode: 'risk-gated', sampleRate: 0 },
@@ -1871,8 +1871,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     const spySandbox = new SpySandboxService(makeAgentDelegate());
     const addPortSpy = vi.spyOn(spySandbox, 'addAllowedLoopbackPort');
-    const rtCopilot = new AamfRuntime(makeRuntimeSpec('copilot', stateDir), {
-      ...fakeWs.runtimeOptions,
+    const rtCopilot = new AamfRuntime(makeRuntimeSpec('copilot', stateDir, targetDir), {
       runId: 'run-tidx-copilot',
       sandbox: spySandbox,
       backend: new McpCapturingAdapter(),
@@ -1907,8 +1906,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
 
     // 2. When targetIndex.start() throws, Stage 3 logs a warning and still succeeds
     const stateDir2 = join(root, 'state-fail-start');
-    const rtWarn = new AamfRuntime(makeRuntimeSpec('copilot', stateDir2), {
-      ...fakeWs.runtimeOptions,
+    const rtWarn = new AamfRuntime(makeRuntimeSpec('copilot', stateDir2, join(root, 'target-fail-start')), {
       runId: 'run-tidx-warn',
       sandbox: makeAgentDelegate(),
       backend: new MockAdapter(),
@@ -1928,8 +1926,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // 3. Replay runtime keeps TargetIndexService disabled by default unless explicitly opted in
     let replayServerStarts = 0;
     const stateDir3 = join(root, 'state-replay-default');
-    const rtReplay = new AamfRuntime(makeRuntimeSpec('replay', stateDir3), {
-      ...fakeWs.runtimeOptions,
+    const rtReplay = new AamfRuntime(makeRuntimeSpec('replay', stateDir3, join(root, 'target-replay')), {
       runId: 'run-tidx-replay',
       sandbox: makeAgentDelegate(),
       backend: new MockAdapter(),

@@ -3,19 +3,22 @@
  *
  * Strictly advisory (`advisoryOnly: true`) — never accepted as verification or
  * certification evidence. Serializes updates via `p-limit(1)`, coalesces rapid
- * dirty file sets within the active generation, stages writes off the live DB,
- * and silently discards any job whose generation becomes stale before swap.
+ * dirty file sets within the active generation, materializes pinned Git trees
+ * outside the checkout, stages writes off the live DB, and silently discards
+ * any job whose generation becomes stale before swap.
  *
  * @module analysis/target-index
  */
 
 import { access, copyFile, mkdir, rename, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
 import { IndexBuilder, LoreHttpServer, type IndexExecutionOptions } from '@jafreck/lore';
 import { getTargetIndexExcludeGlobs } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import type { Logger } from '../logging/logger.js';
+import { GitWorkspaceRepo, type WorkspaceGitRepo } from '../workspace/git-repo.js';
+import { normalizeRepoRelativePath } from '../workspace/paths.js';
 
 export interface TargetIndexBuilder {
   build(): Promise<void>;
@@ -71,6 +74,8 @@ export interface TargetIndexServiceOptions {
   readonly targetRoot: string;
   readonly getCurrentGeneration: () => number;
   readonly targetLanguage?: string;
+  /** Git tree reader; defaults to the Git repository at `targetRoot` (never the checkout contents). */
+  readonly gitRepo?: Pick<WorkspaceGitRepo, 'getCommitTree' | 'diffTrees' | 'materializeTreeToDir' | 'isAncestor'>;
   readonly customPacks?: LanguagePackOverrides;
   readonly excludeGlobs?: readonly string[];
   readonly startMcpServer?: boolean;
@@ -123,6 +128,8 @@ export class TargetIndexService {
 
   private readonly dbPath: string;
   private readonly targetRoot: string;
+  private readonly snapshotRoot: string;
+  private readonly gitRepo: NonNullable<TargetIndexServiceOptions['gitRepo']>;
   private readonly getCurrentGeneration: () => number;
   private readonly excludeGlobs: readonly string[];
   private readonly startMcpServer: boolean;
@@ -133,7 +140,9 @@ export class TargetIndexService {
   private readonly onServerStarted?: (url: string) => void;
 
   private readonly limit = pLimit(1);
+  private decisions: Promise<void> = Promise.resolve();
   private pendingBatch: PendingBatch | null = null;
+  private activeBatch: Pick<PendingBatch, 'generation' | 'commitOid'> | null = null;
   private drainScheduled = false;
   private stagingCounter = 0;
 
@@ -143,13 +152,18 @@ export class TargetIndexService {
   private hasLiveDb = false;
   private lastIndexedGeneration: number | null = null;
   private lastCommitOid: string | null = null;
+  private lastTreeOid: string | null = null;
   private discardedStaleCount = 0;
   private appliedUpdateCount = 0;
   private closed = false;
 
   constructor(options: TargetIndexServiceOptions) {
-    this.dbPath = options.dbPath;
-    this.targetRoot = options.targetRoot;
+    this.dbPath = resolve(options.dbPath);
+    this.targetRoot = resolve(options.targetRoot);
+    this.snapshotRoot = `${this.dbPath}.snapshot`;
+    this.gitRepo = options.gitRepo ?? new GitWorkspaceRepo({
+      targetRoot: this.targetRoot, stateDir: dirname(this.dbPath), runId: 'target-index', autoInit: false,
+    });
     this.getCurrentGeneration = options.getCurrentGeneration;
     this.excludeGlobs = [...new Set([
       ...getTargetIndexExcludeGlobs(options.targetLanguage, options.customPacks),
@@ -189,7 +203,7 @@ export class TargetIndexService {
     }
     await this.scheduleUpdate({
       generation: options?.generation ?? this.getCurrentGeneration(),
-      commitOid: options?.commitOid ?? 'initial',
+      commitOid: options?.commitOid ?? 'HEAD',
       changedFiles: [],
       forceRebuild: true,
     });
@@ -218,17 +232,38 @@ export class TargetIndexService {
       this.discardedStaleCount += 1;
       return Promise.resolve(staleResult(request.generation, request.commitOid));
     }
-    if (!request.forceRebuild && request.changedFiles.length === 0) {
-      return Promise.resolve({
-        status: 'skipped-empty',
-        generation: request.generation,
-        commitOid: request.commitOid,
-        filesIndexed: [],
-        advisoryOnly: true,
-      });
-    }
-
-    return new Promise<TargetIndexUpdateResult>((resolve, reject) => {
+    let resolve!: (result: TargetIndexUpdateResult) => void;
+    let reject!: (error: unknown) => void;
+    const result = new Promise<TargetIndexUpdateResult>((res, rej) => { resolve = res; reject = rej; });
+    const decision = this.decisions.then(async () => {
+      if (this.closed || request.generation !== this.getCurrentGeneration()) {
+        this.discardedStaleCount += 1;
+        resolve(staleResult(request.generation, request.commitOid));
+        return;
+      }
+      const candidates = [
+        this.pendingBatch,
+        this.activeBatch,
+        this.lastIndexedGeneration === request.generation ? { generation: request.generation, commitOid: this.lastCommitOid } : null,
+      ];
+      for (const candidate of candidates) {
+        if (!candidate?.commitOid || candidate.generation !== request.generation || candidate.commitOid === request.commitOid) continue;
+        if (await this.gitRepo.isAncestor(request.commitOid, candidate.commitOid)) {
+          this.discardedStaleCount += 1;
+          resolve(staleResult(request.generation, request.commitOid));
+          return;
+        }
+      }
+      if (this.closed || request.generation !== this.getCurrentGeneration()) {
+        this.discardedStaleCount += 1;
+        resolve(staleResult(request.generation, request.commitOid));
+        return;
+      }
+      if (!request.forceRebuild && request.changedFiles.length === 0
+        && (!this.hasLiveDb || this.lastCommitOid === request.commitOid)) {
+        resolve({ status: 'skipped-empty', generation: request.generation, commitOid: request.commitOid, filesIndexed: [], advisoryOnly: true });
+        return;
+      }
       if (this.pendingBatch && this.pendingBatch.generation !== request.generation) {
         this.discardPendingBatch();
       }
@@ -248,10 +283,13 @@ export class TargetIndexService {
       }
       this.scheduleDrain();
     });
+    this.decisions = decision.catch(reject);
+    return result;
   }
 
   /** Stop the MCP server and remove the advisory DB after rewind/invalidation. */
   async invalidate(): Promise<void> {
+    await this.decisions;
     this.discardPendingBatch();
     await this.limit(async () => {
       await this.stopServer();
@@ -259,6 +297,8 @@ export class TargetIndexService {
       this.hasLiveDb = false;
       this.lastIndexedGeneration = null;
       this.lastCommitOid = null;
+      this.lastTreeOid = null;
+      await rm(this.snapshotRoot, { recursive: true, force: true });
     });
   }
 
@@ -284,18 +324,25 @@ export class TargetIndexService {
       while (this.pendingBatch) {
         const batch = this.pendingBatch;
         this.pendingBatch = null;
+        this.activeBatch = batch;
         try {
           const result = await this.executeBatch(batch);
           for (const w of batch.waiters) w.resolve(result);
         } catch (err) {
           for (const w of batch.waiters) w.reject(err);
+        } finally {
+          if (this.activeBatch === batch) this.activeBatch = null;
         }
       }
     });
   }
 
   private async executeBatch(batch: PendingBatch): Promise<TargetIndexUpdateResult> {
-    const files = [...batch.files].sort();
+    const files = new Set<string>();
+    for (const raw of batch.files) {
+      const normalized = normalizeRepoRelativePath(isAbsolute(raw) ? relative(this.targetRoot, raw) : raw);
+      if (normalized) files.add(normalized);
+    }
     const isCurrent = () => !this.closed && batch.generation === this.getCurrentGeneration();
 
     if (!isCurrent()) {
@@ -307,11 +354,31 @@ export class TargetIndexService {
     const stagingPath = `${this.dbPath}.gen-${batch.generation}-${++this.stagingCounter}.tmp`;
     await removeTriplet(stagingPath);
 
-    const canIncremental = !batch.forceRebuild && this.hasLiveDb && (await pathExists(this.dbPath));
+    const canIncremental = !batch.forceRebuild && this.hasLiveDb && this.lastIndexedGeneration === batch.generation
+      && (await pathExists(this.dbPath));
     if (canIncremental) await copyFile(this.dbPath, stagingPath);
 
     try {
-      const builder = await this.builderFactory(stagingPath, this.targetRoot, {
+      const treeOid = await this.gitRepo.getCommitTree(batch.commitOid);
+      if (canIncremental && this.lastTreeOid && this.lastTreeOid !== treeOid) {
+        for (const diff of await this.gitRepo.diffTrees(this.lastTreeOid, treeOid)) {
+          const normalized = normalizeRepoRelativePath(diff.path);
+          if (normalized) files.add(normalized);
+        }
+      }
+      if (canIncremental && files.size === 0) {
+        await removeTriplet(stagingPath);
+        this.lastCommitOid = batch.commitOid;
+        this.lastTreeOid = treeOid;
+        return { status: 'skipped-empty', generation: batch.generation, commitOid: batch.commitOid, filesIndexed: [], advisoryOnly: true };
+      }
+      if (!isCurrent()) {
+        await removeTriplet(stagingPath);
+        this.discardedStaleCount += 1;
+        return staleResult(batch.generation, batch.commitOid);
+      }
+      await this.gitRepo.materializeTreeToDir(treeOid, this.snapshotRoot);
+      const builder = await this.builderFactory(stagingPath, this.snapshotRoot, {
         excludeGlobs: this.excludeGlobs,
         execution: { ...NON_EXECUTING_LORE_OPTIONS },
       });
@@ -321,7 +388,7 @@ export class TargetIndexService {
         return staleResult(batch.generation, batch.commitOid);
       }
 
-      if (canIncremental) await builder.update(files);
+      if (canIncremental) await builder.update([...files].sort().map((file) => resolve(this.snapshotRoot, file)));
       else await builder.build();
 
       // Re-verify generation before touching live DB or MCP state.
@@ -345,6 +412,7 @@ export class TargetIndexService {
       this.hasLiveDb = true;
       this.lastIndexedGeneration = batch.generation;
       this.lastCommitOid = batch.commitOid;
+      this.lastTreeOid = treeOid;
       this.appliedUpdateCount += 1;
 
       if (this.startMcpServer && (stagingExists || !this.server)) {
@@ -355,7 +423,7 @@ export class TargetIndexService {
         status: 'applied',
         generation: batch.generation,
         commitOid: batch.commitOid,
-        filesIndexed: files,
+        filesIndexed: [...files].sort(),
         advisoryOnly: true,
       };
     } catch (error) {
