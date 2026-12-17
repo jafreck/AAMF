@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { isCommentOnlyLine, type DiffSyntaxPack } from '../languages/diff-syntax.js';
-import { BUILT_IN_LANGUAGE_METADATA, resolveManifestFormat } from '../languages/metadata.js';
+import { BUILT_IN_LANGUAGE_METADATA, getSourceFilePacks, isPackSourceFile, resolveManifestFormat } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import type {
   AuthoredDelta,
@@ -98,29 +98,28 @@ export function resolveUnitPublicBoundaryPaths(
 
 const normalizePath = (p: string): string => posix.normalize(p.replaceAll('\\', '/').replace(/^\.\//, ''));
 
-function extractProductionAddedLines(diff: string, testFilePaths: ReadonlySet<string>): string[] {
+function extractProductionAddedLines(
+  diff: string, testFilePaths: ReadonlySet<string>,
+): { readonly path?: string; readonly text: string }[] {
   const lines = diff.split(/\r?\n/);
   const hasFileHeaders = lines.some((l) => l.startsWith('diff --git ') || l.startsWith('+++ '));
   if (!hasFileHeaders) {
-    return lines.filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).map((l) => l.slice(1));
+    return lines.filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).map((l) => ({ text: l.slice(1) }));
   }
-  const result: string[] = [];
-  let inTestFile = false;
+  const result: { path?: string; text: string }[] = [];
+  let path: string | undefined;
   for (const line of lines) {
     if (line.startsWith('+++ ')) {
-      const rawPath = line.slice(4).trim().replace(/^b\//, '');
-      inTestFile = testFilePaths.has(normalizePath(rawPath));
+      path = normalizePath(line.slice(4).trim().replace(/^b\//, ''));
       continue;
     }
     if (line.startsWith('diff --git ')) {
       const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      if (m?.[2]) {
-        inTestFile = testFilePaths.has(normalizePath(m[2]));
-      }
+      path = m?.[2] ? normalizePath(m[2]) : undefined;
       continue;
     }
-    if (!inTestFile && line.startsWith('+')) {
-      result.push(line.slice(1));
+    if ((!path || !testFilePaths.has(path)) && line.startsWith('+')) {
+      result.push({ path, text: line.slice(1) });
     }
   }
   return result;
@@ -170,28 +169,42 @@ export function detectProductionDiffHardRisk(
         .files.filter((f) => f.isTestFile)
         .map((f) => normalizePath(f.path)),
     );
-  const packs = languagePack ? [languagePack] : BUILT_IN_LANGUAGE_METADATA;
-  const prodAddedLines = extractProductionAddedLines(unifiedDiff, effectiveTestPaths)
-    .filter((line) => !isCommentOnlyLine(line) && !packs.some((pack) => pack.apiSyntax?.testModule?.test(line)));
-  if (prodAddedLines.length === 0) {
-    return {
-      hasWireOrAbi: false,
-      hasConcurrencyUnsafeOrPlatform: false,
-      productionAddedLineCount: 0,
-    };
+  const addedByPack = new Map<RiskPack, string[]>();
+  const packsByPath = new Map<string | undefined, readonly RiskPack[]>();
+  const prodAddedLines: string[] = [];
+  for (const { path, text } of extractProductionAddedLines(unifiedDiff, effectiveTestPaths)) {
+    if (isCommentOnlyLine(text)) continue;
+    let packs = packsByPath.get(path);
+    if (!packs) {
+      const builtIns = path ? getSourceFilePacks(path) : BUILT_IN_LANGUAGE_METADATA;
+      packs = languagePack && (!path || isPackSourceFile(languagePack, path) || builtIns.length === 0)
+        ? [languagePack] : builtIns;
+      packsByPath.set(path, packs);
+    }
+    if (packs.some((pack) => pack.apiSyntax?.testModule?.test(text))) continue;
+    prodAddedLines.push(text);
+    for (const pack of packs) {
+      const added = addedByPack.get(pack);
+      if (added) added.push(text);
+      else addedByPack.set(pack, [text]);
+    }
   }
-  const risks = packs.flatMap((pack) => pack.riskSyntax ? [pack.riskSyntax] : []);
-  const hasFfiContext = prodAddedLines.some((line) => risks.some((risk) => risk.ffiContext?.test(line)));
-  const hasWireOrAbi = prodAddedLines.some(
-    (line) => wireFormat.test(line) || risks.some((risk) =>
-      risk.externalAbi?.test(line) || (hasFfiContext && risk.abiRepresentation?.test(line)),
-    ),
-  );
-  const packFfiRegexes = (languagePack?.policyPatterns?.ffiPatterns ?? []).map((raw) => new RegExp(raw));
-  const hasConcurrencyUnsafeOrPlatform = prodAddedLines.some(
-    (line) => concurrencyPrimitives.test(line) || risks.some((risk) => risk.concurrencyUnsafeOrPlatform?.test(line))
-      || packFfiRegexes.some((re) => re.test(line)),
-  );
+  let hasWireOrAbi = prodAddedLines.some((line) => wireFormat.test(line));
+  let hasConcurrencyUnsafeOrPlatform = prodAddedLines.some((line) => concurrencyPrimitives.test(line));
+  for (const [pack, lines] of addedByPack) {
+    const syntax = pack.riskSyntax;
+    const ffiContext = syntax?.ffiContext;
+    const hasFfiContext = ffiContext && lines.some((line) => ffiContext.test(line));
+    hasWireOrAbi ||= lines.some((line) => syntax?.externalAbi?.test(line)
+      || (hasFfiContext && syntax?.abiRepresentation?.test(line)));
+    hasConcurrencyUnsafeOrPlatform ||= lines.some((line) => syntax?.concurrencyUnsafeOrPlatform?.test(line));
+  }
+  if (!hasConcurrencyUnsafeOrPlatform && prodAddedLines.length > 0) {
+    hasConcurrencyUnsafeOrPlatform = (languagePack?.policyPatterns?.ffiPatterns ?? []).some((raw) => {
+      const pattern = new RegExp(raw);
+      return prodAddedLines.some((line) => pattern.test(line));
+    });
+  }
   return {
     hasWireOrAbi,
     hasConcurrencyUnsafeOrPlatform,

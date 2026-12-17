@@ -105,7 +105,7 @@ export function classifyUnifiedDiff(unifiedDiff: string, opts?: ClassifyDiffOpti
     if (!hunkHeader) return;
     const filePath = curPath ?? '';
     const isTest = isTestFilePath(filePath, opts?.testPathPatterns, opts?.languagePack);
-    const isSuppression = (line: string) => isLintSuppression(line, opts?.languagePack);
+    const isSuppression = (line: string) => isLintSuppression(line, filePath, opts?.languagePack);
     for (const line of added) {
       if (isSuppression(line)) addedLintSuppressions.push({ filePath, line: line.trim(), isTestFile: isTest });
     }

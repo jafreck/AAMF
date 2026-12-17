@@ -11,8 +11,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { scanApiDeclarations } from '../languages/index.js';
-import { BUILT_IN_LANGUAGE_METADATA, isPackSourceFile } from '../languages/metadata.js';
-import type { LanguagePackMetadata } from '../languages/types.js';
+import { BUILT_IN_LANGUAGE_METADATA, getSourceFilePacks, isPackSourceFile, resolveLanguageMetadata } from '../languages/metadata.js';
+import type { LanguagePackMetadata, LanguagePackOverrides } from '../languages/types.js';
 import type { SymbolRow } from '@jafreck/lore';
 import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
@@ -58,7 +58,7 @@ export interface PreprocessorProfileHint {
 
 export interface ContextSlicerOptions {
   readonly sourceRoot?: string;
-  readonly spec?: Pick<MigrationSpec, 'source'>;
+  readonly spec?: Pick<MigrationSpec, 'source' | 'languages'>;
   readonly buildProfiles?: readonly SourceBuildProfile[];
   readonly maxBytes?: number;
   readonly assignedInlineBytes?: number;
@@ -134,13 +134,14 @@ function extractDeclaredTokens(profiles?: readonly SourceBuildProfile[]): Declar
 
 function extractPreprocessorHints(
   filePath: string, content: string, declared: readonly DeclaredToken[],
+  indexedLanguage: string | undefined, customPacks?: LanguagePackOverrides,
 ): PreprocessorProfileHint[] {
   if (declared.length === 0) return [];
-  const directives = BUILT_IN_LANGUAGE_METADATA.flatMap((pack) =>
-    pack.buildProfileDirective && (isPackSourceFile(pack, filePath)
-      || pack.sharedDefinitionSuffixes?.some((suffix) => filePath.toLowerCase().endsWith(suffix)))
-      ? [pack.buildProfileDirective] : [],
-  );
+  const indexedDirective = indexedLanguage
+    ? resolveLanguageMetadata(indexedLanguage, customPacks).buildProfileDirective
+    : undefined;
+  const directives = indexedDirective ? [indexedDirective] : getSourceFilePacks(filePath)
+    .flatMap((pack) => pack.buildProfileDirective ? [pack.buildProfileDirective] : []);
   if (directives.length === 0) return [];
   const hints: PreprocessorProfileHint[] = [];
   const lines = content.split(/\r?\n/);
@@ -300,7 +301,9 @@ export function sliceTaskContext(
     const spans = buildSpans(fp, assigned, content, ranges);
     sourceSpans.push(...spans.map((span) => indexUnavailable ? { ...span, indexUnavailable: true } : span));
     if (content !== undefined && declaredProfiles.length > 0) {
-      buildProfileHints.push(...extractPreprocessorHints(fp, content, declaredProfiles));
+      buildProfileHints.push(...extractPreprocessorHints(
+        fp, content, declaredProfiles, graph.fileByPath.get(fp)?.language, options.spec?.languages,
+      ));
     }
   }
 
@@ -449,6 +452,13 @@ export interface ExtractTargetApiSignaturesOptions {
   readonly languagePack?: LanguagePackMetadata;
 }
 
+function inlineCode(text: string): string {
+  const runs = [...text.matchAll(/`+/g)];
+  if (!runs.length) return `\`${text}\``;
+  const fence = '`'.repeat(1 + Math.max(...runs.map((run) => run[0].length)));
+  return `${fence} ${text} ${fence}`;
+}
+
 /**
  * Deterministically extract compact public (and optionally package-internal)
  * declaration signatures from compiled target files so Implementer sessions see
@@ -471,7 +481,7 @@ export function extractTargetApiSignatures(
     const decls = scanApiDeclarations(file.content, syntax, includeInternal)
       .map((declaration) => declaration.length <= 240 ? declaration : `${declaration.slice(0, 237)}...`);
     if (decls.length === 0) continue;
-    const block = `### \`${file.path}\`\n${decls.map((d) => `- \`${d}\``).join('\n')}`;
+    const block = `### ${inlineCode(file.path)}\n${decls.map((d) => `- ${inlineCode(d)}`).join('\n')}`;
     const blockBytes = Buffer.byteLength(block, 'utf-8') + 2;
     if (totalBytes + blockBytes > maxBytes) {
       if (sections.length === 0) {

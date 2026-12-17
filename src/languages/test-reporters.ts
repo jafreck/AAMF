@@ -95,16 +95,20 @@ export const pytestOutput: LanguageTestOutput = {
 
 export const goTestOutput: LanguageTestOutput = {
   id: 'go',
-  fallback: true,
   parseCounts(out) {
     const pass = out.match(/^---\s+PASS:\s+/gm)?.length ?? 0;
     const fail = out.match(/^---\s+FAIL:\s+/gm)?.length ?? 0;
     const skip = out.match(/^---\s+SKIP:\s+/gm)?.length ?? 0;
-    if (pass + fail + skip > 0) return counts(pass, fail, skip);
+    return pass + fail + skip > 0 ? counts(pass, fail, skip) : undefined;
+  },
+  parseFallbackCounts(out) {
     let okPkgs = 0, failPkgs = 0, saw = false;
     for (const line of out.split(/\r?\n/)) {
       if (/^\?\s+\S+\s+\[no test files\]/.test(line)) saw = true;
-      else if (/^ok\s+\S+\s+/.test(line)) { saw = true; if (!/\[no tests to run\]/.test(line)) okPkgs++; }
+      else if (/^ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))(?=\s|$)/.test(line)) {
+        saw = true;
+        if (!/\[no tests to run\]/.test(line)) okPkgs++;
+      }
       else if (/^FAIL\s+\S+/.test(line)) { saw = true; failPkgs++; }
     }
     return saw ? counts(okPkgs, failPkgs, 0) : undefined;

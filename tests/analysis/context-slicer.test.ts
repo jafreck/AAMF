@@ -56,11 +56,21 @@ describe('analysis/context-slicer', () => {
       apiSyntax: { declaration: /^\s*expose\s+/ },
     };
     const files = [
-      { path: 'src/thing.toyinc', content: 'expose count()\npub fn wrong() {}' },
+      { path: 'src/thing.toyinc', content: 'expose count(n = 10 // 2)\npub fn wrong() {}' },
       { path: 'src/other.unknown', content: 'pub fn also_wrong() {}' },
     ];
     expect(extractTargetApiSignatures(files)).toBe('');
-    expect(extractTargetApiSignatures(files, { languagePack: pack })).toBe('### `src/thing.toyinc`\n- `expose count()`');
+    expect(extractTargetApiSignatures(files, { languagePack: pack })).toBe('### `src/thing.toyinc`\n- `expose count(n = 10 // 2)`');
+  });
+
+  it('uses the file language for comments and does not join declarations across quoted parentheses', () => {
+    const result = extractTargetApiSignatures([
+      { path: 'api.py', content: 'def divide(n=10 // 2): # retain the default' },
+      { path: 'api.tsx', content: "export const prefix = 'https://example.test/(  draft'\nexport const next = `http://next` // strip this" },
+    ]);
+    expect(result).toContain('- `def divide(n=10 // 2):`');
+    expect(result).toContain("- `export const prefix = 'https://example.test/(  draft'`\n- `` export const next = `http://next` ``");
+    expect(result).not.toContain('strip this');
   });
   let workDir: string;
   let graph: SourceGraphSnapshot;
@@ -94,6 +104,18 @@ describe('analysis/context-slicer', () => {
 
   afterEach(async () => {
     await rm(workDir, { recursive: true, force: true });
+  });
+
+  it.each(['src/Conditional.cs', 'src/generated'])('honors indexed C# build directives in %s', (file) => {
+    const fileByPath = new Map(graph.fileByPath);
+    fileByPath.set(file, { ...graph.fileByPath.get('src/codec.c')!, path: file, language: 'csharp' });
+    const packet = sliceTaskContext({ ...task, sourceFiles: [file], symbolNames: [] }, { ...graph, fileByPath }, {
+      buildProfiles: [{ name: 'portable', defines: ['PORTABLE'] }],
+      readFileText: () => '#if PORTABLE\npublic class Api {}\n#endif',
+    });
+    expect(packet.buildProfileHints).toEqual([
+      { filePath: file, line: 1, directive: '#if PORTABLE', matchedProfiles: ['portable'], matchedDefines: ['PORTABLE'] },
+    ]);
   });
 
   it('includes 1-hop callers, callees, referenced types, skeleton refs, and #ifdef build-profile hints deterministically', () => {

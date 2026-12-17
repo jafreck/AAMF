@@ -1,5 +1,5 @@
 import type { LanguagePackMetadata } from '../types.js';
-import { managedApiSyntax } from '../api-syntax.js';
+import { managedApiSyntax, preprocessorDirective } from '../api-syntax.js';
 import { dotnetTestOutput } from '../test-reporters.js';
 
 /** Managed-runtime and functional built-in Language Pack metadata (C#, Java, Kotlin, Scala, Elixir, Haskell, Dart). */
@@ -7,6 +7,7 @@ export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'csharp',
     apiSyntax: managedApiSyntax,
+    buildProfileDirective: preprocessorDirective,
     testOutputs: [dotnetTestOutput],
     testPathPatterns: [/Tests?\.cs$/],
     lintSuppression: /^\s*#pragma\s+warning\s+disable\b/i,

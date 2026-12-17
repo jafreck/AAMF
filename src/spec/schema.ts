@@ -395,9 +395,19 @@ export const LanguageCacheSeedSchema = z.object({
   stripPaths: z.array(z.string().min(1)).optional(),
 }).strict();
 
+const LanguagePolicyRegexSchema = z.string().min(1).refine((value) => {
+  try {
+    new RegExp(value);
+    return true;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return false;
+  }
+}, 'Invalid regular expression');
+
 export const LanguagePolicyPatternsSchema = z.object({
-  stubPatterns: z.array(z.string().min(1)).optional(),
-  ffiPatterns: z.array(z.string().min(1)).optional(),
+  stubPatterns: z.array(LanguagePolicyRegexSchema).optional(),
+  ffiPatterns: z.array(LanguagePolicyRegexSchema).optional(),
   prohibitedDepsManifestKey: z.string().min(1).optional(),
 }).strict();
 

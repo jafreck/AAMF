@@ -56,7 +56,7 @@ Workspace-scoped verification is grouped under `src/verification/workspace/`; St
 
 The import-boundary tests parse TypeScript so type imports, re-exports, import assignments, and literal dynamic imports are checked alongside ordinary imports.
 
-To add a language, declare its conventions in a pack and implement any missing [capabilities](../src/languages/types.ts) in `src/languages/`, not in pipeline stages. No API signatures are inferred without a matching syntax capability. Verification prefers the selected pack's test reporters; recognized output from shared or explicitly configured tools can use another registered reporter. Unrecognized output does not establish passing test evidence. Manifest parsing and lockfile coupling use the actual manifest filename so secondary toolchains in the same tree remain protected. Adding a pack does not by itself add a Lore indexer, a dependency parser, or a test reporter.
+To add a language, declare its conventions in a pack and implement any missing [capabilities](../src/languages/types.ts) in `src/languages/`, not in pipeline stages. No API signatures are inferred without a matching syntax capability. Verification uses the selected pack's structured test reporters first, then other registered structured reporters, before trying less-specific output formats. Unrecognized output does not establish passing test evidence. Diff checks use the syntax applicable to changed files, including secondary languages; manifest parsing and lockfile coupling use the actual manifest filename. Adding a pack does not by itself add a Lore indexer, a dependency parser, or a test reporter.
 
 ## Run State
 

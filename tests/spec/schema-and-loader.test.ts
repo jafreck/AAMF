@@ -13,6 +13,15 @@ import {
   resolvePolicySpec,
 } from '../../src/spec/index.js';
 
+it('rejects malformed custom language policy regexes before migration starts', () => {
+  expect(() => parseMigrationSpec({
+    projectName: 'custom-policy',
+    source: { path: '/source', language: 'c' },
+    target: { outputPath: '/target', language: 'toy' },
+    languages: { toy: { policyPatterns: { ffiPatterns: ['['] } } },
+  })).toThrow(/ffiPatterns.*Invalid regular expression/);
+});
+
 it('rejects unsupported Claude controls in configured overrides without restricting Copilot', () => {
   const overrides = { retryEscalation: { effort: 'minimal' }, byRole: { auditor: { context: 'long_context' } } };
   const result = AgentsSpecSchema.safeParse({ ...overrides, runtime: 'claude-code' });

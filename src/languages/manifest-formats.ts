@@ -67,6 +67,22 @@ function scanCargoDependencies(content: string): ManifestDependency[] {
 
 const packageJsonDependencySections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 
+export function declaresJsonDependency(content: string, name: string): boolean | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object') return false;
+  const lower = name.toLowerCase();
+  return packageJsonDependencySections.some((section) => {
+    const block: unknown = Reflect.get(parsed, section);
+    return !!block && typeof block === 'object' && Object.keys(block).some((key) => key.toLowerCase() === lower);
+  });
+}
+
 function scanPackageJsonDependencies(content: string): ManifestDependency[] {
   let parsed: unknown;
   try {
@@ -121,21 +137,7 @@ export const packageJsonManifest: LanguageManifestFormat = {
   generatedLockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'],
   externalDependencies: scanPackageJsonDependencies,
   declaresExternalTarget: (content) => /"bin"\s*:/.test(content),
-  declaresDependency(content, name) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(content);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      return undefined;
-    }
-    if (!parsed || typeof parsed !== 'object') return false;
-    const lower = name.toLowerCase();
-    return packageJsonDependencySections.some((section) => {
-      const block: unknown = Reflect.get(parsed, section);
-      return !!block && typeof block === 'object' && Object.keys(block).some((key) => key.toLowerCase() === lower);
-    });
-  },
+  declaresDependency: declaresJsonDependency,
 };
 
 export const goManifest: LanguageManifestFormat = {

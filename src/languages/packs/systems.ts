@@ -1,10 +1,10 @@
 import type { LanguagePackMetadata } from '../types.js';
-import { rustApiSyntax } from '../api-syntax.js';
+import { preprocessorDirective, rustApiSyntax } from '../api-syntax.js';
 import { cargoTestOutput } from '../test-reporters.js';
 import { cargoManifest } from '../manifest-formats.js';
 
 const cFamilySyntax = {
-  buildProfileDirective: /^\s*#\s*(?:if|ifdef|ifndef|elif|define|undef)\b/,
+  buildProfileDirective: preprocessorDirective,
   riskSyntax: {
     externalAbi: /__declspec\s*\(\s*dllexport/i,
     ffiContext: /\b(?:c_void|c_char|c_int|HRESULT|GUID|IUnknown)\b/,
@@ -196,6 +196,7 @@ core`,
   },
   {
     id: 'zig',
+    riskSyntax: { externalAbi: /@export\b/i },
     aliases: [],
     sourceExtension: '.zig',
     usesSrcSubdir: true,

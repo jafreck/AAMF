@@ -14,6 +14,17 @@ const TS_PACK = resolveLanguageMetadata('typescript');
 const CSHARP_PACK = resolveLanguageMetadata('csharp');
 
 describe('classifyUnifiedDiff (fail-closed generic diff classifier)', () => {
+  it('uses secondary source syntax and distinguishes test suppressions from production suppressions', () => {
+    const diff = ['tools/loader.py', 'tools/test_loader.py'].map((path) =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+# noqa: F401\n`,
+    ).join('');
+    const result = classifyUnifiedDiff(diff, { strictLintPolicy: true, languagePack: RUST_PACK });
+    expect(result.addedLintSuppressions).toMatchObject([
+      { filePath: 'tools/loader.py', isTestFile: false },
+      { filePath: 'tools/test_loader.py', isTestFile: true },
+    ]);
+    expect(result.rejectedLintSuppressions.map((hit) => hit.filePath)).toEqual(['tools/loader.py']);
+  });
   it('classifies empty or pure whitespace/indentation edits as whitespace-only', () => {
     expect(classifyUnifiedDiff('').overall).toBe('whitespace-only');
 
@@ -251,6 +262,19 @@ describe('ownedPathGuardGate', () => {
 });
 
 describe('prohibitedDepsGate', () => {
+  it('does not conflate JSON configuration values with dependency declarations', async () => {
+    const result = await prohibitedDepsGate.run({
+      treeOid: TREE_OID,
+      prohibitedDependencies: ['legacy'],
+      languagePack: TS_PACK,
+      manifests: [
+        { path: 'tsconfig.json', content: '{"compilerOptions":{"types":["legacy"]}}' },
+        { path: 'package.json', content: '{"devDependencies":{"legacy":"1"}}' },
+        { path: 'malformed.json', content: '{"dependencies":{"legacy":' },
+      ],
+    });
+    expect(result.findings.map((finding) => finding.filePath)).toEqual(['package.json', 'malformed.json']);
+  });
   it('detects prohibited dependencies across Cargo.toml, package.json, and .csproj', async () => {
     const res = await prohibitedDepsGate.run({
       treeOid: TREE_OID,

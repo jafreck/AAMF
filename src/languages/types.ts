@@ -39,6 +39,9 @@ export interface LanguagePromptHints {
 
 export interface LanguageApiSyntax {
   readonly declaration: RegExp;
+  readonly lineComment?: string;
+  readonly apostropheIdentifiers?: boolean;
+  readonly backtickStrings?: boolean;
   readonly packageInternal?: RegExp;
   readonly testModule?: RegExp;
   readonly annotation?: RegExp;
@@ -81,9 +84,9 @@ export interface TestFailure {
 
 export interface LanguageTestOutput {
   readonly id: string;
-  /** Prefer more specific reports during auto-detection when no pack is selected. */
-  readonly fallback?: boolean;
   readonly parseCounts: (combinedOutput: string) => TestCounts | undefined;
+  /** Less-specific summaries, considered only when no structured report matched. */
+  readonly parseFallbackCounts?: (combinedOutput: string) => TestCounts | undefined;
   readonly passingNames?: (stdout: string) => readonly string[];
   readonly parseFailure?: (line: string) => TestFailure | undefined;
   readonly isSummary?: (line: string) => boolean;

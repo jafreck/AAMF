@@ -56,6 +56,15 @@ function makeLowRiskInput(overrides: Partial<RiskEvaluationInput> = {}): RiskEva
 }
 
 describe('evaluateTaskRisk (Tier 1 host-deterministic risk gate)', () => {
+  it('uses secondary source risk rules without mistaking foreign syntax for the target language', () => {
+    const diff = (path: string, text: string) =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+${text}`;
+    const options = { languagePack: RUST_PACK, preferLiveDiffForConcurrency: true };
+    const nativeHost = diff('interop.cs', '[DllImport("native")]');
+    expect(evaluateTaskRisk(makeLowRiskInput({ ...options, unifiedDiff: nativeHost })).reasons).toContain('concurrency-unsafe-or-platform');
+    const script = diff('config.ts', 'const unsafe = false;');
+    expect(evaluateTaskRisk(makeLowRiskInput({ ...options, unifiedDiff: script })).requiresImmediateAudit).toBe(false);
+  });
   it('does not infer passing evidence from ignored inline tests or changed test files', () => {
     const diff = ['diff --git a/crates/core/src/math.rs b/crates/core/src/math.rs', '--- a/crates/core/src/math.rs', '+++ b/crates/core/src/math.rs', '@@ -1,2 +1,2 @@', ' unsafe fn preexisting() {}', '-let a = 0;', '+let a = 1;'].join('\n');
     expect(evaluateTaskRisk(makeLowRiskInput({ unifiedDiff: diff, independentTestsPassed: 0, preferLiveDiffForConcurrency: true })).reasons).toEqual(['missing-independent-test-evidence']);

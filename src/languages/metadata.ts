@@ -300,9 +300,17 @@ function collectAllPacks(customPacks?: LanguagePackOverrides): LanguagePackMetad
   return packs;
 }
 
-export function isPackSourceFile(pack: LanguagePackMetadata, path: string): boolean {
+export type SourceFilePack = Partial<Pick<LanguagePackMetadata, 'sourceExtension' | 'sourceExtensions'>>;
+
+export function isPackSourceFile(pack: SourceFilePack, path: string): boolean {
   const lower = path.toLowerCase();
-  return [pack.sourceExtension, ...(pack.sourceExtensions ?? [])].some((ext) => lower.endsWith(ext.toLowerCase()));
+  return [pack.sourceExtension, ...(pack.sourceExtensions ?? [])].some((ext) => ext && lower.endsWith(ext.toLowerCase()));
+}
+
+export function getSourceFilePacks(path: string): readonly LanguagePackMetadata[] {
+  const lower = path.toLowerCase();
+  return BUILT_IN_LANGUAGE_METADATA.filter((pack) => isPackSourceFile(pack, lower)
+    || pack.sharedDefinitionSuffixes?.some((suffix) => lower.endsWith(suffix)));
 }
 
 export function isModuleEntryFile(path: string, pack?: Pick<LanguagePackMetadata, 'unitRootBarrels' | 'moduleEntryNames'>): boolean {

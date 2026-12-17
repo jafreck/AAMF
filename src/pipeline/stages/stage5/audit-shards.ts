@@ -607,6 +607,7 @@ export function didChangesInvalidateShard(
   changedFiles: ReadonlySet<string>,
   allUnitTargetPaths: readonly string[],
   checkedFiles: readonly string[] = [],
+  pack?: DiffSyntaxPack,
 ): boolean {
   if (changedFiles.size === 0) return false;
   if (shard.kind === 'workspace' || shard.watchedPaths.includes('*')) return true;
@@ -623,7 +624,7 @@ export function didChangesInvalidateShard(
     if (shard.watchedPaths.some((prefix) =>
       isPathInsidePrefix(file, prefix) && !(shard.unitId && prefix === unitTarget && ownedByChild(file)))) return true;
     if (unitFiles && unitTarget && isPathInsidePrefix(file, unitTarget) && !ownedByChild(file)
-      && !unitFiles.has(file) && !isTestFilePath(file)) return true;
+      && !unitFiles.has(file) && !isTestFilePath(file, undefined, pack)) return true;
     if (shard.watchWorkspaceRoot && !allUnitTargetPaths.some((up) => isPathInsidePrefix(file, up))) {
       return true;
     }

@@ -242,7 +242,7 @@ export async function runStage5AuditConvergenceLoop(
       if (!st) continue;
       if (
         st.lastPassed
-        && didChangesInvalidateShard(shard, finalChangedFiles, auditState.allUnitTargetPaths, st.lastCheckedFiles)
+        && didChangesInvalidateShard(shard, finalChangedFiles, auditState.allUnitTargetPaths, st.lastCheckedFiles, ctx.languagePack)
       ) {
         st.discoveryPassesRun = 0;
         st.lastAuditedTree = undefined;

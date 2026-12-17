@@ -1,19 +1,23 @@
-import { BUILT_IN_LANGUAGE_METADATA } from './metadata.js';
+import { BUILT_IN_LANGUAGE_METADATA, getSourceFilePacks, isPackSourceFile, type SourceFilePack } from './metadata.js';
 import type { LanguagePackMetadata } from './types.js';
 
-export type DiffSyntaxPack = Pick<LanguagePackMetadata, 'testPathPatterns' | 'lintSuppression'>;
+export type DiffSyntaxPack = Pick<LanguagePackMetadata, 'testPathPatterns' | 'lintSuppression'> & SourceFilePack;
 
 const conventionalTestPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[^/]+$/i;
 
 export function isTestFilePath(path: string, extra?: readonly RegExp[], pack?: DiffSyntaxPack): boolean {
   if (!path || path === '/dev/null') return false;
-  const packs = pack ? [pack] : BUILT_IN_LANGUAGE_METADATA;
   return conventionalTestPath.test(path) || (extra?.some((pattern) => pattern.test(path)) ?? false)
-    || packs.some((candidate) => candidate.testPathPatterns?.some((pattern) => pattern.test(path)));
+    || (pack?.testPathPatterns?.some((pattern) => pattern.test(path)) ?? false)
+    || BUILT_IN_LANGUAGE_METADATA.some((candidate) => candidate.testPathPatterns?.some((pattern) => pattern.test(path)));
 }
 
-export function isLintSuppression(line: string, pack?: DiffSyntaxPack): boolean {
-  return (pack ? [pack] : BUILT_IN_LANGUAGE_METADATA).some((candidate) => candidate.lintSuppression?.test(line));
+export function isLintSuppression(line: string, path: string, pack?: DiffSyntaxPack): boolean {
+  const builtIns = getSourceFilePacks(path);
+  const useSupplied = pack && (!pack.sourceExtension || !builtIns.length || isPackSourceFile(pack, path));
+  return (useSupplied && pack.lintSuppression?.test(line) === true)
+    || (builtIns.length ? builtIns : pack ? [] : BUILT_IN_LANGUAGE_METADATA)
+      .some((candidate) => candidate.lintSuppression?.test(line));
 }
 
 export const unambiguousLineComment =
