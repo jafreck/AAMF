@@ -377,6 +377,61 @@ export async function scaffoldTypeScript(
   }
 }
 
+async function scaffoldJavaScript(
+  options: ScaffoldOptions,
+  result: ScaffoldResult,
+  logger: Logger,
+): Promise<void> {
+  const { outputPath, compilationUnits, projectName } = options;
+  const names = buildNpmPackageNameMap(compilationUnits, projectName);
+  const rootUnit = compilationUnits.find(u => isRootTargetPath(u.targetPath));
+  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+  if (!rootUnit && subUnits.length === 0) return;
+
+  const workspaces = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
+  const entrypoint = { main: 'src/index.js', exports: './src/index.js' };
+  const checkEntry = 'node --check src/index.js';
+  const workspaceBuild = 'npm run build --workspaces --if-present';
+  const build = [rootUnit ? checkEntry : '', workspaces.length ? workspaceBuild : ''].filter(Boolean).join(' && ');
+  const workspaceLint = 'npm run lint --workspaces --if-present';
+  const lint = [rootUnit ? checkEntry : '', workspaces.length ? workspaceLint : ''].filter(Boolean).join(' && ');
+  const writePackage = async (dir: string, pkg: object): Promise<void> => {
+    await writeFileSafe(join(dir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, result);
+  };
+  const writeEntry = async (dir: string): Promise<void> => {
+    await mkdirSafe(join(dir, 'src'), result);
+    await writeFileSafe(join(dir, 'src', 'index.js'), '', result);
+  };
+  const defaults = { version: '0.1.0', type: 'module' };
+  await writePackage(outputPath, {
+    name: (rootUnit && names.get(rootUnit.id)) || sanitizeNpmNameSegment(projectName, 'project'),
+    ...defaults,
+    private: true,
+    ...(rootUnit ? entrypoint : {}),
+    ...(workspaces.length ? { workspaces } : {}),
+    scripts: { build, lint, test: 'node --test' },
+  });
+  if (rootUnit) await writeEntry(outputPath);
+
+  for (const unit of subUnits) {
+    const path = normalizeTargetPath(unit.targetPath);
+    const dir = join(outputPath, path);
+    await writeEntry(dir);
+    const dependencies = Object.fromEntries(unit.dependsOn
+      .map(id => subUnits.find(dep => dep.id === id && dep.id !== unit.id))
+      .filter((dep): dep is CompilationUnitSpec => dep !== undefined)
+      .map(dep => [names.get(dep.id) ?? resolveNpmPackageName(dep, projectName), '*']));
+    await writePackage(dir, {
+      name: names.get(unit.id) ?? resolveNpmPackageName(unit, projectName),
+      ...defaults,
+      ...entrypoint,
+      scripts: { build: checkEntry, lint: checkEntry, test: 'node --test' },
+      dependencies,
+    });
+    logger.debug(`Scaffolded JavaScript package: ${path} (${unit.name})`);
+  }
+}
+
 export async function scaffoldPython(
   options: ScaffoldOptions,
   result: ScaffoldResult,
@@ -446,7 +501,7 @@ export const BUILT_IN_SCAFFOLDERS: Readonly<Record<string, LanguageScaffoldFn>> 
   csharp: scaffoldCSharp,
   go: scaffoldGo,
   typescript: scaffoldTypeScript,
-  javascript: scaffoldTypeScript,
+  javascript: scaffoldJavaScript,
   python: scaffoldPython,
 };
 

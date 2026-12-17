@@ -9,7 +9,7 @@ AAMF analyzes the source code and helps agents create a migration plan. Agents t
 ## Ownership Boundaries
 
 - **[Cadre](https://github.com/jafreck/CADRE) (`@cadre-dev/framework`)** runs the flow: Ready-DAG scheduling, loops and gates, subprocess lifecycle, OS confinement, worktree pooling, cancellation and checkpoint contracts.
-- **Lore (`@jafreck/lore`)** owns SCIP structural indexing, symbol/call/type graph queries, structural clustering and the in-process MCP servers agents query.
+- **Lore (`@jafreck/lore`)** owns SCIP structural indexing, symbol/call/type graph queries, structural clustering and the in-process MCP servers agents query. The [advisory target index](../src/analysis/target-index.ts) materializes the published Git tree, not the live checkout; tree diffs account for deleted files during incremental updates.
 - **AAMF** owns migration policy: the `MigrationSpec`, Language Packs, decomposition and context slicing, role prompts and model routing, the Git ref authority and run ledger, the verification pyramid and obligation ledger, and reports.
 
 AAMF performs no LLM reasoning itself. Stages use `launchStageAgent` to bind the source, worktree, cache, MCP servers and cancellation signal. AAMF selects the model and enforces concurrency and token budgets. Every physical attempt, including retries and replay, goes through Cadre's `AgentLauncher.launchAgent` and shared rate-limit gate. The AAMF backend uses the host sandbox supplied by Cadre, preserving the lease environment and recording one usage receipt per attempt.

@@ -244,6 +244,19 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(res.invocation.attempt).toBe(1);
   });
 
+  it('forwards supported Claude effort and rejects unsupported model controls', async () => {
+    const adapter = new ClaudeCodeBackendAdapter();
+    const req = { role: 'auditor' as const, capabilities: ROLE_REGISTRY.auditor.capabilities, prompt: await makePrompt('auditor') };
+    const model = { model: 'claude-sonnet-5-5', tier: 'balanced' as const };
+    const { args } = adapter.buildCommand({ ...req, model: { ...model, effort: 'xhigh', context: 'default' } });
+    expect(args.slice(args.indexOf('--effort'), args.indexOf('--effort') + 2)).toEqual(['--effort', 'xhigh']);
+    const maxArgs = adapter.buildCommand({ ...req, model: { ...model, effort: 'max' } }).args;
+    expect(maxArgs.slice(maxArgs.indexOf('--effort'), maxArgs.indexOf('--effort') + 2)).toEqual(['--effort', 'max']);
+    expect(args).not.toContain('--context');
+    expect(() => adapter.buildCommand({ ...req, model: { ...model, effort: 'none' } })).toThrow(/does not support reasoning effort/);
+    expect(() => adapter.buildCommand({ ...req, model: { ...model, context: 'long_context' } })).toThrow(/does not support context/);
+  });
+
   it('translates capabilities and 3-layer prompts for claude-code and parses Claude JSON envelopes', async () => {
     const adapter = new ClaudeCodeBackendAdapter();
     const auditorPrompt = await makePrompt('auditor');
