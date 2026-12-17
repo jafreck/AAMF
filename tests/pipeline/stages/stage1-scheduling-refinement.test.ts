@@ -887,7 +887,7 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
               outputFiles: [],
               units: [
                 { id: 'alpha', name: 'Alpha', targetPath: 'crates/alpha', sourceFiles: ['src/a.c'], dependsOn: [] },
-                { id: 'beta', name: 'Beta', targetPath: 'crates/beta', sourceFiles: ['src/b.c'], dependsOn: ['alpha'] },
+                { id: 'beta', name: 'Beta', targetPath: 'crates/beta', sourceFiles: ['src/b.c'], dependsOn: ['alpha'], externalContract: 'BETA_EXPLICIT_PUBLIC_ABI' },
               ],
               patterns: '# Patterns\nClean traits.',
               // Custom charter omitting the cycleBreak & boundaryContract text to verify Stage 1 preserves them!
@@ -967,7 +967,9 @@ describe.concurrent('Stage 1 scheduling refinement, UTF-8 prompt budgeting, and 
     ]);
     expect(frozenPlan.boundaryContracts?.some((bc) => bc.contract === boundaryContractText)).toBe(true);
     expect(frozenPlan.boundaryContracts?.some((bc) => bc.contract === 'SECOND_ALPHA_CONTRACT')).toBe(true);
+    expect(frozenPlan.boundaryContracts?.some((bc) => bc.unitId === 'beta' && bc.contract === 'BETA_EXPLICIT_PUBLIC_ABI')).toBe(true);
     expect(frozenPlan.units.find(u => u.id === 'alpha')?.externalContract).toBeUndefined();
+    expect(frozenPlan.units.find(u => u.id === 'beta')?.externalContract).toBe('BETA_EXPLICIT_PUBLIC_ABI');
     expect(run1.stage3?.certifiedUnits.map((c) => c.unitId)).toEqual(['alpha']);
 
     // 3. Initial run unit `alpha` prompt received the cycleBreak in Layer 2!

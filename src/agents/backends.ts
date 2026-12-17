@@ -24,7 +24,7 @@ import {
   type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
 import type { AgentCapability, AgentRole } from '../spec/contracts.js';
-import { claudeModelControlError, type AgentRuntime } from '../spec/schema.js';
+import { claudeModelControlError, mapClaudeEffort, type AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
 import { hasCompleteAamfJsonBlock } from './role-schemas.js';
@@ -525,7 +525,7 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     if (req.model.effort !== undefined) {
       const error = claudeModelControlError('effort', req.model.effort);
       if (error) throw new Error(error);
-      args.push('--effort', req.model.effort);
+      args.push('--effort', mapClaudeEffort(req.model.effort));
     }
     if (typeof req.model.context === 'string') {
       const error = claudeModelControlError('context', req.model.context);

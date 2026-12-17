@@ -10,7 +10,7 @@ import {
 import { parseMigrationSpec } from '../../src/spec/loader.js';
 import type { TaskSpec } from '../../src/spec/contracts.js';
 
-function makeSpec(allowExternalDependencies = true) {
+function makeSpec(allowExternalDependencies = true, allowedDependencies?: string[]) {
   return parseMigrationSpec({
     projectName: 'codec-mig',
     source: {
@@ -29,6 +29,7 @@ function makeSpec(allowExternalDependencies = true) {
       style: 'native-rewrite',
       apiCompatibility: 'strict',
       allowExternalDependencies,
+      ...(allowedDependencies !== undefined ? { allowedDependencies } : {}),
       prohibitedDependencies: ['unsafe-c-wrapper'],
       nonFunctionalRequirements: ['Zero panics on untrusted input'],
       waivers: [
@@ -81,11 +82,20 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     for (const role of ['architect', 'implementer', 'auditor', 'resolver', 'e2e-tester', 'doc-writer'] as const) {
       const prompt = await assembler.assemble({ role });
       expect(prompt.systemPrefix).toContain('External Dependencies**: disabled');
-      expect(prompt.systemPrefix).toContain('do not add external dependencies');
-      expect(prompt.systemPrefix).toContain('target standard-library facilities only');
+      expect(prompt.systemPrefix).toContain('allowExternalDependencies=false');
+      expect(prompt.systemPrefix).toContain('do not add unlisted external dependencies');
+      expect(prompt.systemPrefix).toContain('explicitly allowed dependencies (allowedDependencies), workspace packages, and target standard-library facilities are permitted');
     }
     const enabled = await new PromptAssembler(makeSpec()).assemble({ role: 'implementer' });
     expect(enabled.systemPrefix).toContain('External Dependencies**: allowed by policy');
+    expect(enabled.systemPrefix).toContain('unlisted dependencies are not forbidden by this setting');
+    const explicit = await new PromptAssembler(makeSpec(false, ['serde', 'chrono'])).assemble({ role: 'implementer' });
+    expect(explicit.systemPrefix).toContain('Allowed Dependencies**: chrono, serde');
+    expect(explicit.systemPrefix).toContain('explicitly allowed dependencies');
+    expect(explicit.systemPrefix).toContain('Prohibited Dependencies**: unsafe-c-wrapper');
+    expect(explicit.systemPrefix).not.toContain('target standard-library facilities only');
+    const none = await new PromptAssembler(makeSpec(false, [])).assemble({ role: 'implementer' });
+    expect(none.systemPrefix).toContain('Allowed Dependencies**: (none)');
   });
 
   it('invalidates explicit Layer 2 updates across roles while preserving stable hashes', async () => {

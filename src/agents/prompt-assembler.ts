@@ -135,7 +135,9 @@ function compilePolicySection(spec: MigrationSpec): string {
     `- **FFI Policy**: ${policy.ffi}`,
     `- **API Compatibility**: ${policy.apiCompatibility}`,
     `- **Strict Dead-Code Lint**: ${policy.strictDeadCodeLint ? 'enabled' : 'disabled'}`,
-    `- **External Dependencies**: ${policy.allowExternalDependencies ? 'allowed by policy' : 'disabled — do not add external dependencies; use workspace packages or target standard-library facilities only'}`,
+    `- **External Dependencies**: ${policy.allowExternalDependencies
+      ? 'allowed by policy (allowExternalDependencies=true); unlisted dependencies are not forbidden by this setting'
+      : 'disabled (allowExternalDependencies=false) — do not add unlisted external dependencies; explicitly allowed dependencies (allowedDependencies), workspace packages, and target standard-library facilities are permitted'}`,
   ];
 
   if (policy.prohibitedDependencies.length > 0) {

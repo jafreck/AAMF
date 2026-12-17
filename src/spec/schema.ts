@@ -269,10 +269,14 @@ export const ModelProfileSchema = z.object({
 
 export type ModelProfile = z.infer<typeof ModelProfileSchema>;
 
-/** Claude Code has a native --effort flag but no generic context-selection flag. */
+/** Claude Code calls Copilot's extra-high effort "max" and has no generic context-selection flag. */
+export function mapClaudeEffort(effort: EffortLevel): EffortLevel {
+  return effort === 'xhigh' ? 'max' : effort;
+}
+
 export function claudeModelControlError(control: 'effort' | 'context', value: string): string | undefined {
-  if (control === 'effort' && !['low', 'medium', 'high', 'max'].includes(value)) {
-    return `Claude Code does not support reasoning effort "${value}"; supported values: low, medium, high, max`;
+  if (control === 'effort' && !['low', 'medium', 'high', 'xhigh', 'max'].includes(value)) {
+    return `Claude Code does not support reasoning effort "${value}"; supported values: low, medium, high, xhigh (maps to max), max`;
   }
   if (control === 'context' && value !== 'default') {
     return `Claude Code does not support context "${value}"; omit it, use null, or use "default" for the CLI default`;

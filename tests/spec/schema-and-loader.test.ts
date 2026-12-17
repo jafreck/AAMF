@@ -139,8 +139,10 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
 
   it('rejects unsupported Claude controls while preserving Copilot controls and explicit replay opt-in', () => {
     const withAgents = (agents: Record<string, unknown>) => parseMigrationSpec({ ...minimalConfig, agents });
-    expect(() => withAgents({ runtime: 'claude-code', tiers: { frontier: { model: 'frontier', effort: 'xhigh' } } }))
-      .toThrow(/Claude Code does not support reasoning effort "xhigh"/);
+    expect(() => withAgents({ runtime: 'claude-code', tiers: { frontier: { model: 'frontier', effort: 'minimal' } } }))
+      .toThrow(/Claude Code does not support reasoning effort "minimal"/);
+    expect(withAgents({ runtime: 'claude-code', tiers: { frontier: { model: 'frontier', effort: 'xhigh' } } }).agents.tiers.frontier)
+      .toMatchObject({ effort: 'xhigh' });
     expect(() => withAgents({ runtime: 'claude-code', byRole: { implementer: { context: 'long_context' } } }))
       .toThrow(/Claude Code does not support context "long_context"/);
     expect(withAgents({ runtime: 'claude-code', tiers: { frontier: { model: 'frontier', effort: 'max', context: 'default' } } }).agents.tiers.frontier)

@@ -12,11 +12,12 @@
  */
 
 import type { AgentRole, ModelTier, TaskDifficulty } from '../spec/contracts.js';
-import type {
-  EffortLevel,
-  MigrationSpec,
-  ModelProfile,
-  RoleModelOverride,
+import {
+  mapClaudeEffort,
+  type EffortLevel,
+  type MigrationSpec,
+  type ModelProfile,
+  type RoleModelOverride,
 } from '../spec/schema.js';
 import { ROLE_REGISTRY } from './roles.js';
 
@@ -72,6 +73,12 @@ function maxEffort(
   if (a === undefined) return b;
   if (b === undefined) return a;
   return EFFORT_RANK[b] > EFFORT_RANK[a] ? b : a;
+}
+
+function normalizeRuntimeEffort(spec: MigrationSpec, resolved: ResolvedModel): ResolvedModel {
+  return spec.agents.runtime === 'claude-code' && resolved.effort !== undefined
+    ? { ...resolved, effort: mapClaudeEffort(resolved.effort) }
+    : resolved;
 }
 
 function applyOverride(
@@ -180,7 +187,7 @@ export function resolveAgentModel(
   // a fallback for an attempt with no active configuration.
   if (escalationActive) {
     resolved = applyMonotonicEscalation(spec, resolved, escalation);
-    return resolved;
+    return normalizeRuntimeEffort(spec, resolved);
   }
 
   if (
@@ -193,13 +200,13 @@ export function resolveAgentModel(
   ) {
     const balancedProfile = spec.agents.tiers.balanced;
     const escalatedEffort = maxEffort(balancedProfile.effort, 'xhigh');
-    return {
+    return normalizeRuntimeEffort(spec, {
       tier: 'balanced',
       model: balancedProfile.model,
       ...(escalatedEffort !== undefined ? { effort: escalatedEffort } : {}),
       ...(balancedProfile.context !== undefined ? { context: balancedProfile.context } : {}),
-    };
+    });
   }
 
-  return resolved;
+  return normalizeRuntimeEffort(spec, resolved);
 }

@@ -274,15 +274,16 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
   | {
       readonly ok: false;
       readonly role: R;
-      readonly errorKind: LaunchFailureKind;
       readonly outcome?: 'needs-review';
       readonly error: string;
-      readonly output?: RoleOutputMap[R];
       readonly rawText: string;
       readonly model: ResolvedModel;
       readonly invocation: InvocationRecord;
       readonly transportRetries: number;
-    };
+    } & (
+      | { readonly errorKind: 'semantic'; readonly output: RoleOutputMap[R] }
+      | { readonly errorKind: Exclude<LaunchFailureKind, 'semantic'>; readonly output?: undefined }
+    );
 
 /** A review may hand off evidence or a structured API/repair action, but cannot pass an audit or E2E role implicitly. */
 function actionableReview<R extends AgentRole>(role: R, output: RoleOutputMap[R]): boolean {
@@ -559,7 +560,7 @@ export class AgentLauncher {
     let usage: BackendParsedOutput | undefined;
 
     let finalRawText = '';
-    let failureKind: LaunchFailureKind | undefined;
+    let failureKind: Exclude<LaunchFailureKind, 'semantic'> | undefined;
     let failureError: string | undefined;
 
     const sessionId = req.sessionId ?? this.sessionId;

@@ -310,13 +310,16 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       expect(cmd.args.slice(cmd.args.indexOf('--effort'), cmd.args.indexOf('--effort') + 2)).toEqual(['--effort', effort]);
       expect(cmd.args).not.toContain('--context');
     }
+    const extraHigh = claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', effort: 'xhigh' } });
+    expect(extraHigh.args.slice(extraHigh.args.indexOf('--effort'), extraHigh.args.indexOf('--effort') + 2)).toEqual(['--effort', 'max']);
     expect(claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', context: null } }).args).not.toContain('--context');
-    for (const effort of ['none', 'minimal', 'xhigh'] as const) {
+    for (const effort of ['none', 'minimal'] as const) {
       expect(() => claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', effort } })).toThrow(/does not support reasoning effort/);
     }
     expect(() => claude.buildCommand({ ...base, model: { model: 'claude', tier: 'balanced', context: 'long_context' } })).toThrow(/does not support context/);
     const copilot = new CopilotBackendAdapter().buildCommand({ ...base, model: { model: 'gpt', tier: 'balanced', effort: 'xhigh', context: 'long_context' } });
     expect(copilot.args).toContain('--reasoning-effort');
+    expect(copilot.args[copilot.args.indexOf('--reasoning-effort') + 1]).toBe('xhigh');
     expect(copilot.args.slice(copilot.args.indexOf('--context'), copilot.args.indexOf('--context') + 2)).toEqual(['--context', 'long_context']);
   });
 
@@ -474,6 +477,21 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 });
 
 describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
+  it('dispatches Claude localized implementer fallback with max instead of Copilot xhigh', async () => {
+    const exec = vi.fn(async (_req: SandboxExecRequest): Promise<SandboxExecResult> => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ type: 'result', is_error: false, result: `\`\`\`aamf-json\n${JSON.stringify({ status: 'completed', summary: 'fixed', taskId: 't' })}\n\`\`\`` }),
+      stderr: '', durationMs: 1, timedOut: false,
+    }));
+    const launcher = new AgentLauncher({ spec: makeSpec({ runtime: 'claude-code' }), sandbox: { confined: true, exec } });
+    const result = await launcher.launch({ role: 'implementer', stage: 3, generation: 0, prompt: await makePrompt('implementer'), cwd: '/work',
+      taskId: 't', difficulty: 'high', attempt: 2, retryKind: 'localized-fix' });
+    expect(result).toMatchObject({ ok: true, model: { tier: 'balanced', effort: 'max' } });
+    const args = exec.mock.calls[0]![0].args!;
+    expect(args[args.indexOf('--effort') + 1]).toBe('max');
+    expect(args).not.toContain('xhigh');
+  });
+
   it('does not silently succeed on needs-review and preserves actionable evidence or E2E defect intent', async () => {
     const launch = async (role: 'implementer' | 'auditor' | 'e2e-tester', payload: Record<string, unknown>) => {
       const launcher = new AgentLauncher({
@@ -495,8 +513,19 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     expect(noEvidence).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { passed: false } });
     const contradictory = await launch('auditor', { status: 'needs-review', summary: 'unverified pass', passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] } });
     expect(contradictory).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { passed: true } });
-    const e2e = await launch('e2e-tester', { status: 'needs-review', summary: 'production defect', notes: 'keep accurate test', outputFiles: ['tests/e2e.rs'] });
-    expect(e2e).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', output: { notes: 'keep accurate test', outputFiles: ['tests/e2e.rs'] } });
+    const e2ePayload = {
+      summary: 'production defect', notes: 'keep accurate test', outputFiles: ['tests/e2e.rs'],
+      suites: [{ name: 'regression', filePath: 'tests/e2e.rs', coveredUnits: ['core'], scenarios: ['empty input'] }],
+    };
+    const e2e = await launch('e2e-tester', { status: 'needs-review', ...e2ePayload });
+    expect(e2e).toMatchObject({ ok: false, errorKind: 'semantic', outcome: 'needs-review', invocation: { status: 'failed' },
+      output: { status: 'needs-review', ...e2ePayload } });
+    if (!e2e.ok && e2e.errorKind === 'semantic') {
+      expect(e2e.output.status).toBe('needs-review');
+      expect(e2e.output.outputFiles).toEqual(['tests/e2e.rs']);
+    }
+    const e2eFailed = await launch('e2e-tester', { status: 'failed', ...e2ePayload });
+    expect(e2eFailed).toMatchObject({ ok: false, errorKind: 'semantic', output: { status: 'failed', ...e2ePayload } });
     const api = { targetUnit: 'core', kind: 'additive', reason: 'missing API', proposedApi: 'pub fn core()' };
     expect(await launch('implementer', { status: 'needs-review', summary: 'API handoff', taskId: 'task', apiChangeRequest: api }))
       .toMatchObject({ ok: true, outcome: 'needs-review', output: { apiChangeRequest: api } });

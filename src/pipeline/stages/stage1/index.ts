@@ -48,6 +48,7 @@ function architectOutputToProposal(output: ArchitectOutput): ArchitectureProposa
     output.submoduleSplits !== undefined && Object.keys(output.submoduleSplits).length > 0;
   const hasCycleBreaks = output.cycleBreaks !== undefined && output.cycleBreaks.length > 0;
   const hasBoundaryContracts = output.boundaryContracts.length > 0;
+  // Canonical boundary contracts stay separate from explicit unit public ABI descriptions.
   return {
     units: output.units,
     ...(hasSplits ? { submoduleSplits: output.submoduleSplits } : {}),

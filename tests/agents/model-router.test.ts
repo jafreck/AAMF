@@ -323,6 +323,19 @@ describe('resolveAgentModel (single-pass v2 model router)', () => {
       difficulty: 'high', attempt: 2, retryKind: 'localized-fix',
     })).toEqual({ tier: 'balanced', model: 'balanced-model', effort: 'xhigh', context: 'default' });
 
+    const claude = makeSpec({ runtime: 'claude-code', tiers: {
+      balanced: { model: 'balanced-model', effort: 'medium' },
+      frontier: { model: 'frontier-model', effort: 'high' },
+    } });
+    expect(resolveAgentModel(claude, 'implementer', {
+      difficulty: 'high', attempt: 2, retryKind: 'localized-fix',
+    })).toEqual({ tier: 'balanced', model: 'balanced-model', effort: 'max' });
+    expect(resolveAgentModel(claude, 'implementer', {
+      difficulty: 'high', attempt: 2, retryKind: 'full',
+    })).toEqual({ tier: 'frontier', model: 'frontier-model', effort: 'high' });
+    expect(resolveAgentModel(makeSpec({ runtime: 'claude-code', byRole: { implementer: { effort: 'xhigh' } } }),
+      'implementer', { difficulty: 'low' }).effort).toBe('max');
+
     // Explicit byRole.implementer.model pin is respected and NOT downgraded to balanced
     const specPinned = makeSpec({
       tiers: {

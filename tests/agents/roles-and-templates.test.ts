@@ -149,6 +149,10 @@ describe('roles, templates, and schemas', () => {
 
     const resolverTemplate = await readFile(resolveTemplatePath('resolver'), 'utf-8');
     expect(resolverTemplate).toContain('differential regression test');
+    const implementerTemplate = await readFile(resolveTemplatePath('implementer'), 'utf-8');
+    expect(implementerTemplate).toContain('do not add unlisted external dependencies');
+    expect(implementerTemplate).toContain('explicitly allowed dependencies (`allowedDependencies`)');
+    expect(implementerTemplate).toContain('When external dependencies are enabled, unlisted dependencies are not forbidden');
   });
 
   it.each(AGENT_ROLES)('renders a deterministic JSON Schema summary for %s', (role: AgentRole) => {
