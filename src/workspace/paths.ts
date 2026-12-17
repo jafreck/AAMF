@@ -37,13 +37,6 @@ export function normalizeGitPath(path: string): string | undefined {
   return posix.normalize(path).replace(/\/+$/, '') || '.';
 }
 
-export function normalizeGitPath(path: string): string | undefined {
-  if (!path || path.includes('\0') || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.split('/').includes('..')) {
-    return undefined;
-  }
-  return posix.normalize(path).replace(/\/+$/, '') || '.';
-}
-
 export function isPathInsidePrefix(filePath: string, prefixPath: string): boolean {
   const file = normalizeGitPath(filePath);
   const owned = prefixPath === '' ? '.' : normalizeGitPath(prefixPath);
@@ -142,7 +135,7 @@ export function isPathUnderPrefix(filePath: string, prefix: string): boolean {
 }
 
 export function pathsOverlapHierarchy(a: string, b: string): boolean {
-  return isPathUnderPrefix(a, b) || isPathUnderPrefix(b, a);
+  return a !== '' && b !== '' && (isPathInsidePrefix(a, b) || isPathInsidePrefix(b, a));
 }
 
 /** Concrete repair prefixes win; an unusable list falls back to the file evidence. */

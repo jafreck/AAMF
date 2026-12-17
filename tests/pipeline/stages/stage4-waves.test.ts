@@ -3006,6 +3006,18 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       ownedPaths: ['crates/capi'],
       siblingOwnedPaths: ['crates/engine'],
     });
+    const literalUnits = [
+      { ...sampleUnits[0]!, targetPath: 'crates/engine' },
+      { ...sampleUnits[1]!, targetPath: ' crates/engine' },
+    ];
+    const literalBounds = resolveClusterPathBoundaries(
+      part.clusters.map((cluster) => ({ ...cluster, items: [] })),
+      literalUnits,
+    );
+    expect(literalBounds.get(capiCluster.clusterIndex)).toEqual({
+      ownedPaths: ['crates/engine'],
+      siblingOwnedPaths: [' crates/engine'],
+    });
     expect(
       filterFindingsForCluster(sampleAuditGate.findings, capiCluster, ['crates/capi']).map((f) => f.id),
     ).toEqual(['f-capi-1', 'f-capi-2']);

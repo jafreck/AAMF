@@ -21,7 +21,7 @@ export { boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage
 export { runWarmDeterministicGates } from '../../convergence/policy.js';
 export { buildStage4DeterministicGateSteps } from '../../../verification/workspace/gates.js';
 import {
-  buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, isPathUnderPrefix, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy,
+  buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, normalizeGitPath, normalizeRepoRelativePath, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath, pathsOverlapHierarchy,
 } from '../../../workspace/paths.js';
 export { normalizeRepoRelativePath, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { SpanStatus } from '../../../workspace/run-ledger.js';
@@ -306,7 +306,7 @@ export function partitionStage4FailureClusters(
   // union-find, without merging along static compilation-unit dependencies.
   const unitTargetPathById = new Map<string, string>();
   for (const unit of input.units ?? []) {
-    const norm = normalizeUnitTargetPath(unit.targetPath);
+    const norm = normalizeGitPath(unit.targetPath);
     if (norm) unitTargetPathById.set(unit.id, norm);
   }
 
@@ -572,7 +572,7 @@ export function resolveClusterPathBoundaries(
 ): ReadonlyMap<number, ClusterPathBoundaries> {
   const unitPathById = new Map<string, string>();
   for (const unit of units ?? []) {
-    const norm = normalizeUnitTargetPath(unit.targetPath);
+    const norm = normalizeGitPath(unit.targetPath);
     if (norm) unitPathById.set(unit.id, norm);
   }
   const ownedByCluster = new Map<number, string[]>();
@@ -586,7 +586,7 @@ export function resolveClusterPathBoundaries(
       for (const rp of item.repairPaths ?? []) {
         const normRp = normalizeUnitTargetPath(rp);
         if (!normRp) continue;
-        if (![...owned].some((own) => isPathUnderPrefix(normRp, own))) owned.add(normRp);
+        if (![...owned].some((own) => isPathInsidePrefix(normRp, own))) owned.add(normRp);
       }
     }
     ownedByCluster.set(cluster.clusterIndex, [...owned].sort());
@@ -634,13 +634,13 @@ export function filterFindingsForCluster<T extends GateFinding>(
     const explicitRepairPaths = effectiveRepairPaths({ repairPaths: f.repairPaths });
     if (explicitRepairPaths.length > 0) {
       return explicitRepairPaths.some((rp) =>
-        siblingOwnedPaths.some((sib) => isPathUnderPrefix(rp, sib)),
+        siblingOwnedPaths.some((sib) => isPathInsidePrefix(rp, sib)),
       );
     }
     if (!f.filePath) return false;
     const normFile = normalizeRepoRelativePath(f.filePath);
     if (!normFile) return false;
-    return siblingOwnedPaths.some((sib) => isPathUnderPrefix(normFile, sib));
+    return siblingOwnedPaths.some((sib) => isPathInsidePrefix(normFile, sib));
   };
   const assignedIds = new FindingIndex<true>();
   const subjectsByGate = new Map<string, Set<string>>();
@@ -682,7 +682,7 @@ export function filterFindingsForCluster<T extends GateFinding>(
       if (!normFile) return false;
       if (hasSubject(normFile) || hasSubject(f.filePath)) return true;
       if (f.line !== undefined && hasSubject(`${normFile}:${f.line}`)) return true;
-      if (ownedPaths.some((own) => isPathUnderPrefix(normFile, own))) return true;
+      if (ownedPaths.some((own) => isPathInsidePrefix(normFile, own))) return true;
     }
     return cluster.items.some(
       (item) =>
@@ -816,7 +816,7 @@ export function validateOwnershipBlockedFindings(
 
     if (
       input.boundaries.ownedPaths.length > 0
-      && validPaths.every((p) => input.boundaries.ownedPaths.some((own) => isPathUnderPrefix(p, own)))
+      && validPaths.every((p) => input.boundaries.ownedPaths.some((own) => isPathInsidePrefix(p, own)))
     ) {
       rejectedReasons.push(
         `findingId "${entry.findingId}" requiredPaths (${validPaths.join(', ')}) are already inside cluster "${input.cluster.label}" ownedPaths`,

@@ -65,5 +65,7 @@ describe('normalized workspace paths and finding footprints', () => {
     expect(isPathInsidePrefix('unit\\source.rs', 'unit')).toBe(false);
     expect(isPathInsidePrefix('unit/source.rs ', 'unit/source.rs ')).toBe(true);
     expect(matchPathToCompilationUnit(' unit/source.rs', units)?.id).toBe('root');
+    expect(pathsOverlapHierarchy(' unit', 'unit')).toBe(false);
+    expect(pathsOverlapHierarchy(' unit/source.rs', ' unit')).toBe(true);
   });
 });
