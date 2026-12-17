@@ -55,6 +55,7 @@ export interface BackendCommandRequest {
   readonly attempt?: number;
   readonly platform?: NodeJS.Platform;
   readonly replayDir?: string;
+  readonly allowGenericReplayFallback?: boolean;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
 }
 
@@ -628,36 +629,35 @@ const REPLAY_READER_SCRIPT = [
 ].join('\n');
 
 function sanitizeReplayKey(value: string): string {
-  return value.replace(/[^A-Za-z0-9._-]+/g, '_');
+  return value.replace(/[^A-Za-z0-9.-]/gu, (char) => `%${char.codePointAt(0)!.toString(16)}%`);
 }
 
 /**
  * Compute the ordered candidate fixture filenames checked in `replayDir` for a
- * given request: most-specific `(role, taskId, attempt)` down to prompt hash
- * and role fallback.
+ * given request. Task-scoped requests permit generic fallbacks only when configured.
  */
 export function getReplayCandidateFilenames(req: Pick<
   BackendCommandRequest,
-  'role' | 'taskId' | 'attempt' | 'prompt'
+  'role' | 'taskId' | 'attempt' | 'prompt' | 'allowGenericReplayFallback'
 >): string[] {
   const candidates: string[] = [];
   const role = sanitizeReplayKey(req.role);
   const task = req.taskId ? sanitizeReplayKey(req.taskId) : undefined;
   const attempt = req.attempt;
-  const promptHash = createHash('sha256')
-    .update(req.prompt.combinedPrompt, 'utf-8')
-    .digest('hex')
-    .slice(0, 12);
-
   if (task && attempt !== undefined) {
-    candidates.push(`${role}__${task}__attempt-${attempt}.json`);
+    candidates.push(`${role}__task__${task}__attempt-${attempt}.json`);
   }
   if (task) {
-    candidates.push(`${role}__${task}.json`);
+    candidates.push(`${role}__task__${task}.json`);
+    if (!req.allowGenericReplayFallback) return candidates;
   }
   if (attempt !== undefined) {
     candidates.push(`${role}__attempt-${attempt}.json`);
   }
+  const promptHash = createHash('sha256')
+    .update(req.prompt.combinedPrompt, 'utf-8')
+    .digest('hex')
+    .slice(0, 12);
   candidates.push(`${role}__${promptHash}.json`);
   candidates.push(`${role}.json`);
 

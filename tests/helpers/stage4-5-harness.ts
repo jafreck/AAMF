@@ -300,7 +300,7 @@ export function createStage45Harness(scratchSubdir: string) {
         Record<AgentRole, (ctx: AgentHandlerContext) => Promise<AgentHandlerResponse>>
       >,
       onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
-      extraOpts?: Pick<AamfRuntimeOptions, 'logger' | 'recipe'>,
+      extraOpts?: Pick<AamfRuntimeOptions, 'logger' | 'recipe' | 'createGitRepo'>,
     ) => {
       const handler = makeStandardAgentHandler([...units], {
         auditor: async (req) => makePassingAudit(req.unitId
@@ -331,6 +331,7 @@ export function createStage45Harness(scratchSubdir: string) {
         sourceIndexService,
         ...(extraOpts?.logger ? { logger: extraOpts.logger } : {}),
         ...(extraOpts?.recipe ? { recipe: extraOpts.recipe } : {}),
+        ...(extraOpts?.createGitRepo ? { createGitRepo: extraOpts.createGitRepo } : {}),
       });
     };
 
