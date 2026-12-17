@@ -1,5 +1,5 @@
 import type { LoggerContext, VerificationContext } from '../../runtime/capabilities.js';
-import { normalizeRustTopLevelModuleIdent, type LanguagePack } from '../../../languages/index.js';
+import { resolveModuleCandidatesForPack, type LanguagePack } from '../../../languages/index.js';
 import type { Logger } from '../../../logging/logger.js';
 import type { DeclarativeWiringDelta, GateResult } from '../../../spec/index.js';
 import { GateRunner, withVerificationTree } from '../../../verification/index.js';
@@ -7,8 +7,6 @@ import { verificationService } from '../../../verification/workspace/gates.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import { normPath, withCandidateVerificationTree } from './shared.js';
 import type { RunTaskOnBranchInput } from './task-context.js';
-
-export const GLOB_REEXPORT_MODULE_PACKS: ReadonlySet<string> = new Set(['typescript', 'javascript']);
 
 export interface SanitizeStepBLeafWiringInput {
   readonly delta: DeclarativeWiringDelta | undefined;
@@ -34,38 +32,11 @@ function moduleMapsToOwnedExistingFile(
   }
   prefixBases.push(nu && nu !== '.' ? nu : '');
 
-  const exactCandidates = new Set<string>();
-  const dirCandidates: string[] = [];
+  const candidates = resolveModuleCandidatesForPack(pack, rawModule, prefixBases);
+  if (!candidates) return false;
 
-  if (pack.id === 'rust') {
-    const modIdent = normalizeRustTopLevelModuleIdent(rawModule);
-    if (!modIdent) return false;
-    const bare = modIdent.startsWith('r#') ? modIdent.slice(2) : modIdent;
-    for (const base of prefixBases) {
-      const joinBase = (sub: string) => (base ? `${base}/${sub}` : sub);
-      exactCandidates.add(normPath(joinBase(`${bare}.rs`)));
-      exactCandidates.add(normPath(joinBase(`${bare}/mod.rs`)));
-      dirCandidates.push(normPath(joinBase(bare)));
-    }
-  } else {
-    const ext = pack.sourceExtension;
-    const extRe = new RegExp(`${ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-    const cleaned = rawModule
-      .trim()
-      .replace(/^from\s+\.\s+import\s+/, '')
-      .replace(/^import\s+/, '')
-      .replaceAll('\\', '/')
-      .replace(/^\.+\/?/, '')
-      .replace(extRe, '')
-      .trim();
-    if (!cleaned) return false;
-    const relMod = cleaned.replaceAll('::', '/').replaceAll('.', '/');
-    for (const base of prefixBases) {
-      const joinBase = (sub: string) => (base ? `${base}/${sub}` : sub);
-      exactCandidates.add(normPath(joinBase(`${relMod}${ext}`)));
-      dirCandidates.push(normPath(joinBase(relMod)));
-    }
-  }
+  const exactCandidates = new Set(candidates.exact.map(normPath));
+  const dirCandidates = candidates.dirs.map(normPath);
 
   for (const rawFile of existingFiles) {
     const file = normPath(rawFile);
@@ -97,9 +68,9 @@ export function sanitizeStepBLeafWiringDelta(
 
   let keptModules: string[] | undefined;
   if (delta.modules && delta.modules.length > 0) {
-    if (GLOB_REEXPORT_MODULE_PACKS.has(pack.id)) {
+    if (pack.dropLeafWiringModules) {
       logger?.debug(
-        `Dropping ${delta.modules.length} Step B wiringDelta.modules entry(s) from ${tag} for glob-reexport pack "${pack.id}"`,
+        `Dropping ${delta.modules.length} Step B wiringDelta.modules entry(s) from ${tag} for pack "${pack.id}" (dropLeafWiringModules capability)`,
       );
     } else {
       const filtered: string[] = [];
