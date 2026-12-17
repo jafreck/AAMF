@@ -85,6 +85,7 @@ export {
 
 export {
   classifyUnitExecutionMode,
+  projectUnitExecutionModes,
   compareWorkPriority,
   computeEffectiveParallelWidth,
   computeStage3SchedulePriorities,

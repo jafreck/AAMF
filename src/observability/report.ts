@@ -19,7 +19,7 @@ import type {
 import type { GitWorkspaceRepo } from '../workspace/git-repo.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
 import type { CostBreakdown, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
-import { openAuditDebtUnits, type ClosureReport, type ObligationLedger } from '../verification/obligation-ledger.js';
+import { computeObligationClosure, openAuditDebtUnits, type ClosureReport, type ObligationLedger } from '../verification/obligation-ledger.js';
 import { explainAssuranceLevel } from '../verification/oracle.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
@@ -94,48 +94,6 @@ function round(value: number, decimals = 6): number {
   return Math.round(value * factor) / factor;
 }
 
-function computeClosureFromRecords(
-  records: readonly ObligationRecord[],
-  expectedTreeOid?: string,
-): ClosureReport {
-  let discharged = 0;
-  let waived = 0;
-  let unverified = 0;
-  let open = 0;
-  const openIds: string[] = [];
-  const unverifiedIds: string[] = [];
-  const mismatchedTreeIds: string[] = [];
-
-  for (const rec of records) {
-    if (rec.status === 'discharged') {
-      discharged += 1;
-      if (!rec.evidenceTreeOid || (expectedTreeOid && rec.evidenceTreeOid !== expectedTreeOid)) {
-        mismatchedTreeIds.push(rec.id);
-      }
-    } else if (rec.status === 'waived') {
-      waived += 1;
-    } else if (rec.status === 'unverified') {
-      unverified += 1;
-      unverifiedIds.push(rec.id);
-    } else {
-      open += 1;
-      openIds.push(rec.id);
-    }
-  }
-
-  return {
-    total: records.length,
-    discharged,
-    waived,
-    unverified,
-    open,
-    closed: open === 0 && mismatchedTreeIds.length === 0,
-    openIds,
-    unverifiedIds,
-    mismatchedTreeIds,
-  };
-}
-
 export class ReportGenerator {
   async generate(
     input: ReportGeneratorInput,
@@ -172,9 +130,11 @@ export class ReportGenerator {
     const obligationRecords = input.obligationLedger
       ? input.obligationLedger.list()
       : input.ledger.listObligations();
+    const unitEvidenceTrees = new Map(unitCertificates.map((cert) => [cert.unitId, cert.treeOid]));
+    const historicalUnitEvidence = new Map(safePoints.flatMap((sp) => sp.unitCerts.map((cert) => [cert.treeOid, cert.unitId] as const)));
     const closure = input.obligationLedger
-      ? input.obligationLedger.assertClosed()
-      : computeClosureFromRecords(obligationRecords);
+      ? input.obligationLedger.assertClosed(finalTreeOid || undefined, unitEvidenceTrees, historicalUnitEvidence)
+      : computeObligationClosure(obligationRecords, finalTreeOid || undefined, unitEvidenceTrees, historicalUnitEvidence);
 
     const gateRows = input.ledger.listGateResults({ generation });
     const gateResults: GateResult[] = gateRows.map((row) => ({
@@ -194,7 +154,7 @@ export class ReportGenerator {
       finalTreeOid,
       gateResults,
       obligationClosure: closure,
-      openAuditDebtUnits: openAuditDebtUnits(unitCertificates, obligationRecords),
+      openAuditDebtUnits: openAuditDebtUnits(unitCertificates, obligationRecords, finalTreeOid || undefined),
     });
 
     const unverifiedBuildProfiles = obligationRecords.filter(

@@ -20,6 +20,7 @@ import {
 } from 'node:http';
 import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
+import type { WideUnitModeThresholds } from '../analysis/index.js';
 import { readJson } from '../util/fs.js';
 import { UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
 import type { InspectRunLockOptions } from '../workspace/run-lock.js';
@@ -46,6 +47,7 @@ import {
   projectRunStateWithAvailability,
   type HistoryPayload,
   type PlanPreviewFile,
+  type PlanWideUnitOptions,
   type TimelinePayload,
 } from './run-state-projector.js';
 import { readLedgerAvailability, throwIfLedgerFailed, UnreadableLedgerError } from './ledger-availability.js';
@@ -132,6 +134,8 @@ export interface MigrationVisualizerServerOptions {
   readonly maxWorkers?: number;
   /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
   readonly maxConvergenceRounds?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   /** Bind host (defaults to loopback `127.0.0.1`). */
   readonly host?: string;
   /** Bind port (`0` selects an available OS port; defaults to `4173`). */
@@ -147,6 +151,8 @@ export interface MigrationVisualizerServerOptions {
 export interface LoadSnapshotOptions extends InspectRunLockOptions {
   /** Configured Stage 4 & Stage 5 convergence round cap (`spec.verification.maxConvergenceRounds`). */
   readonly maxConvergenceRounds?: number;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   /** Optional clock override for deterministic tests. */
   readonly now?: () => number;
 }
@@ -226,6 +232,7 @@ export function normalizeSnapshotWithPlan(
     const pt = planTasks.get(t.taskId);
     const difficulty = t.difficulty ?? pt?.difficulty;
     const estimatedLines = t.estimatedLines ?? pt?.estimatedLines;
+    const ownedPaths = t.ownedPaths ?? pt?.ownedPaths;
     return {
       taskId: t.taskId,
       unitId: t.unitId,
@@ -235,6 +242,7 @@ export function normalizeSnapshotWithPlan(
         : [...(pt?.dependsOn ?? [])],
       ...(difficulty !== undefined ? { difficulty } : {}),
       ...(estimatedLines !== undefined ? { estimatedLines } : {}),
+      ...(ownedPaths?.length ? { ownedPaths } : {}),
       status: t.status,
       ...(t.wipCompleted !== undefined ? { wipCompleted: t.wipCompleted } : {}),
       ...(t.lastError !== undefined ? { lastError: t.lastError } : {}),
@@ -261,10 +269,11 @@ export function normalizeSnapshotWithPlan(
 export async function loadSnapshotFromPlanFile(
   planPath: string,
   projectName = 'migration',
+  wideUnitThresholds?: PlanWideUnitOptions,
 ): Promise<ProgressSnapshot> {
   const resolvedPath = resolve(planPath);
   const raw = await readJson<PlanPreviewFile>(resolvedPath);
-  return buildPlanPreviewSnapshot(raw, projectName);
+  return buildPlanPreviewSnapshot(raw, projectName, undefined, wideUnitThresholds);
 }
 
 /**
@@ -417,6 +426,7 @@ export class MigrationVisualizerServer {
   private readonly projectName: string;
   private readonly maxWorkers?: number;
   private readonly maxConvergenceRounds?: number;
+  private readonly wideUnitThresholds?: WideUnitModeThresholds;
   private readonly host: string;
   private readonly port: number;
   private readonly pollIntervalMs: number;
@@ -451,6 +461,7 @@ export class MigrationVisualizerServer {
     this.projectName = options.projectName ?? 'migration';
     this.maxWorkers = options.maxWorkers;
     this.maxConvergenceRounds = options.maxConvergenceRounds;
+    this.wideUnitThresholds = options.wideUnitThresholds ?? options.wideUnit;
     this.host = options.host ?? DEFAULT_VISUALIZER_HOST;
     this.port = options.port ?? DEFAULT_VISUALIZER_PORT;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
@@ -551,12 +562,13 @@ export class MigrationVisualizerServer {
     let watchStateDir = false;
     let initialSnapshot = this.currentSnapshot;
     if (this.planPath) {
-      initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName);
+      initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName, this.wideUnitThresholds);
     } else if (this.stateDir) {
       this.lastDiskRefreshAtMs = Date.now();
       const result = await projectRunStateWithAvailability(this.stateDir, {
         fallbackProjectName: this.projectName,
         maxConvergenceRounds: this.maxConvergenceRounds,
+        wideUnitThresholds: this.wideUnitThresholds,
       });
       if (result.ledger.state === 'unreadable' || result.ledger.state === 'unsupported') throw result.ledger.error;
       initialSnapshot = result.snapshot ?? (result.degradation
@@ -722,6 +734,7 @@ export class MigrationVisualizerServer {
       const result = await projectRunStateWithAvailability(dir, {
         fallbackProjectName: this.projectName,
         maxConvergenceRounds: this.maxConvergenceRounds,
+        wideUnitThresholds: this.wideUnitThresholds,
       });
       const ledgerFailed = result.ledger.state === 'unreadable' || result.ledger.state === 'unsupported';
       const next = result.snapshot ?? (ledgerFailed
@@ -729,20 +742,8 @@ export class MigrationVisualizerServer {
         : result.degradation || this.currentSnapshot.ledgerDegradation ? createWaitingSnapshot(this.projectName) : undefined);
       if (next) {
         const degraded = result.degradation ? { ...next, ledgerDegradation: result.degradation } : next;
-        const nextActiveIds = (next.activeAgents ?? [])
-          .map((a) => a.id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0);
-        if (
-          nextActiveIds.length !== activeIds.length
-          || nextActiveIds.some((id, i) => id !== activeIds[i])
-        ) {
-          const [baseAfterProjection, nextFingerprint] = await Promise.all([
-            computeStateDirFingerprint(dir, activeIds),
-            computeStateDirFingerprint(dir, nextActiveIds),
-          ]);
-          // A file can change while projecting; do not mark it as observed when it was not in the snapshot.
-          if (baseAfterProjection === fingerprint) this.lastDiskFingerprint = nextFingerprint;
-        }
+        // Keep the pre-read fingerprint: active IDs can change during projection, and
+        // the next poll must re-read their metadata rather than acknowledge unseen writes.
         this.broadcast(degraded);
       }
     } finally {
@@ -962,6 +963,7 @@ export class MigrationVisualizerServer {
         ? await loadTimelinePayload(this.stateDir, {
             fallbackProjectName: this.projectName,
             maxConvergenceRounds: this.maxConvergenceRounds,
+            wideUnitThresholds: this.wideUnitThresholds,
           })
         : {
             runId: this.currentSnapshot.runId,
@@ -991,6 +993,7 @@ export class MigrationVisualizerServer {
         ? await loadHistoryPayload(this.stateDir, {
             fallbackProjectName: this.projectName,
             maxConvergenceRounds: this.maxConvergenceRounds,
+            wideUnitThresholds: this.wideUnitThresholds,
           })
         : {
             runId: this.currentSnapshot.runId,
