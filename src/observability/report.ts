@@ -34,8 +34,6 @@ export interface ReportGeneratorInput {
   readonly mergeQueueMetrics?: Partial<MergeQueueMetrics>;
   readonly effectiveParallelWidth?: number;
   readonly serializationRatio?: number;
-  readonly operatorOraclePassed?: boolean;
-  readonly synthesizedOracleVerified?: boolean;
   readonly generatedAt?: string;
 }
 
@@ -194,8 +192,6 @@ export class ReportGenerator {
       finalTreeOid,
       gateResults,
       obligationClosure: closure,
-      operatorOraclePassed: input.operatorOraclePassed,
-      synthesizedOracleVerified: input.synthesizedOracleVerified,
       openAuditDebtUnits: openAuditDebtUnits(unitCertificates, obligationRecords),
     });
 

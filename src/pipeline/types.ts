@@ -165,7 +165,6 @@ export interface Stage4Output {
   readonly oracleCommit: string;
   readonly oracleTree: string;
   readonly operatorOraclePassed: boolean;
-  readonly synthesizedOracleVerified: boolean;
 }
 
 export interface Stage5Output {
@@ -204,12 +203,6 @@ export interface PipelineContext {
   readonly dryRun?: boolean;
   readonly signal?: AbortSignal;
   readonly taskGuidanceOverrides?: Readonly<Record<string, string>>;
-  readonly synthesizedOracleConfig?: {
-    readonly verifyCommand: string;
-    readonly mutatedTargetDir: string;
-    readonly sourceCommitOid: string;
-    readonly capturedFromCommitOid: string;
-  };
   readonly sessionId?: string;
   /** Set when resuming via `--from-safe-point <name>`. */
   readonly fromSafePoint?: string;
@@ -233,7 +226,6 @@ export interface PipelineContext {
   // Mutable stage-populated state
   sourceIndex?: SourceIndexResult;
   oracleBaselineDir?: string;
-  hasCapturedBaseline?: boolean;
   proposal?: ArchitectureProposal;
   architectOutput?: ArchitectOutput;
   patternsMd?: string;

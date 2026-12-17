@@ -438,7 +438,6 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                     ? {
                         lastColdCertifiedTree: activeTree,
                         operatorOraclePassed: lastVerifyOutcome.operatorOraclePassed,
-                        synthesizedOracleVerified: lastVerifyOutcome.synthesizedOracleVerified,
                       }
                     : {}),
                 };
@@ -507,7 +506,6 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
                 ...flowState,
                 lastColdCertifiedTree: activeTree,
                 operatorOraclePassed: lastVerifyOutcome.operatorOraclePassed,
-                synthesizedOracleVerified: lastVerifyOutcome.synthesizedOracleVerified,
                 converged: true,
               };
               checkpointState(execCtx);
@@ -1067,7 +1065,6 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string): Promise
             oracleCommit: activeCommit,
             oracleTree: activeTree,
             operatorOraclePassed: flowState.operatorOraclePassed,
-            synthesizedOracleVerified: flowState.synthesizedOracleVerified,
           };
           return stage4Output;
         },

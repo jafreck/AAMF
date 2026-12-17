@@ -87,8 +87,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
   "oracle": {
     "captureCommand": "python3 scripts/capture.py",
     "verifyCommand": "python3 scripts/verify.py",
-    "differentialCommand": "python3 scripts/diff.py",
-    "synthesize": false
+    "differentialCommand": "python3 scripts/diff.py"
   },
   "agents": {
     "runtime": "copilot",
@@ -123,7 +122,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `target` | `outputPath`, `language`, optional `framework`, `commands.{build,test,unitBuild,unitTest,unitBoundaryCheck,lint,format}` (hydrated from Language Pack), mandatory `git.{authorName,authorEmail,autoInit}` |
 | `policy` | `style` (`native-rewrite` \| `idiomatic-redesign` \| `safe-bindings` \| `incremental-strangler` \| `framework-upgrade`), `ffi` (`forbid` \| `allow-internal` \| `allow`), `apiCompatibility` (`idiomatic` \| `strict` \| `contract-defined`), `prohibitedDependencies`, `allowedDependencies`, `allowExternalDependencies` (`true`), `nonFunctionalRequirements`, `waivers`, `strictDeadCodeLint` (`true`) |
 | `verification` | `auditMode` (`risk-gated` \| `every-task`), `sampleRate` (`0.15`), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3` retries per Stage 5 finalization role and its post-edit checks), `maxConvergenceRounds` (`15` rounds per oracle or parity loop, including the first round; independent of finalization retries), `stage4ParallelWidth` (`3`), optional `maxApiEvolutionsPerUnit`, `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
-| `oracle` | Optional `captureCommand`, `verifyCommand`, `differentialCommand`, `unitCommand`, `sliceCommands` (per-unit progressive slices), `policyCommand`, `synthesize` (`false`), `timeoutMs` |
+| `oracle` | Optional `captureCommand`, `verifyCommand`, `differentialCommand`, `unitCommand`, `sliceCommands` (per-unit progressive slices), `policyCommand`, `mutationCommand`, `timeoutMs` |
 | `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000`), optional `inactivityTimeoutMs` / `progressTimeoutMs` / `totalBudgetTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `tokenBudget`, `replayDir` |
 | `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `confinement.enabled` (`true`) |
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
@@ -135,8 +134,18 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 - `maxFinalRetries: 0` allows one attempt each for E2E and documentation, with no retry or post-edit repair. It does not disable parity repairs. If you previously relied on `maxFinalRetries` to set the round limit, set `maxConvergenceRounds` explicitly. Remove `pipeline.polish` and any `agents.byRole.refactorer` override; neither is supported.
 - Stage 5 runs at most two discovery passes before `safe/verified`. A split unit has one reviewer for dependency-wide changes; other shards also watch files they inspected. New files and manifests cannot fall between shards. Failed invocations remain unresolved even if another shard's repairs pass confirmation.
 - Within a discovery pass, progress means a new low for the number of blockers, or fewer critical findings at the same best blocker count. Three rounds without improvement stop the loop. A failed audit after cold repair must be resolved on that tree before certification. Rewinding to `oracle` reopens provisional and routed debt for review.
-- A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without an operator oracle.
+- A full passing `verifyCommand` or `differentialCommand` supplies behavioral evidence. `policyCommand`, unit checks and slices alone do not confer `differentially-verified` assurance. Unwaived provisional debt needs both behavioral evidence and an individual audit verdict. Explicitly routed cross-unit findings require individual verdicts even without a behavioral oracle.
 - Verification must leave the deliverable tree unchanged. Commit required lockfile updates as part of the repair. For Rust workspaces with a committed lockfile, `--locked` on Cargo verification commands catches drift early; `offlineVerify` alone does not prevent lockfile updates.
+
+### Optional oracle mutation check
+
+Use the same commands for a hand-written or generated verifier. Remove `oracle.synthesize` from older configurations. To test whether your verifier detects a known defect, add `oracle.mutationCommand`, for example `"node scripts/oracle.mjs introduce-off-by-one"`. AAMF does not generate the verifier or the defect.
+
+After a full oracle pass, AAMF materializes the exact candidate tree in a separate disposable directory. It runs the behavioral commands there without the candidate's build cache, then runs the mutation command and repeats the behavioral checks. Each command receives the disposable directory as its working directory and `AAMF_TARGET_PATH`. The original checkout and baseline are not write targets. The verifier must be able to build or run from a clean tree.
+
+- The mutation command must introduce a real change to the deliverable tree and exit `0`. Keep the target runnable; do not edit the verifier.
+- Behavioral commands must exit `0` for a match, `1` for a behavioral mismatch, and another code for setup or execution errors. At least one must report a mismatch. A timeout, cancellation, signal, or unexpected exit fails validation.
+- Policy, unit, and slice checks do not participate in mutation validation. A successful check strengthens the same `differentially-verified` result; it does not create a separate assurance level.
 
 ### Token budget and USD estimates
 

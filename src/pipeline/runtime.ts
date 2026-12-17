@@ -54,6 +54,7 @@ import {
   createCommandGate,
   prohibitedDepsGate,
   stubAndFfiPolicyGate,
+  verifyBaselineIntegrity,
   type AuthoredFileContent,
   type ManifestFileContent,
 } from '../verification/index.js';
@@ -133,7 +134,6 @@ export interface AamfRuntimeOptions {
   readonly enableTargetIndex?: boolean;
   readonly targetIndexOptions?: Partial<TargetIndexServiceOptions>;
   readonly maxTransportRetries?: number;
-  readonly synthesizedOracleConfig?: PipelineContext['synthesizedOracleConfig'];
   readonly faultInjector?: FaultInjector;
   readonly createGitRepo?: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
   readonly createWorktreePool?: (options: WorktreePoolOptions) => WorkspaceWorktreePool;
@@ -1732,7 +1732,6 @@ export class AamfRuntime {
       until: runOpts.until,
       signal: runOpts.signal,
       taskGuidanceOverrides: runOpts.taskGuidanceOverrides,
-      synthesizedOracleConfig: this.options.synthesizedOracleConfig,
       ...(runOpts.sessionId !== undefined ? { sessionId: runOpts.sessionId } : {}),
       ...(runOpts.fromSafePoint !== undefined ? { fromSafePoint: runOpts.fromSafePoint } : {}),
       startSpan,
@@ -1852,7 +1851,6 @@ export class AamfRuntime {
     const oracleDir = join(this.stateDir, 'oracle-baseline');
     if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
       ctx.oracleBaselineDir = oracleDir;
-      ctx.hasCapturedBaseline = true;
       if (ctx.sandbox instanceof SandboxService) {
         ctx.sandbox.freezeOracleBaseline(oracleDir);
       }
@@ -1865,6 +1863,12 @@ export class AamfRuntime {
         ?? new SourceIndexService({ stateDir: this.stateDir, logger: this.logger });
       const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
       ctx.sourceIndex = sourceIndex;
+      if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
+        const integrity = await verifyBaselineIntegrity(oracleDir, {
+          sourceRoot: ctx.spec.source.path, sourceFingerprint: sourceIndex.fingerprint,
+        });
+        if (!integrity.valid) throw new Error(`Cannot resume with an invalid oracle baseline: ${integrity.reasons.join('; ')}`);
+      }
       if (sourceIndex.mcpUrl && ctx.sandbox instanceof SandboxService) {
         try {
           const parsed = new URL(sourceIndex.mcpUrl);

@@ -36,6 +36,7 @@ import {
   RunLedger,
 } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { OracleRunner } from '../../src/verification/oracle.js';
 import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
 import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
@@ -1135,19 +1136,14 @@ describe.concurrent('v3.1 Review Regression Fixes (Issues 1–13)', () => {
     await mkdir(baselineDir, { recursive: true });
     const goldenContent = JSON.stringify({ expected: 42 });
     await writeFile(join(baselineDir, 'reference-baseline.json'), goldenContent, 'utf-8');
-    const fileHash = createHash('sha256').update(goldenContent).digest('hex');
-    const manifestHash = createHash('sha256').update(`reference-baseline.json:${fileHash}`).digest('hex');
-    await writeFile(
-      join(baselineDir, '.aamf-baseline-manifest.json'),
-      JSON.stringify({
-        version: 1,
-        sourceRoot: resolve(sourceDir),
-        capturedAt: new Date().toISOString(),
-        files: { 'reference-baseline.json': fileHash },
-        manifestHash,
-      }),
-      'utf-8',
-    );
+    const runner = new OracleRunner({
+      confined: true,
+      async exec() {
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false };
+      },
+    }, { captureCommand: 'capture' });
+    const capture = await runner.captureGoldenBaseline(sourceDir, baselineDir, { sourceFingerprint: 'fp-v31-reg' });
+    expect(capture.passed).toBe(true);
 
     const reuseSpec = parseMigrationSpec({
       projectName: 'stage0-reuse-demo',

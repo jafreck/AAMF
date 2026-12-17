@@ -30,7 +30,7 @@ import {
   buildDiagnosticPack,
   isOracleGateName,
   isPassingBehavioralOracle,
-  validateSynthesizedOracle,
+  mutationCheckId,
   type BoundGateStep,
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
@@ -50,7 +50,6 @@ export interface FullVerifyOutcome {
   readonly passed: boolean;
   readonly results: readonly GateResult[];
   readonly operatorOraclePassed: boolean;
-  readonly synthesizedOracleVerified: boolean;
 }
 
 export function resolveConvergenceCacheKey(ctx: PipelineContext): string {
@@ -66,35 +65,18 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
-export function detectOracleStatusFromLedger(
-  ctx: PipelineContext,
-  generation: number,
-  treeOid: string,
-): { readonly operatorOraclePassed: boolean; readonly synthesizedOracleVerified: boolean } {
-  const rows = ctx.ledger
-    .listGateResults({ generation, treeOid })
-    .filter((row) => row.passed);
-  const operatorOraclePassed = rows.some(isPassingBehavioralOracle);
-  const synthesizedOracleVerified =
-    !operatorOraclePassed
-    && rows.some((r) => isOracleGateRow(r) && r.evidence?.['oracleSource'] === 'synthesized');
-  return { operatorOraclePassed, synthesizedOracleVerified };
+export function hasBehavioralOracleOnTree(ctx: PipelineContext, generation: number, treeOid: string): boolean {
+  const checkId = mutationCheckId(ctx.spec.oracle);
+  return ctx.ledger.listGateResults({ generation, treeOid }).some((row) =>
+    isPassingBehavioralOracle(row) && (!checkId || row.evidence?.['mutationCheckId'] === checkId),
+  );
 }
 
-function hasConfiguredOperatorOracle(ctx: PipelineContext): boolean {
+function hasConfiguredOracle(ctx: PipelineContext): boolean {
   return Boolean(
     ctx.spec.oracle.verifyCommand
     || ctx.spec.oracle.differentialCommand
     || ctx.spec.oracle.policyCommand,
-  );
-}
-
-function hasConfiguredSynthesizedOracle(ctx: PipelineContext): boolean {
-  return Boolean(
-    !hasConfiguredOperatorOracle(ctx)
-    && ctx.spec.oracle.synthesize
-    && ctx.synthesizedOracleConfig
-    && ctx.oracleBaselineDir,
   );
 }
 
@@ -511,12 +493,7 @@ export async function runVerificationInLease(
 
   const steps: BoundGateStep[] = buildStage4DeterministicGateSteps(ctx, lease, treeOid, scopeLabel, gateEnv);
 
-  const hasOperatorOracle = hasConfiguredOperatorOracle(ctx);
-  const hasSynthesizedOracle = hasConfiguredSynthesizedOracle(ctx);
-  let operatorOraclePassed = false;
-  let synthesizedOracleVerified = false;
-
-  if (hasOperatorOracle) {
+  if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
     const oracleTimeoutMs = ctx.spec.oracle.timeoutMs ?? ctx.spec.verification.commandTimeoutMs;
     steps.push({
@@ -529,7 +506,9 @@ export async function runVerificationInLease(
             treeOid,
             mode: 'full',
             sourceRoot: ctx.spec.source.path,
-            requireBaselineManifest: ctx.hasCapturedBaseline ?? false,
+            sourceFingerprint: ctx.sourceIndex?.fingerprint,
+            requireBaselineManifest: ctx.oracleBaselineDir !== undefined,
+            mutationWorkspace: { leaseRoot: lease.leaseRoot, gitRepo: ctx.gitRepo, excludeMatcher: ctx.excludeMatcher },
             ...(gateEnv ? { env: gateEnv } : {}),
             ...(lease.cacheDir ? { writableRoots } : {}),
             signal: ctx.signal,
@@ -556,86 +535,6 @@ export async function runVerificationInLease(
         return first;
       },
     });
-  } else if (hasSynthesizedOracle) {
-    const synCfg = ctx.synthesizedOracleConfig!;
-    const baselineDir = ctx.oracleBaselineDir!;
-    steps.push({
-      name: `${scopeLabel}-synthesized-oracle`,
-      tier: 3,
-      gateKind: 'oracle',
-      run: async (): Promise<GateResult> => {
-        const start = Date.now();
-        const val = await validateSynthesizedOracle({
-          sandbox: ctx.sandbox,
-          sourceRoot: ctx.spec.source.path,
-          baselineDir,
-          agentWritableRoots: [ctx.worktreePool.runWorktreesDir],
-          verifyCommand: synCfg.verifyCommand,
-          mutatedTargetDir: synCfg.mutatedTargetDir,
-          sourceCommitOid: synCfg.sourceCommitOid,
-          capturedFromCommitOid: synCfg.capturedFromCommitOid,
-          signal: ctx.signal,
-        });
-        if (!val.valid) {
-          return {
-            gateName: `${scopeLabel}-synthesized-oracle`,
-            tier: 3,
-            passed: false,
-            treeOid,
-            durationMs: Date.now() - start,
-            findings: val.reasons.map((msg, i) => ({
-              id: `synthesized-oracle:${i}`,
-              severity: 'critical' as const,
-              category: 'synthesized-oracle-invalid',
-              message: msg,
-            })),
-            evidence: { gateKind: 'oracle', oracleSource: 'synthesized', valid: false },
-          };
-        }
-        const runRes = await ctx.sandbox.exec({
-          command: synCfg.verifyCommand,
-          shell: true,
-          cwd: lease.path,
-          profile: 'offline-verify',
-          writableRoots,
-          readableRoots: [baselineDir, lease.path, ctx.spec.source.path],
-          env: {
-            ...(gateEnv ?? {}),
-            AAMF_SOURCE_PATH: ctx.spec.source.path,
-            AAMF_TARGET_PATH: lease.path,
-            AAMF_ORACLE_DIR: baselineDir,
-          },
-          timeoutMs: ctx.spec.verification.commandTimeoutMs,
-          signal: ctx.signal,
-        });
-        const passed = runRes.exitCode === 0 && !runRes.timedOut && !runRes.cancelled;
-        return {
-          gateName: `${scopeLabel}-synthesized-oracle`,
-          tier: 3,
-          passed,
-          treeOid,
-          durationMs: Date.now() - start,
-          findings: passed
-            ? []
-            : [
-                {
-                  id: 'synthesized-oracle:exec-failed',
-                  severity: 'critical',
-                  category: 'oracle-failure',
-                  message: `Synthesized oracle failed (exit ${runRes.exitCode})`,
-                },
-              ],
-          evidence: {
-            gateKind: 'oracle',
-            oracleSource: 'synthesized',
-            valid: true,
-            exitCode: runRes.exitCode,
-            stdout: runRes.stdout,
-            stderr: runRes.stderr,
-          },
-        };
-      },
-    });
   }
 
   const summary = await runConvergenceGates(ctx, treeOid, steps, {
@@ -658,6 +557,10 @@ export async function runVerificationInLease(
     recordStageGates(ctx, stage, ctx.getGeneration(), scopeLabel, stampedResults);
   }
 
+  // A broken control is a verifier problem, not a defect to send to a repair agent.
+  const invalidControl = stampedResults.flatMap((r) => r.findings).find((f) => f.category === 'oracle-mutation-invalid');
+  if (invalidControl) throw new Error(`Oracle mutation validation failed: ${invalidControl.message}`);
+
   if (
     options?.promoteCacheSeed !== false
     && warmCache
@@ -672,24 +575,10 @@ export async function runVerificationInLease(
     }
   }
 
-  if (summary.passed) {
-    if (hasOperatorOracle) {
-      operatorOraclePassed = stampedResults.some(isPassingBehavioralOracle);
-    } else if (hasSynthesizedOracle) {
-      synthesizedOracleVerified = stampedResults.some(
-        (r) =>
-          r.passed
-          && r.evidence?.['gateKind'] === 'oracle'
-          && r.evidence?.['oracleSource'] === 'synthesized',
-      );
-    }
-  }
-
   return {
     passed: summary.passed,
     results: stampedResults,
-    operatorOraclePassed,
-    synthesizedOracleVerified,
+    operatorOraclePassed: summary.passed && stampedResults.some(isPassingBehavioralOracle),
   };
 }
 
@@ -764,10 +653,11 @@ export function hasColdCertificationOnTree(
   if (ctx.spec.target.commands.build) requiredKinds.push('build');
   if (ctx.spec.target.commands.lint) requiredKinds.push('lint');
   if (ctx.spec.target.commands.test) requiredKinds.push('test');
-  if (hasConfiguredOperatorOracle(ctx) || hasConfiguredSynthesizedOracle(ctx)) {
+  if (hasConfiguredOracle(ctx)) {
     requiredKinds.push('oracle');
   }
 
+  const checkId = mutationCheckId(ctx.spec.oracle);
   const allColdRows = ctx.ledger
     .listGateResults({ generation, treeOid })
     .filter((row) => row.evidence?.['coldCertified'] === true);
@@ -788,6 +678,7 @@ export function hasColdCertificationOnTree(
     target: Set<string>,
   ): void => {
     const kind = typeof row.evidence?.['gateKind'] === 'string' ? row.evidence['gateKind'] : undefined;
+    if (checkId && isOracleGateRow(row) && row.evidence?.['mutationCheckId'] !== checkId) return;
     if (kind) target.add(kind);
     if (row.gateName.endsWith('-build')) target.add('build');
     if (row.gateName.endsWith('-lint')) target.add('lint');

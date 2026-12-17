@@ -39,7 +39,6 @@ export type ModelTier = z.infer<typeof ModelTierSchema>;
 
 export const AssuranceLevelSchema = z.enum([
   'differentially-verified',
-  'synthesized-oracle-verified',
   'built-and-audited',
   'unverified',
 ]);
@@ -330,7 +329,6 @@ export const Stage4FlowStateSchema = z.object({
   forceSerialNextRound: z.boolean().default(false),
   previousStallReminder: z.string().optional(),
   operatorOraclePassed: z.boolean().default(false),
-  synthesizedOracleVerified: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 
@@ -389,8 +387,6 @@ export const Stage5FlowStateSchema = z.object({
   consecutiveZeroBurndownRounds: z.number().int().nonnegative().default(0),
   previousOpenBlockingCount: z.number().int().nonnegative().optional(),
   previousOpenCriticalCount: z.number().int().nonnegative().optional(),
-  operatorOraclePassed: z.boolean().default(false),
-  synthesizedOracleVerified: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 

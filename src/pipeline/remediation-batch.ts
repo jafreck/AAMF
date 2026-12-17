@@ -774,8 +774,6 @@ function buildDeterministicRemediationBatch(input: NewRemediationBatch): Remedia
 export interface CandidateVerificationResult {
   readonly passed: boolean;
   readonly results: readonly GateResult[];
-  readonly operatorOraclePassed?: boolean;
-  readonly synthesizedOracleVerified?: boolean;
 }
 
 export interface MergeCandidateWithResolutionInput {
@@ -1338,10 +1336,6 @@ export interface ExecuteRemediationBatchResult {
   readonly promotedCount: number;
   readonly failedCount: number;
   readonly resolverFeedback: readonly Stage5ResolverFeedback[];
-  readonly verifiedOracleStatus?: {
-    readonly operatorOraclePassed: boolean;
-    readonly synthesizedOracleVerified: boolean;
-  };
 }
 
 type WorkPackageWorkerOutcome =
@@ -1441,9 +1435,6 @@ async function executeRemediationBatch(
   let activeTree = batch.lastPromotedTree;
   let promotedCount = 0;
   let failedCount = 0;
-  let verifiedOracleStatus:
-    | { readonly operatorOraclePassed: boolean; readonly synthesizedOracleVerified: boolean }
-    | undefined;
 
   const snapshotBatch = (): RemediationBatch => ({
     ...batch,
@@ -2021,10 +2012,6 @@ async function executeRemediationBatch(
                 onPromoted: (verify: CandidateVerificationResult) => {
                   if (kind === 'audit') {
                     recordStageGates(ctx, stage, generation, scopeLabel, verify.results);
-                    verifiedOracleStatus = {
-                      operatorOraclePassed: verify.operatorOraclePassed ?? false,
-                      synthesizedOracleVerified: verify.synthesizedOracleVerified ?? false,
-                    };
                   }
                 },
               }
@@ -2290,10 +2277,6 @@ async function executeRemediationBatch(
             subject: `aamf: ${stageTag} remediation wave r${globalRound} (${stagedOutcomes.length} WP(s): ${stagedIds.slice(0, 50)})`,
           });
           recordStageGates(ctx, stage, generation, scopeLabel, waveVerify.results);
-          verifiedOracleStatus = {
-            operatorOraclePassed: waveVerify.operatorOraclePassed ?? false,
-            synthesizedOracleVerified: waveVerify.synthesizedOracleVerified ?? false,
-          };
           activeCommit = promoted.commitOid;
           activeTree = promoted.treeOid;
           const buildGate = waveVerify.results.find((r) => r.evidence?.['gateKind'] === 'build');
@@ -2390,10 +2373,6 @@ async function executeRemediationBatch(
 
           if (kind === 'audit') {
             recordStageGates(ctx, stage, generation, scopeLabel, outcome.verifyCheck.results);
-            verifiedOracleStatus = {
-              operatorOraclePassed: outcome.verifyCheck.operatorOraclePassed ?? false,
-              synthesizedOracleVerified: outcome.verifyCheck.synthesizedOracleVerified ?? false,
-            };
           }
 
           activeCommit = promoted.commitOid;
@@ -2436,6 +2415,5 @@ async function executeRemediationBatch(
     promotedCount,
     failedCount,
     resolverFeedback: collectedResolverFeedback,
-    ...(verifiedOracleStatus ? { verifiedOracleStatus } : {}),
   };
 }

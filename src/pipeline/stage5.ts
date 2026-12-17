@@ -55,7 +55,6 @@ import {
 } from '../spec/contracts.js';
 import {
   buildDiagnosticPack,
-  explainAssuranceLevel,
   findMatchingObligationWaiver,
   isBlockingFinding,
   openAuditDebtUnits,
@@ -63,7 +62,7 @@ import {
 import {
   ConvergenceRounds,
   readIntegrationTip,
-  detectOracleStatusFromLedger,
+  hasBehavioralOracleOnTree,
   flushStageCheckpointMetadata,
   hasColdCertificationOnTree,
   prepareStageCheckpointForResume,
@@ -261,8 +260,6 @@ interface Stage5AuditConvergenceOptions {
 interface Stage5AuditConvergenceResult {
   readonly commitOid: string;
   readonly treeOid: string;
-  readonly operatorOraclePassed: boolean;
-  readonly synthesizedOracleVerified: boolean;
   readonly auditResult: GateResult;
   readonly auditShards: readonly Stage5AuditShardSnapshot[];
 }
@@ -289,8 +286,6 @@ async function runInLeaseColdRepair(input: {
       readonly repaired: true;
       readonly commitOid: string;
       readonly treeOid: string;
-      readonly operatorOraclePassed: boolean;
-      readonly synthesizedOracleVerified: boolean;
     }
   | { readonly repaired: false }
 > {
@@ -399,7 +394,6 @@ async function runInLeaseColdRepair(input: {
         parentSpanId,
       });
 
-
       if (coldRecheck.passed) {
         const diffs = await ctx.gitRepo.diffTrees(treeOid, snap.treeOid);
         const promoted = await ctx.gitRepo.promote(ctx.ledger, {
@@ -419,8 +413,6 @@ async function runInLeaseColdRepair(input: {
           repaired: true,
           commitOid: promoted.commitOid,
           treeOid: promoted.treeOid,
-          operatorOraclePassed: coldRecheck.operatorOraclePassed,
-          synthesizedOracleVerified: coldRecheck.synthesizedOracleVerified,
         };
       }
 
@@ -525,7 +517,6 @@ async function runStage5AuditConvergenceLoop(
   let consecutiveZeroBurndownRounds = flowState.consecutiveZeroBurndownRounds;
   let previousOpenBlockingCount = flowState.previousOpenBlockingCount;
   let previousOpenCriticalCount = flowState.previousOpenCriticalCount;
-  let oracleStatus = detectOracleStatusFromLedger(ctx, generation, activeTree);
 
   // When entering `final` audit with carried-over `verified` shard snapshots,
   // reset ONLY shards invalidated by `verifiedTree -> activeTree` so Pass 1
@@ -578,8 +569,6 @@ async function runStage5AuditConvergenceLoop(
       consecutiveZeroBurndownRounds,
       ...(previousOpenBlockingCount !== undefined ? { previousOpenBlockingCount } : {}),
       ...(previousOpenCriticalCount !== undefined ? { previousOpenCriticalCount } : {}),
-      operatorOraclePassed: oracleStatus.operatorOraclePassed,
-      synthesizedOracleVerified: oracleStatus.synthesizedOracleVerified,
       converged: flowState.converged,
     });
   };
@@ -628,7 +617,6 @@ async function runStage5AuditConvergenceLoop(
             preRoundTree = batchPreTree;
             activeCommit = resumed.commitOid;
             activeTree = resumed.treeOid;
-            oracleStatus = resumed.verifiedOracleStatus ?? oracleStatus;
             resolverFeedback.push(...resumed.resolverFeedback);
             const promoted = resumed.promotedCount > 0 || activeTree !== batchPreTree;
             if (discoveryPass === 1 && promoted) pass1PromotedEdits = true;
@@ -697,7 +685,7 @@ async function runStage5AuditConvergenceLoop(
                       treeOid: activeTree,
                       scopeLabel,
                       auditState,
-                      operatorOraclePassed: oracleStatus.operatorOraclePassed,
+                      operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
                       attempt: Math.max(1, rounds.globalRound),
                       discoveryPass: targetPass,
                       ...(targetPass === 2 && invalidFindings.length > 0 ? { invalidFindings } : {}),
@@ -807,10 +795,6 @@ async function runStage5AuditConvergenceLoop(
                   });
                   activeCommit = batchRes.commitOid;
                   activeTree = batchRes.treeOid;
-                  if (batchRes.verifiedOracleStatus) {
-                    oracleStatus = batchRes.verifiedOracleStatus;
-                  }
-
                   if (batchRes.promotedCount > 0) {
                     if (discoveryPass === 1) pass1PromotedEdits = true;
                     resolverFeedback = [...batchRes.resolverFeedback];
@@ -876,7 +860,7 @@ async function runStage5AuditConvergenceLoop(
                       scopeLabel,
                       round: Math.max(1, rounds.globalRound),
                       openFindings,
-                      operatorOraclePassed: oracleStatus.operatorOraclePassed,
+                      operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
                       ...(feedbackForConfirm.length > 0 ? { resolverFeedback: feedbackForConfirm } : {}),
                       parentSpanId: rounds.spanId,
                     });
@@ -1045,11 +1029,6 @@ async function runStage5AuditConvergenceLoop(
               }
               activeCommit = repairRes.commitOid;
               activeTree = repairRes.treeOid;
-              oracleStatus = {
-                operatorOraclePassed: repairRes.operatorOraclePassed,
-                synthesizedOracleVerified: repairRes.synthesizedOracleVerified,
-              };
-
               await refreshShardMembership();
               const postRepairAudit = await runShardedCrossUnitAudit({
                 ctx,
@@ -1057,7 +1036,7 @@ async function runStage5AuditConvergenceLoop(
                 treeOid: activeTree,
                 scopeLabel,
                 auditState,
-                operatorOraclePassed: oracleStatus.operatorOraclePassed,
+                operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
                 attempt: Math.max(1, rounds.globalRound + 1),
                 discoveryPass: Math.min(maxDiscoveryPasses, Math.max(1, discoveryPass)),
                 ...(invalidFindings.length > 0 ? { invalidFindings } : {}),
@@ -1078,11 +1057,6 @@ async function runStage5AuditConvergenceLoop(
                 const postPack = buildDiagnosticPack([postRepairAudit]);
                 throw new Error(`${auditFailurePrefix}: ${postPack.summary}`);
               }
-            } else {
-              oracleStatus = {
-                operatorOraclePassed: coldVerify.operatorOraclePassed,
-                synthesizedOracleVerified: coldVerify.synthesizedOracleVerified,
-              };
             }
           }
 
@@ -1118,8 +1092,6 @@ async function runStage5AuditConvergenceLoop(
     return {
       commitOid: activeCommit,
       treeOid: activeTree,
-      operatorOraclePassed: oracleStatus.operatorOraclePassed,
-      synthesizedOracleVerified: oracleStatus.synthesizedOracleVerified,
       auditResult,
       auditShards: serializeStage5AuditState(auditState),
     };
@@ -1156,8 +1128,6 @@ async function runFinalizationRoleImpl(
 ): Promise<{
   readonly commitOid: string;
   readonly treeOid: string;
-  readonly operatorOraclePassed: boolean;
-  readonly synthesizedOracleVerified: boolean;
 }> {
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
@@ -1253,12 +1223,9 @@ async function runFinalizationRoleImpl(
   // Re-verify build, lint, test, and oracle with bounded Stage 5 resolver repair
   // whenever the role mutated the tree (or when the tree is not yet cold-certified).
   if (activeTree === baseTree && hasColdCertificationOnTree(ctx, generation, activeTree)) {
-    const cachedOracleStatus = detectOracleStatusFromLedger(ctx, generation, activeTree);
     return {
       commitOid: activeCommit,
       treeOid: activeTree,
-      operatorOraclePassed: cachedOracleStatus.operatorOraclePassed,
-      synthesizedOracleVerified: cachedOracleStatus.synthesizedOracleVerified,
     };
   }
 
@@ -1282,8 +1249,6 @@ async function runFinalizationRoleImpl(
       return {
         commitOid: activeCommit,
         treeOid: activeTree,
-        operatorOraclePassed: verifyRes.operatorOraclePassed,
-        synthesizedOracleVerified: verifyRes.synthesizedOracleVerified,
       };
     }
 
@@ -1407,10 +1372,9 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
   const alreadyAtCurrentGenVerified =
     existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree
-    && (existingVerifiedSp.generation === generation || rewoundToVerified);
+    && (existingVerifiedSp.generation === generation || rewoundToVerified)
+    && (!ctx.spec.oracle.mutationCommand || hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree));
 
-  let operatorOraclePassed = false;
-  let synthesizedOracleVerified = false;
   let verifiedAuditShards: readonly Stage5AuditShardSnapshot[] = [];
   let unitCerts: UnitCertificate[] = ctx.ledger
     .listUnits()
@@ -1419,8 +1383,6 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
 
   let finalCommit = verifiedCommit;
   let finalTree = verifiedTree;
-  let finalOperatorOraclePassed = operatorOraclePassed;
-  let finalSynthesizedOracleVerified = synthesizedOracleVerified;
   const stoppedAtVerified = boundary.kind === 'verified';
   let stage5Output: Stage5Output | undefined;
 
@@ -1469,13 +1431,8 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
               ctx.progress.onSafePointRecorded(refreshedSp.name, refreshedSp.kind);
               await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
             }
-            const detected = detectOracleStatusFromLedger(ctx, generation, verifiedTree);
-            operatorOraclePassed = detected.operatorOraclePassed;
-            synthesizedOracleVerified = detected.synthesizedOracleVerified;
             finalCommit = verifiedCommit;
             finalTree = verifiedTree;
-            finalOperatorOraclePassed = operatorOraclePassed;
-            finalSynthesizedOracleVerified = synthesizedOracleVerified;
             ctx.logger.info(
               `Stage 5 resuming directly after already-certified safe/verified on tree ${verifiedTree.slice(0, 12)}`,
             );
@@ -1506,8 +1463,6 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
 
           verifiedCommit = verifiedConvergence.commitOid;
           verifiedTree = verifiedConvergence.treeOid;
-          operatorOraclePassed = verifiedConvergence.operatorOraclePassed;
-          synthesizedOracleVerified = verifiedConvergence.synthesizedOracleVerified;
           verifiedAuditShards = verifiedConvergence.auditShards;
 
           ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('verified'));
@@ -1523,7 +1478,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
             });
           }
 
-          settleRemainingObligations(ctx, verifiedTree, operatorOraclePassed, verifiedAuditShards);
+          settleRemainingObligations(ctx, verifiedTree, hasBehavioralOracleOnTree(ctx, generation, verifiedTree), verifiedAuditShards);
           const closure = ctx.obligationLedger.assertClosed();
           if (!closure.closed) {
             throw new Error(
@@ -1556,8 +1511,6 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
 
           finalCommit = verifiedCommit;
           finalTree = verifiedTree;
-          finalOperatorOraclePassed = operatorOraclePassed;
-          finalSynthesizedOracleVerified = synthesizedOracleVerified;
           return { verifiedCommit, verifiedTree };
         },
       }),
@@ -1582,8 +1535,6 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
                       const result = await runFinalizationRole(ctx, role, description, stageSpanId);
                       finalCommit = result.commitOid;
                       finalTree = result.treeOid;
-                      finalOperatorOraclePassed = result.operatorOraclePassed;
-                      finalSynthesizedOracleVerified = result.synthesizedOracleVerified;
                       return result;
                     },
                   });
@@ -1613,8 +1564,6 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
                         });
                         finalCommit = finalConvergence.commitOid;
                         finalTree = finalConvergence.treeOid;
-                        finalOperatorOraclePassed = finalConvergence.operatorOraclePassed;
-                        finalSynthesizedOracleVerified = finalConvergence.synthesizedOracleVerified;
                       }
                       ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('final'));
                       finalizationSucceeded = true;
@@ -1699,27 +1648,6 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
             mergeQueueMetrics: mergeMetrics,
             effectiveParallelWidth: ctx.frozenPlan?.effectiveParallelWidth ?? 0,
             serializationRatio: ctx.frozenPlan?.serializationRatio ?? 0,
-            operatorOraclePassed: finalOperatorOraclePassed,
-            synthesizedOracleVerified: finalSynthesizedOracleVerified,
-          });
-
-          const gateRows = ctx.ledger.listGateResults({ generation, treeOid: finalTree });
-          const assurance = explainAssuranceLevel({
-            finalTreeOid: finalTree,
-            gateResults: gateRows.map((row) => ({
-              gateName: row.gateName,
-              tier: 3,
-              passed: row.passed,
-              treeOid: row.treeOid,
-              durationMs: row.durationMs,
-              findings: row.findings,
-              ...(row.evidence !== undefined ? { evidence: row.evidence } : {}),
-              ...(row.deferred ? { deferred: true } : {}),
-            })),
-            obligationClosure: ctx.obligationLedger.assertClosed(),
-            operatorOraclePassed: finalOperatorOraclePassed,
-            synthesizedOracleVerified: finalSynthesizedOracleVerified,
-            openAuditDebtUnits: openAuditDebtUnits(unitCerts, ctx.obligationLedger.list()),
           });
 
           if (!stoppedAtVerified) {
@@ -1732,8 +1660,8 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
             verifiedTree,
             finalCommit,
             finalTree,
-            assuranceLevel: assurance.level,
-            assuranceReasons: assurance.reasons,
+            assuranceLevel: written.report.assuranceLevel,
+            assuranceReasons: written.report.assuranceReasons,
             report: written.report,
             reportJsonPath: written.jsonPath,
             reportMarkdownPath: written.markdownPath,

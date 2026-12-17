@@ -233,9 +233,13 @@ export const OracleSpecSchema = z.object({
   /** Optional progressive differential oracle slice commands keyed by milestone unit ID. */
   sliceCommands: z.record(z.string().min(1), z.string().min(1)).optional(),
   policyCommand: z.string().min(1).optional(),
-  synthesize: z.boolean().default(false),
+  /** Introduce a known behavioral defect in a disposable checkout after a full pass. */
+  mutationCommand: z.string().trim().min(1).optional(),
   timeoutMs: z.number().int().min(1).optional(),
-}).strict();
+}).strict().refine(
+  (oracle) => !oracle.mutationCommand || Boolean(oracle.verifyCommand?.trim() || oracle.differentialCommand?.trim()),
+  { path: ['mutationCommand'], message: 'Mutation validation requires verifyCommand or differentialCommand' },
+);
 
 export type OracleSpec = z.infer<typeof OracleSpecSchema>;
 

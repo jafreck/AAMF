@@ -338,6 +338,8 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     ledger.recordGateResult(0, makeRow('g10', 'oracle-oracle', 'oracle', true, 'run-3', true));
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(true);
     expect(hasColdCertificationOnTree(fakeCtx, 1, tree)).toBe(false);
+    const withMutation = { ...ws.spec, oracle: { ...ws.spec.oracle, mutationCommand: 'mutate' } };
+    expect(hasColdCertificationOnTree({ ...fakeCtx, spec: withMutation }, 0, tree)).toBe(false);
     ledger.close();
   });
 });

@@ -335,7 +335,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       finalTreeOid: treeOid,
       gateResults: [...baseGates, {
         gateName: 'oracle-verify', tier: 3, passed: true, treeOid, durationMs: 1, findings: [],
-        evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['differential'] },
+        evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'] },
       }],
       obligationClosure: closedObligations,
       operatorOraclePassed: true,

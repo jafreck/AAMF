@@ -95,7 +95,6 @@
       "celeborn-worker": "node ../celeborn-oracle/oracle.mjs slice --cases control-and-expiry,master-ha --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\""
     },
     "policyCommand": "node ../celeborn-oracle/oracle.mjs policy --target \"$AAMF_TARGET_PATH\"",
-    "synthesize": false,
     "timeoutMs": 3600000
   },
   "agents": {

@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { GateResult, SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
@@ -8,10 +8,8 @@ import {
 } from '../../src/verification/diagnostic-pack.js';
 import type { ClosureReport } from '../../src/verification/obligation-ledger.js';
 import {
-  BASELINE_MANIFEST_FILENAME,
   computeAssuranceLevel,
   OracleRunner,
-  validateSynthesizedOracle,
   verifyBaselineIntegrity,
 } from '../../src/verification/oracle.js';
 
@@ -61,11 +59,11 @@ describe('OracleRunner & golden baseline tamper detection', () => {
       captureCommand: 'capture-golden',
       verifyCommand: 'verify-target',
       differentialCommand: 'diff-source-target',
-      synthesize: false,
     });
 
     // Reject capturing inside an agent writable root
     const badCapture = await runner.captureGoldenBaseline(sourceDir, join(targetDir, 'baseline'), {
+      sourceFingerprint: 'source-1',
       agentWritableRoots: [targetDir],
     });
     expect(badCapture.passed).toBe(false);
@@ -73,6 +71,7 @@ describe('OracleRunner & golden baseline tamper detection', () => {
 
     // Capture in isolated directory
     const capture = await runner.captureGoldenBaseline(sourceDir, baselineDir, {
+      sourceFingerprint: 'source-1',
       agentWritableRoots: [targetDir],
     });
     expect(capture.passed).toBe(true);
@@ -85,16 +84,26 @@ describe('OracleRunner & golden baseline tamper detection', () => {
     const verifyOk = await runner.verifyTarget(targetDir, baselineDir, {
       treeOid: FINAL_TREE,
       sourceRoot: sourceDir,
+      sourceFingerprint: 'source-1',
     });
     expect(verifyOk.passed).toBe(true);
     expect(verifyOk.tier).toBe(3);
     expect(seenProfiles.every((p) => p === 'offline-verify')).toBe(true);
+
+    const stale = await runner.verifyTarget(targetDir, baselineDir, {
+      treeOid: FINAL_TREE,
+      sourceRoot: sourceDir,
+      sourceFingerprint: 'source-2',
+    });
+    expect(stale.passed).toBe(false);
+    expect(stale.findings[0]?.message).toContain('indexed source');
 
     // Tamper with a golden baseline artifact -> must be detected before running verification
     await writeFile(join(baselineDir, 'vector-1.json'), '{"out":999}\n');
     const tampered = await runner.verifyTarget(targetDir, baselineDir, {
       treeOid: FINAL_TREE,
       sourceRoot: sourceDir,
+      sourceFingerprint: 'source-1',
     });
     expect(tampered.passed).toBe(false);
     expect(tampered.findings[0]?.category).toBe('baseline-tampered');
@@ -106,6 +115,57 @@ describe('OracleRunner & golden baseline tamper detection', () => {
     const injected = await verifyBaselineIntegrity(baselineDir);
     expect(injected.valid).toBe(false);
     expect(injected.reasons.some((r) => r.includes('injected.txt'))).toBe(true);
+  });
+
+  it.each([
+    ['always passes', 'accepted the deliberately mutated target'],
+    ['no change', 'made no change'],
+    ['setup failed', 'Mutation command failed'],
+    ['control failed', 'unmodified control'],
+    ['timed out', 'could not evaluate'],
+    ['cancelled', 'could not evaluate'],
+    ['command missing', 'could not evaluate'],
+  ])('fails closed and cleans up the mutation workspace when the verifier %s', async (scenario, message) => {
+    await mkdir(targetDir, { recursive: true });
+    const runner = new OracleRunner({
+      confined: true,
+      async exec(req) {
+        const ok = { stdout: '', stderr: '', durationMs: 1, timedOut: false, exitCode: 0 };
+        if (req.cwd === targetDir) return ok;
+        expect(req.writableRoots).toEqual([req.cwd]);
+        expect(req.env?.['CARGO_TARGET_DIR']).toBeUndefined();
+        const file = join(req.cwd, 'value');
+        if (req.command === 'mutate') {
+          if (scenario !== 'no change') await writeFile(file, 'bad');
+          return { ...ok, exitCode: scenario === 'setup failed' ? 1 : 0 };
+        }
+        if (await readFile(file, 'utf8') === FINAL_TREE) {
+          return { ...ok, exitCode: scenario === 'control failed' ? 1 : 0 };
+        }
+        return {
+          ...ok,
+          exitCode: scenario === 'command missing' ? 127 : scenario === 'always passes' ? 0 : 1,
+          timedOut: scenario === 'timed out',
+          cancelled: scenario === 'cancelled',
+        };
+      },
+    }, { verifyCommand: 'verify', mutationCommand: 'mutate' });
+    const result = await runner.verifyTarget(targetDir, baselineDir, {
+      treeOid: FINAL_TREE,
+      env: { CARGO_TARGET_DIR: join(workDir, 'cache') },
+      requireBaselineManifest: false,
+      mutationWorkspace: {
+        leaseRoot: workDir,
+        excludeMatcher: () => false,
+        gitRepo: {
+          materializeTreeToDir: (oid, dir) => writeFile(join(dir, 'value'), oid),
+          writeTreeFromDir: (dir) => readFile(join(dir, 'value'), 'utf8'),
+        },
+      },
+    });
+    expect(result.passed).toBe(false);
+    expect(result.findings[0]?.message).toContain(message);
+    expect(await readdir(workDir)).toEqual(['target']);
   });
 
   it('supports unit-mode oracle verification and fails closed on unsafe unitId or failing oracle command', async () => {
@@ -120,7 +180,7 @@ describe('OracleRunner & golden baseline tamper detection', () => {
           : { exitCode: 0, stdout: 'unit ok', stderr: '', durationMs: 5, timedOut: false };
       },
     };
-    const runner = new OracleRunner(sandbox, { unitCommand: 'verify-unit --pkg {unit}', synthesize: false });
+    const runner = new OracleRunner(sandbox, { unitCommand: 'verify-unit --pkg {unit}' });
 
     const unitOk = await runner.verifyTarget(targetDir, baselineDir, {
       treeOid: FINAL_TREE,
@@ -151,82 +211,6 @@ describe('OracleRunner & golden baseline tamper detection', () => {
     expect(unitFail.findings[0]?.category).toBe('oracle-unit-failure');
   });
 
-  it('validates synthesized oracles with source provenance, baseline isolation, and mutation-rejection checks', async () => {
-    await mkdir(sourceDir, { recursive: true });
-    await mkdir(targetDir, { recursive: true });
-    const mutatedDir = join(workDir, 'mutated-target');
-    await mkdir(mutatedDir, { recursive: true });
-
-    // Prepare a valid frozen baseline
-    const captureSandbox: SandboxExecutor = {
-      confined: true,
-      async exec() {
-        await writeFile(join(baselineDir, 'golden.txt'), 'expected-output\n');
-        return { exitCode: 0, stdout: '', stderr: '', durationMs: 5, timedOut: false };
-      },
-    };
-    const runner = new OracleRunner(captureSandbox, { captureCommand: 'cap', synthesize: true });
-    const cap = await runner.captureGoldenBaseline(sourceDir, baselineDir, { agentWritableRoots: [targetDir] });
-    expect(cap.passed).toBe(true);
-    expect(cap.manifestPath).toContain(BASELINE_MANIFEST_FILENAME);
-
-    // Tautological oracle (exits 0 against broken mutated target) MUST be rejected
-    const tautologicalSandbox: SandboxExecutor = {
-      confined: true,
-      async exec() {
-        return { exitCode: 0, stdout: 'always passes!', stderr: '', durationMs: 5, timedOut: false };
-      },
-    };
-    const rejected = await validateSynthesizedOracle({
-      sandbox: tautologicalSandbox,
-      sourceRoot: sourceDir,
-      baselineDir,
-      agentWritableRoots: [targetDir],
-      verifyCommand: 'run-synth-oracle',
-      mutatedTargetDir: mutatedDir,
-      sourceCommitOid: 'src-commit-123',
-      capturedFromCommitOid: 'src-commit-123',
-    });
-    expect(rejected.valid).toBe(false);
-    expect(rejected.mutationRejected).toBe(false);
-    expect(rejected.reasons.some((r) => r.includes('tautological'))).toBe(true);
-
-    // Sound oracle (exits non-zero against broken mutated target) is ACCEPTED
-    const soundSandbox: SandboxExecutor = {
-      confined: true,
-      async exec() {
-        return { exitCode: 1, stdout: '', stderr: 'mismatch: expected 42 got 0', durationMs: 5, timedOut: false };
-      },
-    };
-    const accepted = await validateSynthesizedOracle({
-      sandbox: soundSandbox,
-      sourceRoot: sourceDir,
-      baselineDir,
-      agentWritableRoots: [targetDir],
-      verifyCommand: 'run-synth-oracle',
-      mutatedTargetDir: mutatedDir,
-      sourceCommitOid: 'src-commit-123',
-      capturedFromCommitOid: 'src-commit-123',
-    });
-    expect(accepted.valid).toBe(true);
-    expect(accepted.sourceProvenanceValid).toBe(true);
-    expect(accepted.baselineFrozenAndIsolated).toBe(true);
-    expect(accepted.mutationRejected).toBe(true);
-
-    // Wrong source provenance commit is rejected
-    const badProvenance = await validateSynthesizedOracle({
-      sandbox: soundSandbox,
-      sourceRoot: sourceDir,
-      baselineDir,
-      agentWritableRoots: [targetDir],
-      verifyCommand: 'run-synth-oracle',
-      mutatedTargetDir: mutatedDir,
-      sourceCommitOid: 'src-commit-123',
-      capturedFromCommitOid: 'target-commit-999',
-    });
-    expect(badProvenance.valid).toBe(false);
-    expect(badProvenance.sourceProvenanceValid).toBe(false);
-  });
 });
 
 describe('computeAssuranceLevel', () => {
@@ -255,10 +239,10 @@ describe('computeAssuranceLevel', () => {
     treeOid: FINAL_TREE,
     durationMs: 200,
     findings: [],
-    evidence: { gateKind: 'oracle', oracleSource: 'operator', mode: 'full', commandsRun: ['differential'] },
+    evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'] },
   };
 
-  it('classifies differentially-verified, synthesized-oracle-verified, built-and-audited, and unverified accurately', () => {
+  it('classifies differentially-verified, built-and-audited, and unverified accurately', () => {
     expect(computeAssuranceLevel({
       finalTreeOid: FINAL_TREE,
       gateResults: [testGate, auditGate, operatorOracleGate],
@@ -282,13 +266,6 @@ describe('computeAssuranceLevel', () => {
         obligationClosure: CLOSED_LEDGER,
       })).toBe('built-and-audited');
     }
-
-    expect(computeAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
-      gateResults: [testGate, auditGate],
-      obligationClosure: CLOSED_LEDGER,
-      synthesizedOracleVerified: true,
-    })).toBe('synthesized-oracle-verified');
 
     expect(computeAssuranceLevel({
       finalTreeOid: FINAL_TREE,

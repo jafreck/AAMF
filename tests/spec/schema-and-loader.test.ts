@@ -86,7 +86,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       commandTimeoutMs: 300_000,
     });
 
-    expect(spec.oracle).toEqual({ synthesize: false });
+    expect(spec.oracle).toEqual({});
 
     expect(spec.agents).toEqual({
       runtime: 'copilot',
@@ -187,7 +187,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         differentialCommand: 'node scripts/oracle.mjs --diff',
         unitCommand: 'node scripts/oracle.mjs --unit {unit}',
         policyCommand: 'node scripts/oracle.mjs --policy',
-        synthesize: true,
+        mutationCommand: 'node scripts/oracle.mjs --mutate',
         timeoutMs: 90_000,
       },
       agents: {
@@ -373,6 +373,9 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       { ...minimalConfig, verification: { sampleRate: 1.5 } },
       { ...minimalConfig, verification: { maxAuditRounds: 0 } },
       { ...minimalConfig, pipeline: { polish: { enabled: true } } },
+      { ...minimalConfig, oracle: { synthesize: true } },
+      { ...minimalConfig, oracle: { mutationCommand: 'mutate', policyCommand: 'lint' } },
+      { ...minimalConfig, oracle: { mutationCommand: 'mutate', unitCommand: 'check-unit' } },
       { ...minimalConfig, agents: { byRole: { refactorer: { tier: 'fast' } } } },
       { ...minimalConfig, verification: { maxConvergenceRounds: 0 } },
       { ...minimalConfig, verification: { maxConvergenceRounds: 51 } },
