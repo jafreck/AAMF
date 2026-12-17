@@ -145,6 +145,7 @@ export interface PromoteRequest {
   readonly gateEvidence?: readonly GateResult[];
   readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
   readonly unitMeta?: ReceiptUnitMetadata;
+  readonly unitVersionRefs?: readonly { readonly unitId: string; readonly version: number; readonly commitOid?: string }[];
   readonly subject?: string;
   readonly onProject?: (ctx: {
     readonly commitOid: string;

@@ -87,6 +87,7 @@ export const RecoveryIntentSchema = z.object({
   preservedUnitCerts: UnitCertificateListSchema,
   preservedTasks: z.array(PreservedTaskSpecSchema),
   invalidatedUnits: z.array(z.string().min(1)).optional(),
+  retryObligationsCleaned: z.literal(true).optional(),
   state: RecoveryIntentStateSchema,
   generation: z.number().int().nonnegative().optional(),
   commitOid: z.string().min(1).optional(),

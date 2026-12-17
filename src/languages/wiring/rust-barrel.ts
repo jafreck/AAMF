@@ -107,20 +107,12 @@ function stripRustCommentsAndLiterals(source: string): string {
       }
       if (rIdx + 1 + hashes < len && source[rIdx + 1 + hashes] === '"') {
         i = rIdx + 2 + hashes;
-        while (i < len) {
-          if (source[i] === '"') {
-            let closeHashes = 0;
-            while (closeHashes < hashes && source[i + 1 + closeHashes] === '#') {
-              closeHashes++;
-            }
-            if (closeHashes === hashes) {
-              i += 1 + hashes;
-              break;
-            }
-          }
+        const delimiter = `"${'#'.repeat(hashes)}`;
+        while (i < len && !source.startsWith(delimiter, i)) {
           if (source[i] === '\n') out.push('\n');
           i++;
         }
+        if (i < len) i += delimiter.length;
         out.push('""');
         continue;
       }
