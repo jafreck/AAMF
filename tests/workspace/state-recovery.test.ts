@@ -137,6 +137,36 @@ describe('durable state recovery', () => {
     } finally { h.ledger.close(); }
   });
 
+  it('forwards stable operation IDs and awaits writer guards across CAS retries', async () => {
+    const h = await stack('stable-op');
+    try {
+      const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
+      const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
+      let reads = 0;
+      let guards = 0;
+      let before = 0;
+      const result = await queue.submitUnitBranch({
+        opId: 'stable-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
+        getCurrentUpstreamTips: async () => {
+          reads++;
+          if (reads === 2) await h.repo.promote(h.ledger, { generation: 0, planHash: 'plan', kind: 'stage',
+            expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid, subject: 'advance while queued' });
+          return {};
+        },
+        validateBeforePublication: async () => { before++; },
+        validateUnderWriterLock: async () => { guards++; return { ok: true }; },
+        recordSafeCut: { nextCutName: () => 'cut-1' },
+      });
+      expect(result.status).toBe('merged');
+      expect(guards).toBe(2);
+      expect(before).toBe(2);
+      expect(h.ledger.getIntent('stable-publication')?.state).toBe('committed');
+      expect(h.ledger.getSafePoint('cut-1')).toBeDefined();
+      if (result.status === 'merged') expect(result.receipt.opId).toBe('stable-publication');
+    } finally { h.ledger.close(); }
+  });
+
   it('replays authored task trees and retires task-deferred audit debt like normal projection', async () => {
     const h = await stack('parity');
     try {
