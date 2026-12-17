@@ -44,7 +44,7 @@ import {
   ConvergenceRounds, readIntegrationTip, hasBehavioralOracleOnTree, flushStageCheckpointMetadata, hasColdCertificationOnTree, verificationProfileId, prepareStageCheckpointForResume, recordStageGates, resolveConvergenceCacheKey, rollbackIntegrationToTree, runCadreFlowUnwrapped, runFullVerification, type FullVerifyOutcome, } from '../../convergence/helpers.js';
 import { checkManifestPolicy, snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
 import {
-  buildSourceContextSection, resumeRemediationBatch, startRemediationBatch, } from '../../convergence/remediation.js';
+  buildSourceContextSection, recoverRemediationBatchFence, resumeRemediationBatch, startRemediationBatch, } from '../../convergence/remediation.js';
 import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
 import {
   collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
@@ -418,7 +418,8 @@ async function runStage5AuditConvergenceLoop(
     stageLabel: 'Stage 5',
   });
   if ((flowState.discoveryPass > 0 || flowState.activeBatch || flowState.converged)
-    && flowState.checkpointTree !== activeTree) {
+    && flowState.checkpointTree !== activeTree
+    && !(flowState.activeBatch && await recoverRemediationBatchFence(ctx, flowState.activeBatch, activeCommit, activeTree))) {
     ctx.logger.warn(`Stage 5 (${scopeLabel}): integration changed since the last checkpoint; restarting discovery`);
     ctx.ledger.deleteFlowSnapshot(generation, flowId);
     flowState = createDefaultStage5FlowState();
@@ -541,6 +542,7 @@ async function runStage5AuditConvergenceLoop(
           const resumed = await resumeRemediationBatch({
             ctx, stage: 5, scopeLabel, commitOid: activeCommit, treeOid: activeTree,
             findingHistory, onPersist: persistBatch, parentSpanId,
+            policy: { parallelism: ctx.spec.agents.concurrency, verification: 'full', ownership: 'workspace', oracle: 'wave-end' },
           }, activeBatch);
           if (resumed) {
             preRoundTree = batchPreTree;
@@ -725,6 +727,7 @@ async function runStage5AuditConvergenceLoop(
                     findingHistory,
                     onPersist: persistBatch,
                     parentSpanId: rounds.spanId,
+                    policy: { parallelism: ctx.spec.agents.concurrency, verification: 'full', ownership: 'workspace', oracle: 'wave-end' },
                   });
                   activeCommit = batchRes.commitOid;
                   activeTree = batchRes.treeOid;

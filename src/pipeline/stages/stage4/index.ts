@@ -372,6 +372,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               findingHistory: flowState.findingHistory,
               onPersist: (updated) => checkpointState(execCtx, updated),
               parentSpanId: stageSpanId,
+              policy: { parallelism: ctx.spec.verification.stage4ParallelWidth, verification: 'deterministic', ownership: 'workspace', oracle: 'none' },
             }, batch);
             resumed = result !== undefined;
             if (result?.promotedCount) integration.advance(result.commitOid, result.treeOid);
@@ -871,6 +872,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         failureSummaryPath,
                         failureManifestPath,
                         stage4CacheKey: cacheKey,
+                        policy: { parallelism: failurePartition.clusters.length, verification: 'deterministic', ownership: 'cluster', oracle: 'none' },
                         ...(waveSpanId ? { parentSpanId: waveSpanId } : {}),
                       });
                       await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
@@ -949,6 +951,7 @@ async function runStage4Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                   findingHistory: flowState.findingHistory,
                   onPersist: (updated) => checkpointState(execCtx, updated),
                   forceSerial: wasForcedSerial,
+                  policy: { parallelism: ctx.spec.verification.stage4ParallelWidth, verification: 'deterministic', ownership: 'workspace', oracle: 'none' },
                   ...(ownershipHandoffSection
                     ? { pendingOwnershipHandoffSection: ownershipHandoffSection }
                     : {}),
