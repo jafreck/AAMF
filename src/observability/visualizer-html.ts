@@ -1082,6 +1082,11 @@ export function renderVisualizerPayloadHtml(
       </div>
     </header>
 
+    <section class="ledger-degradation-banner${snapshot.ledgerDegradation ? '' : ' hidden'}" id="ledger-degradation-banner" role="alert">
+      <strong>Run ledger ${escapeHtml(snapshot.ledgerDegradation?.state ?? '')}</strong>
+      <span id="ledger-degradation-message">${escapeHtml(snapshot.ledgerDegradation?.message ?? '')}</span>
+    </section>
+
     <section class="run-status-banner${runMeta.showBanner ? ` visible ${runMeta.bannerClass}` : ''}" id="run-status-banner" role="status" aria-live="polite">
       <div class="run-banner-main">
         <span class="run-banner-headline" id="run-banner-headline">${escapeHtml(runMeta.bannerHeadline)}</span>

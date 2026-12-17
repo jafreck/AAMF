@@ -1,45 +1,25 @@
 /**
  * Stage 1: Architect & Propose with Deterministic Validation, Bounded Repair,
- * UTF-8 Prompt Budgeting, and Optional Rollback-Guarded `$0` Scheduling Refinement.
+ * and UTF-8 Prompt Budgeting.
  *
  * Produces validated `ArchitectureProposal`, `architecture.md`, `patterns.md`,
- * `charter.md`, `scheduling-refinement.json`, and restart safe point `plan`
+ * `charter.md`, and restart safe point `plan`
  * (`refs/aamf/runs/<id>/safe/plan`).
  *
  * @module pipeline/stages/stage1
  */
 
-import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { Stage1Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
 import {
-  analyzeConsumerClusters, buildDirectedFileCallGraph, buildFreezePlanOptions, computePreProposalBoundarySummary, computeProposalBoundaryReview, estimateUnitDagCriticalPath, freezeExecutablePlan, normalizeSourcePath, renderStructuralHintsMarkdown, validateArchitectureProposal, type ArchitectureProposal, type ConsumerClusterHint, type DirectedFileCallGraph, type ProposalBoundaryReview, type ProposalValidationResult, type StructuralHintsReport, type UnitDagCriticalPathReport, } from '../../../analysis/index.js';
+  analyzeConsumerClusters, buildDirectedFileCallGraph, computePreProposalBoundarySummary, computeProposalBoundaryReview, renderStructuralHintsMarkdown, validateArchitectureProposal, type ArchitectureProposal, type DirectedFileCallGraph, type ProposalBoundaryReview, type ProposalValidationResult, type StructuralHintsReport, } from '../../../analysis/index.js';
 import {
   DEFAULT_MAX_DYNAMIC_BYTES, type ArchitectOutput, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
 import type { GateFinding } from '../../../spec/contracts.js';
 import { atomicWrite, ensureDir, writeJson } from '../../../util/fs.js';
-import {
-  launchStageAgent, type SchedulingRefinementPlanSnapshot, type SchedulingRefinementRecord, type Stage1Output } from '../../types.js';
 
 const MAX_REPAIR_ROUNDS = 3;
-const DETERMINISTIC_PROJECTION_CREATED_AT = '1970-01-01T00:00:00.000Z';
-
-// Conservative eligibility & bottleneck thresholds for optional $0 scheduling refinement
-const MIN_REFINEMENT_FILES = 20;
-const MIN_REFINEMENT_REPO_LINES = 20_000;
-const MIN_LINE_PROXY_COVERAGE = 0.90;
-const MIN_BOTTLENECK_FILES = 6;
-const MIN_BOTTLENECK_TASKS = 15;
-const MIN_BOTTLENECK_LINE_SHARE = 0.25;
-const MIN_BOTTLENECK_CP_SHARE = 0.35;
-const MIN_NON_LARGEST_FILE_LINE_SHARE = 0.20;
-const MIN_PLAUSIBLE_CLUSTERS = 2;
-const MIN_CLUSTER_FILES = 2;
-const MIN_CLUSTER_LINE_SHARE = 0.05;
-const MIN_CLUSTER_OUT_CALLS = 5;
-const MAX_CLUSTER_REVERSE_RATIO = 0.10;
-const MIN_CP_IMPROVEMENT_FACTOR = 0.90;
-const MAX_UNIT_COUNT_GROWTH = 3;
-const MAX_TASK_COUNT_DELTA_RATIO = 0.20;
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -476,333 +456,10 @@ function validationToDiagnosticPack(
   };
 }
 
-function toRefinementPlanSnapshot(
-  unitCount: number,
-  taskCount: number,
-  report: UnitDagCriticalPathReport,
-): SchedulingRefinementPlanSnapshot {
-  return {
-    totalEstimatedCost: report.totalEstimatedCost,
-    totalEstimatedLines: report.totalEstimatedLines,
-    unitCount,
-    taskCount,
-    unitsOnAllCriticalPaths: report.unitsOnAllCriticalPaths,
-    units: report.units,
-  };
-}
-
-interface FlaggedBottleneck {
-  readonly unitId: string;
-  readonly unitEstimate: UnitDagCriticalPathReport['units'][number];
-  readonly fileCount: number;
-  readonly nonLargestFileShare: number;
-  readonly plausibleClusters: readonly ConsumerClusterHint[];
-  readonly unitHints: StructuralHintsReport;
-}
-
-function selectPlausibleDisjointClusters(
-  clusters: readonly ConsumerClusterHint[],
-): ConsumerClusterHint[] {
-  const selected: ConsumerClusterHint[] = [];
-  const used = new Set<string>();
-  for (const c of clusters) {
-    if (c.files.length < MIN_CLUSTER_FILES) continue;
-    if (c.lineShare < MIN_CLUSTER_LINE_SHARE) continue;
-    if (c.outCalls < MIN_CLUSTER_OUT_CALLS) continue;
-    if (c.reverseWeight > MAX_CLUSTER_REVERSE_RATIO * c.outCalls) continue;
-    if (c.files.some((f) => used.has(f))) continue;
-    selected.push(c);
-    for (const f of c.files) used.add(f);
-  }
-  return selected;
-}
-
-function detectBottleneckUnit(
-  proposal: ArchitectureProposal,
-  cpReport: UnitDagCriticalPathReport,
-  fileGraph: DirectedFileCallGraph,
-): { readonly bottleneck?: FlaggedBottleneck; readonly omittedOversizedSccCount: number } {
-  const unitById = new Map(proposal.units.map((u) => [u.id, u]));
-  const candidates: FlaggedBottleneck[] = [];
-  let omittedOversizedSccCount = 0;
-
-  for (const uEst of cpReport.units) {
-    const unit = unitById.get(uEst.unitId);
-    if (!unit) continue;
-    const ownedFiles = [...new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)))].sort(cmp);
-    if (ownedFiles.length < MIN_BOTTLENECK_FILES) continue;
-    if (uEst.taskCount < MIN_BOTTLENECK_TASKS) continue;
-    if (uEst.lineShare < MIN_BOTTLENECK_LINE_SHARE) continue;
-    if (uEst.cpShare < MIN_BOTTLENECK_CP_SHARE || !uEst.onAllCriticalPaths) continue;
-
-    let unitFileLines = 0;
-    let maxSingleFileLines = 0;
-    for (const f of ownedFiles) {
-      const lines = fileGraph.nodeStats.get(f)?.estimatedLines ?? 0;
-      unitFileLines += lines;
-      if (lines > maxSingleFileLines) maxSingleFileLines = lines;
-    }
-    const nonLargestFileShare =
-      unitFileLines > 0 ? (unitFileLines - maxSingleFileLines) / unitFileLines : 0;
-    if (nonLargestFileShare < MIN_NON_LARGEST_FILE_LINE_SHARE) continue;
-
-    const unitHints = analyzeConsumerClusters(fileGraph, ownedFiles);
-    omittedOversizedSccCount += unitHints.omittedOversizedSccs.length;
-    const plausibleClusters = selectPlausibleDisjointClusters(unitHints.clusters);
-    if (plausibleClusters.length < MIN_PLAUSIBLE_CLUSTERS) continue;
-
-    candidates.push({
-      unitId: uEst.unitId,
-      unitEstimate: uEst,
-      fileCount: ownedFiles.length,
-      nonLargestFileShare,
-      plausibleClusters,
-      unitHints,
-    });
-  }
-
-  candidates.sort(
-    (a, b) =>
-      (b.unitEstimate.cpShare - a.unitEstimate.cpShare)
-      || (b.unitEstimate.lineShare - a.unitEstimate.lineShare)
-      || cmp(a.unitId, b.unitId),
-  );
-
-  return {
-    bottleneck: candidates[0],
-    omittedOversizedSccCount,
-  };
-}
-
-function buildSchedulingDiagnosticPack(
-  attempt: number,
-  originalCp: UnitDagCriticalPathReport,
-  bottleneck: FlaggedBottleneck,
-): PromptDiagnosticPack {
-  const u = bottleneck.unitEstimate;
-  const summaryLines: string[] = [
-    `Your validated proposal is correctness-valid, but the $0 execution-aware unit-DAG projection detected critical-path concentration in unit \`${u.unitId}\`:`,
-    `- **Unit \`${u.unitId}\`**: ${bottleneck.fileCount} files, ${u.taskCount} projected tasks, mode=\`${u.mode}\`, estimated unit cost=${u.estimatedCost}/${originalCp.totalEstimatedCost} (${(u.cpShare * 100).toFixed(1)}% of unit-DAG critical path, on ALL tied longest paths), ~${u.estimatedLines} lines proxy (${(u.lineShare * 100).toFixed(1)}% of repo; ${(bottleneck.nonLargestFileShare * 100).toFixed(1)}% outside largest single file).`,
-    '- Note: Unit cost is an execution-aware lower-bound proxy (not elapsed wall-clock time). Line counts are symbol-span/metric proxies. Static calls exclude unresolved/indirect edges (missing evidence = unknown, not safe).',
-    '',
-    'Consider splitting one or more separable multi-file consumer families below into parallel downstream units depending on a smaller upstream core, adding explicit `boundaryContracts` and `cycleBreaks` for any reverse seams while keeping the unit DAG acyclic and preserving 100% file ownership.',
-    'If splitting is architecturally unsound, return your original proposal unchanged (Stage 1 will keep the validated proposal safely).',
-    '',
-    renderStructuralHintsMarkdown(
-      bottleneck.unitHints,
-      `### Candidate Consumer Clusters Inside \`${u.unitId}\``,
-    ),
-  ];
-
-  return {
-    attempt,
-    reason: `Optional $0 scheduling refinement: unit "${u.unitId}" concentrates ${(u.cpShare * 100).toFixed(1)}% of the projected unit-DAG critical path and ${(u.lineShare * 100).toFixed(1)}% of repo lines with ${bottleneck.plausibleClusters.length} separable multi-file consumer clusters.`,
-    commandOutput: summaryLines.join('\n'),
-  };
-}
-
 interface ValidatedStage1Tuple {
   readonly proposal: ArchitectureProposal;
   readonly architectOutput: ArchitectOutput;
   readonly boundaryReview: ProposalBoundaryReview;
-}
-
-async function runOptionalSchedulingRefinement(
-  ctx: PipelineContext,
-  original: ValidatedStage1Tuple,
-  inputCache: ArchitectInputCache,
-  fileGraph: DirectedFileCallGraph,
-  repoHints: StructuralHintsReport,
-  generation: number,
-  nextAttempt: number,
-): Promise<{ readonly tuple: ValidatedStage1Tuple; readonly record: SchedulingRefinementRecord }> {
-  const graph = ctx.sourceIndex!.graph;
-  const freezeOpts = buildFreezePlanOptions(ctx.spec, {
-    createdAt: DETERMINISTIC_PROJECTION_CREATED_AT,
-  });
-
-  const originalFrozen = freezeExecutablePlan(original.proposal, graph, ctx.spec, freezeOpts);
-  const originalCp = estimateUnitDagCriticalPath(
-    originalFrozen.plan,
-    ctx.spec.agents.concurrency,
-    ctx.spec.pipeline.wideUnit,
-  );
-  const originalEstimate = toRefinementPlanSnapshot(
-    originalFrozen.plan.units.length,
-    originalFrozen.plan.tasks.length,
-    originalCp,
-  );
-
-  const skip = (reason: string, extra?: { omittedOversizedSccCount?: number }): {
-    readonly tuple: ValidatedStage1Tuple;
-    readonly record: SchedulingRefinementRecord;
-  } => ({
-    tuple: original,
-    record: {
-      decision: 'skipped',
-      reason,
-      originalEstimate,
-      unresolvedCallEdgeCount: fileGraph.unresolvedCallEdgeCount,
-      omittedOversizedSccCount:
-        extra?.omittedOversizedSccCount ?? repoHints.omittedOversizedSccs.length,
-    },
-  });
-
-  // Conservative eligibility guards — skip with ZERO extra LLM calls if any fails
-  if (ctx.spec.agents.concurrency <= 1) {
-    return skip('concurrency-lte-1');
-  }
-  if (graph.files.length < MIN_REFINEMENT_FILES) {
-    return skip(`fewer-than-${MIN_REFINEMENT_FILES}-indexed-files`);
-  }
-  if (fileGraph.totalEstimatedLines < MIN_REFINEMENT_REPO_LINES) {
-    return skip(`fewer-than-${MIN_REFINEMENT_REPO_LINES}-estimated-lines`);
-  }
-  if (fileGraph.lineProxyCoverage < MIN_LINE_PROXY_COVERAGE) {
-    return skip(`line-proxy-coverage-below-${Math.round(MIN_LINE_PROXY_COVERAGE * 100)}pct`);
-  }
-
-  const { bottleneck, omittedOversizedSccCount } = detectBottleneckUnit(
-    original.proposal,
-    originalCp,
-    fileGraph,
-  );
-  const totalOmittedSccs = repoHints.omittedOversizedSccs.length + omittedOversizedSccCount;
-
-  if (!bottleneck) {
-    return skip('no-eligible-bottleneck-unit', { omittedOversizedSccCount: totalOmittedSccs });
-  }
-
-  ctx.logger.info(
-    `Stage 1 scheduling refinement triggered for bottleneck unit "${bottleneck.unitId}" `
-      + `(cpShare=${(bottleneck.unitEstimate.cpShare * 100).toFixed(1)}%, `
-      + `lineShare=${(bottleneck.unitEstimate.lineShare * 100).toFixed(1)}%, `
-      + `clusters=${bottleneck.plausibleClusters.length})`,
-  );
-
-  if (ctx.signal?.aborted) {
-    throw new Error('Stage 1 scheduling refinement cancelled: aborted');
-  }
-
-  const schedulingDiag = buildSchedulingDiagnosticPack(nextAttempt, originalCp, bottleneck);
-  const extraSections = buildBudgetedArchitectSections(inputCache, schedulingDiag);
-  const prompt = await ctx.promptAssembler.assemble({
-    role: 'architect',
-    taskContext: { extraSections },
-    diagnosticPack: schedulingDiag,
-  });
-
-  const launched = await launchStageAgent(ctx, {
-    role: 'architect',
-    stage: 1,
-    generation,
-    prompt,
-    workspace: ctx.spec.source.path,
-    readOnlyDirs: [ctx.sourceIndex!.moduleDocsDir],
-    attempt: nextAttempt,
-  });
-
-  // Always propagate cancellation — never silently swallow aborted runs
-  if (ctx.signal?.aborted || (!launched.ok && launched.errorKind === 'cancelled')) {
-    const errMsg = !launched.ok ? launched.error : 'aborted';
-    throw new Error(`Stage 1 scheduling refinement cancelled: ${errMsg}`);
-  }
-
-  const rollback = (
-    reason: string,
-    refinedEstimate?: SchedulingRefinementPlanSnapshot,
-  ): { readonly tuple: ValidatedStage1Tuple; readonly record: SchedulingRefinementRecord } => {
-    ctx.logger.info(`Stage 1 scheduling refinement rolled back to original valid proposal: ${reason}`);
-    return {
-      tuple: original,
-      record: {
-        decision: 'rolled-back',
-        reason,
-        flaggedUnitId: bottleneck.unitId,
-        candidateClusters: bottleneck.plausibleClusters,
-        originalEstimate,
-        ...(refinedEstimate ? { refinedEstimate } : {}),
-        unresolvedCallEdgeCount: fileGraph.unresolvedCallEdgeCount,
-        omittedOversizedSccCount: totalOmittedSccs,
-      },
-    };
-  };
-
-  if (!launched.ok) {
-    return rollback(`launch-failed:${launched.errorKind}:${launched.error}`);
-  }
-
-  try {
-    const refinedProposal = architectOutputToProposal(launched.output);
-    const refinedValidation = validateArchitectureProposal(refinedProposal, graph, ctx.spec);
-    if (!refinedValidation.valid) {
-      return rollback(`invalid-refined-proposal:${refinedValidation.violations.length}-violation(s)`);
-    }
-
-    const refinedBoundaryReview = computeProposalBoundaryReview(refinedProposal, graph);
-    const refinedFrozen = freezeExecutablePlan(refinedProposal, graph, ctx.spec, freezeOpts);
-    const refinedCp = estimateUnitDagCriticalPath(
-      refinedFrozen.plan,
-      ctx.spec.agents.concurrency,
-      ctx.spec.pipeline.wideUnit,
-    );
-    const refinedEstimate = toRefinementPlanSnapshot(
-      refinedFrozen.plan.units.length,
-      refinedFrozen.plan.tasks.length,
-      refinedCp,
-    );
-
-    if (refinedCp.totalEstimatedCost > originalCp.totalEstimatedCost * MIN_CP_IMPROVEMENT_FACTOR) {
-      return rollback(
-        `insufficient-cp-improvement:${originalCp.totalEstimatedCost}->${refinedCp.totalEstimatedCost}`,
-        refinedEstimate,
-      );
-    }
-
-    if (refinedFrozen.plan.units.length > originalFrozen.plan.units.length + MAX_UNIT_COUNT_GROWTH) {
-      return rollback(
-        `excessive-unit-growth:${originalFrozen.plan.units.length}->${refinedFrozen.plan.units.length}`,
-        refinedEstimate,
-      );
-    }
-
-    const taskDeltaRatio =
-      Math.abs(refinedFrozen.plan.tasks.length - originalFrozen.plan.tasks.length)
-      / Math.max(1, originalFrozen.plan.tasks.length);
-    if (taskDeltaRatio > MAX_TASK_COUNT_DELTA_RATIO) {
-      return rollback(
-        `excessive-task-count-delta:${originalFrozen.plan.tasks.length}->${refinedFrozen.plan.tasks.length}`,
-        refinedEstimate,
-      );
-    }
-
-    ctx.logger.info(
-      `Stage 1 scheduling refinement accepted: critical-path cost ${originalCp.totalEstimatedCost} -> ${refinedCp.totalEstimatedCost} `
-        + `(units ${originalFrozen.plan.units.length} -> ${refinedFrozen.plan.units.length}, `
-        + `tasks ${originalFrozen.plan.tasks.length} -> ${refinedFrozen.plan.tasks.length})`,
-    );
-
-    return {
-      tuple: {
-        proposal: refinedProposal,
-        architectOutput: launched.output,
-        boundaryReview: refinedBoundaryReview,
-      },
-      record: {
-        decision: 'accepted',
-        reason: `cp-improved:${originalCp.totalEstimatedCost}->${refinedCp.totalEstimatedCost}`,
-        flaggedUnitId: bottleneck.unitId,
-        candidateClusters: bottleneck.plausibleClusters,
-        originalEstimate,
-        refinedEstimate,
-        unresolvedCallEdgeCount: fileGraph.unresolvedCallEdgeCount,
-        omittedOversizedSccCount: totalOmittedSccs,
-      },
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return rollback(`projection-error:${msg}`);
-  }
 }
 
 /**
@@ -812,10 +469,8 @@ async function runOptionalSchedulingRefinement(
  * 2. Deterministically validates `ArchitectureProposal` via `validateArchitectureProposal`.
  * 3. Runs bounded correctness repair loop (max 3 repair rounds) feeding compact
  *    `repairPromptSummary` back to `architect` on violations.
- * 4. Runs at most 1 optional, rollback-guarded `$0` scheduling refinement pass
- *    when conservative eligibility & bottleneck criteria trigger.
- * 5. Persists `architecture.md`, `patterns.md`, `charter.md`, `boundary-review.json`,
- *    `scheduling-refinement.json`, and validated proposal to state artifacts +
+ * 4. Persists `architecture.md`, `patterns.md`, `charter.md`, `boundary-review.json`,
+ *    and validated proposal to state artifacts +
  *    Git baseline ref, and records restart safe point `plan`.
  */
 export async function runStage1(ctx: PipelineContext, input?: import('../../runtime/context.js').Stage1Input): Promise<Stage1Output> {
@@ -923,31 +578,11 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
         throw new Error('Stage 1 did not produce a valid ArchitectureProposal');
       }
 
-      // Optional, rollback-guarded $0 scheduling refinement pass (at most 1 extra architect call)
-      const refinement = await runWithSpan(
-        ctx,
-        {
-          stage: 1,
-          kind: 'stage1-refine',
-          ...(stageSpanId ? { parentSpanId: stageSpanId } : {}),
-          label: 'Scheduling refinement',
-        },
-        () =>
-          runOptionalSchedulingRefinement(
-            ctx,
-            validatedTuple!,
-            inputCache,
-            fileGraph,
-            repoHints,
-            generation,
-            repairRounds + 2,
-          ),
-      );
       const {
         proposal: validatedProposal,
         architectOutput: finalArchitectOutput,
         boundaryReview: finalBoundaryReview,
-      } = refinement.tuple;
+      } = validatedTuple;
 
       const planDir = join(ctx.stateDir, 'plan');
       await ensureDir(planDir);
@@ -969,7 +604,6 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
         atomicWrite(join(planDir, 'patterns.md'), `${patternsMd.trimEnd()}\n`),
         atomicWrite(join(planDir, 'charter.md'), charterMd),
         writeJson(join(planDir, 'boundary-review.json'), finalBoundaryReview),
-        writeJson(join(planDir, 'scheduling-refinement.json'), refinement.record),
         writeJson(join(planDir, 'architecture-proposal.json'), validatedProposal),
         writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),
       ]);
@@ -1005,7 +639,6 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
         patternsMd,
         charterMd,
         boundaryReview: finalBoundaryReview,
-        schedulingRefinement: refinement.record,
         repairRounds,
         unitCount: validatedProposal.units.length,
       };

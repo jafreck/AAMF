@@ -19,7 +19,7 @@ import type {
   TaskDifficulty,
 } from '../spec/contracts.js';
 import type { MergeQueueMetrics } from '../workspace/merge-queue.js';
-import type { WideUnitModeThresholds } from '../analysis/dag-scheduler.js';
+import type { WideUnitModeThresholds } from '../analysis/index.js';
 import { emptyUsageCoverage, type RunLedger, type UsageCoverage } from '../workspace/run-ledger.js';
 import { atomicWrite, ensureDir, fileExists, writeJson } from '../util/fs.js';
 import type { TaskNodeTelemetry, UnitNodeTelemetry } from './graph-layout.js';
@@ -308,6 +308,11 @@ export interface Stage4ProgressView {
   readonly finalizationInvocations?: readonly Stage4InvocationSummary[];
 }
 
+export interface LedgerDegradation {
+  readonly state: 'uninitialized' | 'unreadable' | 'unsupported';
+  readonly message: string;
+}
+
 export interface ProgressSnapshot {
   readonly projectName: string;
   readonly runId: string;
@@ -315,6 +320,7 @@ export interface ProgressSnapshot {
   readonly runStatus?: RunProcessStatus;
   readonly runStatusReason?: string;
   readonly runPid?: number;
+  readonly ledgerDegradation?: LedgerDegradation;
   readonly currentStage: number;
   readonly stageLabel: string;
   readonly startedAt: string;

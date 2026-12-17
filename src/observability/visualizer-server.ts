@@ -20,8 +20,9 @@ import {
 } from 'node:http';
 import { join, resolve } from 'node:path';
 import type { FrozenPlan } from '../spec/contracts.js';
-import type { WideUnitModeThresholds } from '../analysis/dag-scheduler.js';
+import type { WideUnitModeThresholds } from '../analysis/index.js';
 import { readJson } from '../util/fs.js';
+import { UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
 import type { InspectRunLockOptions } from '../workspace/run-lock.js';
 import {
   computeUnitScopedTaskGraphLayout,
@@ -43,11 +44,13 @@ import {
   loadHistoryPayload,
   loadTimelinePayload,
   projectRunState,
+  projectRunStateWithAvailability,
   type HistoryPayload,
   type PlanPreviewFile,
   type PlanWideUnitOptions,
   type TimelinePayload,
 } from './run-state-projector.js';
+import { UnreadableLedgerError } from './ledger-availability.js';
 import {
   buildVisualizerPayload,
   createEmptyVisualizerPayload,
@@ -139,7 +142,7 @@ export interface MigrationVisualizerServerOptions {
   readonly port?: number;
   /** Poll fallback interval (ms) in watch mode (defaults to `500`). */
   readonly pollIntervalMs?: number;
-  /** Periodic SSE clock resync interval (ms) while running with unchanged state (defaults to `5000`). */
+  /** Refresh interval (ms) for unchanged running state or an unreadable ledger (defaults to `5000`). */
   readonly clockResyncIntervalMs?: number;
   /** SSE keep-alive heartbeat interval (ms) (defaults to `15000`). */
   readonly heartbeatIntervalMs?: number;
@@ -562,12 +565,15 @@ export class MigrationVisualizerServer {
       initialSnapshot = await loadSnapshotFromPlanFile(this.planPath, this.projectName, this.wideUnitThresholds);
     } else if (this.stateDir) {
       this.lastDiskRefreshAtMs = Date.now();
-      initialSnapshot =
-        (await loadSnapshotFromStateDir(this.stateDir, this.projectName, {
-          maxConvergenceRounds: this.maxConvergenceRounds,
-          wideUnitThresholds: this.wideUnitThresholds,
-        }))
-        ?? this.currentSnapshot;
+      const result = await projectRunStateWithAvailability(this.stateDir, {
+        fallbackProjectName: this.projectName,
+        maxConvergenceRounds: this.maxConvergenceRounds,
+        wideUnitThresholds: this.wideUnitThresholds,
+      });
+      if (result.ledger.state === 'unreadable' || result.ledger.state === 'unsupported') throw result.ledger.error;
+      initialSnapshot = result.snapshot ?? (result.degradation
+        ? { ...this.currentSnapshot, ledgerDegradation: result.degradation }
+        : this.currentSnapshot);
       const activeIds = (initialSnapshot.activeAgents ?? [])
         .map((a) => a.id)
         .filter((id): id is string => typeof id === 'string' && id.length > 0);
@@ -715,7 +721,7 @@ export class MigrationVisualizerServer {
         this.lastDiskFingerprint !== undefined && fingerprint === this.lastDiskFingerprint;
 
       if (unchanged) {
-        if (this.currentSnapshot.runStatus !== 'running') {
+        if (this.currentSnapshot.runStatus !== 'running' && this.currentSnapshot.ledgerDegradation?.state !== 'unreadable') {
           return;
         }
         if (now - this.lastDiskRefreshAtMs < this.clockResyncIntervalMs) {
@@ -725,14 +731,20 @@ export class MigrationVisualizerServer {
 
       this.lastDiskFingerprint = fingerprint;
       this.lastDiskRefreshAtMs = now;
-      const next = await loadSnapshotFromStateDir(dir, this.projectName, {
+      const result = await projectRunStateWithAvailability(dir, {
+        fallbackProjectName: this.projectName,
         maxConvergenceRounds: this.maxConvergenceRounds,
         wideUnitThresholds: this.wideUnitThresholds,
       });
+      const ledgerFailed = result.ledger.state === 'unreadable' || result.ledger.state === 'unsupported';
+      const next = result.snapshot ?? (ledgerFailed
+        ? this.currentSnapshot
+        : result.degradation || this.currentSnapshot.ledgerDegradation ? createWaitingSnapshot(this.projectName) : undefined);
       if (next) {
+        const degraded = result.degradation ? { ...next, ledgerDegradation: result.degradation } : next;
         // Keep the pre-read fingerprint: active IDs can change during projection, and
         // the next poll must re-read their metadata rather than acknowledge unseen writes.
-        this.broadcast(next);
+        this.broadcast(degraded);
       }
     } finally {
       this.refreshInFlight = false;
@@ -918,74 +930,87 @@ export class MigrationVisualizerServer {
     includePriorGenerations: boolean,
     res: ServerResponse,
   ): Promise<void> {
-    const payload: EntityInspectionPayload = this.stateDir
-      ? await loadEntityInspection(this.stateDir, kind, id, {
-          ...(invocationId !== undefined ? { invocationId } : {}),
-          includePriorGenerations,
-        })
-      : {
-          kind,
-          id,
-          title: `${kind} ${id}`,
-          invocations: [],
-          outputFormatted: '',
-          outputRaw: '',
-          outputTruncated: false,
-          attempts: [],
-          gates: [],
-          spans: [],
-          trace: [],
-          logs: [],
-        };
-    sendJson(res, 200, payload);
+    try {
+      if (!await this.requireAvailableLedger(res)) return;
+      const payload: EntityInspectionPayload = this.stateDir
+        ? await loadEntityInspection(this.stateDir, kind, id, {
+            ...(invocationId !== undefined ? { invocationId } : {}),
+            includePriorGenerations,
+          })
+        : {
+            kind,
+            id,
+            title: `${kind} ${id}`,
+            invocations: [],
+            outputFormatted: '',
+            outputRaw: '',
+            outputTruncated: false,
+            attempts: [],
+            gates: [],
+            spans: [],
+            trace: [],
+            logs: [],
+          };
+      sendJson(res, 200, payload);
+    } catch (error) {
+      if (!this.sendLedgerError(res, error)) throw error;
+    }
   }
 
   private async handleTimelineRequest(res: ServerResponse): Promise<void> {
-    const payload: TimelinePayload = this.stateDir
-      ? await loadTimelinePayload(this.stateDir, {
-          fallbackProjectName: this.projectName,
-          maxConvergenceRounds: this.maxConvergenceRounds,
-          wideUnitThresholds: this.wideUnitThresholds,
-        })
-      : {
-          runId: this.currentSnapshot.runId,
-          generation: this.currentSnapshot.generation ?? 0,
-          activeWallTimeMs: this.currentSnapshot.activeWallTimeMs ?? this.currentSnapshot.wallTimeMs,
-          calendarSpanMs: this.currentSnapshot.calendarSpanMs ?? this.currentSnapshot.wallTimeMs,
-          pausedTimeMs: this.currentSnapshot.pausedTimeMs ?? 0,
-          totalComputeMs: this.currentSnapshot.totalComputeMs ?? 0,
-          totalGateMs: this.currentSnapshot.totalGateMs ?? 0,
-          sessions: this.currentSnapshot.sessions ?? [],
-          pauseGaps: [],
-          stages: this.currentSnapshot.stages ?? [],
-          units: [],
-          breakdownByRole: [],
-          breakdownByModel: [],
-          breakdownByStage: [],
-        };
-    sendJson(res, 200, payload);
+    try {
+      const payload: TimelinePayload = this.stateDir
+        ? await loadTimelinePayload(this.stateDir, {
+            fallbackProjectName: this.projectName,
+            maxConvergenceRounds: this.maxConvergenceRounds,
+            wideUnitThresholds: this.wideUnitThresholds,
+          })
+        : {
+            runId: this.currentSnapshot.runId,
+            generation: this.currentSnapshot.generation ?? 0,
+            activeWallTimeMs: this.currentSnapshot.activeWallTimeMs ?? this.currentSnapshot.wallTimeMs,
+            calendarSpanMs: this.currentSnapshot.calendarSpanMs ?? this.currentSnapshot.wallTimeMs,
+            pausedTimeMs: this.currentSnapshot.pausedTimeMs ?? 0,
+            totalComputeMs: this.currentSnapshot.totalComputeMs ?? 0,
+            totalGateMs: this.currentSnapshot.totalGateMs ?? 0,
+            sessions: this.currentSnapshot.sessions ?? [],
+            pauseGaps: [],
+            stages: this.currentSnapshot.stages ?? [],
+            units: [],
+            breakdownByRole: [],
+            breakdownByModel: [],
+            breakdownByStage: [],
+          };
+      sendJson(res, 200, payload);
+    } catch (error) {
+      if (!this.sendLedgerError(res, error)) throw error;
+    }
   }
 
   private async handleHistoryRequest(res: ServerResponse): Promise<void> {
-    const payload: HistoryPayload = this.stateDir
-      ? await loadHistoryPayload(this.stateDir, {
-          fallbackProjectName: this.projectName,
-          maxConvergenceRounds: this.maxConvergenceRounds,
-          wideUnitThresholds: this.wideUnitThresholds,
-        })
-      : {
-          runId: this.currentSnapshot.runId,
-          generation: this.currentSnapshot.generation ?? 0,
-          sessions: this.currentSnapshot.sessions ?? [],
-          safePoints: this.currentSnapshot.safePoints,
-          invocations: [],
-          obligations: {
-            counts: { open: 0, discharged: 0, waived: 0, unverified: 0, total: 0 },
-            items: [],
-          },
-          failures: [],
-        };
-    sendJson(res, 200, payload);
+    try {
+      const payload: HistoryPayload = this.stateDir
+        ? await loadHistoryPayload(this.stateDir, {
+            fallbackProjectName: this.projectName,
+            maxConvergenceRounds: this.maxConvergenceRounds,
+            wideUnitThresholds: this.wideUnitThresholds,
+          })
+        : {
+            runId: this.currentSnapshot.runId,
+            generation: this.currentSnapshot.generation ?? 0,
+            sessions: this.currentSnapshot.sessions ?? [],
+            safePoints: this.currentSnapshot.safePoints,
+            invocations: [],
+            obligations: {
+              counts: { open: 0, discharged: 0, waived: 0, unverified: 0, total: 0 },
+              items: [],
+            },
+            failures: [],
+          };
+      sendJson(res, 200, payload);
+    } catch (error) {
+      if (!this.sendLedgerError(res, error)) throw error;
+    }
   }
 
   private async handleNodeDetailRequest(
@@ -994,20 +1019,44 @@ export class MigrationVisualizerServer {
     invocationId: string | undefined,
     res: ServerResponse,
   ): Promise<void> {
-    const detail = this.stateDir
-      ? await loadNodeDetail(this.stateDir, mode, nodeId, invocationId)
-      : {
-        mode,
-        nodeId,
-        invocations: [],
-        outputFormatted: '',
-        outputRaw: '',
-        outputTruncated: false,
-        attempts: [],
-        gates: [],
-        logs: [],
-        trace: [],
-      };
-    sendJson(res, 200, detail);
+    try {
+      if (!await this.requireAvailableLedger(res)) return;
+      const detail = this.stateDir
+        ? await loadNodeDetail(this.stateDir, mode, nodeId, invocationId)
+        : {
+          mode,
+          nodeId,
+          invocations: [],
+          outputFormatted: '',
+          outputRaw: '',
+          outputTruncated: false,
+          attempts: [],
+          gates: [],
+          logs: [],
+          trace: [],
+        };
+      sendJson(res, 200, detail);
+    } catch (error) {
+      if (!this.sendLedgerError(res, error)) throw error;
+    }
+  }
+
+  private async requireAvailableLedger(res: ServerResponse): Promise<boolean> {
+    if (!this.stateDir) return true;
+    const { ledger } = await projectRunStateWithAvailability(this.stateDir, {
+      fallbackProjectName: this.projectName,
+      maxConvergenceRounds: this.maxConvergenceRounds,
+    });
+    if (ledger.state !== 'unreadable' && ledger.state !== 'unsupported') return true;
+    return !this.sendLedgerError(res, ledger.error);
+  }
+
+  private sendLedgerError(res: ServerResponse, error: unknown): boolean {
+    if (!(error instanceof UnreadableLedgerError || error instanceof UnsupportedLedgerSchemaError)) return false;
+    sendJson(res, 503, {
+      error: error.message,
+      ledgerState: error instanceof UnsupportedLedgerSchemaError ? 'unsupported' : 'unreadable',
+    });
+    return true;
   }
 }

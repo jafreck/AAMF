@@ -558,7 +558,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         'stage0-index',
         'stage0-oracle',
         'stage1-architect',
-        'stage1-refine',
         'stage2-scaffold',
         'stage2-build',
         'unit',

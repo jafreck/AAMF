@@ -12,7 +12,7 @@
 
 import ELKModule, { type ELK, type ElkEdgeSection, type ElkExtendedEdge, type ElkNode } from 'elkjs';
 import type { TaskDifficulty } from '../spec/contracts.js';
-import { projectUnitExecutionModes, type UnitExecutionModeDecision, type WideUnitModeThresholds } from '../analysis/dag-scheduler.js';
+import { projectUnitExecutionModes, type UnitExecutionModeDecision, type WideUnitModeThresholds } from '../analysis/index.js';
 import type {
   ProgressSnapshot,
   TaskProgressEntry,

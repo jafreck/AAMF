@@ -257,6 +257,16 @@ export function renderVisualizerStyles(): string {
       opacity: 0.8;
       white-space: nowrap;
     }
+    .ledger-degradation-banner {
+      display: flex;
+      gap: 10px;
+      padding: 6px 14px;
+      font-size: 12px;
+      background: #33220a;
+      border-bottom: 1px solid #92400e;
+      color: #fef3c7;
+      overflow-wrap: anywhere;
+    }
 
     /* Row 2: Interactive 5-Stage Pipeline Rail (~50px) */
     .stages-strip {
