@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Script } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { classifyUnitExecutionMode, projectUnitExecutionModes } from '../../src/analysis/dag-scheduler.js';
+import { classifyUnitExecutionMode, projectUnitExecutionModes } from '../../src/analysis/index.js';
 import { convergenceGatePredicate } from '../../src/observability/convergence/projection.js';
 import { gateBelongsToStage, inferGateStage } from '../../src/observability/gate-attribution.js';
 import { computeTaskGraphLayout, computeUnitGraphLayout } from '../../src/observability/graph-layout.js';
