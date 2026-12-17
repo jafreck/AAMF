@@ -627,7 +627,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
 
   it('enforces Tier 0 prohibited-dep guard, uses zero architect calls in Stage 4 oracle remediation, and supports sequential mid-batch resume', async () => {
     const ws = await harness.setupWorkspace({
-      label: 'oracle-det-policy-resume',
+      label: 'stage4-oracle-det-policy-resume',
       units: SIMPLE_TWO_UNITS,
       stage4ParallelWidth: 1,
       concurrency: 3,
@@ -731,6 +731,34 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
 
     expect(resumed.stage4?.operatorOraclePassed).toBe(true);
     expect(resumed.stage5).toBeUndefined();
+  });
+
+  it('recovers from a corrupt Stage 4 snapshot without sharing a fixture lock with Stage 5', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage4-corrupt-snapshot', maxConvergenceRounds: 4 });
+    await ws.makeRuntime().run({ until: 'skeleton' });
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    ledger.saveFlowSnapshot(0, STAGE4_FLOW_ID, {
+      flowId: STAGE4_FLOW_ID,
+      status: 'failed',
+      completedExecutionIds: [],
+      outputs: {},
+      executionOutputs: {},
+      metadata: { [STAGE4_STATE_METADATA_KEY]: { findingHistory: 'corrupt-not-a-record' } },
+    });
+    ledger.close();
+
+    const warnings: string[] = [];
+    const logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: (message: string) => { warnings.push(message); },
+      error: () => undefined,
+      child: () => logger,
+    };
+    const resumed = await ws.makeRuntime(undefined, undefined, { logger: logger as never })
+      .resume({ until: 'oracle' });
+    expect(resumed.stage4?.operatorOraclePassed).toBe(true);
+    expect(warnings.some((message) => message.includes('Discarding invalid Stage 4 checkpoint state'))).toBe(true);
   });
 
   it('allows verification worktree mutations without failing gates and keeps incidental lockfile edits uncommitted', async () => {
