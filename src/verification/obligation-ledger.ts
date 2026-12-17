@@ -38,6 +38,7 @@ export interface ClosureReport {
   readonly closed: boolean;
   readonly openIds: readonly string[];
   readonly unverifiedIds: readonly string[];
+  /** Discharged records without evidence or with evidence outside the requested tree/certificate scope. */
   readonly mismatchedTreeIds: readonly string[];
 }
 
@@ -46,13 +47,33 @@ export interface ObligationLedgerOptions {
   readonly initialRecords?: readonly ObligationRecord[];
 }
 
-/** Shared closure calculation for ledger-backed and report-only obligation records. */
+export type UnitEvidenceTrees = ReadonlyMap<string, string> | readonly UnitCertificate[];
+
+function unitEvidenceMap(value: UnitEvidenceTrees | undefined): ReadonlyMap<string, string> | undefined {
+  if (!value) return undefined;
+  return 'get' in value ? value : new Map(value.map((cert) => [cert.unitId, cert.treeOid]));
+}
+
+function historicalUnitEvidenceMap(value: UnitEvidenceTrees | undefined): ReadonlyMap<string, string> | undefined {
+  if (!value) return undefined;
+  return 'get' in value ? value : new Map(value.map((cert) => [cert.treeOid, cert.unitId]));
+}
+
+function taskDeferredAuditUnit(record: ObligationRecord): string | undefined {
+  if (record.kind !== 'audit-debt') return undefined;
+  if (record.unitId && record.id.startsWith(`audit-debt:${record.unitId}:task:`)) return record.unitId;
+  return /^audit-debt:([^:]+):task:[^:]+:.+$/.exec(record.id)?.[1];
+}
+
+/** Shared closure calculation for ledger-backed and report-only obligation records; certificate trees authorize unit-scoped source and task-debt retirement. */
 export function computeObligationClosure(
   records: readonly ObligationRecord[],
   expectedTreeOid?: string,
-  unitEvidenceTrees?: ReadonlyMap<string, string>,
-  historicalUnitEvidence?: ReadonlyMap<string, string>,
+  unitEvidenceTrees?: UnitEvidenceTrees,
+  historicalUnitEvidence?: UnitEvidenceTrees,
 ): ClosureReport {
+  const unitTrees = unitEvidenceMap(unitEvidenceTrees);
+  const historicalUnits = historicalUnitEvidenceMap(historicalUnitEvidence);
   let discharged = 0, waived = 0, unverified = 0, open = 0;
   const openIds: string[] = [];
   const unverifiedIds: string[] = [];
@@ -60,15 +81,18 @@ export function computeObligationClosure(
   for (const rec of records) {
     if (rec.status === 'discharged') {
       discharged++;
-      const unitEvidence = rec.kind === 'source-file' && unitEvidenceTrees
-        ? rec.unitId !== undefined ? unitEvidenceTrees.get(rec.unitId)
-          : [...unitEvidenceTrees.values()].find((tree) => tree === rec.evidenceTreeOid)
+      const unitEvidence = rec.kind === 'source-file' && unitTrees
+        ? rec.unitId !== undefined ? unitTrees.get(rec.unitId)
+          : [...unitTrees.values()].find((tree) => tree === rec.evidenceTreeOid)
         : undefined;
-      const historicalUnit = rec.evidenceTreeOid ? historicalUnitEvidence?.get(rec.evidenceTreeOid) : undefined;
-      const recertifiedUnit = rec.kind === 'source-file' && historicalUnit && unitEvidenceTrees?.has(historicalUnit)
+      const historicalUnit = rec.evidenceTreeOid ? historicalUnits?.get(rec.evidenceTreeOid) : undefined;
+      const recertifiedUnit = rec.kind === 'source-file' && historicalUnit && unitTrees?.has(historicalUnit)
         && (rec.unitId === undefined || rec.unitId === historicalUnit);
+      const retiredUnit = taskDeferredAuditUnit(rec);
+      const retiredAtUnitCertificate = retiredUnit !== undefined && rec.evidenceTreeOid !== undefined
+        && unitTrees?.get(retiredUnit) === rec.evidenceTreeOid;
       if (!rec.evidenceTreeOid || (expectedTreeOid !== undefined && rec.evidenceTreeOid !== expectedTreeOid
-        && rec.evidenceTreeOid !== unitEvidence && !recertifiedUnit)) mismatchedTreeIds.push(rec.id);
+        && rec.evidenceTreeOid !== unitEvidence && !recertifiedUnit && !retiredAtUnitCertificate)) mismatchedTreeIds.push(rec.id);
     } else if (rec.status === 'waived') waived++;
     else if (rec.status === 'unverified') {
       unverified++;
@@ -181,10 +205,14 @@ export function openAuditDebtUnits(
 ): string[] {
   const settled = new Set<string>();
   const pending = new Set<string>();
+  const unitTrees = new Map(certificates.map((cert) => [cert.unitId, cert.treeOid]));
   for (const ob of records) {
     if (ob.kind !== 'audit-debt') continue;
+    const retiredUnit = taskDeferredAuditUnit(ob);
+    const retiredAtUnitCertificate = retiredUnit !== undefined && ob.evidenceTreeOid !== undefined
+      && unitTrees.get(retiredUnit) === ob.evidenceTreeOid;
     if (ob.status === 'waived' || (ob.status === 'discharged'
-      && (expectedTreeOid === undefined || (ob.evidenceTreeOid && ob.evidenceTreeOid === expectedTreeOid)))) settled.add(ob.id);
+      && (expectedTreeOid === undefined || (ob.evidenceTreeOid && ob.evidenceTreeOid === expectedTreeOid) || retiredAtUnitCertificate))) settled.add(ob.id);
     else if (ob.unitId) pending.add(ob.unitId);
   }
   for (const cert of certificates) {
@@ -300,7 +328,7 @@ export class ObligationLedger {
   }
 
   /** Verify zero `'open'` obligations remain before `safe/verified` certification. */
-  assertClosed(expectedTreeOid?: string, unitEvidenceTrees?: ReadonlyMap<string, string>, historicalUnitEvidence?: ReadonlyMap<string, string>): ClosureReport {
+  assertClosed(expectedTreeOid?: string, unitEvidenceTrees?: UnitEvidenceTrees, historicalUnitEvidence?: UnitEvidenceTrees): ClosureReport {
     return computeObligationClosure([...this.records.values()], expectedTreeOid, unitEvidenceTrees, historicalUnitEvidence);
   }
 

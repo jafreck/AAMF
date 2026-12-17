@@ -37,7 +37,7 @@ export function gateBelongsToStage(gate: AttributableGate, stage: number): boole
 
 /** SQLite expression for exactly the same attribution as the read-only JS projections. */
 export function gateStageSql(): string {
-  const explicit = (stage: number): string => `id LIKE 'stage${stage}:%'`;
+  const explicit = (stage: number): string => `id LIKE 'stage${stage}:%' AND substr(id, 1, 7) = 'stage${stage}:'`;
   const early = EARLY_STAGE_SCOPES.map((s) => `'${s}'`).join(', ');
   const tag = (field: string): string =>
     `CASE WHEN substr(${field}, 1, 6) IN ('stage0', 'stage1', 'stage2', 'stage3', 'stage4', 'stage5') AND (length(${field}) = 6 OR substr(${field}, 7, 1) IN (':', '_', '-')) THEN CAST(substr(${field}, 6, 1) AS INTEGER) ELSE NULL END`;
@@ -48,6 +48,7 @@ export function gateStageSql(): string {
       WHEN scope_id = 'oracle' THEN 4
       WHEN scope_id IN ('stage4', 'verified', 'final', 'stage5') OR substr(scope_id, 1, 6) = 'final-' THEN 5
       WHEN scope_id IN (${early}) THEN CAST(substr(scope_id, 6, 1) AS INTEGER)
+      WHEN ${tag('scope_id')} IS NOT NULL THEN ${tag('scope_id')}
       WHEN ${tag('id')} BETWEEN 0 AND 3 THEN ${tag('id')}
       WHEN ${tag('gate_name')} BETWEEN 0 AND 3 THEN ${tag('gate_name')}
       ELSE 5 END

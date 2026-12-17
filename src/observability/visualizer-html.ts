@@ -95,7 +95,7 @@ export function computeTopologyHash(snapshot: ProgressSnapshot): string {
     .map((t) => `${t.taskId}@${t.unitId}:${[...t.dependsOn].sort().join(',')}:${t.estimatedLines ?? 0}:${[...(t.ownedPaths ?? [])].sort().join(',')}`)
     .sort()
     .join('|');
-  return createHash('sha256').update(`${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? {})}`).digest('hex').slice(0, 16);
+  return createHash('sha256').update(`${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? snapshot.wideUnit ?? {})}`).digest('hex').slice(0, 16);
 }
 
 const DEFAULT_STAGES: readonly { readonly stage: number; readonly shortLabel: string; readonly title: string }[] =

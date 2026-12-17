@@ -139,6 +139,7 @@ export interface ProjectRunStateOptions extends InspectRunLockOptions {
   readonly fallbackProjectName?: string;
   readonly maxConvergenceRounds?: number;
   readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   readonly now?: () => number;
 }
 
@@ -271,9 +272,15 @@ export interface PlanPreviewFile {
   }[];
   readonly effectiveParallelWidth?: number;
   readonly serializationRatio?: number;
-    readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+  readonly wideUnit?: WideUnitModeThresholds;
   readonly createdAt?: string;
 }
+
+export type PlanWideUnitOptions = WideUnitModeThresholds & {
+  readonly wideUnit?: WideUnitModeThresholds;
+  readonly wideUnitThresholds?: WideUnitModeThresholds;
+};
 
 interface LedgerDataset {
   readonly meta: RunMetaRow;
@@ -1622,8 +1629,10 @@ export function buildPlanPreviewSnapshot(
   planObj: PlanPreviewFile,
   projectName: string,
   nowIso: string = new Date().toISOString(),
-  wideUnitThresholds?: WideUnitModeThresholds,
+  wideUnitOptions?: PlanWideUnitOptions,
 ): ProgressSnapshot {
+  const wideUnitThresholds = wideUnitOptions?.wideUnitThresholds ?? wideUnitOptions?.wideUnit ?? wideUnitOptions;
+  const wideUnit = wideUnitOptions?.wideUnit ?? planObj.wideUnit;
   const rawUnits = Array.isArray(planObj.units) ? planObj.units : [];
   const rawTasks = (Array.isArray(planObj.tasks) ? planObj.tasks : []).filter(
     (t) => !isSyntheticLifecycleTaskId(t.id),
@@ -1690,7 +1699,9 @@ export function buildPlanPreviewSnapshot(
     unitsProvisional: 0,
     effectiveParallelWidth: planObj.effectiveParallelWidth ?? 0,
     serializationRatio: planObj.serializationRatio ?? 0,
-    ...((wideUnitThresholds ?? planObj.wideUnitThresholds) ? { wideUnitThresholds: wideUnitThresholds ?? planObj.wideUnitThresholds } : {}),
+    ...((wideUnitThresholds ?? planObj.wideUnitThresholds ?? planObj.wideUnit)
+      ? { wideUnitThresholds: wideUnitThresholds ?? planObj.wideUnitThresholds ?? planObj.wideUnit } : {}),
+    ...(wideUnit ? { wideUnit } : {}),
     invocations: 0,
     ...normalizeSnapshotMetering({ invocations: 0 }),
     inputTokens: 0,
@@ -1752,9 +1763,10 @@ async function projectRunStateInternal(
   ]);
 
   const dataset = (await fileExists(dbPath)) ? readLedgerDataset(dbPath) : undefined;
-  const configuredThresholds = options.wideUnitThresholds ?? (await readConfiguredWideUnitThresholds(resolvedDir));
-  const wideUnitThresholds = configuredThresholds ?? progressJson?.wideUnitThresholds
-    ?? (plan as PlanPreviewFile | undefined)?.wideUnitThresholds;
+  const configuredThresholds = options.wideUnitThresholds ?? options.wideUnit ?? (await readConfiguredWideUnitThresholds(resolvedDir));
+  const wideUnitThresholds = configuredThresholds ?? progressJson?.wideUnitThresholds ?? progressJson?.wideUnit
+    ?? (plan as PlanPreviewFile | undefined)?.wideUnitThresholds ?? (plan as PlanPreviewFile | undefined)?.wideUnit;
+  const wideUnit = options.wideUnit ?? progressJson?.wideUnit ?? (plan as PlanPreviewFile | undefined)?.wideUnit;
 
   if (dataset) {
     const { meta } = dataset;
@@ -2200,6 +2212,7 @@ async function projectRunStateInternal(
         effectiveParallelWidth: plan?.effectiveParallelWidth ?? progressJson?.effectiveParallelWidth ?? 0,
         serializationRatio: plan?.serializationRatio ?? progressJson?.serializationRatio ?? 0,
         ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
+        ...(wideUnit ? { wideUnit } : {}),
         invocations: dataset.cost.invocations,
         cacheWriteTokens: dataset.cost.cacheWriteTokens,
         usageCoverage: dataset.cost.usageCoverage,

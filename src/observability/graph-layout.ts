@@ -1705,14 +1705,14 @@ export async function computeTaskGraphLayout(
 ): Promise<TaskGraphLayout> {
   const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds);
+  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
   const unitModes = new Map([...decisions].map(([id, d]) => [id, d.mode]));
   const effectiveTasks = augmentWideUnitLifecycleTasks(
     snapshot.tasks,
     snapshot.units,
     unitModes,
     snapshot.lifecycleTasks,
-    snapshot.wideUnitThresholds,
+    snapshot.wideUnitThresholds ?? snapshot.wideUnit,
   );
 
   if (effectiveTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
@@ -1815,14 +1815,14 @@ export async function computeUnitScopedTaskGraphLayout(
 ): Promise<TaskGraphLayout> {
   const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds);
+  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
   const unitModes = new Map([...decisions].map(([id, d]) => [id, d.mode]));
   const effectiveTasks = augmentWideUnitLifecycleTasks(
     snapshot.tasks,
     snapshot.units,
     unitModes,
     snapshot.lifecycleTasks,
-    snapshot.wideUnitThresholds,
+    snapshot.wideUnitThresholds ?? snapshot.wideUnit,
   );
   const scopedTasks = effectiveTasks.filter((t) => t.unitId === unitId);
 
@@ -1920,7 +1920,7 @@ export async function computeUnitGraphLayout(
   if (snapshot.units.length === 0) return createEmptyUnitGraphLayout(cfg);
 
   const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds);
+  const decisions = inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
   const { depsById, dependentsById } = buildCleanGraphDeps(
     snapshot.units,
     (u) => u.unitId,

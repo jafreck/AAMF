@@ -191,7 +191,11 @@ function openSseClient(url: string): {
       }
       return new Promise((resolvePromise, rejectPromise) => {
         const timer = setTimeout(() => {
-          rejectPromise(new Error(`Timed out waiting for matching SSE snapshot (received ${events.length} events)`));
+          const recent = events.slice(-3).map((raw) => {
+            const { snapshot } = JSON.parse(raw) as { snapshot: ProgressSnapshot };
+            return { runId: snapshot.runId, status: snapshot.runStatus, stage: snapshot.currentStage, active: snapshot.activeAgents?.map((a) => a.id) };
+          });
+          rejectPromise(new Error(`Timed out waiting for matching SSE snapshot (received ${events.length} events): ${JSON.stringify(recent)}`));
         }, timeoutMs);
         matchWaiters.push({
           predicate,
