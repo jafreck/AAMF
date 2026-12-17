@@ -79,12 +79,6 @@ export interface VerifyTargetOptions {
 }
 
 const sha256Hex = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
-export function mutationCheckId(oracle: OracleSpec): string | undefined {
-  return oracle.mutationCommand
-    ? sha256Hex(JSON.stringify([oracle.mutationCommand, oracle.verifyCommand, oracle.differentialCommand]))
-    : undefined;
-}
-
 const computeManifestHash = ({ sourceRoot, sourceFingerprint, files }: Pick<BaselineManifest, 'sourceRoot' | 'sourceFingerprint' | 'files'>): string =>
   sha256Hex(JSON.stringify([sourceRoot, sourceFingerprint, Object.keys(files).sort().map((key) => [key, files[key]])]));
 const summarizeOutput = (stdout: string, stderr: string, maxChars = 1500): string => {
@@ -327,7 +321,10 @@ export class OracleRunner {
     const mutationCommand = mode === 'full' ? this.oracle.mutationCommand : undefined;
     if (mutationCommand && findings.length === 0 && !opts.signal?.aborted) {
       const checks = commands.filter(({ label }) => label === 'verify' || label === 'differential');
-      const error = await this.checkMutation(opts, mutationCommand, checks, execute);
+      const error = await this.checkMutation(opts, mutationCommand, checks, execute).catch((cause: unknown) => {
+        if (opts.signal?.aborted) throw cause;
+        return `Mutation workspace failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+      });
       if (error) {
         findings.push({ id: `${gateName}:mutation`, severity: 'critical', category: 'oracle-mutation-invalid', message: error });
       }
@@ -342,7 +339,6 @@ export class OracleRunner {
       findings,
       evidence: {
         gateKind: 'oracle', mode, baselineManifestHash, commandsRun: commands.map((c) => c.label), outputs,
-        ...(mutationCommand && !findings.length && !opts.signal?.aborted ? { mutationCheckId: mutationCheckId(this.oracle) } : {}),
       },
     };
   }
@@ -355,20 +351,27 @@ export class OracleRunner {
   ): Promise<string | undefined> {
     if (!opts.mutationWorkspace || !checks.length) return 'Mutation validation requires a disposable workspace and a behavioral check';
     const { leaseRoot, gitRepo, excludeMatcher } = opts.mutationWorkspace;
-    const dir = await mkdtemp(join(leaseRoot, 'oracle-mutation-'));
     const interrupted = (res: SandboxExecResult) => res.cancelled || res.timedOut || res.signal || opts.signal?.aborted;
+    const clean = await mkdtemp(join(leaseRoot, 'oracle-clean-'));
     try {
-      await gitRepo.materializeTreeToDir(opts.treeOid, dir);
+      await gitRepo.materializeTreeToDir(opts.treeOid, clean);
       // A clean copy must pass without the candidate's build cache before a failure can be evidence.
       for (const check of checks) {
-        const res = await execute(check.command, dir);
+        const res = await execute(check.command, clean);
         if (interrupted(res) || res.exitCode !== 0) {
           return `Oracle '${check.label}' failed on the unmodified control: ${summarizeOutput(res.stdout, res.stderr)}`;
         }
       }
-      if (await gitRepo.writeTreeFromDir(dir, excludeMatcher) !== opts.treeOid) {
+      if (await gitRepo.writeTreeFromDir(clean, excludeMatcher) !== opts.treeOid) {
         return 'Oracle modified the unmutated control tree';
       }
+    } finally {
+      await rm(clean, { recursive: true, force: true });
+    }
+    // Do not carry even excluded build outputs from the positive control.
+    const dir = await mkdtemp(join(leaseRoot, 'oracle-mutation-'));
+    try {
+      await gitRepo.materializeTreeToDir(opts.treeOid, dir);
       const mutation = await execute(mutationCommand, dir);
       if (interrupted(mutation) || mutation.exitCode !== 0) {
         return `Mutation command failed (exit ${mutation.exitCode}): ${summarizeOutput(mutation.stdout, mutation.stderr)}`;
@@ -394,6 +397,7 @@ export class OracleRunner {
 // ─── Assurance Level Classification ──────────────────────────────────────────
 
 export interface AssuranceLevelInput {
+  readonly verificationProfileId?: string;
   readonly finalTreeOid: string;
   readonly gateResults: readonly GateResult[];
   readonly obligationClosure: ClosureReport;
@@ -427,7 +431,10 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);
   const hasPassingKind = (kind: string): boolean =>
     finalResults.some((r) => r.passed && r.evidence?.['gateKind'] === kind && !r.deferred);
-  const operatorOracleOnFinal = input.operatorOraclePassed !== false && finalResults.some(isPassingBehavioralOracle);
+  const lastPassingOracle = finalResults.findLastIndex((r) =>
+    isPassingBehavioralOracle(r) && (!input.verificationProfileId || r.evidence?.['verificationProfileId'] === input.verificationProfileId),
+  );
+  const operatorOracleOnFinal = input.operatorOraclePassed !== false && lastPassingOracle >= 0;
 
   const debtUnits = input.openAuditDebtUnits ?? [];
   const debtSettled = debtUnits.length === 0;
@@ -438,6 +445,9 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   );
   const failedOnFinal = finalResults.filter((r, index) => {
     if (r.passed) return false;
+    if (index < lastPassingOracle && r.evidence?.['gateKind'] === 'oracle'
+      && r.findings.length && r.findings.every((f) => f.category === 'oracle-mutation-invalid')
+      && r.evidence['verificationProfileId'] === finalResults[lastPassingOracle]?.evidence?.['verificationProfileId']) return false;
     if (
       r.evidence?.['gateKind'] === 'semantic-audit'
       && debtSettled

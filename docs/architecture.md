@@ -16,7 +16,7 @@ AAMF performs no LLM reasoning itself. Stages use `launchStageAgent` to bind the
 
 ## Run State
 
-Writers and read-only tools use one SQLite layout for `run.db`. Only an empty database is initialized. AAMF will not upgrade an incompatible ledger or invent sessions and spans for missing telemetry. To keep an older run, preserve its state directory and use the AAMF revision that created it. Start a new run with a fresh `pipeline.stateDir` for this revision.
+Writers and read-only tools use one SQLite layout for `run.db`. Its version covers serialized checkpoints as well as tables, so version 2 runs require a fresh `pipeline.stateDir`. Only an empty database is initialized. AAMF will not upgrade an incompatible ledger or invent sessions and spans for missing telemetry. To keep an older run, preserve its state directory and use the AAMF revision that created it. Resuming reuses cold verification only when the tree and verification configuration match.
 
 ## Pipeline Stages
 

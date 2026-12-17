@@ -140,8 +140,10 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       const group = calls.slice(i, i + 4);
       expect(group.map((c) => c.command)).toEqual(['compare', 'compare', 'mutate', 'compare']);
       expect(group[0]!.cwd).not.toBe(group[1]!.cwd);
-      expect(group.slice(1).every((c) => c.cwd === group[1]!.cwd)).toBe(true);
+      expect(group[1]!.cwd).not.toBe(group[2]!.cwd);
+      expect(group[2]!.cwd).toBe(group[3]!.cwd);
       await expect(access(group[1]!.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(access(group[2]!.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
     }
   });
 

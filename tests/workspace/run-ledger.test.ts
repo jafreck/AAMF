@@ -79,6 +79,17 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
+  it('rejects version 2 even when the handoff table is present because checkpoint payloads changed', async () => {
+    const path = join(await makeTempDir('old-checkpoints'), 'run.db');
+    new RunLedger(path).close();
+    const db = new DatabaseSync(path);
+    db.exec('PRAGMA user_version = 2');
+    db.close();
+    for (const readOnly of [true, false]) {
+      expect(() => new RunLedger(path, { readOnly })).toThrow(/Unsupported run ledger schema/);
+    }
+  });
+
   it.each([0, 1, 2, 3])('rejects incompatible schema %i without upgrading or overwriting data', async version => {
     const path = join(await makeTempDir('incompatible'), 'run.db');
     const db = new DatabaseSync(path);

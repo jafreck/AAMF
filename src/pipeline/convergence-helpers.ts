@@ -30,7 +30,6 @@ import {
   buildDiagnosticPack,
   isOracleGateName,
   isPassingBehavioralOracle,
-  mutationCheckId,
   type BoundGateStep,
 } from '../verification/index.js';
 import type { WorktreeLease } from '../workspace/index.js';
@@ -65,10 +64,19 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
+export function verificationProfileId(spec: PipelineContext['spec']): string {
+  const { build, lint, test } = spec.target.commands;
+  const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
+  return createHash('sha256').update(JSON.stringify([
+    build, lint, test, spec.verification.offlineVerify, spec.policy,
+    captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand,
+  ])).digest('hex');
+}
+
 export function hasBehavioralOracleOnTree(ctx: PipelineContext, generation: number, treeOid: string): boolean {
-  const checkId = mutationCheckId(ctx.spec.oracle);
+  const profileId = verificationProfileId(ctx.spec);
   return ctx.ledger.listGateResults({ generation, treeOid }).some((row) =>
-    isPassingBehavioralOracle(row) && (!checkId || row.evidence?.['mutationCheckId'] === checkId),
+    isPassingBehavioralOracle(row) && row.evidence?.['verificationProfileId'] === profileId,
   );
 }
 
@@ -543,12 +551,14 @@ export async function runVerificationInLease(
   });
   const coldCertified = options?.freshCheckout === true && !warmCache && summary.passed;
   const verificationRunId = randomUUID();
+  const profileId = verificationProfileId(ctx.spec);
   const stampedResults: GateResult[] = summary.results.map((r) => ({
     ...r,
     evidence: {
       ...(r.evidence ?? {}),
       coldCertified,
       verificationRunId,
+      verificationProfileId: profileId,
       runPassed: summary.passed,
     },
   }));
@@ -657,10 +667,10 @@ export function hasColdCertificationOnTree(
     requiredKinds.push('oracle');
   }
 
-  const checkId = mutationCheckId(ctx.spec.oracle);
+  const profileId = verificationProfileId(ctx.spec);
   const allColdRows = ctx.ledger
     .listGateResults({ generation, treeOid })
-    .filter((row) => row.evidence?.['coldCertified'] === true);
+    .filter((row) => row.evidence?.['coldCertified'] === true && row.evidence['verificationProfileId'] === profileId);
 
   if (requiredKinds.length === 0) {
     const oracleSp = ctx.ledger.getSafePoint('oracle');
@@ -678,7 +688,6 @@ export function hasColdCertificationOnTree(
     target: Set<string>,
   ): void => {
     const kind = typeof row.evidence?.['gateKind'] === 'string' ? row.evidence['gateKind'] : undefined;
-    if (checkId && isOracleGateRow(row) && row.evidence?.['mutationCheckId'] !== checkId) return;
     if (kind) target.add(kind);
     if (row.gateName.endsWith('-build')) target.add('build');
     if (row.gateName.endsWith('-lint')) target.add('lint');

@@ -119,6 +119,8 @@ describe('OracleRunner & golden baseline tamper detection', () => {
 
   it.each([
     ['always passes', 'accepted the deliberately mutated target'],
+    ['fails on second invocation', 'accepted the deliberately mutated target'],
+    ['workspace error', 'Mutation workspace failed: checkout failed'],
     ['no change', 'made no change'],
     ['setup failed', 'Mutation command failed'],
     ['control failed', 'unmodified control'],
@@ -127,6 +129,7 @@ describe('OracleRunner & golden baseline tamper detection', () => {
     ['command missing', 'could not evaluate'],
   ])('fails closed and cleans up the mutation workspace when the verifier %s', async (scenario, message) => {
     await mkdir(targetDir, { recursive: true });
+    const seen = new Set<string>();
     const runner = new OracleRunner({
       confined: true,
       async exec(req) {
@@ -136,8 +139,14 @@ describe('OracleRunner & golden baseline tamper detection', () => {
         expect(req.env?.['CARGO_TARGET_DIR']).toBeUndefined();
         const file = join(req.cwd, 'value');
         if (req.command === 'mutate') {
+          if (scenario === 'workspace error') throw new Error('checkout failed');
           if (scenario !== 'no change') await writeFile(file, 'bad');
           return { ...ok, exitCode: scenario === 'setup failed' ? 1 : 0 };
+        }
+        if (scenario === 'fails on second invocation') {
+          if (seen.has(req.cwd)) return { ...ok, exitCode: 1 };
+          seen.add(req.cwd);
+          return ok;
         }
         if (await readFile(file, 'utf8') === FINAL_TREE) {
           return { ...ok, exitCode: scenario === 'control failed' ? 1 : 0 };
@@ -164,6 +173,7 @@ describe('OracleRunner & golden baseline tamper detection', () => {
       },
     });
     expect(result.passed).toBe(false);
+    expect(result.findings[0]?.category).toBe('oracle-mutation-invalid');
     expect(result.findings[0]?.message).toContain(message);
     expect(await readdir(workDir)).toEqual(['target']);
   });
@@ -241,6 +251,21 @@ describe('computeAssuranceLevel', () => {
     findings: [],
     evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'] },
   };
+
+  it('supersedes only prior invalid controls for a matching successful verification profile', () => {
+    const oracle = { ...operatorOracleGate, evidence: { ...operatorOracleGate.evidence, verificationProfileId: 'v1' } };
+    const invalid = { ...oracle, passed: false, findings: [
+      { id: 'control', category: 'oracle-mutation-invalid', message: 'timeout', severity: 'critical' as const },
+    ] };
+    const check = (...results: GateResult[]) => computeAssuranceLevel({
+      finalTreeOid: FINAL_TREE, obligationClosure: CLOSED_LEDGER, verificationProfileId: 'v1',
+      gateResults: [testGate, auditGate, ...results],
+    });
+    expect(check(invalid, oracle)).toBe('differentially-verified');
+    expect(check(oracle, invalid)).toBe('unverified');
+    expect(check(invalid, operatorOracleGate)).toBe('unverified');
+    expect(check(operatorOracleGate)).toBe('built-and-audited');
+  });
 
   it('classifies differentially-verified, built-and-audited, and unverified accurately', () => {
     expect(computeAssuranceLevel({

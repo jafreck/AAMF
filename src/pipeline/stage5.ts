@@ -65,6 +65,7 @@ import {
   hasBehavioralOracleOnTree,
   flushStageCheckpointMetadata,
   hasColdCertificationOnTree,
+  verificationProfileId,
   prepareStageCheckpointForResume,
   recordStageGates,
   resolveConvergenceCacheKey,
@@ -1373,7 +1374,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
     existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree
     && (existingVerifiedSp.generation === generation || rewoundToVerified)
-    && (!ctx.spec.oracle.mutationCommand || hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree));
+    && hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree);
 
   let verifiedAuditShards: readonly Stage5AuditShardSnapshot[] = [];
   let unitCerts: UnitCertificate[] = ctx.ledger
@@ -1639,6 +1640,7 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string): Promise
           const progressSnap = ctx.progress.getSnapshot();
 
           const written = await reportGenerator.writeReports(reportsDir, {
+            verificationProfileId: verificationProfileId(ctx.spec),
             projectName: ctx.spec.projectName,
             ledger: ctx.ledger,
             obligationLedger: ctx.obligationLedger,

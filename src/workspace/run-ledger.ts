@@ -625,7 +625,7 @@ CREATE INDEX IF NOT EXISTS idx_activity_spans_gen_stage ON activity_spans(genera
 CREATE INDEX IF NOT EXISTS idx_activity_spans_status ON activity_spans(status);
 `;
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 export class UnsupportedLedgerSchemaError extends Error {}
 
@@ -636,7 +636,7 @@ export function openLedgerDatabase(dbPath: string, readOnly: boolean): DatabaseS
     db.exec('PRAGMA busy_timeout = 5000');
     const version = db.prepare('PRAGMA user_version').get()!['user_version'];
     const fresh = !readOnly && version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-    // The handoff table was added without a version bump. Never silently upgrade those runs.
+    // The version covers serialized flow checkpoints as well as SQLite columns.
     if (!fresh && (version !== SCHEMA_VERSION ||
       !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'stage4_pending_handoffs'").get())) {
       throw new UnsupportedLedgerSchemaError(`Unsupported run ledger schema at ${dbPath}. Start a new run in a fresh state directory.`);

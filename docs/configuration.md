@@ -141,7 +141,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 
 Use the same commands for a hand-written or generated verifier. Remove `oracle.synthesize` from older configurations. To test whether your verifier detects a known defect, add `oracle.mutationCommand`, for example `"node scripts/oracle.mjs introduce-off-by-one"`. AAMF does not generate the verifier or the defect.
 
-After a full oracle pass, AAMF materializes the exact candidate tree in a separate disposable directory. It runs the behavioral commands there without the candidate's build cache, then runs the mutation command and repeats the behavioral checks. Each command receives the disposable directory as its working directory and `AAMF_TARGET_PATH`. The original checkout and baseline are not write targets. The verifier must be able to build or run from a clean tree.
+After a full oracle pass, AAMF materializes two independent disposable copies of the exact candidate tree. The first must pass the behavioral commands without the candidate's build cache. AAMF runs the mutation command and repeats the behavioral checks in the second copy. Each command receives its disposable directory as its working directory and `AAMF_TARGET_PATH`. The original checkout and baseline are not write targets. The verifier must be able to build or run from a clean tree.
 
 - The mutation command must introduce a real change to the deliverable tree and exit `0`. Keep the target runnable; do not edit the verifier.
 - Behavioral commands must exit `0` for a match, `1` for a behavioral mismatch, and another code for setup or execution errors. At least one must report a mismatch. A timeout, cancellation, signal, or unexpected exit fails validation.

@@ -91,6 +91,7 @@ import {
 } from './flow.js';
 import { runPreflight, type PreflightReport } from './preflight.js';
 import { runStage3 } from './stage3.js';
+import { hasColdCertificationOnTree } from './convergence-helpers.js';
 import {
   authoredDeltaFromDiffs,
   createLanguageExcludeMatcher,
@@ -535,7 +536,7 @@ export class AamfRuntime {
           }
           const currentGen = resources.ctx.getGeneration();
           const oracleSp = resources.ledger.getSafePoint('oracle');
-          if (oracleSp === undefined) {
+          if (!oracleSp || !hasColdCertificationOnTree(resources.ctx, oracleSp.generation, oracleSp.treeOid)) {
             updatedIds = updatedIds.filter(
               (id) =>
                 !id.endsWith(`/${STAGE_NODE_IDS.stage4}`)
@@ -543,7 +544,8 @@ export class AamfRuntime {
             );
           }
           const finalSp = resources.ledger.getSafePoint('final');
-          const hasActiveFinal = finalSp !== undefined && finalSp.generation === currentGen;
+          const hasActiveFinal = finalSp !== undefined && finalSp.generation === currentGen
+            && hasColdCertificationOnTree(resources.ctx, currentGen, finalSp.treeOid);
           if (!hasActiveFinal) {
             updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage5}`));
           }

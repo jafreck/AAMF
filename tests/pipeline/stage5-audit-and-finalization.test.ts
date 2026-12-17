@@ -18,6 +18,7 @@ import {
   buildStage5DiffConfirmationPromptSections,
   evaluateStage5BurndownProgress,
   hasColdCertificationOnTree,
+  verificationProfileId,
   parseSourceRef,
   resolveSourceRefSnippetsSection,
   stage5ScopeFlowId,
@@ -315,7 +316,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
       treeOid: tree,
       passed,
       findings: [],
-      evidence: { gateKind, coldCertified: true, verificationRunId: runId, runPassed },
+      evidence: { gateKind, coldCertified: true, verificationRunId: runId, runPassed, verificationProfileId: verificationProfileId(ws.spec) },
       durationMs: 1,
     });
 
@@ -340,6 +341,10 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     expect(hasColdCertificationOnTree(fakeCtx, 1, tree)).toBe(false);
     const withMutation = { ...ws.spec, oracle: { ...ws.spec.oracle, mutationCommand: 'mutate' } };
     expect(hasColdCertificationOnTree({ ...fakeCtx, spec: withMutation }, 0, tree)).toBe(false);
+    for (const command of ['verifyCommand', 'policyCommand', 'differentialCommand']) {
+      const changed = { ...ws.spec, oracle: { ...ws.spec.oracle, [command]: 'new-check' } };
+      expect(hasColdCertificationOnTree({ ...fakeCtx, spec: changed }, 0, tree)).toBe(false);
+    }
     ledger.close();
   });
 });
