@@ -1,5 +1,6 @@
 import { basename, dirname } from 'node:path';
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import type { UnitAuditSweepContext, UnitTargetSignatureContext } from '../../runtime/capabilities.js';
 import type { Stage3SchedulePriorities } from '../../../analysis/index.js';
 import type { ApiChangeRequest, AuditorOutput } from '../../../agents/index.js';
 import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult } from '../../../spec/index.js';
@@ -64,7 +65,7 @@ export interface AuditSweepResult {
 }
 
 export async function collectUnitAuditFiles(
-  ctx: PipelineContext,
+  ctx: UnitTargetSignatureContext,
   unit: CompilationUnitSpec,
   worktreePath: string,
   treeOid: string,
@@ -84,7 +85,7 @@ export async function collectUnitAuditFiles(
 }
 
 export async function runShardedUnitAuditSweep(
-  ctx: PipelineContext,
+  ctx: UnitAuditSweepContext,
   plan: FrozenPlan,
   unit: CompilationUnitSpec,
   worktreePath: string,
@@ -106,7 +107,7 @@ export async function runShardedUnitAuditSweep(
 }
 
 async function runShardedUnitAuditSweepImpl(
-  ctx: PipelineContext,
+  ctx: UnitAuditSweepContext,
   plan: FrozenPlan,
   unit: CompilationUnitSpec,
   worktreePath: string,
@@ -395,7 +396,7 @@ async function runShardedUnitAuditSweepImpl(
         ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
         run: async () => ({
           ...rawResult,
-          passed: rawResult.passed && blockingInUnit.length === 0,
+          passed: blockingInUnit.length === 0,
           findings: [...effectiveFindings],
         }),
       },

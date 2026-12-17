@@ -677,6 +677,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         ownedUnitPaths: ['crates/core'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [{ gateName: 'unit-build:core', tier: 2, passed: true, treeOid: coreV1Tree, durationMs: 1, findings: [] }],
       });
       expect(coreV1.status).toBe('merged');
       if (coreV1.status !== 'merged') throw new Error('expected merged');
@@ -703,6 +704,7 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         ownedUnitPaths: ['crates/core'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [{ gateName: 'api-evo-build:core', tier: 2, passed: true, treeOid: coreV2Tree, durationMs: 1, findings: [] }],
       });
       expect(coreV2.status).toBe('merged');
       if (coreV2.status !== 'merged') throw new Error('expected merged');
@@ -722,10 +724,14 @@ describe('AAMF v3.1 Pillars 2, 3 & 4 Integration', () => {
         ownedUnitPaths: ['crates/app'],
         pinnedDependencyVersions: { core: coreV1.commitOid },
         getCurrentUpstreamTips: async () => ({ core: (await repo.getUnitTip('core'))! }),
+        initialGateResults: [{ gateName: 'unit-build:app', tier: 2, passed: true, treeOid: appTree, durationMs: 1, findings: [] }],
         reverifyAfterRebase: async (ctx) => {
           sawStaleUpstreams = ctx.staleUpstreamUnits;
           sawChangelog = ctx.upstreamChangelogDiff;
-          return { passed: true, gateResults: [] };
+          return {
+            passed: true,
+            gateResults: [{ gateName: 'unit-build:app', tier: 2, passed: true, treeOid: ctx.treeOid, durationMs: 1, findings: [] }],
+          };
         },
       });
 

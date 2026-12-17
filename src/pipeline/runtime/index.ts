@@ -1,4 +1,5 @@
 export * from './adopt.js';
+export * from './capabilities.js';
 export * from './checkpoint-adapter.js';
 export * from './context.js';
 export * from './contracts.js';

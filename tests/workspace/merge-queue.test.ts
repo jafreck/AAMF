@@ -223,6 +223,7 @@ describe('MergeQueue & WorktreePool', () => {
           ownedUnitPaths: ['packages/u1'],
           pinnedDependencyVersions: {},
           getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [passingGate(outTree)],
         }),
       ).rejects.toThrow(OwnershipViolationError);
 
@@ -241,6 +242,7 @@ describe('MergeQueue & WorktreePool', () => {
           ownedUnitPaths: ['packages/u1'],
           pinnedDependencyVersions: {},
           getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [passingGate(manifestTree)],
         }),
       ).rejects.toThrow(/root workspace manifests/i);
 
@@ -259,6 +261,7 @@ describe('MergeQueue & WorktreePool', () => {
           ownedUnitPaths: ['packages/u1'],
           pinnedDependencyVersions: {},
           getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [passingGate(symTree)],
         }),
       ).rejects.toThrow(OwnershipViolationError);
 
@@ -281,6 +284,7 @@ describe('MergeQueue & WorktreePool', () => {
         ownedUnitPaths: ['packages/u1'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [passingGate(tree1)],
       });
       expect(first.status).toBe('merged');
 
@@ -295,6 +299,7 @@ describe('MergeQueue & WorktreePool', () => {
           ownedUnitPaths: ['packages/u1'],
           pinnedDependencyVersions: {},
           getCurrentUpstreamTips: async () => ({}),
+          initialGateResults: [passingGate(tree2)],
         }),
       ).rejects.toThrow(PreimageConflictError);
 
@@ -312,6 +317,7 @@ describe('MergeQueue & WorktreePool', () => {
         ownedUnitPaths: ['packages/u1'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [passingGate(validTree)],
         validateUnderWriterLock: () => ({ ok: false, retryable: false, reason: 'policy invariant violated' }),
       });
       expect(rejectedLock.status).toBe('rejected');
@@ -354,6 +360,7 @@ describe('MergeQueue & WorktreePool', () => {
         ownedUnitPaths: ['packages/core'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [passingGate(coreV2Tree, 'core-v2')],
       });
       expect(coreV2.status).toBe('merged');
       if (coreV2.status !== 'merged') return;
@@ -363,6 +370,53 @@ describe('MergeQueue & WorktreePool', () => {
       await writeFile(join(lApp.path, 'packages/app/src/app.ts'), 'export const app = 1;\n');
       const appTree = await repo.writeTreeFromDir(lApp.path);
       await lApp.release();
+
+      // Rejects unverified submissions (empty or failing deterministic gates) and
+      // rejects rebase re-verification that claims passed: true without passing gates.
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'app',
+          unitVersion: 1,
+          baseCommit: base.commitOid,
+          authoredTreeOid: appTree,
+          ownedUnitPaths: ['packages/app'],
+          pinnedDependencyVersions: { core: base.commitOid },
+          getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        }),
+      ).rejects.toThrow('at least one passing gate is required');
+
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'app',
+          unitVersion: 1,
+          baseCommit: base.commitOid,
+          authoredTreeOid: appTree,
+          ownedUnitPaths: ['packages/app'],
+          pinnedDependencyVersions: { core: base.commitOid },
+          getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+          initialGateResults: [failingGate(appTree)],
+        }),
+      ).rejects.toThrow('failing gate(s)');
+
+      await expect(
+        queue.submitUnitBranch({
+          generation: 0,
+          planHash: 'plan-mq',
+          unitId: 'app',
+          unitVersion: 1,
+          baseCommit: base.commitOid,
+          authoredTreeOid: appTree,
+          ownedUnitPaths: ['packages/app'],
+          pinnedDependencyVersions: { core: base.commitOid },
+          getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+          initialGateResults: [passingGate(appTree, 'app-init')],
+          reverifyAfterRebase: async () => ({ passed: true, gateResults: [] }),
+        }),
+      ).rejects.toThrow('at least one passing gate is required');
 
       let sawStaleUpstream: readonly string[] = [];
       let sawChangelog = '';
@@ -376,6 +430,7 @@ describe('MergeQueue & WorktreePool', () => {
         ownedUnitPaths: ['packages/app'],
         pinnedDependencyVersions: { core: base.commitOid },
         getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        initialGateResults: [passingGate(appTree, 'app-init')],
         reverifyAfterRebase: async (ctx) => {
           sawStaleUpstream = ctx.staleUpstreamUnits;
           sawChangelog = ctx.upstreamChangelogDiff;
@@ -385,6 +440,11 @@ describe('MergeQueue & WorktreePool', () => {
       expect(appRes.status).toBe('merged');
       if (appRes.status === 'merged') {
         expect(appRes.rebasedOnUpstreamEvolution).toBe(true);
+        expect(appRes.published).toEqual({
+          kind: 'published',
+          pureTreeOid: appRes.treeOid,
+          commitOid: appRes.commitOid,
+        });
         expect(appRes.dependencyVersions).toEqual({ core: coreV2.commitOid });
         const entries = await repo.readTreeEntries(appRes.treeOid);
         expect(entries.has('packages/app/src/obsolete.ts')).toBe(false);
@@ -408,6 +468,7 @@ describe('MergeQueue & WorktreePool', () => {
         ownedUnitPaths: ['packages/app'],
         pinnedDependencyVersions: { core: base.commitOid },
         getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+        initialGateResults: [passingGate(failTree, 'app-v2-init')],
         reverifyAfterRebase: async (ctx) => ({
           passed: false,
           gateResults: [failingGate(ctx.treeOid)],
@@ -427,6 +488,7 @@ describe('MergeQueue & WorktreePool', () => {
           ownedUnitPaths: ['packages/app'],
           pinnedDependencyVersions: { core: coreV2.commitOid },
           getCurrentUpstreamTips: async () => ({ core: coreV2.commitOid }),
+          initialGateResults: [passingGate(failTree, 'app-v2-init')],
           validateUnderWriterLock: () => ({ ok: false, retryable: true, reason: 'concurrent dep grew' }),
         }),
       ).rejects.toThrow(MaxRebaseAttemptsError);

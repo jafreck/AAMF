@@ -8,7 +8,8 @@
  * @module pipeline/stages/stage4/waves
  */
 
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import type { SignalContext, SpanLifecycleContext, Stage4WaveContext, StartSpanInputParams } from '../../runtime/capabilities.js';
 import { randomUUID } from 'node:crypto';
 import type { ResolverOutput } from '../../../agents/index.js';
 import type {
@@ -102,7 +103,7 @@ export interface Stage4WaveClusterOutcome {
 }
 
 export interface Stage4ParallelWaveInput {
-  readonly ctx: PipelineContext;
+  readonly ctx: Stage4WaveContext;
   readonly attempt: number;
   readonly sessionAttempt?: number;
   readonly maxAttempts: number;
@@ -521,8 +522,8 @@ type SpanResultSetter = (res: {
 }) => void;
 
 async function runSpanWithMeta<T>(
-  ctx: PipelineContext,
-  input: Parameters<NonNullable<PipelineContext['startSpan']>>[0],
+  ctx: SpanLifecycleContext & SignalContext,
+  input: StartSpanInputParams,
   fn: (spanId: string, setResult: SpanResultSetter) => Promise<T>,
 ): Promise<T> {
   if (ctx.startSpan && ctx.endSpan) {

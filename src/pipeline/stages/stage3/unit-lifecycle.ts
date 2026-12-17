@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type {
+  GitRepoContext,
+  LedgerContext,
+  LoggerContext,
+  PlanReadContext,
+  SpecContext,
+  UnitTargetSignatureContext,
+} from '../../runtime/capabilities.js';
+import type { PromptAssembler } from '../../../agents/index.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import type { UnitBranch } from '../../units/branch.js';
 import { UnitRepairEngine } from '../../units/repair.js';
@@ -83,7 +92,7 @@ export interface UnitExecutionHandle {
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
 }
 
-export function computeProfileFingerprint(ctx: PipelineContext): string {
+export function computeProfileFingerprint(ctx: SpecContext): string {
   return createHash('sha256')
     .update(
       JSON.stringify({
@@ -98,7 +107,7 @@ export function computeProfileFingerprint(ctx: PipelineContext): string {
 }
 
 export async function readUnitDependencyVersions(
-  ctx: PipelineContext,
+  ctx: GitRepoContext & LedgerContext,
   unit: CompilationUnitSpec,
   fallbackCommit: string,
 ): Promise<Record<string, string>> {
@@ -123,7 +132,7 @@ export function backfillDependencyVersions(
 }
 
 export async function rebaseUnitWorktreeOntoFreshTip(
-  ctx: PipelineContext,
+  ctx: GitRepoContext,
   unit: CompilationUnitSpec,
   previousBaseTreeOid: string,
   currentUnitTreeOid: string,
@@ -143,7 +152,11 @@ export async function rebaseUnitWorktreeOntoFreshTip(
 }
 
 export async function refreshUnitUpstreamLayer2Signatures(
-  ctx: PipelineContext,
+  ctx: UnitTargetSignatureContext & LoggerContext & PlanReadContext & {
+    readonly promptAssembler: PromptAssembler;
+    readonly charterMd?: string;
+    readonly patternsMd?: string;
+  },
   plan: FrozenPlan,
   unit: CompilationUnitSpec,
   treeOid: string,

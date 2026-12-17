@@ -7,6 +7,7 @@ import { RunLedger } from '../../src/workspace/index.js';
 import { ObligationLedger } from '../../src/verification/index.js';
 import { formatInspectCost, ProgressReporter, ReportGenerator } from '../../src/observability/index.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
+import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'report-v2');
 const createdDirs: string[] = [];
@@ -339,9 +340,9 @@ describe('observability/v2 (ProgressReporter & ReportGenerator)', () => {
       // Failed task attempts in the active generation are included in discardedCandidates
       ledger1.recordAttempt(0, {
         attemptId: 't1:g0:a1',
-        taskId: 't1',
-        baseCommit: treeOid,
-        authoredTree: treeOid,
+        taskId: asTaskId('t1'),
+        baseTreeOid: asTreeOid(treeOid),
+        authoredTree: asTreeOid(treeOid),
         status: 'failed',
         diagnostic: { reason: 'audit failed' },
       });

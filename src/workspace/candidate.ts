@@ -1,4 +1,6 @@
 import { posix } from 'node:path';
+import type { GateResult } from '../spec/contracts.js';
+import { asCommitOid, asTreeOid, type CommitOid, type TreeOid } from '../spec/ids.js';
 import type { ExcludeMatcher, TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
 import { isManifestPath, snapshotWithManifestAwareLockfiles, type ManifestPack } from './manifests.js';
 import { normalizeGitPath } from './paths.js';
@@ -8,6 +10,175 @@ export type CandidateGit = Pick<WorkspaceGitRepo,
   'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'readBlobBytes' | 'materializeTreeToDir' | 'diffTrees' | 'diffTreesPatch'>;
 
 export type CandidateView = 'pure' | 'wired';
+
+export interface AuthoredCandidate {
+  readonly kind: 'authored';
+  readonly pureTreeOid: TreeOid;
+  readonly baseTreeOid?: TreeOid;
+}
+
+export function authoredCandidate(pureTreeOid: TreeOid, baseTreeOid?: TreeOid): AuthoredCandidate {
+  return {
+    kind: 'authored',
+    pureTreeOid: asTreeOid(pureTreeOid),
+    ...(baseTreeOid !== undefined ? { baseTreeOid: asTreeOid(baseTreeOid) } : {}),
+  };
+}
+
+export interface CertifyCandidateOptions {
+  readonly verificationTreeOid?: TreeOid;
+  readonly verifiedAt?: string;
+  readonly allowProvisionalAuditDebt?: boolean;
+}
+
+export function isSemanticAuditGate(gate: GateResult): boolean {
+  return gate.evidence?.['gateKind'] === 'semantic-audit';
+}
+
+export interface WiredCandidate {
+  readonly kind: 'wired';
+  readonly pureTreeOid: TreeOid;
+  readonly wiredTreeOid: TreeOid;
+}
+
+declare const VerifiedCandidateSeal: unique symbol;
+const verifiedCandidates = new WeakSet<VerifiedCandidate>();
+
+export interface VerifiedCandidate {
+  readonly [VerifiedCandidateSeal]: 'verified';
+  readonly kind: 'verified';
+  readonly pureTreeOid: TreeOid;
+  readonly verificationTreeOid: TreeOid;
+  readonly gates: readonly GateResult[];
+  readonly verifiedAt: string;
+}
+
+export interface PublishedCandidate {
+  readonly kind: 'published';
+  readonly pureTreeOid: TreeOid;
+  readonly commitOid: CommitOid;
+}
+
+export type Candidate =
+  | AuthoredCandidate
+  | WiredCandidate
+  | VerifiedCandidate
+  | PublishedCandidate;
+
+/**
+ * Runtime guard proving `value` is a `VerifiedCandidate` constructed through
+ * the verification certification boundary.
+ */
+export function isVerifiedCandidate(value: unknown): value is VerifiedCandidate {
+  return typeof value === 'object' && value !== null && verifiedCandidates.has(value as VerifiedCandidate);
+}
+
+export function assertVerifiedCandidate(value: unknown): asserts value is VerifiedCandidate {
+  if (!isVerifiedCandidate(value)) {
+    const kind = typeof value === 'object' && value !== null && 'kind' in value
+      ? String((value as { kind?: unknown }).kind)
+      : typeof value;
+    throw new Error(`Cannot publish non-verified candidate (kind: ${kind}); only VerifiedCandidate from certifyCandidate() is promotable`);
+  }
+}
+
+/**
+ * Verification boundary producing a `VerifiedCandidate`.
+ *
+ * Enforces that:
+ * - the subject is an `AuthoredCandidate` (never a `WiredCandidate`),
+ * - at least one gate ran and every gate passed (or, when
+ *   `allowProvisionalAuditDebt` is enabled for provisional units, at least one
+ *   deterministic non-`semantic-audit` gate ran and all deterministic gates
+ *   passed, permitting failed `semantic-audit` gates tracked as open audit debt),
+ * - every gate attested `authored.pureTreeOid` (never certifying a temporary
+ *   wired verification tree as the promotable `pureTreeOid`).
+ */
+export function certifyCandidate(
+  authored: AuthoredCandidate,
+  gates: readonly GateResult[],
+  verificationTreeOidOrOptions?: TreeOid | CertifyCandidateOptions,
+  verifiedAtArg?: string,
+): VerifiedCandidate {
+  if (!authored || authored.kind !== 'authored' || 'wiredTreeOid' in authored) {
+    throw new Error('certifyCandidate requires an AuthoredCandidate; a WiredCandidate cannot be certified as promotable');
+  }
+  const options: CertifyCandidateOptions =
+    typeof verificationTreeOidOrOptions === 'object' && verificationTreeOidOrOptions !== null
+      ? verificationTreeOidOrOptions
+      : {
+          ...(verificationTreeOidOrOptions !== undefined ? { verificationTreeOid: verificationTreeOidOrOptions } : {}),
+          ...(verifiedAtArg !== undefined ? { verifiedAt: verifiedAtArg } : {}),
+        };
+  const allowProvisionalAuditDebt = options.allowProvisionalAuditDebt === true;
+  const verifiedAt = options.verifiedAt ?? new Date().toISOString();
+  const pureTreeOid = asTreeOid(authored.pureTreeOid);
+  const resolvedVerificationTreeOid = options.verificationTreeOid !== undefined
+    ? asTreeOid(options.verificationTreeOid)
+    : pureTreeOid;
+  if (gates.length === 0) {
+    throw new Error(`Cannot certify candidate ${pureTreeOid}: at least one passing gate is required`);
+  }
+  if (allowProvisionalAuditDebt) {
+    const deterministicGates = gates.filter((g) => !isSemanticAuditGate(g));
+    if (deterministicGates.length === 0) {
+      throw new Error(
+        `Cannot certify provisional candidate ${pureTreeOid}: at least one passing deterministic gate is required`,
+      );
+    }
+    const failedDeterministic = deterministicGates.filter((g) => !g.passed);
+    if (failedDeterministic.length > 0) {
+      throw new Error(
+        `Cannot certify candidate ${pureTreeOid}: failing deterministic gate(s): ${failedDeterministic.map((g) => g.gateName).join(', ')}`,
+      );
+    }
+  } else {
+    const failed = gates.filter((g) => !g.passed);
+    if (failed.length > 0) {
+      throw new Error(
+        `Cannot certify candidate ${pureTreeOid}: failing gate(s): ${failed.map((g) => g.gateName).join(', ')}`,
+      );
+    }
+  }
+  for (const gate of gates) {
+    if (gate.evidence?.['verificationTreeOid'] === pureTreeOid) {
+      throw new Error(
+        `Cannot certify wired tree ${pureTreeOid} as pureTreeOid (gate "${gate.gateName}" marked it as verificationTreeOid)`,
+      );
+    }
+    if (gate.treeOid !== pureTreeOid) {
+      throw new Error(
+        `Cannot certify candidate ${pureTreeOid}: gate "${gate.gateName}" attested tree ${gate.treeOid}`,
+      );
+    }
+  }
+  const verified = Object.freeze({
+    kind: 'verified' as const,
+    pureTreeOid,
+    verificationTreeOid: resolvedVerificationTreeOid,
+    gates: Object.freeze([...gates]),
+    verifiedAt,
+  }) as VerifiedCandidate;
+  verifiedCandidates.add(verified);
+  return verified;
+}
+
+/**
+ * Publication boundary transitioning a `VerifiedCandidate` into a
+ * `PublishedCandidate` once its `pureTreeOid` has been promoted to `commitOid`.
+ */
+export function publishCandidate(
+  verified: VerifiedCandidate,
+  commitOid: CommitOid,
+  publishedTreeOid?: TreeOid,
+): PublishedCandidate {
+  assertVerifiedCandidate(verified);
+  return Object.freeze({
+    kind: 'published' as const,
+    pureTreeOid: publishedTreeOid !== undefined ? asTreeOid(publishedTreeOid) : verified.pureTreeOid,
+    commitOid: asCommitOid(commitOid),
+  });
+}
 
 export interface CandidateReadOptions {
   readonly optional?: boolean;
@@ -27,8 +198,9 @@ export interface CandidateSnapshotOptions {
 }
 
 export interface CandidateVerificationView {
-  readonly treeOid: string;
+  readonly treeOid: TreeOid;
   readonly applied: boolean;
+  readonly wired: WiredCandidate;
 }
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -45,8 +217,9 @@ function decodeText(bytes: Uint8Array): string | undefined {
 
 /** A worktree paired with immutable pure and explicitly temporary verification Git trees. */
 export class CandidateWorkspace {
-  private pure?: string;
-  private wired?: string;
+  private pure?: TreeOid;
+  private base?: TreeOid;
+  private wired?: TreeOid;
   private readonly entryIndexes = new Map<string, Promise<ReadonlyMap<string, TreeEntry>>>();
 
   constructor(
@@ -55,27 +228,52 @@ export class CandidateWorkspace {
     private readonly excludeMatcher?: ExcludeMatcher,
     pureTreeOid?: string,
   ) {
-    this.pure = pureTreeOid;
+    this.pure = pureTreeOid !== undefined ? asTreeOid(pureTreeOid) : undefined;
   }
 
-  get pureTreeOid(): string {
+  get pureTreeOid(): TreeOid {
     if (!this.pure) throw new Error(`No pure candidate snapshot for ${this.worktreePath}`);
     return this.pure;
   }
 
-  get wiredTreeOid(): string {
+  get wiredTreeOid(): TreeOid {
     return this.wired ?? this.pureTreeOid;
   }
 
-  async snapshot(options: CandidateSnapshotOptions = {}): Promise<string> {
+  authoredCandidate(): AuthoredCandidate {
+    return {
+      kind: 'authored',
+      pureTreeOid: this.pureTreeOid,
+      ...(this.base !== undefined ? { baseTreeOid: this.base } : {}),
+    };
+  }
+
+  certify(
+    gates: readonly GateResult[],
+    options?: CertifyCandidateOptions,
+  ): VerifiedCandidate {
+    const authored = this.authoredCandidate();
+    const verificationTreeOid = options?.verificationTreeOid ?? this.wired ?? authored.pureTreeOid;
+    return certifyCandidate(authored, gates, {
+      verificationTreeOid,
+      ...(options?.verifiedAt !== undefined ? { verifiedAt: options.verifiedAt } : {}),
+      ...(options?.allowProvisionalAuditDebt !== undefined
+        ? { allowProvisionalAuditDebt: options.allowProvisionalAuditDebt }
+        : {}),
+    });
+  }
+
+  async snapshot(options: CandidateSnapshotOptions = {}): Promise<TreeOid> {
     const baseTreeOid = options.baseTreeOid ?? this.pure;
-    const treeOid = options.lockfiles && baseTreeOid
+    const rawTreeOid = options.lockfiles && baseTreeOid
       ? (await snapshotWithManifestAwareLockfiles({
           gitRepo: this.git, excludeMatcher: this.excludeMatcher,
           languagePack: options.manifestPack ?? { manifestNames: [], manifestExtensions: [] },
         }, baseTreeOid, this.worktreePath, options.lockfiles)).treeOid
       : await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
+    const treeOid = asTreeOid(rawTreeOid);
     this.pure = treeOid;
+    this.base = baseTreeOid !== undefined ? asTreeOid(baseTreeOid) : undefined;
     this.wired = undefined;
     this.pruneEntryIndexes();
     return treeOid;
@@ -85,10 +283,10 @@ export class CandidateWorkspace {
   async snapshotVerificationView(apply: () => unknown, options?: { readonly worktreeIsPure?: boolean }): Promise<CandidateVerificationView> {
     if (!options?.worktreeIsPure) await this.restore('pure');
     let applied: unknown;
-    let treeOid: string;
+    let treeOid: TreeOid;
     try {
       applied = await apply();
-      treeOid = await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
+      treeOid = asTreeOid(await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher));
     } catch (error) {
       this.wired = undefined;
       this.pruneEntryIndexes();
@@ -104,7 +302,12 @@ export class CandidateWorkspace {
     const didApply = typeof applied === 'boolean' ? applied
       : typeof applied === 'object' && applied !== null && 'applied' in applied && typeof applied.applied === 'boolean'
         ? applied.applied : treeOid !== this.pureTreeOid;
-    return { treeOid, applied: didApply };
+    const wired: WiredCandidate = {
+      kind: 'wired',
+      pureTreeOid: this.pureTreeOid,
+      wiredTreeOid: treeOid,
+    };
+    return { treeOid, applied: didApply, wired };
   }
 
   private pruneEntryIndexes(): void {

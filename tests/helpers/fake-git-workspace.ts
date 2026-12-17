@@ -18,6 +18,7 @@ import {
   type UnitCertificate,
   type UnitWipState,
 } from '../../src/spec/contracts.js';
+import { asRunId, type RunId } from '../../src/spec/ids.js';
 import { isPathInsideRoot } from '../../src/util/fs.js';
 import {
   CasConflictError,
@@ -358,7 +359,7 @@ function mergeTextThreeWay(baseText: string, oursText: string, theirsText: strin
 export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   readonly targetRoot: string;
   readonly stateDir: string;
-  readonly runId: string;
+  readonly runId: RunId;
   readonly authorName: string;
   readonly authorEmail: string;
   readonly autoInit: boolean;
@@ -368,7 +369,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   constructor(options: GitWorkspaceRepoOptions, store: FakeGitStore) {
     this.targetRoot = resolve(options.targetRoot);
     this.stateDir = resolve(options.stateDir);
-    this.runId = options.runId;
+    this.runId = asRunId(options.runId);
     this.authorName = options.authorName ?? 'AAMF Migration Bot';
     this.authorEmail = options.authorEmail ?? 'aamf@local.invalid';
     this.autoInit = options.autoInit ?? true;

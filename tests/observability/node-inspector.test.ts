@@ -17,6 +17,7 @@ import {
   readCleanAgentOutputTail,
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
+import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, RunLock, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
 
@@ -198,8 +199,8 @@ describe('observability/node-inspector', () => {
       });
       ledger.recordAttempt(0, {
         attemptId: 'core-t1:g0:a1',
-        taskId: 'core-t1',
-        baseCommit: 'a'.repeat(40),
+        taskId: asTaskId('core-t1'),
+        baseTreeOid: asTreeOid('a'.repeat(40)),
         status: 'failed',
         diagnostic: {
           summary: 'task-build failed',
@@ -290,8 +291,8 @@ describe('observability/node-inspector', () => {
     try {
       ledger2.recordAttempt(0, {
         attemptId: 'core-t1:g0:a2',
-        taskId: 'core-t1',
-        baseCommit: 'a'.repeat(40),
+        taskId: asTaskId('core-t1'),
+        baseTreeOid: asTreeOid('a'.repeat(40)),
         status: 'passed',
         createdAt: '2026-12-12T10:03:00.000Z',
       });
@@ -1062,8 +1063,8 @@ describe('observability/node-inspector', () => {
       });
       ledger.recordAttempt(0, {
         attemptId: 'vdbe-t1:g0:a1',
-        taskId: 'vdbe-t1',
-        baseCommit: 'a'.repeat(40),
+        taskId: asTaskId('vdbe-t1'),
+        baseTreeOid: asTreeOid('a'.repeat(40)),
         status: 'passed',
         diagnostic: { summary: 'all checks passed', findings: [] },
         createdAt: '2026-12-14T10:01:05.000Z',

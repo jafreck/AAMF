@@ -453,6 +453,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
         ownedUnitPaths: ['src/unit_a'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(delayedStaleTree, 'verify-a-stale')],
       }),
     ).rejects.toThrow(StaleGenerationError);
     expect(await stack.repo.getTipCommit()).toBe(gitTipBeforeStale);
@@ -479,6 +480,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
         ownedUnitPaths: ['src/unit_a'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
+        initialGateResults: [okGate(delayedStaleTree, 'verify-a-stale-after-reconcile')],
       }),
     ).rejects.toThrow(StaleGenerationError);
 

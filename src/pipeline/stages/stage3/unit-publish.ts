@@ -1,10 +1,13 @@
 import { runWithSpan } from '../../runtime/context.js';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { normalizeSourcePath } from '../../../analysis/index.js';
-import type { EvidenceClass, GateFinding, GateResult, UnitCertificate } from '../../../spec/index.js';
+import { asTreeOid, type EvidenceClass, type GateFinding, type GateResult, type UnitCertificate } from '../../../spec/index.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import {
   CandidateWorkspace,
+  authoredCandidate,
+  certifyCandidate,
+  isSemanticAuditGate,
   type UnitRebaseVerifyContext,
   type UnitRebaseVerifyResult,
 } from '../../../workspace/index.js';
@@ -42,6 +45,18 @@ export async function publishCertifiedUnit(
   }
 
   let publishedCert: UnitCertificate | undefined;
+  const pureTreeOid = asTreeOid(state.currentUnitTreeOid);
+  const certifiableGates = gateOutcome.checks.filter(
+    (g) => !isSemanticAuditGate(g) || g.treeOid === pureTreeOid,
+  );
+  const historicalAuditGates = gateOutcome.checks.filter(
+    (g) => isSemanticAuditGate(g) && g.treeOid !== pureTreeOid,
+  );
+  const verifiedCandidate = certifyCandidate(
+    authoredCandidate(pureTreeOid),
+    certifiableGates,
+    { allowProvisionalAuditDebt: gateOutcome.certStatus === 'provisional' },
+  );
 
   const publish = await runWithSpan(
     ctx,
@@ -52,17 +67,18 @@ export async function publishCertifiedUnit(
       label: `Unit publish: ${unit.id}`,
     },
     () =>
-      ctx.mergeQueue.submitUnitBranch({
+      ctx.mergeQueue.submitVerifiedCandidate({
         generation,
         planHash: runPlanHash,
         kind: 'unit-publish',
         unitId: unit.id,
         unitVersion,
         baseCommit: branch.forkCommit,
-        authoredTreeOid: state.currentUnitTreeOid,
+        candidate: verifiedCandidate,
+        ...(historicalAuditGates.length > 0 ? { initialGateResults: historicalAuditGates } : {}),
+        ...(gateOutcome.certStatus === 'provisional' ? { allowProvisionalAuditDebt: true } : {}),
         ownedUnitPaths: [unit.targetPath],
         pinnedDependencyVersions: state.pinnedDependencyVersions,
-        initialGateResults: gateOutcome.checks,
         cacheKey: ctx.cacheKey,
         subject: `aamf: unit ${unit.id}@v${unitVersion} (${gateOutcome.certStatus})`,
         getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit, branch.forkCommit),
