@@ -33,11 +33,12 @@ import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { z } from 'zod';
 import {
-  FlowExecutionError, FlowRunner, catchError, defineFlow, loop, step, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
+  FlowExecutionError, catchError, defineFlow, loop, step, type FlowExecutionContext, } from '@cadre-dev/framework/flow';
 import { ReportGenerator } from '../../../observability/report.js';
 import {
-  Stage5FlowStateSchema, type GateFinding, type GateResult, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../../../spec/contracts.js';
+  Stage5AuditShardSnapshotSchema, Stage5FlowStateSchema, type GateFinding, type GateResult, type RemediationBatch, type RemediationFindingAttempt, type Stage5AuditShardSnapshot, type Stage5FlowState, type Stage5InvalidFinding, type Stage5ResolverFeedback, type UnitCertificate, } from '../../../spec/contracts.js';
 import {
   buildDiagnosticPack, findMatchingObligationWaiver, isBlockingFinding, openAuditDebtUnits, } from '../../../verification/index.js';
 import {
@@ -50,9 +51,12 @@ import {
   collectStage4DiffHotspotFiles, collectStage5UnitAuditFiles, createStage5CrossUnitAuditState, didChangesInvalidateShard, hydrateStage5AuditState, runShardedCrossUnitAudit, runStage5DiffConfirmation, serializeStage5AuditState, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState, } from './audit.js';
 import {
   launchStageAgent, authoredDeltaFromDiffs, buildStage4WorkspaceUnitPrefix, parseStopBoundary, type Stage5Output } from '../../types.js';
+import { LedgerCheckpointAdapter } from '../../runtime/checkpoint-adapter.js';
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
+export const STAGE5_FINALIZATION_FLOW_ID = 'stage5-finalization';
+export const STAGE5_FINALIZATION_METADATA_KEY = 'stage5Finalization';
 export const MAX_STAGE5_ZERO_BURNDOWN_ROUNDS = MAX_AUDIT_BURNDOWN_ROUNDS;
 
 export function stage5ScopeFlowId(scopeLabel: string): string {
@@ -100,8 +104,9 @@ export interface EvaluateStage5BurndownResult {
  */
 export function evaluateStage5BurndownProgress(
   input: EvaluateStage5BurndownInput,
+  ctx: Pick<PipelineContext, 'migrationPolicy'> = {},
 ): EvaluateStage5BurndownResult {
-  return getMigrationPolicy({}).repair.auditBurndown(input);
+  return getMigrationPolicy(ctx).repair.auditBurndown(input);
 }
 
 function makeOpenFindingsDiagnosticGate(
@@ -292,13 +297,20 @@ async function runInLeaseColdRepair(input: {
         },
       );
 
-      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-        throw new Error(`Stage 5 cold-cache repair (${scopeLabel}) cancelled: ${resolved.error}`);
+      const disposition = getMigrationPolicy(ctx).repair.disposition({
+        ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded',
+      });
+      if (disposition === 'cancelled') {
+        throw new Error(`Stage 5 cold-cache repair (${scopeLabel}) cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
       }
-      if (!resolved.ok && !(resolved.errorKind === 'semantic' && resolved.output)) {
+      if (disposition === 'skip') {
         ctx.logger.warn(
-          `Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} failed: ${resolved.error}`,
+          `Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} skipped: ${resolved.ok ? 'resolver skipped' : resolved.error}`,
         );
+        continue;
+      }
+      if (disposition === 'reject-api') {
+        ctx.logger.warn(`Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} rejected apiChangeRequest`);
         continue;
       }
 
@@ -837,7 +849,7 @@ async function runStage5AuditConvergenceLoop(
 
                     openFindings = [...confirmRes.remainingOpenFindings];
 
-                    const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
+                    const burndown = evaluateStage5BurndownProgress({
                       openFindings,
                       ...(previousOpenBlockingCount !== undefined
                         ? { previousOpenBlockingCount }
@@ -846,7 +858,7 @@ async function runStage5AuditConvergenceLoop(
                         ? { previousOpenCriticalCount }
                         : {}),
                       consecutiveZeroBurndownRounds,
-                    });
+                    }, ctx);
                     if (burndown.burnedDown) {
                       previousOpenBlockingCount = burndown.openBlockingCount;
                       previousOpenCriticalCount = burndown.openCriticalCount;
@@ -1037,11 +1049,176 @@ async function runStage5AuditConvergenceLoop(
 
 type FinalizationRole = 'e2e-tester' | 'doc-writer';
 
+const finalizationIntegrationSchema = z.object({
+  commitOid: z.string().min(1),
+  treeOid: z.string().min(1),
+}).strict();
+
+const finalizationRoleProgressSchema = finalizationIntegrationSchema.extend({
+  completed: z.boolean(),
+  retry: z.boolean().optional(),
+}).strict();
+
+const finalizationProgressSchema = z.object({
+  verifiedCommit: z.string().min(1),
+  verifiedTree: z.string().min(1),
+  verifiedAuditShards: z.array(Stage5AuditShardSnapshotSchema).optional(),
+  roles: z.object({
+    'e2e-tester': finalizationRoleProgressSchema.optional(),
+    'doc-writer': finalizationRoleProgressSchema.optional(),
+  }).strict().default({}),
+  finalAudit: finalizationIntegrationSchema.optional(),
+  rollbackRequired: z.boolean().default(false),
+}).strict();
+
+type FinalizationProgress = z.infer<typeof finalizationProgressSchema>;
+type FinalizationIntegration = z.infer<typeof finalizationIntegrationSchema>;
+
+const finalizationRoleIds: Record<FinalizationRole, string> = {
+  'e2e-tester': 'stage5-final-e2e-tester',
+  'doc-writer': 'stage5-final-doc-writer',
+};
+
+function finalizationRoleTaskId(role: FinalizationRole): string {
+  return `stage5-final-${role}`;
+}
+
+function finalizationCheckpoint(ctx: PipelineContext): LedgerCheckpointAdapter<PipelineContext> {
+  return new LedgerCheckpointAdapter({
+    ledger: ctx.ledger, gitRepo: ctx.gitRepo, getExpectedGeneration: () => ctx.getGeneration(),
+  });
+}
+
+function loadFinalizationProgress(ctx: PipelineContext, verified: FinalizationIntegration): FinalizationProgress {
+  const row = ctx.ledger.getFlowSnapshot(STAGE5_FINALIZATION_FLOW_ID);
+  if (row?.generation === ctx.getGeneration()) {
+    const raw = (row.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_FINALIZATION_METADATA_KEY];
+    if (raw !== undefined) {
+      const parsed = finalizationProgressSchema.safeParse(raw);
+      if (!parsed.success) {
+        ctx.logger.warn(`Discarding invalid Stage 5 finalization checkpoint state: ${parsed.error.message}`);
+        clearFinalizationProgress(ctx);
+      } else if (parsed.data.verifiedCommit === verified.commitOid && parsed.data.verifiedTree === verified.treeOid) {
+        return parsed.data;
+      } else {
+        clearFinalizationProgress(ctx);
+      }
+    }
+  }
+  return { verifiedCommit: verified.commitOid, verifiedTree: verified.treeOid, roles: {}, rollbackRequired: false };
+}
+
+function persistFinalizationProgress(
+  ctx: PipelineContext,
+  state: FinalizationProgress,
+  execCtx?: FlowExecutionContext<PipelineContext>,
+): void {
+  flushStageCheckpointMetadata({
+    ctx, generation: ctx.getGeneration(), flowId: STAGE5_FINALIZATION_FLOW_ID,
+    metadataKey: STAGE5_FINALIZATION_METADATA_KEY, state, execCtx,
+  });
+}
+
+function clearFinalizationProgress(ctx: PipelineContext): void {
+  ctx.ledger.deleteFlowSnapshot(ctx.getGeneration(), STAGE5_FINALIZATION_FLOW_ID);
+}
+
+/** Recover a promotion committed in Git before Cadre could checkpoint the role. */
+async function recoverFinalizationProgress(
+  ctx: PipelineContext,
+  state: FinalizationProgress,
+  verified: FinalizationIntegration,
+): Promise<void> {
+  const tip = await readIntegrationTip(ctx);
+  const latest = state.finalAudit ?? state.roles['doc-writer'] ?? state.roles['e2e-tester'] ?? verified;
+  if (tip.activeCommit === latest.commitOid) return;
+  if (tip.activeTree === verified.treeOid && (state.roles['e2e-tester'] || state.roles['doc-writer'])) return;
+  if (!await ctx.gitRepo.isAncestor(verified.commitOid, tip.activeCommit)) {
+    throw new Error(`Stage 5 finalization integration diverged from safe/verified ${verified.treeOid.slice(0, 12)}`);
+  }
+  const receipts = (await ctx.gitRepo.listReceiptsSince(verified.commitOid, tip.activeCommit))
+    .filter((item) => item.receipt.generation === ctx.getGeneration());
+  for (const { commitOid, receipt } of receipts) {
+    for (const role of ['e2e-tester', 'doc-writer'] as const) {
+      if (receipt.taskId !== finalizationRoleTaskId(role) || receipt.kind !== 'stage') continue;
+      if (role === 'doc-writer' && !state.roles['e2e-tester']) {
+        state.roles['e2e-tester'] = { ...verified, completed: true };
+      }
+      const prior = state.roles[role];
+      if (prior?.commitOid !== commitOid) {
+        state.roles[role] = {
+          commitOid, treeOid: receipt.resultTreeOid,
+          completed: prior?.completed === true && prior.treeOid === receipt.resultTreeOid,
+          ...(prior?.retry ? { retry: true } : {}),
+        };
+      }
+    }
+  }
+  for (const role of ['e2e-tester', 'doc-writer'] as const) {
+    const current = state.roles[role];
+    if (!current || current.completed) continue;
+    const index = receipts.findIndex((item) => item.commitOid === current.commitOid);
+    if (index < 0) continue;
+    for (const next of receipts.slice(index + 1)) {
+      if (next.receipt.taskId === finalizationRoleTaskId(role) && next.receipt.kind === 'repair') {
+        state.roles[role] = {
+          commitOid: next.commitOid, treeOid: next.receipt.resultTreeOid, completed: false,
+          ...(current.retry ? { retry: true } : {}),
+        };
+      } else if (next.receipt.taskId === finalizationRoleTaskId('doc-writer') && role === 'e2e-tester') {
+        state.roles[role] = { ...state.roles[role]!, completed: true };
+        break;
+      } else {
+        break;
+      }
+    }
+  }
+  const recovered = state.roles['doc-writer'] ?? state.roles['e2e-tester'] ?? verified;
+  if (tip.activeCommit !== recovered.commitOid && !state.roles['doc-writer']?.completed) {
+    if (tip.activeCommit === verified.commitOid || tip.activeTree === verified.treeOid) return;
+    throw new Error(`Stage 5 finalization integration changed without a matching role receipt from safe/verified ${verified.treeOid.slice(0, 12)}`);
+  }
+}
+
+/** Reapply completed role trees after cleanup, without invoking those roles again. */
+async function restoreCompletedFinalizationRoles(
+  ctx: PipelineContext,
+  state: FinalizationProgress,
+  verified: FinalizationIntegration,
+): Promise<void> {
+  for (const role of ['e2e-tester', 'doc-writer'] as const) {
+    const prior = state.roles[role];
+    if (!prior || prior.retry) continue;
+    const tip = await readIntegrationTip(ctx);
+    if (tip.activeTree === prior.treeOid) {
+      if (tip.activeCommit !== prior.commitOid) state.roles[role] = { ...prior, commitOid: tip.activeCommit };
+      continue;
+    }
+    if (tip.activeTree !== verified.treeOid && (role === 'e2e-tester' || tip.activeTree !== state.roles['e2e-tester']?.treeOid)) {
+      throw new Error(`Stage 5 cannot restore completed ${role} from an unrecognized integration tree ${tip.activeTree.slice(0, 12)}`);
+    }
+    if (await ctx.gitRepo.getCommitTree(prior.commitOid) !== prior.treeOid) {
+      throw new Error(`Stage 5 completed ${role} checkpoint does not match its Git tree`);
+    }
+    const diffs = await ctx.gitRepo.diffTrees(tip.activeTree, prior.treeOid);
+    const promoted = await ctx.gitRepo.promote(ctx.ledger, {
+      generation: ctx.getGeneration(), planHash: ctx.getRunPlanHash(), kind: 'stage',
+      taskId: finalizationRoleTaskId(role), expectedParentCommit: tip.activeCommit,
+      resultTreeOid: prior.treeOid, authoredDelta: authoredDeltaFromDiffs(diffs),
+      subject: `aamf: stage5 ${role} checkpoint replay`,
+    });
+    state.roles[role] = { commitOid: promoted.commitOid, treeOid: promoted.treeOid, completed: prior.completed };
+  }
+}
+
 async function runFinalizationRole(
   ctx: PipelineContext,
   role: FinalizationRole,
   description: string,
   parentSpanId?: string,
+  promoted?: FinalizationIntegration,
+  onPromotion?: (integration: FinalizationIntegration) => void,
+  onFailure?: () => void,
 ) {
   return runWithSpan(
     ctx,
@@ -1051,7 +1228,7 @@ async function runFinalizationRole(
       ...(parentSpanId ? { parentSpanId } : {}),
       label: `Stage 5 ${role}`,
     },
-    (roleSpanId) => runFinalizationRoleImpl(ctx, role, description, roleSpanId),
+    (roleSpanId) => runFinalizationRoleImpl(ctx, role, description, roleSpanId, promoted, onPromotion, onFailure),
   );
 }
 
@@ -1060,6 +1237,9 @@ async function runFinalizationRoleImpl(
   role: FinalizationRole,
   description: string,
   roleSpanId: string,
+  promoted?: FinalizationIntegration,
+  onPromotion?: (integration: FinalizationIntegration) => void,
+  onFailure?: () => void,
 ): Promise<{
   readonly commitOid: string;
   readonly treeOid: string;
@@ -1069,13 +1249,15 @@ async function runFinalizationRoleImpl(
   const maxRoleAttempts = 1 + ctx.spec.verification.maxFinalRetries;
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
-  const { activeCommit: baseCommit, activeTree: baseTree } = await readIntegrationTip(ctx);
+  const tip = await readIntegrationTip(ctx);
+  const baseCommit = promoted?.commitOid ?? tip.activeCommit;
+  const baseTree = promoted?.treeOid ?? tip.activeTree;
 
   let activeCommit = baseCommit;
   let activeTree = baseTree;
   let previousRoleError: string | undefined;
 
-  for (let roleAttempt = 1; roleAttempt <= maxRoleAttempts; roleAttempt++) {
+  for (let roleAttempt = 1; !promoted && roleAttempt <= maxRoleAttempts; roleAttempt++) {
     const lease = await ctx.worktreePool.acquire(baseCommit, {
       leaseId: `stage5-${role}-a${roleAttempt}-${randomUUID().slice(0, 8)}`,
       ...(hasCacheSeed ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey } : {}),
@@ -1141,6 +1323,7 @@ async function runFinalizationRoleImpl(
           generation,
           planHash: runPlanHash,
           kind: 'stage',
+          taskId: finalizationRoleTaskId(role),
           expectedParentCommit: baseCommit,
           resultTreeOid: nextTree,
           authoredDelta: authoredDeltaFromDiffs(diffs),
@@ -1148,6 +1331,7 @@ async function runFinalizationRoleImpl(
         });
         activeCommit = promoted.commitOid;
         activeTree = promoted.treeOid;
+        onPromotion?.({ commitOid: activeCommit, treeOid: activeTree });
       }
       break;
     } finally {
@@ -1165,6 +1349,10 @@ async function runFinalizationRoleImpl(
   }
 
   const scopeLabel = `final-${role}`;
+  const verificationFailure = (message: string): Error => {
+    onFailure?.();
+    return new Error(message);
+  };
 
   for (let attempt = 1; attempt <= maxRoleAttempts; attempt++) {
     let verifyRes = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
@@ -1189,7 +1377,7 @@ async function runFinalizationRoleImpl(
 
     const pack = buildDiagnosticPack(verifyRes.results);
     if (attempt >= maxRoleAttempts) {
-      throw new Error(
+      throw verificationFailure(
         `Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s): ${pack.summary}`,
       );
     }
@@ -1240,28 +1428,35 @@ async function runFinalizationRoleImpl(
           });
         },
       );
-      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-        throw new Error(`Stage 5 post-${role} repair cancelled: ${resolved.error}`);
+      const disposition = getMigrationPolicy(ctx).repair.disposition({
+        ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded',
+      });
+      if (disposition === 'cancelled') {
+        throw new Error(`Stage 5 post-${role} repair cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
       }
-      if (!resolved.ok && !(resolved.errorKind === 'semantic' && resolved.output)) {
-        throw new Error(`Stage 5 post-${role} repair failed: ${resolved.error}`);
+      if (disposition === 'skip') {
+        throw verificationFailure(`Stage 5 post-${role} repair skipped: ${resolved.ok ? 'resolver skipped' : resolved.error}`);
+      }
+      if (disposition === 'reject-api') {
+        throw verificationFailure(`Stage 5 post-${role} repair rejected apiChangeRequest`);
       }
       const snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, repairLease.path, {
         findings: verifyRes.results.flatMap((g) => g.findings),
       });
       if (snap.treeOid === activeTree) {
-        throw new Error(`Stage 5 post-${role} verification failed (resolver produced zero edits): ${pack.summary}`);
+        throw verificationFailure(`Stage 5 post-${role} verification failed (resolver produced zero edits): ${pack.summary}`);
       }
       const rejected = await checkManifestPolicy(ctx, snap.treeOid, snap.changedManifestPaths);
       if (rejected.length > 0) {
         const message = rejected.flatMap((g) => g.findings.map((f) => f.message)).join('; ');
-        throw new Error(`Stage 5 post-${role} repair violated manifest policy: ${message}`);
+        throw verificationFailure(`Stage 5 post-${role} repair violated manifest policy: ${message}`);
       }
       const diffs = await ctx.gitRepo.diffTrees(activeTree, snap.treeOid);
       const promoted = await ctx.gitRepo.promote(ctx.ledger, {
         generation,
         planHash: runPlanHash,
         kind: 'repair',
+        taskId: finalizationRoleTaskId(role),
         expectedParentCommit: activeCommit,
         resultTreeOid: snap.treeOid,
         authoredDelta: authoredDeltaFromDiffs(diffs),
@@ -1269,12 +1464,13 @@ async function runFinalizationRoleImpl(
       });
       activeCommit = promoted.commitOid;
       activeTree = promoted.treeOid;
+      onPromotion?.({ commitOid: activeCommit, treeOid: activeTree });
     } finally {
       await repairLease.release();
     }
   }
 
-  throw new Error(`Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s)`);
+  throw verificationFailure(`Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s)`);
 }
 
 /**
@@ -1309,9 +1505,12 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
     && existingVerifiedSp.treeOid === verifiedTree;
   const alreadyAtCurrentGenVerified =
     existingVerifiedSp !== undefined
-    && existingVerifiedSp.treeOid === verifiedTree
     && (existingVerifiedSp.generation === generation || rewoundToVerified)
-    && hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree);
+    && hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, existingVerifiedSp.treeOid);
+  if (alreadyAtCurrentGenVerified) {
+    verifiedCommit = existingVerifiedSp.commitOid;
+    verifiedTree = existingVerifiedSp.treeOid;
+  }
 
   let verifiedAuditShards: readonly Stage5AuditShardSnapshot[] = [];
   let unitCerts: UnitCertificate[] = ctx.ledger
@@ -1371,6 +1570,11 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
             }
             finalCommit = verifiedCommit;
             finalTree = verifiedTree;
+            const finalSp = ctx.ledger.getSafePoint('final');
+            if (finalSp?.generation === generation) {
+              finalCommit = finalSp.commitOid;
+              finalTree = finalSp.treeOid;
+            }
             ctx.logger.info(
               `Stage 5 resuming directly after already-certified safe/verified on tree ${verifiedTree.slice(0, 12)}`,
             );
@@ -1461,18 +1665,75 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
               name: 'Stage 5: Finalization & safe/final',
               dependsOn: ['stage5-verified-certification'],
               run: async () => {
-                let finalizationSucceeded = false;
+                const verified = { commitOid: verifiedCommit, treeOid: verifiedTree };
+                const existingFinal = ctx.ledger.getSafePoint('final');
+                if (existingFinal?.generation === generation && existingFinal.treeOid === finalTree) {
+                  return { finalCommit, finalTree };
+                }
+                const progress = loadFinalizationProgress(ctx, verified);
+                if (!progress.verifiedAuditShards) {
+                  const row = ctx.ledger.getFlowSnapshot(stage5ScopeFlowId('final'));
+                  const seeded = row?.generation === generation
+                    ? Stage5FlowStateSchema.safeParse((row.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_STATE_METADATA_KEY])
+                    : undefined;
+                  const shards = verifiedAuditShards.length > 0 ? verifiedAuditShards
+                    : seeded?.success && seeded.data.discoveryPass === 0 ? seeded.data.auditShards : [];
+                  if (shards.length > 0) progress.verifiedAuditShards = [...shards];
+                }
+                await recoverFinalizationProgress(ctx, progress, verified);
+                if (progress.rollbackRequired) {
+                  await rollbackIntegrationToTree(ctx, verifiedTree, 'final', {
+                    stage: 5, clearScopeState: true, throwOnFailure: true,
+                  });
+                  progress.rollbackRequired = false;
+                  persistFinalizationProgress(ctx, progress);
+                }
+                await restoreCompletedFinalizationRoles(ctx, progress, verified);
+                if (progress.finalAudit) {
+                  finalCommit = progress.finalAudit.commitOid;
+                  finalTree = progress.finalAudit.treeOid;
+                } else {
+                  const tip = await readIntegrationTip(ctx);
+                  finalCommit = tip.activeCommit;
+                  finalTree = tip.activeTree;
+                }
+                const save = (execCtx?: FlowExecutionContext<PipelineContext>) =>
+                  persistFinalizationProgress(ctx, progress, execCtx);
+                save();
                 let finalizationError: Error | undefined;
 
                 const roleStep = (role: FinalizationRole, description: string, dependsOn: string[]) =>
                   step<PipelineContext>({
-                    id: `stage5-final-${role}`,
+                    id: finalizationRoleIds[role],
                     name: `Stage 5: ${role}`,
                     dependsOn,
-                    run: async () => {
-                      const result = await runFinalizationRole(ctx, role, description, stageSpanId);
+                    run: async (execCtx) => {
+                      const prior = progress.roles[role];
+                      if (prior?.completed) {
+                        finalCommit = prior.commitOid;
+                        finalTree = prior.treeOid;
+                        if (role === 'doc-writer') {
+                          const tip = await readIntegrationTip(ctx);
+                          finalCommit = tip.activeCommit;
+                          finalTree = tip.activeTree;
+                        }
+                        return { commitOid: finalCommit, treeOid: finalTree };
+                      }
+                      if (prior?.retry) delete progress.roles[role];
+                      const result = await runFinalizationRole(ctx, role, description, stageSpanId,
+                        prior && !prior.completed && !prior.retry ? prior : undefined, (integration) => {
+                          progress.roles[role] = { ...integration, completed: false };
+                          save(execCtx);
+                        }, () => {
+                          if (progress.roles[role]) {
+                            progress.roles[role] = { ...progress.roles[role]!, retry: true };
+                            save(execCtx);
+                          }
+                        });
                       finalCommit = result.commitOid;
                       finalTree = result.treeOid;
+                      progress.roles[role] = { ...result, completed: true };
+                      save(execCtx);
                       return result;
                     },
                   });
@@ -1484,7 +1745,12 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                     id: 'stage5-final-audit',
                     name: 'Stage 5: Final Cross-Unit Audit',
                     dependsOn: ['stage5-final-doc-writer'],
-                    run: async () => {
+                    run: async (execCtx) => {
+                      if (progress.finalAudit) {
+                        finalCommit = progress.finalAudit.commitOid;
+                        finalTree = progress.finalAudit.treeOid;
+                        return progress.finalAudit;
+                      }
                       if (finalTree !== verifiedTree) {
                         const finalConvergence = await runStage5AuditConvergenceLoop({
                           ctx,
@@ -1492,8 +1758,8 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                           initialCommit: finalCommit,
                           initialTree: finalTree,
                           parentSpanId: stageSpanId,
-                          ...(verifiedAuditShards.length > 0
-                            ? { initialAuditShards: verifiedAuditShards }
+                          ...(progress.verifiedAuditShards?.length
+                            ? { initialAuditShards: progress.verifiedAuditShards }
                             : {}),
                           resetInvalidatedShardsFromTree: verifiedTree,
                           auditFailurePrefix: 'Stage 5 final cross-unit audit failed',
@@ -1504,16 +1770,27 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                         finalTree = finalConvergence.treeOid;
                       }
                       ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('final'));
-                      finalizationSucceeded = true;
+                      progress.finalAudit = { commitOid: finalCommit, treeOid: finalTree };
+                      save(execCtx);
                       return { finalCommit, finalTree };
                     },
                   }),
                 ];
 
-                const finalizationFlow = defineFlow<PipelineContext>('stage5-finalization', [
+                // Cadre deliberately disables checkpoints inside `catch.try`.
+                // The role flow is a separate checkpointed runner; the guard
+                // still owns non-aborted cleanup and failure propagation.
+                const roleFlow = defineFlow<PipelineContext>(STAGE5_FINALIZATION_FLOW_ID, finalizationNodes);
+                const finalizationFlow = defineFlow<PipelineContext>('stage5-finalization-guard', [
                   catchError<PipelineContext>({
                     id: 'stage5-finalization-guard',
-                    try: finalizationNodes,
+                    try: [step<PipelineContext>({
+                      id: 'stage5-finalization-roles',
+                      run: () => runCadreFlowUnwrapped(roleFlow, ctx, {
+                        checkpoint: finalizationCheckpoint(ctx),
+                        cancelMessage: 'Stage 5 finalization cancelled',
+                      }),
+                    })],
                     catch: (_execCtx, err) => {
                       finalizationError =
                         err instanceof FlowExecutionError && err.cause instanceof Error ? err.cause : err;
@@ -1523,25 +1800,35 @@ async function runStage5Impl(ctx: PipelineContext, stageSpanId: string, input?: 
                       step<PipelineContext>({
                         id: 'stage5-finalization-rollback-if-needed',
                         run: async () => {
-                          if (!finalizationSucceeded) {
+                          if (progress.finalAudit) return;
+                          progress.rollbackRequired = true;
+                          save();
+                          try {
                             await rollbackIntegrationToTree(ctx, verifiedTree, 'final', {
-                              stage: 5,
-                              clearScopeState: true,
-                              throwOnFailure: false,
+                              stage: 5, clearScopeState: true, throwOnFailure: true,
                             });
+                          } catch (rollbackError) {
+                            if (finalizationError && rollbackError instanceof Error) {
+                              throw new AggregateError([finalizationError, rollbackError],
+                                `${finalizationError.message}; ${rollbackError.message}`);
+                            }
+                            throw rollbackError;
                           }
+                          progress.rollbackRequired = false;
+                          save();
                         },
                       }),
                     ],
                   }),
                 ]);
 
-                const finalRunner = new FlowRunner<PipelineContext>();
-                const finalFlowRes = await finalRunner.run(finalizationFlow, ctx, { signal: ctx.signal });
+                const finalFlowRes = await runCadreFlowUnwrapped(finalizationFlow, ctx, {
+                  cancelMessage: 'Stage 5 finalization cancelled',
+                });
                 if (finalizationError) {
                   throw finalizationError;
                 }
-                if (!finalizationSucceeded || finalFlowRes.status === 'cancelled' || ctx.signal?.aborted) {
+                if (!progress.finalAudit || finalFlowRes.status === 'cancelled' || ctx.signal?.aborted) {
                   if (finalFlowRes.error) {
                     throw finalFlowRes.error.cause instanceof Error
                       ? finalFlowRes.error.cause

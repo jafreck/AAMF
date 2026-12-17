@@ -8,12 +8,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
   MAX_SOURCE_REF_LINES_TOTAL,
   MAX_STAGE5_ZERO_BURNDOWN_ROUNDS,
+  STAGE5_FINALIZATION_FLOW_ID,
+  STAGE5_FINALIZATION_METADATA_KEY,
   STAGE5_STATE_METADATA_KEY,
   applyStage5DiffConfirmationGuardrails,
   buildStage5DiffConfirmationPromptSections,
@@ -24,6 +26,7 @@ import {
   resolveSourceRefSnippetsSection,
   stage5ScopeFlowId,
 } from '../../../src/pipeline/index.js';
+import { migrationPolicy } from '../../../src/policy/index.js';
 import { convergenceWaiverOptions, runWarmDeterministicGates } from '../../../src/pipeline/convergence/policy.js';
 import { runVerificationInLease } from '../../../src/pipeline/convergence/helpers.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
@@ -32,6 +35,7 @@ import {
   type GateFinding,
 } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import { FakeGitWorkspaceRepo } from '../../helpers/fake-git-workspace.js';
 import {
   PUBLIC_BOUNDARY_TWO_UNITS,
   createStage45Harness,
@@ -1369,6 +1373,152 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     }).run();
     expect(result.status).toBe('completed');
     expect(repairs).toBe(1);
+  });
+
+  it('persists E2E progress across a docs crash, surfaces rollback failure, and replays completed roles without relaunching on resume', async () => {
+    const ws = await harness.setupWorkspace({ label: 'finalization-crash-restart', maxFinalRetries: 0 });
+    await ws.makeRuntime().run({ until: 'verified' });
+    const path = 'crates/core/src/impl_core.rs';
+    let e2eCalls = 0;
+    let docCalls = 0;
+    let rollbackCalls = 0;
+    const e2e = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      e2eCalls++;
+      await writeTargetFile(req.cwd, path, 'pub fn run_core() -> i32 { /* e2e_checkpoint */ 1 }\n');
+      return { json: { status: 'completed', summary: 'E2E persisted', outputFiles: [path], suites: [] } };
+    };
+    const failingDocs = async () => {
+      docCalls++;
+      throw new Error('simulated crash between E2E and docs');
+    };
+    const promote = Reflect.get(FakeGitWorkspaceRepo.prototype, 'promote') as FakeGitWorkspaceRepo['promote'];
+    const factory = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'promote').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+      if (request.subject?.includes('rollback failed stage5 final')) {
+        rollbackCalls++;
+        if (rollbackCalls === 1) throw new Error('simulated rollback promotion failure');
+      }
+      return promote.call(this, ledger, request);
+    });
+    const crashing = ws.makeRuntime({ 'e2e-tester': e2e, 'doc-writer': failingDocs });
+    const failure = await crashing.resume().catch((error: Error) => error);
+    factory.mockRestore();
+    expect({ e2eCalls, docCalls, rollbackCalls }).toEqual({ e2eCalls: 1, docCalls: 1, rollbackCalls: 1 });
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/simulated crash between E2E and docs.*simulated rollback promotion failure/);
+
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const snapshot = ledger.getFlowSnapshot(STAGE5_FINALIZATION_FLOW_ID);
+    const state = (snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_FINALIZATION_METADATA_KEY];
+    expect(state).toMatchObject({
+      rollbackRequired: true,
+      roles: { 'e2e-tester': { completed: true } },
+    });
+    expect((snapshot?.snapshot as { completedExecutionIds?: string[] })?.completedExecutionIds)
+      .toContain(`${STAGE5_FINALIZATION_FLOW_ID}/stage5-final-e2e-tester`);
+    const verified = ledger.getSafePoint('verified')!;
+    expect(ledger.getSafePoint('final')).toBeUndefined();
+    ledger.close();
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-finalization-crash-restart' });
+    expect(await repo.getCommitTree(await repo.getTipCommit())).not.toBe(verified.treeOid);
+
+    const resumed = await ws.makeRuntime({
+      'e2e-tester': e2e,
+      'doc-writer': async (req) => {
+        docCalls++;
+        expect(await readFile(join(req.cwd, path), 'utf8')).toContain('e2e_checkpoint');
+        return { json: { status: 'completed', summary: 'Docs resumed', outputFiles: [], documents: [] } };
+      },
+    }).resume();
+    expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(e2eCalls).toBe(1);
+    expect(docCalls).toBe(2);
+    const repeated = await ws.makeRuntime({ 'e2e-tester': e2e, 'doc-writer': failingDocs }).resume();
+    expect(repeated.stage5?.finalTree).toBe(resumed.stage5?.finalTree);
+    expect(repeated.stage5?.reportJsonPath).toBe(resumed.stage5?.reportJsonPath);
+    expect(e2eCalls).toBe(1);
+    expect(docCalls).toBe(2);
+  });
+
+  it('recovers a Git-promoted role when the checkpoint was not written and honors injected bounded resolver disposition', async () => {
+    const ws = await harness.setupWorkspace({ label: 'finalization-git-recovery', maxFinalRetries: 0 });
+    await ws.makeRuntime().run({ until: 'verified' });
+    const path = 'crates/app/src/impl_app.rs';
+    let e2eCalls = 0;
+    const e2e = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      e2eCalls++;
+      await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { /* git_recovery */ 1 }\n');
+      return { json: { status: 'completed', summary: 'E2E Git promotion', outputFiles: [path], suites: [] } };
+    };
+    const promote = Reflect.get(FakeGitWorkspaceRepo.prototype, 'promote') as FakeGitWorkspaceRepo['promote'];
+    const factory = vi.spyOn(FakeGitWorkspaceRepo.prototype, 'promote').mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+      const result = await promote.call(this, ledger, request);
+      if (request.taskId === 'stage5-final-e2e-tester' && request.kind === 'stage') {
+        throw new Error('simulated crash after Git promotion');
+      }
+      if (request.subject?.includes('rollback failed stage5 final')) {
+        throw new Error('simulated rollback failure');
+      }
+      return result;
+    });
+    const crashing = ws.makeRuntime({ 'e2e-tester': e2e });
+    const failure = await crashing.resume().catch((error: Error) => error);
+    factory.mockRestore();
+    expect(e2eCalls).toBe(1);
+    expect((failure as Error).message).toMatch(/simulated crash after Git promotion.*simulated rollback failure/);
+    const resumed = await ws.makeRuntime({ 'e2e-tester': e2e }).resume();
+    expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(e2eCalls).toBe(1);
+
+    const calls: string[] = [];
+    const policy = {
+      ...migrationPolicy,
+      repair: {
+        ...migrationPolicy.repair,
+        auditBurndown: (input: Parameters<typeof migrationPolicy.repair.auditBurndown>[0]) => {
+          calls.push('audit');
+          return migrationPolicy.repair.auditBurndown(input);
+        },
+        disposition: (input: Parameters<typeof migrationPolicy.repair.disposition>[0]) => {
+          calls.push(input.mode);
+          return 'skip' as const;
+        },
+      },
+    };
+    expect(evaluateStage5BurndownProgress({ openFindings: [], consecutiveZeroBurndownRounds: 0 }, { migrationPolicy: policy }).stalled).toBe(false);
+    expect(calls).toEqual(['audit']);
+    expect(policy.repair.disposition({ ok: true, mode: 'bounded' })).toBe('skip');
+  });
+
+  it('honors injected bounded resolver disposition during cold repair and preserves semantic/cancellation defaults', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-injected-resolver', maxFinalRetries: 1 });
+    await ws.makeRuntime().run({ until: 'oracle' });
+    let resolverCalls = 0;
+    const modes: string[] = [];
+    const disposition = vi.spyOn(migrationPolicy.repair, 'disposition').mockImplementation((input) => {
+      modes.push(input.mode);
+      return 'skip';
+    });
+    try {
+      await expect(ws.makeRuntime({
+        resolver: async (req) => {
+          resolverCalls++;
+          await writeTargetFile(req.cwd, 'Cargo.lock', 'should-not-promote');
+          return makeResolverOk('Would repair but policy skipped');
+        },
+      }, async (req) => req.command === 'mock-build'
+        ? { exitCode: 1, stdout: '', stderr: 'injected cold failure', durationMs: 1, timedOut: false }
+        : undefined).resume({ fromSafePoint: 'oracle', until: 'verified' }))
+        .rejects.toThrow(/cold-cache verification failed and could not be repaired in-lease/);
+    } finally {
+      disposition.mockRestore();
+    }
+    expect(modes).toEqual(['bounded', 'bounded']);
+    expect(resolverCalls).toBe(2);
+    expect(migrationPolicy.repair.disposition({ ok: false, errorKind: 'semantic', output: {}, mode: 'bounded' })).toBe('candidate');
+    expect(migrationPolicy.repair.disposition({ ok: true, cancelled: true, mode: 'bounded' })).toBe('cancelled');
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'run-stage5-injected-resolver' });
+    const tree = await repo.getCommitTree(await repo.getTipCommit());
+    expect((await repo.readTreeEntries(tree)).get('Cargo.lock')).toBeUndefined();
   });
 
   it('resets invalidated shards on verified -> final while skipping clean shards, handles finalization cold-repair, and rolls back integration to safe/verified on finalization failure', async () => {

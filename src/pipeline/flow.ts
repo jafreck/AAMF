@@ -18,7 +18,7 @@ import type { PipelineContext } from './runtime/context.js';
 import { parseStopBoundary } from './runtime/contracts.js';
 import { STAGE_NODE_IDS } from './stages/ids.js';
 import { stageInput } from './runtime/context.js';
-import type { Stage1Output, Stage2Output } from './types.js';
+import type { Stage1Output, Stage2Output, Stage5Output } from './types.js';
 import { readIntegrationTip } from './convergence/helpers.js';
 export { STAGE_NODE_IDS } from './stages/ids.js';
 
@@ -35,9 +35,18 @@ export interface PipelineRecipe {
  * `ctx.until` (`plan`, `skeleton`, `unit:<id>`, `oracle`, `verified`, `final`).
  */
 export function createDefaultMigrationFlow(
-  ctx?: Pick<PipelineContext, 'until'>,
+  ctx?: Pick<PipelineContext, 'until'> & Partial<Pick<PipelineContext, 'ledger' | 'getGeneration' | 'stage5'>>,
   flowId = DEFAULT_FLOW_ID,
 ): FlowDefinition<PipelineContext> {
+  if (ctx?.ledger && ctx.getGeneration) {
+    const row = ctx.ledger.getFlowSnapshot(flowId);
+    const stepId = `${flowId}/${STAGE_NODE_IDS.stage5}`;
+    const snapshot = row?.snapshot as { completedExecutionIds?: readonly string[]; executionOutputs?: Record<string, unknown> } | undefined;
+    if (row?.generation === ctx.getGeneration() && snapshot?.completedExecutionIds?.includes(stepId)) {
+      const output = snapshot.executionOutputs?.[stepId] as Stage5Output | undefined;
+      if (output?.report && output.verifiedTree && output.finalTree) ctx.stage5 = output;
+    }
+  }
   const boundary = parseStopBoundary(ctx?.until);
   const nodes = [
     step<PipelineContext>({
