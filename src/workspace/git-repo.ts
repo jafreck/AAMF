@@ -665,12 +665,23 @@ export class GitWorkspaceRepo {
       if (tip !== existing.commitOid && !(await this.isAncestor(existing.commitOid, tip))) throw new Error(`Promotion operation ${opId} is committed but integration is at ${tip}`);
       return { commitOid: existing.commitOid, treeOid: existing.resultTree, receipt: existing.receipt };
     }
-    if (existing && (existing.state === 'pending'
-      ? existing.generation !== request.generation || existing.kind !== request.kind || existing.expectedParent !== request.expectedParentCommit || existing.resultTree !== request.resultTreeOid || existing.taskId !== request.taskId || existing.unitId !== request.unitId
-      : existing.state !== 'aborted' || existing.generation !== request.generation || existing.kind !== request.kind || existing.taskId !== request.taskId || existing.unitId !== request.unitId)) {
+    if (existing && (existing.generation !== request.generation || existing.kind !== request.kind || existing.taskId !== request.taskId || existing.unitId !== request.unitId)) {
       throw new Error(`Promotion operation ${opId} already exists (${existing.state}) with a different request`);
     }
-    const timestamp = existing?.state === 'pending' ? existing.receipt.timestamp : new Date().toISOString();
+    if (existing?.state === 'pending') {
+      const tip = await this.getTipCommit();
+      const tipReceipt = await this.readReceipt(tip);
+      if (tipReceipt.opId === opId) {
+        if (tipReceipt.expectedParentCommit !== request.expectedParentCommit || tipReceipt.resultTreeOid !== request.resultTreeOid) {
+          throw new Error(`Promotion operation ${opId} already landed in Git with a different request`);
+        }
+        ledger.replayCommittedReceipt(tipReceipt, tip);
+        return { commitOid: tip, treeOid: tipReceipt.resultTreeOid, receipt: tipReceipt };
+      }
+    }
+    const samePending = existing?.state === 'pending' && existing.expectedParent === request.expectedParentCommit
+      && existing.resultTree === request.resultTreeOid && existing.candidateTree === request.candidateTreeOid;
+    const timestamp = samePending ? existing.receipt.timestamp : new Date().toISOString();
     const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
       version: 1,
       opId,
@@ -692,7 +703,7 @@ export class GitWorkspaceRepo {
     });
 
     // Step 1: Write pending intent to SQLite (enforces generation fencing).
-    if (!existing || existing.state === 'aborted') ledger.recordPendingIntent(request.generation, {
+    ledger.recordPendingIntent(request.generation, {
       opId,
       kind: request.kind,
       taskId: request.taskId,
@@ -704,13 +715,20 @@ export class GitWorkspaceRepo {
       createdAt: timestamp,
     });
 
-    await this.faultInjector?.afterIntent?.({
-      opId,
-      generation: request.generation,
-      kind: request.kind,
-      taskId: request.taskId,
-      unitId: request.unitId,
-    });
+    try {
+      await this.faultInjector?.afterIntent?.({
+        opId,
+        generation: request.generation,
+        kind: request.kind,
+        taskId: request.taskId,
+        unitId: request.unitId,
+      });
+    } catch (error) {
+      if (error instanceof Error && (error.name === 'WipDependentsChangedError' || error.message.startsWith('wip-dependents-changed:'))) {
+        ledger.abortIntent(request.generation, opId);
+      }
+      throw error;
+    }
 
     // Step 2: Create Git commit and CAS-advance the integration ref.
     const subject =

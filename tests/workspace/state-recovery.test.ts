@@ -222,6 +222,28 @@ describe('durable state recovery', () => {
     } finally { h.ledger.close(); }
   });
 
+  it('reopens a stable pending operation after an after-intent WIP rejection or crash', async () => {
+    const h = await stack('after-intent');
+    try {
+      const candidateDir = join(h.root, 'candidate');
+      await mkdir(candidateDir);
+      await writeFile(join(candidateDir, 'file'), 'new WIP');
+      const candidate = await h.repo.writeTreeFromDir(candidateDir);
+      const request = { opId: 'stable', generation: 0, planHash: 'plan', kind: 'unit-publish' as const, unitId: 'u',
+        expectedParentCommit: h.init.commitOid, candidateTreeOid: h.init.treeOid, resultTreeOid: h.init.treeOid };
+      h.repo.setFaultInjector({ afterIntent: () => { throw new Error('wip-dependents-changed:u'); } });
+      await expect(h.repo.promote(h.ledger, request)).rejects.toThrow('wip-dependents-changed:u');
+      expect(h.ledger.getIntent('stable')?.state).toBe('aborted');
+      h.repo.setFaultInjector({ afterIntent: () => { throw new Error('crash'); } });
+      await expect(h.repo.promote(h.ledger, request)).rejects.toThrow('crash');
+      expect(h.ledger.getIntent('stable')?.state).toBe('pending');
+      h.repo.setFaultInjector();
+      const result = await h.repo.promote(h.ledger, { ...request, candidateTreeOid: candidate, resultTreeOid: candidate });
+      expect(h.ledger.getIntent('stable')).toMatchObject({ state: 'committed', candidateTree: candidate, resultTree: candidate });
+      expect(result.receipt.opId).toBe('stable');
+    } finally { h.ledger.close(); }
+  });
+
   it('retries a WIP revision change from the prepublication guard without promoting it', async () => {
     const h = await stack('wip-revision');
     try {
