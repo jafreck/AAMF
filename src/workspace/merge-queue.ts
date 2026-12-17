@@ -13,17 +13,9 @@
 import { basename, extname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
-import type {
-  AuthoredDelta,
-  GateResult,
-  PromotionReceipt,
-  ReceiptUnitMetadata,
-  SafePointRecord,
-  UnitCertificate,
-} from '../spec/contracts.js';
-import { asCommitOid, asTreeOid, asUnitId, type CommitOid, type TreeOid, type UnitId } from '../spec/ids.js';
+import type { GateResult, PromotionReceipt, UnitCertificate } from '../spec/contracts.js';
+import { asCommitOid, asTreeOid, asUnitId, type TreeOid } from '../spec/ids.js';
 import type { LanguagePack } from '../languages/types.js';
-import type { Logger } from '../logging/logger.js';
 import {
   assertVerifiedCandidate,
   authoredCandidate,
@@ -32,231 +24,50 @@ import {
   type PublishedCandidate,
   type VerifiedCandidate,
 } from './candidate.js';
-import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRelPath, overlayScopedDelta } from './paths.js';
+import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRelPath } from './paths.js';
 export { isPathInsidePrefix, overlayScopedDelta } from './paths.js';
 import {
   CasConflictError,
-  type ExcludeMatcher,
   type TreeDiffEntry,
   type TreeEntry,
   type WorkspaceGitRepo,
 } from './git-repo.js';
+import {
+  MaxRebaseAttemptsError,
+  OwnershipViolationError,
+  PreimageConflictError,
+  StaleUnitEpochError,
+  type MergeQueueMetrics,
+  type MergeQueueOptions,
+  type PublicationValidation,
+  type UnitBranchMergeCandidate,
+  type UnitBranchMergeResult,
+  type UnitLocalTip,
+  type UnitRebaseVerifyContext,
+  type UnitRebaseVerifyResult,
+  type VerifiedUnitBranchMergeCandidate,
+} from './merge-queue-types.js';
 import { StaleGenerationError, type RunLedger } from './run-ledger.js';
+import { UnitLocalMergeQueue } from './unit-local-merge-queue.js';
 import type { WorkspaceWorktreePool } from './worktree-pool.js';
 
-export class OwnershipViolationError extends Error {
-  readonly taskId: string;
-  readonly violatedPaths: readonly string[];
-
-  constructor(taskId: string, violatedPaths: readonly string[], reason: string) {
-    super(`Ownership violation for ${taskId} (${reason}): ${violatedPaths.join(', ')}`);
-    this.name = 'OwnershipViolationError';
-    this.taskId = taskId;
-    this.violatedPaths = violatedPaths;
-  }
-}
-
-export class PreimageConflictError extends Error {
-  readonly taskId: string;
-  readonly conflictPath: string;
-
-  constructor(taskId: string, conflictPath: string, detail: string) {
-    super(`Preimage conflict for ${taskId} at ${conflictPath}: ${detail}`);
-    this.name = 'PreimageConflictError';
-    this.taskId = taskId;
-    this.conflictPath = conflictPath;
-  }
-}
-
-export class MaxRebaseAttemptsError extends Error {
-  readonly taskId: string;
-  readonly attempts: number;
-
-  constructor(taskId: string, attempts: number) {
-    super(`Unit ${taskId} exceeded max rebase attempts (${attempts}) under concurrent merges`);
-    this.name = 'MaxRebaseAttemptsError';
-    this.taskId = taskId;
-    this.attempts = attempts;
-  }
-}
-
-export interface UnitLocalTip {
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly forkCommit: string;
-  readonly forkTreeOid: string;
-  readonly epoch: number;
-}
-
-export class StaleUnitEpochError extends Error {
-  readonly taskId: string;
-  readonly expectedEpoch: number;
-  readonly actualEpoch: number;
-  readonly currentTip: UnitLocalTip;
-
-  constructor(input: {
-    readonly taskId: string;
-    readonly expectedEpoch: number;
-    readonly actualEpoch: number;
-    readonly currentTip: UnitLocalTip;
-  }) {
-    super(
-      `Stale unit epoch for ${input.taskId}: expected epoch ${input.expectedEpoch}, actual epoch ${input.actualEpoch}`,
-    );
-    this.name = 'StaleUnitEpochError';
-    this.taskId = input.taskId;
-    this.expectedEpoch = input.expectedEpoch;
-    this.actualEpoch = input.actualEpoch;
-    this.currentTip = input.currentTip;
-  }
-}
-
-export interface MergeQueueOptions {
-  readonly gitRepo: WorkspaceGitRepo;
-  readonly ledger: RunLedger;
-  readonly worktreePool: WorkspaceWorktreePool;
-  readonly languagePack?: LanguagePack;
-  readonly excludeMatcher?: ExcludeMatcher;
-  readonly maxRebaseAttempts?: number;
-  readonly onPublished?: (receipt: PromotionReceipt) => Promise<void> | void;
-  readonly logger?: Logger;
-}
-
-export interface UnitRebaseVerifyContext {
-  readonly worktreePath: string;
-  readonly treeOid: string;
-  readonly baseCommit: string;
-  readonly authoredDelta: AuthoredDelta;
-  readonly staleUpstreamUnits: readonly string[];
-  readonly upstreamChangelogDiff: string;
-  readonly freshDependencyVersions: Readonly<Record<string, string>>;
-  readonly env: Readonly<Record<string, string>>;
-  readonly cacheDir?: string;
-}
-
-export interface UnitRebaseVerifyResult {
-  readonly passed: boolean;
-  readonly gateResults: readonly GateResult[];
-  readonly summary?: string;
-  /** Optional updated tree OID if a bounded resolver adjusted call sites during rebase. */
-  readonly resolvedTreeOid?: string;
-}
-
-type PublicationValidation = { readonly ok: true } | { readonly ok: false; readonly retryable?: boolean; readonly reason: string };
-
-interface UnitBranchMergeCandidateBase {
-  readonly opId?: string;
-  readonly generation: number;
-  readonly planHash: string;
-  readonly kind?: 'unit-publish' | 'api-evolution';
-  readonly unitId: UnitId | string;
-  readonly unitVersion: number;
-  readonly baseCommit: string;
-  /** Full write ownership paths for this unit (or `[U, ...brokenDependents]` for co-evolution). */
-  readonly ownedUnitPaths: readonly string[];
-  /** Explicit Dependency Version Vector pinned when this unit branch was forked or last verified. */
-  readonly pinnedDependencyVersions: Readonly<Record<string, string>>;
-  /** Returns the current authoritative upstream unit commit OIDs for all prerequisite units. */
-  readonly getCurrentUpstreamTips: () => Promise<Readonly<Record<string, string>>>;
-  /**
-   * Called OUTSIDE `writerLock` whenever an upstream dependency unit evolved
-   * while this unit was in flight.
-   */
-  readonly reverifyAfterRebase?: (ctx: UnitRebaseVerifyContext) => Promise<UnitRebaseVerifyResult>;
-  /** Additional unit refs to advance atomically alongside `unitId` (used by co-evolution). */
-  readonly additionalUnitRefUpdates?: readonly { readonly unitId: string; readonly version: number }[];
-  /** Optional asynchronous validation outside `writerLock`, after queued writers have had a turn. */
-  readonly validateBeforePublication?: () => void | PublicationValidation | Promise<void | PublicationValidation>;
-  /**
-   * Optional fast invariant validator run inside `writerLock` right before CAS
-   * (e.g., verifying active-dependent set has not grown since empirical verification).
-   */
-  readonly validateUnderWriterLock?: () => PublicationValidation | Promise<PublicationValidation>;
-  /**
-   * Optional crash-recovery metadata embedded on the Git promotion receipt so
-   * `reconcile()` replays `unit-publish` / `api-evolution` faithfully.
-   */
-  readonly buildUnitMeta?: (ctx: {
-    readonly dependencyVersions: Readonly<Record<string, string>>;
-    readonly resultTreeOid: string;
-  }) => ReceiptUnitMetadata;
-  /** Optional initial gate results attached to the promotion receipt alongside rebase gate results. */
-  readonly initialGateResults?: readonly GateResult[];
-  /** Explicitly permit provisional semantic-audit debt while requiring all deterministic gates to pass. */
-  readonly allowProvisionalAuditDebt?: boolean;
-  /**
-   * Optional atomic safe-cut hook executed inside `writerLock` right after promotion
-   * so `safe/cut-N` captures the exact set of certified/provisional units present in
-   * `promoted.treeOid` with zero concurrent unit-cert race.
-   */
-  readonly recordSafeCut?: {
-    readonly nextCutName: () => string;
-    readonly onRecorded?: (safePoint: SafePointRecord) => void;
-  };
-  readonly onProject?: (ctx: {
-    readonly commitOid: string;
-    readonly treeOid: string;
-    readonly receipt: PromotionReceipt;
-    readonly dependencyVersions: Readonly<Record<string, string>>;
-  }) => void;
-  readonly prerequisiteReceipts?: readonly string[];
-  readonly cacheKey?: string;
-  readonly subject?: string;
-}
-
-export type UnitBranchMergeCandidate = UnitBranchMergeCandidateBase & (
-  | {
-      readonly candidate: VerifiedCandidate;
-      readonly pureTreeOid?: never;
-      readonly authoredTreeOid?: never;
-      readonly wiredTreeOid?: never;
-    }
-  | {
-      readonly candidate?: never;
-      readonly pureTreeOid: TreeOid;
-      readonly authoredTreeOid?: never;
-      readonly wiredTreeOid?: never;
-    }
-  | {
-      readonly candidate?: never;
-      readonly pureTreeOid?: never;
-      readonly authoredTreeOid: string;
-      readonly wiredTreeOid?: never;
-    }
-);
-
-export type VerifiedUnitBranchMergeCandidate = UnitBranchMergeCandidateBase & {
-  readonly candidate: VerifiedCandidate;
-  readonly pureTreeOid?: never;
-  readonly authoredTreeOid?: never;
-  readonly wiredTreeOid?: never;
+export {
+  MaxRebaseAttemptsError,
+  OwnershipViolationError,
+  PreimageConflictError,
+  StaleUnitEpochError,
+  UnitLocalMergeQueue,
 };
-
-export type UnitBranchMergeResult =
-  | {
-      readonly status: 'merged';
-      readonly commitOid: CommitOid;
-      readonly treeOid: TreeOid;
-      readonly published: PublishedCandidate;
-      readonly receipt: PromotionReceipt;
-      readonly gateResults: readonly GateResult[];
-      readonly dependencyVersions: Readonly<Record<string, string>>;
-      readonly rebasedOnUpstreamEvolution: boolean;
-      readonly rebaseAttempts: number;
-    }
-  | {
-      readonly status: 'rejected';
-      readonly reason: string;
-      readonly gateResults: readonly GateResult[];
-      readonly rebaseAttempts: number;
-    };
-
-export interface MergeQueueMetrics {
-  readonly mergeQueueWaitMs: number;
-  readonly rebaseRetries: number;
-  readonly discardedCandidates: number;
-  readonly mergedCount: number;
-}
+export type {
+  MergeQueueMetrics,
+  MergeQueueOptions,
+  UnitBranchMergeCandidate,
+  UnitBranchMergeResult,
+  UnitLocalTip,
+  UnitRebaseVerifyContext,
+  UnitRebaseVerifyResult,
+  VerifiedUnitBranchMergeCandidate,
+};
 
 const matchesOwnedPath = isPathInsidePrefix;
 
@@ -301,272 +112,6 @@ async function readCurrentUpstreams(
     if (actual !== oid) throw new Error(`Dependency ref changed while reading ${unitId}: expected ${oid}, found ${actual}`);
   }
   return current;
-}
-
-/**
- * Lightweight unit-local CAS merge queue used by Wide-Unit Mode Step B to
- * merge independent parallel leaf sub-branches onto the unit's local tip
- * without ever contending on the global integration `MergeQueue`.
- */
-export class UnitLocalMergeQueue {
-  private readonly gitRepo: WorkspaceGitRepo;
-  private readonly unitId: UnitId;
-  private readonly unitTargetPath: string;
-  private readonly lock = pLimit(1);
-  private forkCommit: string;
-  private forkTreeOid: string;
-  private currentCommit: string;
-  private currentTreeOid: string;
-  private rebaseEpoch = 0;
-
-  constructor(options: {
-    readonly gitRepo: WorkspaceGitRepo;
-    readonly unitId: UnitId | string;
-    readonly unitTargetPath: string;
-    readonly initialCommit: string;
-    readonly initialTreeOid: string;
-    readonly initialForkCommit?: string;
-    readonly initialForkTreeOid?: string;
-  }) {
-    this.gitRepo = options.gitRepo;
-    this.unitId = asUnitId(options.unitId);
-    this.unitTargetPath = options.unitTargetPath;
-    this.currentCommit = options.initialCommit;
-    this.currentTreeOid = options.initialTreeOid;
-    this.forkCommit = options.initialForkCommit ?? options.initialCommit;
-    this.forkTreeOid = options.initialForkTreeOid ?? options.initialTreeOid;
-  }
-
-  getTip(): UnitLocalTip {
-    return {
-      commitOid: this.currentCommit,
-      treeOid: this.currentTreeOid,
-      forkCommit: this.forkCommit,
-      forkTreeOid: this.forkTreeOid,
-      epoch: this.rebaseEpoch,
-    };
-  }
-
-  private async validateUnitTreeDiffs(
-    fromTreeOid: string,
-    toTreeOid: string,
-    symlinkReason: string,
-  ): Promise<void> {
-    if (toTreeOid === fromTreeOid) return;
-    const diffs = await this.gitRepo.diffTrees(fromTreeOid, toTreeOid);
-    for (const d of diffs) {
-      if (d.newMode === '120000' || d.oldMode === '120000') {
-        throw new OwnershipViolationError(this.unitId, [d.path], symlinkReason);
-      }
-      if (!matchesOwnedPath(d.path, this.unitTargetPath)) {
-        throw new OwnershipViolationError(
-          this.unitId,
-          [d.path],
-          `outside unit targetPath "${this.unitTargetPath}"`,
-        );
-      }
-    }
-  }
-
-  /**
-   * Rebase the entire unit's accumulated delta (`forkTreeOid -> currentTreeOid`)
-   * strictly inside `unitTargetPath` onto a fresh integration tip under the
-   * serialization lock, advancing `forkCommit`, `forkTreeOid`, and `epoch`.
-   * Fails closed (leaves queue state untouched) if `onRebased` throws or returns
-   * edits outside `unitTargetPath` or containing symlinks.
-   */
-  async rebaseOntoFreshTip(input: {
-    readonly newBaseCommit: string;
-    readonly newBaseTreeOid: string;
-    readonly onRebased?: (ctx: {
-      readonly prevForkCommit: string;
-      readonly prevForkTreeOid: string;
-      readonly newBaseCommit: string;
-      readonly newBaseTreeOid: string;
-      readonly rebasedTreeOid: string;
-    }) => Promise<{ readonly treeOid?: string; readonly commitOid?: string } | void>;
-  }): Promise<UnitLocalTip & { readonly changed: boolean }> {
-    return this.lock(async () => {
-      if (input.newBaseCommit === this.forkCommit) {
-        return { ...this.getTip(), changed: false };
-      }
-
-      const rebasedTreeOid = await overlayScopedDelta(
-        this.gitRepo,
-        this.forkTreeOid,
-        this.currentTreeOid,
-        input.newBaseTreeOid,
-        [this.unitTargetPath],
-      );
-      const hookRes = await input.onRebased?.({
-        prevForkCommit: this.forkCommit,
-        prevForkTreeOid: this.forkTreeOid,
-        newBaseCommit: input.newBaseCommit,
-        newBaseTreeOid: input.newBaseTreeOid,
-        rebasedTreeOid,
-      });
-
-      const finalTreeOid = hookRes?.treeOid ?? rebasedTreeOid;
-      await this.validateUnitTreeDiffs(
-        rebasedTreeOid,
-        finalTreeOid,
-        'symlinks are prohibited in rebase hook deltas',
-      );
-
-      const finalCommitOid =
-        hookRes?.commitOid
-        ?? (await this.gitRepo.createLocalCheckpointCommit(
-          input.newBaseCommit,
-          finalTreeOid,
-          `aamf: unit ${this.unitId} rebase onto ${input.newBaseCommit.slice(0, 8)}`,
-        ));
-
-      this.forkCommit = input.newBaseCommit;
-      this.forkTreeOid = input.newBaseTreeOid;
-      this.currentTreeOid = finalTreeOid;
-      this.currentCommit = finalCommitOid;
-      this.rebaseEpoch += 1;
-
-      return { ...this.getTip(), changed: true };
-    });
-  }
-
-  /**
-   * Apply a serialized unit-scoped evolution (such as Wide-Unit Step B
-   * intra-unit spine evolution) onto the unit's local tip under `this.lock`.
-   * Fails closed (leaving queue state untouched) on error or path violation.
-   */
-  async applyUnitEvolution(input: {
-    readonly evolve: (ctx: {
-      readonly currentTreeOid: string;
-      readonly forkCommit: string;
-      readonly forkTreeOid: string;
-    }) => Promise<{
-      readonly treeOid: string;
-      readonly commitOid?: string;
-      readonly changelogDiff?: string;
-    }>;
-  }): Promise<UnitLocalTip & { readonly changelogDiff?: string }> {
-    return this.lock(async () => {
-      const res = await input.evolve({
-        currentTreeOid: this.currentTreeOid,
-        forkCommit: this.forkCommit,
-        forkTreeOid: this.forkTreeOid,
-      });
-      await this.validateUnitTreeDiffs(
-        this.currentTreeOid,
-        res.treeOid,
-        'symlinks are prohibited in unit evolution deltas',
-      );
-
-      const finalCommitOid =
-        res.commitOid
-        ?? (await this.gitRepo.createLocalCheckpointCommit(
-          this.currentCommit,
-          res.treeOid,
-          `aamf: unit ${this.unitId} evolution`,
-        ));
-
-      this.currentTreeOid = res.treeOid;
-      this.currentCommit = finalCommitOid;
-      this.rebaseEpoch += 1;
-
-      return {
-        ...this.getTip(),
-        ...(res.changelogDiff ? { changelogDiff: res.changelogDiff } : {}),
-      };
-    });
-  }
-
-  /**
-   * Compose a leaf sub-branch's delta relative to `baseTreeOid` onto the unit's
-   * local tip atomically (fast CAS lock only — verification runs outside).
-   * When `expectedEpoch` is provided and differs from the queue's current rebase
-   * epoch, throws `StaleUnitEpochError` before mutating any state.
-   * When `onBeforeAdvance` is supplied, it runs inside the serialization lock
-   * before advancing the tip and may return the durable checkpoint commit OID.
-   */
-  async mergeLeafDelta(input: {
-    readonly taskId: string;
-    readonly baseTreeOid: string;
-    readonly leafTreeOid: string;
-    readonly ownedPaths: readonly string[];
-    readonly expectedEpoch?: number;
-    readonly onBeforeAdvance?: (ctx: {
-      readonly prevCommitOid: string;
-      readonly nextTreeOid: string;
-      readonly authoredDelta: AuthoredDelta;
-    }) => Promise<string | undefined>;
-  }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly authoredDelta: AuthoredDelta }> {
-    const diffs = await this.gitRepo.diffTrees(input.baseTreeOid, input.leafTreeOid);
-    for (const d of diffs) {
-      if (d.newMode === '120000' || d.oldMode === '120000') {
-        throw new OwnershipViolationError(input.taskId, [d.path], 'symlinks are prohibited in leaf deltas');
-      }
-      if (!matchesOwnedPath(d.path, this.unitTargetPath)) {
-        throw new OwnershipViolationError(input.taskId, [d.path], `outside unit targetPath "${this.unitTargetPath}"`);
-      }
-      if (input.ownedPaths.length > 0 && !input.ownedPaths.some((p) => matchesOwnedPath(d.path, p))) {
-        throw new OwnershipViolationError(input.taskId, [d.path], 'outside leaf task ownedPaths');
-      }
-    }
-
-    return this.lock(async () => {
-      if (input.expectedEpoch !== undefined && input.expectedEpoch !== this.rebaseEpoch) {
-        throw new StaleUnitEpochError({
-          taskId: input.taskId,
-          expectedEpoch: input.expectedEpoch,
-          actualEpoch: this.rebaseEpoch,
-          currentTip: this.getTip(),
-        });
-      }
-
-      const tipEntries = await this.gitRepo.readTreeEntries(this.currentTreeOid);
-      const nextEntries = new Map<string, TreeEntry>(tipEntries);
-      for (const d of diffs) {
-        const existing = tipEntries.get(d.path);
-        if (d.status === 'A') {
-          if (existing) {
-            throw new PreimageConflictError(input.taskId, d.path, 'file already exists at unit tip');
-          }
-          nextEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
-        } else if (d.status === 'D') {
-          if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
-            throw new PreimageConflictError(input.taskId, d.path, 'preimage mismatch before delete on unit branch');
-          }
-          nextEntries.delete(d.path);
-        } else {
-          if (!existing || existing.oid !== d.oldOid || existing.mode !== d.oldMode) {
-            throw new PreimageConflictError(input.taskId, d.path, 'preimage mismatch before modify on unit branch');
-          }
-          nextEntries.set(d.path, { mode: d.newMode, oid: d.newOid });
-        }
-      }
-      const nextTreeOid = await this.gitRepo.buildTreeFromEntries(nextEntries);
-      const authoredDelta = authoredDeltaFromDiffs(diffs);
-      const hookedCommitOid = input.onBeforeAdvance
-        ? await input.onBeforeAdvance({
-            prevCommitOid: this.currentCommit,
-            nextTreeOid,
-            authoredDelta,
-          })
-        : undefined;
-      const nextCommitOid =
-        hookedCommitOid
-        ?? (await this.gitRepo.createLocalCheckpointCommit(
-          this.currentCommit,
-          nextTreeOid,
-          `aamf: unit ${this.unitId} leaf ${input.taskId}`,
-        ));
-      this.currentCommit = nextCommitOid;
-      this.currentTreeOid = nextTreeOid;
-      return {
-        commitOid: nextCommitOid,
-        treeOid: nextTreeOid,
-        authoredDelta,
-      };
-    });
-  }
 }
 
 export class MergeQueue {
