@@ -53,6 +53,7 @@ import {
   parseMigrationSpec,
   type AgentRole,
   type CompilationUnitSpec,
+  type GateFinding,
   type GateResult,
   type MigrationSpec,
   type SandboxExecRequest,
@@ -4177,6 +4178,62 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     expect(mergeOwnershipBlockedFindings([[first], [next]])).toEqual([
       { ...first, requiredPaths: ['src/extra.rs', 'src/shared.rs'] },
     ]);
+  });
+
+  it('preserves root repairs in extracted failures and isolates gate-scoped subjects and persisted handoffs', () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'root', name: 'Root', targetPath: '.', sourceFiles: [], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'src/app', sourceFiles: [], dependsOn: [] },
+    ];
+    const finding = (id: string, filePath: string, repairPaths?: string[]): GateFinding => ({
+      id, filePath, ...(repairPaths ? { repairPaths } : {}), severity: 'major', category: 'parity', message: id,
+    });
+    const gate = (gateName: string, findings: GateFinding[]): GateResult => ({
+      gateName, findings, tier: 3, passed: false, treeOid: 'a'.repeat(40), durationMs: 1,
+    });
+    const gateA = gate('gate-a', [finding('shared', 'src/app/a.rs', ['.'])]);
+    const gateB = gate('gate-b', [finding('shared', 'src/app/b.rs')]);
+    const extracted = extractStage4FailureItems([gateA, gateB], units);
+    expect(extracted.map((item) => [item.gateName, item.targetUnit, item.repairPaths])).toEqual([
+      ['gate-a', 'root', ['.']], ['gate-b', 'app', undefined],
+    ]);
+    const partition = partitionStage4FailureClusters({
+      results: [gateA, gateB, gate('gate-c', [
+        finding('extra-1', 'src/other.rs'), finding('extra-2', 'src/third.rs'),
+      ])],
+      maxClusters: 2, units,
+    });
+    expect(partition.fallbackReason).toBe('overlapping-repair-footprints');
+
+    const cluster = {
+      clusterIndex: 0, clusterId: 'cluster-1', label: 'a', families: ['unit:root'], targetUnits: ['root'],
+      items: [{ gateName: 'gate-a', subject: 'shared', family: 'unit:root', findingId: 'shared', reason: 'a', rawLine: 'shared' }],
+      summary: 'a',
+    };
+    const other = {
+      id: 'shared', gateName: 'gate-b', tier: 3 as const, severity: 'major' as const, category: 'parity', message: 'b', occurrences: 1,
+    };
+    expect(filterFindingsForCluster([other], cluster, [])).toEqual([other]);
+    expect(filterFindingsForCluster([{ ...other, filePath: 'src/app/b.rs' }], cluster, [])).toEqual([]);
+
+    const blocked = (gateName: string, subject: string, requiredPaths: string[]) => ({
+      findingId: 'shared', gateName, subject, clusterId: 'cluster-1', clusterLabel: 'a', requiredPaths,
+    });
+    const a = blocked('gate-a', 'src/a.rs', ['src/shared.rs']);
+    const b = blocked('gate-b', 'src/b.rs', ['src/other.rs']);
+    const legacy = { ...a, gateName: undefined, subject: undefined };
+    expect(mergeOwnershipBlockedFindings([[a, b], [a, b]])).toEqual([a, b]);
+    expect(mergeOwnershipBlockedFindings([[legacy], [{ ...a, findingId: 'diagnostic', rawFindingId: 'shared' }]]))
+      .toEqual([{ ...a, findingId: 'shared', rawFindingId: 'shared' }]);
+    expect(mergeOwnershipBlockedFindings([[a, b], [{ ...legacy, findingId: 'diagnostic', rawFindingId: 'shared' }]]))
+      .toHaveLength(3);
+    expect(mergeOwnershipBlockedFindings([[a], [{ ...a, subject: './src/a.rs', requiredPaths: ['src/extra.rs'] }]]))
+      .toEqual([{ ...a, requiredPaths: ['src/extra.rs', 'src/shared.rs'] }]);
+    const reconciled = reconcileStage4PendingHandoff({
+      scopeLabel: 'verified', generation: 0, sourceRound: 1, baseTreeOid: 'a'.repeat(40),
+      blockedFindings: [{ ...a, findingId: 'old', subject: './src/app/a.rs', gateName: 'gate-a' }], updatedAt: '',
+    }, [gateA], units);
+    expect(reconciled.activeInCurrentRound).toHaveLength(1);
   });
 
   it('schedules a guaranteed serial follow-up on the merged tree when one wave worker succeeds and another reports ownership-blocked findings (including partial edits)', async () => {

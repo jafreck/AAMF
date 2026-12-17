@@ -197,12 +197,7 @@ function buildClusterSummary(
 export function partitionStage4FailureClusters(
   input: PartitionStage4FailureClustersInput,
 ): Stage4FailurePartition {
-  const rawByGate = new Map(input.results.map((gate) => [gate.gateName, gate.findings]));
-  const items = extractStage4FailureItems(input.results, input.units).map((item) => {
-    const raw = item.findingId ? rawByGate.get(item.gateName)?.find((finding) => finding.id === item.findingId) : undefined;
-    const paths = effectiveRepairPaths({ repairPaths: raw?.repairPaths ?? item.repairPaths });
-    return paths.length > 0 ? { ...item, repairPaths: paths } : item;
-  });
+  const items = extractStage4FailureItems(input.results, input.units);
 
   // Build family groups sorted deterministically (count desc, family name asc)
   const byFamily = new Map<string, Stage4FailureItem[]>();
@@ -648,11 +643,13 @@ export function filterFindingsForCluster<T extends GateFinding>(
     return siblingOwnedPaths.some((sib) => isPathUnderPrefix(normFile, sib));
   };
   const assignedIds = new FindingIndex<true>();
-  const subjectSet = new Set<string>();
+  const subjectsByGate = new Map<string, Set<string>>();
   const clusterGateNames = new Set<string>();
   for (const item of cluster.items) {
     const subject = normalizeRepoRelativePath(item.subject) ?? item.subject;
-    subjectSet.add(subject);
+    const subjects = subjectsByGate.get(item.gateName) ?? new Set<string>();
+    subjects.add(subject);
+    subjectsByGate.set(item.gateName, subjects);
     clusterGateNames.add(item.gateName);
     assignedIds.add({
       id: item.diagnosticFindingId ?? item.findingId ?? item.subject,
@@ -664,7 +661,9 @@ export function filterFindingsForCluster<T extends GateFinding>(
   const matched = findings.filter((f) => {
     const rawId = 'rawId' in f && typeof f.rawId === 'string' ? f.rawId : undefined;
     const gateName = 'gateName' in f && typeof f.gateName === 'string' ? f.gateName : undefined;
-    if (assignedIds.get(f.id, gateName) || (rawId !== undefined && assignedIds.get(rawId, gateName)) || subjectSet.has(f.id)) {
+    const subjectSets = gateName ? [subjectsByGate.get(gateName)] : [...subjectsByGate.values()];
+    const hasSubject = (subject: string): boolean => subjectSets.some((subjects) => subjects?.has(subject));
+    if (assignedIds.get(f.id, gateName) || (rawId !== undefined && assignedIds.get(rawId, gateName)) || hasSubject(f.id)) {
       return true;
     }
     const explicitRepairPaths = effectiveRepairPaths({ repairPaths: f.repairPaths });
@@ -681,15 +680,16 @@ export function filterFindingsForCluster<T extends GateFinding>(
     if (f.filePath) {
       const normFile = normalizeRepoRelativePath(f.filePath);
       if (!normFile) return false;
-      if (subjectSet.has(normFile) || subjectSet.has(f.filePath)) return true;
-      if (f.line !== undefined && subjectSet.has(`${normFile}:${f.line}`)) return true;
+      if (hasSubject(normFile) || hasSubject(f.filePath)) return true;
+      if (f.line !== undefined && hasSubject(`${normFile}:${f.line}`)) return true;
       if (ownedPaths.some((own) => isPathUnderPrefix(normFile, own))) return true;
     }
     return cluster.items.some(
       (item) =>
-        item.rawLine.includes(f.id)
-        || (rawId !== undefined && item.rawLine.includes(rawId))
-        || (f.message.length > 0 && (item.reason === f.message || item.rawLine.includes(f.message))),
+        (!gateName || item.gateName === gateName)
+        && (item.rawLine.includes(f.id)
+          || (rawId !== undefined && item.rawLine.includes(rawId))
+          || (f.message.length > 0 && (item.reason === f.message || item.rawLine.includes(f.message)))),
     );
   });
   if (matched.length > 0) return matched;
@@ -861,29 +861,38 @@ export function validateOwnershipBlockedFindings(
 export function mergeOwnershipBlockedFindings(
   lists: readonly (readonly Stage4OwnershipBlockedFinding[] | undefined)[],
 ): readonly Stage4OwnershipBlockedFinding[] {
-  const byId = new Map<
-    string,
-    {
-      findingId: string;
-      rawFindingId?: string;
-      gateName?: string;
-      subject?: string;
-      clusterId: string;
-      clusterLabel: string;
-      requiredPaths: Set<string>;
-      note?: string;
-    }
-  >();
+  const entries: Array<{
+    findingId: string;
+    rawFindingId?: string;
+    gateName?: string;
+    subject?: string;
+    clusterId: string;
+    clusterLabel: string;
+    requiredPaths: Set<string>;
+    note?: string;
+  }> = [];
+
+  const compatible = (a: Pick<Stage4OwnershipBlockedFinding, 'gateName' | 'subject'>, b: Pick<Stage4OwnershipBlockedFinding, 'gateName' | 'subject'>): boolean =>
+    (!a.gateName || !b.gateName || a.gateName === b.gateName)
+    && (!a.subject || !b.subject || (normalizeRepoRelativePath(a.subject) ?? a.subject) === (normalizeRepoRelativePath(b.subject) ?? b.subject));
+  const matching = (item: Stage4OwnershipBlockedFinding): typeof entries[number] | undefined => {
+    const candidates = entries.filter((entry) => compatible(entry, item) && (
+      entry.findingId === item.findingId
+      || (item.rawFindingId && (entry.findingId === item.rawFindingId || entry.rawFindingId === item.rawFindingId))
+      || (entry.rawFindingId && entry.rawFindingId === item.findingId)
+    ));
+    if (candidates.length === 1) return candidates[0];
+    const exact = candidates.filter((entry) => entry.findingId === item.findingId);
+    if (exact.length === 1) return exact[0];
+    const scoped = (exact.length ? exact : candidates).filter((entry) =>
+      item.gateName && entry.gateName === item.gateName && (!item.subject || entry.subject === item.subject));
+    return scoped.length === 1 ? scoped[0] : undefined;
+  };
 
   for (const list of lists) {
     if (!list) continue;
     for (const item of list) {
-      const existing = byId.get(item.findingId)
-        ?? (item.rawFindingId ? [...byId.values()].find((entry) =>
-          entry.rawFindingId === item.rawFindingId
-          && (!entry.gateName || !item.gateName || entry.gateName === item.gateName)
-          && (!entry.subject || !item.subject || entry.subject === item.subject),
-        ) : undefined);
+      const existing = matching(item);
       if (existing) {
         for (const p of item.requiredPaths) existing.requiredPaths.add(p);
         if (!existing.rawFindingId && item.rawFindingId) existing.rawFindingId = item.rawFindingId;
@@ -891,7 +900,7 @@ export function mergeOwnershipBlockedFindings(
         if (!existing.subject && item.subject) existing.subject = item.subject;
         if (!existing.note && item.note) existing.note = item.note;
       } else {
-        byId.set(item.findingId, {
+        entries.push({
           findingId: item.findingId,
           ...(item.rawFindingId ? { rawFindingId: item.rawFindingId } : {}),
           ...(item.gateName ? { gateName: item.gateName } : {}),
@@ -905,8 +914,10 @@ export function mergeOwnershipBlockedFindings(
     }
   }
 
-  return [...byId.values()]
-    .sort((a, b) => a.findingId.localeCompare(b.findingId))
+  return entries
+    .sort((a, b) => a.findingId.localeCompare(b.findingId)
+      || (a.gateName ?? '').localeCompare(b.gateName ?? '')
+      || (a.subject ?? '').localeCompare(b.subject ?? ''))
     .map((entry) => ({
       findingId: entry.findingId,
       ...(entry.rawFindingId ? { rawFindingId: entry.rawFindingId } : {}),

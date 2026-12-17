@@ -536,6 +536,29 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect([...hotspots]).toEqual(['crates/api/src/lib.rs']);
   });
 
+  it('assigns a root seam only files not owned by more specific units', async () => {
+    const units: CompilationUnitSpec[] = [
+      { id: 'root', name: 'Root', targetPath: './', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
+      { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: [], dependsOn: [] },
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
+    ];
+    const fakeCtx = {
+      languagePack: { manifestNames: [], manifestExtensions: [] },
+      gitRepo: {
+        readTreeEntries: async () => new Map([
+          ['README.md', { oid: 'blob', mode: '100644' }],
+          ['crates/leaf/src/lib.rs', { oid: 'blob', mode: '100644' }],
+          ['crates/api/src/lib.rs', { oid: 'blob', mode: '100644' }],
+        ]),
+        readBlob: async () => 'production\n',
+      },
+    } as unknown as PipelineContext;
+    const files = await collectStage5UnitAuditFiles(fakeCtx, 'tree', units);
+    expect(files.get('root')?.map((f) => f.path)).toEqual(['README.md']);
+    expect(files.get('api')?.map((f) => f.path)).toEqual(['crates/api/src/lib.rs']);
+    expect(files.has('leaf')).toBe(false);
+  });
+
   it('invalidates only shards whose watched paths or workspace-root scope changed', () => {
     const spec = makeMinimalSpec({
       assets: [{ path: 'data/seed.sql', kind: 'asset', role: 'deliverable', targetPath: 'assets/seed.sql' }],
@@ -1497,6 +1520,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(root.watchedPaths).toEqual(['.']);
     expect(state.allUnitTargetPaths).toEqual(['.', 'crates/leaf']);
     expect(didChangesInvalidateShard(root, new Set(['./LICENSE.md']), state.allUnitTargetPaths)).toBe(true);
+    expect(didChangesInvalidateShard(root, new Set(['crates/leaf/src/lib.rs']), state.allUnitTargetPaths)).toBe(false);
+    expect(didChangesInvalidateShard({ ...root, unitFiles: new Set(['README.md']) },
+      new Set(['crates/leaf/src/new.rs']), state.allUnitTargetPaths)).toBe(false);
     const workspace = state.shards.find((shard) => shard.kind === 'workspace-seam')!;
     expect(didChangesInvalidateShard(workspace, new Set(['./LICENSE.md']), state.allUnitTargetPaths)).toBe(false);
 
