@@ -133,6 +133,7 @@ export function bindGate<TInput>(gate: VerificationGate<TInput>, input: TInput, 
 
 export interface GateRunnerOptions {
   readonly onGateResult?: (result: GateResult) => void | Promise<void>;
+  readonly assertTreeUnchanged?: (afterGate?: string) => Promise<void>;
   readonly failFast?: boolean;
   readonly waivers?: readonly OperatorWaiver[];
 }
@@ -159,6 +160,7 @@ export class GateRunner {
     const results: GateResult[] = [];
     const failedResults: GateResult[] = [];
 
+    await this.options.assertTreeUnchanged?.();
     for (const { step } of ordered) {
       const stepStart = Date.now();
       let raw: GateResult;
@@ -175,6 +177,7 @@ export class GateRunner {
           ...(step.gateKind ? { evidence: { gateKind: step.gateKind } } : {}),
         };
       }
+      await this.options.assertTreeUnchanged?.(step.name);
       const enforced = enforcePositiveEvidence(raw, {
         expectedTreeOid,
         gateKind: step.gateKind,
