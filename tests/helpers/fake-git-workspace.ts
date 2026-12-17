@@ -908,30 +908,33 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     const ref = this.unitWipRef(unitId, expected.generation);
     const commitOid = this.store.refs.get(ref);
     if (!commitOid) return undefined;
+    const commit = this.store.commits.get(commitOid);
+    if (!commit) {
+      throw new ReceiptValidationError(commitOid, `missing unit WIP commit ${commitOid}`);
+    }
+    const state = extractUnitWipFromMessage(commitOid, commit.message);
+    if (
+      state.runId !== this.runId
+      || state.generation !== expected.generation
+      || state.planHash !== expected.planHash
+      || state.unitId !== unitId
+    ) {
+      return undefined;
+    }
+    let forkTree: string;
     try {
-      const commit = this.store.commits.get(commitOid);
-      if (!commit) return undefined;
-      const state = extractUnitWipFromMessage(commitOid, commit.message);
-      if (
-        state.runId !== this.runId
-        || state.generation !== expected.generation
-        || state.planHash !== expected.planHash
-        || state.unitId !== unitId
-      ) {
-        return undefined;
-      }
-      const forkTree = await this.getCommitTree(state.forkCommit);
-      if (forkTree !== state.forkTreeOid) {
-        return undefined;
-      }
-      const integrationTip = this.store.refs.get(this.integrationRef);
-      if (integrationTip && !(await this.isAncestor(state.forkCommit, integrationTip))) {
-        return undefined;
-      }
-      return { commitOid, treeOid: commit.treeOid, state };
+      forkTree = await this.getCommitTree(state.forkCommit);
     } catch {
       return undefined;
     }
+    if (forkTree !== state.forkTreeOid) {
+      return undefined;
+    }
+    const integrationTip = this.store.refs.get(this.integrationRef);
+    if (integrationTip && !(await this.isAncestor(state.forkCommit, integrationTip))) {
+      return undefined;
+    }
+    return { commitOid, treeOid: commit.treeOid, state };
   }
 
   async clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): Promise<void> {

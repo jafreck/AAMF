@@ -7,6 +7,7 @@ import { buildDiagnosticPack, formatDiagnosticExcerpt, recordGateResultsToLedger
 import { verificationService } from '../../verification/workspace/gates.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
+import { requireWorkspaceRestore } from '../../util/error-policy.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
 import { isPathInsidePrefix, overlayScopedDelta } from '../../workspace/paths.js';
@@ -178,14 +179,25 @@ export async function runBoundedUnitResolver(input: {
     });
     const disposition = getMigrationPolicy(ctx).repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
     if (disposition === 'cancelled') {
-      await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
-      throw new Error(`${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
+      const cancelError = new Error(
+        `${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`,
+      );
+      await requireWorkspaceRestore(
+        `${label} pure-tree restore on cancellation for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
+        { worktreePath, originalError: cancelError, logger: ctx.logger },
+      );
+      throw cancelError;
     }
     if (disposition === 'skip') {
       lastError = resolved.ok ? 'Resolver skipped' : resolved.error;
       lastCommandOutput = undefined;
       lastFindings = undefined;
-      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} wired-tree restore after skipped round for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       continue;
     }
     if (disposition === 'reject-api') {
@@ -193,7 +205,11 @@ export async function runBoundedUnitResolver(input: {
       lastCommandOutput = undefined;
       lastFindings = undefined;
       ctx.logger.warn(lastError);
-      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} wired-tree restore after rejected apiChangeRequest for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       continue;
     }
 
@@ -216,7 +232,11 @@ export async function runBoundedUnitResolver(input: {
       lastCommandOutput = undefined;
       lastFindings = undefined;
       ctx.logger.warn(`${label} round ${round}/${maxRounds} for unit "${unit.id}": ${lastError}`);
-      await ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} wired-tree restore after invalid edit for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       continue;
     }
 
@@ -238,7 +258,11 @@ export async function runBoundedUnitResolver(input: {
       recordGateResultsToLedger(ctx, generation, 'unit', unit.id, results);
     }
     if (gates.passed) {
-      await ctx.gitRepo.materializeTreeToDir(evolvedPureTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `${label} pure-tree restore after passing repair for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(evolvedPureTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       return evolvedPureTreeOid;
     }
 
@@ -253,8 +277,15 @@ export async function runBoundedUnitResolver(input: {
     lastFindings = pack.findings;
   }
 
-  await ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath).catch(() => undefined);
-  throw new Error(`${label} failed for unit "${unit.id}" after ${maxRounds} round(s): ${lastError}`);
+  const exhaustError = new Error(
+    `${label} failed for unit "${unit.id}" after ${maxRounds} round(s): ${lastError}`,
+  );
+  await requireWorkspaceRestore(
+    `${label} pure-tree restore after exhausting rounds for unit "${unit.id}"`,
+    () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
+    { worktreePath, originalError: exhaustError, logger: ctx.logger },
+  );
+  throw exhaustError;
 }
 
 /** Unit repair policy: bounded resolver, strict ownership, pure-tree overlay, and fail-closed restoration. */

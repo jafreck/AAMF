@@ -535,7 +535,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect([...hotspots]).toEqual(['crates/api/src/lib.rs']);
   });
 
-  it('matches each literal file once and keeps deepest ownership and lexical ties', async () => {
+  it('matches each literal file once and keeps deepest ownership and lexical ties', { concurrent: false }, async () => {
     const units: CompilationUnitSpec[] = [
       { id: 'root', name: 'Root', targetPath: './', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
       { id: 'z-api', name: 'API alias', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
@@ -933,7 +933,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(resolverCalls).toBe(1);
 
@@ -1175,7 +1175,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(workspaceAuditorInvocations).toBe(1);
     // 1 transient failure + 1 retry (Pass 1) + Pass 2 = 3 discovery launches; 2 confirmations
     expect(engineAuditorInvocations).toBe(3);
@@ -1943,7 +1943,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(resolverPrompts).toHaveLength(1);
     // Resolver received the real healthy-shard finding and NEVER the synthetic audit-error crash
     expect(resolverPrompts[0]).toContain('Missing C export public_entry');

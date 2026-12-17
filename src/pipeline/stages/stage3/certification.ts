@@ -22,6 +22,7 @@ import {
   normPath,
   candidateTextReadOptions,
 } from './shared.js';
+import { bestEffortObservability } from '../../../util/error-policy.js';
 
 const MAX_UNIT_AUDIT_DET_REPAIR_ATTEMPTS = 2;
 const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
@@ -970,7 +971,11 @@ export async function runUnitGateOnBranch(input: {
       status: 'blocked',
     });
     ctx.progress.onUnitFailed(unit.id);
-    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+    await bestEffortObservability(
+      `Stage 3 deterministic block progress snapshot for unit ${unit.id}`,
+      () => ctx.progress.writeSnapshot(ctx.stateDir),
+      ctx.logger,
+    );
     throw new Error(`Unit "${unit.id}" blocked on deterministic gate failure: ${lastDetError}`);
   }
 
@@ -1595,7 +1600,11 @@ export async function runUnitGateOnBranch(input: {
       status: 'blocked',
     });
     ctx.progress.onUnitFailed(unit.id);
-    await ctx.progress.writeSnapshot(ctx.stateDir).catch(() => undefined);
+    await bestEffortObservability(
+      `Stage 3 audit block progress snapshot for unit ${unit.id}`,
+      () => ctx.progress.writeSnapshot(ctx.stateDir),
+      ctx.logger,
+    );
     throw new Error(
       `Unit "${unit.id}" blocked on structural completeness audit finding(s) (cannot certify as provisional): ${details}`,
     );

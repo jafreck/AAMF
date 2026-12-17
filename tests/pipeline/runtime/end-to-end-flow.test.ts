@@ -531,9 +531,14 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(cost.cachedTokens).toBeGreaterThan(0);
     expect(await runtime.inspect('failures')).toBeDefined();
 
-    // Verify Stage 5 report artifacts were written
+    // Verify Stage 5 report artifacts were written with final 'completed' status (not 'running')
     const reportMd = await readFile(res.stage5!.reportMarkdownPath, 'utf-8');
+    const reportJson = JSON.parse(await readFile(res.stage5!.reportJsonPath, 'utf-8')) as { status: string };
+    expect(reportJson.status).toBe('completed');
+    expect(res.stage5!.report.status).toBe('completed');
     expect(reportMd).toContain('`differentially-verified`');
+    expect(reportMd).toContain('status: `completed`');
+    expect(reportMd).not.toContain('status: `running`');
 
     // Verify unified SQLite telemetry: sessions, spans across stages 0..4, gate duration/session,
     // invocation startedAt/sessionId, and WIP task completion flags
@@ -648,10 +653,14 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     });
 
     const res = await runtime.run({ until: 'skeleton' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
+    expect(res.stoppedAt).toBe('skeleton');
+    expect(res.stopReason).toBe('Stopped cleanly at --until skeleton');
     expect(rolesInvoked).toEqual(['architect']);
     expect(res.stage2?.plan.units.map((u) => u.id)).toEqual(['core']);
     expect(res.stage3).toBeUndefined();
+    const overview = (await runtime.inspect('overview')) as OverviewInspectResult;
+    expect(overview.meta?.status).toBe('stopped');
   });
 
   it('supports --until plan, --until skeleton, resume(), and resume({ fromSafePoint: "skeleton" }) preserving spend history', async () => {

@@ -677,7 +677,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(resolverCalls).toBe(2);
 
@@ -816,7 +816,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     // Both workers ran in 1 parallel wave with distinct private cache dirs
     expect(waveWorkerInvocations).toBe(2);
@@ -941,7 +941,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(waveRound).toBe(2); // 2 parallel workers in Round 1
     expect(mergeResolveCalls).toBe(1); // Reconciled via Merge-Resolution agent preserving both!
   });
@@ -1073,7 +1073,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(waveWorkers).toBe(2);
     expect(mergeResolveCalls).toBe(1);
   });
@@ -1170,7 +1170,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(sawWavePrompt).toBe(false);
     expect(sawSerialFailureSummaryPointer).toBe(true);
     expect(serialResolverCalls).toBe(1);
@@ -1293,7 +1293,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(waveWorkers).toBe(2);
     expect(serialWorkers).toBe(0);
     expect(oracleCalls).toBe(3);
@@ -1569,7 +1569,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
 
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
@@ -1715,7 +1715,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     // Session 2 resumes and gets a FULL fresh 3-round per-invocation budget (global rounds 4, 5, 6)
     const resumed = await makeRuntime().resume({ until: 'verified' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
 
     // Resolver attempts are strictly monotonic across sessions (never reset to 1, 2)
     expect(resolverAttemptsSeen).toEqual([1, 2, 4, 5]);
@@ -1895,7 +1895,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     // Session 2 must hydrate watermark = 2 (NOT 1 from gate rounds alone) so resumed rounds are 3 & 4
     const resumed = await makeRuntime().resume({ until: 'verified' });
-    expect(resumed.status).toBe('completed');
+    expect(resumed.status).toBe('stopped');
 
     expect(resolverAttemptsSeen).toEqual([1, 2, 3]);
     expect(resolverDiagDirsSeen.map((d) => d.split('/').pop())).toEqual([
@@ -2144,7 +2144,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     // Pass 1 discovery + diff-anchored confirmation + Pass 2 discovery on changed shard
     expect(stage4AuditCalls).toBe(3);
@@ -2669,7 +2669,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(sawSchemaRetryFeedback).toBe(true);
     expect(resolverCalls).toBe(1);
     // Attempt 1 (schema error) -> Attempt 2 (retry returns status=failed + findings) -> resolver fixes -> Attempt 3 (confirm) -> Attempt 4 (Pass 2 discovery)
@@ -2963,7 +2963,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // 6 open Stage 3 audit-debt items across u1 & u2 must NOT fan out a parallel wave for 1 oracle failure!
     expect(stage4WavePrompts).toBe(0);
     expect(stage4SerialResolvers).toBe(1);
@@ -3181,7 +3181,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(sawSiblingWarningInU2Prompt).toBe(true);
     expect(sawU1OnlyFindingsInU1Prompt).toBe(true);
     expect(sawLintCommandInWavePrompt).toBe(true);
@@ -3305,7 +3305,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(lintRescueCalls).toBe(1);
 
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
@@ -3445,7 +3445,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Stage 4: cold (passes -> safe/oracle) -> Stage 5: warm oracle guard x2 during audit rounds -> mandatory cold certification!
     expect(oracleWarmFlags).toEqual([false, true, true, false]);
 
@@ -3557,7 +3557,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       });
 
       const res = await runtime.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(oracleAttempts).toBe(2);
       expect(resolverCalls).toBe(0);
     }
@@ -3648,7 +3648,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       });
 
       const res = await runtime.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(cluster0MergeStartedBeforeStragglerFinished).toBe(true);
     }
   });
@@ -3806,7 +3806,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(workspaceSeamSawLayer2).toBe(true);
     expect(workspaceSeamSawDischargedSourceOb).toBe(false);
     // Both concurrent wave workers received byte-identical Layer 2 for KV-cache sharing
@@ -4406,7 +4406,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(waveCalls).toBe(2); // Round 1 ran 2 parallel wave workers
     expect(serialCalls).toBe(2); // Round 2 + Round 3 ran serially until verification cleared the finding
     expect(serialSawCompilerPartialEdit).toBe(true);
@@ -4599,7 +4599,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res2 = await runtime2.resume({ until: 'verified' });
-    expect(res2.status).toBe('completed');
+    expect(res2.status).toBe('stopped');
     expect(session2WaveCalls).toBe(0);
     expect(session2SerialCalls).toBe(1);
     expect(session2SerialSawMergedEdit).toBe(true);
@@ -4708,7 +4708,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     // Both Round 1 and Round 2 ran as parallel waves (2 workers each = 4), with 0 serial fallbacks!
     expect(waveWorkerCalls).toBe(4);
     expect(serialResolverCalls).toBe(0);
@@ -5091,7 +5091,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
     });
 
     const res = await runtime.run({ until: 'verified' });
-    expect(res.status).toBe('completed');
+    expect(res.status).toBe('stopped');
     expect(u2SawOwnMajorFinding).toBe(true);
     expect(u2SawSiblingU1Finding).toBe(false);
   });

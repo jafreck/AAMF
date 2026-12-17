@@ -24,6 +24,7 @@ import type { SpanStatus } from '../../../workspace/run-ledger.js';
 import {
   buildSourceContextSection, mergeCandidateWithResolution, RepairPromotionCoordinator, snapshotRepairCandidate, verifyRepairCandidate, } from '../../convergence/remediation.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { bestEffortCleanup } from '../../../util/error-policy.js';
 
 const MIN_PARALLEL_WAVE_ITEMS = 4;
 const DOMINANT_BLOCKER_THRESHOLD = 0.6;
@@ -1484,10 +1485,14 @@ export async function runStage4ParallelWave(
   );
 
   try {
-    if (!finalError && lastCheckLeasePromoted && checkLease?.cacheDir && ctx.languagePack.cacheSeed) {
-      await ctx.worktreePool
-        .promoteSeed(checkLease.cacheDir, input.stage4CacheKey, ctx.languagePack.cacheSeed)
-        .catch(() => undefined);
+    const waveCacheDir = checkLease?.cacheDir;
+    const waveCacheSeed = ctx.languagePack.cacheSeed;
+    if (!finalError && lastCheckLeasePromoted && waveCacheDir && waveCacheSeed) {
+      await bestEffortCleanup(
+        'promote Stage 4 wave cache seed',
+        () => ctx.worktreePool.promoteSeed(waveCacheDir, input.stage4CacheKey, waveCacheSeed),
+        ctx.logger,
+      );
     }
   } finally {
     if (checkLease) {

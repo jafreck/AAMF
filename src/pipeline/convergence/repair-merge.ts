@@ -4,6 +4,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { GateFinding, GateResult } from '../../spec/contracts.js';
 import { ensureDir } from '../../util/fs.js';
+import { bestEffortCleanup, formatErrorMessage } from '../../util/error-policy.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
 import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
 import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
@@ -332,9 +333,19 @@ export async function mergeCandidateWithResolution(
 
   // Merge conflict or post-merge verification failure -> launch bounded
   // Merge-Resolution `resolver` agent instead of silently discarding work!
-  const candidateDiffFull = await ctx.gitRepo
-    .diffTreesPatch(baseTree, candidateTree, undefined, MAX_FULL_MERGE_PATCH_CHARS)
-    .catch(() => '');
+  let candidateDiffFull = '';
+  try {
+    candidateDiffFull = await ctx.gitRepo.diffTreesPatch(
+      baseTree,
+      candidateTree,
+      undefined,
+      MAX_FULL_MERGE_PATCH_CHARS,
+    );
+  } catch (err) {
+    ctx.logger.warn(
+      `Merge resolution diff patch failed between ${baseTree.slice(0, 12)} and ${candidateTree.slice(0, 12)}: ${formatErrorMessage(err)}`,
+    );
+  }
   const diffExceedsInline = candidateDiffFull.length > MAX_INLINE_MERGE_PATCH_CHARS;
   const inlinePatch = diffExceedsInline
     ? `${candidateDiffFull.slice(0, MAX_INLINE_MERGE_PATCH_CHARS)}\n... [truncated ${candidateDiffFull.length - MAX_INLINE_MERGE_PATCH_CHARS} chars; see full patch file]`
@@ -624,7 +635,11 @@ export async function mergeCandidateWithResolution(
     };
   } finally {
     if (ephemeralPatchDir) {
-      await rm(ephemeralPatchDir, { recursive: true, force: true }).catch(() => undefined);
+      await bestEffortCleanup(
+        `remove ephemeral merge patch directory ${ephemeralPatchDir}`,
+        () => rm(ephemeralPatchDir, { recursive: true, force: true }),
+        ctx.logger,
+      );
     }
   }
 }

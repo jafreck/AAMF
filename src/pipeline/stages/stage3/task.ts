@@ -5,6 +5,12 @@ import { randomUUID } from 'node:crypto';
 import { rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { ensureDir } from '../../../util/fs.js';
+import {
+  bestEffortCleanup,
+  bestEffortObservability,
+  formatErrorMessage,
+  requireWorkspaceRestore,
+} from '../../../util/error-policy.js';
 import { normalizeSourcePath, sliceTaskContext } from '../../../analysis/index.js';
 import {
   STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type DiagnosticPack as PromptDiagnosticPack, } from '../../../agents/index.js';
@@ -410,13 +416,20 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           + (frozenTaskAuditQueue ? ` with ${frozenTaskAuditQueue.length} frozen task-audit finding(s)` : ''),
         );
       }
-    } catch {
+    } catch (hydrationErr) {
       // Cleanly restore checkpoint tree so partial writes never leak on hydration error
       priorAttemptFiles.length = 0;
       lastValidAttemptTreeOid = undefined;
       lastAuditedTreeOid = undefined;
       frozenTaskAuditQueue = undefined;
-      await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
+      ctx.logger.warn(
+        `Failed to hydrate persisted attempt tree for task "${task.id}"; restoring checkpoint: ${formatErrorMessage(hydrationErr)}`,
+      );
+      await requireWorkspaceRestore(
+        `task ${task.id} checkpoint restore after hydration error`,
+        () => ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath),
+        { worktreePath, originalError: hydrationErr, logger: ctx.logger },
+      );
     }
   }
 
@@ -562,16 +575,23 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       attemptExtraSections['Prior Attempt Materialized'] =
         `Your previous failed attempt's files (${priorAttemptFiles.join(', ')}) are already materialized in the worktree. Edit them directly in-place to resolve the DiagnosticPack findings instead of rewriting from scratch.`;
     }
-    const unitInternalSigs = await readTargetApiSignaturesForPrefixes(
-      ctx,
-      checkpointTreeOid,
-      [unit.targetPath],
-      {
-        maxBytes: 12 * 1024,
-        includePackageInternal: true,
-        ...(!ownsFullUnit ? { excludePrefixes: allowedWritePaths } : {}),
-      },
-    ).catch(() => undefined);
+    let unitInternalSigs: string | undefined;
+    try {
+      unitInternalSigs = await readTargetApiSignaturesForPrefixes(
+        ctx,
+        checkpointTreeOid,
+        [unit.targetPath],
+        {
+          maxBytes: 12 * 1024,
+          includePackageInternal: true,
+          ...(!ownsFullUnit ? { excludePrefixes: allowedWritePaths } : {}),
+        },
+      );
+    } catch (sigErr) {
+      ctx.logger.debug(
+        `Optional unit internal API signature extraction failed for task "${task.id}": ${formatErrorMessage(sigErr)}`,
+      );
+    }
     if (unitInternalSigs) {
       attemptExtraSections['Live Compiled Unit Spine & Sibling APIs'] = unitInternalSigs;
     }
@@ -634,7 +654,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           });
         }
       } catch (err) {
-        await ctx.gitRepo.materializeTreeToDir(preWireTreeOid, worktreePath).catch(() => undefined);
+        await requireWorkspaceRestore(
+          `task ${task.id} pre-wire restore after temporary wiring error`,
+          () => ctx.gitRepo.materializeTreeToDir(preWireTreeOid, worktreePath),
+          { worktreePath, originalError: err, logger: ctx.logger },
+        );
         throw err;
       }
     }
@@ -679,7 +703,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           ? `Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} failed (${launched.errorKind}) with zero owned-file changes; non-semantic retry ${nonSemanticRetriesUsed}/${MAX_NON_SEMANTIC_SCHEMA_RETRIES}: ${launched.error}`
           : `Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} implementer failed (${launched.errorKind}): ${launched.error}`,
       );
-      await ctx.gitRepo.materializeTreeToDir(preWireTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `task ${task.id} pre-wire restore after failed implementer attempt`,
+        () => ctx.gitRepo.materializeTreeToDir(preWireTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       if (!(grantedZeroProgressRetry && diagnosticPack !== undefined)) {
         diagnosticPack = {
           attempt,
@@ -805,7 +833,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     if (pathViolation) {
       lastError = pathViolation;
       ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} path violation: ${pathViolation}`);
-      await ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath);
+      await requireWorkspaceRestore(
+        `task ${task.id} restore after path violation`,
+        () => ctx.gitRepo.materializeTreeToDir(lastValidAttemptTreeOid ?? checkpointTreeOid, worktreePath),
+        { worktreePath, logger: ctx.logger },
+      );
       diagnosticPack = { attempt, reason: pathViolation };
       continue;
     }
@@ -863,6 +895,8 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           : {}),
         options: wiringOptions,
       });
+    let verificationThrew = false;
+    let verificationError: unknown;
     try {
       if (!ownsFullUnit) {
         const tempWiring = await candidate.snapshotVerificationView(applyCandidateTempWiring, { worktreeIsPure: true });
@@ -1128,18 +1162,26 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
               continue;
             }
           }
-          await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
           skipTempWiringRestore = true;
           const probeDiag = buildDiagnosticPack([probeResult]);
           const probeError =
             `Pre-existing host/prior-leaf wiring failure in unit "${unit.id}" (baseline build without leaf "${task.id}" failed on tree ${checkpointTreeOid.slice(0, 12)}): ${probeDiag.summary}`;
+          await requireWorkspaceRestore(
+            `task ${task.id} checkpoint restore after baseline probe failure`,
+            () => ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath),
+            { worktreePath, originalError: new Error(probeError), logger: ctx.logger },
+          );
           ctx.logger.error(probeError);
           recordGateResultsToLedger(ctx, generation, 'task', task.id, [...allResults, probeResult]);
           ctx.progress.onTaskFailed(task.id, unit.id, probeError);
           await ctx.progress.writeSnapshot(ctx.stateDir);
           throw new Error(probeError);
         }
-        await ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath);
+        await requireWorkspaceRestore(
+          `task ${task.id} restore candidate tree after baseline probe`,
+          () => ctx.gitRepo.materializeTreeToDir(candidateTreeOid, worktreePath),
+          { worktreePath, logger: ctx.logger },
+        );
       }
 
       recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
@@ -1153,7 +1195,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           || r.evidence?.['gateKind'] === 'lint',
       );
       lastFailureWasLocalized = failedBuildOrTestOnly;
-      await ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid).catch(() => undefined);
+      await bestEffortObservability(
+        `pin attempt tree for task ${task.id}`,
+        () => ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid),
+        ctx.logger,
+      );
       ctx.ledger.recordAttempt(generation, {
         attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
         taskId: task.id,
@@ -1267,9 +1313,16 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
         const retryDiffs = lastAuditedTreeOid
           ? await ctx.gitRepo.diffTrees(lastAuditedTreeOid, candidateTreeOid)
           : diffs;
-        const retryPatch = lastAuditedTreeOid
-          ? await ctx.gitRepo.diffTreesPatch(lastAuditedTreeOid, candidateTreeOid).catch(() => '')
-          : '';
+        let retryPatch = '';
+        if (lastAuditedTreeOid) {
+          try {
+            retryPatch = await ctx.gitRepo.diffTreesPatch(lastAuditedTreeOid, candidateTreeOid);
+          } catch (patchErr) {
+            ctx.logger.warn(
+              `Task "${task.id}" causal re-audit diff patch failed between ${lastAuditedTreeOid.slice(0, 12)} and ${candidateTreeOid.slice(0, 12)}: ${formatErrorMessage(patchErr)}`,
+            );
+          }
+        }
         const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
         const retryChangedFiles = new Set<string>(
           retryDiffs.length > 0
@@ -1405,7 +1458,11 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
           );
         } else {
           ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${effectiveMaxAttempts} failed task-audit: ${pack.summary}`);
-          await ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid).catch(() => undefined);
+          await bestEffortObservability(
+            `pin attempt tree for task ${task.id}`,
+            () => ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid),
+            ctx.logger,
+          );
           ctx.ledger.recordAttempt(generation, {
             attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
             taskId: task.id,
@@ -1457,9 +1514,21 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       }, verificationTreeOid));
       recordGateResultsToLedger(ctx, generation, 'task', task.id, allResults);
     }
+    } catch (err) {
+      verificationThrew = true;
+      verificationError = err;
+      throw err;
     } finally {
       if (tempLeafWiringApplied && !skipTempWiringRestore) {
-        await candidate.restore().catch(() => undefined);
+        await requireWorkspaceRestore(
+          `task ${task.id} restore pure candidate after temporary leaf wiring`,
+          () => candidate.restore(),
+          {
+            worktreePath,
+            ...(verificationThrew ? { originalError: verificationError } : {}),
+            logger: ctx.logger,
+          },
+        );
       }
     }
 
@@ -1500,10 +1569,21 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
     };
   }
 
-  await ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath).catch(() => undefined);
+  const failureError = new Error(
+    `Task "${task.id}" in unit "${unit.id}" failed after ${effectiveMaxAttempts} attempt(s): ${lastError}`,
+  );
+  await requireWorkspaceRestore(
+    `task ${task.id} checkpoint restore after exhausting attempts`,
+    () => ctx.gitRepo.materializeTreeToDir(checkpointTreeOid, worktreePath),
+    { worktreePath, originalError: failureError, logger: ctx.logger },
+  );
   ctx.progress.onTaskFailed(task.id, unit.id, lastError);
-  await ctx.progress.writeSnapshot(ctx.stateDir);
-  throw new Error(`Task "${task.id}" in unit "${unit.id}" failed after ${effectiveMaxAttempts} attempt(s): ${lastError}`);
+  await bestEffortObservability(
+    `task ${task.id} failure progress snapshot`,
+    () => ctx.progress.writeSnapshot(ctx.stateDir),
+    ctx.logger,
+  );
+  throw failureError;
 }
 
 /**
@@ -1540,7 +1620,11 @@ export async function finalizeVerifiedTask(input: {
     status: 'passed',
   });
   ctx.ledger.markTaskWipCompleted(generation, taskId, unitId, true);
-  await ctx.gitRepo.clearAttemptRef(taskId).catch(() => undefined);
+  await bestEffortCleanup(
+    `clear attempt ref for task ${taskId}`,
+    () => ctx.gitRepo.clearAttemptRef(taskId),
+    ctx.logger,
+  );
   ctx.progress.onTaskCompleted(taskId, unitId);
   await ctx.progress.writeSnapshot(ctx.stateDir);
   ctx.logger.info(

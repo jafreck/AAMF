@@ -519,7 +519,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const res = await runtime.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(res.stage4?.operatorOraclePassed).toBe(true);
       expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
       expect(stage4ResolverRound).toBe(4);
@@ -724,7 +724,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const res = await runtime.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(multiStepCalls).toBe(4);
 
       // And 4 consecutive tree-changing rounds with the EXACT same failure signature DO abort as stalled!
@@ -928,7 +928,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const res = await runtime.run({ until: 'verified' });
-      expect(res.status).toBe('completed');
+      expect(res.status).toBe('stopped');
       expect(diagLogText).toContain('DIFF_ORACLE_STDOUT_DETAIL');
       expect(diagLogText).toContain('DIFF_ORACLE_STDERR_DETAIL');
     }

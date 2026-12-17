@@ -27,6 +27,7 @@ import {
   type UnitWipState,
 } from '../spec/contracts.js';
 import { ensureDir } from '../util/fs.js';
+import { bestEffortCleanup } from '../util/error-policy.js';
 import type { RecoveryIntent, RunLedger } from './run-ledger.js';
 
 const execFileAsync = promisify(execFile);
@@ -1170,7 +1171,7 @@ export class GitWorkspaceRepo {
       .map((r) => r.trim())
       .filter((r) => r.length > 0))]
       .map((r) => `delete ${r}`);
-    await this.updateRefsBatch(deletes).catch(() => undefined);
+    await bestEffortCleanup('clear all attempt refs', () => this.updateRefsBatch(deletes));
   }
 
   /**
@@ -1212,7 +1213,10 @@ export class GitWorkspaceRepo {
 
   /**
    * Load and validate a unit's generation-scoped WIP checkpoint from Git.
-   * Returns `undefined` when absent or when validation fails (fail-safe fallback).
+   * Load and verify a unit's generation-scoped WIP checkpoint commit.
+   * Returns `undefined` when absent or stale (mismatched generation/planHash/fork).
+   * Throws `ReceiptValidationError` (or git read error) if the WIP ref exists
+   * but its commit metadata is corrupt or unreadable.
    */
   async loadUnitWip(
     unitId: string,
@@ -1222,30 +1226,32 @@ export class GitWorkspaceRepo {
     const ref = this.unitWipRef(unitId, expected.generation);
     const commitOid = await this.getRef(ref);
     if (!commitOid) return undefined;
+
+    const message = await this.readCommitMessage(commitOid);
+    const state = extractUnitWipFromMessage(commitOid, message);
+    if (
+      state.runId !== this.runId
+      || state.generation !== expected.generation
+      || state.planHash !== expected.planHash
+      || state.unitId !== unitId
+    ) {
+      return undefined;
+    }
+    let forkTree: string;
     try {
-      const message = await this.readCommitMessage(commitOid);
-      const state = extractUnitWipFromMessage(commitOid, message);
-      if (
-        state.runId !== this.runId
-        || state.generation !== expected.generation
-        || state.planHash !== expected.planHash
-        || state.unitId !== unitId
-      ) {
-        return undefined;
-      }
-      const forkTree = await this.getCommitTree(state.forkCommit);
-      if (forkTree !== state.forkTreeOid) {
-        return undefined;
-      }
-      const integrationTip = await this.getRef(this.integrationRef);
-      if (integrationTip && !(await this.isAncestor(state.forkCommit, integrationTip))) {
-        return undefined;
-      }
-      const treeOid = await this.getCommitTree(commitOid);
-      return { commitOid, treeOid, state };
+      forkTree = await this.getCommitTree(state.forkCommit);
     } catch {
       return undefined;
     }
+    if (forkTree !== state.forkTreeOid) {
+      return undefined;
+    }
+    const integrationTip = await this.getRef(this.integrationRef);
+    if (integrationTip && !(await this.isAncestor(state.forkCommit, integrationTip))) {
+      return undefined;
+    }
+    const treeOid = await this.getCommitTree(commitOid);
+    return { commitOid, treeOid, state };
   }
 
   /** Delete a unit's generation-scoped WIP ref, if present (optionally CAS-fenced). */
@@ -1254,12 +1260,18 @@ export class GitWorkspaceRepo {
     const ref = this.unitWipRef(unitId, generation);
     if (expectedOldCommit !== undefined) {
       if (expectedOldCommit.length === 0) return;
-      await this.runGit(['update-ref', '-d', ref, expectedOldCommit]).catch(() => undefined);
+      await bestEffortCleanup(
+        `delete CAS-fenced WIP ref ${ref}`,
+        () => this.runGit(['update-ref', '-d', ref, expectedOldCommit]),
+      );
       return;
     }
     const existing = await this.getRef(ref);
     if (!existing) return;
-    await this.runGit(['update-ref', '-d', ref, existing]).catch(() => undefined);
+    await bestEffortCleanup(
+      `delete WIP ref ${ref}`,
+      () => this.runGit(['update-ref', '-d', ref, existing]),
+    );
   }
 
   /** Delete all generation-scoped unit WIP refs for this run (e.g., on rewind). */
@@ -1273,7 +1285,7 @@ export class GitWorkspaceRepo {
       .map((r) => r.trim())
       .filter((r) => r.length > 0 && /\/gen-\d+\/unit-wip\//.test(r))
       .map((r) => `delete ${r}`);
-    await this.updateRefsBatch(deletes).catch(() => undefined);
+    await bestEffortCleanup('clear all unit WIP refs', () => this.updateRefsBatch(deletes));
   }
 
   /**
@@ -1576,7 +1588,7 @@ export class GitWorkspaceRepo {
       setBounded(this.treeEntriesCache, treeOid, new Map(entries), MAX_TREE_CACHE);
       return treeOid;
     } finally {
-      await rm(tmpIndex, { force: true }).catch(() => undefined);
+      await bestEffortCleanup(`remove temporary git index ${tmpIndex}`, () => rm(tmpIndex, { force: true }));
     }
   }
 
@@ -1604,7 +1616,7 @@ export class GitWorkspaceRepo {
       await this.runGit(['read-tree', treeOid], { env });
       await this.runGit(['checkout-index', '-a', '-f', `--prefix=${absDir}${sep}`], { env });
     } finally {
-      await rm(tmpIndex, { force: true }).catch(() => undefined);
+      await bestEffortCleanup(`remove temporary git index ${tmpIndex}`, () => rm(tmpIndex, { force: true }));
     }
   }
 
