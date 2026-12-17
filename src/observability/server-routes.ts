@@ -5,31 +5,29 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
-import type { WideUnitModeThresholds } from '../analysis/index.js';
+import { join } from 'node:path';
+import { readDiagnosticTail } from '../logging/diagnostic-file.js';
 import { UnsupportedLedgerSchemaError } from '../workspace/run-ledger.js';
-import { computeUnitScopedTaskGraphLayout, type TaskGraphLayout } from './graph-layout.js';
+import { computeUnitScopedTaskGraphLayout } from './graph-layout.js';
 import {
   UnreadableLedgerError,
-  readLedgerAvailability,
-  throwIfLedgerFailed,
+  readRunLedger,
 } from './ledger-availability.js';
 import {
   loadEntityInspection,
-  loadNodeDetail,
-  loadRecentMigrationLogs,
-  type EntityInspectionPayload,
   type InspectionEntityKind,
   type MigrationLogFilter,
 } from './node-inspector.js';
-import type { ProgressSnapshot } from './progress.js';
+import { readInvocationTranscript } from './inspector/transcript.js';
+import type { ProgressSnapshot } from './progress-types.js';
+import type { RunInvalidation } from './progress-types.js';
+import type { LedgerPage } from '../workspace/ledger/types.js';
 import {
   loadHistoryPayload,
   loadTimelinePayload,
-  type HistoryPayload,
-  type TimelinePayload,
+  projectRunState,
 } from './run-state-projector.js';
-import { buildTelemetryFromSnapshot } from './server-sse.js';
+import { buildTelemetryFromSnapshot, writeSseFrame } from './server-sse.js';
 import { renderVisualizerPayloadHtml, type VisualizerPayload } from './visualizer-html.js';
 
 const VALID_INSPECT_KINDS: ReadonlySet<string> = new Set<InspectionEntityKind>([
@@ -43,27 +41,28 @@ const VALID_INSPECT_KINDS: ReadonlySet<string> = new Set<InspectionEntityKind>([
 
 export interface VisualizerRouteContext {
   readonly stateDir?: string;
-  readonly projectName: string;
-  readonly maxConvergenceRounds?: number;
-  readonly wideUnitThresholds?: WideUnitModeThresholds;
   readonly clients: Set<ServerResponse>;
-  readonly unitLayoutCache: Map<string, TaskGraphLayout>;
   readonly getCurrentSnapshot: () => ProgressSnapshot;
   readonly getCurrentPayload: () => VisualizerPayload;
   readonly getLastPayloadJson: () => string;
-  readonly getLastStateJson: () => string;
+  readonly getInvalidation: () => RunInvalidation;
+  readonly refreshSnapshot: () => Promise<void>;
 }
 
 export function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-AAMF-View-Version': '1',
   });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-function requireAvailableLedger(stateDir?: string): void {
-  if (stateDir) throwIfLedgerFailed(readLedgerAvailability(resolve(stateDir, 'run.db')));
+function pageFromQuery(query?: URLSearchParams): LedgerPage | undefined {
+  const offset = Number(query?.get('offset') ?? '0');
+  const limit = Number(query?.get('limit') ?? '50');
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) return undefined;
+  return { offset, limit };
 }
 
 function sendLedgerError(res: ServerResponse, error: unknown): boolean {
@@ -104,11 +103,14 @@ async function handleLogsRequest(
     ...(unitId !== undefined ? { unitId } : {}),
     ...(taskId !== undefined ? { taskId } : {}),
   };
-  const hasFilter = Object.keys(filter).length > 0;
-  const logs = ctx.stateDir
-    ? await loadRecentMigrationLogs(ctx.stateDir, limit, hasFilter ? filter : undefined)
-    : [];
-  sendJson(res, 200, { logs });
+  if (!ctx.stateDir) {
+    sendJson(res, 200, { state: 'absent', logs: [] });
+    return;
+  }
+  const { level: selectedLevel, ...ids } = filter;
+  const { records, ...search } = await readDiagnosticTail(join(ctx.stateDir, 'logs'), ids);
+  const matching = records.filter(record => !selectedLevel || record.level === selectedLevel);
+  sendJson(res, 200, { ...search, logs: matching.slice(0, limit).reverse(), limit, limited: matching.length > limit });
 }
 
 async function handleUnitLayoutRequest(
@@ -116,11 +118,7 @@ async function handleUnitLayoutRequest(
   unitId: string,
   res: ServerResponse,
 ): Promise<void> {
-  const cached = ctx.unitLayoutCache.get(unitId);
-  if (cached) {
-    sendJson(res, 200, cached);
-    return;
-  }
+  await ctx.refreshSnapshot();
   const snapshot = ctx.getCurrentSnapshot();
   const telemetry = buildTelemetryFromSnapshot(snapshot);
   const layout = await computeUnitScopedTaskGraphLayout(
@@ -128,136 +126,21 @@ async function handleUnitLayoutRequest(
     unitId,
     telemetry ? { telemetry } : undefined,
   );
-  ctx.unitLayoutCache.set(unitId, layout);
-  sendJson(res, 200, layout);
+  sendJson(res, 200, { ...layout, runId: snapshot.runId, revision: snapshot.revision });
 }
 
-async function handleInspectRequest(
-  ctx: VisualizerRouteContext,
-  kind: InspectionEntityKind,
-  id: string,
-  invocationId: string | undefined,
-  includePriorGenerations: boolean,
-  res: ServerResponse,
-): Promise<void> {
-  try {
-    requireAvailableLedger(ctx.stateDir);
-    const payload: EntityInspectionPayload = ctx.stateDir
-      ? await loadEntityInspection(ctx.stateDir, kind, id, {
-          ...(invocationId !== undefined ? { invocationId } : {}),
-          includePriorGenerations,
-        })
-      : {
-          kind,
-          id,
-          title: `${kind} ${id}`,
-          invocations: [],
-          outputFormatted: '',
-          outputRaw: '',
-          outputTruncated: false,
-          attempts: [],
-          gates: [],
-          spans: [],
-          trace: [],
-          logs: [],
-        };
-    sendJson(res, 200, payload);
-  } catch (error) {
-    if (!sendLedgerError(res, error)) throw error;
-  }
-}
-
-async function handleTimelineRequest(
+function serveRecordedView(
   ctx: VisualizerRouteContext,
   res: ServerResponse,
-): Promise<void> {
-  try {
-    const snap = ctx.getCurrentSnapshot();
-    const payload: TimelinePayload = ctx.stateDir
-      ? await loadTimelinePayload(ctx.stateDir, {
-          fallbackProjectName: ctx.projectName,
-          maxConvergenceRounds: ctx.maxConvergenceRounds,
-          wideUnitThresholds: ctx.wideUnitThresholds,
-        })
-      : {
-          runId: snap.runId,
-          generation: snap.generation ?? 0,
-          activeWallTimeMs: snap.activeWallTimeMs ?? snap.wallTimeMs,
-          calendarSpanMs: snap.calendarSpanMs ?? snap.wallTimeMs,
-          pausedTimeMs: snap.pausedTimeMs ?? 0,
-          totalComputeMs: snap.totalComputeMs ?? 0,
-          totalGateMs: snap.totalGateMs ?? 0,
-          sessions: snap.sessions ?? [],
-          pauseGaps: [],
-          stages: snap.stages ?? [],
-          units: [],
-          breakdownByRole: [],
-          breakdownByModel: [],
-          breakdownByStage: [],
-        };
-    sendJson(res, 200, payload);
-  } catch (error) {
-    if (!sendLedgerError(res, error)) throw error;
+  load: (stateDir: string) => Promise<unknown>,
+): void {
+  if (!ctx.stateDir) {
+    sendJson(res, 404, { error: 'No run is configured' });
+    return;
   }
-}
-
-async function handleHistoryRequest(
-  ctx: VisualizerRouteContext,
-  res: ServerResponse,
-): Promise<void> {
-  try {
-    const snap = ctx.getCurrentSnapshot();
-    const payload: HistoryPayload = ctx.stateDir
-      ? await loadHistoryPayload(ctx.stateDir, {
-          fallbackProjectName: ctx.projectName,
-          maxConvergenceRounds: ctx.maxConvergenceRounds,
-          wideUnitThresholds: ctx.wideUnitThresholds,
-        })
-      : {
-          runId: snap.runId,
-          generation: snap.generation ?? 0,
-          sessions: snap.sessions ?? [],
-          safePoints: snap.safePoints,
-          invocations: [],
-          obligations: {
-            counts: { open: 0, discharged: 0, waived: 0, unverified: 0, total: 0 },
-            items: [],
-          },
-          failures: [],
-        };
-    sendJson(res, 200, payload);
-  } catch (error) {
-    if (!sendLedgerError(res, error)) throw error;
-  }
-}
-
-async function handleNodeDetailRequest(
-  ctx: VisualizerRouteContext,
-  mode: 'tasks' | 'units',
-  nodeId: string,
-  invocationId: string | undefined,
-  res: ServerResponse,
-): Promise<void> {
-  try {
-    requireAvailableLedger(ctx.stateDir);
-    const detail = ctx.stateDir
-      ? await loadNodeDetail(ctx.stateDir, mode, nodeId, invocationId)
-      : {
-          mode,
-          nodeId,
-          invocations: [],
-          outputFormatted: '',
-          outputRaw: '',
-          outputTruncated: false,
-          attempts: [],
-          gates: [],
-          logs: [],
-          trace: [],
-        };
-    sendJson(res, 200, detail);
-  } catch (error) {
-    if (!sendLedgerError(res, error)) throw error;
-  }
+  void load(ctx.stateDir).then(payload => sendJson(res, 200, payload)).catch((error: unknown) => {
+    if (!sendLedgerError(res, error)) sendJson(res, 500, { error: String(error) });
+  });
 }
 
 export function handleVisualizerRequest(
@@ -276,26 +159,22 @@ export function handleVisualizerRequest(
     return;
   }
 
-  if (path === '/' || path === '/index.html') {
-    const html = renderVisualizerPayloadHtml(ctx.getCurrentPayload(), {
-      liveEndpoint: '/api/events',
-      pollEndpoint: '/api/snapshot',
-    });
-    res.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-    });
-    res.end(html);
-    return;
-  }
-
-  if (path === '/api/snapshot') {
-    sendJson(res, 200, ctx.getLastPayloadJson());
-    return;
-  }
-
-  if (path === '/api/state') {
-    sendJson(res, 200, ctx.getLastStateJson());
+  if (path === '/' || path === '/index.html' || path === '/api/snapshot') {
+    void ctx.refreshSnapshot().then(() => {
+      if (path === '/api/snapshot') {
+        sendJson(res, 200, ctx.getLastPayloadJson());
+        return;
+      }
+      const html = renderVisualizerPayloadHtml(ctx.getCurrentPayload(), ctx.getInvalidation().state === 'preview' ? {} : {
+        liveEndpoint: '/api/events',
+        pollEndpoint: '/api/snapshot',
+      });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(html);
+    }).catch((error: unknown) => sendJson(res, 500, { error: String(error) }));
     return;
   }
 
@@ -306,7 +185,7 @@ export function handleVisualizerRequest(
       Connection: 'keep-alive',
     });
     res.flushHeaders();
-    res.write(`event: snapshot\ndata: ${ctx.getLastPayloadJson()}\n\n`);
+    if (!writeSseFrame(res, `event: revision\ndata: ${JSON.stringify(ctx.getInvalidation())}\n\n`)) return;
     ctx.clients.add(res);
     req.on('close', () => {
       ctx.clients.delete(res);
@@ -319,18 +198,63 @@ export function handleVisualizerRequest(
     return;
   }
 
-  if (path === '/api/timeline') {
-    void handleTimelineRequest(ctx, res);
-    return;
-  }
-
-  if (path === '/api/history') {
-    void handleHistoryRequest(ctx, res);
+  if (path === '/api/timeline' || path === '/api/history') {
+    const page = pageFromQuery(query);
+    if (!page) sendJson(res, 400, { error: 'Invalid page' });
+    else serveRecordedView(ctx, res, dir => path === '/api/timeline'
+      ? loadTimelinePayload(dir, {}, page) : loadHistoryPayload(dir, {}, page));
     return;
   }
 
   if (path === '/api/logs') {
     void handleLogsRequest(ctx, query, res);
+    return;
+  }
+
+  const convergence = /^\/api\/convergence\/([45])$/.exec(path);
+  if (convergence) {
+    const page = pageFromQuery(query);
+    if (!page || !ctx.stateDir) {
+      sendJson(res, page ? 404 : 400, { error: page ? 'No run is configured' : 'Invalid page' });
+      return;
+    }
+    void projectRunState(ctx.stateDir).then(snapshot => {
+      const view = convergence[1] === '4' ? snapshot?.stage4 : snapshot?.stage5;
+      const rounds = view?.rounds ?? [];
+      const to = Math.max(0, rounds.length - page.offset);
+      const from = Math.max(0, to - page.limit);
+      sendJson(res, 200, {
+        runId: snapshot?.runId, revision: snapshot?.revision, rounds: rounds.slice(from, to),
+        nextRoundOffset: from > 0 ? page.offset + page.limit : undefined,
+      });
+    }).catch((error: unknown) => {
+      if (!sendLedgerError(res, error)) sendJson(res, 500, { error: String(error) });
+    });
+    return;
+  }
+
+  const transcript = /^\/api\/evidence\/invocation\/([^/]+)$/.exec(path);
+  if (transcript) {
+    const root = ctx.stateDir;
+    if (!root) {
+      sendJson(res, 404, { error: 'No run is configured' });
+      return;
+    }
+    let id: string;
+    try {
+      id = decodeURIComponent(transcript[1]!);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid invocation ID encoding' });
+      return;
+    }
+    const { availability, data } = readRunLedger(join(root, 'run.db'), ledger => ledger.getInvocation(id));
+    if (availability.state === 'unreadable' || availability.state === 'unsupported') {
+      sendLedgerError(res, availability.error);
+    } else if (!data) {
+      sendJson(res, 404, { error: 'Invocation not recorded' });
+    } else {
+      void readInvocationTranscript(root, data.transcriptPath).then(tail => sendJson(res, 200, tail));
+    }
     return;
   }
 
@@ -343,7 +267,7 @@ export function handleVisualizerRequest(
       sendJson(res, 400, { error: 'Invalid unit ID encoding' });
       return;
     }
-    void handleUnitLayoutRequest(ctx, unitId, res);
+    void handleUnitLayoutRequest(ctx, unitId, res).catch((error: unknown) => sendJson(res, 500, { error: String(error) }));
     return;
   }
 
@@ -364,29 +288,14 @@ export function handleVisualizerRequest(
     const invocationId = query?.get('invocation') || undefined;
     const includePriorParam = query?.get('includePriorGenerations');
     const includePriorGenerations = includePriorParam === 'false' ? false : true;
-    void handleInspectRequest(
-      ctx,
-      rawKind as InspectionEntityKind,
-      entityId,
-      invocationId,
-      includePriorGenerations,
-      res,
-    );
-    return;
-  }
-
-  const nodeMatch = /^\/api\/node\/(tasks|units)\/(.+)$/.exec(path);
-  if (nodeMatch) {
-    const mode = nodeMatch[1] as 'tasks' | 'units';
-    let nodeId: string;
-    try {
-      nodeId = decodeURIComponent(nodeMatch[2]!);
-    } catch {
-      sendJson(res, 400, { error: 'Invalid node ID encoding' });
+    const page = pageFromQuery(query);
+    if (!page) {
+      sendJson(res, 400, { error: 'Invalid page' });
       return;
     }
-    const invocationId = query?.get('invocation') || undefined;
-    void handleNodeDetailRequest(ctx, mode, nodeId, invocationId, res);
+    serveRecordedView(ctx, res, dir => loadEntityInspection(dir, rawKind as InspectionEntityKind, entityId, {
+      invocationId, includePriorGenerations, ...page,
+    }));
     return;
   }
 

@@ -503,6 +503,25 @@ export async function finishRecoveryOp(
   return ledger.updateRecovery(recovery.id, { state: 'done' });
 }
 
+export async function resolveRewindEvidenceBindings(
+  host: Pick<GitReconcileHost, 'isAncestor'>,
+  ledger: RunLedger,
+  safePoint: SafePointRecord,
+): Promise<{ targetSafePointId: string; retainedSafePointIds: string[] }> {
+  const history = ledger.listSafePointHistory();
+  const targetIndex = history.findLastIndex(({ point }) => point.name === safePoint.name
+    && point.generation === safePoint.generation && point.commitOid === safePoint.commitOid);
+  const target = history[targetIndex];
+  if (!target) throw new Error(`Missing recorded safe-point binding for ${safePoint.name}`);
+  const retainedSafePointIds: string[] = [];
+  for (const entry of history.slice(0, targetIndex + 1)) {
+    if ((entry.activeLine || entry.id === target.id) && await host.isAncestor(entry.point.commitOid, safePoint.commitOid)) {
+      retainedSafePointIds.push(entry.id);
+    }
+  }
+  return { targetSafePointId: target.id, retainedSafePointIds };
+}
+
 export async function rewindToSafePointOp(
   host: GitReconcileHost,
   ledger: RunLedger,
@@ -536,7 +555,6 @@ export async function rewindToSafePointOp(
   }
   const tipCommit = await host.getTipCommit();
   await validatePreservedCertificates(host, safePoint.unitCerts);
-
   const recovery = await beginRecoveryOp(host, ledger, {
     id: `rewind:${safePointName}:${meta.generation}:${tipCommit}`,
     kind: 'rewind',
@@ -546,6 +564,7 @@ export async function rewindToSafePointOp(
     oldGeneration: meta.generation,
     targetCommit: safePoint.commitOid,
     treeOid: safePoint.treeOid,
+    ...await resolveRewindEvidenceBindings(host, ledger, safePoint),
     preservedUnitCerts: safePoint.unitCerts,
     preservedTasks: [],
   });

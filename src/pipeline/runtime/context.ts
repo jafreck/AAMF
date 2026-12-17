@@ -14,7 +14,6 @@ import type {
 } from '../../agents/index.js';
 import type { LanguagePack } from '../../languages/types.js';
 import type { Logger } from '../../logging/logger.js';
-import type { ProgressReporter } from '../../observability/index.js';
 import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../../spec/index.js';
 import type { ObligationLedger, OracleRunner } from '../../verification/index.js';
 import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
@@ -75,7 +74,6 @@ export interface RunServices {
   readonly languagePack: LanguagePack;
   readonly oracleRunner: OracleRunner;
   readonly obligationLedger: ObligationLedger;
-  readonly progress: ProgressReporter;
   readonly logger: Logger;
   readonly verification?: VerificationService;
   readonly migrationPolicy?: MigrationPolicy;
@@ -99,8 +97,10 @@ export interface RunServices {
     input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
       readonly generation?: number;
     },
-    fn: (spanId: string) => Promise<T>,
+    fn: (spanId: string, setResult: SpanResultSetter) => Promise<T>,
   ) => Promise<T>;
+  readonly getActivity?: () => ActivityContext | undefined;
+  readonly runInSpan?: <T>(spanId: string, generation: number, stage: number, fn: () => Promise<T>) => Promise<T>;
 }
 
 export interface PipelineStageState {
@@ -136,7 +136,8 @@ export interface PipelineContext extends RunServices, RunIdentity, PipelineStage
 
 export type SpanContext = Pick<RunServices, 'withSpan'>;
 
-export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpServers'> {
+export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpServers'>,
+  Pick<RunServices, 'withSpan' | 'getActivity'> {
   readonly launcher: Pick<AgentLauncher, 'launch'>;
   readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
 }
@@ -153,8 +154,11 @@ export function launchStageAgent<R extends AgentRole>(
   ctx: StageAgentContext,
   { workspace, readOnlyDirs, ...request }: StageAgentRequest<R>,
 ) {
-  return ctx.launcher.launch<R>({
+  const launch = (spanId?: string) => ctx.launcher.launch<R>({
     ...request,
+    spanId,
+    attemptId: activity?.attemptTaskId === request.taskId ? activity?.attemptId : undefined,
+    ...(activity?.lifecycle !== undefined ? { ledgerTaskId: null } : {}),
     cwd: typeof workspace === 'string' ? workspace : workspace.path,
     ...(typeof workspace === 'string' ? { writableDirs: [] } : {
       writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
@@ -164,6 +168,20 @@ export function launchStageAgent<R extends AgentRole>(
     mcpServers: ctx.getMcpServers(),
     signal: ctx.signal,
   });
+  const activity = ctx.getActivity?.();
+  if (activity?.stage === request.stage && activity.generation === request.generation
+    && (activity.unitId === undefined || activity.unitId === request.unitId)
+    && (activity.taskId === undefined || activity.taskId === request.taskId)) {
+    return launch(activity.spanId);
+  }
+  return runWithSpan(ctx, {
+    stage: request.stage,
+    generation: request.generation,
+    kind: 'agent-request',
+    label: request.role,
+    unitId: request.unitId,
+    taskId: activity?.lifecycle === undefined ? request.taskId : undefined,
+  }, spanId => launch(spanId || undefined));
 }
 
 /**
@@ -176,10 +194,11 @@ export async function runWithSpan<T>(
   input: Omit<Parameters<RunLedger['startSpan']>[0], 'sessionId' | 'generation'> & {
     readonly generation?: number;
   },
-  fn: (spanId: string) => Promise<T>,
+  fn: (spanId: string, setResult: SpanResultSetter) => Promise<T>,
 ): Promise<T> {
   if (ctx.withSpan) {
     return ctx.withSpan(input, fn);
   }
-  return fn('');
+  return fn('', () => undefined);
 }
+import type { ActivityContext, SpanResultSetter } from './capabilities.js';

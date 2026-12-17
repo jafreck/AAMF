@@ -177,7 +177,8 @@ async function runUnitDeterministicGatesImpl(
   }
 
   const runner = new GateRunner({ waivers: policy.waivers });
-  const summary = await runner.runAll(treeOid, steps);
+  const summary = await runRecordedGateExecution(ctx, ctx.getGeneration(),
+    { stage: 3, kind: 'unit', id: unit.id, treeOid }, () => runner.runAll(treeOid, steps));
   const slicePassed = hasSliceOracle && summary.results.some((r) => r.gateName === `oracle-slice:${unit.id}` && r.passed);
   const unitOraclePassed = hasUnitOracle && summary.results.some((r) => r.gateName === `oracle-unit:${unit.id}` && r.passed);
   const evidenceClass: EvidenceClass = slicePassed
@@ -398,3 +399,4 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
 
   return finalizeUnitCertification(runtime, remainingFindings, latestAuditResults);
 }
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';

@@ -464,7 +464,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       readonly wallTimeToFirstUnitMs: number;
       readonly totalWallMs: number;
       readonly mergeQueueWaitMs: number;
-      readonly discardedCandidates: number;
+      readonly failedTaskAttempts: number;
       readonly effectiveParallelWidth: number;
       readonly serializationRatio: number;
       readonly taskAuditorInvocations: number;
@@ -850,7 +850,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         wallTimeToFirstUnitMs,
         totalWallMs,
         mergeQueueWaitMs: report.execution.mergeQueueWaitMs,
-        discardedCandidates: report.execution.discardedCandidates,
+        failedTaskAttempts: report.execution.failedTaskAttempts,
         effectiveParallelWidth: report.execution.effectiveParallelWidth,
         serializationRatio: report.execution.serializationRatio,
         taskAuditorInvocations,
@@ -909,7 +909,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       expect(run.wallTimeToFirstUnitMs).toBeGreaterThanOrEqual(0);
       expect(run.wallTimeToFirstUnitMs).toBeLessThanOrEqual(run.totalWallMs + 50);
       expect(run.mergeQueueWaitMs).toBeGreaterThanOrEqual(0);
-      expect(run.discardedCandidates).toBeGreaterThanOrEqual(1); // at least high-risk attempt 1 rejected
+      expect(run.failedTaskAttempts).toBeGreaterThanOrEqual(1); // at least high-risk attempt 1 rejected
       expect(run.effectiveParallelWidth).toBeGreaterThan(1);
       expect(run.prefixReuseByUnit['compress']!.tasks).toBe(3);
       expect(run.prefixReuseByUnit['compress']!.uniqueL1).toBe(1);

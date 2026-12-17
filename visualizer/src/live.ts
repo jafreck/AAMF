@@ -5,16 +5,20 @@
  * @module visualizer/live
  */
 
-import { tickStage4LiveDurations } from './convergence.js';
-import { byId, fmtCompact, fmtDuration, isOnline } from './dom.js';
-import { inspectEntity } from './inspector.js';
+import { byId, isOnline } from './dom.js';
+import { inspectEntity, renderInspector } from './inspector.js';
 import {
-  computeLiveActiveWallMs,
   resolveClientRunStatus,
   snapshotDataKey,
 } from './state.js';
 import type { ConnectionState, TaskGraphLayout, VisualizerPayload, VisualizerState } from './types.js';
 import { renderHeaderAndRail, renderWorkspaces } from './views.js';
+import type { RunInvalidation } from '../../src/observability/progress-types.js';
+import type { TranscriptTail } from '../../src/observability/inspector/types.js';
+import { isCurrentView, type ViewRevision } from './revision.js';
+
+const advertisedRevision = new WeakMap<VisualizerState, RunInvalidation>();
+const queuedSnapshot = new WeakSet<VisualizerState>();
 
 export function setConnectionStatus(state: VisualizerState, status: ConnectionState): void {
   state.connectionState = status;
@@ -25,10 +29,10 @@ export function setConnectionStatus(state: VisualizerState, status: ConnectionSt
   if (status === 'live') {
     const activeWatch = runStatus === 'running' || runStatus === 'waiting';
     pill.classList.add(activeWatch ? 'pill-live' : 'pill-watching');
-    pill.innerHTML = `${activeWatch ? '<span class="live-dot"></span>' : ''}<span>LIVE</span>`;
+    pill.innerHTML = '<span>VISUALIZER CONNECTED</span>';
   } else if (status === 'reconnecting') {
     pill.classList.add('pill-reconnecting');
-    pill.innerHTML = '<span>RECONNECTING…</span>';
+    pill.innerHTML = '<span>STALE · RECONNECTING…</span>';
   } else {
     pill.classList.add('pill-static');
     pill.innerHTML = '<span>STATIC SNAPSHOT</span>';
@@ -53,11 +57,25 @@ export function applyIncomingPayload(
   hooks: ApplyPayloadHooks = {},
 ): boolean {
   const prevStage = state.current.snapshot.currentStage;
+  const before = state.current.snapshot;
+  if (next.snapshot.runId === before.runId && next.snapshot.revision !== undefined
+    && before.revision !== undefined && next.snapshot.revision < before.revision) return false;
+  if (next.snapshot.runId !== before.runId) {
+    state.selectedEntity = null;
+    state.scopedUnitLayout = null;
+    state.scopedUnitId = null;
+  }
   const prevDataKey = snapshotDataKey(state.current.snapshot);
   state.current = next;
   state.snapshotReceivedAtMs = Date.now();
   const nextDataKey = snapshotDataKey(next.snapshot);
-  const dataChanged = nextDataKey !== prevDataKey;
+  const dataChanged = before.runId !== next.snapshot.runId || before.revision !== next.snapshot.revision || nextDataKey !== prevDataKey;
+  if (dataChanged) {
+    state.historyData = null;
+    state.timelineData = null;
+    state.inspectedDetail = null;
+    state.inspectReqSeq++;
+  }
 
   if (prevStage < 5 && next.snapshot.currentStage >= 5 && !state.selectedEntity) {
     state.focusedStage = 5;
@@ -89,7 +107,7 @@ export function applyIncomingPayload(
     const targetUnit = state.scopedUnitId;
     const seq = ++state.unitLayoutReqSeq;
     void doFetch(`/api/layout/unit/${encodeURIComponent(targetUnit)}`)
-      .then((r) => (r.ok ? (r.json() as Promise<TaskGraphLayout>) : null))
+      .then((r) => (r.ok ? (r.json() as Promise<TaskGraphLayout & ViewRevision>) : null))
       .then((l) => {
         if (
           seq !== state.unitLayoutReqSeq
@@ -98,6 +116,7 @@ export function applyIncomingPayload(
         ) {
           return;
         }
+        if (l && !isCurrentView(state, l)) return;
         if (l) state.scopedUnitLayout = l;
         doWorkspaces(state, false, { liveTick: true, dataChanged });
       })
@@ -135,22 +154,29 @@ export function pollSnapshotOnce(
   state: VisualizerState,
   fetchImpl: typeof fetch = fetch,
 ): void {
-  if (!state.config.pollEndpoint || state.pollInFlight) return;
+  if (!state.config.pollEndpoint) return;
+  if (state.pollInFlight) {
+    queuedSnapshot.add(state);
+    return;
+  }
+  const requested = advertisedRevision.get(state);
   state.pollInFlight = true;
   void fetchImpl(state.config.pollEndpoint)
     .then((r) => (r.ok ? (r.json() as Promise<VisualizerPayload>) : null))
     .then((next) => {
       if (next && next.snapshot) {
-        applyIncomingPayload(
-          state,
-          next,
-          !state.config.liveEndpoint || typeof EventSource === 'undefined',
-        );
+        const latest = advertisedRevision.get(state);
+        const { runId, revision, ledgerDegradation } = next.snapshot;
+        if (latest?.state === 'ready' && !ledgerDegradation
+          && (latest.runId !== runId || (revision ?? -1) < latest.revision)) return;
+        if (latest !== requested && latest?.state !== 'ready') return;
+        applyIncomingPayload(state, next, !ledgerDegradation);
       }
     })
-    .catch(() => {})
+    .catch(() => setConnectionStatus(state, 'reconnecting'))
     .finally(() => {
       state.pollInFlight = false;
+      if (queuedSnapshot.delete(state) || advertisedRevision.get(state) !== requested) pollSnapshotOnce(state, fetchImpl);
     });
 }
 
@@ -160,21 +186,29 @@ export function startFallbackPolling(state: VisualizerState): void {
 }
 
 export function connectLiveUpdates(state: VisualizerState): void {
+  state.requestSnapshot = () => pollSnapshotOnce(state);
   if (state.config.liveEndpoint && typeof EventSource !== 'undefined') {
     const es = new EventSource(state.config.liveEndpoint);
-    es.addEventListener('snapshot', (ev) => {
+    es.addEventListener('revision', (ev) => {
       try {
         const msg = ev as MessageEvent<string>;
-        const next = JSON.parse(msg.data) as VisualizerPayload;
+        const next = JSON.parse(msg.data) as RunInvalidation;
+        const snapshot = state.current.snapshot;
+        advertisedRevision.set(state, next);
         stopFallbackPolling(state);
-        applyIncomingPayload(state, next, true);
+        if (next.state !== 'ready' || next.runId !== snapshot.runId || next.revision > (snapshot.revision ?? -1)
+          || snapshot.ledgerDegradation !== undefined) {
+          if (next.state === 'unreadable' || next.state === 'unsupported') setConnectionStatus(state, 'reconnecting');
+          pollSnapshotOnce(state);
+        } else {
+          setConnectionStatus(state, 'live');
+        }
       } catch {
         // Ignore malformed SSE frames
       }
     });
     es.onopen = () => {
       stopFallbackPolling(state);
-      setConnectionStatus(state, 'live');
     };
     es.onerror = () => {
       setConnectionStatus(state, 'reconnecting');
@@ -189,29 +223,36 @@ export function connectLiveUpdates(state: VisualizerState): void {
 export function startLiveClocks(state: VisualizerState): void {
   if (!isOnline(state.config)) return;
 
-  setInterval(() => {
-    const s = state.current.snapshot;
-    const rs = resolveClientRunStatus(s);
-    if (rs === 'running') {
-      const timeVal = byId('kpi-active-time');
-      if (timeVal) timeVal.textContent = fmtDuration(computeLiveActiveWallMs(state));
-      tickStage4LiveDurations(state);
-      document.querySelectorAll<HTMLElement>('.live-agent-clock[data-started-at]').forEach((el) => {
-        const st = Date.parse(el.dataset.startedAt ?? '');
-        if (Number.isFinite(st)) el.textContent = fmtCompact(Math.max(0, Date.now() - st));
-      });
-    }
-  }, 1000);
-
+  let transcriptInFlight = false;
   setInterval(() => {
     if (!state.selectedEntity || state.inspectorTab !== 'output' || !state.inspectedDetail) return;
     const targetInvId = state.selectedInvocationId ?? state.inspectedDetail.selectedInvocationId;
-    const activeInv = (state.inspectedDetail.invocations ?? []).find((i) => i.id === targetInvId);
-    if (activeInv && activeInv.status === 'running') {
-      void inspectEntity(state, state.selectedEntity.kind, state.selectedEntity.id, {
-        silent: true,
-        invocationId: activeInv.id,
-      });
-    }
+    if (!targetInvId || transcriptInFlight) return;
+    const request = state.inspectReqSeq;
+    transcriptInFlight = true;
+    void fetch(`/api/evidence/invocation/${encodeURIComponent(targetInvId)}`)
+      .then(async response => {
+        const detail = state.inspectedDetail;
+        if (!response.ok || !detail || request !== state.inspectReqSeq) return;
+        const tail = await response.json() as TranscriptTail;
+        if (state.inspectedDetail !== detail || request !== state.inspectReqSeq || state.inspectorTab !== 'output') return;
+        const next = {
+          ...detail,
+          evidenceState: tail.state,
+          outputRaw: tail.state === 'available' ? tail.raw : '',
+          outputFormatted: tail.state === 'available' ? tail.formatted : '',
+          outputTruncated: tail.state === 'available' && tail.truncated,
+        };
+        if (next.evidenceState === detail.evidenceState && next.outputRaw === detail.outputRaw
+          && next.outputTruncated === detail.outputTruncated) return;
+        state.inspectedDetail = next;
+        renderInspector(state);
+      })
+      .catch(() => {
+        if (request !== state.inspectReqSeq || !state.inspectedDetail) return;
+        state.inspectedDetail = { ...state.inspectedDetail, evidenceState: 'unreadable' };
+        renderInspector(state);
+      })
+      .finally(() => { transcriptInFlight = false; });
   }, 2000);
 }

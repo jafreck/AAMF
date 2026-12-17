@@ -21,13 +21,7 @@ export function resolveClientRunStatus(snap?: ProgressSnapshot | null): RunProce
   if (snap?.runStatus) return snap.runStatus;
   if (!snap || snap.runId === 'waiting') return 'waiting';
   if (snap.runId === 'plan-preview') return 'plan-preview';
-  if (
-    Array.isArray(snap.safePoints)
-    && snap.safePoints.some((sp) => sp.name === 'final' && sp.activeLine !== false)
-  ) {
-    return 'completed';
-  }
-  return 'running';
+  return 'unknown';
 }
 
 export function receiptDataKey(s: ProgressSnapshot): string {
@@ -152,7 +146,10 @@ export function buildOfflineUnitScopedLayout(
   const edges = all.edges.filter((e) => idSet.has(e.from) && idSet.has(e.to));
   const counts: Record<TaskVisualState, number> = {
     integrated: 0,
+    prepared: 0,
     running: 0,
+    unknown: 0,
+    interrupted: 0,
     ready: 0,
     pending: 0,
     blocked: 0,
@@ -160,7 +157,10 @@ export function buildOfflineUnitScopedLayout(
   };
   const planned: Record<TaskVisualState, number> = {
     integrated: 0,
+    prepared: 0,
     running: 0,
+    unknown: 0,
+    interrupted: 0,
     ready: 0,
     pending: 0,
     blocked: 0,
@@ -296,12 +296,12 @@ export function createInitialState(
     logsWarnErrorOnly: false,
     activeNowOpen: false,
 
-    timelineData: null,
+    timelineData: config.offlineViews?.timeline ?? null,
     timelineLedgerError: '',
     timelineGranularity: 'units',
     timelineSort: 'start',
 
-    historyData: null,
+    historyData: config.offlineViews?.history ?? null,
     historyLedgerError: '',
     historySubTab: 'sessions',
     invSearch: '',

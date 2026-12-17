@@ -12,7 +12,6 @@ import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../..
 import { formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../src/verification/workspace/index.js';
 import { GateRunner } from '../../src/verification/gate-runner.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
-import { convergenceGatePredicate, convergenceSpanKinds } from '../../src/observability/convergence/projection.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
 import { IntegrationCursor, stageInput } from '../../src/pipeline/runtime/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
@@ -43,10 +42,6 @@ describe('shared workspace services', () => {
     ]);
     expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'final', undefined, { waiverScope: 'stage5' })[2]?.waiverScope).toBe('stage5');
     expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'neutral')[2]?.waiverScope).toBeUndefined();
-    expect(convergenceGatePredicate(4)).toContain("id LIKE 'stage4:%'");
-    expect(convergenceGatePredicate(5)).toContain("id LIKE 'stage5:%'");
-    expect(convergenceSpanKinds(4)).toContain('stage4-wave');
-    expect(convergenceSpanKinds(5)).toContain('stage5-audit-shard');
   });
 
   it('preserves the legacy Stage 4 waiver for Stage 5 without making it a generic default', async () => {
@@ -83,8 +78,8 @@ describe('shared workspace services', () => {
     expect(formatDiagnosticExcerpt({ ...pack, commandOutput: 'abc def' }, 4)).toBe('abc...');
     const recordGateResult = vi.fn();
     const result = { gateName: 'test', tier: 2 as const, treeOid: 'tree', passed: false, durationMs: 3, findings: [], deferred: true, deferralReason: 'later', evidence: { gateKind: 'test' } };
-    recordGateResultsToLedger({ ledger: { recordGateResult }, sessionId: 'session' }, 1, 'unit', 'u', [result]);
-    recordGateResultsToLedger({ ledger: { recordGateResult } }, 2, 'stage', 'verified', [result], { idPrefix: 'stage5' });
+    recordGateResultsToLedger({ ledger: { recordGateResult, getGateResult: vi.fn(), beginVerification: vi.fn(), endVerification: vi.fn() }, sessionId: 'session' }, 1, 'unit', 'u', [result]);
+    recordGateResultsToLedger({ ledger: { recordGateResult, getGateResult: vi.fn(), beginVerification: vi.fn(), endVerification: vi.fn() } }, 2, 'stage', 'verified', [result], { idPrefix: 'stage5' });
     expect(recordGateResult).toHaveBeenNthCalledWith(1, 1, {
       id: expect.stringMatching(/^unit:u:test:[0-9a-f]{8}$/), scopeKind: 'unit', scopeId: 'u', gateName: 'test', treeOid: 'tree', passed: false, durationMs: 3, findings: [], deferred: true, deferralReason: 'later', evidence: { gateKind: 'test' }, sessionId: 'session',
     });

@@ -1,7 +1,8 @@
 import type { CostSummary, UsageCoverage } from '../workspace/ledger/types.js';
 
 export function formatUsageCoverage(coverage: UsageCoverage): string {
-  return `${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.unknown} unknown`;
+  return `${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.unknown} unknown`
+    + (coverage.pending ? `, ${coverage.pending} pending` : '');
 }
 
 export function formatInspectCost(cost: CostSummary): string {

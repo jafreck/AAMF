@@ -117,4 +117,6 @@ npx aamf visualize -c migration.config.json [--plan .aamf/plan/frozen-plan.json]
 
 Start `visualize` before or during `run`/`resume` to follow live progress; it also works after the migration exits. Use `--plan <path>` without `-c` to preview a plan before running.
 
+Use `--output dashboard.html` to save a self-contained snapshot (up to 50 MiB). Raw migration logs and agent transcripts are not included. The current ledger schema requires a fresh state directory when starting a migration with an older `run.db`.
+
 For full configuration options, policy controls, language pack overrides, and coverage thresholds, see [docs/configuration.md](docs/configuration.md).

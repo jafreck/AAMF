@@ -9,18 +9,13 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { hostname } from 'node:os';
-import { join } from 'node:path';
 import { FlowRunner } from '@cadre-dev/framework/flow';
-import { reconcileOrphanedAgentMetaFiles } from '../../agents/index.js';
 import type { Logger } from '../../logging/logger.js';
 import type { MigrationSpec } from '../../spec/index.js';
 import {
-  bestEffortCleanup,
-  bestEffortObservability,
   formatErrorMessage,
 } from '../../util/error-policy.js';
-import type { RunLedger, SessionCommand, SessionExitStatus } from '../../workspace/index.js';
+import type { EndSessionInput } from '../../workspace/index.js';
 import type { PipelineRecipe } from '../flow.js';
 import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import type { PipelineContext } from './context.js';
@@ -31,7 +26,7 @@ import {
 } from './contracts.js';
 import {
   acquireRunLocks,
-  closeRuntimeResources,
+  drainRuntimeResources,
   openRuntimeResources,
   type OpenResourcesInput,
   type OpenedRuntimeResources,
@@ -41,21 +36,14 @@ import {
 export type { OpenedRuntimeResources, RuntimeResourceOptions };
 export { computeSpecPlanHash } from './resources.js';
 
-const SESSION_HEARTBEAT_INTERVAL_MS = 10_000;
-
 export interface ActiveSessionHandle {
   readonly sessionId: string;
-  end(status: Exclude<SessionExitStatus, 'running'>, reason?: string): void;
+  end(status: EndSessionInput['status'], reason?: string, runStatus?: EndSessionInput['runStatus']): void;
 }
 
 export interface RuntimeSessionContext {
-  readonly sessionId: string;
-  readonly lockAcquiredAt: string;
   readonly resources: OpenedRuntimeResources;
-  readonly beginSession: (input: {
-    readonly command: SessionCommand;
-    readonly fromSafePoint?: string;
-  }) => ActiveSessionHandle;
+  readonly session: ActiveSessionHandle;
 }
 
 export interface ExecuteFlowSessionInput {
@@ -71,81 +59,7 @@ export interface ExecuteFlowSessionInput {
   readonly signal?: AbortSignal;
   readonly fromSafePoint?: string;
   readonly freezeExistingBaseline?: boolean;
-  readonly prepare: (sessionCtx: RuntimeSessionContext) => Promise<ActiveSessionHandle>;
-}
-
-export async function reconcilePriorTelemetry(
-  stateDir: string,
-  ledger: RunLedger,
-  sessionId: string,
-  lockAcquiredAt: string,
-  logger: Logger,
-): Promise<void> {
-  await bestEffortObservability(
-    'reconcile dead sessions',
-    () => {
-      ledger.reconcileDeadSessions({ excludeSessionId: sessionId });
-    },
-    logger,
-  );
-  await bestEffortCleanup(
-    'reconcile orphaned agent metadata files',
-    () =>
-      reconcileOrphanedAgentMetaFiles(join(stateDir, 'logs', 'agents'), {
-        currentSessionId: sessionId,
-        lockAcquiredAt,
-      }),
-    logger,
-  );
-}
-
-export function beginRuntimeSession(
-  resources: Pick<OpenedRuntimeResources, 'ledger' | 'ctx'>,
-  input: {
-    readonly sessionId: string;
-    readonly command: SessionCommand;
-    readonly fromSafePoint?: string;
-    readonly logger: Logger;
-  },
-): ActiveSessionHandle {
-  resources.ledger.startSession({
-    sessionId: input.sessionId,
-    generation: resources.ctx.getGeneration(),
-    pid: process.pid,
-    hostname: hostname(),
-    command: input.command,
-    ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
-  });
-
-  const timer = setInterval(() => {
-    try {
-      resources.ledger.heartbeatSession(input.sessionId, {
-        mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
-      });
-    } catch (error) {
-      input.logger.debug(`Session heartbeat failed (${input.sessionId}): ${formatErrorMessage(error)}`);
-    }
-  }, SESSION_HEARTBEAT_INTERVAL_MS);
-  timer.unref();
-
-  let ended = false;
-  return {
-    sessionId: input.sessionId,
-    end: (status, reason) => {
-      clearInterval(timer);
-      if (ended) return;
-      ended = true;
-      try {
-        resources.ledger.endSession(input.sessionId, {
-          status,
-          ...(reason !== undefined ? { reason } : {}),
-          mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
-        });
-      } catch (error) {
-        input.logger.debug(`Session finalization failed (${input.sessionId}): ${formatErrorMessage(error)}`);
-      }
-    },
-  };
+  readonly prepare: (sessionCtx: RuntimeSessionContext) => Promise<void>;
 }
 
 export async function withRuntimeSession<T>(
@@ -160,7 +74,6 @@ export async function withRuntimeSession<T>(
     logger: input.logger,
   });
   const sessionId = randomUUID();
-  const lockAcquiredAt = new Date().toISOString();
   const resources = await openRuntimeResources({
     ...input,
     sessionId,
@@ -169,55 +82,45 @@ export async function withRuntimeSession<T>(
     throw error;
   });
 
-  let activeSession: ActiveSessionHandle | undefined;
+  let outcome: EndSessionInput | undefined;
+  const session: ActiveSessionHandle = {
+    sessionId,
+    end: (status, reason, runStatus) => {
+      if (outcome) throw new Error('Runtime already supplied a session outcome');
+      outcome = { status, reason, runStatus };
+    },
+  };
+  const persist = (input: EndSessionInput) => resources.ledger.endSession(sessionId, {
+    ...input, mergeMetrics: resources.ctx.mergeQueue.getMetrics(),
+  });
   try {
-    await reconcilePriorTelemetry(
-      input.stateDir,
-      resources.ledger,
-      sessionId,
-      lockAcquiredAt,
-      input.logger,
-    );
-    return await fn({
-      sessionId,
-      lockAcquiredAt,
-      resources,
-      beginSession: (sessionInput) => {
-        activeSession = beginRuntimeSession(resources, {
-          sessionId,
-          command: sessionInput.command,
-          ...(sessionInput.fromSafePoint !== undefined
-            ? { fromSafePoint: sessionInput.fromSafePoint }
-            : {}),
-          logger: input.logger,
-        });
-        return activeSession;
-      },
-    });
-  } catch (err) {
-    activeSession?.end(
-      input.signal?.aborted ? 'stopped' : 'failed',
-      formatErrorMessage(err),
-    );
-    throw err;
+    let result: T;
+    try {
+      result = await fn({ resources, session });
+      if (!outcome) throw new Error('Runtime returned without a session outcome');
+    } catch (error) {
+      await drainRuntimeResources(resources, input.logger);
+      const cancelled = Boolean(input.signal?.aborted);
+      const runStatus = input.command === 'run' || input.command === 'resume'
+        ? cancelled ? 'cancelled' : 'failed' : undefined;
+      persist(outcome?.status === 'failed' || outcome?.runStatus === 'cancelled' ? outcome : {
+        status: cancelled ? 'stopped' : 'failed', reason: formatErrorMessage(error), runStatus,
+      });
+      throw error;
+    }
+    await drainRuntimeResources(resources, input.logger);
+    persist(outcome);
+    return result;
   } finally {
-    activeSession?.end(input.signal?.aborted ? 'stopped' : 'failed', 'Session terminated');
-    await closeRuntimeResources(resources, input.logger);
-    await locks.release();
-  }
-}
-
-function updateRunStatusBestEffort(
-  resources: OpenedRuntimeResources,
-  status: 'cancelled' | 'failed',
-  logger: Logger,
-): void {
-  try {
-    resources.ledger.updateRunStatus(resources.ctx.getGeneration(), status);
-  } catch (error) {
-    logger.warn(
-      `Failed to update ledger run status to "${status}": ${formatErrorMessage(error)}`,
-    );
+    try {
+      await resources.closeDiagnostics();
+    } finally {
+      try {
+        resources.ledger.close();
+      } finally {
+        await locks.release();
+      }
+    }
   }
 }
 
@@ -233,6 +136,7 @@ export async function executeFlowSession(
 
   return withRuntimeSession(
     {
+      command,
       runId,
       spec: input.spec,
       stateDir,
@@ -245,91 +149,45 @@ export async function executeFlowSession(
       fromSafePoint: input.fromSafePoint,
     },
     async (sessionCtx) => {
-      const { resources } = sessionCtx;
-      let session: ActiveSessionHandle | undefined;
-      try {
-        session = await input.prepare(sessionCtx);
+      const { resources, session } = sessionCtx;
+      await input.prepare(sessionCtx);
 
-        const flow = recipe.buildFlow(resources.ctx);
-        const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-          ledger: resources.ledger,
-          gitRepo: resources.gitRepo,
-          getExpectedGeneration: () => resources.ctx.getGeneration(),
-        });
+      const flow = recipe.buildFlow(resources.ctx);
+      const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
+        ledger: resources.ledger,
+        gitRepo: resources.gitRepo,
+        getExpectedGeneration: () => resources.ctx.getGeneration(),
+      });
 
-        const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
-          checkpoint,
-          signal,
-        });
-        if (result.status !== 'completed') {
-          const flowLabel = command === 'resume' ? 'Resumed migration flow' : 'Migration flow';
-          const message =
-            result.error?.message
-            ?? `${flowLabel} "${flow.id}" ended with status "${result.status}"`;
-          const isCancelled = Boolean(signal?.aborted) || result.status === 'cancelled';
-          updateRunStatusBestEffort(resources, isCancelled ? 'cancelled' : 'failed', logger);
-          session.end(isCancelled ? 'stopped' : 'failed', message);
-          resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-          await bestEffortObservability(
-            'write flow failure progress snapshot',
-            () => resources.ctx.progress.writeSnapshot(stateDir),
-            logger,
-          );
-          throw new Error(
-            `${flowLabel} "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
-          );
-        }
-
-        const generation = resources.ctx.getGeneration();
-        const finalSp = resources.ledger.getSafePoint('final');
-        const hasActiveFinal = finalSp !== undefined && finalSp.generation === generation;
-        const ledgerStatus = resources.ledger.getRunMeta()?.status;
-        const isFullyCompleted =
-          targetBoundary.kind === 'final'
-          || hasActiveFinal
-          || ledgerStatus === 'completed';
-
-        if (isFullyCompleted) {
-          if (ledgerStatus !== 'completed') {
-            resources.ledger.updateRunStatus(generation, 'completed');
-          }
-          session.end('completed');
-          resources.ctx.progress.setRunStatus('completed');
-          await bestEffortObservability(
-            'write completed progress snapshot',
-            () => resources.ctx.progress.writeSnapshot(stateDir),
-            logger,
-          );
-          return {
-            runId,
-            generation,
-            status: 'completed',
-            stage0: resources.ctx.stage0,
-            stage1: resources.ctx.stage1,
-            stage2: resources.ctx.stage2,
-            stage3: resources.ctx.stage3,
-            stage4: resources.ctx.stage4,
-            stage5: resources.ctx.stage5,
-          };
-        }
-
-        const stopReason = `Stopped cleanly at --until ${until}`;
-        if (ledgerStatus !== 'stopped') {
-          resources.ledger.updateRunStatus(generation, 'stopped');
-        }
-        session.end('stopped', stopReason);
-        resources.ctx.progress.setRunStatus('stopped', stopReason);
-        await bestEffortObservability(
-          'write stopped progress snapshot',
-          () => resources.ctx.progress.writeSnapshot(stateDir),
-          logger,
+      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
+        checkpoint,
+        signal,
+      });
+      if (result.status !== 'completed') {
+        const flowLabel = command === 'resume' ? 'Resumed migration flow' : 'Migration flow';
+        const message =
+          result.error?.message
+          ?? `${flowLabel} "${flow.id}" ended with status "${result.status}"`;
+        const isCancelled = Boolean(signal?.aborted) || result.status === 'cancelled';
+        session.end(isCancelled ? 'stopped' : 'failed', message, isCancelled ? 'cancelled' : 'failed');
+        throw new Error(
+          `${flowLabel} "${flow.id}" ended with status "${result.status}": ${result.error?.message ?? 'unknown error'}`,
         );
+      }
+
+      const generation = resources.ctx.getGeneration();
+      const finalSp = resources.ledger.getSafePoint('final');
+      const hasActiveFinal = finalSp !== undefined && finalSp.generation === generation;
+      const isFullyCompleted =
+        targetBoundary.kind === 'final'
+        || hasActiveFinal;
+
+      if (isFullyCompleted) {
+        session.end('completed', undefined, 'completed');
         return {
           runId,
           generation,
-          status: 'stopped',
-          ...(until !== undefined ? { stoppedAt: until } : {}),
-          stopReason,
+          status: 'completed',
           stage0: resources.ctx.stage0,
           stage1: resources.ctx.stage1,
           stage2: resources.ctx.stage2,
@@ -337,22 +195,23 @@ export async function executeFlowSession(
           stage4: resources.ctx.stage4,
           stage5: resources.ctx.stage5,
         };
-      } catch (err) {
-        const message = formatErrorMessage(err);
-        const isCancelled = Boolean(signal?.aborted);
-        session?.end(isCancelled ? 'stopped' : 'failed', message);
-        const currentStatus = resources.ctx.progress.getSnapshot().runStatus;
-        if (currentStatus !== 'failed' && currentStatus !== 'stopped') {
-          updateRunStatusBestEffort(resources, isCancelled ? 'cancelled' : 'failed', logger);
-          resources.ctx.progress.setRunStatus(isCancelled ? 'stopped' : 'failed', message);
-          await bestEffortObservability(
-            'write error progress snapshot',
-            () => resources.ctx.progress.writeSnapshot(stateDir),
-            logger,
-          );
-        }
-        throw err;
       }
+
+      const stopReason = `Stopped cleanly at --until ${until}`;
+      session.end('stopped', stopReason, 'stopped');
+      return {
+        runId,
+        generation,
+        status: 'stopped',
+        ...(until !== undefined ? { stoppedAt: until } : {}),
+        stopReason,
+        stage0: resources.ctx.stage0,
+        stage1: resources.ctx.stage1,
+        stage2: resources.ctx.stage2,
+        stage3: resources.ctx.stage3,
+        stage4: resources.ctx.stage4,
+        stage5: resources.ctx.stage5,
+      };
     },
   );
 }

@@ -390,7 +390,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       const planCli = makeHarness();
       await planCli.cli.parseAsync(['visualize', '--plan', planFile, '--output', planExportHtml], { from: 'user' });
       const planHtml = await readFile(planExportHtml, 'utf-8');
-      expect(planHtml).toContain('data-node-id="core"');
+      expect(planHtml).toContain('"unitId":"core"');
       expect(planHtml).toContain('"taskId":"t1"');
       expect(planHtml).toContain('PLAN PREVIEW');
       expect(planCli.exitCodes).toEqual([]);

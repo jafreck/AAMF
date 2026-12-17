@@ -497,7 +497,6 @@ export async function runStage5DiffConfirmation(
             },
           });
 
-          ctx.progress.notify();
           launched = await launchStageAgent(ctx, {
             role: 'auditor',
             stage: 5,

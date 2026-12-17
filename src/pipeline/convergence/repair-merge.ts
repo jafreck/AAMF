@@ -9,7 +9,6 @@ import type {
   RunPlanContext,
   SessionContext,
 } from '../runtime/capabilities.js';
-import type { ProgressReporter } from '../../observability/progress.js';
 import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
@@ -60,7 +59,6 @@ export async function verifyRepairCandidate(
       stage,
       warmCache: true,
       changedManifestPaths,
-      recordInLedger: false,
       promoteCacheSeed: true,
     });
     return { ...result, treeOid };
@@ -93,7 +91,6 @@ export function repairPromotionKey(opId: string): string | undefined {
 export class RepairPromotionCoordinator {
   constructor(private readonly ctx: LedgerContext & RunPlanContext & SessionContext & {
     readonly gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'promote'>;
-    readonly progress: Pick<ProgressReporter, 'notify'>;
   }) {}
 
   async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
@@ -519,7 +516,6 @@ export async function mergeCandidateWithResolution(
           },
         },
         async () => {
-          ctx.progress.notify();
           return launchStageAgent(ctx, {
             role: 'resolver',
             stage,

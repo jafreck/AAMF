@@ -38,6 +38,12 @@ const ElkCtor =
   (ELKModule as unknown as { readonly default?: new () => ELK }).default
   ?? (ELKModule as unknown as new () => ELK);
 const elkInstance: ELK = new ElkCtor();
+export const GRAPH_LAYOUT_VERSION = 1;
+let layoutComputations = 0;
+
+export function getLayoutComputationCount(): number {
+  return layoutComputations;
+}
 
 const taskGeometryCache = new Map<string, CachedTaskGeometry>();
 const flatGeometryCache = new Map<string, CachedFlatGeometry>();
@@ -310,10 +316,11 @@ export async function computeFlatGeometryElk(
   spacing: ElkSpacing,
 ): Promise<CachedFlatGeometry> {
   const directEdges = extractDirectEdges(ids, depsById);
-  const cacheKey = JSON.stringify([...cachePrefix, cfg, ids, directEdges.map((e) => e.id)]);
+  const cacheKey = JSON.stringify([GRAPH_LAYOUT_VERSION, ...cachePrefix, cfg, spacing, ids, directEdges]);
   const cached = flatGeometryCache.get(cacheKey);
   if (cached) return cached;
 
+  layoutComputations++;
   const laid = await elkInstance.layout<ElkNode>({
     id: 'root',
     layoutOptions: buildElkLayeredOptions({ padTop: cfg.paddingY, padX: cfg.paddingX, spacing }),
@@ -412,6 +419,7 @@ export async function computeTaskGeometryElk(
 
   const directUnitEdges = extractDirectEdges(activeUnitIds, macroDeps, 'unit:');
   const cacheKey = JSON.stringify([
+    GRAPH_LAYOUT_VERSION,
     'compound',
     cfg,
     activeUnitIds.map((u) => [u, taskIdsByUnit.get(u)!, intraEdgesByUnit.get(u)!.map((e) => e.id)]),
@@ -420,6 +428,7 @@ export async function computeTaskGeometryElk(
   const cached = taskGeometryCache.get(cacheKey);
   if (cached) return cached;
 
+  layoutComputations++;
   const laid = await elkInstance.layout<ElkNode>({
     id: 'root',
     layoutOptions: buildElkLayeredOptions({

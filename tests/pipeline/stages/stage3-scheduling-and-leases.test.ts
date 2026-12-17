@@ -1,4 +1,5 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { projectRunState } from '../../../src/observability/run-state-projector.js';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
@@ -88,12 +89,9 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
           maxObservedInFlightImpls = Math.max(maxObservedInFlightImpls, inFlightImpls);
           try {
             await new Promise((r) => setTimeout(r, 30));
-            const progress = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
-              tasksRunning: number;
-              activeWorkers: number;
-            };
-            maxObservedTasksRunning = Math.max(maxObservedTasksRunning, progress.tasksRunning);
-            maxObservedActiveWorkers = Math.max(maxObservedActiveWorkers, progress.activeWorkers);
+            const progress = (await projectRunState(stateDir))!;
+            maxObservedTasksRunning = Math.max(maxObservedTasksRunning, progress.tasks.filter(task => task.status === 'unknown').length);
+            maxObservedActiveWorkers = Math.max(maxObservedActiveWorkers, progress.pendingInvocations ?? 0);
 
             const uid = req.unitId!;
             if (req.taskId === `spine:${uid}` || req.taskId === `integrate:${uid}`) {
@@ -134,10 +132,7 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
     expect(maxObservedTasksRunning).toBeLessThanOrEqual(2);
     expect(maxObservedActiveWorkers).toBeGreaterThanOrEqual(1);
     expect(maxObservedActiveWorkers).toBeLessThanOrEqual(2);
-    const finalProgress = JSON.parse(await readFile(join(stateDir, 'progress.json'), 'utf-8')) as {
-      tasksRunning: number;
-      activeWorkers: number;
-    };
+    const finalProgress = (await projectRunState(stateDir))!;
     expect(finalProgress.tasksRunning).toBe(0);
     expect(finalProgress.activeWorkers).toBe(0);
   });

@@ -6,28 +6,11 @@
  * @module observability/node-inspector
  */
 
-export {
-  clearAgentMetaCache,
-  computeInvocationStartedAt,
-  formatAgentOutputStream,
-  formatAgentOutputText,
-  formatCostUsd,
-  isAgentMetaLive,
-  isPendingDispatchLive,
-  parseStageNumber,
-  readAgentMetaById,
-  readCleanAgentOutputTail,
-  readRecentAgentMetaFiles,
-  type AgentMetaLivenessContext,
-} from "./inspector/agent-output.js";
-export { loadRecentMigrationLogs } from "./inspector/artifacts.js";
-export { loadEntityInspection } from "./inspector/stage-detail.js";
-export { loadNodeDetail } from "./inspector/unit-task-detail.js";
+export { formatAgentOutputStream } from '@cadre-dev/framework/runtime';
+export { formatCostUsd } from './visualizer-ui/format.js';
+export { loadEntityInspection } from "./inspector/detail.js";
 export type {
-  AgentLogMetaExtended,
-  AgentMetaFileEntry,
   ChronologicalTraceItem,
-  CleanAgentOutputTail,
   EntityInspectionOptions,
   EntityInspectionPayload,
   EntityInspectionTaskItem,
@@ -35,10 +18,8 @@ export type {
   MigrationLogFilter,
   MigrationLogItem,
   NodeAttemptDetail,
-  NodeDetailPayload,
   NodeGateDetail,
   NodeInvocationDetail,
   NodePlanMetadata,
-  StageArtifactSummary,
   UnitActivityBreakdown,
 } from "./inspector/types.js";

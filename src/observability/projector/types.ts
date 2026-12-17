@@ -39,7 +39,7 @@ export interface TimelineSpanEntry {
   readonly status: string;
   readonly startedAt: string;
   readonly endedAt?: string;
-  readonly durationMs: number;
+  readonly durationMs?: number;
 }
 
 export interface TimelineUnitRow {
@@ -60,6 +60,8 @@ export interface TimelineBreakdownEntry extends CostBreakdown {
 
 export interface TimelinePayload {
   readonly runId: string;
+  readonly revision?: number;
+  readonly nextOffset?: number;
   readonly generation: number;
   readonly activeWallTimeMs: number;
   readonly calendarSpanMs: number;
@@ -86,7 +88,8 @@ export interface HistoryInvocationItem extends InvocationMetering {
   readonly model: string;
   readonly attempt: number;
   readonly status: string;
-  readonly startedAt: string;
+  readonly startedAt?: string;
+  readonly dispatchedAt?: string;
   readonly createdAt: string;
   readonly durationMs?: number;
   readonly inputTokens: number;
@@ -111,6 +114,10 @@ export interface HistoryFailureItem {
 
 export interface HistoryPayload {
   readonly runId: string;
+  readonly revision?: number;
+  readonly nextOffset?: number;
+  readonly recoveries?: readonly RecoveryIntent[];
+  readonly generations?: readonly GenerationChange[];
   readonly generation: number;
   readonly sessions: readonly SessionSummary[];
   readonly safePoints: readonly SafePointSummary[];
@@ -157,3 +164,11 @@ export type PlanWideUnitOptions = ProgressWideUnitThresholds & {
   readonly wideUnitThresholds?: ProgressWideUnitThresholds;
   readonly wideUnit?: ProgressWideUnitThresholds;
 };
+import type { EntityInspectionPayload } from '../inspector/types.js';
+
+export interface OfflineVisualizerViews {
+  readonly timeline: TimelinePayload;
+  readonly history: HistoryPayload;
+  readonly inspections: Readonly<Record<string, EntityInspectionPayload>>;
+}
+import type { GenerationChange, RecoveryIntent } from '../../workspace/ledger/types.js';

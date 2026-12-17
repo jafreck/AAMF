@@ -28,6 +28,7 @@ import type {
   AttemptRow,
   ListSafePointsFilter,
   RecordAttemptInput,
+  ListAttemptsFilter,
   RunMetaRow,
   TaskRow,
   UnitRow,
@@ -37,7 +38,7 @@ import type {
 
 export function readRunMetaRow(db: DatabaseSync): RunMetaRow | undefined {
   const row = db
-    .prepare('SELECT run_id, generation, plan_hash, status, active_commit, created_at, updated_at FROM run_meta LIMIT 1')
+    .prepare('SELECT * FROM run_meta LIMIT 1')
     .get() as RawRow | undefined;
   return row ? mapRunMeta(row) : undefined;
 }
@@ -78,9 +79,10 @@ export function initRunOp(
   };
 }
 
-export function updateRunStatusOp(db: DatabaseSync, runId: string, status: string): void {
-  db.prepare('UPDATE run_meta SET status = ?, updated_at = ? WHERE run_id = ?').run(
+export function updateRunStatusOp(db: DatabaseSync, runId: string, status: string, reason?: string): void {
+  db.prepare('UPDATE run_meta SET status = ?, status_reason = ?, updated_at = ? WHERE run_id = ?').run(
     status,
+    reason ?? null,
     new Date().toISOString(),
     runId,
   );
@@ -135,7 +137,7 @@ export function recordUnitCertificateOp(db: DatabaseSync, expectedGeneration: nu
       parsed.commitOid,
       parsed.commitOid,
       parsed.treeOid,
-      JSON.stringify(parsed),
+      stringifyStructuredFacts(parsed),
       parsed.unitId,
     );
   if (res.changes === 0) {
@@ -151,7 +153,7 @@ export function recordUnitCertificateOp(db: DatabaseSync, expectedGeneration: nu
       parsed.commitOid,
       parsed.commitOid,
       parsed.treeOid,
-      JSON.stringify(parsed),
+      stringifyStructuredFacts(parsed),
     );
   }
 }
@@ -239,48 +241,42 @@ export function markTaskWipCompletedOp(
   );
 }
 
-export function recordAttemptOp(db: DatabaseSync, expectedGeneration: number, input: RecordAttemptInput): void {
+export function recordAttemptOp(db: DatabaseSync, expectedGeneration: number, input: RecordAttemptInput, sessionId?: string): void {
   const taskId = asTaskId(input.taskId);
   const baseTreeOid = asTreeOid(input.baseTreeOid);
   const authoredTree = input.authoredTree !== undefined ? asTreeOid(input.authoredTree) : null;
   const createdAt = input.createdAt ?? new Date().toISOString();
-  db.prepare(
-    `INSERT INTO attempts (
-       attempt_id, task_id, generation, base_commit, authored_tree,
-       status, diagnostic_json, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    input.attemptId,
-    taskId,
-    expectedGeneration,
-    baseTreeOid,
-    authoredTree,
-    input.status,
-    input.diagnostic ? JSON.stringify(input.diagnostic) : null,
-    createdAt,
-  );
+  const diagnostic = input.diagnostic ? stringifyStructuredFacts(input.diagnostic) : null;
+  if (sessionId === undefined || input.status === 'started') {
+    const unitId = db.prepare('SELECT unit_id FROM tasks WHERE task_id = ?').get(taskId)?.['unit_id'];
+    db.prepare(`INSERT INTO attempts
+      (attempt_id, task_id, unit_id, generation, plan_id, base_commit, authored_tree, status, diagnostic_json, diagnostic_path, created_at, session_id)
+      VALUES (?, ?, ?, ?, (SELECT active_plan_id FROM run_control WHERE singleton = 1), ?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.attemptId, taskId, unitId ?? null, expectedGeneration, baseTreeOid, authoredTree,
+        input.status, diagnostic, input.diagnosticPath ?? null, createdAt, sessionId ?? null);
+  } else {
+    const result = db.prepare(`UPDATE attempts SET authored_tree = ?, status = ?, diagnostic_json = ?, diagnostic_path = ?, ended_at = ?
+      WHERE attempt_id = ? AND task_id = ? AND generation = ? AND session_id = ? AND status = 'started'`)
+      .run(authoredTree, input.status, diagnostic, input.diagnosticPath ?? null, createdAt, input.attemptId, taskId, expectedGeneration, sessionId);
+    if (result.changes !== 1) throw new Error(`No matching active task attempt ${input.attemptId}`);
+  }
   db.prepare('UPDATE tasks SET last_attempt_id = ? WHERE task_id = ?').run(input.attemptId, taskId);
 }
 
 export function recordSafePointOp(db: DatabaseSync, expectedGeneration: number, safePoint: SafePointRecord): void {
   const validatedCerts = safePoint.unitCerts.map((c) => UnitCertificateSchema.parse(c));
+  db.prepare('UPDATE safe_points SET active_line = 0, current_record = 0 WHERE name = ? AND current_record = 1')
+    .run(safePoint.name);
   db.prepare(
-    `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(name) DO UPDATE SET
-       generation = excluded.generation,
-       kind = excluded.kind,
-       commit_oid = excluded.commit_oid,
-       tree_oid = excluded.tree_oid,
-       unit_certs_json = excluded.unit_certs_json,
-       created_at = excluded.created_at`,
+    `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at, active_line, current_record)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
   ).run(
     safePoint.name,
     expectedGeneration,
     safePoint.kind,
     safePoint.commitOid,
     safePoint.treeOid,
-    JSON.stringify(validatedCerts),
+    stringifyStructuredFacts(validatedCerts),
     safePoint.createdAt,
   );
 }
@@ -333,7 +329,7 @@ export function deleteObligationOp(db: DatabaseSync, obligationId: string): void
 }
 
 export function listSafePointRows(db: DatabaseSync, filter?: ListSafePointsFilter): SafePointRecord[] {
-  const clauses: string[] = [];
+  const clauses: string[] = ['current_record = 1'];
   const params: SQLInputValue[] = [];
   if (filter?.generation !== undefined) {
     clauses.push('generation = ?');
@@ -355,7 +351,7 @@ export function listSafePointRows(db: DatabaseSync, filter?: ListSafePointsFilte
 
 export function getSafePointRow(db: DatabaseSync, name: string): SafePointRecord | undefined {
   const row = db
-    .prepare('SELECT name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at FROM safe_points WHERE name = ?')
+    .prepare('SELECT * FROM safe_points WHERE name = ? AND current_record = 1')
     .get(name) as RawRow | undefined;
   return row ? mapSafePoint(row) : undefined;
 }
@@ -410,32 +406,30 @@ export function getTaskRow(db: DatabaseSync, taskId: string): TaskRow | undefine
   return row ? mapTask(row) : undefined;
 }
 
-export function listAttemptRows(db: DatabaseSync, taskId?: string): AttemptRow[] {
-  const rows = (
-    taskId !== undefined
-      ? db
-          .prepare(
-            `SELECT attempt_id, task_id, generation, base_commit, authored_tree, status, diagnostic_json, created_at
-             FROM attempts WHERE task_id = ? ORDER BY created_at ASC`,
-          )
-          .all(taskId)
-      : db
-          .prepare(
-            `SELECT attempt_id, task_id, generation, base_commit, authored_tree, status, diagnostic_json, created_at
-             FROM attempts ORDER BY created_at ASC`,
-          )
-          .all()
-  ) as RawRow[];
+export function listAttemptRows(db: DatabaseSync, filter: ListAttemptsFilter = {}): AttemptRow[] {
+  const clauses: string[] = [];
+  const params: SQLInputValue[] = [];
+  for (const [column, value] of [
+    ['task_id', filter.taskId], ['unit_id', filter.unitId], ['session_id', filter.sessionId], ['generation', filter.generation],
+  ] as const) {
+    if (value !== undefined) {
+      clauses.push(`${column} = ?`);
+      params.push(value);
+    }
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  if (filter.page) params.push(filter.page.limit, filter.page.offset);
+  const rows = db.prepare(`SELECT * FROM attempts ${where} ORDER BY rowid ${filter.page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
+    .all(...params);
   return rows.map((row) => mapAttempt(row));
 }
 
 export function getLatestAttemptRow(db: DatabaseSync, taskId: string, generation: number): AttemptRow | undefined {
   const row = db
     .prepare(
-      `SELECT attempt_id, task_id, generation, base_commit, authored_tree, status, diagnostic_json, created_at
-       FROM attempts
-       WHERE task_id = ? AND generation = ?
-       ORDER BY created_at DESC, rowid DESC
+      `SELECT * FROM attempts
+       WHERE task_id = ? AND generation = ? AND authored_tree IS NOT NULL AND status IN ('failed', 'passed')
+       ORDER BY rowid DESC
        LIMIT 1`,
     )
     .get(taskId, generation) as RawRow | undefined;
@@ -466,3 +460,4 @@ export function listObligationRows(
     .all(...params) as RawRow[];
   return rows.map((row) => mapObligation(row));
 }
+import { stringifyStructuredFacts } from './structured-json.js';

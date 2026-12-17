@@ -9,18 +9,15 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import { Logger } from '../../logging/logger.js';
 import type { MigrationSpec, SafePointRecord } from '../../spec/index.js';
-import { atomicWrite, ensureDir, fileExists } from '../../util/fs.js';
+import { ensureDir, fileExists } from '../../util/fs.js';
 import {
-  GitWorkspaceRepo,
   RunLedger,
   type CostSummary,
   type FailureSummary,
-  type GitWorkspaceRepoOptions,
   type RunMetaRow,
   type TaskRow,
   type UnitRow,
@@ -32,10 +29,8 @@ import type { RuntimeRunResult, RuntimeRunStatus, StopBoundary } from './contrac
 import { runPreflight } from './preflight.js';
 import {
   completedStageIndexForSafePoint,
-  hydrateCumulativeMergeMetrics,
   hydratePersistedState,
   prepareOrdinaryResumeCheckpoint,
-  stageIndexForSafePoint,
 } from './recovery.js';
 import {
   finishPendingRetryCleanup,
@@ -48,6 +43,7 @@ import {
 import {
   computeSpecPlanHash,
   executeFlowSession,
+  type OpenedRuntimeResources,
   type RuntimeResourceOptions,
 } from './session.js';
 
@@ -90,6 +86,8 @@ export interface ResumeOptions {
 }
 
 export interface OverviewInspectResult {
+  readonly revision?: number;
+  readonly liveness?: 'unknown';
   readonly meta: RunMetaRow | undefined;
   readonly integrationTip: string | undefined;
   readonly safePointsCount: number;
@@ -167,23 +165,8 @@ export class AamfRuntime {
       until: opts.until,
       signal: opts.signal,
       freezeExistingBaseline: false,
-      prepare: async ({ resources, beginSession }) => {
-        const planHash = computeSpecPlanHash(this.spec, runId);
-        const init = await resources.gitRepo.initIntegration({
-          planHash,
-          generation: 0,
-        });
-        resources.ledger.initRun({
-          runId,
-          planHash,
-          activeCommit: init.commitOid,
-          status: 'running',
-          generation: 0,
-        });
-        const session = beginSession({ command: 'run' });
-        resources.ctx.progress.hydrateFromLedger(resources.ledger);
-        hydrateCumulativeMergeMetrics(resources.ctx);
-        return session;
+      prepare: async ({ resources }) => {
+        await this.initializeRun(resources, runId);
       },
     });
   }
@@ -206,7 +189,11 @@ export class AamfRuntime {
       until: opts.until,
       signal: opts.signal,
       fromSafePoint: opts.fromSafePoint,
-      prepare: async ({ resources, beginSession }) => {
+      prepare: async ({ resources }) => {
+        if (!resources.ledger.getRunMeta()) {
+          if (opts.fromSafePoint) throw new Error('Cannot rewind before run initialization');
+          await this.initializeRun(resources, runId);
+        }
         if (opts.fromSafePoint) {
           await resources.gitRepo.rewindToSafePoint(
             resources.ledger,
@@ -220,11 +207,6 @@ export class AamfRuntime {
           await resources.worktreePool.cleanupOrphans();
         }
 
-        const session = beginSession({
-          command: 'resume',
-          ...(opts.fromSafePoint !== undefined ? { fromSafePoint: opts.fromSafePoint } : {}),
-        });
-
         const recovery = resources.ledger.getRecovery();
         const recoveryLimit =
           recovery
@@ -234,7 +216,6 @@ export class AamfRuntime {
             ? completedStageIndexForSafePoint(recovery.target)
             : undefined;
         await hydratePersistedState(resources.ctx, {
-          ...(opts.fromSafePoint ? { stageOverride: stageIndexForSafePoint(opts.fromSafePoint) } : {}),
           ...(opts.fromSafePoint
             ? { completedStageLimit: completedStageIndexForSafePoint(opts.fromSafePoint) }
             : recoveryLimit !== undefined
@@ -243,10 +224,7 @@ export class AamfRuntime {
           flowId: this.recipe.id,
         });
         finishPendingRetryCleanup(resources.ctx, recovery);
-        resources.ledger.updateRunStatus(resources.ctx.getGeneration(), 'running');
-        resources.ctx.progress.setRunStatus('running');
         prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
-        return session;
       },
     });
   }
@@ -290,7 +268,7 @@ export class AamfRuntime {
   }
 
   /**
-   * Pure read-only SQLite + Git inspection view (acquires no locks and mutates
+   * Pure read-only ledger inspection view (acquires no locks and mutates
    * zero state).
    */
   async inspect(view: InspectView): Promise<InspectResult> {
@@ -299,61 +277,54 @@ export class AamfRuntime {
     }
     const ledger = new RunLedger(this.dbPath, { readOnly: true });
     try {
-      switch (view) {
-        case 'safe-points':
-          return ledger.listSafePoints();
-        case 'units':
-          return ledger.listUnits();
-        case 'tasks':
-          return ledger.listTasks();
-        case 'obligations':
-          return ledger.listObligations();
-        case 'cost':
-          return ledger.getCostSummary();
-        case 'failures':
-          return ledger.getFailures();
-        case 'overview': {
-          const meta = ledger.getRunMeta();
-          let integrationTip: string | undefined;
-          if (meta) {
-            const gitRepoOpts: GitWorkspaceRepoOptions = {
-              targetRoot: this.spec.target.outputPath,
-              stateDir: this.stateDir,
-              runId: meta.runId,
-              autoInit: false,
-            };
-            const gitRepo = this.options.createGitRepo
-              ? this.options.createGitRepo(gitRepoOpts)
-              : new GitWorkspaceRepo(gitRepoOpts);
-            integrationTip = await gitRepo.getRef(gitRepo.integrationRef).catch(() => undefined);
-          }
-          const units = ledger.listUnits();
-          const tasks = ledger.listTasks();
-          const obligations = ledger.listObligations();
-          const cost = ledger.getCostSummary();
-          const unitEvidenceClasses: Record<string, string> = {};
-          for (const u of units) {
-            if (u.cert?.evidenceClass) {
-              unitEvidenceClasses[u.unitId] = u.cert.evidenceClass;
+      return ledger.readSnapshot(() => {
+        switch (view) {
+          case 'safe-points':
+            return ledger.listSafePoints();
+          case 'units':
+            return ledger.listUnits();
+          case 'tasks':
+            return ledger.listTasks();
+          case 'obligations':
+            return ledger.listObligations();
+          case 'cost':
+            return ledger.getCostSummary();
+          case 'failures':
+            return ledger.getFailures();
+          case 'overview': {
+            const meta = ledger.getRunMeta();
+            const owner = ledger.getOwnerSessionId();
+            const pending = owner !== undefined && ledger.getSession(owner)?.exitStatus === 'running';
+            const units = ledger.listUnits();
+            const tasks = ledger.listTasks();
+            const obligations = ledger.listObligations();
+            const cost = ledger.getCostSummary();
+            const unitEvidenceClasses: Record<string, string> = {};
+            for (const u of units) {
+              if (u.cert?.evidenceClass) {
+                unitEvidenceClasses[u.unitId] = u.cert.evidenceClass;
+              }
             }
+            return {
+              meta,
+              revision: ledger.getRevision()?.revision,
+              liveness: pending ? 'unknown' as const : undefined,
+              integrationTip: meta?.activeCommit,
+              safePointsCount: ledger.listSafePoints().length,
+              unitsCount: units.length,
+              certifiedUnitsCount: units.filter((u) => u.cert?.status === 'certified').length,
+              provisionalUnitsCount: units.filter((u) => u.cert?.status === 'provisional').length,
+              blockedUnitsCount: units.filter((u) => u.status === 'blocked' || u.cert?.status === 'blocked').length,
+              unitEvidenceClasses,
+              tasksCount: tasks.length,
+              integratedTasksCount: tasks.filter((t) => t.status === 'integrated').length,
+              obligationsOpen: obligations.filter((o) => o.status === 'open').length,
+              obligationsUnverified: obligations.filter((o) => o.status === 'unverified').length,
+              costUsd: cost.costUsd,
+            };
           }
-          return {
-            meta,
-            integrationTip,
-            safePointsCount: ledger.listSafePoints().length,
-            unitsCount: units.length,
-            certifiedUnitsCount: units.filter((u) => u.cert?.status === 'certified').length,
-            provisionalUnitsCount: units.filter((u) => u.cert?.status === 'provisional').length,
-            blockedUnitsCount: units.filter((u) => u.status === 'blocked' || u.cert?.status === 'blocked').length,
-            unitEvidenceClasses,
-            tasksCount: tasks.length,
-            integratedTasksCount: tasks.filter((t) => t.status === 'integrated').length,
-            obligationsOpen: obligations.filter((o) => o.status === 'open').length,
-            obligationsUnverified: obligations.filter((o) => o.status === 'unverified').length,
-            costUsd: cost.costUsd,
-          };
         }
-      }
+      });
     } finally {
       ledger.close();
     }
@@ -402,28 +373,24 @@ export class AamfRuntime {
     ledger.saveFlowSnapshot(ctx.getGeneration(), this.recipe.id, seededSnapshot);
   }
 
+  private async initializeRun(resources: OpenedRuntimeResources, runId: string): Promise<void> {
+    const planHash = computeSpecPlanHash(this.spec, runId);
+    const init = await resources.gitRepo.initIntegration({ planHash, generation: 0 });
+    resources.ledger.initRun({ runId, planHash, activeCommit: init.commitOid });
+  }
+
   private async resolveOrCreateRunId(): Promise<string> {
-    if (this.options.runId) {
-      await atomicWrite(join(this.stateDir, 'run-id.txt'), `${this.options.runId}\n`);
-      return this.options.runId;
-    }
+    if (this.options.runId) return this.options.runId;
     if (await fileExists(this.dbPath)) {
       const ledger = new RunLedger(this.dbPath, { readOnly: true });
       try {
-        const meta = ledger.getRunMeta();
-        if (meta?.runId) return meta.runId;
+        const runId = ledger.getRunIdentity();
+        if (runId) return runId;
       } finally {
         ledger.close();
       }
     }
-    const runIdPath = join(this.stateDir, 'run-id.txt');
-    if (await fileExists(runIdPath)) {
-      const saved = (await readFile(runIdPath, 'utf-8')).trim();
-      if (saved) return saved;
-    }
-    const generated = `${this.spec.projectName}-${randomUUID().slice(0, 8)}`;
-    await atomicWrite(runIdPath, `${generated}\n`);
-    return generated;
+    return `${this.spec.projectName}-${randomUUID().slice(0, 8)}`;
   }
 
   private async requireExistingRunId(): Promise<string> {
@@ -432,11 +399,11 @@ export class AamfRuntime {
     }
     const ledger = new RunLedger(this.dbPath, { readOnly: true });
     try {
-      const meta = ledger.getRunMeta();
-      if (!meta?.runId) {
+      const runId = ledger.getRunIdentity();
+      if (!runId) {
         throw new Error(`Run ledger at ${this.dbPath} is uninitialized`);
       }
-      return meta.runId;
+      return runId;
     } finally {
       ledger.close();
     }

@@ -712,6 +712,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       // Inspect saved WIP and optionally advance integration tip (core -> v2) to test liveTip !== forkCommit!
       const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: `run-rw-${opts.label}` });
       const ledger = new RunLedger(join(stateDir, 'run.db'));
+      ledger.startSession({ sessionId: 'fixture-external-promotion', generation: ledger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
       const runMeta = ledger.getRunMeta()!;
       const savedWipBefore = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
       expect(savedWipBefore).toBeDefined();

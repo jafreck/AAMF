@@ -29,6 +29,7 @@ import type {
   GateResultRow,
   GateResultSummaryRow,
   RecordGateResultInput,
+  ListGateResultsFilter,
 } from './types.js';
 
 export function recordGateResultOp(
@@ -39,22 +40,29 @@ export function recordGateResultOp(
   const createdAt = input.createdAt ?? new Date().toISOString();
   const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
   const findings = input.findings.map((f) => GateFindingSchema.parse(f));
+  const evidence = input.evidence === undefined ? undefined
+    : Object.fromEntries(Object.entries(input.evidence).filter(([key]) =>
+      key !== 'verificationRunId' && key !== 'verificationProfileId' && key !== 'runPassed' && key !== 'coldCertified'));
   db.prepare(
     `INSERT INTO gate_results (
-       id, generation, scope_kind, scope_id, gate_name, tree_oid,
+       id, generation, stage, span_id, verification_id, scope_kind, scope_id, unit_id, gate_name, tree_oid,
        passed, findings_json, evidence_json, deferred, deferral_reason,
        duration_ms, session_id, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     input.id,
     expectedGeneration,
+    input.stage ?? null,
+    input.spanId ?? null,
+    input.verificationId ?? null,
     input.scopeKind,
     input.scopeId,
+    input.unitId ?? null,
     input.gateName,
     input.treeOid,
     input.passed ? 1 : 0,
     JSON.stringify(findings),
-    input.evidence ? JSON.stringify(input.evidence) : null,
+    evidence ? stringifyStructuredFacts(evidence) : null,
     input.deferred ? 1 : 0,
     input.deferralReason ?? null,
     durationMs,
@@ -65,43 +73,30 @@ export function recordGateResultOp(
 
 export function listGateResultRows(
   db: DatabaseSync,
-  filter?: {
-    readonly scopeKind?: string;
-    readonly scopeId?: string;
-    readonly generation?: number;
-    readonly treeOid?: string;
-  },
+  filter: ListGateResultsFilter = {},
 ): GateResultRow[] {
   const clauses: string[] = [];
   const params: SQLInputValue[] = [];
-  if (filter?.scopeKind !== undefined) {
-    clauses.push('scope_kind = ?');
-    params.push(filter.scopeKind);
-  }
-  if (filter?.scopeId !== undefined) {
-    clauses.push('scope_id = ?');
-    params.push(filter.scopeId);
-  }
-  if (filter?.generation !== undefined) {
-    clauses.push('generation = ?');
-    params.push(filter.generation);
-  }
-  if (filter?.treeOid !== undefined) {
-    clauses.push('tree_oid = ?');
-    params.push(filter.treeOid);
+  for (const [column, value] of [
+    ['scope_kind', filter.scopeKind], ['scope_id', filter.scopeId], ['generation', filter.generation],
+    ['tree_oid', filter.treeOid], ['stage', filter.stage], ['session_id', filter.sessionId], ['span_id', filter.spanId], ['unit_id', filter.unitId],
+  ] as const) {
+    if (value !== undefined) {
+      clauses.push(`${column} = ?`);
+      params.push(value);
+    }
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  if (filter.page) params.push(filter.page.limit, filter.page.offset);
   const rows = db
     .prepare(
-      `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
-              passed, findings_json, evidence_json, deferred, deferral_reason,
-              duration_ms, session_id, created_at
-       FROM gate_results ${where} ORDER BY rowid ASC`,
+      `SELECT gate_results.*,
+        (SELECT profile_id FROM verification_runs WHERE id = gate_results.verification_id) AS execution_profile_id,
+        (SELECT status FROM verification_runs WHERE id = gate_results.verification_id) AS execution_status
+       FROM gate_results ${where} ORDER BY rowid ${filter.page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`,
     )
     .all(...params) as RawRow[];
-  return rows
-    .map((row) => mapGateResult(row))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return rows.map(mapGateResult);
 }
 
 export function listGateResultSummaryRows(
@@ -129,7 +124,7 @@ export function listGateResultSummaryRows(
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT id, generation, scope_kind, scope_id, gate_name, tree_oid,
+      `SELECT id, generation, stage, span_id, verification_id, scope_kind, scope_id, gate_name, tree_oid,
               passed, deferred, deferral_reason,
               duration_ms, session_id, created_at,
               CASE WHEN passed = 0 AND json_valid(findings_json)
@@ -165,7 +160,7 @@ export function saveFlowSnapshotOp(
       if (value === undefined) continue;
       db.prepare(`INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)
         ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json`)
-        .run(flowId, stage, expectedGeneration, JSON.stringify(value));
+        .run(flowId, stage, expectedGeneration, stringifyStructuredFacts(value));
     }
   }
   db.prepare(
@@ -175,7 +170,7 @@ export function saveFlowSnapshotOp(
        generation = excluded.generation,
        snapshot_json = excluded.snapshot_json,
        updated_at = excluded.updated_at`,
-  ).run(flowId, expectedGeneration, JSON.stringify(snapshot), new Date().toISOString());
+  ).run(flowId, expectedGeneration, stringifyStructuredFacts(snapshot), new Date().toISOString());
 }
 
 export function deleteFlowSnapshotOp(db: DatabaseSync, flowId: string): void {
@@ -352,3 +347,4 @@ export function listFlowSnapshotRows(db: DatabaseSync): FlowSnapshotRow[] {
     };
   });
 }
+import { stringifyStructuredFacts } from './structured-json.js';

@@ -97,7 +97,6 @@ async function runFinalizationRoleImpl(
         taskContext: { extraSections },
       });
 
-      ctx.progress.notify();
       const launched = await launchStageAgent(ctx, {
         role,
         stage: 5,
@@ -225,7 +224,6 @@ async function runFinalizationRoleImpl(
           meta: { scopeLabel, attempt },
         },
         async () => {
-          ctx.progress.notify();
           return launchStageAgent(ctx, {
             role: 'resolver',
             stage: 5,
@@ -431,7 +429,7 @@ export async function runGuardedStage5Finalization(input: {
     throw new Error('Stage 5 finalization cancelled');
   }
 
-  const finalSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+  await ctx.gitRepo.recordSafePoint(ctx.ledger, {
     generation,
     name: 'final',
     kind: 'stage',
@@ -439,7 +437,6 @@ export async function runGuardedStage5Finalization(input: {
     treeOid: finalTree,
     unitCerts,
   });
-  ctx.progress.onSafePointRecorded(finalSp.name, finalSp.kind);
 
   return { finalCommit, finalTree, unitCerts };
 }

@@ -50,7 +50,7 @@ import {
 } from "./types.js";
 
 function createEmptyTaskStateCounts(): Record<TaskVisualState, number> {
-  return { integrated: 0, running: 0, ready: 0, pending: 0, blocked: 0, failed: 0 };
+  return { integrated: 0, prepared: 0, running: 0, unknown: 0, interrupted: 0, ready: 0, pending: 0, blocked: 0, failed: 0 };
 }
 
 function createEmptyUnitStateCounts(): Record<UnitVisualState, number> {

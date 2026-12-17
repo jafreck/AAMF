@@ -26,7 +26,7 @@ import {
   type UnitCertificate,
 } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
-import { bestEffortCleanup, bestEffortObservability } from '../../../util/error-policy.js';
+import { bestEffortCleanup } from '../../../util/error-policy.js';
 import {
   extractStage4FailureItems,
   formatFullStage4Diagnostics,
@@ -122,12 +122,6 @@ async function runStage4Impl(
   input?: WorkspaceStageInput,
 ): Promise<Stage4Output> {
   if (input?.plan) ctx.frozenPlan = input.plan;
-  ctx.progress.setStage(4, 'Stage 4: Functional & Oracle Convergence');
-  await bestEffortObservability(
-    'Stage 4 start progress snapshot',
-    () => ctx.progress.writeSnapshot(ctx.stateDir),
-    ctx.logger,
-  );
   ctx.logger.info('Starting Stage 4: Functional & Oracle Convergence (safe/oracle)');
 
   const scopeLabel = 'oracle';
@@ -340,7 +334,7 @@ async function runStage4Impl(
             .map((u) => u.cert)
             .filter((c): c is UnitCertificate => c !== undefined);
 
-          const oracleSp = await ctx.gitRepo.recordSafePoint(ctx.ledger, {
+          await ctx.gitRepo.recordSafePoint(ctx.ledger, {
             generation,
             name: 'oracle',
             kind: 'stage',
@@ -348,12 +342,6 @@ async function runStage4Impl(
             treeOid: activeTree,
             unitCerts,
           });
-          ctx.progress.onSafePointRecorded(oracleSp.name, oracleSp.kind);
-          await bestEffortObservability(
-            'Stage 4 oracle safe-point progress snapshot',
-            () => ctx.progress.writeSnapshot(ctx.stateDir),
-            ctx.logger,
-          );
 
           stage4Output = {
             oracleCommit: activeCommit,

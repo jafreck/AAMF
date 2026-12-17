@@ -10,7 +10,10 @@ import type { TaskProgressEntry, UnitProgressStatus } from "../progress-types.js
 
 export type TaskVisualState =
   | 'integrated'
+  | 'prepared'
   | 'running'
+  | 'unknown'
+  | 'interrupted'
   | 'ready'
   | 'pending'
   | 'blocked'
@@ -39,7 +42,10 @@ export interface StateVisualStyle {
 
 export const TASK_STATE_ORDER: readonly TaskVisualState[] = Object.freeze([
   'integrated',
+  'prepared',
   'running',
+  'unknown',
+  'interrupted',
   'ready',
   'pending',
   'blocked',
@@ -67,6 +73,11 @@ export const TASK_STATE_STYLES: Readonly<Record<TaskVisualState, StateVisualStyl
     badgeText: '#d1fae5',
     edgeStroke: '#10b981',
   },
+  prepared: {
+    state: 'prepared', label: 'Prepared', description: 'Candidate verified; no task integration receipt recorded',
+    symbol: '◈', fill: '#0c2d38', stroke: '#22d3ee', accent: '#06b6d4',
+    badgeBg: '#155e75', badgeText: '#cffafe', edgeStroke: '#22d3ee',
+  },
   running: {
     state: 'running',
     label: 'Running',
@@ -78,6 +89,16 @@ export const TASK_STATE_STYLES: Readonly<Record<TaskVisualState, StateVisualStyl
     badgeBg: '#1d4ed8',
     badgeText: '#dbeafe',
     edgeStroke: '#60a5fa',
+  },
+  unknown: {
+    state: 'unknown', label: 'Liveness unknown', description: 'Started with no terminal record',
+    symbol: '?', fill: '#0f2544', stroke: '#60a5fa', accent: '#3b82f6',
+    badgeBg: '#1e3a8a', badgeText: '#dbeafe', edgeStroke: '#60a5fa',
+  },
+  interrupted: {
+    state: 'interrupted', label: 'Interrupted', description: 'Retired by a recorded handoff or rewind',
+    symbol: '–', fill: '#312e45', stroke: '#a78bfa', accent: '#8b5cf6',
+    badgeBg: '#4c1d95', badgeText: '#ede9fe', edgeStroke: '#a78bfa',
   },
   ready: {
     state: 'ready',
@@ -483,3 +504,9 @@ export function lookupTelemetry<T>(
     : undefined;
 }
 
+export const EDGE_COLORS: Readonly<Record<EdgeVisualState, string>> = Object.freeze({
+  satisfied: '#10b981',
+  active: '#60a5fa',
+  blocked: '#a855f7',
+  pending: '#475569',
+});

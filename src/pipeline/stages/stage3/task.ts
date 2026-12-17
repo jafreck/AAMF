@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { asTaskId, asTreeOid } from '../../../spec/index.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
@@ -9,7 +8,6 @@ import { verificationService } from '../../../verification/workspace/gates.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import {
   bestEffortCleanup,
-  bestEffortObservability,
   requireWorkspaceRestore,
 } from '../../../util/error-policy.js';
 import { normPath } from './shared.js';
@@ -63,7 +61,7 @@ export async function runTaskOnUnitBranch(input: RunTaskOnBranchInput): Promise<
       stage: 3,
       kind,
       unitId: input.unit.id,
-      taskId: input.task.id,
+      ...(kind === 'task' ? { taskId: input.task.id } : {}),
       label: input.task.name,
     },
     () => runTaskOnUnitBranchImpl(input),
@@ -86,18 +84,11 @@ function createInitialTaskAttemptState(input: RunTaskOnBranchInput): TaskAttempt
 }
 
 async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<RunTaskOnBranchResult> {
-  const { ctx, plan, unit, task, worktreePath, env, cacheDir } = input;
+  const { ctx, plan, unit, task, worktreePath } = input;
   const generation = ctx.getGeneration();
   const policyEngine = getMigrationPolicy(ctx);
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
 
-  ctx.progress.onTaskStarted(task.id, unit.id, {
-    name: task.name,
-    dependsOn: task.dependsOn,
-    difficulty: task.difficulty,
-    estimatedLines: task.estimatedLines,
-  });
-  await ctx.progress.writeSnapshot(ctx.stateDir);
   ctx.logger.info(
     `Stage 3 starting task "${task.id}" in unit "${unit.id}" (~${task.estimatedLines} lines, ${task.sourceFiles.length} source file(s))`,
   );
@@ -119,6 +110,37 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       throw new StepBDrainStopError();
     }
 
+    const plannedTask = plan.tasks.some(binding => binding.id === task.id);
+    const execute = () => executeTaskAttempt(input, sourceCtx, state, attempt, generation, wiringOptions);
+    const result = plannedTask ? await runWithSpan(ctx, {
+      stage: 3, generation, kind: 'task-attempt', taskId: task.id, unitId: unit.id,
+      taskAttemptBaseTree: state.checkpointTreeOid, label: `${task.name}: attempt ${attempt}`, meta: { ordinal: attempt },
+    }, execute) : await execute();
+    if (result === 'baseline-repaired') attempt--;
+    else if (result !== 'retry') return result;
+  }
+
+  const failureError = new Error(
+    `Task "${task.id}" in unit "${unit.id}" failed after ${state.effectiveMaxAttempts} attempt(s): ${state.lastError}`,
+  );
+  await requireWorkspaceRestore(
+    `task ${task.id} checkpoint restore after exhausting attempts`,
+    () => ctx.gitRepo.materializeTreeToDir(state.checkpointTreeOid, worktreePath),
+    { worktreePath, originalError: failureError, logger: ctx.logger },
+  );
+  throw failureError;
+}
+
+async function executeTaskAttempt(
+  input: RunTaskOnBranchInput,
+  sourceCtx: ReturnType<typeof prepareTaskSourceContext>,
+  state: TaskAttemptState,
+  attempt: number,
+  generation: number,
+  wiringOptions: DeclarativeWiringOptions,
+): Promise<RunTaskOnBranchResult | 'retry' | 'baseline-repaired'> {
+    const { ctx, task, unit, worktreePath, env, cacheDir } = input;
+    const policyEngine = getMigrationPolicy(ctx);
     const prompt = await assembleImplementerPrompt(input, sourceCtx, state);
     const wiringHandle = await setupPreLaunchLeafWiring(input, sourceCtx, state, wiringOptions);
     const semanticAttempt = Math.max(1, attempt - state.nonSemanticRetriesUsed);
@@ -138,19 +160,19 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
 
     if (!launched.ok) {
       await handleImplementerLaunchFailure({ input, state, wiringHandle, launched, attempt, retryKind });
-      continue;
+      return 'retry';
     }
 
     if (launched.output.apiChangeRequest) {
       await handleImplementerApiChangeRequest(input, sourceCtx, state, launched.output.apiChangeRequest, attempt);
-      continue;
+      return 'retry';
     }
 
     await stripUntouchedPreLaunchWiring(input, wiringHandle);
     const validated = await snapshotAndValidateTaskCandidate(
       input, sourceCtx, state, attempt, launched.output.wiringDelta, wiringOptions,
     );
-    if (!validated.ok) continue;
+    if (!validated.ok) return 'retry';
 
     const verifyOutcome = await verifyTaskCandidate({
       input,
@@ -162,11 +184,12 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       generation,
       wiringOptions,
     });
-    if (verifyOutcome.kind === 'baseline-repaired') {
-      attempt -= 1;
-      continue;
-    }
-    if (verifyOutcome.kind === 'retry') continue;
+    if (verifyOutcome.kind !== 'accept') return verifyOutcome.kind;
+    const attemptId = ctx.getActivity?.()?.attemptId;
+    if (attemptId !== undefined) ctx.ledger.recordAttempt(generation, {
+      attemptId, taskId: asTaskId(task.id), baseTreeOid: asTreeOid(state.checkpointTreeOid),
+      authoredTree: validated.prepared.candidateTreeOid, status: 'passed',
+    });
 
     return buildAcceptedTaskResult({
       input,
@@ -178,23 +201,6 @@ async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<Run
       taskAuditPassedCleanly: verifyOutcome.taskAuditPassedCleanly,
       deferredParallelTestRaceNote: verifyOutcome.deferredParallelTestRaceNote,
     });
-  }
-
-  const failureError = new Error(
-    `Task "${task.id}" in unit "${unit.id}" failed after ${state.effectiveMaxAttempts} attempt(s): ${state.lastError}`,
-  );
-  await requireWorkspaceRestore(
-    `task ${task.id} checkpoint restore after exhausting attempts`,
-    () => ctx.gitRepo.materializeTreeToDir(state.checkpointTreeOid, worktreePath),
-    { worktreePath, originalError: failureError, logger: ctx.logger },
-  );
-  ctx.progress.onTaskFailed(task.id, unit.id, state.lastError);
-  await bestEffortObservability(
-    `task ${task.id} failure progress snapshot`,
-    () => ctx.progress.writeSnapshot(ctx.stateDir),
-    ctx.logger,
-  );
-  throw failureError;
 }
 
 async function handleImplementerLaunchFailure(params: {
@@ -448,21 +454,12 @@ export async function finalizeVerifiedTask(input: {
       ctx.ledger.upsertObligation(generation, updated);
     }
   }
-  ctx.ledger.recordAttempt(generation, {
-    attemptId: `${taskId}:g${generation}:a${res.attempts}:passed:${randomUUID().slice(0, 6)}`,
-    taskId: asTaskId(taskId),
-    baseTreeOid: res.baseTreeOid,
-    authoredTree: res.treeOid,
-    status: 'passed',
-  });
   ctx.ledger.markTaskWipCompleted(generation, taskId, unitId, true);
   await bestEffortCleanup(
     `clear attempt ref for task ${taskId}`,
     () => ctx.gitRepo.clearAttemptRef(taskId),
     ctx.logger,
   );
-  ctx.progress.onTaskCompleted(taskId, unitId);
-  await ctx.progress.writeSnapshot(ctx.stateDir);
   ctx.logger.info(
     `Stage 3 completed task "${taskId}" in unit "${unitId}" in ${res.attempts} attempt(s)${res.audited ? ' (audited)' : ' (audit deferred)'}`,
   );

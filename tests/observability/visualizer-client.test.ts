@@ -1,7 +1,3 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rm, utimes, writeFile } from 'node:fs/promises';
-import { Script } from 'node:vm';
-import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   TASK_STATE_ORDER,
@@ -12,16 +8,8 @@ import {
   createWaitingSnapshot,
   type ProgressSnapshot,
 } from '../../src/observability/index.js';
-import {
-  escapeInlineScript,
-  isPrebuiltFresh,
-  newestSourceMtimeMs,
-  renderVisualizerClientScript,
-  resetVisualizerClientScriptCache,
-  resolveClientScriptPaths,
-} from '../../src/observability/visualizer-ui/client.js';
 import { DEFAULT_STAGES, RUN_STATUS_META } from '../../src/observability/visualizer-ui/html/header.js';
-import { EDGE_COLORS } from '../../src/observability/visualizer-ui/svg.js';
+import { EDGE_COLORS } from '../../src/observability/layout/types.js';
 import {
   formatStage4RoundPillLabel,
   formatStage4StepperRoundLabel,
@@ -107,6 +95,26 @@ async function makeConfig(
 }
 
 describe('visualizer/src typed browser client', () => {
+  it('discards older and out-of-order details and requests a snapshot for a newer revision', async () => {
+    const snapshot = makeSnapshot({ revision: 5 });
+    const state = createInitialState(await makeConfig(snapshot, { liveEndpoint: '/api/events' }));
+    let requestRefresh = 0;
+    state.requestSnapshot = () => { requestRefresh++; };
+    const response = (revision: number, title: string) => new Response(JSON.stringify({
+      runId: snapshot.runId, revision, kind: 'unit', id: 'net', title, invocations: [], attempts: [], gates: [],
+      logs: [], spans: [], trace: [], outputFormatted: '', outputRaw: '', outputTruncated: false,
+    }));
+    const delayed = Promise.withResolvers<Response>();
+    const discard = inspectEntity(state, 'unit', 'net', {}, () => delayed.promise, () => undefined);
+    await inspectEntity(state, 'unit', 'net', { silent: true }, async () => response(5, 'Current'), () => undefined);
+    delayed.resolve(response(4, 'Out of order'));
+    await discard;
+    expect(state.inspectedDetail?.title).toBe('Current');
+    await inspectEntity(state, 'unit', 'net', { silent: true }, async () => response(6, 'Newer'), () => undefined);
+    expect(requestRefresh).toBe(1);
+    expect(state.inspectedDetail?.title).toBe('Current');
+    expect(state.inspectorLedgerError).toContain('not at the displayed revision');
+  });
   it('derives initial focused stage, graph scope, and run status accurately', async () => {
     const stage3Snap = makeSnapshot({ currentStage: 3 });
     const stage3Config = await makeConfig(stage3Snap);
@@ -133,13 +141,13 @@ describe('visualizer/src typed browser client', () => {
       runStatus: undefined,
       safePoints: [{ name: 'final', kind: 'stage', recordedAt: '2026-12-17T00:00:00.000Z', activeLine: false }],
     });
-    expect(resolveClientRunStatus(rewoundFinal)).toBe('running');
+    expect(resolveClientRunStatus(rewoundFinal)).toBe('unknown');
 
     const activeFinal = makeSnapshot({
       runStatus: undefined,
       safePoints: [{ name: 'final', kind: 'stage', recordedAt: '2026-12-17T00:00:00.000Z', activeLine: true }],
     });
-    expect(resolveClientRunStatus(activeFinal)).toBe('completed');
+    expect(resolveClientRunStatus(activeFinal)).toBe('unknown');
   });
 
   it('filters nodes by legend state, unit, and search query', async () => {
@@ -250,8 +258,8 @@ describe('visualizer/src typed browser client', () => {
     const offlineState = createInitialState(offlineConfig);
 
     const offlineDetail = buildOfflineEntityDetail(offlineState, 'unit', 'net');
-    expect(offlineDetail.title).toBe('Network Layer');
-    expect(offlineDetail.tasks?.map((t) => t.taskId)).toEqual(['net-t1', 'net-t2']);
+    expect(offlineDetail.evidenceState).toBe('not-included');
+    expect(offlineDetail.tasks).toBeUndefined();
     expect(buildBreadcrumbs(offlineState, 'task', 'net-t1', null).map((c) => c.label)).toEqual([
       'Stage 3',
       'net',
@@ -285,7 +293,7 @@ describe('visualizer/src typed browser client', () => {
     const responses = [
       new Response(JSON.stringify({ error: 'Ledger locked' }), { status: 503 }),
       new Response(JSON.stringify({
-        kind: 'unit', id: 'net', title: 'Network Layer', invocations: [],
+        kind: 'unit', id: 'net', runId: snap.runId, title: 'Network Layer', invocations: [],
         attempts: [], gates: [], spans: [], trace: [], logs: [],
         outputFormatted: '', outputRaw: '', outputTruncated: false,
       })),
@@ -319,201 +327,5 @@ describe('visualizer/src typed browser client', () => {
     expect(statusBadgeClass('running')).toBe('mini-run');
     expect(statusBadgeClass('provisional')).toBe('mini-warn');
     expect(statusBadgeClass('pending')).toBe('mini-neutral');
-    expect(escapeInlineScript('alert("</SCRIPT>")')).toBe('alert("<\\/SCRIPT>")');
-  });
-
-  it('emits parseable, script-safe JavaScript via both prebuilt and on-demand esbuild paths and bootstraps cleanly in a minimal DOM harness', async () => {
-    resetVisualizerClientScriptCache();
-    const defaultPaths = resolveClientScriptPaths();
-    // Force on-demand esbuild compilation path (nonexistent bundlePath)
-    const onDemandJs = renderVisualizerClientScript({
-      bundlePath: resolve(defaultPaths.entryPath, '../__nonexistent__.bundle.js'),
-      entryPath: defaultPaths.entryPath,
-    });
-    expect(() => new Script(onDemandJs)).not.toThrow();
-    expect(onDemandJs).not.toMatch(/<\/script/i);
-
-    // Default cached call
-    const cachedJs = renderVisualizerClientScript();
-    expect(() => new Script(cachedJs)).not.toThrow();
-    expect(cachedJs).not.toMatch(/<\/script/i);
-
-    // Execute bundled IIFE inside a minimal DOM harness with #aamf-config
-    const config = await makeConfig(makeSnapshot());
-    const elements = new Map<string, Record<string, unknown>>();
-    const makeEl = (id: string) => {
-      const classes = new Set<string>();
-      const el: Record<string, unknown> = {
-        id,
-        textContent: id === 'aamf-config' ? JSON.stringify(config) : '',
-        innerHTML: '',
-        className: '',
-        title: '',
-        dataset: {},
-        style: {},
-        clientWidth: 1000,
-        clientHeight: 700,
-        scrollTop: 0,
-        scrollHeight: 0,
-        classList: {
-          add: (...c: string[]) => c.forEach((x) => classes.add(x)),
-          remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
-          toggle: (x: string, force?: boolean) => {
-            if (force === undefined) {
-              if (classes.has(x)) { classes.delete(x); return false; }
-              classes.add(x); return true;
-            }
-            if (force) classes.add(x); else classes.delete(x);
-            return force;
-          },
-          contains: (x: string) => classes.has(x),
-        },
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener: () => {},
-        setAttribute: () => {},
-        removeAttribute: () => {},
-        getAttribute: () => null,
-        hasAttribute: () => false,
-      };
-      elements.set(id, el);
-      return el;
-    };
-
-    for (const id of [
-      'aamf-config',
-      'project-name',
-      'run-status-pill',
-      'session-gen-pill',
-      'kpi-progress-pill',
-      'kpi-time-pill',
-      'kpi-active-time',
-      'kpi-spend-pill',
-      'active-agents-pill',
-      'ledger-degradation-banner',
-      'ledger-degradation-message',
-      'run-status-banner',
-      'run-banner-headline',
-      'run-banner-reason',
-      'run-banner-time',
-      'jump-to-failure-btn',
-      'stages-strip',
-      'view-graph',
-      'view-timeline',
-      'view-history',
-      'stage-early-workspace',
-      'stage3-workspace',
-      'stage4-panel',
-      'canvas-viewport',
-      'canvas-stage',
-      'legend-bar',
-      'minimap-box',
-      'zoom-label',
-      'inspector',
-      'inspector-head',
-      'inspector-tabs',
-      'inspector-body',
-      'active-now-drawer',
-      'active-now-list',
-    ]) {
-      makeEl(id);
-    }
-
-    const doc = {
-      title: '',
-      activeElement: null,
-      getElementById: (id: string) => elements.get(id) ?? null,
-      querySelectorAll: () => [],
-      addEventListener: () => {},
-    };
-    const win = {
-      innerWidth: 1280,
-      addEventListener: () => {},
-    };
-
-    expect(() =>
-      new Script(cachedJs).runInNewContext({
-        document: doc,
-        window: win,
-        Element: class {},
-        HTMLElement: class {},
-        HTMLInputElement: class {},
-        HTMLSelectElement: class {},
-        localStorage: { getItem: () => null, setItem: () => {} },
-        setTimeout,
-        clearTimeout,
-        setInterval,
-        clearInterval,
-        Date,
-        Math,
-        JSON,
-        URLSearchParams,
-      }),
-    ).not.toThrow();
-
-    expect(doc.title).toContain('demo-migration');
-    expect(String(elements.get('canvas-stage')?.innerHTML)).toContain('<svg');
-    expect(String(elements.get('stages-strip')?.innerHTML)).toContain('Unit Build &amp; Certify');
-    expect(String(elements.get('inspector-head')?.innerHTML)).toContain('Inspector');
-  });
-
-  it('detects staleness when any sibling visualizer/src module or shared visualizer-ui source is newer than the prebuilt bundle', async () => {
-    const tempRoot = join(process.cwd(), `.visualizer-fresh-test-${randomUUID().slice(0, 8)}`);
-    await mkdir(tempRoot, { recursive: true });
-    try {
-      const srcDir = join(tempRoot, 'visualizer', 'src');
-      const nestedDir = join(srcDir, 'nested');
-      const sharedDir = join(tempRoot, 'shared');
-      await mkdir(nestedDir, { recursive: true });
-      await mkdir(sharedDir, { recursive: true });
-
-      const entryPath = join(srcDir, 'main.ts');
-      const siblingPath = join(nestedDir, 'helper.ts');
-      const sharedPath = join(sharedDir, 'format.ts');
-      const bundlePath = join(tempRoot, 'client.bundle.js');
-
-      await writeFile(siblingPath, 'export const MARKER = "v1";\n');
-      await writeFile(sharedPath, 'export const SHARED = "s1";\n');
-      await writeFile(
-        entryPath,
-        'import { MARKER } from "./nested/helper.js";\nimport { SHARED } from "../../shared/format.js";\nglobalThis.__VIS_MARKER = MARKER + ":" + SHARED;\n',
-      );
-      await writeFile(bundlePath, 'globalThis.__VIS_MARKER = "stale-prebuilt";\n');
-
-      const t1 = new Date('2026-12-17T00:00:10.000Z');
-      const t2 = new Date('2026-12-17T00:00:20.000Z');
-      const t3 = new Date('2026-12-17T00:00:30.000Z');
-      await utimes(entryPath, t1, t1);
-      await utimes(siblingPath, t1, t1);
-      await utimes(sharedPath, t1, t1);
-      await utimes(bundlePath, t2, t2);
-
-      const sourceInputs = [srcDir, sharedPath];
-      expect(isPrebuiltFresh(bundlePath, entryPath, sourceInputs)).toBe(true);
-      expect(renderVisualizerClientScript({ bundlePath, entryPath, sourceInputs })).toContain('stale-prebuilt');
-
-      // Touch ONLY a nested sibling module (main.ts stays older than bundlePath)
-      await writeFile(siblingPath, 'export const MARKER = "v2-sibling";\n');
-      await utimes(siblingPath, t3, t3);
-
-      expect(newestSourceMtimeMs(sourceInputs)).toBeGreaterThanOrEqual(t3.getTime());
-      expect(isPrebuiltFresh(bundlePath, entryPath, sourceInputs)).toBe(false);
-      const rebuiltAfterSibling = renderVisualizerClientScript({ bundlePath, entryPath, sourceInputs });
-      expect(rebuiltAfterSibling).toContain('v2-sibling');
-      expect(rebuiltAfterSibling).not.toContain('stale-prebuilt');
-
-      // Bump bundle past sibling, then touch ONLY the shared visualizer-ui source file
-      const t4 = new Date('2026-12-17T00:00:40.000Z');
-      const t5 = new Date('2026-12-17T00:00:50.000Z');
-      await utimes(bundlePath, t4, t4);
-      expect(isPrebuiltFresh(bundlePath, entryPath, sourceInputs)).toBe(true);
-
-      await writeFile(sharedPath, 'export const SHARED = "s2-shared";\n');
-      await utimes(sharedPath, t5, t5);
-      expect(isPrebuiltFresh(bundlePath, entryPath, sourceInputs)).toBe(false);
-      expect(renderVisualizerClientScript({ bundlePath, entryPath, sourceInputs })).toContain('s2-shared');
-    } finally {
-      await rm(tempRoot, { recursive: true, force: true });
-    }
   });
 });

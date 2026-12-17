@@ -76,7 +76,7 @@ it('resumes with SQLite and atomically written state that never touch the host f
   expect(await readFile(join(planDir, 'frozen-plan.json'), 'utf8')).toContain('"planHash"');
   expect((await readdir(planDir)).some((name) => name.startsWith('.tmp-'))).toBe(false);
   expect(await readdir(join(ws.stateDir, 'logs', 'agents'))).toEqual(expect.arrayContaining([
-    expect.stringMatching(/\.meta\.json$/),
+    expect.stringMatching(/\.log$/),
   ]));
   expect(lstatSync(ws.root, { throwIfNoEntry: false })).toBeUndefined();
 });
@@ -87,7 +87,7 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
     const promote = vi.fn();
     try {
       const coordinator = new RepairPromotionCoordinator({
-        ledger, gitRepo: { diffTrees: vi.fn(), promote }, progress: { notify: vi.fn() },
+        ledger, gitRepo: { diffTrees: vi.fn(), promote },
         getGeneration: () => 0, getRunPlanHash: () => 'plan',
       });
       const input = {
@@ -289,6 +289,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(await recoverRemediationBatchFence(ctx, batch, baseCommit, 'wrong-tree')).toBeUndefined();
     expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedTree: 'wrong-tree' }, baseCommit, baseTree)).toBeUndefined();
     expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedCommit: 'missing-commit' }, baseCommit, baseTree)).toBeUndefined();
+    ledger.startSession({ sessionId: 'fixture-batch-fence', generation: ledger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
     const promoted = await repo.promote(ledger, {
       generation: 0, planHash, kind: 'repair', opId: 'remediation:stage5-batch-verified-r1:package:wp-1:attempt:00000000-0000-4000-8000-000000000001',
       expectedParentCommit: baseCommit, resultTreeOid: baseTree, subject: 'repair',
@@ -366,7 +367,9 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(before).toHaveLength(1);
     expect(before[0]!.receipt.expectedParentCommit).toBe(oldFence);
     expect(before[0]!.receipt.gateEvidence.filter((gate) => gate.evidence?.['gateKind'] === 'oracle')).toHaveLength(1);
-    expect(ledger.listGateResults({ generation: 0, scopeKind: 'stage', scopeId: 'verified', treeOid: before[0]!.receipt.resultTreeOid })).toHaveLength(0);
+    for (const gate of before[0]!.receipt.gateEvidence) {
+      expect(ledger.getGateResult(gate.gateReceiptId!)).toMatchObject({ verificationId: gate.verificationId, passed: gate.passed });
+    }
     if (concurrency === 2) {
       const repo = createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
       const recovered = await recoverRemediationBatchFence({
@@ -396,7 +399,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       const oracle = receipt.gateEvidence.find((gate) => gate.evidence?.['gateKind'] === 'oracle')!;
       expect(oracle.passed).toBe(true);
       expect(afterLedger.listGateResults({ generation: 0, scopeKind: 'stage', scopeId: 'verified', treeOid: receipt.resultTreeOid })
-        .filter((gate) => gate.gateName === oracle.gateName && gate.evidence?.['verificationRunId'] === oracle.evidence?.['verificationRunId'])).toHaveLength(1);
+        .filter((gate) => gate.gateName === oracle.gateName && gate.verificationId === oracle.verificationId)).toHaveLength(1);
     }
     afterLedger.close();
   });

@@ -330,14 +330,12 @@ export async function recoverLoadedUnitWip(
   }
   for (const completedId of completedTaskSet) {
     ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
-    ctx.progress.onTaskCompleted(completedId, unit.id);
     await bestEffortCleanup(
       `clear attempt ref for recovered task ${completedId}`,
       () => ctx.gitRepo.clearAttemptRef(completedId),
       ctx.logger,
     );
   }
-  await ctx.progress.writeSnapshot(ctx.stateDir);
 
   state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, branch.forkCommit);
   const initialLiveTip = await ctx.gitRepo.getTipCommit();

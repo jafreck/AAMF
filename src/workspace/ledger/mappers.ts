@@ -4,6 +4,7 @@
  * @module workspace/ledger/mappers
  */
 
+import { z } from 'zod';
 import {
   InvocationUsageByModelSchema,
   InvocationUsageStatusSchema,
@@ -13,7 +14,6 @@ import {
   SafePointKindSchema,
   UnitCertificateSchema,
   type AgentRole,
-  type InvocationRecord,
   type ObligationKind,
   type ObligationRecord,
   type ObligationStatus,
@@ -48,9 +48,20 @@ import type {
   SpanStatus,
   TaskRow,
   UnitRow,
+  VerificationExecution,
 } from './types.js';
 
 export type RawRow = Record<string, unknown>;
+
+const RecordedConfigurationSchema = z.object({
+  projectName: z.string(),
+  maxWorkers: z.number().int().positive(),
+  maxConvergenceRounds: z.number().int().nonnegative(),
+  wideUnit: z.object({ minParallelWidth: z.number(), minEstimatedLines: z.number() }),
+  agentRuntime: z.string().optional(),
+  until: z.string().optional(),
+  verificationProfileId: z.string().optional(),
+});
 
 export function str(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -85,7 +96,7 @@ export function computeDurationMs(startedAt: string, endedAt: string): number {
 
 export function decodeInvocationMetering(row: RawRow): InvocationMetering {
   return {
-    ...(row['pending'] === 1 ? { pending: true } : {}),
+    ...(row['status'] === 'pending' ? { pending: true } : {}),
     ...(row['requested_model'] != null ? { requestedModel: str(row['requested_model']) } : {}),
     ...(row['cache_write_tokens'] != null ? { cacheWriteTokens: num(row['cache_write_tokens']) } : {}),
     ...(row['usage_status'] != null ? {
@@ -139,11 +150,13 @@ export function deserializeObligationEvidence(raw: string | undefined): {
 }
 
 export function mapRunMeta(row: RawRow): RunMetaRow {
+  const statusReason = optStr(row['status_reason']);
   return {
     runId: parseScalarWithSchema(row['run_id'], RunIdSchema, 'run_meta.run_id'),
     generation: num(row['generation']),
     planHash: str(row['plan_hash']),
     status: str(row['status']),
+    ...(statusReason !== undefined ? { statusReason } : {}),
     activeCommit: str(row['active_commit']),
     createdAt: str(row['created_at']),
     updatedAt: str(row['updated_at']),
@@ -253,6 +266,12 @@ export function mapAttempt(row: RawRow): AttemptRow {
   const diagRaw = optStr(row['diagnostic_json']);
   return {
     attemptId,
+    planId: optStr(row['plan_id']),
+    diagnosticPath: optStr(row['diagnostic_path']),
+    unitId: optStr(row['unit_id']),
+    sessionId: optStr(row['session_id']),
+    endedAt: optStr(row['ended_at']),
+    interruptedAt: optStr(row['interrupted_at']),
     taskId: parseScalarWithSchema(row['task_id'], TaskIdSchema, `attempts.task_id (${attemptId})`),
     generation: num(row['generation']),
     baseTreeOid: parseScalarWithSchema(row['base_commit'], TreeOidSchema, `attempts.base_commit (${attemptId})`),
@@ -310,9 +329,19 @@ export function mapGateResult(row: RawRow): GateResultRow {
   const evidenceRaw = optStr(row['evidence_json']);
   const deferralReason = optStr(row['deferral_reason']);
   const sessionId = optStr(row['session_id']);
+  const profileId = optStr(row['execution_profile_id']);
+  const verificationStatus = optStr(row['execution_status']);
+  const evidence = {
+    ...(evidenceRaw !== undefined ? parseJsonWithSchema(evidenceRaw, JsonRecordSchema, `gate_results.evidence_json (${id})`) : {}),
+    ...(profileId !== undefined ? { verificationProfileId: profileId } : {}),
+    ...(verificationStatus !== undefined ? { runPassed: verificationStatus === 'passed' } : {}),
+  };
   return {
     id,
     generation: num(row['generation']),
+    stage: optNum(row['stage']),
+    spanId: optStr(row['span_id']),
+    verificationId: optStr(row['verification_id']),
     scopeKind: str(row['scope_kind']),
     scopeId: str(row['scope_id']),
     gateName: str(row['gate_name']),
@@ -323,14 +352,33 @@ export function mapGateResult(row: RawRow): GateResultRow {
       GateFindingListSchema,
       `gate_results.findings_json (${id})`,
     ),
-    ...(evidenceRaw !== undefined
-      ? { evidence: parseJsonWithSchema(evidenceRaw, JsonRecordSchema, `gate_results.evidence_json (${id})`) }
-      : {}),
+    ...(Object.keys(evidence).length > 0 ? { evidence } : {}),
     deferred: num(row['deferred']) === 1,
     ...(deferralReason !== undefined ? { deferralReason } : {}),
     durationMs: num(row['duration_ms'] ?? 0),
     ...(sessionId !== undefined ? { sessionId } : {}),
     createdAt: str(row['created_at']),
+  };
+}
+
+const VerificationStatusSchema = z.enum(['started', 'passed', 'failed', 'interrupted']);
+
+export function mapVerification(row: RawRow): VerificationExecution {
+  return {
+    id: str(row['id']),
+    generation: num(row['generation']),
+    sessionId: optStr(row['session_id']),
+    spanId: optStr(row['span_id']),
+    stage: optNum(row['stage']),
+    scopeKind: str(row['scope_kind']),
+    scopeId: str(row['scope_id']),
+    treeOid: str(row['tree_oid']),
+    profileId: optStr(row['profile_id']),
+    cold: row['cold'] === 1,
+    status: VerificationStatusSchema.parse(row['status']),
+    startedAt: str(row['started_at']),
+    endedAt: optStr(row['ended_at']),
+    interruptedAt: optStr(row['interrupted_at']),
   };
 }
 
@@ -341,6 +389,9 @@ export function mapGateResultSummary(row: RawRow): GateResultSummaryRow {
   return {
     id: str(row['id']),
     generation: num(row['generation']),
+    stage: optNum(row['stage']),
+    spanId: optStr(row['span_id']),
+    verificationId: optStr(row['verification_id']),
     scopeKind: str(row['scope_kind']),
     scopeId: str(row['scope_id']),
     gateName: str(row['gate_name']),
@@ -361,8 +412,13 @@ export function mapInvocation(row: RawRow): InvocationLedgerRow {
   const unitId = optStr(row['unit_id']);
   const error = optStr(row['error']);
   const sessionId = optStr(row['session_id']);
-  // Pre-telemetry provisional receipts used created_at for the durable dispatch time.
-  const startedAt = optStr(row['started_at']) ?? (row['pending'] === 1 ? optStr(row['created_at']) : undefined);
+  const startedAt = optStr(row['started_at']);
+  const dispatchedAt = optStr(row['dispatched_at']);
+  const interruptedAt = optStr(row['interrupted_at']);
+  const transcriptPath = optStr(row['transcript_path']);
+  const spanId = optStr(row['span_id']);
+  const attemptId = optStr(row['attempt_id']);
+  const durationMs = optNum(row['duration_ms']);
   return {
     id: str(row['id']),
     ...decodeInvocationMetering(row),
@@ -377,12 +433,17 @@ export function mapInvocation(row: RawRow): InvocationLedgerRow {
     cachedTokens: num(row['cached_tokens']),
     outputTokens: num(row['output_tokens']),
     costUsd: num(row['cost_usd']),
-    durationMs: num(row['duration_ms']),
+    ...(durationMs !== undefined ? { durationMs } : {}),
     transportRetries: num(row['transport_retries']),
-    status: str(row['status']) as InvocationRecord['status'],
+    status: str(row['status']) as InvocationLedgerRow['status'],
     ...(error !== undefined ? { error } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(dispatchedAt !== undefined ? { dispatchedAt } : {}),
+    ...(interruptedAt !== undefined ? { interruptedAt } : {}),
+    ...(transcriptPath !== undefined ? { transcriptPath } : {}),
+    ...(spanId !== undefined ? { spanId } : {}),
+    ...(attemptId !== undefined ? { attemptId } : {}),
     createdAt: str(row['created_at']),
   };
 }
@@ -390,6 +451,9 @@ export function mapInvocation(row: RawRow): InvocationLedgerRow {
 export function mapSession(row: RawRow): RunSessionRow {
   const fromSafePoint = optStr(row['from_safe_point']);
   const endedAt = optStr(row['ended_at']);
+  const interruptedAt = optStr(row['interrupted_at']);
+  const previousSessionId = optStr(row['previous_session_id']);
+  const configuration = optStr(row['configuration_json']);
   const exitReason = optStr(row['exit_reason']);
   return {
     sessionId: str(row['session_id']),
@@ -399,8 +463,12 @@ export function mapSession(row: RawRow): RunSessionRow {
     command: str(row['command']) as SessionCommand,
     ...(fromSafePoint !== undefined ? { fromSafePoint } : {}),
     startedAt: str(row['started_at']),
-    lastHeartbeatAt: str(row['last_heartbeat_at']),
     ...(endedAt !== undefined ? { endedAt } : {}),
+    ...(interruptedAt !== undefined ? { interruptedAt } : {}),
+    ...(previousSessionId !== undefined ? { previousSessionId } : {}),
+    ...(configuration !== undefined
+      ? { configuration: parseJsonWithSchema(configuration, RecordedConfigurationSchema, 'run_sessions.configuration_json') }
+      : {}),
     exitStatus: str(row['exit_status']) as SessionExitStatus,
     ...(exitReason !== undefined ? { exitReason } : {}),
     mergeWaitMs: num(row['merge_wait_ms'] ?? 0),
@@ -415,24 +483,26 @@ export function mapSpan(row: RawRow): ActivitySpanRow {
   const label = optStr(row['label']);
   const unitId = optStr(row['unit_id']);
   const taskId = optStr(row['task_id']);
-  const invocationId = optStr(row['invocation_id']);
   const endedAt = optStr(row['ended_at']);
+  const interruptedAt = optStr(row['interrupted_at']);
   const durationMs = optNum(row['duration_ms']);
   const metaRaw = optStr(row['meta_json']);
   return {
     spanId: str(row['span_id']),
+    planId: optStr(row['plan_id']),
     ...(sessionId !== undefined ? { sessionId } : {}),
     generation: num(row['generation']),
     ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+    previousSpanId: optStr(row['previous_span_id']),
     stage: num(row['stage']),
     kind: str(row['kind']),
     ...(label !== undefined ? { label } : {}),
     ...(unitId !== undefined ? { unitId } : {}),
     ...(taskId !== undefined ? { taskId } : {}),
-    ...(invocationId !== undefined ? { invocationId } : {}),
     status: str(row['status']) as SpanStatus,
     startedAt: str(row['started_at']),
     ...(endedAt !== undefined ? { endedAt } : {}),
+    ...(interruptedAt !== undefined ? { interruptedAt } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(metaRaw !== undefined
       ? { meta: parseJsonWithSchema(metaRaw, JsonRecordSchema, `activity_spans.meta_json (${str(row['span_id'])})`) }

@@ -199,7 +199,6 @@ async function launchSingleShardBatch(
       },
     });
 
-    ctx.progress.notify();
     launched = await launchStageAgent(ctx, {
       role: 'auditor',
       stage: 5,

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
@@ -21,6 +20,7 @@ import { buildUnitStructuralGuidance } from './shared.js';
 import {
   StepBDrainStopError,
   isUnmergedLeafSelfReference,
+  writeAttemptOutput,
   type RunTaskOnBranchInput,
   type TaskAttemptState,
   type TaskSourceContext,
@@ -477,16 +477,18 @@ export async function evaluateAndRunTaskAudit(params: {
     () => ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid),
     ctx.logger,
   );
-  ctx.ledger.recordAttempt(generation, {
-    attemptId: `${task.id}:g${generation}:a${attempt}:${randomUUID().slice(0, 6)}`,
+  const attemptId = ctx.getActivity?.()?.attemptId;
+  if (attemptId !== undefined) ctx.ledger.recordAttempt(generation, {
+    attemptId,
     taskId: asTaskId(task.id),
     baseTreeOid: asTreeOid(state.checkpointTreeOid),
     authoredTree: asTreeOid(effectiveCandidateTreeOid),
     status: 'failed',
+    diagnosticPath: await writeAttemptOutput(ctx, attemptId, pack.commandOutput),
     diagnostic: {
       reason: `${pack.summary}${apiEvoNote}`,
       summary: pack.summary,
-      ...(pack.commandOutput ? { commandOutput: pack.commandOutput } : {}),
+      failureKind: 'task-audit',
       ownedPaths: task.ownedPaths,
       findings: pack.findings,
       ...(state.frozenTaskAuditQueue ? { frozenTaskAuditQueue: state.frozenTaskAuditQueue } : {}),

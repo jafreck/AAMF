@@ -31,6 +31,7 @@ export interface RunMetaRow {
   readonly generation: number;
   readonly planHash: string;
   readonly status: string;
+  readonly statusReason?: string;
   readonly activeCommit: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -67,7 +68,7 @@ export interface UnitRow {
   readonly cert?: UnitCertificate;
 }
 
-export type SessionExitStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'crashed';
+export type SessionExitStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted';
 export type SessionCommand = 'run' | 'resume' | 'retry' | 'adopt';
 export type SpanStatus = 'running' | 'ok' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -85,8 +86,10 @@ export interface RunSessionRow {
   readonly command: SessionCommand;
   readonly fromSafePoint?: string;
   readonly startedAt: string;
-  readonly lastHeartbeatAt: string;
   readonly endedAt?: string;
+  readonly interruptedAt?: string;
+  readonly previousSessionId?: string;
+  readonly configuration?: RecordedRunConfiguration;
   readonly exitStatus: SessionExitStatus;
   readonly exitReason?: string;
   readonly mergeWaitMs: number;
@@ -98,16 +101,18 @@ export interface ActivitySpanRow {
   readonly spanId: string;
   readonly sessionId?: string;
   readonly generation: number;
+  readonly planId?: string;
   readonly parentSpanId?: string;
+  readonly previousSpanId?: string;
   readonly stage: number;
   readonly kind: string;
   readonly label?: string;
   readonly unitId?: string;
   readonly taskId?: string;
-  readonly invocationId?: string;
   readonly status: SpanStatus;
   readonly startedAt: string;
   readonly endedAt?: string;
+  readonly interruptedAt?: string;
   readonly durationMs?: number;
   readonly meta?: Record<string, unknown>;
 }
@@ -120,24 +125,25 @@ export interface StartSessionInput {
   readonly command: SessionCommand;
   readonly fromSafePoint?: string;
   readonly startedAt?: string;
+  readonly configuration?: RecordedRunConfiguration;
 }
 
-export interface HeartbeatSessionOptions {
-  readonly now?: string;
-  readonly mergeMetrics?: MergeMetricsSnapshot;
+export interface RecordedRunConfiguration {
+  readonly projectName: string;
+  readonly maxWorkers: number;
+  readonly maxConvergenceRounds: number;
+  readonly wideUnit: { readonly minParallelWidth: number; readonly minEstimatedLines: number };
+  readonly agentRuntime?: string;
+  readonly until?: string;
+  readonly verificationProfileId?: string;
 }
 
 export interface EndSessionInput {
-  readonly status: Exclude<SessionExitStatus, 'running'>;
+  readonly status: Exclude<SessionExitStatus, 'running' | 'interrupted'>;
   readonly reason?: string;
   readonly endedAt?: string;
   readonly mergeMetrics?: MergeMetricsSnapshot;
-}
-
-export interface ReconcileDeadSessionsOptions {
-  readonly localHostname?: string;
-  readonly isPidAlive?: (pid: number) => boolean;
-  readonly excludeSessionId?: string;
+  readonly runStatus?: 'completed' | 'failed' | 'cancelled' | 'stopped';
 }
 
 export interface StartSpanInput {
@@ -145,14 +151,15 @@ export interface StartSpanInput {
   readonly sessionId?: string;
   readonly generation: number;
   readonly parentSpanId?: string;
+  readonly previousSpanId?: string;
   readonly stage: number;
   readonly kind: string;
   readonly label?: string;
   readonly unitId?: string;
   readonly taskId?: string;
-  readonly invocationId?: string;
   readonly startedAt?: string;
   readonly meta?: Record<string, unknown>;
+  readonly taskAttemptBaseTree?: string;
 }
 
 export interface EndSpanInput {
@@ -162,12 +169,30 @@ export interface EndSpanInput {
 }
 
 export interface ListSpansFilter {
+  readonly spanId?: string;
+  readonly kind?: string;
   readonly generation?: number;
   readonly stage?: number;
   readonly unitId?: string;
   readonly taskId?: string;
   readonly status?: SpanStatus;
   readonly sessionId?: string;
+  readonly page?: LedgerPage;
+}
+
+export interface LedgerPage {
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export interface ListInvocationsFilter {
+  readonly generation?: number;
+  readonly stage?: number;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly sessionId?: string;
+  readonly spanId?: string;
+  readonly page?: LedgerPage;
 }
 
 export interface ListSafePointsFilter {
@@ -192,16 +217,45 @@ export interface AttemptRow {
   readonly attemptId: string;
   readonly taskId: TaskId;
   readonly generation: number;
+  readonly planId?: string;
   /** Base Git tree OID from which the attempt delta was authored (persisted in schema v2 column `attempts.base_commit`). */
   readonly baseTreeOid: TreeOid;
   readonly authoredTree?: TreeOid;
   readonly status: string;
   readonly diagnostic?: Record<string, unknown>;
+  readonly diagnosticPath?: string;
   readonly createdAt: string;
+  readonly sessionId?: string;
+  readonly unitId?: string;
+  readonly endedAt?: string;
+  readonly interruptedAt?: string;
+}
+
+export interface ListGateResultsFilter {
+  readonly scopeKind?: string;
+  readonly scopeId?: string;
+  readonly generation?: number;
+  readonly treeOid?: string;
+  readonly stage?: number;
+  readonly sessionId?: string;
+  readonly spanId?: string;
+  readonly unitId?: string;
+  readonly page?: LedgerPage;
+}
+
+export interface ListAttemptsFilter {
+  readonly taskId?: string;
+  readonly unitId?: string;
+  readonly generation?: number;
+  readonly sessionId?: string;
+  readonly page?: LedgerPage;
 }
 
 export interface GateResultRow {
   readonly id: string;
+  readonly stage?: number;
+  readonly spanId?: string;
+  readonly verificationId?: string;
   readonly generation: number;
   readonly scopeKind: string;
   readonly scopeId: string;
@@ -219,6 +273,9 @@ export interface GateResultRow {
 
 export interface GateResultSummaryRow {
   readonly id: string;
+  readonly stage?: number;
+  readonly spanId?: string;
+  readonly verificationId?: string;
   readonly generation: number;
   readonly scopeKind: string;
   readonly scopeId: string;
@@ -234,10 +291,34 @@ export interface GateResultSummaryRow {
   readonly createdAt: string;
 }
 
-export type InvocationLedgerRow = Readonly<InvocationRecord & {
+export interface VerificationExecution {
+  readonly id: string;
+  readonly generation: number;
+  readonly sessionId?: string;
+  readonly spanId?: string;
+  readonly stage?: number;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly treeOid: string;
+  readonly profileId?: string;
+  readonly cold: boolean;
+  readonly status: 'started' | 'passed' | 'failed' | 'interrupted';
+  readonly startedAt: string;
+  readonly endedAt?: string;
+  readonly interruptedAt?: string;
+}
+
+export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'status' | 'durationMs'> & {
+  status: InvocationRecord['status'] | 'pending' | 'interrupted';
+  durationMs?: number;
   pending?: true;
   sessionId?: string;
+  dispatchedAt?: string;
   startedAt?: string;
+  interruptedAt?: string;
+  transcriptPath?: string;
+  spanId?: string;
+  attemptId?: string;
 }>;
 
 export type InvocationMetering = Pick<
@@ -268,7 +349,7 @@ export interface CostBreakdown {
   readonly invocations: number;
 }
 
-export type UsageCoverage = Record<NonNullable<InvocationRecord['usageStatus']> | 'unknown', number>;
+export type UsageCoverage = Record<NonNullable<InvocationRecord['usageStatus']> | 'unknown', number> & { pending?: number };
 
 export function emptyUsageCoverage(): UsageCoverage {
   return { complete: 0, partial: 0, unavailable: 0, unknown: 0 };
@@ -311,13 +392,14 @@ export function summarizeInvocationCosts(invocations: readonly InvocationLedgerR
     bucket.cachedTokens += inv.cachedTokens;
     bucket.cacheWriteTokens += inv.cacheWriteTokens ?? 0;
     bucket.outputTokens += inv.outputTokens;
-    bucket.durationMs += inv.durationMs;
+    bucket.durationMs += inv.durationMs ?? 0;
     bucket.invocations += 1;
   };
 
   for (const inv of invocations) {
     add(total, inv);
-    usageCoverage[inv.usageStatus ?? 'unknown']++;
+    if (inv.pending) usageCoverage.pending = (usageCoverage.pending ?? 0) + 1;
+    else usageCoverage[inv.usageStatus ?? 'unknown']++;
     const models = Object.entries(inv.usageByModel ?? {});
     if (models.length === 0) {
       add(byModel[inv.model] ??= empty(), inv);
@@ -402,11 +484,16 @@ export interface RecordAttemptInput {
   readonly authoredTree?: TreeOid;
   readonly status: string;
   readonly diagnostic?: Record<string, unknown>;
+  readonly diagnosticPath?: string;
   readonly createdAt?: string;
 }
 
 export interface RecordGateResultInput {
   readonly id: string;
+  readonly stage?: number;
+  readonly spanId?: string;
+  readonly unitId?: string;
+  readonly verificationId?: string;
   readonly scopeKind: string;
   readonly scopeId: string;
   readonly gateName: string;
@@ -421,14 +508,31 @@ export interface RecordGateResultInput {
   readonly createdAt?: string;
 }
 
-export interface RecordInvocationInput extends Omit<InvocationLedgerRow, 'createdAt' | 'pending'> {
+export interface RecordInvocationInput extends Omit<InvocationRecord, 'createdAt'> {
   readonly createdAt?: string;
+  readonly sessionId?: string;
+  readonly dispatchedAt?: string;
+  readonly startedAt?: string;
+  readonly transcriptPath?: string;
+  readonly spanId?: string;
+  readonly attemptId?: string;
 }
 
 export interface BumpGenerationOptions {
   readonly preservedUnitCerts?: readonly UnitCertificate[];
   readonly preservedTaskIds?: ReadonlySet<string>;
   readonly preservedStages?: readonly string[];
+  readonly retainedSafePointIds?: readonly string[];
+}
+
+export interface GenerationChange {
+  readonly generation: number;
+  readonly previousGeneration: number;
+  readonly sessionId?: string;
+  readonly recoveryId?: string;
+  readonly reason?: string;
+  readonly targetCommit: string;
+  readonly recordedAt: string;
 }
 
 export interface RecoveryIntent {
@@ -440,6 +544,8 @@ export interface RecoveryIntent {
   readonly oldGeneration: number;
   readonly targetCommit: string;
   readonly treeOid: string;
+  readonly targetSafePointId?: string;
+  readonly retainedSafePointIds?: readonly string[];
   readonly preservedUnitCerts: readonly UnitCertificate[];
   readonly preservedTasks: readonly {
     readonly taskId: string;
@@ -461,3 +567,4 @@ export interface PromotionCut {
   readonly unitCerts: readonly UnitCertificate[];
   readonly state: 'pending' | 'done';
 }
+export class LedgerFactError extends Error {}

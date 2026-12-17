@@ -100,7 +100,6 @@ export async function runInLeaseColdRepair(input: {
           meta: { scopeLabel, round, attempt, coldRepair: true },
         },
         async () => {
-          ctx.progress.notify();
           return launchStageAgent(ctx, {
             role: 'resolver',
             stage: 5,
@@ -143,7 +142,6 @@ export async function runInLeaseColdRepair(input: {
       const coldRecheck = await runFullVerification(ctx, checkpoint, snap.treeOid, scopeLabel, {
         stage: 5,
         warmCache: false,
-        recordInLedger: false,
         parentSpanId,
       });
 

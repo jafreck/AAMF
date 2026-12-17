@@ -9,7 +9,7 @@ import { formatFullStage4Diagnostics } from '../../verification/workspace/diagno
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatFindingHistorySection, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext } from './repair-planning.js';
 import { snapshotRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
-import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
+import { bestEffortCleanup } from '../../util/error-policy.js';
 
 export interface RepairWorkerInput extends RemediationContext {
   readonly batch: RemediationBatch;
@@ -189,7 +189,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           },
         });
 
-        ctx.progress.notify();
         const resolved = await launchStageAgent(ctx, {
           role: 'resolver',
           stage,
@@ -401,11 +400,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
         };
       } finally {
         await lease.release();
-        await bestEffortObservability(
-          `Stage ${stage} worker progress snapshot`,
-          () => ctx.progress.writeSnapshot(ctx.stateDir),
-          ctx.logger,
-        );
       }
     },
   );

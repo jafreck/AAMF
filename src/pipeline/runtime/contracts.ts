@@ -160,6 +160,7 @@ const UsageCoverageSchema = z.object({
   partial: z.number(),
   unavailable: z.number(),
   unknown: z.number(),
+  pending: z.number().optional(),
 });
 
 const ClosureReportSchema = z.object({
@@ -176,6 +177,7 @@ const ClosureReportSchema = z.object({
 
 export const ObservabilityReportSchema: z.ZodType<ObservabilityReport> = z.object({
   version: z.literal(2),
+  revision: z.number().int().nonnegative().optional(),
   projectName: z.string(),
   runId: z.string(),
   generation: z.number().int().nonnegative(),
@@ -212,6 +214,7 @@ export const ObservabilityReportSchema: z.ZodType<ObservabilityReport> = z.objec
     mergeQueueWaitMs: z.number(),
     rebaseRetries: z.number(),
     discardedCandidates: z.number(),
+    failedTaskAttempts: z.number().int().nonnegative(),
     effectiveParallelWidth: z.number(),
     serializationRatio: z.number(),
     totalUnits: z.number(),

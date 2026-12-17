@@ -1,3 +1,4 @@
+import { projectRunState } from '../../../src/observability/run-state-projector.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -486,9 +487,9 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     });
 
     const res = await runtime.run();
-    const progressHtml = await readFile(join(stateDir, 'progress.html'), 'utf-8');
-    expect(progressHtml).toContain('e2e-full');
-    expect(progressHtml).toContain('State Legend');
+    for (const artifact of ['progress.json', 'progress.md', 'progress.html']) {
+      await expect(readFile(join(stateDir, artifact))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
     expect(res.status).toBe('completed');
     expect(architectCalls).toBe(2);
     expect(res.stage1?.repairRounds).toBe(1);
@@ -533,11 +534,12 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     // Verify Stage 5 report artifacts were written with final 'completed' status (not 'running')
     const reportMd = await readFile(res.stage5!.reportMarkdownPath, 'utf-8');
-    const reportJson = JSON.parse(await readFile(res.stage5!.reportJsonPath, 'utf-8')) as { status: string };
-    expect(reportJson.status).toBe('completed');
-    expect(res.stage5!.report.status).toBe('completed');
+    const reportJson = JSON.parse(await readFile(res.stage5!.reportJsonPath, 'utf-8')) as { status: string; revision: number };
+    expect(reportJson.status).toBe('unknown');
+    expect(reportJson.revision).toBeGreaterThan(0);
+    expect(res.stage5!.report.status).toBe('unknown');
     expect(reportMd).toContain('`differentially-verified`');
-    expect(reportMd).toContain('status: `completed`');
+    expect(reportMd).toContain('status: `unknown`');
     expect(reportMd).not.toContain('status: `running`');
 
     // Verify unified SQLite telemetry: sessions, spans across stages 0..4, gate duration/session,
@@ -586,7 +588,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
       const invocations = telemetryLedger.listInvocations();
       expect(invocations).toHaveLength(cost.invocations);
-      expect(invocations.every((i) => i.sessionId === sid && Boolean(i.startedAt))).toBe(true);
+      expect(invocations.every(i => i.sessionId === sid && i.dispatchedAt !== undefined && i.spanId !== undefined)).toBe(true);
       expect(telemetryLedger.getFailures().unsettledInvocations).toEqual([]);
       expect(telemetryLedger.getTokenBudgetUsage().totalTokens).toBe(cost.inputTokens + cost.outputTokens);
 
@@ -771,22 +773,9 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     const costBefore = (await runtime.inspect('cost')) as CostSummary;
     const overviewBefore = (await runtime.inspect('overview')) as OverviewInspectResult;
 
-    // Verify progress.json and progress.md preserved ALL prior invocations, tokens, cost,
+    // Verify ledger projection preserved ALL prior invocations, tokens, cost,
     // safe points, startedAt, and certified units across the two resume() restarts!
-    const progressAfterResume = JSON.parse(
-      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
-    ) as {
-      startedAt: string;
-      invocations: number;
-      inputTokens: number;
-      cachedTokens: number;
-      outputTokens: number;
-      costUsd: number;
-      safePoints: Array<{ name: string; kind: string; recordedAt: string }>;
-      unitsCertified: number;
-      tasksCompleted: number;
-    };
-    const progressMdAfterResume = await readFile(join(stateDir, 'progress.md'), 'utf-8');
+    const progressAfterResume = (await projectRunState(stateDir))!;
     expect(progressAfterResume.startedAt).toBe(overviewBefore.meta!.createdAt);
     expect(progressAfterResume.invocations).toBe(costBefore.invocations);
     expect(progressAfterResume.inputTokens).toBe(costBefore.inputTokens);
@@ -798,10 +787,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(progressAfterResume.safePoints.map((sp) => sp.name)).toEqual(
       expect.arrayContaining(['init', 'plan', 'skeleton', 'cut-1', 'verified', 'final']),
     );
-    expect(progressMdAfterResume).toContain(`(${costBefore.invocations} invocations)`);
-    expect(progressMdAfterResume).toContain('`init`');
-    expect(progressMdAfterResume).toContain('`plan`');
-    expect(progressMdAfterResume).toContain('`skeleton`');
 
     // 4. Rewind to skeleton safe point -> generation bumps 0 -> 1, spend preserved without double-counting!
     const rRewound = await runtime.resume({ fromSafePoint: 'skeleton' });
@@ -813,17 +798,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(costAfter.invocations).toBeGreaterThan(costBefore.invocations);
     expect(costAfter.costUsd).toBeGreaterThan(costBefore.costUsd);
 
-    const progressAfterRewind = JSON.parse(
-      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
-    ) as {
-      startedAt: string;
-      invocations: number;
-      inputTokens: number;
-      cachedTokens: number;
-      outputTokens: number;
-      costUsd: number;
-      safePoints: Array<{ name: string }>;
-    };
+    const progressAfterRewind = (await projectRunState(stateDir))!;
     expect(progressAfterRewind.startedAt).toBe(overviewBefore.meta!.createdAt);
     expect(progressAfterRewind.invocations).toBe(costAfter.invocations);
     expect(progressAfterRewind.inputTokens).toBe(costAfter.inputTokens);
@@ -970,13 +945,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     // Adopt also updates progress.json with the new safe point while preserving cumulative spend
     const costAfterAdopt = (await runtime.inspect('cost')) as CostSummary;
-    const progressAfterAdopt = JSON.parse(
-      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
-    ) as {
-      invocations: number;
-      costUsd: number;
-      safePoints: Array<{ name: string }>;
-    };
+    const progressAfterAdopt = (await projectRunState(stateDir))!;
     expect(progressAfterAdopt.invocations).toBe(costAfterAdopt.invocations);
     expect(progressAfterAdopt.costUsd).toBeCloseTo(costAfterAdopt.costUsd, 6);
     expect(progressAfterAdopt.safePoints.map((sp) => sp.name)).toContain('adopted-hotfix');
@@ -1003,7 +972,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     );
   });
 
-  it('preserves cumulative tokens, cost, safe points, certified units, and WIP tasks in progress.json across mid-Stage-3 crash + resume', async () => {
+  it('preserves cumulative tokens, cost, safe points, certified units, and WIP tasks in the ledger across mid-Stage-3 crash + resume', async () => {
     const root = await makeTempDir('stage3-crash-resume-progress');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -1157,23 +1126,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     const finalCost = (await runtime2.inspect('cost')) as CostSummary;
     expect(finalCost.invocations).toBeGreaterThan(preResumeCost.invocations);
 
-    const progressJson = JSON.parse(
-      await readFile(join(stateDir, 'progress.json'), 'utf-8'),
-    ) as {
-      startedAt: string;
-      invocations: number;
-      inputTokens: number;
-      cachedTokens: number;
-      outputTokens: number;
-      cacheHitRate: number;
-      costUsd: number;
-      unitsCertified: number;
-      unitsTotal: number;
-      tasksCompleted: number;
-      tasksTotal: number;
-      safePoints: Array<{ name: string }>;
-    };
-    const progressMd = await readFile(join(stateDir, 'progress.md'), 'utf-8');
+    const progressJson = (await projectRunState(stateDir))!;
 
     expect(progressJson.startedAt).toBe(preResumeOverview.meta!.createdAt);
     expect(progressJson.invocations).toBe(finalCost.invocations);
@@ -1188,7 +1141,5 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(progressJson.safePoints.map((sp) => sp.name)).toEqual(
       expect.arrayContaining(['init', 'plan', 'skeleton', 'cut-1', 'cut-2', 'verified', 'final']),
     );
-    expect(progressMd).toContain(`(${finalCost.invocations} invocations)`);
-    expect(progressMd).toContain('## Safe Points');
   });
 });

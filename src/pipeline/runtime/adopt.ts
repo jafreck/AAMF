@@ -13,14 +13,12 @@ import { promisify } from 'node:util';
 import type { Logger } from '../../logging/logger.js';
 import type {
   AuthoredDelta,
-  FrozenPlan,
   GateResult,
   MigrationSpec,
   SafePointRecord,
   UnitCertificate,
 } from '../../spec/index.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
-import { fileExists, readJson } from '../../util/fs.js';
 import {
   GateRunner,
   bindGate,
@@ -31,6 +29,7 @@ import { manifestPolicyGates, verificationService } from '../../verification/wor
 import { CandidateWorkspace, type WorkspaceGitRepo } from '../../workspace/index.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { withRuntimeSession, type RuntimeResourceOptions } from './session.js';
+import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -109,6 +108,7 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
 
   return withRuntimeSession(
     {
+      command: 'adopt',
       runId,
       spec,
       stateDir,
@@ -117,9 +117,8 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
       runtimeOptions,
       signal: options.signal,
     },
-    async ({ resources, beginSession }) => {
+    async ({ resources, session }) => {
       await resources.gitRepo.reconcile(resources.ledger);
-      const session = beginSession({ command: 'adopt' });
       const generation = resources.ctx.getGeneration();
       const tipCommit = await resources.gitRepo.getTipCommit();
       const tipTree = await resources.gitRepo.getCommitTree(tipCommit);
@@ -162,10 +161,7 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
           adoptedTree,
         );
         const manifests = await candidate.readManifests(resources.ctx.languagePack);
-        const frozenPlanPath = join(stateDir, 'plan', 'frozen-plan.json');
-        const frozenPlan = (await fileExists(frozenPlanPath))
-          ? await readJson<FrozenPlan>(frozenPlanPath)
-          : undefined;
+        const frozenPlan = resources.ledger.getActivePlan();
         const workspacePackageNames = frozenPlan?.units.map((unit) => unit.packageName ?? unit.id);
 
         const steps = [
@@ -187,23 +183,9 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         ];
 
         const runner = new GateRunner({ waivers: policy.waivers });
-        const summary = await runner.runAll(adoptedTree, steps);
-        for (const r of summary.results) {
-          resources.ledger.recordGateResult(generation, {
-            id: `adopt:${r.gateName}:${randomUUID().slice(0, 8)}`,
-            scopeKind: 'adopt',
-            scopeId: options.safePointName ?? 'adopted',
-            gateName: r.gateName,
-            treeOid: r.treeOid,
-            passed: r.passed,
-            findings: r.findings,
-            evidence: r.evidence,
-            deferred: r.deferred,
-            deferralReason: r.deferralReason,
-            durationMs: r.durationMs,
-            sessionId: resources.ctx.sessionId,
-          });
-        }
+        const scopeId = options.safePointName ?? `adopted-${randomUUID()}`;
+        const summary = await runRecordedGateExecution(resources.ctx, generation,
+          { kind: 'adopt', id: scopeId, treeOid: adoptedTree }, () => runner.runAll(adoptedTree, steps));
 
         if (!summary.passed) {
           const reasons = summary.failedResults
@@ -228,7 +210,7 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
           .map((u) => u.cert)
           .filter((c): c is UnitCertificate => c !== undefined);
 
-        const safePointName = options.safePointName ?? `adopted-${Date.now()}`;
+        const safePointName = scopeId;
         const safePoint = await resources.gitRepo.recordSafePoint(resources.ledger, {
           generation,
           name: safePointName,
@@ -238,9 +220,6 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
           unitCerts: existingCerts,
         });
 
-        if (frozenPlan) resources.ctx.progress.setPlanSummary(frozenPlan);
-        resources.ctx.progress.hydrateFromLedger(resources.ledger);
-        await resources.ctx.progress.writeSnapshot(stateDir);
 
         session.end('completed');
         return {

@@ -23,7 +23,6 @@ import {
   type Stage5InvalidFinding,
   type Stage5ResolverFeedback,
 } from '../../../spec/contracts.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import {
   buildDiagnosticPack,
   findMatchingObligationWaiver,
@@ -449,11 +448,6 @@ export async function runStage5AuditConvergenceLoop(
                 }
 
                 persistState(undefined, false);
-                await bestEffortObservability(
-                  'Stage 5 discovery progress snapshot',
-                  () => ctx.progress.writeSnapshot(ctx.stateDir),
-                  ctx.logger,
-                );
 
                 rounds.end('ok');
                 return { discoveryPass, passed: openFindings.length === 0, findingCount: openFindings.length };
@@ -642,11 +636,6 @@ export async function runStage5AuditConvergenceLoop(
                     }
 
                     persistState(undefined, false);
-                    await bestEffortObservability(
-                      'Stage 5 burn-down progress snapshot',
-                      () => ctx.progress.writeSnapshot(ctx.stateDir),
-                      ctx.logger,
-                    );
 
                     if (burndown.stalled) {
                       persistState();

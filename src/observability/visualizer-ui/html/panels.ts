@@ -1,86 +1,21 @@
-/**
- * Server-side HTML renderers for the visualizer workspace panes,
- * state legend bar, docked inspector, and Active Now drawer.
- *
- * @module observability/visualizer-ui/html/panels
- */
-
-import type { StateVisualStyle } from '../../graph-layout.js';
-import type { ProgressSnapshot } from '../../progress.js';
-import { escapeHtml } from '../format.js';
-
-export function renderLegendHtml(
-  order: readonly string[],
-  styles: Readonly<Record<string, StateVisualStyle>>,
-  counts: Readonly<Record<string, number>>,
-  lifecycleCount = 0,
-): string {
-  const chips = order
-    .map((state) => {
-      const s = styles[state]!;
-      const count = counts[state] ?? 0;
-      return (
-        `<button type="button" class="legend-chip" data-legend-state="${escapeHtml(state)}" title="${escapeHtml(s.description)}">`
-        + `<span class="legend-swatch" style="background:${s.accent};border-color:${s.stroke}">${s.symbol}</span>`
-        + `<span>${escapeHtml(s.label)}</span>`
-        + `<span class="legend-count">${count}</span>`
-        + '</button>'
-      );
-    })
-    .join('');
-  const milestoneNote =
-    lifecycleCount > 0
-      ? `<span class="legend-milestone-note">(+${lifecycleCount} milestones)</span>`
-      : '';
-  return `<span class="legend-title">State Legend</span>${chips}${milestoneNote}`;
-}
-
-export interface WorkspacePanelsInput {
-  readonly snapshot: ProgressSnapshot;
-  readonly initialScope: 'units' | 'tasks';
-  readonly unitNodeCount: number;
-  readonly initialSvg: string;
-  readonly initialLegend: string;
-  readonly showStage4Initial: boolean;
-  readonly stage4ContentHtml: string;
-}
-
-export function renderMainBodyHtml(input: WorkspacePanelsInput): string {
-  const {
-    snapshot,
-    initialScope,
-    unitNodeCount,
-    initialSvg,
-    initialLegend,
-    showStage4Initial,
-    stage4ContentHtml,
-  } = input;
-
-  const unitOptions = snapshot.units
-    .map(
-      (u) =>
-        `<option value="${escapeHtml(u.unitId)}">${escapeHtml(u.name)} (${escapeHtml(u.unitId)})</option>`,
-    )
-    .join('');
-
+export function renderMainBodyHtml(): string {
   return `    <div class="main-body">
       <main class="workspace-col">
         <section class="workspace-pane" id="view-graph">
           <div class="workspace-scroll hidden" id="stage-early-workspace"></div>
 
-          <div class="workspace-pane${showStage4Initial ? ' hidden' : ''}" id="stage3-workspace">
+          <div class="workspace-pane" id="stage3-workspace">
             <div class="graph-toolbar">
               <div class="toolbar-group">
                 <div class="scope-bar" role="tablist" aria-label="Graph scope">
-                  <button type="button" class="scope-btn${initialScope === 'units' ? ' active' : ''}" data-scope="units">Units (${unitNodeCount})</button>
-                  <button type="button" class="scope-btn${initialScope === 'tasks' ? ' active' : ''}" data-scope="tasks">All Tasks (${snapshot.tasksTotal})</button>
+                  <button type="button" class="scope-btn" data-scope="units">Units</button>
+                  <button type="button" class="scope-btn" data-scope="tasks">All Tasks</button>
                 </div>
                 <select class="ctrl-select" id="unit-filter" aria-label="Filter by compilation unit">
-                  <option value="">All units (${snapshot.units.length})</option>
-                  ${unitOptions}
+                  <option value="">All units</option>
                 </select>
                 <input type="search" class="ctrl-input" id="graph-search" placeholder="Search nodes… (/)" />
-                <button type="button" class="ctrl-btn${initialScope === 'tasks' ? '' : ' hidden'}" id="toggle-collapse-done">Collapse Done</button>
+                <button type="button" class="ctrl-btn hidden" id="toggle-collapse-done">Collapse Done</button>
               </div>
               <div class="toolbar-group">
                 <button type="button" class="ctrl-btn" id="btn-focus-active" title="Focus active or failed nodes (f)">Focus Active</button>
@@ -94,17 +29,15 @@ export function renderMainBodyHtml(input: WorkspacePanelsInput): string {
             <div class="unit-breadcrumb-bar hidden" id="unit-breadcrumb-bar"></div>
 
             <div class="legend-bar" id="legend-bar" aria-label="State legend">
-              ${initialLegend}
             </div>
 
             <div class="canvas-viewport" id="canvas-viewport">
-              <div class="canvas-stage" id="canvas-stage">${initialSvg}</div>
+              <div class="canvas-stage" id="canvas-stage"></div>
               <div class="minimap-box hidden" id="minimap-box" aria-label="Graph minimap"></div>
             </div>
           </div>
 
-          <section class="stage4-panel${showStage4Initial ? ' visible' : ''}" id="stage4-panel" aria-label="Stage 4 &amp; Stage 5 convergence and finalization">
-            ${stage4ContentHtml}
+          <section class="stage4-panel" id="stage4-panel" aria-label="Stage 4 &amp; Stage 5 convergence and finalization">
           </section>
         </section>
 
@@ -131,9 +64,9 @@ export function renderMainBodyHtml(input: WorkspacePanelsInput): string {
       </aside>
     </div>
 
-    <aside class="active-now-drawer" id="active-now-drawer" aria-label="Active live agents">
+    <aside class="active-now-drawer" id="active-now-drawer" aria-label="Invocations awaiting terminal records">
       <div class="active-now-head">
-        <span>● Active Agents Now</span>
+        <span>Invocations awaiting terminal records</span>
         <button type="button" class="ctrl-btn ctrl-btn-sm" id="active-now-close">✕</button>
       </div>
       <div class="active-now-list" id="active-now-list"></div>

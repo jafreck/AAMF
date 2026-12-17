@@ -1364,9 +1364,9 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const ctx = makeDirectAuditContext({
       spec,
       signal: abortController.signal,
-      onSpanStart: (_kind, label) => {
+      onSpanStart: (kind, label) => {
         const id = `sp-${++spanSeq}`;
-        spanLabels.set(id, label ?? id);
+        spanLabels.set(id, `${kind}:${label ?? id}`);
         return id;
       },
       onSpanEnd: (spanId) => {
@@ -1410,7 +1410,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     const leaseIdx = events.indexOf('lease-release');
     const siblingIdx = events.indexOf('sibling-settled');
-    const spanEndIndices = events.map((e, i) => (e.startsWith('span-end:') ? i : -1)).filter((i) => i >= 0);
+    const spanEndIndices = events.map((e, i) => (e.startsWith('span-end:stage5-audit-shard:') || e.startsWith('span-end:stage4-audit-shard:') ? i : -1)).filter((i) => i >= 0);
     expect(siblingIdx).toBeGreaterThanOrEqual(0);
     expect(leaseIdx).toBeGreaterThan(siblingIdx);
     expect(spanEndIndices).toHaveLength(2);

@@ -1,3 +1,4 @@
+import { Logger } from '../../../src/logging/logger.js';
 /**
  * Focused tests for the 6-stage pipeline split (Stages 4 & 5),
  * Stage 5 verify-before-promote remediation, lightweight resolver bailout
@@ -8,7 +9,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
@@ -370,40 +371,24 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     expect(oscillating).toMatchObject({ burnedDown: false, stalled: true });
   });
 
-  it('rejects fabricated cold certification across two failed runs and requires atomic verificationRunId + runPassed', async () => {
+  it('rejects fabricated cold certification across two failed runs and requires one passing recorded verification execution', async () => {
     const ws = await harness.setupWorkspace({ label: 'atomic-cold-cert', withOracle: true });
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
     ledger.initRun({ runId: 'run-atomic', planHash: 'plan-hash', activeCommit: 'c'.repeat(40) });
     const tree = 'b'.repeat(40);
-    const makeRow = (id: string, gateName: string, gateKind: string, passed: boolean, runId: string, runPassed: boolean) => ({
-      id,
-      scopeKind: 'stage' as const,
-      scopeId: 'oracle',
-      gateName,
-      treeOid: tree,
-      passed,
-      findings: [],
-      evidence: { gateKind, coldCertified: true, verificationRunId: runId, runPassed, verificationProfileId: verificationProfileId(ws.spec) },
-      durationMs: 1,
-    });
-
-    // Run 1: build+lint+test pass, oracle fails
-    ledger.recordGateResult(0, makeRow('g1', 'oracle-build', 'build', true, 'run-1', false));
-    ledger.recordGateResult(0, makeRow('g2', 'oracle-lint', 'lint', true, 'run-1', false));
-    ledger.recordGateResult(0, makeRow('g3', 'oracle-test', 'test', true, 'run-1', false));
-    ledger.recordGateResult(0, makeRow('g4', 'oracle-oracle', 'oracle', false, 'run-1', false));
-    // Run 2: oracle passes, build fails -> union covers all kinds, but NO single runPassed===true!
-    ledger.recordGateResult(0, makeRow('g5', 'oracle-build', 'build', false, 'run-2', false));
-    ledger.recordGateResult(0, makeRow('g6', 'oracle-oracle', 'oracle', true, 'run-2', false));
-
-    const fakeCtx = { spec: ws.spec, ledger } as unknown as Parameters<typeof hasColdCertificationOnTree>[0];
+    const record = (checks: readonly [string, boolean][]) => {
+      const id = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: tree,
+        cold: true, profileId: verificationProfileId(ws.spec) });
+      ledger.endVerification(0, id, checks.every(([, passed]) => passed), checks.map(([kind, passed]) => ({
+        id: `${id}:${kind}`, stage: 4, scopeKind: 'stage', scopeId: 'oracle', gateName: `oracle-${kind}`,
+        treeOid: tree, passed, findings: [], evidence: { gateKind: kind }, durationMs: 1,
+      })));
+    };
+    record([['build', true], ['lint', true], ['test', true], ['oracle', false]]);
+    record([['build', false], ['oracle', true]]);
+    const fakeCtx = { spec: ws.spec, ledger };
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
-
-    // Run 3: single atomic passing run covering all 4 kinds -> certified at gen 0, NOT gen 1!
-    ledger.recordGateResult(0, makeRow('g7', 'oracle-build', 'build', true, 'run-3', true));
-    ledger.recordGateResult(0, makeRow('g8', 'oracle-lint', 'lint', true, 'run-3', true));
-    ledger.recordGateResult(0, makeRow('g9', 'oracle-test', 'test', true, 'run-3', true));
-    ledger.recordGateResult(0, makeRow('g10', 'oracle-oracle', 'oracle', true, 'run-3', true));
+    record([['build', true], ['lint', true], ['test', true], ['oracle', true]]);
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(true);
     expect(hasColdCertificationOnTree(fakeCtx, 1, tree)).toBe(false);
     const withMutation = { ...ws.spec, oracle: { ...ws.spec.oracle, mutationCommand: 'mutate' } };
@@ -1341,17 +1326,10 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     db.close();
 
     const warnings: string[] = [];
-    const spyLogger = {
-      debug: () => undefined,
-      info: () => undefined,
-      warn: (msg: string) => {
-        warnings.push(msg);
-      },
-      error: () => undefined,
-      child: () => spyLogger,
-    };
+    const spyLogger = new Logger({ logDir: join(wsCorrupt.stateDir, 'logs'), level: 'warn', console: false });
+    vi.spyOn(spyLogger, 'warn').mockImplementation(message => { warnings.push(message); });
     const recovered = await wsCorrupt
-      .makeRuntime({ auditor: async () => makePassingAudit() }, undefined, { logger: spyLogger as never })
+      .makeRuntime({ auditor: async () => makePassingAudit() }, undefined, { logger: spyLogger })
       .resume({ until: 'verified' });
     expect(recovered.stage5?.stoppedAtVerified).toBe(true);
     expect(warnings.some((m) => m.includes('Discarding invalid Stage 5 checkpoint state'))).toBe(true);

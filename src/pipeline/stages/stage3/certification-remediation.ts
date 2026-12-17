@@ -9,7 +9,6 @@ import {
 } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import { normPath } from './shared.js';
 import {
   dispatchUnitGateApiEvolution,
@@ -307,12 +306,6 @@ export async function finalizeUnitCertification(
       targetPath: unit.targetPath,
       status: 'blocked',
     });
-    ctx.progress.onUnitFailed(unit.id);
-    await bestEffortObservability(
-      `Stage 3 audit block progress snapshot for unit ${unit.id}`,
-      () => ctx.progress.writeSnapshot(ctx.stateDir),
-      ctx.logger,
-    );
     throw new Error(
       `Unit "${unit.id}" blocked on structural completeness audit finding(s) (cannot certify as provisional): ${details}`,
     );

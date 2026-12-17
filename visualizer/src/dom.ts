@@ -66,6 +66,7 @@ export function fmtInvocationCost(inv: InvocationCostInput): string {
   return inv.pending
     || inv.status === 'running'
     || inv.status === 'unsettled'
+    || inv.status === 'interrupted'
     || inv.usageStatus === 'unavailable'
     ? '—'
     : fmtCost(inv.costUsd ?? 0);
@@ -82,7 +83,8 @@ export interface InvocationUsageInput {
 
 export function fmtInvocationUsage(inv: InvocationUsageInput): string {
   if (inv.status === 'running') return 'Usage pending';
-  if (inv.status === 'unsettled') return 'Unsettled · no final invocation receipt';
+  if (inv.status === 'unsettled') return 'Unsettled · usage pending; liveness unknown';
+  if (inv.status === 'interrupted') return 'Interrupted · usage unavailable';
   if (inv.usageStatus === 'unavailable') return 'Usage unavailable';
   const inputTokens = inv.inputTokens ?? 0;
   const cachedTokens = inv.cachedTokens ?? 0;

@@ -42,11 +42,18 @@ function route<F extends FsMethod>(onDisk: F, inMemory: FsMethod, pathIndex = 0)
 function installRoutes(): void {
   const mem = workspaceFs.promises;
   for (const key of [
-    'access', 'appendFile', 'chmod', 'lstat', 'mkdir', 'mkdtemp', 'open', 'readdir',
+    'access', 'appendFile', 'chmod', 'lstat', 'mkdir', 'mkdtemp', 'readdir',
     'readFile', 'readlink', 'realpath', 'rm', 'rmdir', 'stat', 'unlink', 'writeFile',
   ] as const) {
     patch(nodePromises, key, route(nodePromises[key], mem[key]));
   }
+  const flags = ['O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_EXCL', 'O_TRUNC', 'O_APPEND', 'O_NOFOLLOW', 'O_NONBLOCK'] as const;
+  const diskOpen = nodePromises.open;
+  patch(nodePromises, 'open', route(diskOpen, (...[path, flag, mode]: Parameters<typeof diskOpen>) => {
+    const mapped = typeof flag === 'number' ? flags.reduce((mask, name) =>
+      nodeFs.constants[name] & flag ? mask | workspaceFs.constants[name] : mask, 0) : flag;
+    return mem.open(path, mapped, mode);
+  }));
   patch(nodePromises, 'symlink', route(nodePromises.symlink, mem.symlink, 1));
   patch(nodePromises, 'link', async (from, to) => {
     const inMemory = isMemoryPath(from);

@@ -23,43 +23,10 @@ import {
 import type { HistoryPayload, VisualizerState } from './types.js';
 
 export function buildOfflineHistory(state: VisualizerState): HistoryPayload {
-  const s = state.current.snapshot;
-  const obItems =
-    s.stage5?.openObligations?.items ?? s.stage4?.openObligations?.items ?? [];
-  return {
-    runId: s.runId,
-    generation: s.generation ?? 0,
-    sessions: s.sessions ?? [],
-    safePoints: s.safePoints ?? [],
-    invocations: [],
-    obligations: {
-      counts: {
-        open: obItems.length,
-        discharged: 0,
-        waived: 0,
-        unverified: 0,
-        total: obItems.length,
-      },
-      items: obItems.map((x) => ({
-        id: x.id,
-        kind: x.kind as HistoryPayload['obligations']['items'][number]['kind'],
-        unitId: x.unitId,
-        subject: x.subject,
-        status: 'open' as const,
-        createdAt: s.updatedAt,
-      })),
-    },
-    failures: (s.tasks ?? [])
-      .filter((t) => t.status === 'failed')
-      .map((t) => ({
-        kind: 'task' as const,
-        id: t.taskId,
-        timestamp: s.updatedAt,
-        unitId: t.unitId,
-        taskId: t.taskId,
-        title: t.name,
-        ...(t.lastError !== undefined ? { detail: t.lastError } : {}),
-      })),
+  return state.config.offlineViews?.history ?? {
+    runId: state.current.snapshot.runId, generation: state.current.snapshot.generation ?? 0,
+    sessions: [], safePoints: [], invocations: [], failures: [],
+    obligations: { counts: { open: 0, discharged: 0, waived: 0, unverified: 0, total: 0 }, items: [] },
   };
 }
 
@@ -97,9 +64,9 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
                 + `<td class="mono nowrap"><strong>#${ses.index}</strong></td>`
                 + `<td class="mono nowrap">${esc(ses.command)}</td>`
                 + `<td class="mono nowrap">G${ses.generation}</td>`
-                + `<td class="nowrap"><span class="mini-badge ${statusBadgeClass(ses.exitStatus)}">${esc(ses.exitStatus)}</span></td>`
+                + `<td class="nowrap"><span class="mini-badge ${statusBadgeClass(ses.exitStatus)}">${ses.exitStatus === 'running' ? 'Liveness unknown' : esc(ses.exitStatus)}</span></td>`
                 + `<td class="mono nowrap" title="${esc(fmtTimeShort(ses.startedAt))}">${esc(fmtTimeCompact(ses.startedAt))}</td>`
-                + `<td class="mono nowrap">${esc(fmtCompact(ses.durationMs))}</td>`
+                + `<td class="mono nowrap">${ses.durationMs === undefined ? 'Unknown' : esc(fmtCompact(ses.durationMs))}</td>`
                 + `<td class="num nowrap">${ses.invocations}</td>`
                 + `<td class="mono nowrap">${esc(fmtCost(ses.costUsd))}</td>`
                 + `<td class="muted session-reason-cell">${esc(trunc(ses.exitReason || '—', 80))}</td></tr>`,
@@ -115,7 +82,7 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
             .reverse()
             .map(
               (sp) =>
-                `<tr class="clickable-row" data-inspect-kind="safe-point" data-inspect-id="${esc(sp.name)}">`
+                `<tr class="clickable-row" data-inspect-kind="safe-point" data-inspect-id="${esc(sp.id ?? '')}">`
                 + `<td class="mono nowrap"><strong>${esc(sp.name)}</strong></td>`
                 + `<td class="nowrap"><span class="mini-badge mini-neutral">${esc(sp.kind)}</span></td>`
                 + `<td class="mono nowrap">G${sp.generation ?? 0}</td>`
@@ -177,7 +144,7 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
           + `<td class="nowrap"><span class="mini-badge ${statusBadgeClass(i.status)}">${esc(i.status)}</span></td>`
           + `<td class="mono nowrap">${i.durationMs != null ? esc(fmtCompact(i.durationMs)) : '—'}</td>`
           + `<td class="mono nowrap" title="${esc(fmtInvocationUsage(i))}">${esc(fmtInvocationCost(i))}</td>`
-          + `<td class="mono nowrap" title="${esc(fmtTimeShort(i.startedAt))}">${esc(fmtTimeCompact(i.startedAt))}</td></tr>`,
+          + `<td class="mono nowrap" title="${esc(fmtTimeShort(i.dispatchedAt ?? i.startedAt))}">${esc(fmtTimeCompact(i.dispatchedAt ?? i.startedAt))}</td></tr>`,
       )
       .join('');
 
@@ -252,7 +219,17 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
       + `<div class="panel-card"><div class="panel-card-head"><span>Failures (${data.failures.length})</span></div>${failTable}</div>`;
   }
 
-  el.innerHTML = subBar + bodyHtml;
+  const recoveries = state.historySubTab === 'sessions' && data.recoveries?.length
+    ? `<div class="panel-card"><div class="panel-card-head"><span>Recovery history</span></div><ul>${data.recoveries.map(row =>
+      `<li>${esc(row.kind)} ${esc(row.target)} · ${esc(row.state)} · G${row.oldGeneration}${row.generation === undefined ? '' : ` → G${row.generation}`} · ${esc(row.reason)}</li>`,
+    ).join('')}</ul></div>` : '';
+  const generations = state.historySubTab === 'sessions' && data.generations?.length
+    ? `<div class="panel-card"><div class="panel-card-head"><span>Generation changes</span></div><ul>${data.generations.map(row =>
+      `<li>G${row.previousGeneration} → G${row.generation} · ${esc(row.reason ?? row.recoveryId ?? '—')} · ${esc(row.targetCommit)}</li>`,
+    ).join('')}</ul></div>` : '';
+  const more = state.historySubTab === 'invocations' && data.nextOffset !== undefined
+    ? `<button type="button" class="ctrl-btn" data-history-offset="${data.nextOffset}">More invocations</button>` : '';
+  el.innerHTML = subBar + bodyHtml + generations + recoveries + more;
   if (searchHadFocus) {
     const nextSearch = byId('hist-inv-search') as HTMLInputElement | null;
     if (nextSearch) {
@@ -268,23 +245,33 @@ export function renderHistoryView(state: VisualizerState, data: HistoryPayload):
   }
 }
 
+const historyRequests = new WeakMap<VisualizerState, number>();
+
 export async function loadAndRenderHistory(
   state: VisualizerState,
   fetchImpl: typeof fetch = fetch,
+  offset = 0,
 ): Promise<void> {
   if (isOnline(state.config)) {
+    const request = (historyRequests.get(state) ?? 0) + 1;
+    historyRequests.set(state, request);
     try {
-      const res = await fetchImpl('/api/history');
+      const res = await fetchImpl(`/api/history?offset=${offset}`);
+      if (request !== historyRequests.get(state)) return;
       if (res.ok) {
+        const next = await res.json() as HistoryPayload;
+        if (request !== historyRequests.get(state) || !isCurrentView(state, next)) return;
         state.historyLedgerError = '';
-        state.historyData = (await res.json()) as HistoryPayload;
+        state.historyData = offset > 0 && state.historyData
+          ? { ...next, invocations: [...state.historyData.invocations, ...next.invocations] } : next;
       } else {
-        const error = await ledgerRequestError(res);
-        if (error) state.historyLedgerError = error;
+        state.historyLedgerError = await ledgerRequestError(res) ?? `History request failed (${res.status})`;
       }
-    } catch {
-      // fallback below
+    } catch (error) {
+      if (request !== historyRequests.get(state)) return;
+      state.historyLedgerError = String(error);
     }
   }
   renderHistoryView(state, state.historyData ?? buildOfflineHistory(state));
 }
+import { isCurrentView } from './revision.js';

@@ -84,6 +84,8 @@ export const RecoveryIntentSchema = z.object({
   oldGeneration: z.number().int().nonnegative(),
   targetCommit: z.string().min(1),
   treeOid: z.string().min(1),
+  targetSafePointId: z.string().optional(),
+  retainedSafePointIds: z.array(z.string()).optional(),
   preservedUnitCerts: UnitCertificateListSchema,
   preservedTasks: z.array(PreservedTaskSpecSchema),
   invalidatedUnits: z.array(z.string().min(1)).optional(),

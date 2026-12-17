@@ -5,21 +5,17 @@
  * @module observability/projector/history-projection
  */
 
-import { join, resolve } from "node:path";
 import type { UnitCertificate } from "../../spec/contracts.js";
-import { fileExists } from "../../util/fs.js";
 import { evaluateObligationClosure } from "../../verification/index.js";
-import type { CostBreakdown } from "../../workspace/run-ledger.js";
-import { inferGateStage } from "../gate-attribution.js";
+import type { CostBreakdown, LedgerPage } from '../../workspace/ledger/types.js';
 import { throwIfLedgerFailed } from "../ledger-availability.js";
-import { computeInvocationStartedAt } from "../node-inspector.js";
 import { projectRunStateInternal } from "./graph-projection.js";
 import {
   SUBSTEP_LABELS,
   roundNum,
+  type InternalProjectRunStateResult,
   type ProjectRunStateOptions,
 } from "./ledger-health.js";
-import { computeSpanDurationMs, isSpanLive } from "./session-projection.js";
 import type {
   HistoryFailureItem,
   HistoryInvocationItem,
@@ -51,8 +47,12 @@ function buildBreakdown(
 export async function loadTimelinePayload(
   stateDir: string,
   options: ProjectRunStateOptions = {},
+  page?: LedgerPage,
 ): Promise<TimelinePayload> {
-  const { snapshot, dataset, ledger, lock, sessionProj, nowMs } = await projectRunStateInternal(stateDir, options);
+  return projectTimeline(await projectRunStateInternal(stateDir, options), page);
+}
+
+export function projectTimeline({ snapshot, dataset, ledger, sessionProj }: InternalProjectRunStateResult, page?: LedgerPage): TimelinePayload {
   throwIfLedgerFailed(ledger);
 
   if (!dataset || !sessionProj) {
@@ -74,17 +74,12 @@ export async function loadTimelinePayload(
     };
   }
 
-  const lockActive = lock.state === 'active';
-  const currentGeneration = dataset.meta.generation;
-
-  const units: TimelineUnitRow[] = (snapshot?.units ?? []).map((u) => {
+  const allUnits = snapshot?.units ?? [];
+  const units: TimelineUnitRow[] = (page ? allUnits.slice(page.offset, page.offset + page.limit) : allUnits).map((u) => {
     const tel = snapshot?.unitTelemetry?.[u.unitId];
     const uSpans: TimelineSpanEntry[] = dataset.spans
       .filter((sp) => sp.unitId === u.unitId)
       .map((sp) => {
-        const live = isSpanLive(sp, lockActive, currentGeneration, sessionProj.activeSession);
-        const effectiveStatus = sp.status === 'running' && !live ? 'interrupted' : sp.status;
-        const dur = computeSpanDurationMs(sp, live, sessionProj.sessions, nowMs);
         return {
           spanId: sp.spanId,
           ...(sp.parentSpanId !== undefined ? { parentSpanId: sp.parentSpanId } : {}),
@@ -93,13 +88,12 @@ export async function loadTimelinePayload(
           stage: sp.stage,
           ...(sp.unitId !== undefined ? { unitId: sp.unitId } : {}),
           ...(sp.taskId !== undefined ? { taskId: sp.taskId } : {}),
-          ...(sp.invocationId !== undefined ? { invocationId: sp.invocationId } : {}),
           ...(sp.sessionId !== undefined ? { sessionId: sp.sessionId } : {}),
           generation: sp.generation,
-          status: effectiveStatus,
+          status: sp.status === 'running' ? 'unknown' : sp.status,
           startedAt: sp.startedAt,
           ...(sp.endedAt !== undefined ? { endedAt: sp.endedAt } : {}),
-          durationMs: Math.round(dur),
+          durationMs: sp.durationMs,
         };
       });
 
@@ -118,6 +112,8 @@ export async function loadTimelinePayload(
 
   return {
     runId: dataset.meta.runId,
+    revision: dataset.revision,
+    nextOffset: page && page.offset + page.limit < allUnits.length ? page.offset + page.limit : undefined,
     generation: dataset.meta.generation,
     activeWallTimeMs: sessionProj.activeWallTimeMs,
     calendarSpanMs: sessionProj.calendarSpanMs,
@@ -142,11 +138,12 @@ export async function loadTimelinePayload(
 export async function loadHistoryPayload(
   stateDir: string,
   options: ProjectRunStateOptions = {},
+  page?: LedgerPage,
 ): Promise<HistoryPayload> {
-  const resolvedDir = resolve(stateDir);
-  const agentsDir = join(resolvedDir, 'logs', 'agents');
+  return projectHistory(await projectRunStateInternal(stateDir, options, page && { ...page, limit: page.limit + 1 }), page);
+}
 
-  const { snapshot, dataset, ledger } = await projectRunStateInternal(resolvedDir, options);
+export function projectHistory({ snapshot, dataset, ledger }: InternalProjectRunStateResult, page?: LedgerPage): HistoryPayload {
   throwIfLedgerFailed(ledger);
   if (!dataset) {
     return {
@@ -163,15 +160,12 @@ export async function loadHistoryPayload(
     };
   }
 
-  const sortedInvs = [...dataset.invocations].sort(
+  const sortedInvs = dataset.invocationPage ?? [...dataset.invocations].sort(
     (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
   );
 
-  const activeIds = new Set(snapshot?.activeAgents?.map((a) => a.id));
-  const invocations: HistoryInvocationItem[] = await Promise.all(
-    sortedInvs.map(async (inv): Promise<HistoryInvocationItem> => {
-      const hasLogFile = await fileExists(join(agentsDir, `${inv.id}.log`));
-      const startedAt = computeInvocationStartedAt(inv.createdAt, inv.durationMs, inv.startedAt);
+  const invocations: HistoryInvocationItem[] =
+    (page ? sortedInvs.slice(0, page.limit) : sortedInvs).map((inv): HistoryInvocationItem => {
       return {
         id: inv.id,
         generation: inv.generation,
@@ -182,10 +176,11 @@ export async function loadHistoryPayload(
         ...(inv.taskId !== undefined ? { taskId: inv.taskId } : {}),
         model: inv.model,
         attempt: inv.attempt,
-        status: inv.pending ? activeIds.has(inv.id) ? 'running' : 'unsettled' : inv.status,
-        startedAt,
+        status: inv.status === 'pending' ? 'unsettled' : inv.status,
+        startedAt: inv.startedAt,
+        dispatchedAt: inv.dispatchedAt,
         createdAt: inv.createdAt,
-        ...(inv.pending ? { pending: true } : { durationMs: Math.max(0, inv.durationMs) }),
+        ...(inv.pending ? { pending: true } : inv.durationMs === undefined ? {} : { durationMs: inv.durationMs }),
         requestedModel: inv.requestedModel,
         usageStatus: inv.usageStatus,
         usageByModel: inv.usageByModel,
@@ -195,23 +190,21 @@ export async function loadHistoryPayload(
         outputTokens: inv.outputTokens,
         costUsd: inv.costUsd,
         ...(!inv.pending && inv.error !== undefined ? { error: inv.error } : {}),
-        hasLogFile,
+        hasLogFile: inv.transcriptPath !== undefined,
       };
-    }),
-  );
+    });
 
   const unitCertificates: UnitCertificate[] = dataset.units
     .map((u) => u.cert)
     .filter((c): c is UnitCertificate => c !== undefined);
   const finalSp =
-    dataset.safePoints.find((sp) => sp.name === 'final')
-    ?? dataset.safePoints.find((sp) => sp.name === 'verified')
-    ?? dataset.safePoints[dataset.safePoints.length - 1];
+    dataset.safePointHistory.find(({ point, activeLine }) => activeLine && point.name === 'final')?.point
+    ?? dataset.safePointHistory.find(({ point, activeLine }) => activeLine && point.name === 'verified')?.point;
   const obligationClosure = evaluateObligationClosure({
     obligations: dataset.obligations,
     ...(finalSp?.treeOid ? { expectedTreeOid: finalSp.treeOid } : {}),
     unitCertificates,
-    safePoints: dataset.safePoints,
+    safePoints: dataset.safePointHistory.filter(entry => entry.activeLine).map(entry => entry.point),
   });
   const counts = {
     open: obligationClosure.open,
@@ -222,18 +215,20 @@ export async function loadHistoryPayload(
   };
 
   const failures: HistoryFailureItem[] = [];
-  for (const t of snapshot?.tasks ?? []) {
-    if (t.status === 'failed') {
+  for (const attempt of dataset.attempts) {
+    if (attempt.status === 'failed') {
+      const task = dataset.tasks.find(t => t.taskId === attempt.taskId);
+      const summary = attempt.diagnostic?.['summary'];
       failures.push({
         kind: 'task',
-        id: t.taskId,
-        timestamp: snapshot?.updatedAt ?? dataset.meta.updatedAt,
-        generation: dataset.meta.generation,
+        id: attempt.attemptId,
+        timestamp: attempt.endedAt ?? attempt.createdAt,
+        generation: attempt.generation,
         stage: 3,
-        unitId: t.unitId,
-        taskId: t.taskId,
-        title: `Task ${t.taskId} failed`,
-        ...(t.lastError !== undefined ? { detail: t.lastError } : {}),
+        unitId: task?.unitId,
+        taskId: attempt.taskId,
+        title: `Task ${attempt.taskId} attempt failed`,
+        ...(typeof summary === 'string' ? { detail: summary } : {}),
       });
     }
   }
@@ -245,7 +240,7 @@ export async function loadHistoryPayload(
         id: g.id,
         timestamp: g.createdAt,
         generation: g.generation,
-        stage: inferGateStage(g),
+        stage: g.stage,
         ...(g.scopeKind === 'unit' ? { unitId: g.scopeId } : g.scopeKind === 'task' ? { taskId: g.scopeId } : {}),
         title: `Gate ${g.gateName} failed (${g.findingCount} finding${g.findingCount === 1 ? '' : 's'})`,
         ...(firstMsg !== undefined ? { detail: firstMsg } : {}),
@@ -271,7 +266,11 @@ export async function loadHistoryPayload(
 
   return {
     runId: dataset.meta.runId,
+    revision: dataset.revision,
+    nextOffset: page && sortedInvs.length > page.limit ? page.offset + page.limit : undefined,
     generation: dataset.meta.generation,
+    recoveries: dataset.recoveries,
+    generations: dataset.generations,
     sessions: snapshot?.sessions ?? [],
     safePoints: snapshot?.safePoints ?? [],
     invocations,

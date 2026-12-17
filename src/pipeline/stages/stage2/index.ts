@@ -15,6 +15,7 @@
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import type { Stage2Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
+import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import {
   buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
 import type { ScaffoldResult } from '../../../languages/types.js';
@@ -62,7 +63,6 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
     ctx,
     { stage: 2, kind: 'stage', label: 'Stage 2: Scaffold & Freeze DAG' },
     async (stageSpanId) => {
-      ctx.progress.setStage(2, 'Stage 2: Scaffold & Freeze DAG');
       ctx.logger.info('Starting Stage 2: Deterministic target scaffolding and DAG freeze');
 
       const generation = ctx.getGeneration();
@@ -147,26 +147,10 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
               label: 'Scaffold build verification',
             },
             async () => {
-              const gateRunner = new GateRunner({
-                waivers: ctx.spec.policy.waivers,
-                onGateResult: (r) => {
-                  ctx.ledger.recordGateResult(generation, {
-                    id: `stage2:${r.gateName}:${Date.now()}`,
-                    scopeKind: 'stage',
-                    scopeId: 'stage2',
-                    gateName: r.gateName,
-                    treeOid: r.treeOid,
-                    passed: r.passed,
-                    findings: r.findings,
-                    evidence: r.evidence,
-                    deferred: r.deferred,
-                    deferralReason: r.deferralReason,
-                    durationMs: r.durationMs,
-                    sessionId: ctx.sessionId,
-                  });
-                },
-              });
-              const summary = await gateRunner.runAll(baselineTreeOid, [buildGate]);
+              const gateRunner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+              const summary = await runRecordedGateExecution(ctx, generation,
+                { stage: 2, kind: 'stage', id: 'stage2', treeOid: baselineTreeOid },
+                () => gateRunner.runAll(baselineTreeOid, [buildGate]));
               if (!summary.passed) {
                 const msg = summary.failedResults
                   .flatMap((r) => r.findings.map((f) => f.message))
@@ -212,25 +196,8 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
       });
 
       // Persist frozen units, tasks, and intra-unit cycle stub obligations
-      ctx.ledger.clearPlanProjections(generation);
+      ctx.ledger.bindFrozenPlan(generation, frozen.plan);
       ctx.obligationLedger.clearByKind('skeleton-placeholder');
-      for (const unit of frozen.plan.units) {
-        ctx.ledger.upsertUnit(generation, {
-          unitId: unit.id,
-          packageName: unit.packageName,
-          targetPath: unit.targetPath,
-          status: 'pending',
-        });
-      }
-      for (const task of frozen.plan.tasks) {
-        ctx.ledger.upsertTask(generation, {
-          taskId: task.id,
-          unitId: task.unitId,
-          ownedPaths: task.ownedPaths,
-          dependsOn: task.dependsOn,
-          status: 'pending',
-        });
-      }
 
       // Track intra-unit cycle placeholder obligations when tasks carry deferredCycleDeps
       for (const task of frozen.plan.tasks) {
@@ -283,8 +250,6 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
 
       ctx.frozenPlan = frozen.plan;
       ctx.cacheKey = cacheKey;
-      ctx.progress.setPlanSummary(frozen.plan);
-      ctx.progress.onSafePointRecorded(safePoint.name, safePoint.kind);
 
       ctx.logger.info(
         `Stage 2 complete: ${frozen.plan.units.length} unit(s), ${frozen.plan.tasks.length} task(s), effectiveParallelWidth=${frozen.widthReport.effectiveParallelWidth}`,
@@ -298,7 +263,6 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
         cacheSeedPromoted,
       };
       ctx.stage2 = output;
-      await ctx.progress.writeSnapshot(ctx.stateDir);
       return output;
     },
   );

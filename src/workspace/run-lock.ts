@@ -21,28 +21,28 @@ import type { Logger } from '../logging/logger.js';
 import { bestEffortCleanup } from '../util/error-policy.js';
 import { ensureDir } from '../util/fs.js';
 
-const CORRUPT_LOCK_GRACE_MS = 50;
 const MAX_ACQUIRE_ATTEMPTS = 3;
 const execFileAsync = promisify(execFile);
 
-const PartialRunLockMetadataSchema = z.object({
-  version: z.literal(1).optional(),
-  projectName: z.string().optional(),
-  runId: z.string().optional(),
-  pid: z.number().int().optional(),
-  hostname: z.string().optional(),
-  acquiredAt: z.string().optional(),
+const RunLockMetadataSchema = z.object({
+  version: z.literal(1),
+  projectName: z.string().min(1),
+  runId: z.string().min(1),
+  pid: z.number().int().positive(),
+  hostname: z.string().min(1),
+  acquiredAt: z.string().min(1),
   targetPath: z.string().optional(),
+  lockId: z.string().optional(),
 }).passthrough();
 
-function parseRunLockMetadata(raw: string): Partial<RunLockMetadata> | undefined {
+function parseRunLockMetadata(raw: string): RunLockMetadata | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return undefined;
   }
-  const checked = PartialRunLockMetadataSchema.safeParse(parsed);
+  const checked = RunLockMetadataSchema.safeParse(parsed);
   return checked.success ? checked.data : undefined;
 }
 
@@ -53,6 +53,7 @@ export interface RunLockMetadata {
   readonly pid: number;
   readonly hostname: string;
   readonly acquiredAt: string;
+  readonly lockId?: string;
   readonly targetPath?: string;
 }
 
@@ -79,8 +80,8 @@ export interface RunLockSetOptions {
 
 type LockReadResult =
   | { kind: 'missing' }
-  | { kind: 'valid'; metadata: Partial<RunLockMetadata>; dev?: number; ino?: number }
-  | { kind: 'corrupt'; raw: string; mtimeMs?: number; dev?: number; ino?: number };
+  | { kind: 'valid'; metadata: RunLockMetadata; dev: number; ino: number }
+  | { kind: 'corrupt' };
 
 export type RunLockInspection =
   | { readonly state: 'missing' }
@@ -102,7 +103,7 @@ export function isPidAlive(pid: number): boolean {
     return true;
   } catch (err) {
     const error = err as NodeJS.ErrnoException;
-    return error.code === 'EPERM';
+    return error.code !== 'ESRCH';
   }
 }
 
@@ -148,10 +149,6 @@ export async function inspectRunLock(
   return isActiveRunLockMetadata(metadata, localHost, checkPid)
     ? { state: 'active', metadata }
     : { state: 'stale', metadata };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
 /**
@@ -224,6 +221,7 @@ export class ActiveRunLockError extends Error {
 
 export class RunLock {
   private acquired = false;
+  private readonly lockId = randomUUID();
   readonly lockPath: string;
   private readonly projectName: string;
   private readonly runId: string;
@@ -264,35 +262,7 @@ export class RunLock {
           const error = err as NodeJS.ErrnoException;
           if (error.code !== 'EEXIST') throw err;
 
-          let inspected = await this.inspectLockFile();
-          if (inspected.kind === 'corrupt') {
-            const ageMs = inspected.mtimeMs !== undefined ? Date.now() - inspected.mtimeMs : Infinity;
-            if (inspected.raw.trim().length === 0 || ageMs < CORRUPT_LOCK_GRACE_MS) {
-              await sleep(CORRUPT_LOCK_GRACE_MS);
-              inspected = await this.inspectLockFile();
-            }
-          }
-          if (inspected.kind === 'missing') continue;
-
-          if (inspected.kind === 'valid' && this.isActiveLock(inspected.metadata)) {
-            throw new ActiveRunLockError(this.lockPath, inspected.metadata);
-          }
-
-          if (attempt === MAX_ACQUIRE_ATTEMPTS - 1) {
-            throw new Error(`Failed to acquire run lock at ${this.lockPath}`);
-          }
-
-          if (inspected.kind === 'valid') {
-            this.logger?.warn(
-              `Removing stale run lock held by runId=${inspected.metadata.runId ?? 'unknown'} pid=${inspected.metadata.pid ?? 'unknown'} at ${this.lockPath}`,
-            );
-          } else {
-            this.logger?.warn(`Removing unreadable run lock at ${this.lockPath}`);
-          }
-
-          if (await this.isSameLockInode(inspected.dev, inspected.ino)) {
-            await rm(this.lockPath, { force: true });
-          }
+          await this.reclaimStaleLock(tmpPath);
         }
       }
       throw new Error(`Failed to acquire run lock at ${this.lockPath}`);
@@ -301,14 +271,44 @@ export class RunLock {
     }
   }
 
+  private async reclaimStaleLock(tmpPath: string): Promise<void> {
+    const initial = await this.inspectLockFile();
+    if (initial.kind === 'missing') return;
+    this.assertReclaimable(initial);
+    // Serialize the check-and-unlink: two reclaimers must not unlink a successor's lock.
+    const guard = `${this.lockPath}.reclaim`;
+    try {
+      await link(tmpPath, guard);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new Error(`Cannot verify lock recovery at ${guard}. Verify the writers have stopped before removing it.`);
+    }
+    try {
+      const current = await this.inspectLockFile();
+      if (current.kind === 'missing') return;
+      this.assertReclaimable(current);
+      if (current.kind === 'valid' && await this.isSameLockInode(current.dev, current.ino)) {
+        this.logger?.warn(`Removing stale run lock held by pid=${current.metadata.pid} at ${this.lockPath}`);
+        await unlink(this.lockPath);
+      }
+    } finally {
+      await unlink(guard);
+    }
+  }
+
+  private assertReclaimable(inspected: Exclude<LockReadResult, { kind: 'missing' }>): void {
+    if (inspected.kind === 'corrupt') {
+      throw new Error(`Cannot verify the owner of ${this.lockPath}. Verify the old writer has stopped before removing the lock.`);
+    }
+    if (this.isActiveLock(inspected.metadata)) throw new ActiveRunLockError(this.lockPath, inspected.metadata);
+  }
+
   async release(): Promise<void> {
     if (!this.acquired) return;
     this.acquired = false;
 
     const existing = await this.readLockFile();
-    if (existing && !this.isOwnedByCurrentRun(existing)) {
-      return;
-    }
+    if (!existing || !this.isOwnedByCurrentRun(existing)) return;
     await rm(this.lockPath, { force: true });
   }
 
@@ -317,15 +317,14 @@ export class RunLock {
     this.acquired = false;
 
     const existing = this.readLockFileSync();
-    if (existing && !this.isOwnedByCurrentRun(existing)) {
-      return;
-    }
+    if (!existing || !this.isOwnedByCurrentRun(existing)) return;
     rmSync(this.lockPath, { force: true });
   }
 
   private buildMetadata(): RunLockMetadata {
     return {
       version: 1,
+      lockId: this.lockId,
       projectName: this.projectName,
       runId: this.runId,
       pid: this.pid,
@@ -340,42 +339,40 @@ export class RunLock {
   }
 
   private isOwnedByCurrentRun(metadata: Partial<RunLockMetadata>): boolean {
-    return metadata.runId === this.runId && metadata.pid === this.pid;
+    return metadata.lockId === this.lockId;
   }
 
-  private async isSameLockInode(dev?: number, ino?: number): Promise<boolean> {
-    if (dev === undefined || ino === undefined) return true;
+  private async isSameLockInode(dev: number, ino: number): Promise<boolean> {
     try {
       const current = await stat(this.lockPath);
       return current.dev === dev && current.ino === ino;
     } catch (err) {
       const error = err as NodeJS.ErrnoException;
-      return error.code !== 'ENOENT';
+      if (error.code === 'ENOENT') return false;
+      throw err;
     }
   }
 
   private async inspectLockFile(): Promise<LockReadResult> {
     let raw: string;
-    let mtimeMs: number | undefined;
-    let dev: number | undefined;
-    let ino: number | undefined;
+    let dev: number;
+    let ino: number;
     try {
       const st = await stat(this.lockPath);
-      mtimeMs = st.mtimeMs;
       dev = st.dev;
       ino = st.ino;
       raw = await readFile(this.lockPath, 'utf-8');
     } catch (err) {
       const error = err as NodeJS.ErrnoException;
       if (error.code === 'ENOENT') return { kind: 'missing' };
-      return { kind: 'corrupt', raw: '', mtimeMs, dev, ino };
+      return { kind: 'corrupt' };
     }
 
     const metadata = parseRunLockMetadata(raw);
     if (metadata) {
       return { kind: 'valid', metadata, dev, ino };
     }
-    return { kind: 'corrupt', raw, mtimeMs, dev, ino };
+    return { kind: 'corrupt' };
   }
 
   private async readLockFile(): Promise<Partial<RunLockMetadata> | undefined> {

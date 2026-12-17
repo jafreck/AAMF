@@ -16,7 +16,6 @@ import type {
 import { buildDiagnosticPack, recordGateResultsToLedger } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
-import { bestEffortObservability } from '../../../util/error-policy.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
 
 export interface UnitGateOutcome {
@@ -333,12 +332,6 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
       targetPath: unit.targetPath,
       status: 'blocked',
     });
-    ctx.progress.onUnitFailed(unit.id);
-    await bestEffortObservability(
-      `Stage 3 deterministic block progress snapshot for unit ${unit.id}`,
-      () => ctx.progress.writeSnapshot(ctx.stateDir),
-      ctx.logger,
-    );
     throw new Error(`Unit "${unit.id}" blocked on deterministic gate failure: ${lastDetError}`);
   }
 }

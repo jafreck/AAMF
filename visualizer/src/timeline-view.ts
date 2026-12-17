@@ -18,47 +18,10 @@ import {
 import type { TimelineBreakdownEntry, TimelinePayload, VisualizerState } from './types.js';
 
 export function buildOfflineTimeline(state: VisualizerState): TimelinePayload {
-  const s = state.current.snapshot;
-  const stages = s.stages ?? [];
-  const units = (s.units ?? []).map((u) => {
-    const tel = s.unitTelemetry?.[u.unitId];
-    return {
-      unitId: u.unitId,
-      name: u.name,
-      status: u.status,
-      activeWallMs: tel?.activeWallMs ?? 0,
-      computeMs: tel?.computeMs ?? 0,
-      gateMs: tel?.gateMs ?? 0,
-      costUsd: tel?.costUsd ?? 0,
-      invocations: tel?.invocations ?? 0,
-      spans: [],
-    };
-  });
-  return {
-    runId: s.runId,
-    generation: s.generation ?? 0,
-    activeWallTimeMs: s.activeWallTimeMs ?? s.wallTimeMs ?? 0,
-    calendarSpanMs: s.calendarSpanMs ?? s.wallTimeMs ?? 0,
-    pausedTimeMs: s.pausedTimeMs ?? 0,
-    totalComputeMs: s.totalComputeMs ?? 0,
-    totalGateMs: s.totalGateMs ?? 0,
-    sessions: s.sessions ?? [],
-    pauseGaps: [],
-    stages,
-    units,
-    breakdownByStage: stages.map((st) => ({
-      key: `Stage ${st.stage}`,
-      invocations: st.invocations,
-      durationMs: st.activeDurationMs,
-      costUsd: st.costUsd,
-      inputTokens: 0,
-      cachedTokens: 0,
-      cacheWriteTokens: 0,
-      outputTokens: 0,
-      usageCoverage: { complete: 0, partial: 0, unavailable: 0, unknown: 0 },
-    })),
-    breakdownByRole: [],
-    breakdownByModel: [],
+  return state.config.offlineViews?.timeline ?? {
+    runId: state.current.snapshot.runId, generation: state.current.snapshot.generation ?? 0,
+    activeWallTimeMs: 0, calendarSpanMs: 0, pausedTimeMs: 0, totalComputeMs: 0, totalGateMs: 0,
+    sessions: [], pauseGaps: [], stages: [], units: [], breakdownByRole: [], breakdownByModel: [], breakdownByStage: [],
   };
 }
 
@@ -125,14 +88,14 @@ export function renderTimelineView(state: VisualizerState, data: TimelinePayload
             const color =
               ses.exitStatus === 'running'
                 ? '#38bdf8'
-                : ses.exitStatus === 'failed' || ses.exitStatus === 'crashed'
+                : ses.exitStatus === 'failed' || ses.exitStatus === 'interrupted'
                   ? '#f87171'
                   : '#10b981';
             return (
               `${pause}<div class="gantt-row" data-inspect-kind="session" data-inspect-id="${esc(ses.sessionId)}">`
               + `<span class="gantt-label">Session #${ses.index} (${esc(ses.command)})</span>`
               + `<div class="gantt-track session-bar-track"><div class="gantt-bar" style="left:0;width:${barWidth}%;background:${color}"></div></div>`
-              + `<span class="gantt-meta">${esc(fmtCompact(dur))} · ${esc(fmtCost(ses.costUsd))}</span></div>`
+              + `<span class="gantt-meta">${ses.durationMs === undefined ? 'Unknown duration' : esc(fmtCompact(dur))} · ${esc(fmtCost(ses.costUsd))}</span></div>`
             );
           })
           .join('')
@@ -192,26 +155,38 @@ export function renderTimelineView(state: VisualizerState, data: TimelinePayload
     + (state.timelineGranularity === 'units'
       ? `<select class="ctrl-select" id="tl-sort-select"><option value="start"${state.timelineSort === 'start' ? ' selected' : ''}>Sort: Unit Order</option><option value="duration"${state.timelineSort === 'duration' ? ' selected' : ''}>Sort: Longest Duration</option><option value="cost"${state.timelineSort === 'cost' ? ' selected' : ''}>Sort: Highest Cost</option></select>`
       : '')
-    + `</div></div><div class="gantt-list">${ganttRowsHtml}</div></div>`;
+    + `</div></div><div class="gantt-list">${ganttRowsHtml}</div></div>`
+    + (state.timelineGranularity === 'units' && data.nextOffset !== undefined
+      ? `<button type="button" class="ctrl-btn" data-timeline-offset="${data.nextOffset}">More units</button>` : '');
 }
+
+const timelineRequests = new WeakMap<VisualizerState, number>();
 
 export async function loadAndRenderTimeline(
   state: VisualizerState,
   fetchImpl: typeof fetch = fetch,
+  offset = 0,
 ): Promise<void> {
   if (isOnline(state.config)) {
+    const request = (timelineRequests.get(state) ?? 0) + 1;
+    timelineRequests.set(state, request);
     try {
-      const res = await fetchImpl('/api/timeline');
+      const res = await fetchImpl(`/api/timeline?offset=${offset}`);
+      if (request !== timelineRequests.get(state)) return;
       if (res.ok) {
+        const next = await res.json() as TimelinePayload;
+        if (request !== timelineRequests.get(state) || !isCurrentView(state, next)) return;
         state.timelineLedgerError = '';
-        state.timelineData = (await res.json()) as TimelinePayload;
+        state.timelineData = offset > 0 && state.timelineData
+          ? { ...next, units: [...state.timelineData.units, ...next.units] } : next;
       } else {
-        const error = await ledgerRequestError(res);
-        if (error) state.timelineLedgerError = error;
+        state.timelineLedgerError = await ledgerRequestError(res) ?? `Timeline request failed (${res.status})`;
       }
-    } catch {
-      // fallback below
+    } catch (error) {
+      if (request !== timelineRequests.get(state)) return;
+      state.timelineLedgerError = String(error);
     }
   }
   renderTimelineView(state, state.timelineData ?? buildOfflineTimeline(state));
 }
+import { isCurrentView } from './revision.js';

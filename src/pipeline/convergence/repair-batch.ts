@@ -7,13 +7,13 @@ import { buildDiagnosticPack } from '../../verification/index.js';
 import { ReceiptValidationError, type TreeDiffEntry, type WorktreeLease } from '../../workspace/index.js';
 import type { GitReceiptReader } from '../../workspace/git-repo.js';
 import type { Logger } from '../../logging/logger.js';
-import { recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
+import { resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
 import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 import { runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
-import { bestEffortCleanup, bestEffortObservability } from '../../util/error-policy.js';
+import { bestEffortCleanup } from '../../util/error-policy.js';
 
 export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
   const batch = buildDeterministicRemediationBatch(input);
@@ -33,15 +33,6 @@ export async function resumeRemediationBatch(
       `Stage ${stage} (${scopeLabel}): discarding stale active ${kind} batch ${batch.batchId} (expected ${batch.lastPromotedCommit.slice(0, 12)}/${batch.lastPromotedTree.slice(0, 12)}, current tip is ${commitOid.slice(0, 12)}/${treeOid.slice(0, 12)})`,
     );
     return undefined;
-  }
-  if (stage === 5 && recovered.gateEvidence.length > 0) {
-    const existing = ctx.ledger.listGateResults({ generation: ctx.getGeneration(), scopeKind: 'stage', scopeId: scopeLabel });
-    const missing = recovered.gateEvidence.filter((result) => !existing.some((row) => {
-      const runId = result.evidence?.['verificationRunId'];
-      return row.gateName === result.gateName && row.treeOid === result.treeOid && row.passed === result.passed
-        && (runId === undefined || row.evidence?.['verificationRunId'] === runId);
-    }));
-    if (missing.length > 0) recordStageGates(ctx, stage, ctx.getGeneration(), scopeLabel, missing);
   }
   const pending = recovered.batch.packages.filter((pkg) => pkg.status === 'pending').length;
   ctx.logger.info(
@@ -153,6 +144,28 @@ async function executeRemediationBatch(
   input: RemediationContext,
   batch: RemediationBatch,
   recoveredPackageIds: readonly string[] = [],
+): Promise<ExecuteRemediationBatchResult> {
+  const { ctx, stage, parentSpanId, scopeLabel } = input;
+  return runWithSpan(ctx, {
+    stage, generation: ctx.getGeneration(), kind: `stage${stage}-repair-wave`,
+    parentSpanId, previousSpanId: batch.executionSpanId,
+    label: `Stage ${stage} repair batch`, meta: { batchId: batch.batchId, scopeLabel, round: batch.sourceRound },
+  }, async (spanId, outcome) => {
+    const executionBatch = { ...batch, executionSpanId: spanId || undefined };
+    input.onPersist(executionBatch);
+    const result = await executeRemediationBatchImpl({ ...input, parentSpanId: spanId || parentSpanId }, executionBatch, recoveredPackageIds);
+    outcome({ meta: {
+      promotedCount: result.promotedCount, failedCount: result.failedCount,
+      packages: result.batch.packages.map(pkg => ({ id: pkg.id, status: pkg.status })),
+    } });
+    return result;
+  });
+}
+
+async function executeRemediationBatchImpl(
+  input: RemediationContext,
+  batch: RemediationBatch,
+  recoveredPackageIds: readonly string[],
 ): Promise<ExecuteRemediationBatchResult> {
   const {
     ctx,
@@ -636,7 +649,6 @@ async function executeRemediationBatch(
               },
             },
             async () => {
-              ctx.progress.notify();
               return launchStageAgent(ctx, {
                 role: 'resolver',
                 stage,
@@ -725,11 +737,6 @@ async function executeRemediationBatch(
       if (checkLease) {
         await checkLease.release();
       }
-      await bestEffortObservability(
-        `Stage ${stage} remediation batch progress snapshot`,
-        () => ctx.progress.writeSnapshot(ctx.stateDir),
-        ctx.logger,
-      );
     }
   } else if (pendingIndices.length > 0) {
     const wpNodes = pendingIndices.map((wpIdx) => {

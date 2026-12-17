@@ -27,7 +27,6 @@ import { inspectEntity, renderActiveAgentCard } from './inspector.js';
 import {
   computeLiveActiveWallMs,
   computeLiveStage4Elapsed,
-  receiptDataKey,
   resolveClientRunStatus,
 } from './state.js';
 import { buildOfflineTimeline, loadAndRenderTimeline, renderTimelineView } from './timeline-view.js';
@@ -59,7 +58,7 @@ export function renderActiveNowDrawer(state: VisualizerState): void {
   list.innerHTML =
     agents.length > 0
       ? agents.map((a) => renderActiveAgentCard(state, a)).join('')
-      : '<div class="muted" style="padding:8px">No live agents currently executing.</div>';
+      : '<div class="muted" style="padding:8px">No open invocation dispatches recorded.</div>';
 }
 
 export function renderStagesRail(
@@ -217,13 +216,13 @@ export function renderHeaderAndRail(state: VisualizerState): void {
   const liveList = Array.isArray(s.activeAgents) ? s.activeAgents : [];
   const liveCount = liveList.length > 0 ? liveList.length : s.activeWorkers || 0;
   if (agentsPill) {
-    const cap = s.maxWorkers != null ? `${liveCount} / ${s.maxWorkers}` : String(liveCount);
+    const cap = s.maxWorkers != null ? `${s.pendingInvocations ?? liveCount} / ${s.maxWorkers}` : String(s.pendingInvocations ?? liveCount);
     agentsPill.classList.toggle('kpi-pill-active', isRunActive && liveCount > 0);
     agentsPill.classList.toggle('active', state.activeNowOpen);
     agentsPill.innerHTML =
       (isRunActive && liveCount > 0 ? '<span class="live-dot"></span>' : '<span>○</span>')
       + `<span class="kpi-pill-val">${esc(cap)}</span>`
-      + '<span class="kpi-pill-sub">active</span>';
+      + '<span class="kpi-pill-sub">pending outcomes</span>';
   }
 
   const ledgerBanner = byId('ledger-degradation-banner');
@@ -275,36 +274,23 @@ export function renderEarlyStageWorkspace(state: VisualizerState, stageNum: numb
     substeps: [],
   };
 
-  const stageSig = [
-    st.status || '',
-    st.invocations || 0,
-    receiptDataKey(s),
-    st.activeDurationMs || 0,
-    Array.isArray(st.substeps) ? st.substeps.length : 0,
-    s.ledgerDegradation ? `${s.ledgerDegradation.state}:${s.ledgerDegradation.message}` : '',
-  ].join('|');
+  const stageSig = JSON.stringify([s.runId, s.revision, s.ledgerDegradation?.state]);
 
   if (
     isOnline(state.config)
     && (state.stageEarlyLoadedStage !== stageNum || state.stageEarlyLoadedSig !== stageSig)
   ) {
-    const switchingStage = state.stageEarlyLoadedStage !== stageNum;
     state.stageEarlyLoadedStage = stageNum;
     state.stageEarlyLoadedSig = stageSig;
-    if (switchingStage) {
-      state.stageEarlyDetail = null;
-      state.stageEarlyLedgerError = '';
-    }
+    state.stageEarlyDetail = null;
+    state.stageEarlyLedgerError = '';
     const reqSeq = ++state.stageEarlyReqSeq;
     void fetch(`/api/inspect/stage/${stageNum}`)
       .then(async (r) => {
         if (reqSeq !== state.stageEarlyReqSeq) return null;
         if (!r.ok) {
-          const error = await ledgerRequestError(r);
-          if (error) {
-            state.stageEarlyLedgerError = error;
-            if (state.focusedStage === stageNum) renderEarlyStageWorkspace(state, stageNum);
-          }
+          state.stageEarlyLedgerError = await ledgerRequestError(r) || `Stage detail request failed (${r.status})`;
+          if (state.focusedStage === stageNum) renderEarlyStageWorkspace(state, stageNum);
           return null;
         }
         state.stageEarlyLedgerError = '';
@@ -312,15 +298,19 @@ export function renderEarlyStageWorkspace(state: VisualizerState, stageNum: numb
       })
       .then((d) => {
         if (reqSeq !== state.stageEarlyReqSeq) return;
-        if (d && state.focusedStage === stageNum) {
+        if (d && state.focusedStage === stageNum && isCurrentView(state, d)) {
           state.stageEarlyDetail = d;
           renderEarlyStageWorkspace(state, stageNum);
         }
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        if (reqSeq !== state.stageEarlyReqSeq || state.focusedStage !== stageNum) return;
+        state.stageEarlyLedgerError = String(error);
+        renderEarlyStageWorkspace(state, stageNum);
+      });
   }
 
-  const d = state.stageEarlyDetail;
+  const d = isOnline(state.config) ? state.stageEarlyDetail : state.config.offlineViews?.inspections[JSON.stringify(['stage', String(stageNum)])];
   if (state.stageEarlyLedgerError) {
     el.innerHTML = renderLedgerDetailError(state.stageEarlyLedgerError);
     return;
@@ -338,20 +328,6 @@ export function renderEarlyStageWorkspace(state: VisualizerState, stageNum: numb
         .join('')
       + '</tbody></table></div></div>'
     : '';
-
-  const artifactsHtml =
-    d && Array.isArray(d.artifacts) && d.artifacts.length > 0
-      ? '<div class="stage-early-grid">'
-        + d.artifacts
-          .map(
-            (art) =>
-              `<div class="metric-box"><div class="metric-box-label artifact-name">${esc(art.name)}</div>`
-              + `<div class="metric-box-val">${art.exists ? '<span class="mini-badge mini-ok">✓ present</span>' : '<span class="mini-badge mini-neutral">pending</span>'}</div>`
-              + `<div class="card-meta" style="margin-top:4px">${esc(art.path)}</div></div>`,
-          )
-          .join('')
-        + '</div>'
-      : `<div class="muted">${isOnline(state.config) ? 'Loading stage artifacts…' : 'Artifact inspection available in live watch mode.'}</div>`;
 
   const invsHtml =
     d && Array.isArray(d.invocations) && d.invocations.length > 0
@@ -405,7 +381,6 @@ export function renderEarlyStageWorkspace(state: VisualizerState, stageNum: numb
     + previewBtn
     + '</div></div>'
     + `<div class="panel-card"><div class="panel-card-head"><span>Stage ${stageNum} Invocations</span></div>${invsHtml}</div>`
-    + `<div class="panel-card"><div class="panel-card-head"><span>Stage Artifacts</span></div>${artifactsHtml}</div>`
     + substepsCard
     + gatesCard;
 }
@@ -487,3 +462,4 @@ export function jumpToFailure(state: VisualizerState): void {
   }
   void inspectEntity(state, 'stage', String(s.currentStage), { tab: 'trace' });
 }
+import { isCurrentView } from './revision.js';

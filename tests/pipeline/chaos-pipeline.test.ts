@@ -19,7 +19,6 @@ import {
 import {
   GitWorkspaceRepo,
   RunLedger,
-  StaleGenerationError,
   type CostSummary,
 } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
@@ -360,7 +359,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     expect(u2Gen1Calls).toBe(1);
 
     // Delayed gen-0 worker was fenced with StaleGenerationError
-    expect(staleWorkerError).toBeInstanceOf(StaleGenerationError);
+    expect(staleWorkerError).toMatchObject({ message: expect.stringMatching(/Stale (run ledger owner|generation)/i) });
 
     // Delayed gen-0 TargetIndexService job was discarded as stale and never wrote live DB
     expect(staleIndexResult?.status).toBe('discarded-stale');

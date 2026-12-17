@@ -1,8 +1,9 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { formatStage4RoundPillLabel, loadConvergenceProgress } from '../../../src/observability/index.js';
+import { formatStage4RoundPillLabel, projectRunState } from '../../../src/observability/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
+import { DEFAULT_PIPELINE_RECIPE } from '../../../src/pipeline/flow.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec } from '../../../src/spec/index.js';
 import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
@@ -173,15 +174,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     }
 
     // Visualizer Stage 4 progress reflects multi-session round counts honestly (never `7 / 3` or `6 / 3`)
-    const s4View = await loadConvergenceProgress({
-      stage: 4,
-      stateDir,
-      dbPath: join(stateDir, 'run.db'),
-      currentStage: 4,
-      runStatus: 'completed',
-      safePoints: [{ name: 'oracle', kind: 'stage', recordedAt: new Date().toISOString() }],
-      maxConvergenceRounds: 3,
-    });
+    const s4View = (await projectRunState(stateDir))?.stage4;
     expect(s4View).toBeDefined();
     expect(s4View!.currentRound).toBe(6);
     expect(s4View!.currentSessionRound).toBe(3);
@@ -355,6 +348,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     ];
 
     let failE2e = true;
+    let liveLedger: RunLedger;
     let resolverAttemptCount = 0;
 
     const handler = makeStandardAgentHandler(units, {
@@ -385,9 +379,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
       resolver: async (req) => {
         resolverAttemptCount += 1;
         if (resolverAttemptCount === 1) {
-          const seedLedger = new RunLedger(join(stateDir, 'run.db'));
-          try {
-            seedLedger.saveStage4PendingHandoff(0, {
+          liveLedger.saveStage4PendingHandoff(0, {
               scopeLabel: 'final-e2e-tester',
               sourceRound: 1,
               baseTreeOid: 'a'.repeat(40),
@@ -400,9 +392,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
                 },
               ],
             });
-          } finally {
-            seedLedger.close();
-          }
         }
         // Make a partial edit that does not fix UNFIXABLE_E2E on attempts 1..3 so resolver runs 3 times before exhausting maxFinalRetries
         await writeTargetFile(
@@ -436,6 +425,10 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
       new AamfRuntime(spec, {
         ...fakeWs.runtimeOptions,
         runId: 'run-finalization-rollback',
+        recipe: {
+          ...DEFAULT_PIPELINE_RECIPE,
+          buildFlow: ctx => { liveLedger = ctx.ledger; return DEFAULT_PIPELINE_RECIPE.buildFlow(ctx); },
+        },
         sandbox,
         backend: new MockBackendAdapter(),
         sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
