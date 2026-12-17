@@ -206,12 +206,23 @@ export async function promoteOp(
   );
 
   try {
-    await host.updateRefCas(host.integrationRef, commitOid, request.expectedParentCommit);
+    const versionRefCommands: string[] = [];
+    for (const update of request.unitVersionRefs ?? []) {
+      versionRefCommands.push(...await host.versionRefCommands(update.unitId, update.version, update.commitOid ?? commitOid));
+    }
+    await host.updateRefsBatch([
+      `update ${host.integrationRef} ${commitOid} ${request.expectedParentCommit}`,
+      ...versionRefCommands,
+    ]);
   } catch (err) {
     try {
       ledger.abortIntent(request.generation, opId);
     } catch {
       // Ignore if generation already advanced concurrently.
+    }
+    const currentTip = await host.getTipCommit();
+    if (currentTip !== request.expectedParentCommit) {
+      throw new CasConflictError(host.integrationRef, request.expectedParentCommit, currentTip);
     }
     throw err;
   }

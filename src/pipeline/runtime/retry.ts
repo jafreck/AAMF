@@ -9,7 +9,9 @@ import type { Logger } from '../../logging/logger.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import type { MigrationSpec, UnitCertificate } from '../../spec/index.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
-import type { TreeEntry } from '../../workspace/index.js';
+import type { ObligationRecord } from '../../spec/contracts.js';
+import { ObligationLedger } from '../../verification/obligation-ledger.js';
+import type { RecoveryIntent, TreeEntry } from '../../workspace/index.js';
 import { runStage3 } from '../stages/stage3/index.js';
 import { collectActiveLineReceipts } from './checkpoint-adapter.js';
 import type { PipelineContext } from './context.js';
@@ -72,22 +74,35 @@ export function applyModelOverrideToSpec(spec: MigrationSpec, model?: string): M
   };
 }
 
-export function cleanupRetryObligations(
+function cleanupRetryObligations(
   ctx: PipelineContext,
   invalidatedUnits: ReadonlySet<string>,
+  recoveryId?: string,
 ): void {
-  if (!ctx.frozenPlan) return;
+  if (!ctx.frozenPlan) throw new Error('Cannot clean retry obligations without a frozen plan');
   const policy = getMigrationPolicy(ctx);
   const sourceFiles = policy.retry.sourceFiles(ctx.frozenPlan, invalidatedUnits);
-  for (const ob of ctx.obligationLedger.list()) {
+  const existing = ctx.obligationLedger.list();
+  const pending = new ObligationLedger({ initialRecords: existing });
+  const reopened: ObligationRecord[] = [];
+  const retired: string[] = [];
+  for (const ob of existing) {
     const action = policy.retry.obligationAction(ob, invalidatedUnits, sourceFiles);
     if (action === 'retire') {
-      ctx.obligationLedger.remove(ob.id);
-      ctx.ledger.deleteObligation(ctx.getGeneration(), ob.id);
+      retired.push(ob.id);
     } else if (action === 'reopen') {
-      const reopened = ctx.obligationLedger.reopen(ob.id);
-      ctx.ledger.upsertObligation(ctx.getGeneration(), reopened);
+      reopened.push(pending.reopen(ob.id));
     }
+  }
+  if (!ctx.ledger.applyRetryObligationCleanup(ctx.getGeneration(), reopened, retired, recoveryId)) return;
+  for (const id of retired) ctx.obligationLedger.remove(id);
+  for (const ob of reopened) ctx.obligationLedger.reopen(ob.id);
+}
+
+export function finishPendingRetryCleanup(ctx: PipelineContext, recovery: RecoveryIntent | undefined): void {
+  if (recovery?.kind === 'retry' && recovery.generation === ctx.getGeneration()
+    && recovery.invalidatedUnits && !recovery.retryObligationsCleaned) {
+    cleanupRetryObligations(ctx, new Set(recovery.invalidatedUnits), recovery.id);
   }
 }
 
@@ -132,7 +147,8 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         && recovery.generation === resources.ctx.getGeneration()
           ? new Set(recovery.invalidatedUnits ?? [])
           : new Set<string>();
-      if (durableInvalidatedUnits.size > 0) {
+      finishPendingRetryCleanup(resources.ctx, recovery);
+      if (durableInvalidatedUnits.size > 0 && recovery?.retryObligationsCleaned) {
         cleanupRetryObligations(resources.ctx, durableInvalidatedUnits);
       }
 
@@ -244,6 +260,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
       const tipCommit = await resources.gitRepo.getTipCommit();
       let nextGen: number;
       let rewindCommit: string | undefined;
+      let recoveryId: string | undefined;
       if (resources.gitRepo.beginRecovery && resources.gitRepo.finishRecovery) {
         const recoveryRecord = await resources.gitRepo.beginRecovery(resources.ledger, {
           id: `retry:${targetId}:${resources.ctx.getGeneration()}:${tipCommit}`,
@@ -266,6 +283,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         const finished = await resources.gitRepo.finishRecovery(resources.ledger, recoveryRecord);
         nextGen = finished.generation!;
         rewindCommit = finished.commitOid;
+        recoveryId = finished.id;
       } else {
         nextGen = resources.ledger.bumpGeneration(tipCommit, `surgical retry of ${targetId}`, {
           preservedUnitCerts,
@@ -278,7 +296,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         );
       }
 
-      cleanupRetryObligations(resources.ctx, invalidatedUnits);
+      cleanupRetryObligations(resources.ctx, invalidatedUnits, recoveryId);
 
       const rewindPromoted = rewindCommit
         ? { commitOid: rewindCommit }
