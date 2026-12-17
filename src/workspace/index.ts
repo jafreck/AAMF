@@ -15,4 +15,6 @@ export * from './worktree-pool.js';
 export * from './merge-queue.js';
 export * from './paths.js';
 export * from './lockfiles.js';
+export * from './manifests.js';
+export * from './candidate.js';
 export * from './assets.js';

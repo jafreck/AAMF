@@ -1,4 +1,4 @@
-import type { ArchitectureProposal, ConsumerClusterHint, ProposalBoundaryReview, UnitDagCriticalPathReport } from '../../analysis/index.js';
+import type { ArchitectureProposal, ProposalBoundaryReview } from '../../analysis/index.js';
 import type { ObservabilityReport } from '../../observability/index.js';
 import type { AssuranceLevel, FrozenPlan, UnitCertificate } from '../../spec/index.js';
 
@@ -39,26 +39,6 @@ export interface Stage0Output {
   readonly oracleBaselineRef?: string;
 }
 
-export interface SchedulingRefinementPlanSnapshot {
-  readonly totalEstimatedCost: number;
-  readonly totalEstimatedLines: number;
-  readonly unitCount: number;
-  readonly taskCount: number;
-  readonly unitsOnAllCriticalPaths: readonly string[];
-  readonly units: UnitDagCriticalPathReport['units'];
-}
-
-export interface SchedulingRefinementRecord {
-  readonly decision: 'skipped' | 'accepted' | 'rolled-back';
-  readonly reason: string;
-  readonly flaggedUnitId?: string;
-  readonly candidateClusters?: readonly ConsumerClusterHint[];
-  readonly originalEstimate: SchedulingRefinementPlanSnapshot;
-  readonly refinedEstimate?: SchedulingRefinementPlanSnapshot;
-  readonly unresolvedCallEdgeCount: number;
-  readonly omittedOversizedSccCount: number;
-}
-
 export interface Stage1Output {
   readonly safePointCommit: string;
   readonly safePointTree: string;
@@ -66,7 +46,6 @@ export interface Stage1Output {
   readonly patternsMd: string;
   readonly charterMd: string;
   readonly boundaryReview?: ProposalBoundaryReview;
-  readonly schedulingRefinement?: SchedulingRefinementRecord;
   readonly repairRounds: number;
   readonly unitCount: number;
 }

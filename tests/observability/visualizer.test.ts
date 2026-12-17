@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { get as httpGet, request as httpRequest } from 'node:http';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Script } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCli } from '../../src/index.js';
 import {
   MigrationVisualizerServer,
   ProgressReporter,
@@ -21,8 +23,9 @@ import {
   type ProgressSnapshot,
 } from '../../src/observability/index.js';
 import type { FrozenPlan, UnitCertificate } from '../../src/spec/contracts.js';
+import { parseMigrationSpec } from '../../src/spec/index.js';
 import { writeJson } from '../../src/util/fs.js';
-import { RunLedger, RunLock, inspectRunLock } from '../../src/workspace/index.js';
+import { RunLedger, RunLock, UnsupportedLedgerSchemaError, inspectRunLock } from '../../src/workspace/index.js';
 
 const SCRATCH_ROOT = join(process.cwd(), 'tmp', 'observability-tests', 'visualizer');
 const createdDirs: string[] = [];
@@ -191,7 +194,15 @@ function openSseClient(url: string): {
       }
       return new Promise((resolvePromise, rejectPromise) => {
         const timer = setTimeout(() => {
-          rejectPromise(new Error(`Timed out waiting for matching SSE snapshot (received ${events.length} events)`));
+          const recent = events.slice(-4).map((raw) => {
+            const { snapshot } = JSON.parse(raw) as { snapshot: ProgressSnapshot };
+            return {
+              runId: snapshot.runId, status: snapshot.runStatus, stage: snapshot.currentStage,
+              agents: snapshot.activeAgents?.map((agent) => agent.id), ledger: snapshot.ledgerDegradation?.state,
+              gates: snapshot.stage5?.latestGates.map((gate) => gate.gateName),
+            };
+          });
+          rejectPromise(new Error(`Timed out waiting for matching SSE snapshot (received ${events.length} events; recent ${JSON.stringify(recent)})`));
         }, timeoutMs);
         matchWaiters.push({
           predicate,
@@ -209,6 +220,173 @@ function openSseClient(url: string): {
 }
 
 describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
+  it('surfaces unreadable and unsupported ledgers to static and live CLI callers', async () => {
+    const dir = await makeTempDir('cli-ledger');
+    const dbPath = join(dir, 'run.db');
+    const output = join(dir, 'dashboard.html');
+    await mkdir(join(dir, 'plan'), { recursive: true });
+    await writeJson(join(dir, 'plan', 'frozen-plan.json'), makePlan());
+    await writeFile(dbPath, 'not SQLite');
+    const spec = parseMigrationSpec({
+      projectName: 'degraded',
+      source: { path: './src', language: 'c' },
+      target: { outputPath: './out', language: 'rust' },
+      pipeline: { stateDir: dir },
+    });
+    const stderr: string[] = [];
+    const exits: number[] = [];
+    const cli = createCli({
+      loadSpec: async () => spec,
+      stdout: () => undefined,
+      stderr: (line) => stderr.push(line),
+      exit: (code) => exits.push(code),
+    });
+    cli.exitOverride();
+    await cli.parseAsync(['visualize', '-c', 'config.json', '--output', output], { from: 'user' });
+    expect(stderr.join('\n')).toMatch(/Unable to read run ledger.*file is not a database/);
+    expect(exits).toEqual([1]);
+    await expect(readFile(output)).rejects.toMatchObject({ code: 'ENOENT' });
+    await cli.parseAsync(['visualize', '-c', 'config.json', '--port', '0'], { from: 'user' });
+    expect(stderr.at(-1)).toMatch(/Unable to read run ledger/);
+    expect(exits).toEqual([1, 1]);
+
+    await rm(dbPath);
+    const ledger = new RunLedger(dbPath);
+    ledger.close();
+    const db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA user_version = 2');
+    db.close();
+    await expect(loadSnapshotFromStateDir(dir)).rejects.toBeInstanceOf(UnsupportedLedgerSchemaError);
+    await cli.parseAsync(['visualize', '-c', 'config.json', '--output', output], { from: 'user' });
+    expect(stderr.at(-1)).toMatch(/Unsupported run ledger schema/);
+    expect(exits).toEqual([1, 1, 1]);
+  });
+
+  it('shows live degradation in snapshots and SSE, fails ledger-backed HTTP requests explicitly, and recovers', async () => {
+    const dir = await makeTempDir('live-ledger-degradation');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'healthy', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running' });
+    ledger.close();
+    const server = new MigrationVisualizerServer({ stateDir: dir, projectName: 'healthy', port: 0, pollIntervalMs: 40 });
+    activeServers.push(server);
+    const addr = await server.start();
+    const sse = openSseClient(`${addr.url}/api/events`);
+    try {
+      expect((await sse.waitForEvents(1)).length).toBe(1);
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+      await rm(dbPath);
+      await writeFile(dbPath, 'not SQLite');
+      const degraded = await sse.waitForSnapshot((s) => s.ledgerDegradation?.state === 'unreadable');
+      expect(degraded.runId).toBe('healthy');
+      expect(degraded.ledgerDegradation?.message).toMatch(/Unable to read run ledger.*file is not a database/);
+      const state = await httpRequestText(`${addr.url}/api/state`);
+      expect(state.status).toBe(200);
+      expect(JSON.parse(state.body)).toMatchObject({ snapshot: { ledgerDegradation: { state: 'unreadable' } } });
+      expect((await httpRequestText(addr.url)).body).toContain('Run ledger unreadable');
+      for (const path of ['/api/timeline', '/api/history', '/api/inspect/task/t1', '/api/node/tasks/t1']) {
+        const response = await httpRequestText(`${addr.url}${path}`);
+        expect(response.status).toBe(503);
+        expect(JSON.parse(response.body)).toEqual({
+          error: expect.stringContaining('Unable to read run ledger'),
+          ledgerState: 'unreadable',
+        });
+      }
+      expect((await httpRequestText(`${addr.url}/api/logs`)).status).toBe(200);
+
+      await rm(dbPath);
+      await writeFile(dbPath, '');
+      const uninitialized = await sse.waitForSnapshot((s) => s.ledgerDegradation?.state === 'uninitialized');
+      expect(uninitialized.runId).toBe('waiting');
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+
+      await rm(dbPath);
+      const recovered = new RunLedger(dbPath);
+      recovered.initRun({ runId: 'recovered', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40), status: 'running' });
+      recovered.close();
+      const healthy = await sse.waitForSnapshot((s) => s.runId === 'recovered');
+      expect(healthy.ledgerDegradation).toBeUndefined();
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+    } finally {
+      sse.close();
+    }
+  });
+
+  it('retries transient ledger reads for a stopped run without a file change', async () => {
+    const dir = await makeTempDir('live-transient-ledger-lock');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'stopped', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40), status: 'complete' });
+    ledger.close();
+    const server = new MigrationVisualizerServer({ stateDir: dir, port: 0, pollIntervalMs: 40, clockResyncIntervalMs: 100 });
+    activeServers.push(server);
+    const addr = await server.start();
+    const read = vi.spyOn(RunLedger.prototype, 'getRunMeta').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    try {
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(503);
+      await mkdir(join(dir, 'plan'));
+      await vi.waitFor(async () => {
+        const state = await httpRequestText(`${addr.url}/api/state`);
+        expect(JSON.parse(state.body)).toMatchObject({ snapshot: { ledgerDegradation: { state: 'unreadable' } } });
+      }, { timeout: 2_000 });
+    } finally {
+      read.mockRestore();
+    }
+    expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+    await vi.waitFor(async () => {
+      const state = await httpRequestText(`${addr.url}/api/state`);
+      expect(JSON.parse(state.body)).toMatchObject({ snapshot: { runStatus: 'stopped' } });
+      expect(state.body).not.toContain('ledgerDegradation');
+    }, { timeout: 2_000 });
+  });
+
+  it('reports unsupported detail requests live and clears degradation when an absent ledger is restored', async () => {
+    const dir = await makeTempDir('live-unsupported');
+    const dbPath = join(dir, 'run.db');
+    const ledger = new RunLedger(dbPath);
+    ledger.initRun({ runId: 'healthy', planHash: 'h'.repeat(64), activeCommit: 'a'.repeat(40) });
+    ledger.close();
+    const server = new MigrationVisualizerServer({ stateDir: dir, port: 0, pollIntervalMs: 40 });
+    activeServers.push(server);
+    const addr = await server.start();
+    const sse = openSseClient(`${addr.url}/api/events`);
+    try {
+      await sse.waitForEvents(1);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA user_version = 2');
+      db.close();
+      await sse.waitForSnapshot((s) => s.ledgerDegradation?.state === 'unsupported');
+      for (const path of ['/api/timeline', '/api/history', '/api/inspect/stage/3', '/api/inspect/safe-point/init', '/api/node/units/u']) {
+        const response = await httpRequestText(`${addr.url}${path}`);
+        expect(response.status).toBe(503);
+        expect(JSON.parse(response.body)).toEqual({ error: expect.stringContaining('Unsupported run ledger schema'), ledgerState: 'unsupported' });
+      }
+      await rm(dbPath);
+      await sse.waitForSnapshot((s) => s.runId === 'waiting' && s.ledgerDegradation === undefined);
+      expect((await httpRequestText(`${addr.url}/api/history`)).status).toBe(200);
+    } finally {
+      sse.close();
+    }
+  });
+
+  it('marks an uninitialized ledger in the visualizer without treating it as a ready run', async () => {
+    const dir = await makeTempDir('visualizer-uninitialized');
+    await writeFile(join(dir, 'run.db'), '');
+    const server = new MigrationVisualizerServer({ stateDir: dir, projectName: 'empty', port: 0 });
+    activeServers.push(server);
+    const addr = await server.start();
+    expect(server.getCurrentSnapshot().ledgerDegradation).toEqual({
+      state: 'uninitialized', message: expect.stringContaining('not initialized'),
+    });
+    const html = (await httpRequestText(addr.url)).body;
+    expect(html).toContain('Run ledger uninitialized');
+    expect(html).not.toContain('ledger-degradation-banner hidden');
+    const state = JSON.parse((await httpRequestText(`${addr.url}/api/state`)).body) as { snapshot: ProgressSnapshot };
+    expect(state.snapshot.ledgerDegradation?.state).toBe('uninitialized');
+  });
+
   it('escapes HTML and script JSON safely and renders legend, stages, and L->R SVG', async () => {
     expect(escapeHtml(`<a href="x">&'test'</a>`)).toBe('&lt;a href=&quot;x&quot;&gt;&amp;&#39;test&#39;&lt;/a&gt;');
     expect(safeJsonForScript({ msg: '</script><img src=x>&\u2028\u2029' })).not.toContain('</script>');
@@ -785,6 +963,7 @@ describe('observability/visualizer (HTML/SVG + live HTTP/SSE server)', () => {
 
       const completionSse = openSseClient(`${addr.url}/api/events`);
       try {
+        await completionSse.waitForSnapshot((s) => s.activeAgents?.some((a) => a.id === 'audit-5') === true);
         await writeJson(metaPath, { ...meta, status: 'ok', completedAt: new Date().toISOString() });
         const inactive = await completionSse.waitForSnapshot((s) => s.activeAgents?.length === 0 && s.currentStage === 5);
         expect(inactive.activeWorkers).toBe(0);

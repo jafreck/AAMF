@@ -13,7 +13,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { Command } from 'commander';
-import type { WideUnitModeThresholds } from './analysis/dag-scheduler.js';
+import type { WideUnitModeThresholds } from './analysis/index.js';
 import type { LogLevel } from './logging/events.js';
 import { Logger } from './logging/logger.js';
 import {

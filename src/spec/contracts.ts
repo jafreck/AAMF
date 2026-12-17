@@ -517,6 +517,8 @@ export const PromotionReceiptSchema = z.object({
   authoredDelta: AuthoredDeltaSchema,
   wiringPaths: z.array(z.string().min(1)),
   gateEvidence: z.array(GateResultSchema),
+  /** Per-package edits staged before a repair wave's combined verification. */
+  repairPackageFiles: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
   /** Crash-recovery metadata embedded on `unit-publish` and `api-evolution` receipts. */
   unitMeta: ReceiptUnitMetadataSchema.optional(),
   timestamp: z.string().min(1),

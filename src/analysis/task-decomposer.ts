@@ -42,7 +42,7 @@ import {
   computeEffectiveParallelWidth,
   topologicalOrderOrThrow,
   type ParallelWidthReport,
-} from './dag-scheduler.js';
+} from './migration-scheduling.js';
 import {
   normalizeSourcePath,
   type LoreDatabase,
