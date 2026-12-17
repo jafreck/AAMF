@@ -28,7 +28,9 @@ import type {
 import { ensureDir } from '../../util/fs.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
-import { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../../workspace/paths.js';
+import {
+  buildConflictComponents, effectiveRepairPaths, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath,
+} from '../../workspace/paths.js';
 import {
   recordStageGates, resolveConvergenceCacheKey, runCadreFlowUnwrapped, runVerificationInLease, } from './helpers.js';
 import {
@@ -154,38 +156,6 @@ export function buildSourceContextSection(
   );
 
   return lines.join('\n');
-}
-
-/**
- * Determine the normalized root-cause repair paths for a finding:
- * `finding.repairPaths` when non-empty, else `[finding.filePath]` when present.
- */
-function resolveEffectiveRepairPaths(finding: GateFinding): string[] {
-  const fromRepair = new Set<string>();
-  for (const rp of finding.repairPaths ?? []) {
-    const norm = normalizeRepoRelativePath(rp);
-    if (norm) fromRepair.add(norm);
-  }
-  if (fromRepair.size > 0) {
-    return [...fromRepair].sort();
-  }
-  if (finding.filePath) {
-    const norm = normalizeRepoRelativePath(finding.filePath);
-    if (norm) return [norm];
-  }
-  return [];
-}
-
-function resolveMatchedUnits(
-  repairPaths: readonly string[],
-  units: readonly CompilationUnitSpec[] | undefined,
-): string[] {
-  const matched = new Set<string>();
-  for (const p of repairPaths) {
-    const unit = matchPathToCompilationUnit(p, units);
-    if (unit) matched.add(unit.id);
-  }
-  return [...matched].sort();
 }
 
 function defaultVerificationHint(ctx: PipelineContext): string {
@@ -381,7 +351,7 @@ export interface PartitionFindingsOptions {
  * locality-coherent groups using a 2-step file-union + affinity bin-pack:
  *
  * 1. **Atomic Conflict Clusters (file-level union-find):** Any two findings
- *    sharing a normalized `repairPath` (falling back to `filePath`) are glued
+ *    sharing an overlapping normalized `repairPath` (falling back to `filePath`) are glued
  *    into the same indivisible cluster so parallel workers never intentionally
  *    race on the same file. Unlike unit-level unioning, unrelated files inside
  *    a hub crate stay separate and never collapse into one mega-group.
@@ -401,48 +371,12 @@ export function partitionFindingsDeterministically(
   const maxGroups = Math.max(1, options?.maxGroups ?? MAX_WORK_PACKAGES_PER_BATCH);
 
   const n = blockingFindings.length;
-  const parent = Array.from({ length: n }, (_, i) => i);
-  const findRoot = (x: number): number => {
-    let curr = x;
-    while (parent[curr] !== curr) {
-      parent[curr] = parent[parent[curr]!]!;
-      curr = parent[curr]!;
-    }
-    return curr;
-  };
-  const unionIdx = (a: number, b: number): void => {
-    const ra = findRoot(a);
-    const rb = findRoot(b);
-    if (ra !== rb) parent[rb] = ra;
-  };
-
-  const entryPaths: string[][] = [];
-  const entryUnits: string[][] = [];
-  const ownerByPath = new Map<string, number>();
-  let workspaceBucketOwner: number | undefined;
-
-  for (let i = 0; i < n; i++) {
-    const finding = blockingFindings[i]!;
-    const repairPaths = resolveEffectiveRepairPaths(finding);
-    const matchedUnits = resolveMatchedUnits(repairPaths, units);
-    entryPaths.push(repairPaths);
-    entryUnits.push(matchedUnits);
-
-    if (repairPaths.length === 0) {
-      if (workspaceBucketOwner === undefined) {
-        workspaceBucketOwner = i;
-      } else {
-        unionIdx(workspaceBucketOwner, i);
-      }
-      continue;
-    }
-
-    for (const p of repairPaths) {
-      const prev = ownerByPath.get(p);
-      if (prev === undefined) ownerByPath.set(p, i);
-      else unionIdx(prev, i);
-    }
-  }
+  const entryPaths = blockingFindings.map(effectiveRepairPaths);
+  const entryUnits = entryPaths.map((paths) => matchedUnitIds(paths, units));
+  const components = buildConflictComponents(
+    blockingFindings.map((finding, i) => ({ finding, i })),
+    { paths: ({ i }) => entryPaths[i]!, unscoped: 'together' },
+  );
 
   interface MutableCluster {
     findings: GateFinding[];
@@ -456,21 +390,19 @@ export function partitionFindingsDeterministically(
     return d === '.' ? '' : d;
   };
 
-  const componentMap = new Map<number, MutableCluster>();
-  for (let i = 0; i < n; i++) {
-    const root = findRoot(i);
-    let comp = componentMap.get(root);
-    if (!comp) {
-      comp = { findings: [], targetUnits: new Set(), repairPaths: new Set(), dirs: new Set() };
-      componentMap.set(root, comp);
+  const componentList: MutableCluster[] = [];
+  for (const component of components) {
+    const comp: MutableCluster = { findings: [], targetUnits: new Set(), repairPaths: new Set(), dirs: new Set() };
+    for (const { finding, i } of component) {
+      comp.findings.push(finding);
+      for (const u of entryUnits[i]!) comp.targetUnits.add(u);
+      for (const p of entryPaths[i]!) {
+        comp.repairPaths.add(p);
+        const d = dirOf(p);
+        if (d) comp.dirs.add(d);
+      }
     }
-    comp.findings.push(blockingFindings[i]!);
-    for (const u of entryUnits[i]!) comp.targetUnits.add(u);
-    for (const p of entryPaths[i]!) {
-      comp.repairPaths.add(p);
-      const d = dirOf(p);
-      if (d) comp.dirs.add(d);
-    }
+    componentList.push(comp);
   }
 
   const maxSev = (list: readonly GateFinding[]): number =>
@@ -492,7 +424,7 @@ export function partitionFindingsDeterministically(
     for (const d of src.dirs) dst.dirs.add(d);
   };
 
-  let clusters: MutableCluster[] = [...componentMap.values()];
+  let clusters = componentList;
 
   // Step 2a: If more atomic clusters exist than `maxGroups`, coalesce small
   // clusters sharing the same directory up to a balanced target size.
