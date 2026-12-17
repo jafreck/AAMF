@@ -3,6 +3,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
+  AgentsSpecSchema,
   DEFAULT_MODEL_TIERS,
   MigrationSpecSchema,
   hydrateTargetCommands,
@@ -11,6 +12,14 @@ import {
   parseMigrationSpec,
   resolvePolicySpec,
 } from '../../src/spec/index.js';
+
+it('rejects unsupported Claude controls in configured overrides without restricting Copilot', () => {
+  const overrides = { retryEscalation: { effort: 'minimal' }, byRole: { auditor: { context: 'long_context' } } };
+  const result = AgentsSpecSchema.safeParse({ ...overrides, runtime: 'claude-code' });
+  expect(result.success).toBe(false);
+  expect(result.error?.issues.map(({ path }) => path)).toEqual([['byRole', 'auditor'], ['retryEscalation']]);
+  expect(AgentsSpecSchema.safeParse({ ...overrides, runtime: 'copilot' }).success).toBe(true);
+});
 
 describe('AAMF v2 MigrationSpecSchema & Loader', () => {
   let workDir: string;

@@ -25,7 +25,7 @@ import {
   type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
 import { InvocationUsageStatusSchema, type AgentCapability, type AgentRole } from '../spec/contracts.js';
-import type { AgentRuntime } from '../spec/schema.js';
+import { claudeModelControlError, type AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
 import { hasCompleteAamfJsonBlock } from './role-schemas.js';
@@ -486,6 +486,8 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
   readonly name = 'claude-code' as const;
 
   buildCommand(req: BackendCommandRequest): BackendCommandSpec {
+    const modelControlError = claudeModelControlError(req.model);
+    if (modelControlError) throw new Error(modelControlError);
     const command = req.cliCommand?.trim() || 'claude';
     const systemPrompt = req.prompt.unitPrefix.length > 0
       ? `${req.prompt.systemPrefix}${LAYER_SEPARATOR}${req.prompt.unitPrefix}`
@@ -512,6 +514,10 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
       '--model',
       req.model.model,
     ];
+
+    if (req.model.effort !== undefined) {
+      args.push('--effort', req.model.effort === 'xhigh' ? 'max' : req.model.effort);
+    }
 
     if (builtInTools.length > 0) {
       args.push('--tools', builtInTools.join(','));

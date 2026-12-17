@@ -128,6 +128,8 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `policyPatterns`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 | `guidance` | Optional string or string array of project-wide operator guidance injected into Layer 1 prompts |
 
+Claude Code forwards configured reasoning effort through `--effort` (`xhigh` maps to `max`). It does not support `none` or `minimal` effort or a non-default `context` override.
+
 Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
 
 ### Convergence and certification
