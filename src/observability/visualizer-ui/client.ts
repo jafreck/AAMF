@@ -1916,11 +1916,12 @@ export function renderVisualizerClientScript(): string {
         if (reqId !== inspectReqSeq) return;
         if (silent && (!selectedEntity || selectedEntity.kind !== kind || selectedEntity.id !== id)) return;
         if (res.ok) {
-          inspectorLedgerError = '';
           const nextJson = await res.text();
           if (reqId !== inspectReqSeq) return;
-          if (silent && nextJson === lastInspectedDetailJson) return;
+          const recoveringLedger = Boolean(inspectorLedgerError);
+          if (silent && !recoveringLedger && nextJson === lastInspectedDetailJson) return;
           const nextDetail = JSON.parse(nextJson);
+          inspectorLedgerError = '';
           const prevInvId = selectedInvocationId || (inspectedDetail && inspectedDetail.selectedInvocationId) || null;
           const prevInvocations = inspectedDetail && inspectedDetail.invocations;
           lastInspectedDetailJson = nextJson;
@@ -1932,7 +1933,7 @@ export function renderVisualizerClientScript(): string {
             selectedEntity.crumbs = buildBreadcrumbs(kind, id, inspectedDetail);
           }
 
-          if (silent && inspectorTab === 'output') {
+          if (silent && !recoveringLedger && inspectorTab === 'output') {
             const pre = $('insp-output-pre');
             if (pre && prevInvId === nextInvId && JSON.stringify(prevInvocations) === JSON.stringify(nextDetail.invocations)) {
               const searchInput = $('insp-out-search');
