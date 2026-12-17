@@ -22,7 +22,7 @@ import {
   withVerificationTree,
   type BoundGateStep,
 } from '../../../verification/index.js';
-import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
+import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, type TreeDiffEntry, type TreeEntry } from '../../../workspace/index.js';
 import { authoredDeltaFromDiffs, overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortObservability, requireWorkspaceRestore } from '../../../util/error-policy.js';
@@ -233,7 +233,10 @@ export async function runTaskDeterministicGates(params: {
   const taskLint = scopedTaskLint(`task-lint:${task.id}`, task.id === `integrate:${unit.id}` && policy.strictDeadCodeLint);
   if (taskLint) steps.push(taskLint);
 
-  const runner = new GateRunner({ waivers: policy.waivers });
+  const runner = new GateRunner({
+    waivers: policy.waivers,
+    assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, verificationTreeOid),
+  });
   const recordedScope = {
     ...taskVerificationScope(ctx, unit.id, task.id), treeOid: candidateTreeOid, verificationTreeOid,
   };

@@ -44,13 +44,32 @@ describe('Language Pack test policy', () => {
 
   it('only credits a passing Rust test with a matching authored declaration and qualified module', () => {
     const path = 'crates/core/src/a/b.rs';
-    const patch = `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+#[cfg(test)] mod tests { #[test] fn exact() {} }\n`;
-    const matches = (names: readonly string[], files = [path], diff = patch) =>
+    const content = '#[cfg(test)] mod tests { #[test] fn exact() {} }\n';
+    const patch = `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+${content}`;
+    const matches = (names: readonly string[], files = [{ path, content }], diff = patch) =>
       hasPassingAuthoredRustTest(diff, files, 'crates/core', names);
     expect(matches(['a::b::tests::exact'])).toBe(true);
+    expect(matches(['a::b::exact'])).toBe(false);
     expect(matches(['a::bb::tests::exact', 'a::b::tests::another', 'a::b::tests::exactly'])).toBe(false);
-    expect(matches(['a::b::tests::exact'], ['crates/core/src/other.rs'])).toBe(false);
-    expect(matches(['a::b::tests::exact'], [path], patch.replace('+#[cfg', ' #[cfg'))).toBe(false);
+    expect(matches(['a::b::tests::exact'], [{ path: 'crates/core/src/other.rs', content }])).toBe(false);
+    expect(matches(['a::b::tests::exact'], undefined, patch.replace('+#[cfg', ' #[cfg'))).toBe(false);
+  });
+
+  it('does not attribute an existing nested Rust test to a new same-named test', () => {
+    const path = 'src/a.rs';
+    const existing = '#[cfg(test)] mod tests { #[test] fn same() {} }';
+    const added = ['#[ignore]', '#[test]', 'fn same() {}'];
+    const content = [existing, ...added].join('\n');
+    const diff = `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -1 +1,4 @@\n ${existing}\n+${added.join('\n+')}\n`;
+    expect(hasPassingAuthoredRustTest(diff, [{ path, content }], '.', ['a::tests::same'])).toBe(false);
+  });
+
+  it('uses the complete postimage to resolve nested tests beyond the first diff hunk', () => {
+    const path = 'src/a.rs';
+    const content = '#[cfg(test)]\nmod nested {\n    // Existing content\n    #[test]\n    fn added() {}\n}\n';
+    const diff = `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -3 +3,3 @@\n     // Existing content\n+    #[test]\n+    fn added() {}\n`;
+    expect(hasPassingAuthoredRustTest(diff, [{ path, content }], '.', ['a::added'])).toBe(false);
+    expect(hasPassingAuthoredRustTest(diff, [{ path, content }], '.', ['a::nested::added'])).toBe(true);
   });
 
   describe('buildRustScopedTestCommand', () => {

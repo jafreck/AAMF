@@ -17,6 +17,7 @@ import {
   type UnitCertificate,
 } from '../../spec/contracts.js';
 import { RecoveryIntentSchema, parseJsonWithSchema } from '../ledger-schemas.js';
+import { unitCertificateFromPublication } from '../git/receipts.js';
 import {
   mapIntent,
   mapPromotionCut,
@@ -317,25 +318,8 @@ function replayUnitPublishReceipt(
   ).run(commitOid, parsed.generation, parsed.unitMeta?.taskAuthoredTreeOid ?? parsed.candidateTreeOid ?? null, unitId);
 
   const metaInfo = parsed.unitMeta;
-  if (metaInfo) {
-    const recoveredCert: UnitCertificate = UnitCertificateSchema.parse({
-      unitId,
-      generation: parsed.generation,
-      planHash: metaInfo.certificatePlanHash ?? parsed.planHash,
-      treeOid: parsed.resultTreeOid,
-      commitOid,
-      status: metaInfo.status,
-      unitVersion: metaInfo.unitVersion,
-      dependencyVersions: metaInfo.dependencyVersions,
-      ...(metaInfo.profileFingerprint !== undefined ? { profileFingerprint: metaInfo.profileFingerprint } : {}),
-      evidenceClass: metaInfo.evidenceClass,
-      ...(metaInfo.openAuditDebt && metaInfo.openAuditDebt.length > 0
-        ? { openAuditDebt: metaInfo.openAuditDebt }
-        : {}),
-      prerequisiteContracts: metaInfo.prerequisiteContracts,
-      checks: parsed.gateEvidence,
-      certifiedAt: parsed.timestamp,
-    });
+  const recoveredCert = unitCertificateFromPublication(parsed, commitOid);
+  if (metaInfo && recoveredCert) {
     if (!getUnitRow(db, unitId) && metaInfo.targetPath !== undefined) {
       upsertUnitOp(db, parsed.generation, {
         unitId, targetPath: metaInfo.targetPath, packageName: metaInfo.packageName, status: recoveredCert.status,

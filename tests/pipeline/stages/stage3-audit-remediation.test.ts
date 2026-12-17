@@ -14,6 +14,69 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservation', () => {
+  it('rejects a unit build that changes the candidate before its test can observe that change', async () => {
+    const root = await makeTempDir('unit-verification-tree-drift');
+    const sourceDir = join(root, 'source');
+    const stateDir = join(root, 'state');
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 7; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'unit-verification-tree-drift',
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: join(root, 'target'), language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-unit-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      agents: { runtime: 'replay' },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const file = 'crates/core/src/core.rs';
+    const original = 'pub fn core_fn() -> i32 { 0 }\n';
+    const changed = 'pub fn core_fn() -> i32 { 7 }\n';
+    let buildsOnAuthoredFile = 0;
+    let testsOnMutatedFile = 0;
+    const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      runId: 'run-unit-verification-tree-drift',
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn', lines: 1 }]),
+      sandbox: createMockSandbox(async (req) => {
+        const base = { status: 'completed', summary: 'fixture', outputFiles: [] };
+        if (req.role === 'architect') return {
+          ...base, units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+          patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+        };
+        if (req.role === 'implementer') {
+          await writeTargetFile(req.cwd, file, original);
+          return { ...base, taskId: req.taskId, implementedFiles: [file], testFiles: [], dischargedPlaceholders: [] };
+        }
+        if (req.role === 'auditor') return {
+          ...passingTaskAudit, coverage: { checkedFiles: [file], checkedSymbols: ['core_fn'] },
+        };
+        throw new Error(`Unexpected role ${req.role}`);
+      }, async (req) => {
+        if (!req.command.includes('mock-unit-')) return undefined;
+        const content = await readFile(join(req.cwd, file), 'utf8');
+        if (req.command.includes('mock-unit-build') && content === original && ++buildsOnAuthoredFile === 2) {
+          await writeTargetFile(req.cwd, file, changed);
+        }
+        if (req.command.includes('mock-unit-test') && content === changed) {
+          testsOnMutatedFile++;
+          await writeTargetFile(req.cwd, file, original);
+        }
+        return undefined;
+      }),
+    });
+    await expect(runtime.run({ until: 'unit:core' })).rejects.toThrow(/after gate 'unit-build:core'.*crates\/core\/src\/core\.rs/);
+    expect(testsOnMutatedFile).toBe(0);
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledger.getUnit('core')?.cert).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
+
   it.concurrent('chunks Unit-Gate audit resolution into <= 8-finding batches, records failed recheckDet to RunLedger, and repairs deterministic errors without discarding semantic fixes', async () => {
     const root = await makeTempDir('unit-gate-chunk-and-repair');
     const sourceDir = join(root, 'source');

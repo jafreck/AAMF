@@ -27,6 +27,7 @@ import {
 } from '../../src/languages/index.js';
 import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
 import { Logger } from '../../src/logging/logger.js';
+import { bindGate, createCommandGate, GateRunner } from '../../src/verification/gate-runner.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'languages-tests', 'language-packs');
 const execFileAsync = promisify(execFile);
@@ -75,6 +76,27 @@ describe('Declarative Language Pack Registry', () => {
 
     const entry = join(tempDir, 'packages/core/src/index.js');
     await writeFile(entry, 'export const core = 1;\n');
+    await writeFile(join(tempDir, 'packages/core/src/core.test.js'), [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { core } from "./index.js";',
+      'test("core", () => assert.equal(core, 1));',
+      'test.skip("skipped", () => assert.fail());',
+    ].join('\n'));
+    const gate = createCommandGate({
+      name: 'workspace-test', kind: 'test', tier: 3, command: 'npm test', cwd: tempDir,
+      sandbox: {
+        confined: false,
+        async exec({ cwd }) {
+          const { stdout, stderr } = await execFileAsync('npm', ['test'], { cwd });
+          return { stdout, stderr, exitCode: 0, timedOut: false, durationMs: 1 };
+        },
+      },
+    });
+    expect(await new GateRunner().runAll('tree', [bindGate(gate, { treeOid: 'tree' }, { gateKind: 'test' })])).toMatchObject({
+      passed: true,
+      results: [{ evidence: { testRunner: 'node', testsDiscovered: 2, testsPassed: 1, testsSkipped: 1 } }],
+    });
     rootPackage.customData = { preserved: true };
     unitPackage.customData = { preserved: true };
     await writeFile(rootPackagePath, `${JSON.stringify(rootPackage, null, 2)}\n`);

@@ -59,6 +59,7 @@ export interface UnitCommandInput {
   readonly includeLint?: boolean;
   readonly packageName?: string;
   readonly readUnitFile?: UnitManifestReader['readUnitFile'];
+  readonly assertTreeUnchanged?: (afterGate?: string) => Promise<void>;
   readonly record?: (run: () => Promise<GateRunSummary>) => Promise<GateRunSummary>;
 }
 
@@ -259,7 +260,7 @@ export async function runUnitCommandGates(input: UnitCommandInput & { readonly c
     if (step) steps.push(step);
   }
   if (steps.length === 0) return { passed: true, results: [], failedResults: [], summary: '' };
-  const runner = new GateRunner({ waivers: ctx.spec.policy.waivers });
+  const runner = new GateRunner({ waivers: ctx.spec.policy.waivers, assertTreeUnchanged: input.assertTreeUnchanged });
   const run = () => runner.runAll(treeOid, steps);
   const summary = await (input.record ? input.record(run) : run());
   const pack = summary.passed ? undefined : buildDiagnosticPack(summary.failedResults);
@@ -294,7 +295,7 @@ interface ConvergenceGateContext extends ManifestPolicyContext {
   readonly excludeMatcher: ExcludeMatcher;
 }
 
-export function workspaceTreeGuard(ctx: ConvergenceGateContext, lease: WorktreeLease, treeOid: string) {
+export function workspaceTreeGuard(ctx: ConvergenceGateContext, lease: Pick<WorktreeLease, 'path'>, treeOid: string) {
   return async (afterGate?: string): Promise<void> => {
     const actualTree = await ctx.gitRepo.writeTreeFromDir(lease.path, ctx.excludeMatcher);
     if (actualTree === treeOid) return;

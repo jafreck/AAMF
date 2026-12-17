@@ -4,7 +4,7 @@ import { applyDeclarativeWiring } from '../../../languages/wiring.js';
 import { getMigrationPolicy } from '../../../policy/index.js';
 import type { DeclarativeWiringDelta, TaskSpec } from '../../../spec/index.js';
 import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import { verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import {
   StepBDrainStopError,
@@ -404,6 +404,7 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
       env: lease.env,
       cacheDir: lease.cacheDir,
       namePrefix: 'zero-spine-integrate',
+      assertTreeUnchanged: workspaceTreeGuard(ctx, lease, state.currentUnitTreeOid),
       tier: 1,
       }));
     if (detStepC.passed) {

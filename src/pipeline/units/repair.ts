@@ -10,7 +10,7 @@ import type { AssembledPrompt } from '../../agents/index.js';
 import type { CompilationUnitSpec, DeclarativeWiringDelta, GateFinding } from '../../spec/index.js';
 import { buildDiagnosticPack, formatDiagnosticExcerpt, withVerificationTree } from '../../verification/index.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
-import { verificationService } from '../../verification/workspace/gates.js';
+import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { requireWorkspaceRestore } from '../../util/error-policy.js';
@@ -255,6 +255,7 @@ export async function runBoundedUnitResolver(input: {
       unit,
       worktreePath,
       treeOid: evolvedPureTreeOid,
+      assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, candidateWiredTreeOid),
       readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path),
       env,
       cacheDir,

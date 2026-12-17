@@ -199,7 +199,7 @@ export class GateRunner {
 
 // ─── Test Runner Output Parsing ──────────────────────────────────────────────
 
-export type TestRunnerKind = 'auto' | 'cargo' | 'vitest' | 'jest' | 'pytest' | 'go' | 'dotnet';
+export type TestRunnerKind = 'auto' | 'cargo' | 'vitest' | 'jest' | 'pytest' | 'go' | 'dotnet' | 'node';
 
 export interface ParsedTestCounts {
   readonly runner: Exclude<TestRunnerKind, 'auto'> | 'unknown';
@@ -218,6 +218,20 @@ const makeCounts = (runner: ParsedTestCounts['runner'], passed: number, failed: 
 });
 
 const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: string) => ParsedTestCounts | undefined>> = {
+  node(out) {
+    let matched = false;
+    let discovered = 0, passed = 0, failed = 0, skipped = 0;
+    // Node's TAP and spec reporters use the same counters with different prefixes.
+    const summary = /^(#|\u2139) tests (\d+)\r?\n\1 suites \d+\r?\n\1 pass (\d+)\r?\n\1 fail (\d+)\r?\n\1 cancelled (\d+)\r?\n\1 skipped (\d+)\r?\n\1 todo (\d+)$/gm;
+    for (const match of out.matchAll(summary)) {
+      matched = true;
+      discovered += Number(match[2]);
+      passed += Number(match[3]);
+      failed += Number(match[4]) + Number(match[5]);
+      skipped += Number(match[6]) + Number(match[7]);
+    }
+    return matched ? makeCounts('node', passed, failed, skipped, discovered) : undefined;
+  },
   cargo(out) {
     let matched = false;
     let passed = 0, failed = 0, skipped = 0;
@@ -287,7 +301,7 @@ const TEST_PARSERS: Readonly<Record<Exclude<TestRunnerKind, 'auto'>, (out: strin
 export function parseTestCounts(stdout: string, stderr: string, runner: TestRunnerKind = 'auto'): ParsedTestCounts {
   const combined = stripVTControlCharacters(`${stdout}\n${stderr}`);
   if (runner !== 'auto') return TEST_PARSERS[runner](combined) ?? makeCounts(runner, 0, 0, 0, 0);
-  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go'] as const) {
+  for (const key of ['cargo', 'dotnet', 'vitest', 'jest', 'pytest', 'go', 'node'] as const) {
     const parsed = TEST_PARSERS[key](combined);
     if (parsed) return parsed;
   }

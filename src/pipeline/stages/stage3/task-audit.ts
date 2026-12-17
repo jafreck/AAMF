@@ -223,9 +223,10 @@ export async function evaluateAndRunTaskAudit(params: {
 
   const testResult = allResults.find((r) => r.gateName === `task-test:${task.id}`);
   const names = testResult?.evidence?.['passedTestNames'];
+  const reportedTests = new Set(launchedTestFiles);
   const independentlyTested = testResult?.passed && !testResult.deferred && Array.isArray(names)
     && ctx.languagePack.hasPassingAuthoredTest?.(
-      unifiedDiff, launchedTestFiles, unit.targetPath,
+      unifiedDiff, prepared.changedFiles.filter(({ path }) => reportedTests.has(path)), unit.targetPath,
       names.filter((name): name is string => typeof name === 'string'),
     );
   const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests);

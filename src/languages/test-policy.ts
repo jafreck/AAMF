@@ -7,7 +7,8 @@
 
 import { posix } from 'node:path';
 import { findCargoSubcommand, parseSimpleShellCommand } from './lint-policy.js';
-import type { LanguageBuildScopedTestFn, LanguageBuildSerialTestFn } from './types.js';
+import type { LanguageAuthoredTestAttributionFn, LanguageBuildScopedTestFn, LanguageBuildSerialTestFn } from './types.js';
+import { stripRustCommentsAndLiterals } from './wiring/rust-barrel.js';
 
 const RUST_MODULE_SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RUST_UNESCAPABLE_KEYWORDS = new Set(['crate', 'self', 'Self', 'super']);
@@ -30,40 +31,82 @@ function rustModulePath(path: string, unitTargetPath: string): string | undefine
   return segments.join('::');
 }
 
-/** Match new test declarations in authored, conventional Rust modules against exact passing libtest IDs. */
-export function hasPassingAuthoredRustTest(
-  diff: string,
-  testFiles: readonly string[],
-  unitTargetPath: string,
-  passedTestNames: readonly string[],
-): boolean {
-  const names = new Set(passedTestNames);
-  if (names.size === 0) return false;
-  const testPaths = new Set(testFiles);
-  let module: string | undefined;
-  let pendingTestAttribute = false;
+function addedTestLines(diff: string, testPaths: ReadonlySet<string>): Map<string, Set<number>> {
+  const added = new Map<string, Set<number>>();
+  let lines: Set<number> | undefined;
+  let lineNo = 0;
   for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git ')) module = undefined;
-    if (line.startsWith('+++ b/')) {
+    if (line.startsWith('diff --git ')) {
+      lines = undefined;
+      lineNo = 0;
+    } else if (lineNo === 0 && line.startsWith('+++ b/')) {
       const path = line.slice(6).replace(/\t$/, '');
-      module = testPaths.has(path) ? rustModulePath(path, unitTargetPath) : undefined;
+      if (testPaths.has(path)) added.set(path, lines = new Set());
+    } else if (lines) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (hunk) lineNo = Number(hunk[1]);
+      else if (lineNo !== 0 && line.startsWith('+')) lines.add(lineNo++);
+      else if (lineNo !== 0 && line.startsWith(' ')) lineNo++;
     }
-    if (!module || !line.startsWith('+') || line.startsWith('+++')) {
-      pendingTestAttribute = false;
+  }
+  return added;
+}
+
+interface RustTestScope {
+  readonly close?: string;
+  readonly module?: string;
+  itemStart: number;
+}
+
+function hasPassingRustDeclaration(content: string, module: string, added: ReadonlySet<number>, passing: ReadonlySet<string>): boolean {
+  const source = stripRustCommentsAndLiterals(content);
+  const scopes: RustTestScope[] = [{ module, itemStart: 0 }];
+  let line = 1;
+  for (const token of source.matchAll(/[\n{}()[\];]/g)) {
+    const mark = token[0];
+    if (mark === '\n') {
+      line++;
       continue;
     }
-    const text = line.slice(1).trim();
-    const inlineModule = /^#\[\s*cfg\(test\)\s*\]\s*mod\s+tests\s*\{\s*/.exec(text);
-    const attribute = /^#\[\s*test\s*\]\s*/.exec(text.slice(inlineModule?.[0].length ?? 0));
-    const declaration: string = attribute
-      ? text.slice((inlineModule?.[0].length ?? 0) + attribute[0].length)
-      : pendingTestAttribute ? text : '';
-    const name = /^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(declaration)?.[1];
-    if (name && (names.has(`${module}::tests::${name}`) || (!inlineModule && names.has(`${module}::${name}`)))) return true;
-    pendingTestAttribute = Boolean(attribute && !declaration);
+    const scope = scopes.at(-1)!;
+    const end = token.index;
+    if (mark === '{' && scope.module !== undefined) {
+      const header = source.slice(scope.itemStart, end);
+      const attributes = /^(?:\s*#\s*!?\s*\[[^[\]]*\])*\s*/.exec(header)![0];
+      const item = header.slice(attributes.length);
+      const nested = /^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(item)?.[1];
+      const name = /^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(item)?.[1];
+      const test = /#\s*\[\s*test\s*\]/.exec(attributes);
+      if (name && test && passing.has(`${scope.module}::${name}`) && !/#\s*\[\s*ignore\b/.test(attributes)) {
+        const headerLine = line - (header.match(/\n/g)?.length ?? 0);
+        const attrLine = headerLine + (attributes.slice(0, test.index).match(/\n/g)?.length ?? 0);
+        const fnLine = headerLine + (attributes.match(/\n/g)?.length ?? 0);
+        if (added.has(attrLine) && added.has(fnLine)) return true;
+      }
+      scopes.push({ close: '}', module: nested ? `${scope.module}::${nested}` : undefined, itemStart: end + 1 });
+    } else if (mark === '{' || mark === '(' || mark === '[') {
+      scopes.push({ close: mark === '{' ? '}' : mark === '(' ? ')' : ']', itemStart: end + 1 });
+    } else if (mark === scope.close) {
+      scopes.pop();
+      if (mark === '}') scopes.at(-1)!.itemStart = end + 1;
+    } else if (mark === ';' && scope.module !== undefined) {
+      scope.itemStart = end + 1;
+    }
   }
   return false;
 }
+
+/** Attribute a passing result to the module scope and added declaration in the immutable candidate. */
+export const hasPassingAuthoredRustTest: LanguageAuthoredTestAttributionFn = (diff, testFiles, unitTargetPath, passedTestNames) => {
+  if (testFiles.length === 0 || passedTestNames.length === 0) return false;
+  const passing = new Set(passedTestNames);
+  const added = addedTestLines(diff, new Set(testFiles.map(({ path }) => path)));
+  return testFiles.some(({ path, content }) => {
+    const module = rustModulePath(path, unitTargetPath);
+    const lines = added.get(path);
+    return module !== undefined && lines !== undefined && hasPassingRustDeclaration(content, module, lines, passing);
+  });
+};
 
 /**
  * Rewrite a simple `cargo test` command to run serially (`--test-threads=1`).

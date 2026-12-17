@@ -21,7 +21,7 @@ import {
   type BoundGateStep,
 } from '../../../verification/index.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
-import { manifestPolicyGates, verificationService } from '../../../verification/workspace/gates.js';
+import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
@@ -134,6 +134,7 @@ async function runUnitDeterministicGatesImpl(
   if (lint) steps.push(lint);
 
   const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
+  const assertTreeUnchanged = workspaceTreeGuard(ctx, { path: worktreePath }, treeOid);
   const hasSliceOracle = Boolean(ctx.spec.oracle.sliceCommands?.[unit.id]);
   const hasUnitOracle = Boolean(ctx.spec.oracle.unitCommand);
 
@@ -150,6 +151,7 @@ async function runUnitDeterministicGatesImpl(
           sourceRoot: ctx.spec.source.path,
           sourceFingerprint: ctx.sourceIndex?.fingerprint,
           requireBaselineManifest: ctx.oracleBaselineDir !== undefined,
+          onCommandComplete: () => assertTreeUnchanged(`oracle-slice:${unit.id}`),
           env,
           signal: ctx.signal,
         }),
@@ -169,13 +171,14 @@ async function runUnitDeterministicGatesImpl(
           sourceRoot: ctx.spec.source.path,
           sourceFingerprint: ctx.sourceIndex?.fingerprint,
           requireBaselineManifest: ctx.oracleBaselineDir !== undefined,
+          onCommandComplete: () => assertTreeUnchanged(`oracle-unit:${unit.id}`),
           env,
           signal: ctx.signal,
         }),
     });
   }
 
-  const runner = new GateRunner({ waivers: policy.waivers });
+  const runner = new GateRunner({ waivers: policy.waivers, assertTreeUnchanged });
   const summary = await runRecordedGateExecution(ctx, ctx.getGeneration(),
     { stage: 3, kind: 'unit', id: unit.id, treeOid }, () => runner.runAll(treeOid, steps));
   const slicePassed = hasSliceOracle && summary.results.some((r) => r.gateName === `oracle-slice:${unit.id}` && r.passed);

@@ -61,8 +61,9 @@ export function resolveRustModuleCandidates(
  * Strip Rust comments (`//`, nested `/* ... *\/`), char literals (`'c'`, `'"'`,
  * `'\u{...}'` without touching lifetimes `'a` / `'static`), regular/byte/c
  * strings (`"..."`), and raw strings (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`).
+ * Preserve newlines so declarations can be attributed to their original lines.
  */
-function stripRustCommentsAndLiterals(source: string): string {
+export function stripRustCommentsAndLiterals(source: string): string {
   const out: string[] = [];
   let i = 0;
   const len = source.length;
@@ -123,6 +124,7 @@ function stripRustCommentsAndLiterals(source: string): string {
       i++;
       while (i < len && source[i] !== '"') {
         if (source[i] === '\\' && i + 1 < len) {
+          if (source[i + 1] === '\n') out.push('\n');
           i += 2;
         } else {
           if (source[i] === '\n') out.push('\n');

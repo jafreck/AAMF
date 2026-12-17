@@ -225,7 +225,7 @@ export type LanguageBuildScopedTestFn = (
 
 export type LanguageAuthoredTestAttributionFn = (
   diff: string,
-  testFiles: readonly string[],
+  testFiles: readonly { readonly path: string; readonly content: string }[],
   unitTargetPath: string,
   passedTestNames: readonly string[],
 ) => boolean;

@@ -30,7 +30,7 @@ import {
   withVerificationTree,
 } from '../../../verification/index.js';
 import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import { verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortCleanup, formatErrorMessage } from '../../../util/error-policy.js';
@@ -253,6 +253,7 @@ async function verifyAndRepairWipUnitImpl(
     unit,
     worktreePath,
     treeOid: pureTreeOid,
+    assertTreeUnchanged: workspaceTreeGuard(ctx, { path: worktreePath }, wiredTreeOid),
     readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path, 'wired'),
     env,
     cacheDir,

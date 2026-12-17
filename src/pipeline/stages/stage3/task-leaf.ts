@@ -21,7 +21,7 @@ import {
 } from '../../../verification/index.js';
 import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import { runWithSpan } from '../../runtime/context.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import { verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { CandidateWorkspace, StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
 import { ensureDir } from '../../../util/fs.js';
@@ -297,6 +297,7 @@ async function rebaseAndVerifyStaleLeaf(params: {
   },
     () => verificationService(ctx).unit({
     ctx, unit, worktreePath: leafLease.path, treeOid: rebasedLeafTreeOid,
+    assertTreeUnchanged: workspaceTreeGuard(ctx, leafLease, wired.treeOid),
     readUnitFile: (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired'),
     env: leafLease.env, cacheDir: leafLease.cacheDir, namePrefix: 'wip-health', tier: 1,
     }), summary => summary.results.map(result => withVerificationTree(result, wired.treeOid))));
