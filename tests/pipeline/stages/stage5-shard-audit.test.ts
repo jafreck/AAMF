@@ -581,9 +581,11 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       },
       promptAssembler: {
         assemble: async (req: {
+          role: 'auditor';
           jobDirectives?: Record<string, string>;
           taskContext?: { extraSections?: Record<string, string>; requiredSections?: Record<string, string> };
         }) => ({
+          role: req.role,
           combinedPrompt: JSON.stringify({
             ...req.jobDirectives, ...req.taskContext?.requiredSections, ...req.taskContext?.extraSections,
           }),

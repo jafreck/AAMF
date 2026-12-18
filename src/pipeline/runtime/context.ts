@@ -5,6 +5,7 @@ import type {
 } from '../../analysis/index.js';
 import type {
   AgentLauncher,
+  AssignmentPins,
   LaunchAgentRequest,
   McpServerConfig,
   PromptAssembler,
@@ -135,11 +136,25 @@ export type SpanContext = Pick<RunServices, 'withSpan'>;
 export interface StageAgentContext extends GitTreeContext, Pick<RunIdentity, 'signal' | 'getMcpServers'>,
   Pick<RunServices, 'withSpan' | 'getActivity'> {
   readonly launcher: Pick<AgentLauncher, 'launch'>;
-  readonly sourceIndex?: Pick<SourceIndexResult, 'snapshotRoot'>;
+  readonly sourceIndex?: Pick<SourceIndexResult, 'snapshotRoot' | 'fingerprint'>;
+  readonly stage0?: Pick<Stage0Output, 'fingerprint'>;
+  readonly planBinding?: ActivePlanBinding;
+  readonly frozenPlan?: FrozenPlan;
+}
+
+export function assignmentPins(ctx: StageAgentContext, role: AgentRole): AssignmentPins {
+  const binding = role === 'architect' ? undefined : ctx.planBinding;
+  const sourceFingerprint = ctx.sourceIndex?.fingerprint ?? ctx.stage0?.fingerprint ?? binding?.sourceFingerprint;
+  const planHash = role === 'architect' ? undefined : ctx.frozenPlan?.planHash ?? binding?.plan.planHash;
+  if ((ctx.stage0 && ctx.stage0.fingerprint !== sourceFingerprint)
+    || (binding && (binding.sourceFingerprint !== sourceFingerprint || binding.plan.planHash !== planHash))) {
+    throw new Error('Agent assignment does not match the pinned source and plan');
+  }
+  return Object.freeze({ sourceFingerprint, planId: binding?.planId, planHash });
 }
 
 type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
-  'role' | 'stage' | 'generation' | 'scope' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'modelAttempt' | 'retryKind' | 'readOnlyDirs'
+  'stage' | 'generation' | 'scope' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'modelAttempt' | 'retryKind' | 'readOnlyDirs'
   | 'retryCause'
 > & (R extends 'architect' ? { readonly subjectTree?: never } : { readonly subjectTree: string }) & {
   readonly workspace: R extends 'architect' | 'auditor'
@@ -151,29 +166,33 @@ export function launchStageAgent<R extends AgentRole>(
   ctx: StageAgentContext,
   { workspace, readOnlyDirs, ...request }: StageAgentRequest<R>,
 ) {
+  const { role } = request.prompt;
+  const cwd = typeof workspace === 'string' ? workspace : workspace.path;
+  const sourceRoot = ctx.sourceIndex?.snapshotRoot;
   const launch = (spanId?: string) => ctx.launcher.launch<R>({
     ...request,
+    pins: assignmentPins(ctx, role),
     spanId,
     attemptId: activity?.attemptTaskId === request.taskId ? activity?.attemptId : undefined,
     ...(activity?.lifecycle !== undefined ? { ledgerTaskId: null } : {}),
-    cwd: typeof workspace === 'string' ? workspace : workspace.path,
+    cwd,
     ...(typeof workspace === 'string' ? { writableDirs: [] } : {
-      writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
-      readWorkspaceTree: () => ctx.gitRepo.writeTreeFromDir(workspace.path, ctx.excludeMatcher),
+      writableDirs: [...(workspace.writablePaths ?? [cwd]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
+      readWorkspaceTree: () => ctx.gitRepo.writeTreeFromDir(cwd, ctx.excludeMatcher),
     }),
     extraEnv: {
       ...(typeof workspace !== 'string' ? workspace.env : {}),
-      ...(ctx.sourceIndex?.snapshotRoot ? { AAMF_SOURCE_PATH: ctx.sourceIndex.snapshotRoot } : {}),
+      ...(sourceRoot ? { AAMF_SOURCE_PATH: sourceRoot } : {}),
     },
-    readOnlyDirs: [...(ctx.sourceIndex?.snapshotRoot ? [ctx.sourceIndex.snapshotRoot] : []), ...(readOnlyDirs ?? [])],
+    readOnlyDirs: [...(sourceRoot ? [sourceRoot] : []), ...(readOnlyDirs ?? [])],
     mcpServers: ctx.getMcpServers(),
     signal: ctx.signal,
   }).then(result => {
     // These stages run domain repair loops. A failed transport isn't a new
     // candidate or a finding to feed into another round.
-    if (!result.ok && request.role !== 'auditor' && request.role !== 'implementer'
+    if (!result.ok && role !== 'auditor' && role !== 'implementer'
       && result.errorKind !== 'schema' && result.errorKind !== 'semantic' && result.errorKind !== 'cancelled') {
-      throw new Error(`Stage ${request.stage} ${request.role} failed (${result.errorKind}): ${result.error}`);
+      throw new Error(`Stage ${request.stage} ${role} failed (${result.errorKind}): ${result.error}`);
     }
     return result;
   });
@@ -187,7 +206,7 @@ export function launchStageAgent<R extends AgentRole>(
     stage: request.stage,
     generation: request.generation,
     kind: 'agent-request',
-    label: request.role,
+    label: role,
     unitId: request.unitId,
     taskId: activity?.lifecycle === undefined ? request.taskId : undefined,
   }, spanId => launch(spanId || undefined));

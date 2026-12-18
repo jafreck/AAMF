@@ -200,7 +200,6 @@ export class ApiEvolutionCoordinator {
             });
 
             const launched = await launchStageAgent(this.ctx, {
-              role: 'resolver',
               subjectTree: candidateTreeOid,
               stage: 3,
               generation,
@@ -370,7 +369,6 @@ export class ApiEvolutionCoordinator {
               });
 
               const coLaunched = await launchStageAgent(this.ctx, {
-                role: 'resolver',
                 subjectTree: candidateTreeOid,
                 stage: 3,
                 generation,

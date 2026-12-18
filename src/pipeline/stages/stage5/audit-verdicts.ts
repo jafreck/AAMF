@@ -194,7 +194,7 @@ interface AuditJobResult {
 
 export async function launchStage5AuditJob(
   job: Stage5AuditJob,
-  preparePrompt: (feedback?: string) => Promise<AssembledPrompt>,
+  preparePrompt: (feedback?: string) => Promise<AssembledPrompt<'auditor'>>,
   validate: (output: AuditorOutput) => string | undefined,
 ): Promise<AuditJobResult> {
   const { ctx, generation, scope, unitId, leasePath, attempt } = job;
@@ -210,7 +210,7 @@ export async function launchStage5AuditJob(
       : undefined);
 
     launched = await launchStageAgent(ctx, {
-      role: 'auditor', stage: 5, generation, scope, ...(unitId ? { unitId } : {}),
+      stage: 5, generation, scope, ...(unitId ? { unitId } : {}),
       subjectTree: job.treeOid,
       retryCause: auditRetryCause(launched),
       prompt: await preparePrompt(retryFeedback), workspace: leasePath, attempt: attempt + retry,
@@ -280,7 +280,7 @@ function buildVerdictRequest(
   treeOid: string,
   items: readonly Stage5ObligationVerdictItem[],
   feedback?: string,
-): AssemblePromptRequest {
+): AssemblePromptRequest<'auditor'> {
   return {
     role: 'auditor',
     auditProfile: items.some(item => item.parityCitations) ? 'parity' : 'obligation',
@@ -397,7 +397,7 @@ export async function runStage5ObligationVerdicts(
           ...(binaryAssets.length ? { binaryAssets } : {}),
         });
       }
-      let prompt: AssembledPrompt | undefined;
+      let prompt: AssembledPrompt<'auditor'> | undefined;
       try {
         prompt = await ctx.promptAssembler.assemble(buildVerdictRequest(treeOid, prepared));
       } catch (error) {

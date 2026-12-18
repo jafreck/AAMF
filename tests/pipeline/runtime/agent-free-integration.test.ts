@@ -67,6 +67,12 @@ describe('agent-free production migration', () => {
     expect(h.script.agentCalls.map(call => call.dispatch?.stage)).not.toContain(0);
     expect(h.script.agentCalls.map(call => call.dispatch?.stage)).not.toContain(2);
     const implementer = h.script.agentCalls.find(call => call.role === 'implementer');
+    const binding = h.read(ledger => ledger.getActivePlanBinding())!;
+    const architect = h.script.agentCalls.find(call => call.role === 'architect')!;
+    expect(architect.pins).toEqual({ sourceFingerprint: binding.sourceFingerprint });
+    expect(implementer?.pins).toEqual({
+      sourceFingerprint: binding.sourceFingerprint, planId: binding.planId, planHash: binding.plan.planHash,
+    });
     expect(implementer).toMatchObject({ taskId: expect.any(String), mcpServers: {
       'aamf-kb': { url: sourceMcp },
     } });

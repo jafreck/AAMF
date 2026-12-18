@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ClaudeCodeBackendAdapter,
   CopilotBackendAdapter,
-  ROLE_REGISTRY,
+  bindAssignment,
+  type AgentAssignment,
+  type AssembledPrompt,
   ReplayBackendAdapter,
   AgentLauncher,
   PromptAssembler,
@@ -36,7 +38,7 @@ function makeSpec(agentsOverrides: Record<string, unknown> = {}) {
   });
 }
 
-async function makePrompt(role: 'implementer' | 'auditor', unitId = 'core') {
+async function makePrompt<R extends 'implementer' | 'auditor' | 'architect'>(role: R, unitId?: string) {
   const assembler = new PromptAssembler(makeSpec());
   return assembler.assemble({
     role,
@@ -56,13 +58,20 @@ const SAMPLE_MCP_SERVERS = {
   'aamf-kb-target': { type: 'http', url: 'http://127.0.0.1:9002/mcp' },
 };
 
+function assignment(prompt: AssembledPrompt, backend: 'copilot' | 'claude-code' | 'replay') {
+  return bindAssignment({
+    prompt, stage: prompt.role === 'architect' ? 1 : 3, generation: 0, cwd: '/work', mcpServers: SAMPLE_MCP_SERVERS,
+  }, makeSpec(), backend);
+}
+
 describe('v2 backend adapters (capability mapping & pure output parsing)', () => {
   it('passes a >128 KiB Copilot prompt byte-for-byte through stdin, not argv', async () => {
-    const prompt = await makePrompt('implementer');
-    const combinedPrompt = prompt.combinedPrompt + '\n' + 'λ'.repeat(100 * 1024);
+    const prompt = await new PromptAssembler(makeSpec()).assemble({
+      role: 'implementer', maxDynamicBytes: 256 * 1024, jobDirectives: { source: 'λ'.repeat(100 * 1024) },
+    });
     const expectedTask = 'large-prompt-task';
     const exec = vi.fn(async (request: SandboxExecRequest): Promise<SandboxExecResult> => {
-      expect(request.stdin).toBe(combinedPrompt);
+      expect(request.stdin).toBe(prompt.combinedPrompt);
       expect(request.args?.every(arg => Buffer.byteLength(arg, 'utf8') < 128 * 1024)).toBe(true);
       expect(request.args).not.toContain('-p');
       return {
@@ -76,8 +85,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       sandbox: { confined: true, exec },
     });
     await expect(launcher.launch({
-      role: 'implementer', stage: 3, generation: 0, cwd: process.cwd(), taskId: expectedTask,
-      prompt: { ...prompt, combinedPrompt },
+      stage: 3, generation: 0, cwd: process.cwd(), taskId: expectedTask,
+      prompt,
     })).resolves.toMatchObject({ ok: true });
     expect(exec).toHaveBeenCalledTimes(1);
     expect(new CopilotBackendAdapter().parseOutput('', 'error: missing required argument --prompt', 2))
@@ -90,11 +99,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     const implPrompt = await makePrompt('implementer');
 
     const roCmd = adapter.buildCommand({
-      role: 'auditor',
-      capabilities: ROLE_REGISTRY.auditor.capabilities,
-      prompt: auditorPrompt,
+      ...assignment(auditorPrompt, 'copilot'),
       model: { model: 'claude-sonnet-5.5', effort: 'medium', tier: 'balanced' },
-      mcpServers: SAMPLE_MCP_SERVERS,
       platform: 'darwin',
     });
 
@@ -120,11 +126,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
     // Architect has source-kb only (Stage 1) while remaining strictly read-only
     const archCmd = adapter.buildCommand({
-      role: 'architect',
-      capabilities: ROLE_REGISTRY.architect.capabilities,
-      prompt: auditorPrompt,
+      ...assignment(await makePrompt('architect'), 'copilot'),
       model: { model: 'gpt-6-sol', tier: 'frontier' },
-      mcpServers: SAMPLE_MCP_SERVERS,
       platform: 'darwin',
     });
     const archMcpArgs = archCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
@@ -136,11 +139,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
     // Implementer allows write & execute
     const rwCmd = adapter.buildCommand({
-      role: 'implementer',
-      capabilities: ROLE_REGISTRY.implementer.capabilities,
-      prompt: implPrompt,
+      ...assignment(implPrompt, 'copilot'),
       model: { model: 'claude-sonnet-5.5', tier: 'balanced' },
-      mcpServers: SAMPLE_MCP_SERVERS,
     });
     expect(rwCmd.args).not.toContain('--deny-tool=write');
     expect(rwCmd.args).not.toContain('--deny-tool=shell');
@@ -254,7 +254,6 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       sleep: async () => undefined,
     });
     const res = await launcher.launch({
-      role: 'implementer',
       stage: 3,
       generation: 0,
       prompt: await makePrompt('implementer'),
@@ -271,7 +270,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
   it('forwards supported Claude effort and rejects unsupported model controls', async () => {
     const adapter = new ClaudeCodeBackendAdapter();
-    const req = { role: 'auditor' as const, capabilities: ROLE_REGISTRY.auditor.capabilities, prompt: await makePrompt('auditor') };
+    const req = assignment(await makePrompt('auditor'), 'claude-code');
     const model = { model: 'claude-sonnet-5-5', tier: 'balanced' as const };
     const { args } = adapter.buildCommand({ ...req, model: { ...model, effort: 'xhigh', context: 'default' } });
     expect(args.slice(args.indexOf('--effort'), args.indexOf('--effort') + 2)).toEqual(['--effort', 'xhigh']);
@@ -284,10 +283,12 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
   it('streams large Claude task input and rejects oversized privileged arguments before spawning', async () => {
     const adapter = new ClaudeCodeBackendAdapter();
-    const prompt = await makePrompt('auditor');
-    const req = { role: 'auditor' as const, capabilities: [], model: { model: 'claude-sonnet-5-5', tier: 'balanced' as const } };
     const large = 'λ'.repeat(70_000);
-    const command = adapter.buildCommand({ ...req, prompt: { ...prompt, dynamicSuffix: large } });
+    const prompt = await new PromptAssembler(makeSpec()).assemble({
+      role: 'auditor', maxDynamicBytes: 192 * 1024, buildProfiles: [], jobDirectives: { source: large },
+    });
+    const req = assignment(prompt, 'claude-code');
+    const command = adapter.buildCommand(req);
     expect(command.stdin?.endsWith(large)).toBe(true);
     expect(command.args).not.toContain(large);
     expect(() => adapter.buildCommand({ ...req, prompt: { ...prompt, systemPrefix: large } })).toThrow(/argument exceeds/);
@@ -298,11 +299,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     const auditorPrompt = await makePrompt('auditor');
 
     const cmd = adapter.buildCommand({
-      role: 'auditor',
-      capabilities: ROLE_REGISTRY.auditor.capabilities,
-      prompt: auditorPrompt,
+      ...assignment(auditorPrompt, 'claude-code'),
       model: { model: 'claude-sonnet-5-5', tier: 'balanced' },
-      mcpServers: SAMPLE_MCP_SERVERS,
     });
 
     expect(cmd.command).toBe('claude');
@@ -360,14 +358,16 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     });
 
     it('never looks for role-wide replay fixtures for a task', async () => {
-      const req = { role: 'implementer' as const, taskId: 'attempt-2', attempt: 2, prompt: await makePrompt('implementer') };
+      const req = { ...assignment(await makePrompt('implementer'), 'replay'), taskId: 'attempt-2', attempt: 2 };
       expect(getReplayCandidateFilenames(req)).toEqual([
         'implementer__task__attempt-2__attempt-2.json',
       ]);
       expect(getReplayCandidateFilenames({ ...req, taskId: undefined, attempt: 1 })).toContain('implementer.json');
       const ordinary = getReplayCandidateFilenames(req);
-      const recovery = getReplayCandidateFilenames({ ...req, prompt: { ...req.prompt, repairOutputOnly: true } });
-      const retry = getReplayCandidateFilenames({ ...req, dispatch: { stage: 3, generation: 0, transportRetries: 1 } });
+      const recovery = getReplayCandidateFilenames({ ...req, prompt: await new PromptAssembler(makeSpec()).assemble({
+        role: 'implementer', repairOutputOnly: true,
+      }) });
+      const retry = getReplayCandidateFilenames({ ...req, dispatch: { ...req.dispatch, transportRetries: 1 } });
       expect([...recovery, ...retry].some(key => ordinary.includes(key))).toBe(false);
       expect(retry).toEqual(['implementer__task__attempt-2__attempt-2__retry-1.json']);
       expect(getReplayCandidateFilenames({ ...req, taskId: 'a/b' })).not.toEqual(getReplayCandidateFilenames({ ...req, taskId: 'a_b' }));
@@ -388,7 +388,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
         },
       });
       await expect(launcher.launch({
-        role: 'implementer', stage: 3, generation: 1, prompt: await makePrompt('implementer'),
+        stage: 3, generation: 1, prompt: await makePrompt('implementer'),
         cwd: process.cwd(), taskId: 'expected',
       })).resolves.toMatchObject({ ok: false, errorKind: 'schema', error: expect.stringContaining('does not match requested task') });
     });
@@ -398,12 +398,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       scratchDirs.push(replayDir);
 
       const prompt = await makePrompt('implementer');
-      const candidates = getReplayCandidateFilenames({
-        role: 'implementer',
-        taskId: 'task-42',
-        attempt: 1,
-        prompt,
-      });
+      const candidates = getReplayCandidateFilenames({ ...assignment(prompt, 'replay'), taskId: 'task-42' });
       expect(candidates[0]).toBe('implementer__task__task-42__attempt-1.json');
 
       await writeReplayFixture(replayDir, candidates[0]!, {
@@ -458,7 +453,6 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       });
 
       const res = await launcher.launch({
-        role: 'implementer',
         stage: 3,
         generation: 1,
         prompt,
@@ -490,23 +484,83 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 });
 
 describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
+  it('isolates queued assignments and physical retries from caller mutations', async () => {
+    const spec = makeSpec({ runtime: 'claude-code' });
+    const prompt = await makePrompt('implementer', 'core');
+    const attempts: AgentAssignment[] = [];
+    const backend = new ClaudeCodeBackendAdapter();
+    const build = backend.buildCommand.bind(backend);
+    backend.buildCommand = request => { attempts.push(request); return build(request); };
+    const source = { url: 'http://localhost:9001', tools: ['snippet'] };
+    const input = {
+      prompt, stage: 3 as const, generation: 2, attempt: 3, modelAttempt: 1, scope: 'core',
+      cwd: '/work', writableDirs: ['/work'], extraEnv: { CACHE: '/cache' },
+      pins: { sourceFingerprint: 'src', planId: 'plan' },
+      subjectTree: 'base', readWorkspaceTree: async () => 'base',
+      mcpServers: { ...SAMPLE_MCP_SERVERS, 'aamf-kb': source },
+    };
+    const launcher = new AgentLauncher({
+      spec, backend, maxTransportRetries: 1, sleep: async () => {},
+      sandbox: { confined: true, exec: async () => ({
+        exitCode: 1, stdout: '', stderr: 'connection reset', durationMs: 1, timedOut: false,
+      }) },
+    });
+    const launched = launcher.launch(input);
+    input.writableDirs.push('/outside');
+    input.extraEnv.CACHE = '/other';
+    input.pins.planId = 'other';
+    input.scope = 'other';
+    source.tools.push('other');
+    const { invocation } = await launched;
+    expect(attempts.map(a => a.dispatch.transportRetries)).toEqual([0, 1]);
+    for (const a of attempts) {
+      expect(a).toMatchObject({
+        pins: { sourceFingerprint: 'src', planId: 'plan' }, writableRoots: ['/work'], extraEnv: { CACHE: '/cache' },
+        attempt: 3, dispatch: { scope: 'core', subjectTree: 'base', modelAttempt: 1, rendered: invocation.dispatch?.rendered },
+      });
+      expect(a.mcpServers).toEqual({ 'aamf-kb': { url: source.url, tools: ['snippet'] } });
+      expect(Object.isFrozen(a.mcpServers?.['aamf-kb'].tools)).toBe(true);
+      expect(Object.isFrozen(a.dispatch)).toBe(true);
+    }
+    expect(attempts[1]?.dispatch.previousInvocationId).toBeTruthy();
+  });
+
+  it('rejects mismatched pins or unit before dispatch without leaking identity into the cache prefix', async () => {
+    const spec = makeSpec();
+    const pins = { planHash: 'plan-a', sourceFingerprint: 'source-a' };
+    const assembler = new PromptAssembler(spec, { pinsFor: () => pins, unitPrefixFor: architecture => ({ architecture }) });
+    const request = { role: 'auditor' as const, unitId: 'core', auditProfile: 'task' as const };
+    const prepared = assembler.assemble(request);
+    pins.planHash = 'plan-b';
+    const prompt = await prepared;
+    const next = await assembler.assemble(request);
+    expect(prompt.pins?.planHash).toBe('plan-a');
+    expect(prompt.segments.prefix).toEqual(next.segments.prefix);
+    expect(prompt.combinedPrompt).not.toContain('source-a');
+    const launch = { prompt, stage: 3 as const, generation: 0, cwd: '/work' };
+    expect(() => bindAssignment({ ...launch, pins }, spec, 'copilot')).toThrow(/different source or plan/);
+    expect(() => bindAssignment({ ...launch, unitId: 'other' }, spec, 'copilot')).toThrow(/task or unit/);
+  });
+
   it('records UTF-8 prefix opportunity separately from the full render, model and job', async () => {
     const spec = makeSpec({ runtime: 'claude-code' });
-    const prompt = await new PromptAssembler(spec).assemble({ role: 'resolver', resolverProfile: 'wave' });
+    const assembler = new PromptAssembler(spec);
     const launcher = new AgentLauncher({
       spec, sandbox: { confined: true, async exec() {
         return { exitCode: 1, stdout: '', stderr: 'CLI failure', timedOut: false, durationMs: 2 };
       } },
     });
     const launch = async (suffix: string) => (await launcher.launch({
-      role: 'resolver', stage: 4, generation: 0, cwd: '/lease', attempt: 4, modelAttempt: 1,
-      prompt: { ...prompt, systemPrefix: 'λ', unitPrefix: '', dynamicSuffix: suffix, combinedPrompt: `λ\n\n---\n\n${suffix}` },
+      stage: 4, generation: 0, cwd: '/lease', attempt: 4, modelAttempt: 1,
+      prompt: await assembler.assemble({
+        role: 'resolver', resolverProfile: 'wave', unit: { architecture: 'λ' }, jobDirectives: { source: suffix },
+      }),
     })).invocation;
     const first = await launch('private source');
     const second = await launch('other source');
     expect(first).toMatchObject({
       attempt: 4, model: 'unknown',
-      dispatch: { job: 'wave', modelAttempt: 1, backend: 'claude-code', prefix: { bytes: 2 } },
+      dispatch: { job: 'wave', modelAttempt: 1, backend: 'claude-code', unit: { bytes: Buffer.byteLength('## Unit Architecture\n\nλ') } },
     });
     expect(first.dispatch?.prefix).toEqual(second.dispatch?.prefix);
     expect(first.dispatch?.rendered.sha256).not.toEqual(second.dispatch?.rendered.sha256);
@@ -523,7 +577,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       sleep: async () => {}, onInvocation: row => { rows.push(row); },
     });
     const result = await launcher.launch({
-      role: 'implementer', stage: 3, generation: 1, prompt: await makePrompt('implementer'), cwd: '/work',
+      stage: 3, generation: 1, prompt: await makePrompt('implementer'), cwd: '/work',
       ...(state === 'changed' ? { subjectTree: 'wired', readWorkspaceTree: async () => 'edited' } : {}),
     });
     expect(result).toMatchObject({ ok: false, errorKind: 'transport', transportRetries: 0 });
@@ -546,14 +600,14 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         return { exitCode: 1, stdout: '', stderr: 'CLI failure', timedOut: false, durationMs: 2 };
       } },
     });
-    await launcher.launch({ role: 'auditor', stage: 3, generation: 0, cwd: '/work', prompt: await makePrompt('auditor') });
+    await launcher.launch({ stage: 3, generation: 0, cwd: '/work', prompt: await makePrompt('auditor') });
   });
 
   it('rejects a role outside its registered stages before dispatch', async () => {
     const exec = vi.fn();
     const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec } });
     await expect(launcher.launch({
-      role: 'implementer', stage: 1, generation: 0, cwd: '/work', prompt: await makePrompt('implementer'),
+      stage: 1, generation: 0, cwd: '/work', prompt: await makePrompt('implementer'),
     })).rejects.toThrow('Role "implementer" cannot run in stage 1');
     expect(exec).not.toHaveBeenCalled();
   });
@@ -571,7 +625,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         sleep: async () => {},
       });
       const result = await launcher.launch({
-        role: 'implementer', taskId: 't1', stage: 3, generation: 0,
+        taskId: 't1', stage: 3, generation: 0,
         cwd: '/work', writableDirs: ['/work', '/cache'], readOnlyDirs: ['/source'],
         subjectTree: 'original', readWorkspaceTree: async () => 'original',
         prompt: await makePrompt('implementer'),
@@ -703,7 +757,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
     const prompt = await makePrompt('auditor');
     const result = await launcher.launch({
-      role: 'auditor',
       stage: 3,
       generation: 2,
       prompt,
@@ -746,8 +799,8 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       dispatch: {
         backend: 'copilot', job: 'auditor', modelTier: 'balanced', effort: 'medium',
         retryCause: 'rate-limit', previousInvocationId: 'inv-fixed-2', gateWaitMs: 2000, backoffMs: 0,
-        system: { sha256: prompt.layer1Sha256, bytes: Buffer.byteLength(prompt.systemPrefix) },
-        unit: { sha256: prompt.layer2Sha256, bytes: Buffer.byteLength(prompt.unitPrefix) },
+        system: { sha256: prompt.segments.system.sha256, bytes: Buffer.byteLength(prompt.systemPrefix) },
+        unit: { sha256: prompt.segments.unit.sha256, bytes: Buffer.byteLength(prompt.unitPrefix) },
       },
       measurement: { counters: { input: true, output: true, read: true, write: false } },
       attempt: 1,
@@ -771,7 +824,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       });
       const exec = vi.fn(), onInvocationStart = vi.fn();
       const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec }, rateLimitGate, onInvocationStart });
-      const result = await launcher.launch({ role: 'auditor', generation: 1, stage: 3, cwd: '/work',
+      const result = await launcher.launch({ generation: 1, stage: 3, cwd: '/work',
         signal: controller.signal, prompt: await makePrompt('auditor') });
       expect(result).toMatchObject({ ok: false, errorKind: 'cancelled', invocation: { usageStatus: 'complete', inputTokens: 0 } });
       expect(onInvocationStart).not.toHaveBeenCalled();
@@ -792,7 +845,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         } },
         onInvocation: r => { rows.push(r); },
       });
-      await expect(launcher.launch({ role: 'auditor', stage: 3, generation: 0, cwd: '/work', prompt: await makePrompt('auditor') }))
+      await expect(launcher.launch({ stage: 3, generation: 0, cwd: '/work', prompt: await makePrompt('auditor') }))
         .rejects.toThrow('subprocess collection failed');
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ model: 'mixed', status: 'failed', inputTokens: 2_000_000, costUsd: 6, usageStatus: 'complete',
@@ -813,7 +866,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         sandbox: { confined: true, exec }, initialTokenUsage: { totalTokens: 60, incompleteInvocations: 0 },
         onInvocation: record => { records.push(record); },
       });
-      const req = { role: 'auditor' as const, generation: 1, stage: 3 as const, cwd: '/work', prompt: await makePrompt('auditor') };
+      const req = { generation: 1, stage: 3 as const, cwd: '/work', prompt: await makePrompt('auditor') };
       const out = await launcher.launch(req);
       expect(out).toMatchObject({ ok: false, errorKind: end });
       expect(records).toHaveLength(1);
@@ -827,7 +880,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
 
     it('settles each transport failure before deciding whether a retry fits the token budget', async () => {
-      const req = { role: 'auditor' as const, generation: 0, stage: 3 as const, cwd: '/work', prompt: await makePrompt('auditor') };
+      const req = { generation: 0, stage: 3 as const, cwd: '/work', prompt: await makePrompt('auditor') };
       const exec = vi.fn(async () => ({
         stdout: JSON.stringify({ type: 'result', usage: { input_tokens: 80, output_tokens: 20 }, is_error: true, result: '503 connection reset' }),
         stderr: '503 connection reset', exitCode: 1, durationMs: 1, timedOut: false,
@@ -866,7 +919,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
           onInvocation: r => { order.push(`settle ${r.id}`); rows.push(r); },
         });
         await expect(launcher.launch({
-          role: 'auditor', generation: 0, stage: 3, cwd: '/work',
+          generation: 0, stage: 3, cwd: '/work',
           prompt: await makePrompt('auditor'), sessionId: 'request-session',
         })).rejects.toThrow('sandbox interrupted');
         expect(order).toEqual(['start dispatch-1', 'exec', 'settle dispatch-1', 'start dispatch-2', 'exec', 'settle dispatch-2']);
@@ -918,7 +971,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
 
     const schemaRes = await launcher1.launch({
-      role: 'implementer',
       stage: 3,
       generation: 1,
       prompt,
@@ -972,7 +1024,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
 
     const semRes = await launcher2.launch({
-      role: 'implementer',
       stage: 3,
       generation: 1,
       prompt,
@@ -1011,7 +1062,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       },
     });
     const timeoutRes = await timeoutLauncher.launch({
-      role: 'implementer',
       stage: 3,
       generation: 1,
       prompt,
@@ -1033,7 +1083,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       sandbox: { confined: true, exec: cancelExec },
     });
     const cancelRes = await cancelLauncher.launch({
-      role: 'implementer',
       stage: 3,
       generation: 1,
       prompt,
@@ -1062,7 +1111,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       },
     });
     const cliRes = await cliLauncher.launch({
-      role: 'implementer',
       stage: 3,
       generation: 1,
       prompt,
@@ -1098,7 +1146,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     const transportRes = await transportLauncher.launch({
       subjectTree: 'original', readWorkspaceTree: async () => 'original',
-      role: 'implementer',
       stage: 3,
       generation: 1,
       prompt,
@@ -1140,7 +1187,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     try {
       const launch = slowAbortLauncher.launch({
         subjectTree: 'original', readWorkspaceTree: async () => 'original',
-        role: 'implementer',
         stage: 3,
         generation: 1,
         prompt,
@@ -1162,7 +1208,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     }
   });
 
-  it('covers createBackendAdapter, parseRetryAfterMs variants, Claude error envelopes, and Replay error/plain fixtures', () => {
+  it('covers createBackendAdapter, parseRetryAfterMs variants, Claude error envelopes, and Replay error/plain fixtures', async () => {
     expect(createBackendAdapter('copilot').name).toBe('copilot');
     expect(createBackendAdapter('claude-code').name).toBe('claude-code');
     expect(createBackendAdapter('replay', { replayDir: './replays' }).name).toBe('replay');
@@ -1188,23 +1234,8 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     expect(claudeErr.retryAfterMs).toBe(3_000);
 
     const replay = new ReplayBackendAdapter();
-    expect(() =>
-      replay.buildCommand({
-        role: 'implementer',
-        capabilities: ROLE_REGISTRY.implementer.capabilities,
-        prompt: {
-          role: 'implementer',
-          systemPrefix: '',
-          unitPrefix: '',
-          dynamicSuffix: '',
-          combinedPrompt: '',
-          layer1Sha256: '',
-          layer2Sha256: '',
-          estimatedTokens: 0,
-        },
-        model: { model: 'm', tier: 'balanced' },
-      }),
-    ).toThrow(/replayDir/i);
+    const req = assignment(await makePrompt('implementer'), 'replay');
+    expect(() => replay.buildCommand(req)).toThrow(/replayDir/i);
 
     expect(replay.parseOutput('', 'No replay fixture found', 1)).toMatchObject({
       success: false,
@@ -1299,7 +1330,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     const results = await Promise.all(
       Array.from({ length: 6 }, (_, i) =>
         launcher.launch({
-          role: 'auditor',
           stage: 3,
           generation: 1,
           prompt,
@@ -1319,7 +1349,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     const preAborted = new AbortController();
     preAborted.abort();
     const preAbortRes = await launcher.launch({
-      role: 'auditor',
       stage: 3,
       generation: 1,
       prompt,
@@ -1364,7 +1393,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
 
     const slot1 = queuedLauncher.launch({
-      role: 'auditor',
       stage: 3,
       generation: 1,
       prompt,
@@ -1372,7 +1400,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       unitId: 'slot-1',
     });
     const slot2 = queuedLauncher.launch({
-      role: 'auditor',
       stage: 3,
       generation: 1,
       prompt,
@@ -1383,7 +1410,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
     const queuedAbort = new AbortController();
     const slot3 = queuedLauncher.launch({
-      role: 'auditor',
       stage: 3,
       generation: 1,
       prompt,
@@ -1445,7 +1471,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       });
 
       const res = await launcher.launch({
-        role: 'implementer',
         stage: 3,
         generation: 0,
         prompt,
@@ -1485,7 +1510,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
       await expect(
         launcher.launch({
-          role: 'implementer',
           stage: 3,
           generation: 0,
           prompt,

@@ -21,7 +21,7 @@ export async function launchUnitResolver(input: UnitCheckout & {
   readonly subjectTree: string;
   readonly unitId: string;
   readonly generation: number;
-  readonly prompt: AssembledPrompt;
+  readonly prompt: AssembledPrompt<'resolver'>;
   readonly writablePaths?: readonly string[];
   readonly attempt: number;
   readonly label: string;
@@ -44,7 +44,7 @@ export async function launchUnitResolver(input: UnitCheckout & {
   }));
   return runWithSpan(ctx, { stage: 3, kind: 'unit-resolver', unitId, label, meta }, () =>
     launchStageAgent(ctx, {
-      role: 'resolver', stage: 3, generation, prompt, subjectTree, unitId, attempt,
+      stage: 3, generation, prompt, subjectTree, unitId, attempt,
       workspace: { path: worktreePath, cacheDir, env, writablePaths },
     }));
 }

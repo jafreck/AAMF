@@ -130,8 +130,8 @@ describe('roles, templates, and schemas', () => {
 
   it.each(AGENT_ROLES)('renders a deterministic JSON Schema summary for %s', (role: AgentRole) => {
     expect(ROLE_OUTPUT_SCHEMAS[role]).toBeDefined();
-    const first = renderSchemaSummary(role);
-    const second = renderSchemaSummary(role);
+    const first = renderSchemaSummary({ role });
+    const second = renderSchemaSummary({ role });
     expect(first).toBe(second);
     expect(first).toContain('## Output Schema (Required)');
     expect(first).toContain('```json');
@@ -359,24 +359,25 @@ describe('roles, templates, and schemas', () => {
       '```',
     ].join('\n');
 
-    const ok = parseRoleOutput('implementer', raw);
+    const job = { role: 'implementer' } as const;
+    const ok = parseRoleOutput(job, raw);
     expect(ok.ok).toBe(true);
     if (ok.ok) {
       expect(ok.data.taskId).toBe('task-1');
       expect(ok.data.outputFiles).toEqual(['src/parser.ts', 'tests/parser.test.ts']);
     }
 
-    const missing = parseRoleOutput('implementer', 'No fenced block here');
+    const missing = parseRoleOutput(job, 'No fenced block here');
     expect(missing).toEqual({ ok: false, error: MISSING_BLOCK_ERROR });
 
-    const malformed = parseRoleOutput('implementer', '```aamf-json\n{bad json\n```');
+    const malformed = parseRoleOutput(job, '```aamf-json\n{bad json\n```');
     expect(malformed.ok).toBe(false);
     if (!malformed.ok) {
       expect(malformed.error).toContain('malformed JSON');
     }
 
     const schemaErr = parseRoleOutput(
-      'implementer',
+      job,
       '```aamf-json\n{"status":"completed","summary":"Missing taskId"}\n```',
     );
     expect(schemaErr.ok).toBe(false);
@@ -391,19 +392,20 @@ describe('roles, templates, and schemas', () => {
       coverage: { checkedFiles: ['core.api'], checkedSymbols: [] },
       apiChangeRequest: { targetUnit: 'base', kind: 'additive', reason: 'type missing', proposedApi: 'Token' },
     }) + '\n```';
-    expect(renderSchemaSummary('auditor', undefined, false, 'discovery')).not.toContain('apiChangeRequest');
-    expect(parseRoleOutput('auditor', raw, undefined, false, 'discovery').ok).toBe(false);
-    expect(parseRoleOutput('auditor', raw, undefined, false, 'task').ok).toBe(true);
+    const discovery = { role: 'auditor', auditProfile: 'discovery' } as const;
+    expect(renderSchemaSummary(discovery)).not.toContain('apiChangeRequest');
+    expect(parseRoleOutput(discovery, raw).ok).toBe(false);
+    expect(parseRoleOutput({ role: 'auditor', auditProfile: 'task' }, raw).ok).toBe(true);
   });
 
   it('rejects resolver side channels not consumed by that job', () => {
     const raw = '```aamf-json\n{"status":"completed","summary":"repair","wiringDelta":{"modules":["core"]}}\n```';
-    expect(parseRoleOutput('resolver', raw, 'scoped-local').ok).toBe(true);
-    expect(parseRoleOutput('resolver', raw, 'workspace')).toMatchObject({
+    expect(parseRoleOutput({ role: 'resolver', resolverProfile: 'scoped-local' }, raw).ok).toBe(true);
+    expect(parseRoleOutput({ role: 'resolver', resolverProfile: 'workspace' }, raw)).toMatchObject({
       ok: false, error: expect.stringContaining('wiringDelta'),
     });
     const recovery = '```aamf-json\n{"status":"completed","summary":"recovered","taskId":"t","wiringDelta":null}\n```';
-    expect(parseRoleOutput('implementer', recovery, undefined, true)).toMatchObject({
+    expect(parseRoleOutput({ role: 'implementer', repairOutputOnly: true }, recovery)).toMatchObject({
       ok: false, error: expect.stringContaining('apiChangeRequest'),
     });
   });

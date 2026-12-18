@@ -127,9 +127,9 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
 
     // Byte-for-byte prefix cache identity across tasks and attempts
     expect(task2RetryPrompt.systemPrefix).toBe(task1Prompt.systemPrefix);
-    expect(task2RetryPrompt.layer1Sha256).toBe(task1Prompt.layer1Sha256);
+    expect(task2RetryPrompt.segments.system).toEqual(task1Prompt.segments.system);
     expect(task2RetryPrompt.unitPrefix).toBe(task1Prompt.unitPrefix);
-    expect(task2RetryPrompt.layer2Sha256).toBe(task1Prompt.layer2Sha256);
+    expect(task2RetryPrompt.segments.unit).toEqual(task1Prompt.segments.unit);
 
     // Combined prompts start with the exact identical Layer 1 + Layer 2 byte prefix
     const sharedPrefix = `${task1Prompt.systemPrefix}\n\n---\n\n${task1Prompt.unitPrefix}`;
@@ -335,7 +335,7 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
       patternsMd: '# Patterns',
     };
     const prompt2 = await assembler.assemble({ role: 'implementer', unit: updated });
-    expect(prompt2.layer2Sha256).not.toBe(prompt1.layer2Sha256);
+    expect(prompt2.segments.unit).not.toEqual(prompt1.segments.unit);
     expect(prompt2.unitPrefix).toContain('Updated trait seam v2');
   });
 

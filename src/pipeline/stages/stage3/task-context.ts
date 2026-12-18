@@ -306,7 +306,7 @@ export async function assembleImplementerPrompt(
   sourceCtx: TaskSourceContext,
   state: TaskAttemptState,
   attempt: number,
-): Promise<ReturnType<PipelineContext['promptAssembler']['assemble']>> {
+) {
   const { ctx, unit, task, allowedWritePaths, worktreePath } = input;
   const taskContract = {
     task,

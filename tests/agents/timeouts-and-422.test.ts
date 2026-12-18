@@ -73,7 +73,6 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       backend: new CopilotBackendAdapter(),
     });
     const refusal = await launcher.launch({
-      role: 'implementer',
       stage: 3,
       generation: 0,
       prompt,
@@ -106,7 +105,6 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       maxTransportRetries: 3,
     });
     const failRes = await fastFailLauncher.launch({
-      role: 'implementer',
       stage: 3,
       generation: 0,
       prompt,

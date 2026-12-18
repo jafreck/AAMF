@@ -148,7 +148,6 @@ async function executeTaskAttempt(
     // Localization still affects model routing and retry policy, not prompt context.
     const retryKind = policyEngine.task.selectRetryKind(semanticAttempt, state.lastFailureWasLocalized);
     let launched = await launchStageAgent(ctx, {
-      role: 'implementer',
       stage: 3,
       generation,
       prompt,
@@ -228,7 +227,7 @@ async function recoverImplementerTrailer(
     maxDynamicBytes: 192 * 1024,
   });
   const result = await launchStageAgent(ctx, {
-    role: 'implementer', stage: 3, generation, scope: 'implementer-trailer-recovery',
+    stage: 3, generation, scope: 'implementer-trailer-recovery',
     subjectTree: tree, retryCause: 'schema',
     prompt: recovery, workspace: { path: worktreePath, env: input.env, writablePaths: [] },
     taskId: task.id, unitId: unit.id, attempt: semanticAttempt,

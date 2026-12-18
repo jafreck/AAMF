@@ -181,7 +181,7 @@ async function readAudit(
     await guard();
     ctx.signal?.throwIfAborted();
     const launched = await launchStageAgent(ctx, {
-      role: 'auditor', stage: 3, generation, scope: taskId ? 'task-audit' : gateName,
+      stage: 3, generation, scope: taskId ? 'task-audit' : gateName,
       prompt, subjectTree, workspace: worktreePath, taskId, unitId: unit.id, retryCause,
       attempt: subject.attempt + (retryCause && !taskId ? 1 : 0),
     });

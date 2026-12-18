@@ -192,8 +192,8 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
         recordAttempt: vi.fn(),
       },
       promptAssembler: {
-        assemble: vi.fn(async () => ({
-          role: 'implementer',
+        assemble: vi.fn(async ({ role }: { role: string }) => ({
+          role,
           systemPrompt: 'sys',
           userPrompt: 'usr',
           totalBytes: 6,
@@ -366,16 +366,16 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
         recordAttempt: vi.fn(),
       },
       promptAssembler: {
-        assemble: vi.fn(async () => ({
-          role: 'implementer',
+        assemble: vi.fn(async ({ role }: { role: string }) => ({
+          role,
           systemPrompt: 'sys',
           userPrompt: 'usr',
           totalBytes: 6,
         })),
       },
       launcher: {
-        launch: vi.fn(async (req: { role: string }) => {
-          if (req.role === 'auditor') {
+        launch: vi.fn(async (req: { prompt: { role: string } }) => {
+          if (req.prompt.role === 'auditor') {
             return {
               ok: true,
               output: { status: 'completed', summary: 'clean', findings: [] },

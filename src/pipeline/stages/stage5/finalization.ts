@@ -128,7 +128,6 @@ async function runFinalizationRoleImpl(
       });
 
       const launched = await launchStageAgent(ctx, {
-        role,
         stage: 5,
         generation,
         prompt,

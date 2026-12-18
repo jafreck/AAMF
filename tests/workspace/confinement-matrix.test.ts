@@ -355,7 +355,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         const cacheFile = join(cacheDirA, `artifact-${entry.runtime}.bin`);
 
         const posRes = await launcher.launch({
-          role: 'implementer',
           stage: 3,
           generation: 0,
           prompt: implPrompt,
@@ -390,7 +389,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
 
           // ─── B. NEGATIVE: writes to EVERY protected root fail at OS kernel ─
           const negRes = await launcher.launch({
-            role: 'implementer',
             stage: 3,
             generation: 0,
             prompt: implPrompt,
@@ -421,7 +419,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
 
           // Project writes remain denied even if the caller requests them.
           const roRes = await launcher.launch({
-            role: roRole,
             stage: roRole === 'architect' ? 1 : 3,
             generation: 0,
             prompt: roPrompt,

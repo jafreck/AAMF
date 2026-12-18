@@ -25,6 +25,7 @@ import {
 } from '@cadre-dev/framework/runtime';
 import {
   InvocationRecordSchema,
+  type AgentCapability,
   type AgentRole,
   type InvocationRecord,
   type InvocationStatus,
@@ -33,21 +34,18 @@ import {
   type SandboxExecutor,
   type TaskDifficulty,
 } from '../spec/contracts.js';
-import type { MigrationSpec } from '../spec/schema.js';
+import type { AgentRuntime, MigrationSpec } from '../spec/schema.js';
 import { createCostEstimatorFromSpec, type CostEstimator } from '../budget/cost-estimator.js';
 import { abortableSleep } from '../util/process.js';
 import { getRoleDefinition, type PipelineStage } from './roles.js';
 import {
   parseRoleOutput,
-  RESOLVER_PROFILES,
   type RoleOutputMap,
 } from './role-schemas.js';
-import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
+import type { AssembledPrompt, AssignmentPins } from './prompt-assembler.js';
 import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
   createBackendAdapter,
-  dispatchJob,
-  filterAuthorizedMcpServers,
   type AgentBackendAdapter,
   type BackendParsedOutput,
   type McpServerConfig,
@@ -94,11 +92,11 @@ export interface AgentLauncherOptions {
 }
 
 export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
-  readonly role: R;
   readonly stage: PipelineStage;
   readonly generation: number;
   readonly scope?: string;
-  readonly prompt: AssembledPrompt;
+  readonly prompt: AssembledPrompt<R>;
+  readonly pins?: AssignmentPins;
   readonly cwd: string;
   readonly subjectTree?: string;
   /** A writer may only be retried against its original, verified preimage. */
@@ -172,24 +170,70 @@ export function usableAuditOutput(result: LaunchAgentResult<'auditor'> | undefin
   return undefined;
 }
 
-function dedupeStrings(values: readonly (string | undefined)[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const val of values) {
-    if (val && !seen.has(val)) {
-      seen.add(val);
-      out.push(val);
-    }
-  }
-  return out;
-}
-
-function segment(text: string) {
-  return { sha256: createHash('sha256').update(text).digest('hex'), bytes: Buffer.byteLength(text) };
+function roots(values: readonly (string | undefined)[]) {
+  return Object.freeze([...new Set(values.filter((value): value is string => !!value))]);
 }
 
 type Dispatch = NonNullable<InvocationRecord['dispatch']>;
 type Measurement = NonNullable<InvocationRecord['measurement']>;
+
+function freezeConfig<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freezeConfig(child);
+  }
+  return value;
+}
+
+export function bindAssignment<R extends AgentRole>(
+  req: LaunchAgentRequest<R>, spec: MigrationSpec, backend: AgentRuntime, sessionId?: string,
+) {
+  const { prompt, stage, generation, cwd, taskId = prompt.taskId, unitId = prompt.unitId, attempt = 1, modelAttempt = attempt } = req;
+  const { role, repairOutputOnly, resolverProfile } = prompt;
+  const definition = getRoleDefinition(role);
+  if (!definition.stages.includes(stage)) throw new Error(`Role "${role}" cannot run in stage ${stage}`);
+  const pins = Object.freeze({ ...(req.pins ?? prompt.pins) });
+  if (prompt.pins && (pins.sourceFingerprint !== prompt.pins.sourceFingerprint
+    || pins.planId !== prompt.pins.planId || pins.planHash !== prompt.pins.planHash)) {
+    throw new Error('Agent prompt was prepared against a different source or plan');
+  }
+  if ((prompt.unitId && prompt.unitId !== unitId) || (prompt.taskId && prompt.taskId !== taskId)) {
+    throw new Error('Agent prompt does not match its assigned task or unit');
+  }
+  const model = Object.freeze(resolveAgentModel(spec, role, {
+    attempt: modelAttempt, difficulty: req.difficulty, retryKind: req.retryKind, resolverProfile, repairOutputOnly,
+  }));
+  const permitted: readonly AgentCapability[] = repairOutputOnly
+    ? Object.freeze(['read', 'search'] as const) : definition.capabilities;
+  const source = permitted.includes('source-kb') && req.mcpServers?.['aamf-kb'];
+  const mcpServers = source ? freezeConfig({ 'aamf-kb': structuredClone(source) }) : undefined;
+  const capabilities = source ? permitted : Object.freeze(permitted.filter(cap => cap !== 'source-kb'));
+  const readOnly = definition.readOnly || repairOutputOnly;
+  const { cliCommand, replayDir } = spec.agents;
+  const dispatch: Readonly<Dispatch & { stage: PipelineStage; generation: number; sessionId?: string; transportRetries: number }> = Object.freeze({
+    stage, generation, sessionId: req.sessionId ?? sessionId, transportRetries: 0,
+    backend, job: prompt.job, scope: req.scope, subjectTree: req.subjectTree, modelTier: model.tier, modelAttempt,
+    effort: model.effort, context: model.context ?? undefined, retryKind: req.retryKind, retryCause: req.retryCause,
+    toolPolicySha256: createHash('sha256').update(JSON.stringify({
+      capabilities, mcp: Object.entries(mcpServers ?? {}).map(([name, server]) => [name, server.tools]),
+    })).digest('hex'),
+    ...prompt.segments,
+    queueWaitMs: 0, gateWaitMs: 0, backoffMs: 0,
+  });
+  return Object.freeze({
+    role, prompt: Object.freeze({ ...prompt }), pins, dispatch,
+    cwd, taskId, unitId, attempt, model, capabilities, mcpServers, cliCommand, replayDir,
+    profile: definition.sandboxProfile, extraEnv: req.extraEnv && Object.freeze({ ...req.extraEnv }),
+    writableRoots: roots(readOnly ? [] : req.writableDirs ?? [cwd]),
+    readableRoots: roots([readOnly ? cwd : undefined, ...(req.readOnlyDirs ?? []), replayDir]),
+    totalTimeoutMs: req.totalTimeoutMs ?? req.timeoutMs ?? spec.agents.timeoutMs,
+    inactivityTimeoutMs: req.inactivityTimeoutMs ?? spec.agents.inactivityTimeoutMs,
+    progressTimeoutMs: req.progressTimeoutMs ?? spec.agents.progressTimeoutMs,
+    spanId: req.spanId, attemptId: req.attemptId, ledgerTaskId: req.ledgerTaskId,
+  });
+}
+
+export type AgentAssignment<R extends AgentRole = AgentRole> = ReturnType<typeof bindAssignment<R>>;
 
 export class AgentLauncher {
   private readonly spec: MigrationSpec;
@@ -252,17 +296,16 @@ export class AgentLauncher {
   }
 
   private makeRecord<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
-    model: ResolvedModel,
+    req: AgentAssignment<R>,
     id: string,
-    transportRetries: number,
     durationMs: number,
     status: InvocationStatus,
     parsed?: BackendParsedOutput,
     error?: string,
-    dispatch?: Dispatch,
     failureKind?: Measurement['failureKind'],
   ): InvocationRecord {
+    const { model } = req;
+    const { stage, generation, sessionId: _session, transportRetries, ...dispatch } = req.dispatch;
     const usage = parsed?.usage;
     const actualModel = parsed?.model ?? 'unknown';
     const priceModel = actualModel === 'unknown' ? model.model : actualModel;
@@ -288,14 +331,14 @@ export class AgentLauncher {
       : writeCost(priceModel, usage?.cacheWriteTokens);
     return InvocationRecordSchema.parse({
       id,
-      generation: req.generation,
-      stage: req.stage,
+      generation,
+      stage,
       role: req.role,
       ...(req.taskId !== undefined && req.ledgerTaskId !== null ? { taskId: req.taskId } : {}),
       ...(req.unitId !== undefined ? { unitId: req.unitId } : {}),
       model: models.length > 1 ? 'mixed' : models[0] ?? actualModel,
       requestedModel: model.model,
-      attempt: req.attempt ?? 1,
+      attempt: req.attempt,
       inputTokens: usage?.inputTokens ?? 0,
       cachedTokens: usage?.cachedTokens ?? 0,
       cacheWriteTokens: usage?.cacheWriteTokens ?? (counters.write ? 0 : undefined),
@@ -326,13 +369,14 @@ export class AgentLauncher {
   }
 
   private async emitCancelledResult<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
-    model: ResolvedModel,
-    transportRetries = 0,
+    req: AgentAssignment<R>,
+    transportRetries = req.dispatch.transportRetries,
   ): Promise<LaunchAgentResult<R>> {
     const error = 'Agent invocation cancelled';
     const invocation: InvocationRecord = {
-      ...this.makeRecord(req, model, this.idGenerator(), transportRetries, 0, 'cancelled', undefined, error),
+      ...this.makeRecord(req, this.idGenerator(), 0, 'cancelled', undefined, error),
+      dispatch: undefined,
+      transportRetries,
       usageStatus: 'complete', // No subprocess was dispatched.
     };
     return {
@@ -341,7 +385,7 @@ export class AgentLauncher {
       errorKind: 'cancelled',
       error,
       rawText: '',
-      model,
+      model: req.model,
       invocation,
       transportRetries,
     };
@@ -356,89 +400,36 @@ export class AgentLauncher {
   async launch<R extends AgentRole>(
     req: LaunchAgentRequest<R>,
   ): Promise<LaunchAgentResult<R>> {
-    if (req.prompt.role !== req.role) throw new Error(`Cannot dispatch ${req.prompt.role} prompt as ${req.role}`);
-    const profile = req.prompt.resolverProfile;
-    if (req.role === 'resolver' ? !profile || !Object.hasOwn(RESOLVER_PROFILES, profile) : profile !== undefined) {
-      throw new Error('Exactly resolver invocations require a valid resolver job profile');
-    }
-    const repairOutputOnly = req.prompt.repairOutputOnly;
-    if (repairOutputOnly && req.role !== 'implementer') throw new Error('Trailer recovery is only for implementers');
-    const roleDef = getRoleDefinition(req.role);
-    if (!roleDef.stages.includes(req.stage)) {
-      throw new Error(`Role "${req.role}" cannot run in stage ${req.stage}`);
-    }
-    const semanticAttempt = req.attempt ?? 1;
-    const model = resolveAgentModel(this.spec, req.role, {
-      difficulty: req.difficulty,
-      attempt: req.modelAttempt ?? semanticAttempt,
-      resolverProfile: profile,
-      repairOutputOnly,
-      ...(req.retryKind !== undefined ? { retryKind: req.retryKind } : {}),
-    });
-
-    if (req.signal?.aborted) {
-      return this.emitCancelledResult(req, model);
-    }
+    const { signal, readWorkspaceTree } = req;
+    const assignment = bindAssignment(req, this.spec, this.backend.name, this.sessionId);
+    if (signal?.aborted) return this.emitCancelledResult(assignment);
 
     const queuedAt = this.nowFn();
     return this.concurrencyLimit(async () => {
-      if (req.signal?.aborted) {
-        return this.emitCancelledResult(req, model);
-      }
-      return this.executeLaunch(req, repairOutputOnly ? getRoleDefinition('auditor') : roleDef, model,
-        Math.max(0, this.nowFn() - queuedAt));
+      if (signal?.aborted) return this.emitCancelledResult(assignment);
+      return this.executeLaunch(assignment, Math.max(0, this.nowFn() - queuedAt), signal, readWorkspaceTree);
     });
   }
 
   private async executeLaunch<R extends AgentRole>(
-    req: LaunchAgentRequest<R>,
-    roleDef: ReturnType<typeof getRoleDefinition>,
-    model: ResolvedModel,
+    req: AgentAssignment<R>,
     queueWaitMs: number,
+    signal?: AbortSignal,
+    readWorkspaceTree?: () => Promise<string>,
   ): Promise<LaunchAgentResult<R>> {
-    const semanticAttempt = req.attempt ?? 1;
-    const { systemPrefix, unitPrefix, combinedPrompt } = req.prompt;
-    const prefix = [systemPrefix, unitPrefix].filter(Boolean).join(LAYER_SEPARATOR);
-    const capabilities = req.prompt.repairOutputOnly ? ['read', 'search'] as const : roleDef.capabilities;
-    const tools = filterAuthorizedMcpServers(capabilities, req.mcpServers);
-    const facts = {
-      backend: this.backend.name, job: dispatchJob(req.role, req.prompt), scope: req.scope,
-      subjectTree: req.subjectTree, modelTier: model.tier, modelAttempt: req.modelAttempt ?? semanticAttempt,
-      effort: model.effort, context: model.context ?? undefined, retryKind: req.retryKind,
-      toolPolicySha256: segment(JSON.stringify({
-        capabilities,
-        mcp: Object.entries(tools ?? {}).map(([name, server]) => [name, server.tools]),
-      })).sha256,
-      system: segment(systemPrefix), unit: segment(unitPrefix), prefix: segment(prefix), rendered: segment(combinedPrompt),
-    };
-    const writableRoots: readonly string[] = roleDef.readOnly
-      ? []
-      : dedupeStrings(req.writableDirs ?? [req.cwd]);
-    const readableRoots: readonly string[] = roleDef.readOnly
-      ? dedupeStrings([req.cwd, ...(req.readOnlyDirs ?? []), this.spec.agents.replayDir])
-      : dedupeStrings([...(req.readOnlyDirs ?? []), this.spec.agents.replayDir]);
-
-    const effectiveTotalTimeoutMs =
-      req.totalTimeoutMs ?? req.timeoutMs ?? this.spec.agents.timeoutMs;
-    const dispatchOptions = {
-      writableRoots,
-      readableRoots,
-      signal: req.signal,
-      inactivityTimeoutMs: req.inactivityTimeoutMs ?? this.spec.agents.inactivityTimeoutMs,
-      progressTimeoutMs: req.progressTimeoutMs ?? this.spec.agents.progressTimeoutMs,
-    };
+    const { model, writableRoots, readableRoots, totalTimeoutMs, inactivityTimeoutMs, progressTimeoutMs } = req;
+    const { sessionId, generation, stage, subjectTree } = req.dispatch;
+    const dispatchOptions = { writableRoots, readableRoots, signal, inactivityTimeoutMs, progressTimeoutMs };
 
     let transportRetries = 0;
     let backoffMs = 0;
     let gateStart: number | undefined;
-    let dispatch: Dispatch;
     let previous: LaunchAgentResult<R> | undefined;
     const changedWorkspace = new Error('Writer workspace no longer matches its preimage');
     const transient = new Error('Transient agent transport failure');
     let durationMs = 0;
     let usage: BackendParsedOutput | undefined;
 
-    const sessionId = req.sessionId ?? this.sessionId;
     let invocationId: string;
     let startedAt: string;
     let logWriter: AgentLogStreamWriter | undefined;
@@ -446,7 +437,7 @@ export class AgentLauncher {
     const emitRecord = async (status: InvocationStatus, error?: string, failureKind?: Measurement['failureKind']): Promise<InvocationRecord> => {
       dispatched = false;
       try {
-        const record = this.makeRecord(req, model, invocationId, transportRetries, durationMs, status, usage, error, dispatch, failureKind);
+        const record = this.makeRecord(req, invocationId, durationMs, status, usage, error, failureKind);
         await this.settle({ ...record, dispatchedAt: startedAt, sessionId, spanId: req.spanId, attemptId: req.attemptId });
         return record;
       } finally {
@@ -464,41 +455,28 @@ export class AgentLauncher {
         if (!sandbox || !options.writableRoots) throw new Error('Agent dispatch requires a host sandbox and explicit write policy');
         const roots = options.writableRoots;
         const gateWaitMs = gateStart === undefined ? 0 : Math.max(0, this.nowFn() - gateStart);
-        if (previous && roots.length && await req.readWorkspaceTree?.() !== req.subjectTree) throw changedWorkspace;
-        dispatch = {
-          ...facts, queueWaitMs: previous ? 0 : queueWaitMs, gateWaitMs, backoffMs,
+        if (previous && roots.length && await readWorkspaceTree?.() !== subjectTree) throw changedWorkspace;
+        const dispatch = Object.freeze({
+          ...req.dispatch, transportRetries, queueWaitMs: previous ? 0 : queueWaitMs, gateWaitMs, backoffMs,
           previousInvocationId: previous?.invocation.id,
-          retryCause: previous ? (previous.invocation.measurement?.failureKind === 'rate-limit' ? 'rate-limit' : 'transport') : req.retryCause,
-        };
-        const cmdSpec = this.backend.buildCommand({
-          role: req.role,
-          capabilities,
-          prompt: req.prompt,
-          model,
-          cliCommand: this.spec.agents.cliCommand,
-          mcpServers: tools,
-          cwd,
-          taskId: req.taskId,
-          unitId: req.unitId,
-          attempt: semanticAttempt,
-          dispatch: { stage: req.stage, generation: req.generation, sessionId, scope: req.scope, transportRetries },
-          replayDir: this.spec.agents.replayDir,
-          extraEnv: req.extraEnv,
+          retryCause: previous ? (previous.invocation.measurement?.failureKind === 'rate-limit' ? 'rate-limit' : 'transport') : req.dispatch.retryCause,
         });
+        req = Object.freeze({ ...req, dispatch });
+        const cmdSpec = this.backend.buildCommand(req);
         const execute = async (receipt?: CopilotUsageReceipt) => {
           options.signal?.throwIfAborted();
           this.checkTokenBudget();
           invocationId = this.idGenerator();
           durationMs = 0;
           usage = undefined;
-          const provisional = this.makeRecord(req, model, invocationId, transportRetries, 0,
-            'failed', undefined, 'Process interrupted before usage was settled', dispatch);
+          const provisional = this.makeRecord(req, invocationId, 0,
+            'failed', undefined, 'Process interrupted before usage was settled');
           startedAt = provisional.createdAt;
           const writer = this.agentLogDir ? new AgentLogStreamWriter({
             logDir: this.agentLogDir, invocationId,
             meta: {
-              generation: req.generation, stage: `stage${req.stage}`, role: req.role, taskId: req.taskId, unitId: req.unitId,
-              model: model.model, attempt: semanticAttempt, startedAt,
+              generation, stage: `stage${stage}`, role: req.role, taskId: req.taskId, unitId: req.unitId,
+              model: model.model, attempt: req.attempt, startedAt,
             },
           }) : undefined;
           logWriter = writer;
@@ -506,7 +484,7 @@ export class AgentLauncher {
             command: cmdSpec.command,
             args: receipt ? [...cmdSpec.args, '--usage-output-file', receipt.path] : cmdSpec.args,
             cwd,
-            profile: roleDef.sandboxProfile,
+            profile: req.profile,
             env: cmdSpec.env,
             writableRoots: receipt ? [...roots, receipt.writableRoot] : roots,
             readableRoots: options.readableRoots,
@@ -581,14 +559,14 @@ export class AgentLauncher {
       gateStart = this.rateLimitGate.isPaused() ? this.nowFn() : undefined;
       const execResult = await cadre.launchAgent({
         agent: req.role,
-        phase: req.stage,
-        workItemId: req.taskId ?? req.unitId ?? `stage${req.stage}`,
+        phase: stage,
+        workItemId: req.taskId ?? req.unitId ?? `stage${stage}`,
         sessionId,
         modelOverride: model.model,
-        prompt: combinedPrompt,
+        prompt: req.prompt.combinedPrompt,
         contextPath: '',
         outputPath: '',
-        timeout: effectiveTotalTimeoutMs,
+        timeout: totalTimeoutMs,
       }, req.cwd, dispatchOptions);
       if (!usage) throw new Error('Agent backend returned without a parsed result');
       const finalRawText = execResult.stdout;
@@ -597,19 +575,19 @@ export class AgentLauncher {
         return { ok: false, role: req.role, errorKind: kind === 'rate-limit' ? 'transport' : kind,
           error, rawText: finalRawText, model, invocation, transportRetries };
       };
-      if (execResult.cancelled || req.signal?.aborted) return fail('cancelled', 'Agent invocation cancelled');
+      if (execResult.cancelled || signal?.aborted) return fail('cancelled', 'Agent invocation cancelled');
       if (execResult.timedOut) {
         const axis = execResult.timeoutAxis ? ` (${execResult.timeoutAxis} axis)` : '';
-        return fail('timeout', `Agent invocation timed out${axis} after ${execResult.duration || effectiveTotalTimeoutMs}ms`);
+        return fail('timeout', `Agent invocation timed out${axis} after ${execResult.duration || totalTimeoutMs}ms`);
       }
       if (!execResult.success) {
         const failure = await fail(usage.failureKind ?? 'cli', usage.error ?? `Backend exited with code ${execResult.exitCode}`);
-        if (!execResult.failureKind || (writableRoots.length && (!req.subjectTree || !req.readWorkspaceTree))) return failure;
+        if (!execResult.failureKind || (writableRoots.length && (!subjectTree || !readWorkspaceTree))) return failure;
         previous = failure;
         throw transient;
       }
 
-      const roleParsed = parseRoleOutput(req.role, finalRawText, req.prompt.resolverProfile, req.prompt.repairOutputOnly, req.prompt.auditProfile);
+      const roleParsed = parseRoleOutput(req.prompt, finalRawText);
       if (!roleParsed.ok) return fail('schema', roleParsed.error);
 
       if (req.taskId
@@ -648,7 +626,7 @@ export class AgentLauncher {
 
     try {
       const result = await new RetryExecutor(this.logger).execute({
-        fn: attempt, description: `${req.role} dispatch`, signal: req.signal,
+        fn: attempt, description: `${req.role} dispatch`, signal,
         maxAttempts: 1, maxInfraRetries: this.maxTransportRetries,
         // Preserve original sandbox, ledger and budget exceptions instead of stringifying them.
         isInfraFailure: err => {
@@ -666,14 +644,14 @@ export class AgentLauncher {
         },
       });
       if (result.result) return result.result;
-      if (req.signal?.aborted) return this.emitCancelledResult(req, model, transportRetries);
+      if (signal?.aborted) return this.emitCancelledResult(req, transportRetries);
       if (previous && previous.transportRetries === this.maxTransportRetries) return previous;
       throw new Error(result.error ?? 'Agent retry interrupted');
     } catch (err) {
       if (err === changedWorkspace && previous) return previous;
-      if (!dispatched && req.signal?.aborted) return this.emitCancelledResult(req, model, transportRetries);
-      if (dispatched) await emitRecord(req.signal?.aborted ? 'cancelled' : 'failed',
-        err instanceof Error ? err.message : String(err), req.signal?.aborted ? 'cancelled' : 'cli');
+      if (!dispatched && signal?.aborted) return this.emitCancelledResult(req, transportRetries);
+      if (dispatched) await emitRecord(signal?.aborted ? 'cancelled' : 'failed',
+        err instanceof Error ? err.message : String(err), signal?.aborted ? 'cancelled' : 'cli');
       throw err;
     }
   }

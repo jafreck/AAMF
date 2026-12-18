@@ -516,7 +516,6 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
             });
 
             return launchStageAgent(ctx, {
-              role: 'architect',
               stage: 1,
               generation,
               prompt,
