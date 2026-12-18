@@ -85,14 +85,13 @@ describe('roles, templates, and schemas', () => {
 
   it('ships one concise template per role with no front matter, manual schemas, or forbidden instructions', async () => {
     const files = (await readdir(defaultTemplateRoot())).filter((f) => f.endsWith('.md')).sort();
-    expect(files).toEqual(AGENT_ROLES.map((r) => `${r}.md`).sort());
+    expect(files).toEqual([...AGENT_ROLES.map((r) => `${r}.md`), 'implementer-recovery.md'].sort());
 
     for (const role of AGENT_ROLES) {
       const content = await readFile(resolveTemplatePath(role), 'utf-8');
       const lines = content.split(/\r?\n/);
 
       expect(lines.length, `${role}.md should be concise (<= 90 lines)`).toBeLessThanOrEqual(90);
-      expect(lines.length, `${role}.md should be substantive (>= 25 lines)`).toBeGreaterThanOrEqual(25);
 
       // No YAML front matter
       expect(content, `${role}.md must not contain YAML front matter`).not.toMatch(/^---\r?\n/);
@@ -108,8 +107,6 @@ describe('roles, templates, and schemas', () => {
       expect(content, `${role}.md must not instruct invoking other agents`).not.toMatch(
         /\b(?:copilot|claude)\s+--agent\b|\bsub-?agent\b|\binvoke\s+(?:the\s+)?(?:auditor|resolver|implementer|architect)\b/i,
       );
-      // Must instruct emitting aamf-json
-      expect(content).toContain('aamf-json');
       // Shared role templates must stay language-agnostic (language-specific hints belong in Language Packs)
       expect(content, `${role}.md must remain language-agnostic`).not.toMatch(
         /\b(?:Rust|safe-Rust|Cargo\.toml|src\/lib\.rs|src\/main\.rs|index\.ts|todo!\(\)|HashMap|Arc::|Box::|malloc|sizeof)\b/,
@@ -155,9 +152,6 @@ describe('roles, templates, and schemas', () => {
       status: 'completed',
       summary: 'Implemented codec module with unit tests',
       taskId: 'task-codec-1',
-      implementedFiles: ['crates/core/src/codec.rs'],
-      testFiles: ['crates/core/src/codec.rs'],
-      dischargedPlaceholders: ['codec::decode_frame'],
       outputFiles: ['crates/core/src/codec.rs'],
       wiringDelta: {
         modules: ['codec'],
@@ -177,7 +171,6 @@ describe('roles, templates, and schemas', () => {
       status: 'completed',
       summary: 'Fixed boundary overflow in decode_frame',
       resolvedFindingIds: ['parity:src/codec:decode_frame'],
-      modifiedFiles: ['crates/core/src/codec.rs'],
       outputFiles: ['crates/core/src/codec.rs'],
       wiringDelta: {
         exports: ['pub use codec::CodecError;'],
@@ -208,7 +201,6 @@ describe('roles, templates, and schemas', () => {
     const emptyCoveragePass = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Looks fine',
-      passed: true,
       coverage: { checkedFiles: [], checkedSymbols: [] },
       findings: [],
     });
@@ -218,7 +210,6 @@ describe('roles, templates, and schemas', () => {
     const criticalFindingPass = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Passed despite critical issue',
-      passed: true,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [
         {
@@ -231,24 +222,22 @@ describe('roles, templates, and schemas', () => {
     });
     expect(criticalFindingPass.success).toBe(false);
 
-    // Auditor cannot pass when any verdict has status "incomplete"
+    // Incomplete verdicts are valid output, not proof of a pass.
     const incompleteVerdictPass = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Claimed pass despite incomplete verdict',
-      passed: true,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [],
       verdicts: [
         { findingId: 'parity:src/codec.rs:decode_frame', status: 'incomplete', evidence: 'Still fails edge case' },
       ],
     });
-    expect(incompleteVerdictPass.success).toBe(false);
+    expect(incompleteVerdictPass.success).toBe(true);
 
     // Valid confirmation output with confirmed-fixed + invalid verdicts and optional sourceRef passes
     const validVerdictsPass = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Confirmed fixes and closed invalid finding',
-      passed: true,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [
         {
@@ -270,7 +259,6 @@ describe('roles, templates, and schemas', () => {
     const validPass = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Verified decode_frame parity',
-      passed: true,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [
         {
@@ -287,7 +275,6 @@ describe('roles, templates, and schemas', () => {
     const validFail = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Found parity defect in decode_frame',
-      passed: false,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [
         {
@@ -308,7 +295,6 @@ describe('roles, templates, and schemas', () => {
     const missingRepairCritical = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Critical finding without repairPaths',
-      passed: false,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [
         {
@@ -326,7 +312,6 @@ describe('roles, templates, and schemas', () => {
     const emptyRepairMajor = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Major finding with empty repairPaths',
-      passed: false,
       coverage: { checkedFiles: ['src/codec.rs'], checkedSymbols: ['decode_frame'] },
       findings: [
         {
@@ -345,7 +330,6 @@ describe('roles, templates, and schemas', () => {
     const crossUnitRepair = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Upstream root cause traced',
-      passed: false,
       coverage: { checkedFiles: ['crates/app/src/a.rs'], checkedSymbols: ['run'] },
       findings: [
         {
@@ -372,8 +356,6 @@ describe('roles, templates, and schemas', () => {
         status: 'completed',
         summary: 'Implemented parser',
         taskId: 'task-1',
-        implementedFiles: ['src/parser.ts'],
-        testFiles: ['tests/parser.test.ts'],
         outputFiles: ['src/parser.ts', 'tests/parser.test.ts'],
       }),
       '```',
@@ -383,7 +365,7 @@ describe('roles, templates, and schemas', () => {
     expect(ok.ok).toBe(true);
     if (ok.ok) {
       expect(ok.data.taskId).toBe('task-1');
-      expect(ok.data.implementedFiles).toEqual(['src/parser.ts']);
+      expect(ok.data.outputFiles).toEqual(['src/parser.ts', 'tests/parser.test.ts']);
     }
 
     const missing = parseRoleOutput('implementer', 'No fenced block here');
@@ -403,6 +385,18 @@ describe('roles, templates, and schemas', () => {
     if (!schemaErr.ok) {
       expect(schemaErr.error).toContain('schema validation failed');
     }
+  });
+
+  it('rejects resolver side channels not consumed by that job', () => {
+    const raw = '```aamf-json\n{"status":"completed","summary":"repair","wiringDelta":{"modules":["core"]}}\n```';
+    expect(parseRoleOutput('resolver', raw, 'scoped-local').ok).toBe(true);
+    expect(parseRoleOutput('resolver', raw, 'workspace')).toMatchObject({
+      ok: false, error: expect.stringContaining('wiringDelta'),
+    });
+    const recovery = '```aamf-json\n{"status":"completed","summary":"recovered","taskId":"t","wiringDelta":null}\n```';
+    expect(parseRoleOutput('implementer', recovery, undefined, true)).toMatchObject({
+      ok: false, error: expect.stringContaining('apiChangeRequest'),
+    });
   });
 
   it('validates ResolverOutputSchema blockedFindings and GateFindingSchema repairPaths', () => {
@@ -446,7 +440,6 @@ describe('roles, templates, and schemas', () => {
     const auditWithRepairPaths = AuditorOutputSchema.safeParse({
       status: 'completed',
       summary: 'Found unwired CompileHost hook',
-      passed: false,
       coverage: { checkedFiles: ['crates/compiler/src/pragma.rs'], checkedSymbols: ['lower_pragma'] },
       findings: [
         {

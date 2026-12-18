@@ -59,7 +59,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
                 summary: 'Fixed alpha cleanly',
                 resolvedFindingIds: ['alpha'],
                 unresolvedFindingIds: [],
-                modifiedFiles: ['crates/u1/src/impl_u1.rs'],
               },
             };
           }
@@ -76,7 +75,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
                 summary: 'Conflicting beta patch',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: [],
-                modifiedFiles: ['crates/u1/src/impl_u1.rs'],
               },
             };
           }
@@ -93,7 +91,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
                 summary: 'Gamma edit that regresses tests',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: [],
-                modifiedFiles: ['crates/u2/src/impl_u2.rs'],
               },
             };
           }
@@ -104,7 +101,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               summary: 'Investigated delta, no edits needed',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         }
@@ -117,7 +113,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               summary: 'Could not reconcile conflict/regression in merge-resolution',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         }
@@ -134,7 +129,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
             summary: 'Resolved remaining clusters serially',
             resolvedFindingIds: ['beta', 'gamma', 'delta'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -332,9 +326,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
             status: 'completed',
             summary: `Impl ${unitId}`,
             taskId: req.taskId!,
-            implementedFiles: [targetFile],
-            testFiles: [targetFile],
-            dischargedPlaceholders: [],
           },
         };
       },
@@ -372,7 +363,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               summary: 'wave edit',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         }
@@ -391,7 +381,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
             summary: 'fixed remaining u2 serially',
             resolvedFindingIds: ['crates/u2/src/impl_u2.rs:1'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
           },
         };
       },
@@ -511,7 +500,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       const handler = makeStandardAgentHandler(units, {
         resolver: async () => {
           resolverCalls += 1;
-          return { json: { status: 'completed', summary: 'unexpected', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+          return { json: { status: 'completed', summary: 'unexpected', resolvedFindingIds: [], unresolvedFindingIds: [], } };
         },
       });
       const sandbox = createMockSandbox(handler, async (req) => {
@@ -585,7 +574,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         resolver: async (req) => {
           if (req.prompt.includes('`unit:u1`')) {
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n');
-            return { json: { status: 'completed', summary: 'fast cluster 0', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
+            return { json: { status: 'completed', summary: 'fast cluster 0', resolvedFindingIds: [], unresolvedFindingIds: [], } };
           }
           // Cluster 1 waits until Cluster 0's merge verification has already started!
           await Promise.race([
@@ -596,7 +585,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
           ]);
           stragglerFinished = true;
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n');
-          return { json: { status: 'completed', summary: 'slow cluster 1', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u2/src/impl_u2.rs'] } };
+          return { json: { status: 'completed', summary: 'slow cluster 1', resolvedFindingIds: [], unresolvedFindingIds: [], } };
         },
       });
 
@@ -691,7 +680,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
           charter: '## Charter Contract\nUse CHARTER_INVARIANT_MARKER across all units.',
           patterns: '## Patterns Guide\nAlways apply PATTERNS_INVARIANT_MARKER.',
           boundaryContracts: [{ unitId: 'u2', contract: 'BOUNDARY_CONTRACT_MARKER', sharedTypes: ['SharedVal'] }],
-          ownershipSketch: {},
         },
       }),
       auditor: async (req) => {
@@ -701,7 +689,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               status: 'completed',
               summary: 'stage3 ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] },
               findings: [],
             },
@@ -719,11 +706,11 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
             workspaceSeamSawDischargedSourceOb = true;
           }
           return {
-            json: { status: 'completed', summary: 'ws clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] }, findings: [] },
+            json: { status: 'completed', summary: 'ws clean', outputFiles: [], coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] }, findings: [] },
           };
         }
         return {
-          json: { status: 'completed', summary: 'u2 clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs', 'crates/u2/src/lib.rs'], checkedSymbols: ['run_u2'] }, findings: [] },
+          json: { status: 'completed', summary: 'u2 clean', outputFiles: [], coverage: { checkedFiles: ['crates/u2/src/impl_u2.rs', 'crates/u2/src/lib.rs'], checkedSymbols: ['run_u2'] }, findings: [] },
         };
       },
       resolver: async (req) => {
@@ -761,7 +748,6 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
             summary: 'fixed all cluster findings',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: [],
           },
         };
       },

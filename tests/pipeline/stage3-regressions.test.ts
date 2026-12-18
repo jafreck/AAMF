@@ -51,14 +51,13 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
         }
         if (req.role === 'implementer') {
           await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           if (req.taskId) return { json: passingTaskAudit };
@@ -69,7 +68,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 status: 'completed',
                 summary: 'found parity bug',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [{ id: 'parity:crates/core/src/core.rs:core_fn', severity: 'critical', category: 'parity', message: 'broken overflow', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'] }],
               },
@@ -80,7 +78,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         }
         if (req.role === 'resolver') {
           await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// fix attempt\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'fix', resolvedFindingIds: ['parity:crates/core/src/core.rs:core_fn'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+          return { json: { status: 'completed', summary: 'fix', resolvedFindingIds: ['parity:crates/core/src/core.rs:core_fn'], unresolvedFindingIds: [], } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),
@@ -145,14 +143,13 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
         }
         if (req.role === 'implementer') {
           await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: 'impl', taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           if (req.unitId === 'core') {
@@ -163,7 +160,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 status: 'completed',
                 summary: 'in-unit ok, out-of-unit notes',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   { id: 'doc:README.md:minor-typo', severity: 'minor', category: 'doc', message: 'minor typo', filePath: 'README.md' },
@@ -181,7 +177,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               status: 'completed',
               summary: 'stage4 cross-unit audit verified routed finding',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs', 'LICENSE.md'], checkedSymbols: ['core_fn'] },
               verdicts: [{
                 findingId: /`(routed-audit:workspace:[^`]+)`/.exec(req.prompt)?.[1],
@@ -249,7 +244,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -257,23 +251,22 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         if (req.role === 'implementer') {
           const uid = req.unitId!;
           await writeTargetFile(req.cwd, `crates/${uid}/src/${uid}.rs`, `pub fn ${uid}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-          return { json: { status: 'completed', summary: uid, taskId: req.taskId, implementedFiles: [`crates/${uid}/src/${uid}.rs`], testFiles: [`crates/${uid}/src/${uid}.rs`], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: uid, taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           if (req.unitId === 'core') {
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
           }
           const appTxt = await readFile(join(req.cwd, 'crates/app/src/app.rs'), 'utf-8');
           if (appTxt.includes('APP_RESOLVED_AFTER_EVO')) {
             sawAppFixOnReaudit = true;
-            return { json: { status: 'completed', summary: 'fixed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/app/src/app.rs:app_fn', status: 'confirmed-fixed', evidence: 'verified crates/app/src/app.rs' }] } };
+            return { json: { status: 'completed', summary: 'fixed', outputFiles: [], coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/app/src/app.rs:app_fn', status: 'confirmed-fixed', evidence: 'verified crates/app/src/app.rs' }] } };
           }
           return {
             json: {
               status: 'completed',
               summary: 'needs upstream helper',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
               findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs core::extra()', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
             },
@@ -283,25 +276,24 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
           if (req.unitId === 'core') {
             coreEvolvedFromAudit = true;
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\npub fn extra() -> i32 { 7 }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'added extra', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+            return { json: { status: 'completed', summary: 'added extra', resolvedFindingIds: [], unresolvedFindingIds: [], } };
           }
           appResolverCalls += 1;
           if (appResolverCalls === 1) {
             // Round 1 requests upstream evolution -> MUST NOT burn the single allowed audit round!
             return {
               json: {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'requesting core::extra()',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'],
-                modifiedFiles: [],
                 apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'audit requires extra', proposedApi: 'pub fn extra() -> i32' },
               },
             };
           }
           // Second resolver call (still round 1!) edits app.rs after rebase
           await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// APP_RESOLVED_AFTER_EVO\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'fixed app', resolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'], unresolvedFindingIds: [], modifiedFiles: ['crates/app/src/app.rs'] } };
+          return { json: { status: 'completed', summary: 'fixed app', resolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'], unresolvedFindingIds: [], } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),
@@ -354,7 +346,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -363,7 +354,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
             // Write into a brand-new deeply nested subdir that does not exist on the base tree!
             await writeTargetFile(req.cwd, 'crates/core/src/deep/nested/helper.rs', '// NESTED_PARTIAL_ATTEMPT\npub fn h() -> i32 { 1 }\n');
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'nested', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs', 'crates/core/src/deep/nested/helper.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'nested', taskId: req.taskId, } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
         },
@@ -388,10 +379,10 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
       sandbox: createMockSandbox(async (req) => {
         if (req.role === 'implementer') {
           restoredNested = await readFile(join(req.cwd, 'crates/core/src/deep/nested/helper.rs'), 'utf-8');
-          return { json: { status: 'completed', summary: 'resumed', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: 'resumed', taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),
@@ -459,7 +450,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -467,7 +457,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         if (req.role === 'implementer') {
           if (req.unitId === 'core') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'core', taskId: req.taskId, } };
           }
           if (req.taskId === 'spine:wide') {
             // Create 7 extra files so wide unit triggers multi-shard auditing (> 6 files)!
@@ -475,12 +465,12 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
             for (let i = 1; i <= 5; i++) {
               await writeTargetFile(req.cwd, `crates/wide/src/extra_${i}.rs`, `pub const E${i}: i32 = ${i};\n`);
             }
-            return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, } };
           }
           if (req.taskId === 'integrate:wide') {
             const libTxt = await readFile(join(req.cwd, 'crates/wide/src/lib.rs'), 'utf-8').catch(() => '');
             stepCSawWiredLib = libTxt.includes('pub mod m2;');
-            return { json: { status: 'completed', summary: 'integrated', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'integrated', taskId: req.taskId, } };
           }
           const stem = req.prompt.includes('src/m1.c') ? 'm1' : req.prompt.includes('src/m2.c') ? 'm2' : 'm3';
           if (stem === 'm1') {
@@ -489,12 +479,9 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               // Issue 5: leaf task requests upstream API evolution via leaf-aware onUnitRebased!
               return {
                 json: {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'leaf needs core helper',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'm1 needs helper', proposedApi: 'pub fn leaf_helper() -> i32' },
                 },
               };
@@ -507,9 +494,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               status: 'completed',
               summary: stem,
               taskId: req.taskId,
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
               ...(stem === 'm2' ? { wiringDelta: { modules: ['m2'] } } : {}),
             },
           };
@@ -517,19 +501,19 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         if (req.role === 'resolver') {
           if (req.unitId === 'core') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\npub fn leaf_helper() -> i32 { 1 }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+            return { json: { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], } };
           }
           await writeTargetFile(req.cwd, 'crates/wide/src/m1.rs', '// resolved\npub fn m1_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'fixed wide', resolvedFindingIds: ['parity:crates/wide/src/renamed_ghost.rs:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/m1.rs'] } };
+          return { json: { status: 'completed', summary: 'fixed wide', resolvedFindingIds: ['parity:crates/wide/src/renamed_ghost.rs:bug'], unresolvedFindingIds: [], } };
         }
         if (req.role === 'auditor') {
           if (req.unitId === 'core') {
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
           }
           wideAuditSweeps += 1;
           if (req.prompt.includes('Frozen Queue F_0')) {
             reauditRanOnMissingPath = true;
-            return { json: { status: 'completed', summary: 'verified resolved', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/wide/src/renamed_ghost.rs:bug', status: 'confirmed-fixed', evidence: 'verified crates/wide/src/m1.rs' }] } };
+            return { json: { status: 'completed', summary: 'verified resolved', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [], verdicts: [{ findingId: 'parity:crates/wide/src/renamed_ghost.rs:bug', status: 'confirmed-fixed', evidence: 'verified crates/wide/src/m1.rs' }] } };
           }
           if (wideAuditSweeps === 1) {
             // Finding references a deleted/renamed file path absent from shard.files -> multi-shard fallback MUST still re-audit!
@@ -538,13 +522,12 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 status: 'completed',
                 summary: 'finding on deleted/renamed path',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] },
                 findings: [{ id: 'parity:crates/wide/src/renamed_ghost.rs:bug', severity: 'major', category: 'parity', message: 'missing check', filePath: 'crates/wide/src/renamed_ghost.rs', repairPaths: ['crates/wide/src/renamed_ghost.rs', 'crates/wide/src/m1.rs'] }],
               },
             };
           }
-          return { json: { status: 'completed', summary: 'shard ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m2.rs'], checkedSymbols: ['m2_fn'] }, findings: [] } };
+          return { json: { status: 'completed', summary: 'shard ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/m2.rs'], checkedSymbols: ['m2_fn'] }, findings: [] } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),
@@ -601,7 +584,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -622,9 +604,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               status: 'completed',
               summary: `impl attempt ${implAttempt}`,
               taskId: req.taskId,
-              implementedFiles: ['crates/core/src/core.rs'],
-              testFiles: ['crates/core/src/core.rs'],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -637,7 +616,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                   status: 'completed',
                   summary: 'initial task audit found 1 parity bug',
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                   findings: [
                     {
@@ -659,7 +637,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 status: 'completed',
                 summary: 'F_0 fixed, attempting unlinked new finding',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   {
@@ -680,7 +657,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               status: 'completed',
               summary: 'unit audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [],
             },
@@ -741,7 +717,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -749,7 +724,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         if (req.role === 'implementer') {
           implCalls += 1;
           await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `// att ${implCalls}\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-          return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: 'core', taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           if (req.taskId) {
@@ -759,7 +734,6 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 status: 'completed',
                 summary: 'contested obscure edge case',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   {
@@ -776,7 +750,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
             };
           }
           // Unit gate passes
-          return { json: { status: 'completed', summary: 'unit ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+          return { json: { status: 'completed', summary: 'unit ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),

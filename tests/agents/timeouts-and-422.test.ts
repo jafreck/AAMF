@@ -62,8 +62,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       confined: true,
       async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
         calls += 1;
-        const pIdx = (req.args ?? []).indexOf('-p');
-        if (pIdx >= 0 && req.args?.[pIdx + 1]) seenPrompts.push(req.args[pIdx + 1]!);
+        if (req.stdin) seenPrompts.push(req.stdin);
         expect(req.inactivityTimeoutMs).toBe(30_000);
         expect(req.totalTimeoutMs).toBe(120_000);
         if (calls === 1) {
@@ -83,9 +82,6 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
               status: 'completed',
               summary: 'Implemented after neutral reframing',
               taskId: 't1',
-              implementedFiles: ['src/a.rs'],
-              testFiles: ['src/a.rs'],
-              dischargedPlaceholders: [],
               outputFiles: ['src/a.rs'],
             }),
             '```',

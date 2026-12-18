@@ -61,7 +61,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -164,17 +163,16 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'impl', taskId: req.taskId, };
           }
           if (req.role === 'resolver') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// attempted lint fix\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'attempted lint fix', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+            return { status: 'completed', summary: 'attempted lint fix', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           return { status: 'completed', summary: 'ok', outputFiles: [] };
@@ -246,7 +244,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/part_a.c', 'src/part_b.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -256,7 +253,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
           if (!firstTaskId) firstTaskId = tid;
           if (tid === firstTaskId) {
             await writeTargetFile(req.cwd, 'crates/core/src/part_a.rs', `pub fn fn_a(x: i32) -> i32 { x + 1 } // attempt ${req.attempt}\n#[test] fn ta() {}\n`);
-            return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/part_a.rs'], testFiles: ['crates/core/src/part_a.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'a', taskId: tid, };
           }
           // Second task: check first task's file is already materialized on disk
           if (onSecondTaskDisk) {
@@ -267,7 +264,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             throw new Error('simulated crash during second task');
           }
           await writeTargetFile(req.cwd, 'crates/core/src/part_b.rs', 'pub fn fn_b(x: i32) -> i32 { x + 2 }\n#[test] fn tb() {}\n');
-          return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/part_b.rs'], testFiles: ['crates/core/src/part_b.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'b', taskId: tid, };
         }
         if (req.role === 'auditor') {
           if (req.taskId) {
@@ -278,7 +275,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
                 status: 'completed',
                 summary: 'audit fail attempt 1',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/part_a.rs'], checkedSymbols: ['fn_a'] },
                 findings: [{ id: 'f:a:1', severity: 'major', category: 'parity', message: 'fix part_a', filePath: 'crates/core/src/part_a.rs', repairPaths: ['crates/core/src/part_a.rs'] }],
               };
@@ -288,7 +284,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/part_a.rs', 'crates/core/src/part_b.rs'], checkedSymbols: ['fn_a', 'fn_b'] },
             findings: [],
           };
@@ -378,7 +373,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
           units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c', 'src/b.c'], dependsOn: [] }],
           patterns: '# Patterns',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         };
       }
@@ -393,14 +387,14 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         }
         if (tid === firstTaskId) {
           await writeTargetFile(req.cwd, 'crates/core/src/a.rs', 'pub fn fa(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
-          return { status: 'completed', summary: 'a', taskId: tid, implementedFiles: ['crates/core/src/a.rs'], testFiles: ['crates/core/src/a.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'a', taskId: tid, };
         }
         if (crashSecond) throw new Error('crash before publish');
         await writeTargetFile(req.cwd, 'crates/core/src/b.rs', 'pub fn fb(x: i32) -> i32 { x }\n#[test] fn tb() {}\n');
-        return { status: 'completed', summary: 'b', taskId: tid, implementedFiles: ['crates/core/src/b.rs'], testFiles: ['crates/core/src/b.rs'], dischargedPlaceholders: [] };
+        return { status: 'completed', summary: 'b', taskId: tid, };
       }
       if (req.role === 'auditor') {
-        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/a.rs', 'crates/core/src/b.rs'], checkedSymbols: ['fa', 'fb'] }, findings: [] };
+        return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/a.rs', 'crates/core/src/b.rs'], checkedSymbols: ['fa', 'fb'] }, findings: [] };
       }
       return { status: 'completed', summary: 'ok', outputFiles: [] };
     };
@@ -487,17 +481,16 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
               units: [{ id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             if (req.taskId === 'spine:wide') {
               await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
-              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, };
             }
             if (req.taskId === 'integrate:wide') {
-              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, };
             }
             if (req.prompt.includes('src/b.c') && failOnB) {
               throw new Error('simulated crash before leaf b');
@@ -505,19 +498,19 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
             const rel = `crates/wide/src/${stem}.rs`;
             await writeTargetFile(req.cwd, rel, `// OK_${stem}\npub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-            return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: stem, taskId: req.taskId, };
           }
           if (req.role === 'resolver') {
             resolverRound += 1;
             if (resolverRound === 1) {
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// STILL_BROKEN_ROUND1\npub fn fn_a(x: i32) -> i32 { x }\n');
-              return { status: 'completed', summary: 'round 1 partial', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/a.rs'] };
+              return { status: 'completed', summary: 'round 1 partial', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// REPAIRED_ROUND2\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'round 2 fixed', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/a.rs'] };
+            return { status: 'completed', summary: 'round 2 fixed', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
-            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a'] }, findings: [] };
+            return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
@@ -643,14 +636,13 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
         if (req.role === 'implementer') {
           if (req.unitId === 'core') {
             await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn core_init() -> i32 { 0 }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/lib.rs'], testFiles: ['crates/core/src/lib.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'core', taskId: req.taskId, };
           }
           if (req.prompt.includes('Upstream Target Context') && req.prompt.includes('(source)')
             && req.prompt.includes('pub fn core_init() -> i32')) {
@@ -658,11 +650,11 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
           }
           if (req.taskId === 'spine:app') {
             await writeTargetFile(req.cwd, 'crates/app/src/lib.rs', 'pub struct AppSpine;\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/app/src/lib.rs'], testFiles: ['crates/app/src/lib.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'spine', taskId: req.taskId, };
           }
           if (req.taskId === 'integrate:app') {
             await writeTargetFile(req.cwd, 'crates/app/src/lib.rs', 'pub mod a; pub mod b; pub mod c;\npub struct AppSpine;\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'int', taskId: req.taskId, implementedFiles: ['crates/app/src/lib.rs'], testFiles: ['crates/app/src/lib.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'int', taskId: req.taskId, };
           }
           if (req.prompt.includes('src/a.c')) {
             leafACalls += 1;
@@ -671,17 +663,14 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
               if (bothReadyCount === 2) releaseBoth();
               await Promise.race([bothReady, new Promise((r) => setTimeout(r, 500))]);
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'a wants spine helper_a',
                 taskId: req.taskId,
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: { targetUnit: 'app', kind: 'additive', reason: 'Need helper_a', proposedApi: 'pub(crate) fn helper_a() -> i32' },
               };
             }
             await writeTargetFile(req.cwd, 'crates/app/src/a.rs', 'pub fn fn_a() -> i32 { 1 }\n#[test] fn ta() {}\n');
-            return { status: 'completed', summary: 'a', taskId: req.taskId, implementedFiles: ['crates/app/src/a.rs'], testFiles: ['crates/app/src/a.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'a', taskId: req.taskId, };
           }
           if (req.prompt.includes('src/b.c')) {
             leafBCalls += 1;
@@ -690,20 +679,17 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
               if (bothReadyCount === 2) releaseBoth();
               await Promise.race([bothReady, new Promise((r) => setTimeout(r, 500))]);
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'b wants spine helper_b',
                 taskId: req.taskId,
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: { targetUnit: 'app', kind: 'additive', reason: 'Need helper_b', proposedApi: 'pub(crate) fn helper_b() -> i32' },
               };
             }
             await writeTargetFile(req.cwd, 'crates/app/src/b.rs', 'pub fn fn_b() -> i32 { 2 }\n#[test] fn tb() {}\n');
-            return { status: 'completed', summary: 'b', taskId: req.taskId, implementedFiles: ['crates/app/src/b.rs'], testFiles: ['crates/app/src/b.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'b', taskId: req.taskId, };
           }
           await writeTargetFile(req.cwd, 'crates/app/src/c.rs', 'pub fn fn_c() -> i32 { 3 }\n#[test] fn tc() {}\n');
-          return { status: 'completed', summary: 'c', taskId: req.taskId, implementedFiles: ['crates/app/src/c.rs'], testFiles: ['crates/app/src/c.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'c', taskId: req.taskId, };
         }
         if (req.role === 'resolver') {
           spineEvoResolverCalls += 1;
@@ -713,18 +699,24 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             'crates/app/src/lib.rs',
             `pub struct AppSpine;\npub(crate) fn helper_a() -> i32 { ${spineEvoResolverCalls} }\npub(crate) fn helper_b() -> i32 { 2 }\n#[test] fn t() {}\n`,
           );
-          return { status: 'completed', summary: 'evolved spine', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/app/src/lib.rs'] };
+          return { status: 'completed', summary: 'evolved spine', resolvedFindingIds: [], unresolvedFindingIds: [], };
         }
         if (req.role === 'auditor') {
           if (req.prompt.includes('Cross-Task Integration & Seam Audit')) {
             sawSeamAuditForApp = true;
           }
+          const checkedFiles = req.unitId === 'core' ? ['crates/core/src/lib.rs'] : ['crates/app/src/lib.rs'];
+          for (const leaf of ['a', 'b', 'c']) {
+            const path = `crates/app/src/${leaf}.rs`;
+            if (req.unitId === 'app' && req.prompt.includes(path) && await readFile(join(req.cwd, path), 'utf8').catch(() => undefined)) {
+              checkedFiles.push(path);
+            }
+          }
           return {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
-            coverage: { checkedFiles: [req.unitId === 'core' ? 'crates/core/src/lib.rs' : 'crates/app/src/lib.rs'], checkedSymbols: ['ok'] },
+            coverage: { checkedFiles, checkedSymbols: ['ok'] },
             findings: [],
           };
         }

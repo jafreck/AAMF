@@ -17,7 +17,7 @@
  */
 
 import { basename, dirname } from 'node:path';
-import type { AuditorOutput } from '../agents/role-schemas.js';
+import { auditorReportsNoBlockers, type AuditorOutput } from '../agents/role-schemas.js';
 import { isModuleEntryFile, isProtectedManifestFilename } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isManifestPath, type ManifestPack } from '../workspace/manifests.js';
@@ -94,9 +94,9 @@ export interface CausalReauditFilterResult {
 export function verifyPlaceholderWitnesses(
   placeholders: readonly Pick<ObligationRecord, 'id'>[],
   authored: ReadonlySet<string>,
-  audit: Pick<AuditorOutput, 'status' | 'passed' | 'coverage' | 'placeholderWitnesses'> | undefined,
+  audit: Pick<AuditorOutput, 'status' | 'findings' | 'verdicts' | 'coverage' | 'placeholderWitnesses'> | undefined,
 ): { readonly witnesses: NonNullable<AuditorOutput['placeholderWitnesses']>; readonly findings: GateFinding[] } {
-  const reported = audit?.status === 'completed' && audit.passed ? audit.placeholderWitnesses ?? [] : [];
+  const reported = audit && auditorReportsNoBlockers(audit) ? audit.placeholderWitnesses ?? [] : [];
   const checked = new Set(audit?.coverage.checkedFiles);
   const witnesses: NonNullable<AuditorOutput['placeholderWitnesses']> = [];
   const findings: GateFinding[] = [];
@@ -117,7 +117,7 @@ export function verifyPlaceholderWitnesses(
 export function reconcileAuditVerdicts(
   prior: readonly GateFinding[],
   reported: readonly GateFinding[],
-  audit: Pick<AuditorOutput, 'status' | 'passed' | 'coverage' | 'verdicts'>,
+  audit: Pick<AuditorOutput, 'status' | 'findings' | 'coverage' | 'verdicts'>,
 ): GateFinding[] {
   const byId = new FindingIndex<GateFinding>();
   for (const finding of reported) byId.add({ id: finding.id, value: finding });
@@ -126,7 +126,7 @@ export function reconcileAuditVerdicts(
     const verdicts = audit.verdicts?.filter((v) => v.findingId === finding.id) ?? [];
     const verdict = verdicts.length === 1 ? verdicts[0] : undefined;
     const paths = effectiveRepairPaths(finding);
-    if (audit.status === 'completed' && audit.passed && verdict && verdict.status !== 'incomplete'
+    if (auditorReportsNoBlockers(audit) && verdict && verdict.status !== 'incomplete'
       && !byId.get(finding.id) && audit.coverage.checkedFiles.some((file) =>
         file.trim() && verdict.evidence.includes(file)
         && (!paths.length || paths.some((path) => isPathInsidePrefix(file, path))),

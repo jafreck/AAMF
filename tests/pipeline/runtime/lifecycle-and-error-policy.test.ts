@@ -386,7 +386,6 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
               status: 'completed',
               summary: 'Implemented leaf',
               outputFiles: ['crates/core/src/leaf.rs'],
-              dischargedPlaceholders: [],
             },
             durationMs: 1,
             costUsd: 0,

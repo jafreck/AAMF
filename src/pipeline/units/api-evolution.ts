@@ -169,24 +169,25 @@ export class ApiEvolutionCoordinator {
           for (let round = 1; round <= this.maxMaintainerRounds; round++) {
             const prompt = await this.ctx.promptAssembler.assemble({
               role: 'resolver',
+              resolverProfile: 'maintainer',
               unitId: targetUnit.id,
               taskContext: {
                 targetFiles: [targetUnit.targetPath],
-                extraSections: {
-                  'Upstream API Evolution Request': [
-                    `- **Target Upstream Unit**: \`${targetUnit.id}\` (\`${targetUnit.targetPath}\`)`,
-                    `- **Requested By Downstream Unit**: \`${requestingUnitId}\``,
-                    `- **Change Kind**: \`${request.kind}\``,
-                    `- **Reason**: ${request.reason}`,
-                    `- **Proposed API**: ${request.proposedApi}`,
-                    `Edit strictly inside \`${targetUnit.targetPath}\`. Prefer additive backwards-compatible APIs whenever feasible so already-certified dependents keep compiling unchanged.`,
-                    ...(wipDependents.length > 0
-                      ? [
-                          `- **Active In-Flight WIP Dependents (MUST Stay Backwards-Compatible)**: ${wipDependents.map((w) => `\`${w.unit.id}\``).join(', ')}. These units are currently in flight and CANNOT be co-evolved; your evolution MUST be backwards-compatible with them (e.g., default method, extension interface/trait, new overload, or optional parameter).`,
-                        ]
-                      : []),
-                  ].join('\n'),
-                },
+              },
+              jobDirectives: {
+                'Upstream API Evolution Request': [
+                  `- **Target Upstream Unit**: \`${targetUnit.id}\` (\`${targetUnit.targetPath}\`)`,
+                  `- **Requested By Downstream Unit**: \`${requestingUnitId}\``,
+                  `- **Change Kind**: \`${request.kind}\``,
+                  `- **Reason**: ${request.reason}`,
+                  `- **Proposed API**: ${request.proposedApi}`,
+                  `Edit strictly inside \`${targetUnit.targetPath}\`. Prefer additive backwards-compatible APIs whenever feasible so already-certified dependents keep compiling unchanged.`,
+                  ...(wipDependents.length > 0
+                    ? [
+                        `- **Active In-Flight WIP Dependents (MUST Stay Backwards-Compatible)**: ${wipDependents.map((w) => `\`${w.unit.id}\``).join(', ')}. These units are currently in flight and CANNOT be co-evolved; your evolution MUST be backwards-compatible with them (e.g., default method, extension interface/trait, new overload, or optional parameter).`,
+                      ]
+                    : []),
+                ].join('\n'),
               },
               ...(round > 1
                 ? {
@@ -206,6 +207,7 @@ export class ApiEvolutionCoordinator {
               workspace: lease,
               unitId: targetUnit.id,
               attempt: attempt + round - 1,
+              modelAttempt: round,
             });
 
             if (!launched.ok) {
@@ -352,15 +354,16 @@ export class ApiEvolutionCoordinator {
               const preCoEvoTree = candidateTreeOid;
               const coPrompt = await this.ctx.promptAssembler.assemble({
                 role: 'resolver',
+                resolverProfile: 'maintainer',
                 unitId: targetUnit.id,
                 taskContext: {
                   targetFiles: ownedUnitPaths,
-                  extraSections: {
-                    'Breaking API Co-Evolution Scope': [
-                      `Candidate evolution of \`${targetUnit.id}\` broke ${brokenDependents.length} active dependent unit(s): ${brokenDependents.map((d) => `\`${d.id}\``).join(', ')}.`,
-                      `You own \`${ownedUnitPaths.join('`, `')}\` together. Update call sites in the broken dependent(s) (or refine \`${targetUnit.id}\`) so ALL affected units build and pass tests together.`,
-                    ].join('\n'),
-                  },
+                },
+                jobDirectives: {
+                  'Breaking API Co-Evolution Scope': [
+                    `Candidate evolution of \`${targetUnit.id}\` broke ${brokenDependents.length} active dependent unit(s): ${brokenDependents.map((d) => `\`${d.id}\``).join(', ')}.`,
+                    `You own \`${ownedUnitPaths.join('`, `')}\` together. Update call sites in the broken dependent(s) (or refine \`${targetUnit.id}\`) so ALL affected units build and pass tests together.`,
+                  ].join('\n'),
                 },
                 diagnosticPack: {
                   attempt: round,
@@ -377,6 +380,7 @@ export class ApiEvolutionCoordinator {
                 workspace: lease,
                 unitId: targetUnit.id,
                 attempt: attempt + round,
+                modelAttempt: round,
               });
 
               if (!coLaunched.ok) {

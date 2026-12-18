@@ -28,7 +28,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
       ],
       patterns: '# Patterns',
       boundaryContracts: [],
-      ownershipSketch: {},
       risks: [],
     });
 
@@ -246,7 +245,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -255,10 +253,10 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
             if (req.taskId?.startsWith('spine:')) {
               await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
               await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod spine;\n');
-              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs', 'crates/wide/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, } };
             }
             if (req.taskId?.startsWith('integrate:')) {
-              return { json: { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'integrate', taskId: req.taskId, } };
             }
             const idx = Number(req.taskId?.slice(-2) ?? '1');
             const stem = `m${idx}`;
@@ -287,9 +285,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                 status: 'completed',
                 summary: stem,
                 taskId: req.taskId,
-                implementedFiles: [rel],
-                testFiles: [rel],
-                dischargedPlaceholders: [],
                 wiringDelta: { modules: [stem] },
               },
             };
@@ -307,14 +302,13 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                     status: 'completed',
                     summary: 'retry once',
                     outputFiles: [],
-                    passed: false,
                     coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] },
                     findings: [{ id: 'parity:crates/wide/src/m1.rs:m1_fn', severity: 'major', category: 'parity', message: 'fix m1', filePath: 'crates/wide/src/m1.rs', repairPaths: ['crates/wide/src/m1.rs'] }],
                   },
                 };
               }
             }
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/m1.rs'], checkedSymbols: ['m1_fn'] }, findings: [] } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
         },
@@ -393,7 +387,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -401,19 +394,19 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
           if (req.role === 'implementer') {
             if (req.unitId === 'core') {
               await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, } };
             }
             appImplCalls += 1;
             if (appImplCalls === 1) {
               // Attempt 1 writes helper.rs + app.rs and fails build -> establishes multi-attempt edits
               await writeTargetFile(req.cwd, 'crates/app/src/helper.rs', '// PRESERVED_HELPER_V1\npub fn h() -> i32 { 1 }\n');
               await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// BUILD_FAIL_ATT1\npub fn app_fn(x: i32) -> i32 { x }\n');
-              return { json: { status: 'completed', summary: 'att1', taskId: req.taskId, implementedFiles: ['crates/app/src/helper.rs', 'crates/app/src/app.rs'], testFiles: [], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'att1', taskId: req.taskId, } };
             }
             if (appImplCalls === 2) {
               // Attempt 2 fixes build (leaves helper.rs untouched); passes build, fails audit with merged apiChangeRequest on core!
               await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// ATT2_NEEDS_CORE_EXT\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'att2', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'att2', taskId: req.taskId, } };
             }
             if (appImplCalls === 3) {
               // Attempt 3 MUST still have helper.rs + app.rs materialized, receive core's changelogDiff, and NOT be out of budget!
@@ -427,13 +420,13 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
               if (req.prompt.includes('Prior Attempt Materialized')) attempt3SawPriorSection = true;
               // Modify app.rs ONLY — helper.rs must STILL be in final merged tree (proves checkpointTreeOid stayed pre-task base!)
               await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// ATT3_USES_CORE_EXT\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'att3', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'att3', taskId: req.taskId, } };
             }
-            return { json: { status: 'completed', summary: 'extra', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'extra', taskId: req.taskId, } };
           }
           if (req.role === 'resolver' && req.unitId === 'core') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\npub fn core_ext() -> i32 { 42 }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'added core_ext', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+            return { json: { status: 'completed', summary: 'added core_ext', resolvedFindingIds: [], unresolvedFindingIds: [], } };
           }
           if (req.role === 'auditor') {
             if (req.unitId === 'app' && req.taskId) {
@@ -444,7 +437,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                     status: 'completed',
                     summary: 'needs core_ext',
                     outputFiles: [],
-                    passed: false,
                     coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
                     findings: [{ id: 'parity:app:needs-core-ext', severity: 'major', category: 'parity', message: 'Use core_ext', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                     apiChangeRequest: {
@@ -462,13 +454,12 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                   status: 'completed',
                   summary: 'resolved',
                   outputFiles: [],
-                  passed: true,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
                   findings: [],
                 },
               };
             }
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
         },
@@ -532,7 +523,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -540,14 +530,14 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
         if (req.role === 'implementer') {
           if (req.unitId === 'core') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'core', taskId: req.taskId, } };
           }
           rejAppImplCalls += 1;
           if (rejAppImplCalls === 2 && req.prompt.includes('Auditor API change request for "nonexistent" rejected')) {
             attempt4SawRejectedNote = true;
           }
           await writeTargetFile(req.cwd, 'crates/app/src/app.rs', `// ATT_${rejAppImplCalls}\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-          return { json: { status: 'completed', summary: 'app', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: 'app', taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           if (req.unitId === 'app' && req.taskId) {
@@ -558,7 +548,6 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                   status: 'completed',
                   summary: 'wants bogus unit',
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
                   findings: [{ id: 'parity:app:fix-locally', severity: 'major', category: 'parity', message: 'Fix locally', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                   apiChangeRequest: {
@@ -571,7 +560,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
               };
             }
           }
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),

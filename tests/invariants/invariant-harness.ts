@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { inspectDeferredAuditFixtureFiles } from '../helpers/deferred-audit-fixture.js';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
@@ -216,7 +217,8 @@ export function createInvariantSandbox(behavior: SandboxBehavior): SandboxExecut
             timedOut: false,
           };
         }
-        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json ?? {}, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json ?? {});
+        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -276,7 +278,6 @@ export function makeStandardAgentHandler(
           units,
           patterns: '# Patterns\n- Deterministic pure TypeScript modules.\n',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         },
       };
@@ -308,9 +309,6 @@ export function makeStandardAgentHandler(
           status: 'completed',
           summary: `Implemented ${unit.id}`,
           taskId: ctx.taskId ?? `task:${unit.id}:1`,
-          implementedFiles: [rel, `${unit.targetPath}/src/index.ts`],
-          testFiles: [testRel],
-          dischargedPlaceholders: [],
         },
       };
     }
@@ -328,7 +326,6 @@ export function makeStandardAgentHandler(
             status: 'completed',
             summary: 'Found blocking parity defect',
             outputFiles: [],
-            passed: false,
             coverage: { checkedFiles, checkedSymbols },
             findings: [
               {
@@ -349,7 +346,6 @@ export function makeStandardAgentHandler(
           status: 'completed',
           summary: 'Verified full parity',
           outputFiles: [],
-          passed: true,
           coverage: { checkedFiles, checkedSymbols },
           findings: [],
         },
@@ -362,14 +358,6 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'Added E2E smoke test',
-          suites: [
-            {
-              name: 'e2e',
-              filePath: 'tests/e2e.test.ts',
-              coveredUnits: units.map((u) => u.id),
-              scenarios: ['smoke'],
-            },
-          ],
         },
       };
     }
@@ -380,7 +368,6 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'Wrote README',
-          documents: [{ path: 'README.md', kind: 'readme', title: 'README' }],
         },
       };
     }

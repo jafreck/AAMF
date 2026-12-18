@@ -71,7 +71,6 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -93,7 +92,6 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: {
               checkedFiles: [
                 'crates/wide/src/lib.rs',
@@ -237,7 +235,6 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -299,7 +296,6 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${req.unitId ?? 'high'}/src/lib.rs`], checkedSymbols: [] },
               findings: [],
             };
@@ -472,7 +468,6 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -521,7 +516,6 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
               findings: [],
             };

@@ -318,7 +318,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             summary: `applied ${tag}`,
             resolvedFindingIds: ['oracle-1'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -437,7 +436,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             summary: 'fixed build and oracle serially',
             resolvedFindingIds: ['build-1', 'oracle-1'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -520,7 +518,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
               status: 'completed',
               summary: `contested stage3 debt in ${u}`,
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: [`crates/${u}/src/impl_${u}.rs`], checkedSymbols: [`run_${u}`] },
               findings: [
                 { id: `parity:${u}:debt-1`, severity: 'major', category: 'parity', message: `${u} edge 1`, filePath: `crates/${u}/src/impl_${u}.rs`, repairPaths: [`crates/${u}/src/impl_${u}.rs`] },
@@ -535,7 +532,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             status: 'completed',
             summary: 'stage4 cross-unit audit clean',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: units.map((u) => `crates/${u.id}/src/impl_${u.id}.rs`), checkedSymbols: [] },
             verdicts: units.flatMap(({ id }) => [1, 2, 3].map((i) => ({
               findingId: `audit-debt:${id}:parity:${id}:debt-${i}`,
@@ -555,7 +551,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
               summary: 'stage3 partial',
               resolvedFindingIds: [],
               unresolvedFindingIds: [`parity:${req.unitId}:debt-1`, `parity:${req.unitId}:debt-2`, `parity:${req.unitId}:debt-3`],
-              modifiedFiles: [],
             },
           };
         }
@@ -575,7 +570,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
             summary: 'Fixed single oracle failure',
             resolvedFindingIds: ['sort3'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },

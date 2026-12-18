@@ -48,7 +48,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         const base = { status: 'completed', summary: 'fixture', outputFiles: [] };
         if (req.role === 'architect') return {
           ...base, units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
-          patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          patterns: '# Patterns', boundaryContracts: [], risks: [],
         };
         if (req.role === 'implementer') {
           await writeTargetFile(req.cwd, file, original);
@@ -59,7 +59,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             await writeTargetFile(req.cwd, manifest, before.replace('version = "0.1.0"', 'version = "0.2.0"'));
             implementedFiles.push(manifest);
           }
-          return { ...base, taskId: req.taskId, implementedFiles, testFiles: [], dischargedPlaceholders: [] };
+          return { ...base, taskId: req.taskId, };
         }
         if (req.role === 'auditor') return {
           ...passingTaskAudit, coverage: { checkedFiles: [file], checkedSymbols: ['core_fn'] },
@@ -178,7 +178,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -188,9 +187,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'implemented',
               taskId: req.taskId,
-              implementedFiles: ['crates/core/src/core.rs'],
-              testFiles: ['crates/core/src/core.rs'],
-              dischargedPlaceholders: [],
             };
           }
           if (req.role === 'auditor') {
@@ -210,7 +206,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
                 status: 'completed',
                 summary: '10 findings',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings,
               };
@@ -223,7 +218,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'all 10 resolved',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [],
               verdicts: Array.from({ length: 10 }, (_, i) => ({ findingId: `parity:core:bug_${String(i + 1).padStart(2, '0')}`, status: 'confirmed-fixed', evidence: 'verified crates/core/src/core.rs' })),
@@ -239,7 +233,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
                 'crates/core/src/core.rs',
                 '// SEMANTIC_CHUNK_1 LINT_ERR\npub fn core_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() {}\n',
               );
-              return { status: 'completed', summary: 'chunk 1', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+              return { status: 'completed', summary: 'chunk 1', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             if (resolverCalls === 2) {
               // Localized deterministic repair preserves SEMANTIC_CHUNK_1 and fixes LINT_ERR
@@ -250,14 +244,14 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
                 'crates/core/src/core.rs',
                 prev.replace('LINT_ERR', 'CLIPPY_REPAIRED'),
               );
-              return { status: 'completed', summary: 'repaired lint', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+              return { status: 'completed', summary: 'repaired lint', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             // Chunk 2 semantic edit builds on top of committed chunk 1
             const prev = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
             expect(prev).toContain('SEMANTIC_CHUNK_1');
             expect(prev).toContain('CLIPPY_REPAIRED');
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `// SEMANTIC_CHUNK_2\n${prev}`);
-            return { status: 'completed', summary: 'chunk 2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+            return { status: 'completed', summary: 'chunk 2', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
@@ -344,13 +338,12 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// LINT_A LINT_B\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'impl', taskId: req.taskId, };
           }
           if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
           if (req.role === 'resolver') {
@@ -362,7 +355,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               summary: 'Fixed LINT_A; LINT_B still remains',
               resolvedFindingIds: [],
               unresolvedFindingIds: ['unit-lint:core:command-failed'],
-              modifiedFiles: ['crates/core/src/core.rs'],
             };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
@@ -422,11 +414,10 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               summary: 'Fixed remaining LINT_B',
               resolvedFindingIds: ['unit-lint:core:command-failed'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/core/src/core.rs'],
             };
           }
           if (req.role === 'auditor') {
-            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] };
+            return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
@@ -490,7 +481,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -508,9 +498,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             status: 'completed',
             summary: 'authored 15 files',
             taskId: req.taskId,
-            implementedFiles,
-            testFiles: ['crates/core/src/lib.rs'],
-            dischargedPlaceholders: [],
           };
         }
         if (req.role === 'auditor') {
@@ -527,7 +514,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
                 status: 'completed',
                 summary: 'shard 1 failed',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
                 findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', repairPaths: ['crates/core/src/mod_01.rs'], line: 1 }],
               };
@@ -537,7 +523,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
                 status: 'completed',
                 summary: 'shard 3 failed',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
                 findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
               };
@@ -546,7 +531,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'shard 2 ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
               findings: [],
             };
@@ -559,7 +543,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
                 status: 'completed',
                 summary: 'shard 3 still failing',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
                 findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs'], line: 1 }],
               };
@@ -568,7 +551,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'shard 1 resolved',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
               findings: [],
               verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_01.rs' }],
@@ -581,7 +563,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             status: 'completed',
             summary: 'shard 3 resolved',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
             findings: [],
             verdicts: [{ findingId: 'parity:s3:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_14.rs' }],
@@ -592,15 +573,15 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             if (req.prompt.includes('parity:s1:bug')) {
               const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
               await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
-              return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_01.rs'] };
+              return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: [], };
             }
             const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
             await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// partial s3\n${p14}`);
-            return { status: 'completed', summary: 'r1', resolvedFindingIds: [], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_14.rs'] };
+            return { status: 'completed', summary: 'r1', resolvedFindingIds: [], unresolvedFindingIds: ['parity:s3:bug'], };
           }
           const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
           await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// fixed s3\n${p14}`);
-          return { status: 'completed', summary: 'r2', resolvedFindingIds: ['parity:s3:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_14.rs'] };
+          return { status: 'completed', summary: 'r2', resolvedFindingIds: ['parity:s3:bug'], unresolvedFindingIds: [], };
         }
         return { status: 'completed', summary: 'ok', outputFiles: [] };
       }),
@@ -649,7 +630,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
           patterns: '# Patterns',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         };
       }
@@ -667,9 +647,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           status: 'completed',
           summary: 'authored 15 files',
           taskId: req.taskId,
-          implementedFiles,
-          testFiles: ['crates/core/src/lib.rs'],
-          dischargedPlaceholders: [],
         };
       }
       if (req.role === 'auditor') {
@@ -686,7 +663,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'shard 1 failed',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
               findings: [{ id: 'parity:s1:bug', severity: 'major', category: 'parity', message: 'bug 1', filePath: 'crates/core/src/mod_01.rs', repairPaths: ['crates/core/src/mod_01.rs'], line: 1 }],
             };
@@ -696,7 +672,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'shard 3 failed',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
               findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs', 'crates/core/src/mod_07.rs'], line: 1 }],
             };
@@ -705,7 +680,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             status: 'completed',
             summary: 'shard 2 ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
             findings: [],
           };
@@ -717,7 +691,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
               status: 'completed',
               summary: 'shard 3 still failing',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
               findings: [{ id: 'parity:s3:bug', severity: 'major', category: 'parity', message: 'bug 3 remains', filePath: 'crates/core/src/mod_14.rs', repairPaths: ['crates/core/src/mod_14.rs', 'crates/core/src/mod_07.rs'], line: 1 }],
             };
@@ -726,7 +699,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             status: 'completed',
             summary: 'shard 1 resolved',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
             findings: [],
             verdicts: [{ findingId: 'parity:s1:bug', status: 'confirmed-fixed', evidence: 'verified crates/core/src/mod_01.rs' }],
@@ -738,7 +710,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           status: 'completed',
           summary: 'shard 2 re-verified ok',
           outputFiles: [],
-          passed: true,
           coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
           findings: [],
         };
@@ -748,18 +719,18 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           if (req.prompt.includes('parity:s1:bug')) {
             const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
             await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// fixed s1\n${p1}`);
-            return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_01.rs'] };
+            return { status: 'completed', summary: 'r1', resolvedFindingIds: ['parity:s1:bug'], unresolvedFindingIds: [], };
           }
           const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
           await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// partial s3\n${p14}`);
-          return { status: 'completed', summary: 'r1', resolvedFindingIds: [], unresolvedFindingIds: ['parity:s3:bug'], modifiedFiles: ['crates/core/src/mod_14.rs'] };
+          return { status: 'completed', summary: 'r1', resolvedFindingIds: [], unresolvedFindingIds: ['parity:s3:bug'], };
         }
         // Round-2 resolver edits both shard 3 (mod_14.rs) and previously untouched clean shard 2 (mod_07.rs)
         const p7 = await readFile(join(req.cwd, 'crates/core/src/mod_07.rs'), 'utf-8');
         const p14 = await readFile(join(req.cwd, 'crates/core/src/mod_14.rs'), 'utf-8');
         await writeTargetFile(req.cwd, 'crates/core/src/mod_07.rs', `// helper touched in s2\n${p7}`);
         await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', `// fixed s3\n${p14}`);
-        return { status: 'completed', summary: 'r2', resolvedFindingIds: ['parity:s3:bug'], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/mod_07.rs', 'crates/core/src/mod_14.rs'] };
+        return { status: 'completed', summary: 'r2', resolvedFindingIds: ['parity:s3:bug'], unresolvedFindingIds: [], };
       }
       return { status: 'completed', summary: 'ok', outputFiles: [] };
     });
@@ -848,7 +819,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
           patterns: '# Patterns',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         };
       }
@@ -866,9 +836,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           status: 'completed',
           summary: 'authored 15 files',
           taskId: req.taskId,
-          implementedFiles,
-          testFiles: ['crates/core/src/lib.rs'],
-          dischargedPlaceholders: [],
         };
       }
       if (req.role === 'auditor') {
@@ -884,7 +851,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             status: 'completed',
             summary: 'shard 1 bug',
             outputFiles: [],
-            passed: false,
             coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
             findings: [
               {
@@ -904,7 +870,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             status: 'completed',
             summary: 'shard 2 clean',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
             findings: [],
           };
@@ -922,7 +887,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           status: 'completed',
           summary: `shard ${shardNum} clean`,
           outputFiles: [],
-          passed: true,
           coverage: {
             checkedFiles: [shardNum === 1 ? 'crates/core/src/mod_01.rs' : 'crates/core/src/mod_14.rs'],
             checkedSymbols: ['f_1'],
@@ -947,12 +911,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         return {
           status: 'completed',
           summary: 'fixed shard 1 parity bug',
-          modifiedFiles: [
-            'crates/core/src/mod_01.rs',
-            'crates/core/src/actions/mod.rs',
-            'crates/core/src/actions/parity_tests.rs',
-            'crates/core/src/dispatch_tests.rs',
-          ],
           resolvedFindingIds: ['parity:s1:bug'],
           unresolvedFindingIds: [],
         };

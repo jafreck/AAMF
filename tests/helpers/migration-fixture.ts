@@ -20,6 +20,7 @@ export async function writeFixture(root: string, file: string, content: string):
 
 export async function createMigrationFixture(
   root: string, language: 'typescript' | 'javascript' = 'typescript', seedSource = true,
+  auditMode: 'every-task' | 'risk-gated' = 'risk-gated',
 ) {
   const sourcePath = join(root, 'source');
   const targetPath = join(root, 'target');
@@ -40,7 +41,7 @@ export async function createMigrationFixture(
     policy: { sourcePolicyCommand: replaySourcePolicyCommand },
     oracle: { captureCommand: 'fixture-capture', verifyCommand: 'fixture-verify' },
     agents: { runtime: 'claude-code', concurrency: 2 },
-    verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 0, maxUnitRetries: 0, maxConvergenceRounds: 2 },
+    verification: { auditMode, sampleRate: 0, maxTaskRetries: 0, maxUnitRetries: 0, maxConvergenceRounds: 2 },
     pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
   });
   if (seedSource) await writeFixture(sourcePath, sourceFile, 'def increment(x):\n    return x + 1\n');
@@ -101,28 +102,26 @@ export async function createMigrationFixture(
     sourceIndexService: fixtureSourceIndex([{ path: sourceFile, symbolName: 'increment' }], sourceMcp),
     architect(attempt = 1, selector: AgentSelector = {}) {
       script.agent('architect', { stage: 1, attempt, ...selector }, () => ({
-        output: { ...baseOutput, outputFiles: [], units: [fixtureUnit], patterns: 'Translate increment.', boundaryContracts: [], ownershipSketch: {}, risks: [] },
+        output: { ...baseOutput, outputFiles: [], units: [fixtureUnit], patterns: 'Translate increment.', boundaryContracts: [], risks: [] },
       }));
     },
     implement(add = 1, selector: AgentSelector = {}, negativeOverride?: number) {
       script.agent('implementer', { stage: 3, unitId: 'core', ...selector }, ({ request }) => {
         if (!request.taskId) throw new Error('Implementer dispatch lacks a task ID');
         return {
-          output: { ...baseOutput, outputFiles: [], taskId: request.taskId, implementedFiles: [targetFile], testFiles: [testFile], dischargedPlaceholders: [] },
+          output: { ...baseOutput, outputFiles: [], taskId: request.taskId, },
           edits: [{ path: targetFile, content: output(add, negativeOverride) }, { path: testFile, content: 'export const expected = 42;\n' }],
         };
       });
     },
     audit(stage: 3 | 5, count = 1) {
       script.agent('auditor', { stage }, () => ({
-        output: { ...baseOutput, outputFiles: [], passed: true, coverage: { checkedFiles: [targetFile], checkedSymbols: ['increment'] }, findings: [] },
+        output: { ...baseOutput, outputFiles: [], coverage: { checkedFiles: [targetFile, testFile], checkedSymbols: ['increment'] }, findings: [] },
       }), count);
     },
     finalize(options: { readonly artifacts?: boolean; readonly failDocs?: boolean; readonly beforeDocs?: () => Promise<void> } = {}) {
       script.agent('e2e-tester', { stage: 5 }, () => ({
-        output: { ...baseOutput, outputFiles: options.artifacts ? [e2eFile] : [], suites: options.artifacts ? [
-          { name: 'increment parity', filePath: e2eFile, coveredUnits: ['core'], scenarios: ['increment positive input'] },
-        ] : [] },
+        output: { ...baseOutput, outputFiles: options.artifacts ? [e2eFile] : [], },
         edits: options.artifacts ? [{ path: e2eFile, content: 'import { increment } from "./increment";\nexport const matches = increment(41) === 42;\n' }] : [],
       }));
       if (options.failDocs) {
@@ -132,9 +131,7 @@ export async function createMigrationFixture(
       script.agent('doc-writer', { stage: 5 }, async () => {
         await options.beforeDocs?.();
         return {
-          output: { ...baseOutput, outputFiles: options.artifacts ? [docsFile] : [], documents: options.artifacts ? [
-            { path: docsFile, kind: 'migration-notes', title: 'Increment migration' },
-          ] : [] },
+          output: { ...baseOutput, outputFiles: options.artifacts ? [docsFile] : [], },
           edits: options.artifacts ? [{ path: docsFile, content: '# Increment migration\n\n`increment(41)` returns 42.\n' }] : [],
         };
       });

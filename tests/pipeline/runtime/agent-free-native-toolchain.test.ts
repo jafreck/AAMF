@@ -25,14 +25,14 @@ it.each([1, 2])('uses real SCIP and Node verification with synthetic agent edits
         output: {
           status: 'completed', summary: 'Plan from native SCIP graph', outputFiles: [], patterns: 'Translate increment.',
           units: [{ id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: ['increment.ts'], dependsOn: [] }],
-          boundaryContracts: [], ownershipSketch: {}, risks: [],
+          boundaryContracts: [], risks: [],
         },
       };
     });
     h.script.agent('implementer', { stage: 3 }, ({ request }) => ({
       output: {
         status: 'completed', summary: 'Port plus independently executed assertion', outputFiles: [],
-        taskId: request.taskId!, implementedFiles: [h.targetFile], testFiles: [h.testFile], dischargedPlaceholders: [],
+        taskId: request.taskId!,
       },
       edits: [{ path: h.targetFile, content: h.output(addend) }, {
         path: h.testFile,
@@ -45,7 +45,7 @@ it.each([1, 2])('uses real SCIP and Node verification with synthetic agent edits
       }],
     }));
     if (addend === 1) {
-      h.audit(3, 2);
+      h.audit(3);
       h.audit(5);
       h.finalize();
     }

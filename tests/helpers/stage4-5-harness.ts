@@ -72,7 +72,6 @@ export function makePassingAudit(
       status: 'completed',
       summary,
       outputFiles: [],
-      passed: true,
       coverage: { checkedFiles: [...files], checkedSymbols: [...symbols] },
       findings: [],
     },
@@ -96,7 +95,6 @@ export function makeFailingAudit(
       status: 'completed',
       summary,
       outputFiles: [],
-      passed: false,
       coverage: { checkedFiles: [...files], checkedSymbols: [...symbols] },
       findings: normalizedFindings,
     },
@@ -110,7 +108,7 @@ export function makeResolverOk(
     readonly unresolvedFindingIds?: readonly string[];
     readonly modifiedFiles?: readonly string[];
     readonly notes?: string;
-    readonly status?: 'completed' | 'failed' | 'needs-review';
+    readonly status?: 'completed' | 'failed';
   },
 ): AgentHandlerResponse {
   return {
@@ -120,7 +118,6 @@ export function makeResolverOk(
       outputFiles: extra?.modifiedFiles ? [...extra.modifiedFiles] : [],
       resolvedFindingIds: extra?.resolvedFindingIds ? [...extra.resolvedFindingIds] : [],
       unresolvedFindingIds: extra?.unresolvedFindingIds ? [...extra.unresolvedFindingIds] : [],
-      modifiedFiles: extra?.modifiedFiles ? [...extra.modifiedFiles] : [],
       ...(extra?.notes ? { notes: extra.notes } : {}),
     },
   };
@@ -176,7 +173,6 @@ export function makeConfirmAudit(
       status: 'completed',
       summary: options?.summary ?? (passed ? 'Confirmation passed' : 'Confirmation found open items'),
       outputFiles: [],
-      passed,
       coverage: {
         checkedFiles: [...(options?.files ?? ['crates/core/src/impl_core.rs'])],
         checkedSymbols: [...(options?.symbols ?? ['run_core'])],
@@ -317,9 +313,6 @@ export function createStage45Harness(scratchSubdir: string) {
               status: 'completed',
               summary: `Implemented ${unitId}`,
               taskId: req.taskId!,
-              implementedFiles: [file],
-              testFiles: [file],
-              dischargedPlaceholders: [],
             },
           };
         },

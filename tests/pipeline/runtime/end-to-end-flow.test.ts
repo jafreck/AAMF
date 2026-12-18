@@ -1,4 +1,5 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
+import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
 import { loadEntityInspection } from '../../../src/observability/node-inspector.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -227,7 +228,8 @@ function createMockSandbox(
           attempt: Number(attemptStr || '1'),
           prompt: req.stdin ?? '',
         });
-        const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
+        const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         const payload = JSON.stringify({
           textContent,
           usage: res.usage ?? { inputTokens: 1000, cachedTokens: 600, outputTokens: 200 },
@@ -381,7 +383,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
               ],
               patterns: '# Patterns\nUse Result.',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -397,7 +398,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             units: unitsValid,
             patterns: '# Patterns\nUse Result and checked arithmetic.',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           },
         };
@@ -432,9 +432,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: `Implemented ${stem}`,
             taskId,
-            implementedFiles: [targetFile],
-            testFiles: [targetFile],
-            dischargedPlaceholders: [],
           },
         };
       }
@@ -451,7 +448,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: 'Audit passed',
             outputFiles: [],
-            passed: true,
             coverage: {
               checkedFiles: [req.unitId ? `crates/${req.unitId}/src/lib.rs` : 'Cargo.toml'],
               checkedSymbols: ['alpha'],
@@ -467,7 +463,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           json: {
             status: 'completed',
             summary: 'Added E2E suite',
-            suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: ['u1', 'u2'], scenarios: ['smoke'] }],
           },
         };
       }
@@ -478,7 +473,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           json: {
             status: 'completed',
             summary: 'Wrote migration docs',
-            documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
           },
         };
       }
@@ -657,7 +651,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/only.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           },
         };
@@ -725,7 +718,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/a.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           },
         };
@@ -738,9 +730,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: 'Implemented a',
             taskId: req.taskId!,
-            implementedFiles: ['crates/core/src/a.rs'],
-            testFiles: [],
-            dischargedPlaceholders: [],
           },
         };
       }
@@ -750,17 +739,16 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/a.rs'], checkedSymbols: ['a'] },
             findings: [],
           },
         };
       }
       if (req.role === 'e2e-tester') {
-        return { json: { status: 'completed', summary: 'ok', suites: [] } };
+        return { json: { status: 'completed', summary: 'ok', } };
       }
       if (req.role === 'doc-writer') {
-        return { json: { status: 'completed', summary: 'ok', documents: [] } };
+        return { json: { status: 'completed', summary: 'ok', } };
       }
       return { json: { status: 'completed', summary: 'ok' } };
     });
@@ -875,7 +863,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           },
         };
@@ -891,9 +878,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: `ok ${stem}`,
             taskId,
-            implementedFiles: [`crates/${unitId}/src/${stem}.rs`],
-            testFiles: [],
-            dischargedPlaceholders: [],
           },
         };
       }
@@ -903,14 +887,13 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['base_fn'] },
             findings: [],
           },
         };
       }
-      if (req.role === 'e2e-tester') return { json: { status: 'completed', summary: 'ok', suites: [] } };
-      if (req.role === 'doc-writer') return { json: { status: 'completed', summary: 'ok', documents: [] } };
+      if (req.role === 'e2e-tester') return { json: { status: 'completed', summary: 'ok', } };
+      if (req.role === 'doc-writer') return { json: { status: 'completed', summary: 'ok', } };
       return { json: { status: 'completed', summary: 'ok' } };
     }, {
       onOfflineExec: (req) => replayWorkspaceDependencyGraph(req, ['crates/u-base', 'crates/u-dep', 'crates/u-indep']),
@@ -1038,7 +1021,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           },
           usage: { inputTokens: 1000, cachedTokens: 400, outputTokens: 200 },
@@ -1055,9 +1037,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
               status: 'completed',
               summary: 'Implemented a',
               taskId: req.taskId!,
-              implementedFiles: ['crates/u-a/src/a.rs'],
-              testFiles: [],
-              dischargedPlaceholders: [],
             },
             usage: { inputTokens: 2000, cachedTokens: 1500, outputTokens: 300 },
           };
@@ -1076,9 +1055,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: `Implemented ${req.taskId}`,
             taskId: req.taskId!,
-            implementedFiles,
-            testFiles: [],
-            dischargedPlaceholders: [],
           },
           usage: { inputTokens: 2000, cachedTokens: 1500, outputTokens: 300 },
         };
@@ -1089,7 +1065,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: {
               checkedFiles: ['crates/u-a/src/a.rs', 'crates/u-b/src/b1.rs', 'crates/u-b/src/b2.rs'],
               checkedSymbols: ['fn_a', 'fn_b1', 'fn_b2'],
@@ -1101,13 +1076,13 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       }
       if (req.role === 'e2e-tester') {
         return {
-          json: { status: 'completed', summary: 'ok', suites: [] },
+          json: { status: 'completed', summary: 'ok', },
           usage: { inputTokens: 600, cachedTokens: 300, outputTokens: 100 },
         };
       }
       if (req.role === 'doc-writer') {
         return {
-          json: { status: 'completed', summary: 'ok', documents: [] },
+          json: { status: 'completed', summary: 'ok', },
           usage: { inputTokens: 500, cachedTokens: 250, outputTokens: 100 },
         };
       }

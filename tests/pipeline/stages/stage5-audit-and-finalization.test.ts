@@ -418,7 +418,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
           const report = makeConfirmAudit([
             { findingId: finding.id, status: 'confirmed-fixed', evidence: 'Unable to inspect code' },
           ], { files: [], symbols: [] });
-          return { json: { ...report.json, status: 'failed', passed: false, summary: 'Audit interrupted' } };
+          return { json: { ...report.json, status: 'failed', summary: 'Audit interrupted' } };
         }
         return isStage5AuditRequest(req) && req.unitId === 'core' ? makeFailingAudit([finding]) : makePassingAudit();
       },
@@ -437,7 +437,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
         const second = req.prompt.includes('discovery pass 2');
         if (second && req.unitId === 'core') {
           failures++;
-          return { json: { ...makePassingAudit().json, status: 'failed', passed: false, summary: 'Unavailable' } };
+          return { json: { ...makePassingAudit().json, status: 'failed', summary: 'Unavailable' } };
         }
         const id = second ? 'app' : 'core';
         return req.unitId === id ? makeFailingAudit([{
@@ -575,10 +575,10 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
         {
           ...overrides,
           'e2e-tester': async () => ({
-            json: { status: 'completed', summary: 'No new e2e files needed', outputFiles: [], suites: [] },
+            json: { status: 'completed', summary: 'No new e2e files needed', outputFiles: [], },
           }),
           'doc-writer': async () => ({
-            json: { status: 'completed', summary: 'Docs already up to date', outputFiles: [], documents: [] },
+            json: { status: 'completed', summary: 'Docs already up to date', outputFiles: [], },
           }),
         },
         async (req) => {
@@ -620,7 +620,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
                 units: [...PUBLIC_BOUNDARY_TWO_UNITS],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: { core: ['crates/core/src'], app: ['crates/app/src'] },
                 risks: [],
               },
             };
@@ -715,7 +714,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
               );
               return makeResolverOk('Repaired app oracle regression in-lease', {
                 resolvedFindingIds: ['parity:app:1'],
-                modifiedFiles: ['crates/app/src/impl_app.rs'],
               });
             }
             await writeTargetFile(
@@ -725,7 +723,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
             );
             return makeResolverOk('Applied clean core fix', {
               resolvedFindingIds: ['parity:core:1'],
-              modifiedFiles: ['crates/core/src/impl_core.rs'],
             });
           },
         },
@@ -977,7 +974,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
             return makeResolverOk('Fixed parity:core:real; contested parity:core:contested-invalid as already compliant', {
               resolvedFindingIds: ['parity:core:real'],
               unresolvedFindingIds: ['parity:core:contested-invalid'],
-              modifiedFiles: ['crates/core/src/impl_core.rs'],
             });
           },
         },
@@ -1345,7 +1341,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     const result = await ws.makeRuntime({
       'e2e-tester': async (req) => {
         await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 0 }\n');
-        return { json: { status: 'completed', summary: 'Updated app', outputFiles: [path], suites: [] } };
+        return { json: { status: 'completed', summary: 'Updated app', outputFiles: [path], } };
       },
       auditor: async (req) => {
         if (!isStage5AuditRequest(req)) return makePassingAudit();
@@ -1361,7 +1357,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       resolver: async (req) => {
         repairs++;
         await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 1 }\n');
-        return makeResolverOk('Restored app behavior', { resolvedFindingIds: [id], modifiedFiles: [path] });
+        return makeResolverOk('Restored app behavior', { resolvedFindingIds: [id], });
       },
     }).run();
     expect(result.status).toBe('completed');
@@ -1402,7 +1398,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
               status: 'completed',
               summary: 'Added e2e test touch in app',
               outputFiles: ['crates/app/src/impl_app.rs'],
-              suites: [{ name: 'e2e', filePath: 'crates/app/src/impl_app.rs', coveredUnits: ['app'], scenarios: ['basic'] }],
             },
           };
         },
@@ -1432,7 +1427,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
                 status: 'completed',
                 summary: 'Wrote e2e file',
                 outputFiles: ['crates/core/src/e2e_dirty.rs'],
-                suites: [],
               },
             };
           },
@@ -1464,7 +1458,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     const runtime = ws.makeRuntime({
       'e2e-tester': async (req) => {
         await writeTargetFile(req.cwd, editedPath, 'pub fn dirty_finalization_edit() {}\n');
-        return { json: { status: 'completed', summary: 'Wrote e2e file', outputFiles: [editedPath], suites: [] } };
+        return { json: { status: 'completed', summary: 'Wrote e2e file', outputFiles: [editedPath], } };
       },
       'doc-writer': async () => { throw new Error('simulated docs crash'); },
     }, undefined, {
@@ -1622,9 +1616,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
               status: 'completed',
               summary: `impl ${unitId}`,
               taskId: req.taskId!,
-              implementedFiles: unitId === 'app' ? [rel, deliverableTarget] : [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
             },
           };
         },
@@ -1635,7 +1626,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
               status: 'completed',
               summary: 'Added e2e test',
               outputFiles: ['tests/e2e_final.rs'],
-              suites: [{ name: 'e2e', filePath: 'tests/e2e_final.rs', coveredUnits: ['core', 'app'], scenarios: ['smoke'] }],
             },
           };
         },
@@ -1646,7 +1636,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
               status: 'completed',
               summary: 'Wrote README',
               outputFiles: ['README.md'],
-              documents: [{ path: 'README.md', kind: 'readme', title: 'README' }],
             },
           };
         },
@@ -1709,9 +1698,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
                 status: 'completed',
                 summary: `impl ${unitId}`,
                 taskId: req.taskId!,
-                implementedFiles: unitId === 'app' ? [rel, deliverableTarget] : [rel],
-                testFiles: [rel],
-                dischargedPlaceholders: [],
               },
             };
           },
@@ -1722,7 +1708,6 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
                 status: 'completed',
                 summary: 'Accidentally removed deliverable asset',
                 outputFiles: [],
-                suites: [],
               },
             };
           },

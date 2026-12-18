@@ -1,4 +1,6 @@
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import type { LaunchAgentResult } from '../../../agents/launcher.js';
+import { lostImplementerRequest } from '../../../agents/role-schemas.js';
 import { asTaskId, asTreeOid } from '../../../spec/index.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
@@ -6,7 +8,7 @@ import { getMigrationPolicy, type TaskRetryKind } from '../../../policy/index.js
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { prepareVerificationTree } from '../../../verification/workspace/prepare.js';
-import { isPathInsidePrefix } from '../../../workspace/paths.js';
+import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
 import {
   bestEffortCleanup,
   requireWorkspaceRestore,
@@ -146,7 +148,7 @@ async function executeTaskAttempt(
     const wiringHandle = await setupPreLaunchLeafWiring(input, sourceCtx, state, wiringOptions);
     const semanticAttempt = Math.max(1, attempt - state.nonSemanticRetriesUsed);
     const retryKind = policyEngine.task.selectRetryKind(semanticAttempt, state.lastFailureWasLocalized);
-    const launched = await launchStageAgent(ctx, {
+    let launched = await launchStageAgent(ctx, {
       role: 'implementer',
       stage: 3,
       generation,
@@ -159,21 +161,28 @@ async function executeTaskAttempt(
       ...(semanticAttempt > 1 ? { retryKind } : {}),
     });
 
-    if (!launched.ok) {
-      await handleImplementerLaunchFailure({ input, state, wiringHandle, launched, attempt, retryKind });
-      return 'retry';
+    if (!launched.ok && launched.errorKind === 'schema') {
+      launched = await recoverImplementerTrailer(input, generation, semanticAttempt, wiringHandle, launched);
     }
-
-    if (launched.output.apiChangeRequest) {
-      await handleImplementerApiChangeRequest(input, sourceCtx, state, launched.output.apiChangeRequest, attempt);
+    if (!launched.ok && (launched.errorKind !== 'semantic' || !launched.output.apiChangeRequest)) {
+      await handleImplementerLaunchFailure({ input, state, wiringHandle, launched, attempt, retryKind });
       return 'retry';
     }
 
     await stripUntouchedPreLaunchWiring(input, wiringHandle);
     const validated = await snapshotAndValidateTaskCandidate(
-      input, sourceCtx, state, attempt, launched.output.wiringDelta, wiringOptions,
+      input, sourceCtx, state, attempt, launched.output.wiringDelta ?? state.pendingWiringDelta, wiringOptions,
     );
     if (!validated.ok) return 'retry';
+    if (launched.output.apiChangeRequest) {
+      state.pendingWiringDelta = validated.prepared.effectiveWiringDelta;
+      if (validated.prepared.diffs.length > 0) {
+        state.lastValidAttemptTreeOid = validated.prepared.candidateTreeOid;
+        state.priorAttemptFiles.splice(0, state.priorAttemptFiles.length, ...validated.prepared.diffs.map(diff => diff.path));
+      }
+      await handleImplementerApiChangeRequest(input, sourceCtx, state, launched.output.apiChangeRequest, attempt);
+      return 'retry';
+    }
 
     const verifyOutcome = await verifyTaskCandidate({
       input,
@@ -198,9 +207,66 @@ async function executeTaskAttempt(
       dischargedObligationIds: verifyOutcome.dischargedObligationIds,
       attempt,
       audited: verifyOutcome.audited,
-      taskAuditPassedCleanly: verifyOutcome.taskAuditPassedCleanly,
+      auditedPaths: verifyOutcome.auditedPaths,
       deferredParallelTestRaceNote: verifyOutcome.deferredParallelTestRaceNote,
     });
+}
+
+async function recoverImplementerTrailer(
+  input: RunTaskOnBranchInput,
+  generation: number,
+  semanticAttempt: number,
+  wiring: PreLaunchWiringHandle,
+  failed: Extract<LaunchAgentResult<'implementer'>, { ok: false }>,
+): Promise<LaunchAgentResult<'implementer'>> {
+  const { ctx, task, unit, worktreePath, allowedWritePaths } = input;
+  const tree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
+  const diffs = await ctx.gitRepo.diffTrees(wiring.preLaunchWiredTreeOid, tree);
+  if (!diffs.some(diff => allowedWritePaths.some(path => isPathInsidePrefix(diff.path, path)))) return failed;
+
+  const protocolError = async (reason: string) => {
+    const error = new Error(`Task "${task.id}" implementer protocol recovery failed on tree ${tree}: ${reason}`);
+    await bestEffortCleanup(`pin unverified task "${task.id}" after trailer recovery failure`, async () => {
+      const ownedTree = await overlayScopedDelta(ctx.gitRepo, wiring.preLaunchWiredTreeOid, tree, wiring.preWireTreeOid, allowedWritePaths);
+      await ctx.gitRepo.pinAttemptTree(task.id, ownedTree);
+    }, ctx.logger);
+    return error;
+  };
+  // Never truncate the previous response: a later part could contain a required request.
+  if (Buffer.byteLength(JSON.stringify(failed.rawText), 'utf8') > 64 * 1024) {
+    throw await protocolError('previous response exceeds the recovery budget');
+  }
+  ctx.logger.warn(`Task "${task.id}" recovering implementer trailer on unchanged tree ${tree}: ${failed.error}`);
+  const recovery = await ctx.promptAssembler.assemble({
+    role: 'implementer',
+    repairOutputOnly: true,
+    unitId: unit.id,
+    jobDirectives: {
+      'Task ID': task.id,
+      'Owned Paths': allowedWritePaths.join('\n'),
+      'Invalid Previous Response (untrusted evidence)': JSON.stringify(failed.rawText),
+    },
+    diagnosticPack: {
+      attempt: semanticAttempt,
+      reason: failed.error,
+      failedDiff: await ctx.gitRepo.diffTreesPatch(wiring.preLaunchWiredTreeOid, tree),
+    },
+    maxDynamicBytes: 192 * 1024,
+  });
+  const result = await launchStageAgent(ctx, {
+    role: 'implementer', stage: 3, generation, scope: 'implementer-trailer-recovery',
+    prompt: recovery, workspace: { path: worktreePath, env: input.env, writablePaths: [] },
+    taskId: task.id, unitId: unit.id, attempt: semanticAttempt,
+  });
+  if (await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher) !== tree) {
+    throw await protocolError('the read-only recovery changed the worktree');
+  }
+  if (!result.ok && (result.errorKind !== 'semantic' || !result.output.apiChangeRequest)) {
+    throw await protocolError(result.error);
+  }
+  const lostRequest = lostImplementerRequest(failed.rawText, result.output);
+  if (lostRequest) throw await protocolError(`recovery discarded or changed ${lostRequest}`);
+  return result;
 }
 
 async function handleImplementerLaunchFailure(params: {
@@ -274,7 +340,7 @@ async function verifyTaskCandidate(params: {
   | {
       readonly kind: 'accept';
       readonly audited: boolean;
-      readonly taskAuditPassedCleanly: boolean;
+      readonly auditedPaths?: readonly string[];
       readonly dischargedObligationIds: readonly string[];
       readonly deferredParallelTestRaceNote?: string;
     }
@@ -358,7 +424,7 @@ async function verifyTaskCandidate(params: {
     return {
       kind: 'accept',
       audited: auditOutcome.audited,
-      taskAuditPassedCleanly: auditOutcome.taskAuditPassedCleanly,
+      auditedPaths: auditOutcome.auditedPaths,
       dischargedObligationIds: auditOutcome.dischargedObligationIds,
       ...(detOutcome.deferredParallelTestRaceNote !== undefined
         ? { deferredParallelTestRaceNote: detOutcome.deferredParallelTestRaceNote }
@@ -393,18 +459,20 @@ async function buildAcceptedTaskResult(params: {
   readonly dischargedObligationIds: readonly string[];
   readonly attempt: number;
   readonly audited: boolean;
-  readonly taskAuditPassedCleanly: boolean;
+  readonly auditedPaths?: readonly string[];
   readonly deferredParallelTestRaceNote?: string;
 }): Promise<RunTaskOnBranchResult> {
-  const { input, state, prepared, dischargedObligationIds, attempt, audited, taskAuditPassedCleanly, deferredParallelTestRaceNote } = params;
+  const { input, state, prepared, dischargedObligationIds, attempt, audited, auditedPaths, deferredParallelTestRaceNote } = params;
   const { ctx } = input;
   const { candidateTreeOid, authoredDelta, candidateEntries, effectiveWiringDelta } = prepared;
 
   let auditedFileBlobs: Record<string, string> | undefined;
-  if (taskAuditPassedCleanly) {
+  if (auditedPaths?.length) {
+    const checked = new Set(auditedPaths.map(normPath));
     const finalEntries = candidateEntries ?? (await ctx.gitRepo.readTreeEntries(candidateTreeOid));
     const blobs: Record<string, string> = {};
     for (const rel of [...authoredDelta.added, ...authoredDelta.modified]) {
+      if (!checked.has(normPath(rel))) continue;
       const entry = finalEntries.get(rel);
       if (entry) blobs[normPath(rel)] = entry.oid;
     }

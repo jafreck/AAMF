@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -96,7 +97,7 @@ export interface MockReq {
 
 export const passingTaskAudit = {
   status: 'completed', summary: 'task audit passed', outputFiles: [],
-  passed: true, coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] }, findings: [],
+  coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: [] }, findings: [],
 };
 
 export function createMockSandbox(
@@ -118,7 +119,7 @@ export function createMockSandbox(
         });
         return {
           exitCode: 0,
-          stdout: `\`\`\`aamf-json\n${JSON.stringify(json)}\n\`\`\``,
+          stdout: `\`\`\`aamf-json\n${JSON.stringify(await inspectDeferredAuditFixtureFiles(role, req, json))}\n\`\`\``,
           stderr: '',
           durationMs: 5,
           timedOut: false,
@@ -164,7 +165,7 @@ export function createFailCapableMockSandbox(
         }
         return {
           exitCode: 0,
-          stdout: `\`\`\`aamf-json\n${JSON.stringify(res.json ?? {})}\n\`\`\``,
+          stdout: `\`\`\`aamf-json\n${JSON.stringify(await inspectDeferredAuditFixtureFiles(role, req, res.json ?? {}))}\n\`\`\``,
           stderr: '',
           durationMs: 5,
           timedOut: false,
@@ -252,13 +253,10 @@ export function structuredGateFailure(finding: { readonly id: string; readonly f
   return { exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify(report)}\n`, stderr: finding.message, durationMs: 2, timedOut: false };
 }
 
-export const implDone = (taskId: string | undefined, files: string[], summary = 'ok') => ({
+export const implDone = (taskId: string | undefined, _files: string[], summary = 'ok') => ({
   status: 'completed',
   summary,
   taskId,
-  implementedFiles: files,
-  testFiles: files,
-  dischargedPlaceholders: [],
 });
 
 export function createStage3Harness(subdir: string) {
@@ -352,7 +350,6 @@ export function createStage3Harness(subdir: string) {
             ...(opts.submoduleSplits ? { submoduleSplits: opts.submoduleSplits } : {}),
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -364,7 +361,6 @@ export function createStage3Harness(subdir: string) {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: [`crates/${unitId}/src/lib.rs`], checkedSymbols: ['Spine'] },
             findings: [],
           };

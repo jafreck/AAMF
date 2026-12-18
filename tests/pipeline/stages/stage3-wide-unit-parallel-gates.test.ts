@@ -170,7 +170,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               };
             }
@@ -182,9 +181,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                   status: 'completed',
                   summary: 'spine',
                   taskId: req.taskId,
-                  implementedFiles: ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                 };
               }
 
@@ -203,9 +199,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                   status: 'completed',
                   summary: 'a fail',
                   taskId: req.taskId,
-                  implementedFiles: ['crates/wide/src/a.rs'],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                 };
               }
 
@@ -224,16 +217,13 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                   status: 'completed',
                   summary: 'b ok',
                   taskId: req.taskId,
-                  implementedFiles: ['crates/wide/src/b.rs'],
-                  testFiles: ['crates/wide/src/b.rs'],
-                  dischargedPlaceholders: [],
                 };
               }
 
               // Leaf 3 (c.c): depends on b.c -> must NEVER start once Leaf 1 has failed!
               if (req.prompt.includes('src/c.c')) {
                 leaf3Calls += 1;
-                return { status: 'completed', summary: 'c', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+                return { status: 'completed', summary: 'c', taskId: req.taskId, };
               }
 
               // Leaf 4 (d.c): in-flight attempt 1 fails AFTER Leaf 1 fails -> must NOT start attempt 2!
@@ -252,9 +242,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                   status: 'completed',
                   summary: 'd fail 1',
                   taskId: req.taskId,
-                  implementedFiles: ['crates/wide/src/d.rs'],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                 };
               }
 
@@ -265,12 +252,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                 if (activeReady === 4) releaseActiveReady();
                 await awaitBarrier(activeReadyPromise, 'stepb drain: 4 leaves active (leaf5)');
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'e requests local spine evolution',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'wide',
                     kind: 'additive',
@@ -279,7 +263,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                   },
                 };
               }
-              return { status: 'completed', summary: 'e attempt 2', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'e attempt 2', taskId: req.taskId, };
             }
             if (req.role === 'resolver') {
               // Inside evolveWideUnitSpine running on unit lease.path!
@@ -300,7 +284,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                 summary: 'evolved spine during drain',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: [],
-                modifiedFiles: ['crates/wide/src/spine.rs'],
               };
             }
             if (req.role === 'auditor' && req.taskId) return passingTaskAudit;
@@ -425,7 +408,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
             units: [{ id: 'proto', name: 'Proto', targetPath: 'crates/proto', sourceFiles: ['src/p1.c', 'src/p2.c', 'src/p3.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -438,10 +420,10 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
           activeLeaves -= 1;
           const stem = req.prompt.includes('src/p1.c') ? 'p1' : req.prompt.includes('src/p2.c') ? 'p2' : 'p3';
           await writeTargetFile(req.cwd, `crates/proto/src/${stem}.rs`, `pub fn ${stem}() -> i32 { 1 }\n#[test] fn t_${stem}() {}\n`);
-          return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [`crates/proto/src/${stem}.rs`], testFiles: [`crates/proto/src/${stem}.rs`], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: stem, taskId: req.taskId, };
         }
         if (req.role === 'auditor') {
-          return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/proto/src/p1.rs', 'crates/proto/src/p2.rs', 'crates/proto/src/p3.rs'], checkedSymbols: ['p1', 'p2', 'p3'] }, findings: [] };
+          return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/proto/src/p1.rs', 'crates/proto/src/p2.rs', 'crates/proto/src/p3.rs'], checkedSymbols: ['p1', 'p2', 'p3'] }, findings: [] };
         }
         return { status: 'completed', summary: 'ok', outputFiles: [] };
       }),
@@ -511,30 +493,26 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
               units: [{ id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             if (req.taskId === 'spine:wide') {
               await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', '// PREEXISTING_SPINE_LINT\npub struct Spine;\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs'], testFiles: ['crates/wide/src/lib.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, };
             }
             if (req.taskId === 'integrate:wide') {
               await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod a; pub mod b; pub mod c;\npub struct Spine;\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'int', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs'], testFiles: ['crates/wide/src/lib.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'int', taskId: req.taskId, };
             }
             if (req.prompt.includes('src/a.c')) {
               leafACalls += 1;
               if (leafACalls === 1) {
                 // Legitimate request mentioning a.rs in reason prose only (no wiring intent) -> MUST NOT be falsely rejected!
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'request spine helper',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'wide',
                     kind: 'additive',
@@ -544,19 +522,19 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
                 };
               }
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', 'pub fn fn_a() -> i32 { 1 }\n#[test] fn ta() {}\n');
-              return { status: 'completed', summary: 'a', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'a', taskId: req.taskId, };
             }
             const stem = req.prompt.includes('src/b.c') ? 'b' : 'c';
             await writeTargetFile(req.cwd, `crates/wide/src/${stem}.rs`, `pub fn fn_${stem}() -> i32 { 1 }\n#[test] fn t_${stem}() {}\n`);
-            return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [`crates/wide/src/${stem}.rs`], testFiles: [`crates/wide/src/${stem}.rs`], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: stem, taskId: req.taskId, };
           }
           if (req.role === 'resolver') {
             spineEvoCalls += 1;
             await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', '// PREEXISTING_SPINE_LINT\npub struct Spine;\nimpl Spine { pub(crate) fn shared_val(&self) -> i32 { 1 } }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'evolved spine', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/lib.rs'] };
+            return { status: 'completed', summary: 'evolved spine', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
-            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
+            return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },

@@ -45,7 +45,8 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     const pending = [{ id: 'stub-1' }, { id: 'stub-2' }];
     const authored = new Set(['units/core/src/impl.rs']);
     const audit = {
-      status: 'completed' as const, passed: true,
+      status: 'completed' as const,
+      findings: [],
       coverage: { checkedFiles: ['units/core/src/impl.rs', 'units/core/src/untouched.rs'], checkedSymbols: [] },
       placeholderWitnesses: [
         { obligationId: 'stub-1', targetPath: 'units/core/src/impl.rs' },
@@ -58,7 +59,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(verifyPlaceholderWitnesses(pending, authored, {
       ...audit, placeholderWitnesses: [...audit.placeholderWitnesses, audit.placeholderWitnesses[0]!],
     }).witnesses).toEqual([]);
-    expect(verifyPlaceholderWitnesses(pending, authored, { ...audit, passed: false }).witnesses).toEqual([]);
+    expect(verifyPlaceholderWitnesses(pending, authored, { ...audit, status: 'failed' }).witnesses).toEqual([]);
   });
 
   it('groups repair footprints, keeps ancestor/barrel barriers, and requires explicit evidenced closure', () => {
@@ -71,12 +72,13 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(groups.map((g) => g.map((f) => f.id))).toEqual([['a', 'c'], ['b'], ['d', 'e'], ['f']]);
     const prior = [finding('a', 'crates/core/src/a.rs'), finding('b', 'crates/core/src/b.rs')];
     const audit = {
-      passed: true, status: 'completed' as const,
+      status: 'completed' as const,
+      findings: [],
       coverage: { checkedFiles: ['crates/core/src/a.rs'], checkedSymbols: [] },
       verdicts: [{ findingId: 'a', status: 'confirmed-fixed' as const, evidence: 'checked crates/core/src/a.rs' }],
     };
     expect(reconcileAuditVerdicts(prior, [], audit).map((f) => f.id)).toEqual(['b']);
-    expect(reconcileAuditVerdicts(prior, [], { ...audit, passed: false })).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, status: 'failed' })).toEqual(prior);
     expect(reconcileAuditVerdicts(prior, [], { ...audit, coverage: { checkedFiles: [], checkedSymbols: [] } })).toEqual(prior);
     expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, evidence: 'ok' }] })).toEqual(prior);
     expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, status: 'incomplete' }] })).toEqual(prior);

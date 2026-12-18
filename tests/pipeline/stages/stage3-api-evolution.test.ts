@@ -66,32 +66,28 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             if (req.unitId === 'core') {
               await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'core', taskId: req.taskId, };
             }
             if (req.unitId === 'dep-a') {
               await writeTargetFile(req.cwd, 'crates/dep-a/src/dep_a.rs', '// CALLS_V1_CORE\npub fn dep_a_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'dep-a', taskId: req.taskId, implementedFiles: ['crates/dep-a/src/dep_a.rs'], testFiles: ['crates/dep-a/src/dep_a.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'dep-a', taskId: req.taskId, };
             }
             if (req.unitId === 'top') {
               await writeTargetFile(req.cwd, 'crates/top/src/top.rs', 'pub fn top_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'top', taskId: req.taskId, implementedFiles: ['crates/top/src/top.rs'], testFiles: ['crates/top/src/top.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'top', taskId: req.taskId, };
             }
             depBImplCalls += 1;
             if (depBImplCalls === 1) {
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'Need breaking signature change on core',
                 taskId: req.taskId,
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: {
                   targetUnit: 'core',
                   kind: 'breaking',
@@ -101,20 +97,20 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
               };
             }
             await writeTargetFile(req.cwd, 'crates/dep-b/src/dep_b.rs', 'pub fn dep_b_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'dep-b', taskId: req.taskId, implementedFiles: ['crates/dep-b/src/dep_b.rs'], testFiles: ['crates/dep-b/src/dep_b.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'dep-b', taskId: req.taskId, };
           }
           if (req.role === 'resolver') {
             if (req.prompt.includes('Breaking API Co-Evolution Scope')) {
               sawCoEvolutionResolverPrompt = true;
               await writeTargetFile(req.cwd, 'crates/dep-a/src/dep_a.rs', '// UPDATED_FOR_V2_CORE\npub fn dep_a_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'co-evolved dep-a', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/dep-a/src/dep_a.rs'] };
+              return { status: 'completed', summary: 'co-evolved dep-a', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// V2_BREAKING\npub fn core_fn(_ctx: usize, x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'evolved core to v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+            return { status: 'completed', summary: 'evolved core to v2', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
             const uid = req.unitId ?? 'core';
-            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: ['fn'] }, findings: [] };
+            return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: ['fn'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
@@ -292,7 +288,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -302,12 +297,9 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           implCount.set(uid, c);
           if ((uid === 'app1' || uid === 'app2') && c === 1) {
             return {
-              status: 'needs-review',
+              status: 'failed',
               summary: `request evo on ${uid === 'app1' ? 'core' : 'vfs'}`,
               taskId: req.taskId,
-              implementedFiles: [],
-              testFiles: [],
-              dischargedPlaceholders: [],
               apiChangeRequest: {
                 targetUnit: uid === 'app1' ? 'core' : 'vfs',
                 kind: 'additive',
@@ -317,7 +309,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
             };
           }
           await writeTargetFile(req.cwd, `crates/${uid}/src/${uid}.rs`, `pub fn ${uid}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-          return { status: 'completed', summary: uid, taskId: req.taskId, implementedFiles: [`crates/${uid}/src/${uid}.rs`], testFiles: [`crates/${uid}/src/${uid}.rs`], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: uid, taskId: req.taskId, };
         }
         if (req.role === 'resolver') {
           activeEvoResolvers += 1;
@@ -328,11 +320,11 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           activeEvoResolvers -= 1;
           const uid = req.unitId!;
           await writeTargetFile(req.cwd, `crates/${uid}/src/${uid}.rs`, `pub fn ${uid}_fn(x: i32) -> i32 { x }\npub fn helper() -> i32 { 1 }\n#[test] fn t() {}\n`);
-          return { status: 'completed', summary: `evolved ${uid}`, resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [`crates/${uid}/src/${uid}.rs`] };
+          return { status: 'completed', summary: `evolved ${uid}`, resolvedFindingIds: [], unresolvedFindingIds: [], };
         }
         if (req.role === 'auditor') {
           const uid = req.unitId ?? 'core';
-          return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] };
+          return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] };
         }
         return { status: 'completed', summary: 'ok', outputFiles: [] };
       }),
@@ -401,7 +393,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           ],
           patterns: '# Patterns',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         };
       }
@@ -410,27 +401,27 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         const tid = req.taskId!;
         if (uid === 'core') {
           await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_f(x: i32) -> i32 { x }\n#[test] fn tc() {}\n');
-          return { status: 'completed', summary: 'core', taskId: tid, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'core', taskId: tid, };
         }
         if (uid === 'mid') {
           await writeTargetFile(req.cwd, 'crates/mid/src/mid.rs', 'pub fn mid_f(x: i32) -> i32 { x }\n#[test] fn tm() {}\n');
-          return { status: 'completed', summary: 'mid', taskId: tid, implementedFiles: ['crates/mid/src/mid.rs'], testFiles: ['crates/mid/src/mid.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'mid', taskId: tid, };
         }
         if (!firstAppTask) firstAppTask = tid;
         if (isResume) run2AppTasks.push(tid);
         if (tid === firstAppTask) {
           await writeTargetFile(req.cwd, 'crates/app/src/app1.rs', 'pub fn app1_f(x: i32) -> i32 { x }\n#[test] fn ta1() {}\n');
-          return { status: 'completed', summary: 'app1', taskId: tid, implementedFiles: ['crates/app/src/app1.rs'], testFiles: ['crates/app/src/app1.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'app1', taskId: tid, };
         }
         if (crashSecondAppTask) throw new Error('crash mid-app');
         const coreContent = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
         app2SawEvolvedCore = coreContent.includes('pub fn evolved_helper');
         await writeTargetFile(req.cwd, 'crates/app/src/app2.rs', 'pub fn app2_f(x: i32) -> i32 { x }\n#[test] fn ta2() {}\n');
-        return { status: 'completed', summary: 'app2', taskId: tid, implementedFiles: ['crates/app/src/app2.rs'], testFiles: ['crates/app/src/app2.rs'], dischargedPlaceholders: [] };
+        return { status: 'completed', summary: 'app2', taskId: tid, };
       }
       if (req.role === 'auditor') {
         const uid = req.unitId ?? 'core';
-        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] }, findings: [] };
+        return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] }, findings: [] };
       }
       return { status: 'completed', summary: 'ok', outputFiles: [] };
     };
@@ -661,7 +652,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
               summary: `round ${resolverCalls}`,
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/core/src/lib.rs'],
             };
           },
           async (req) => {

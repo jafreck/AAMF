@@ -70,8 +70,12 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
   const blockingFindingsById = new Map(batch.findings.map((f) => [f.id, f]));
   const totalPackages = batch.packages.length;
   const pkg = batch.packages[wpIdx]!;
+  const packageAttempt = 1 + new Set(pkg.findingIds.flatMap(id =>
+    (findingHistory[id] ?? []).filter(entry => entry.workPackageId === pkg.id).map(entry => entry.round),
+  )).size;
   const { repair } = getMigrationPolicy(ctx);
   const cold = batch.verification === 'cold';
+  const resolverProfile = pkg.ownership ? 'wave' : cold ? 'local' : 'workspace';
   const findingLabel = batch.verification ? 'Assigned Verification Findings'
     : kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings';
   const disposition = (result: Awaited<ReturnType<typeof launchStageAgent<'resolver'>>>) => repair.disposition({
@@ -146,11 +150,15 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
 
         const rawFindingLines = assignedFindings.map(formatRawFindingBlock);
 
-        const extraSections: Record<string, string> = {
-          [`Stage ${stage} Full-Workspace Architectural Remediation`]: [
-            'You are executing in **Full-Workspace Mode** with write access to ALL compilation units and workspace manifests.',
+        const jobDirectives: Record<string, string> = pkg.ownership ? {
+          'Stage 4 Parallel Wave Repair Contract': [
+            `Primary owned path(s) for this cluster: ${pkg.affectedPaths.map((path) => `\`${path}\``).join(', ')}`,
+            `**Sibling-cluster owned path(s) — DO NOT EDIT:** ${pkg.ownership.siblingPaths.map((path) => `\`${path}\``).join(', ')}`,
+            ...(ctx.spec.target.commands.lint ? [`Before finishing, run workspace lint (\`${ctx.spec.target.commands.lint}\`).`] : []),
+          ].join('\n'),
+        } : {
+          [`Stage ${stage} ${cold ? 'Cold Verification Repair' : 'Full-Workspace Architectural Remediation'}`]: [
             '**Cross-unit refactoring of internal traits, locking/ownership seams, and shared helpers is explicitly authorized.**',
-            '**NEVER emit `apiChangeRequest`** — edit upstream and downstream units directly so the root cause is fixed cleanly across the shared seam.',
             'Do NOT bolt on per-callsite band-aid caches, snapshots, stubs, test-specific special cases, or suppressions when refactoring the shared internal seam solves the defect class cleanly.',
             ...(kind === 'audit'
               ? [
@@ -159,15 +167,10 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
               : []),
             'Ensure workspace build, lint, and tests pass cleanly before finishing.',
           ].join('\n'),
-          ...(pkg.ownership ? {
-            'Stage 4 Parallel Wave Assignment': pkg.designBrief,
-            'Stage 4 Parallel Wave Repair Contract': [
-              `Primary owned path(s) for this cluster: ${pkg.affectedPaths.map((path) => `\`${path}\``).join(', ')}`,
-              `**Sibling-cluster owned path(s) — DO NOT EDIT:** ${pkg.ownership.siblingPaths.map((path) => `\`${path}\``).join(', ')}`,
-              'Report assigned findings that need out-of-scope edits in blockedFindings with reason "ownership" and the exact requiredPaths.',
-              ...(ctx.spec.target.commands.lint ? [`Before finishing, run workspace lint (\`${ctx.spec.target.commands.lint}\`).`] : []),
-            ].join('\n'),
-          } : { [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n') }),
+        };
+        const extraSections: Record<string, string> = {
+          ...(pkg.ownership ? { 'Stage 4 Parallel Wave Assignment': pkg.designBrief }
+            : { [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n') }),
           [findingLabel]: rawFindingLines.join('\n'),
           ...batch.promptSections,
         };
@@ -178,12 +181,10 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           extraSections['Upstream Source Reference Snippets'] = sourceRefSnippetsSection;
         }
         if (kind === 'oracle' && diagLogPath && failureSummaryPath && failureManifestPath) {
-          extraSections['Full Untruncated Verification Log & Failure Map'] = [
+          jobDirectives['Full Untruncated Verification Log & Failure Map'] = [
             `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`)`,
             `- Full untruncated verification/oracle log: \`${diagLogPath}\``,
-            ...(batch.verification === 'manifest-only' ? [
-              '- Use the grouped failures to select a fast targeted repro (one test or filtered case) while iterating, then run the full suite.',
-            ] : []),
+            '- Use the grouped failures to select a fast targeted repro (one test or filtered case) while iterating, then run the full suite.',
           ].join('\n');
         }
         if (historySection) {
@@ -194,6 +195,8 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           const attempt = cold ? localAttempt : globalRound;
           const prompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
+            resolverProfile,
+            jobDirectives,
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
             taskContext: { extraSections },
             diagnosticPack: {
@@ -212,6 +215,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
             workspace: lease,
             readOnlyDirs: roundDiagDir ? [roundDiagDir] : [],
             attempt,
+            modelAttempt: packageAttempt + localAttempt - 1,
             ...(cold ? { retryKind: 'localized-fix' as const } : {}),
           });
         };
@@ -237,7 +241,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
         }
 
         const initialOutput = resolved.ok ? resolved.output : resolved.output!;
-        if (initialOutput.apiChangeRequest) ctx.logger.warn(`Stage ${stage} WP ${pkg.id} ignored unsupported workspace API-change request`);
         const reported = input.validateOwnershipReport?.(pkg, initialOutput);
         if (reported?.length) input.persistOwnershipReport(wpIdx, reported);
         let resolverSummary = initialOutput.summary;
@@ -320,27 +323,18 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           );
           const gatePack = buildDiagnosticPack(verifyCheck.results);
 
-          const retryExtraSections: Record<string, string> = {
-            [`Stage ${stage} Work Package Gate Repair Retry`]: [
-              `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed verification gate(s): ${failedNames || 'unknown'} (retry ${retryIdx + 1}/${maxGateRetries}).`,
-              `Fix the policy, build, lint, test${kind === 'audit' && !deferOracleToWaveEnd ? ', or oracle' : ''} errors in-place **while preserving the full architectural remediation described below** — never revert the audit/oracle fix or weaken assertions just to make verification green.`,
-              '**Do NOT emit `apiChangeRequest`.**',
-            ].join('\n'),
-            [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n'),
-            [findingLabel]: rawFindingLines.join('\n'),
-            ...batch.promptSections,
-          };
-          if (sourceContextSection) {
-            retryExtraSections['Upstream Source Context'] = sourceContextSection;
-          }
-          if (sourceRefSnippetsSection) {
-            retryExtraSections['Upstream Source Reference Snippets'] = sourceRefSnippetsSection;
-          }
-
           const retryPrompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
+            resolverProfile: 'local',
+            jobDirectives: {
+              ...jobDirectives,
+              [`Stage ${stage} Work Package Gate Repair Retry`]: [
+                `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed verification gate(s): ${failedNames || 'unknown'} (retry ${retryIdx + 1}/${maxGateRetries}).`,
+                `Fix the policy, build, lint, test${kind === 'audit' && !deferOracleToWaveEnd ? ', or oracle' : ''} errors in-place **while preserving the full architectural remediation described below** — never revert the audit/oracle fix or weaken assertions just to make verification green.`,
+              ].join('\n'),
+            },
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-            taskContext: { extraSections: retryExtraSections },
+            taskContext: { extraSections },
             diagnosticPack: {
               attempt: cold ? attemptsUsed + retryIdx + 1 : retryIdx + 1,
               reason: `Stage ${stage} WP ${pkg.id} verification failure (${failedNames})`,
@@ -366,6 +360,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
             workspace: lease,
             readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
             attempt: cold ? attemptsUsed + retryIdx + 1 : retryIdx + 1,
+            modelAttempt: packageAttempt + attemptsUsed + retryIdx,
             retryKind: 'localized-fix',
           });
           const retryDecision = disposition(repaired);

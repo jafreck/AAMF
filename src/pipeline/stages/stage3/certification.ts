@@ -33,6 +33,7 @@ import {
   runShardedUnitAuditSweep,
   type AuditSweepResult,
 } from './certification-audit.js';
+import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from './deferred-audit.js';
 import {
   dispatchPendingAuditRequests,
   runUnitDeterministicGatePhase,
@@ -393,6 +394,20 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
     auditWip = post.nextAuditWip;
   }
 
+  const required = deferredTaskAuditPaths(ctx, unit.id);
+  if (remainingFindings.length === 0 && required.size > 0) {
+    const entries = await ctx.gitRepo.readTreeEntries(runtime.activeTreeOid);
+    const uncovered = uncoveredDeferredAuditPaths(runtime.generation, required, entries, latestAuditResults);
+    if (uncovered.length > 0) {
+      const finding: GateFinding = {
+        id: `positive-evidence:deferred-task-audit:${unit.id}`,
+        category: 'semantic-audit-incomplete-coverage',
+        severity: 'critical',
+        message: `No verified deferred-task coverage matches the final unit tree for: ${uncovered.join(', ')}`,
+      };
+      remainingFindings = [finding];
+    }
+  }
   return finalizeUnitCertification(runtime, remainingFindings, latestAuditResults);
 }
 import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';

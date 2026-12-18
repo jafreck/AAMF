@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -217,7 +218,8 @@ export function createMockSandbox(
           readableRoots: req.readableRoots,
           env: req.env,
         });
-        const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
+        const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -289,7 +291,6 @@ export function makeStandardAgentHandler(
           units,
           patterns: '# Patterns\nIdiomatic target code.',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         },
       };
@@ -310,9 +311,6 @@ export function makeStandardAgentHandler(
           status: 'completed',
           summary: `Implemented ${taskId}`,
           taskId,
-          implementedFiles: [targetFile],
-          testFiles: [targetFile],
-          dischargedPlaceholders: [],
         },
       };
     }
@@ -322,7 +320,6 @@ export function makeStandardAgentHandler(
           status: 'completed',
           summary: 'Audit passed',
           outputFiles: [],
-          passed: true,
           coverage: {
             checkedFiles: [req.unitId ? `crates/${req.unitId}/src/lib.rs` : 'Cargo.toml'],
             checkedSymbols: ['fn'],
@@ -337,7 +334,6 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'E2E tests added',
-          suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: units.map((u) => u.id), scenarios: ['smoke'] }],
         },
       };
     }
@@ -347,7 +343,6 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'Docs added',
-          documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
         },
       };
     }
@@ -357,7 +352,6 @@ export function makeStandardAgentHandler(
         summary: 'Resolved issue',
         resolvedFindingIds: ['resolved-1'],
         unresolvedFindingIds: [],
-        modifiedFiles: [],
       },
     };
   };

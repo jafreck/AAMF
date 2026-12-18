@@ -120,9 +120,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             status: 'completed',
             summary: `Implemented ${stem}`,
             taskId,
-            implementedFiles: [targetFile],
-            testFiles: [targetFile],
-            dischargedPlaceholders: [],
           },
         };
       },
@@ -226,9 +223,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             status: 'completed',
             summary: `Impl ${stem}`,
             taskId: req.taskId!,
-            implementedFiles: [targetFile],
-            testFiles: [targetFile],
-            dischargedPlaceholders: [],
           },
         };
       },
@@ -334,9 +328,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             status: 'completed',
             summary: `Gen-1 impl ${stem}`,
             taskId: req.taskId!,
-            implementedFiles: [targetFile],
-            testFiles: [targetFile],
-            dischargedPlaceholders: [],
           },
         };
       },
@@ -445,9 +436,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
               status: 'completed',
               summary: 'u1 impl with internal shared facade',
               taskId,
-              implementedFiles: ['crates/u1/src/a.rs', 'crates/u1/src/shared_facade.rs'],
-              testFiles: ['crates/u1/src/a.rs'],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -463,9 +451,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
               status: 'completed',
               summary: 'u2 impl',
               taskId,
-              implementedFiles: ['crates/u2/src/b.rs'],
-              testFiles: ['crates/u2/src/b.rs'],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -480,9 +465,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             status: 'completed',
             summary: 'u3 impl',
             taskId,
-            implementedFiles: ['crates/u3/src/c.rs'],
-            testFiles: ['crates/u3/src/c.rs'],
-            dischargedPlaceholders: [],
           },
         };
       },
@@ -499,7 +481,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             summary: 'Fixed unit lint issue in u2',
             resolvedFindingIds: ['unit-lint-1'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u2/src/b.rs'],
           },
         };
       },
@@ -508,7 +489,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
           status: 'completed',
           summary: 'Audit passed',
           outputFiles: [],
-          passed: true,
           coverage: {
             checkedFiles: [req.unitId ? `crates/${req.unitId}/src/lib.rs` : 'Cargo.toml'],
             checkedSymbols: ['fn'],
@@ -598,9 +578,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             status: 'completed',
             summary: 'Implemented calc (initial)',
             taskId: req.taskId!,
-            implementedFiles: ['crates/u1/src/calc.rs'],
-            testFiles: ['crates/u1/src/calc.rs'],
-            dischargedPlaceholders: [],
           },
         };
       },
@@ -619,7 +596,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
               summary: 'Resolver attempt 1 (breaks tests)',
               resolvedFindingIds: ['oracle-1'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/calc.rs'],
             },
           };
         }
@@ -635,7 +611,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
             summary: 'Resolver attempt 2 (all gates green)',
             resolvedFindingIds: ['oracle-1', 'test-1'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/calc.rs'],
           },
         };
       },

@@ -526,7 +526,8 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
 
   // The ledger is chronological. Only a later pass for the same audit scope supersedes a rejection.
   const failedOnFinal = finalResults.filter((r, index) => {
-    if (r.passed) return false;
+    if (r.passed || (r.deferred && r.findings.length === 0 && r.gateName.startsWith('task-audit:')
+      && r.evidence?.['gateKind'] === 'semantic-audit' && r.evidence['status'] === 'deferred')) return false;
     if (index < lastPassingOracle && r.evidence?.['gateKind'] === 'oracle'
       && r.findings.length && r.findings.every((f) => f.category === 'oracle-mutation-invalid')
       && r.evidence['verificationProfileId'] === finalResults[lastPassingOracle]?.evidence?.['verificationProfileId']) return false;

@@ -31,8 +31,9 @@ import {
 } from '../spec/schema.js';
 import { resolveLanguageMetadata } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
+import { dirname, join } from 'node:path';
 import { resolveTemplatePath } from './roles.js';
-import { renderSchemaSummary } from './role-schemas.js';
+import { renderSchemaSummary, RESOLVER_PROFILES, type ResolverProfile } from './role-schemas.js';
 
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
 export const STAGE3_MAX_DYNAMIC_BYTES = 192 * 1024;
@@ -88,6 +89,10 @@ export interface DiagnosticPack {
 
 export interface AssemblePromptRequest {
   readonly role: AgentRole;
+  readonly resolverProfile?: ResolverProfile;
+  readonly repairOutputOnly?: boolean;
+  /** Host-owned scope directives, not untrusted model or tool data. */
+  readonly jobDirectives?: Readonly<Record<string, string>>;
   /** Optional unit identifier for Layer 2 prefix caching across tasks in the same unit. */
   readonly unitId?: string;
   /** Unit-invariant inputs for Layer 2. If omitted when `unitId` is cached, reuses the cached Layer 2. */
@@ -103,6 +108,8 @@ export interface AssemblePromptRequest {
 }
 
 export interface AssembledPrompt {
+  readonly resolverProfile?: ResolverProfile;
+  readonly repairOutputOnly?: boolean;
   readonly systemPrefix: string;
   readonly unitPrefix: string;
   readonly dynamicSuffix: string;
@@ -432,10 +439,13 @@ function compileLayer3(
 ): string {
   const maxBytes = request.maxDynamicBytes ?? defaultMaxBytes;
   const coverage = request.taskContext?.sourceCoverage;
-  const assignment = coverage?.length ? compileAssignedCoverage(coverage) : '';
+  const assignment = [
+    ...(coverage?.length ? [compileAssignedCoverage(coverage)] : []),
+    ...Object.entries(request.jobDirectives ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
+  ].join('\n\n');
   const assignmentBytes = Buffer.byteLength(assignment, 'utf-8');
   if (assignmentBytes > maxBytes) {
-    throw new RangeError(`Assigned source coverage requires ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
+    throw new RangeError(`Assigned source coverage and job directives require ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
   }
   const optionalBudget = maxBytes - (assignment ? assignmentBytes + 2 : 0);
   if (optionalBudget <= 0) return assignment;
@@ -515,7 +525,7 @@ export class PromptAssembler {
   private readonly languagePack: LanguagePackMetadata;
   private readonly templateRoot?: string;
   private readonly defaultMaxDynamicBytes: number;
-  private readonly layer1Cache = new Map<AgentRole, CachedLayer>();
+  private readonly layer1Cache = new Map<AgentRole | ResolverProfile | 'implementer-recovery', CachedLayer>();
   private readonly layer2ByRoleUnit = new Map<string, CachedUnitLayer>();
   private readonly layer2ByUnit = new Map<string, CachedUnitLayer>();
 
@@ -527,11 +537,17 @@ export class PromptAssembler {
   }
 
   /** Compile (or retrieve from cache) the immutable Layer 1 system prefix for `role`. */
-  async getLayer1(role: AgentRole): Promise<CachedLayer> {
-    const cached = this.layer1Cache.get(role);
+  async getLayer1(role: AgentRole, resolverProfile?: ResolverProfile, repairOutputOnly = false): Promise<CachedLayer> {
+    if (role === 'resolver' ? !resolverProfile || !Object.hasOwn(RESOLVER_PROFILES, resolverProfile) : resolverProfile !== undefined) {
+      throw new Error('Exactly resolver prompts require a valid resolver job profile');
+    }
+    if (repairOutputOnly && role !== 'implementer') throw new Error('Trailer recovery is only for implementers');
+    const key = repairOutputOnly ? 'implementer-recovery' : resolverProfile ?? role;
+    const cached = this.layer1Cache.get(key);
     if (cached) return cached;
 
-    const templatePath = resolveTemplatePath(role, this.templateRoot);
+    const roleTemplatePath = resolveTemplatePath(role, this.templateRoot);
+    const templatePath = repairOutputOnly ? join(dirname(roleTemplatePath), 'implementer-recovery.md') : roleTemplatePath;
     const rawTemplate = await readFile(templatePath, 'utf-8');
     if (/^---\r?\n/.test(rawTemplate)) {
       throw new Error(`Role template "${role}" must not contain YAML front matter`);
@@ -543,7 +559,8 @@ export class PromptAssembler {
     const parts: string[] = [
       AAMF_EXECUTION_CONTRACT,
       rawTemplate.trim(),
-      renderSchemaSummary(role),
+      ...(resolverProfile ? [(await readFile(join(dirname(templatePath), 'resolver-jobs', `${resolverProfile}.md`), 'utf-8')).trim()] : []),
+      renderSchemaSummary(role, resolverProfile, repairOutputOnly),
       compilePolicySection(this.spec),
       compileLanguageHintsSection(this.spec, this.languagePack),
     ];
@@ -556,7 +573,7 @@ export class PromptAssembler {
       text,
       sha256: sha256Hex(text),
     });
-    this.layer1Cache.set(role, entry);
+    this.layer1Cache.set(key, entry);
     return entry;
   }
 
@@ -618,7 +635,7 @@ export class PromptAssembler {
 
   /** Assemble all 3 layers into an immutable, prefix-cache-first prompt payload. */
   async assemble(request: AssemblePromptRequest): Promise<AssembledPrompt> {
-    const layer1 = await this.getLayer1(request.role);
+    const layer1 = await this.getLayer1(request.role, request.resolverProfile, request.repairOutputOnly);
     const layer2 = this.resolveLayer2(request.role, request.unitId, request.unit);
     const dynamicSuffix = compileLayer3(this.spec, request, this.defaultMaxDynamicBytes);
 
@@ -629,6 +646,8 @@ export class PromptAssembler {
     const estimatedTokens = Math.ceil(Buffer.byteLength(combinedPrompt, 'utf-8') / 4);
 
     return Object.freeze({
+      ...(request.resolverProfile ? { resolverProfile: request.resolverProfile } : {}),
+      ...(request.repairOutputOnly ? { repairOutputOnly: true } : {}),
       systemPrefix: layer1.text,
       unitPrefix: layer2.text,
       dynamicSuffix,

@@ -129,6 +129,12 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 
 Use `sourceExtension` for generated target paths and `sourceExtensions` for additional recognized suffixes. Use `unitRootBarrels` for protected paths relative to a unit, and `moduleEntryNames` for entry basenames that can occur in nested modules. `promptHints.spineVisibility` and `promptHints.testRaceRepair` supply wide-unit guidance when the toolchain needs it. Tool report and manifest parsers are implemented in a code-backed [Language Pack](architecture.md#shared-services).
 
+### Agent runtime and routing
+
+- The Copilot adapter requires non-interactive piped input, verified with Copilot CLI `1.0.128`. A custom `agents.cliCommand` must preserve stdin and support the adapter's CLI flags. AAMF does not retry by placing the prompt in argv.
+- Resolver jobs have matched prompts and output schemas. Local repairs, wave workers and merge reconciliation default to the balanced tier; architectural, API and broader workspace jobs start at frontier. `agents.byRole` can override the default tier, and `agents.retryEscalation` applies to repeat attempts of the job, not to unrelated work that happens in a later stage round.
+- Agent trailers are validated before use. `status: "failed"` can carry validated partial evidence, but an invalid trailer or a transport failure cannot supply evidence of a pass. Output fields that a job cannot consume are rejected.
+
 ### Structured verification evidence
 
 - Test commands use the Language Pack's selected reporter unless `target.commands.testRunner` or `unitTestRunner` overrides it. Supported adapters include `node`, `cargo`, `go`, `vitest`, `jest`, `pytest`, and `dotnet`. For commands using a different tool than the pack's default, select the matching adapter explicitly. Plain human-readable summaries never count as a passing test result. Unsupported or incomplete reports fail test verification unless explicitly waived.

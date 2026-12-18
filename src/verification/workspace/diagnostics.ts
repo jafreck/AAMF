@@ -167,24 +167,19 @@ export function auditorOutputToGateResult(
   tier: 1 | 2 | 3,
   treeOid: string,
   durationMs: number,
-  output: {
-    readonly passed: boolean;
-    readonly summary: string;
-    readonly coverage: { readonly checkedFiles: readonly string[]; readonly checkedSymbols: readonly string[] };
-    readonly findings: readonly GateResult['findings'][number][];
-    readonly apiChangeRequest?: unknown;
-  },
+  output: AuditorOutput,
 ): GateResult {
+  const passed = auditorReportsNoBlockers(output);
   return {
     gateName,
     tier,
-    passed: output.passed,
+    passed,
     treeOid,
     durationMs,
     findings: [...output.findings],
     evidence: {
       gateKind: 'semantic-audit',
-      status: output.passed ? 'passed' : 'failed',
+      status: passed ? 'passed' : 'failed',
       summary: output.summary,
       checkedFiles: [...output.coverage.checkedFiles],
       checkedSymbols: [...output.coverage.checkedSymbols],
@@ -192,3 +187,4 @@ export function auditorOutputToGateResult(
     },
   };
 }
+import { auditorReportsNoBlockers, type AuditorOutput } from '../../agents/role-schemas.js';

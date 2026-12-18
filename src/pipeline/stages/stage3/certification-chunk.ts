@@ -63,6 +63,7 @@ export async function resolveAuditFindingChunk(
   const allowedPaths = policyEngine.unit.repairPaths(unit, paths);
   const resolverPrompt = await ctx.promptAssembler.assemble({
     role: 'resolver',
+    resolverProfile: 'scoped',
     unitId: unit.id,
     taskContext: {
       targetFiles: allowedPaths,
@@ -218,12 +219,13 @@ export async function resolveAuditFindingChunk(
     );
     const repairPrompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
+      resolverProfile: 'scoped-local',
       unitId: unit.id,
       taskContext: {
         targetFiles: [unit.targetPath],
         extraSections: {
           'Preserve Semantic Fixes':
-            'Your semantic audit fixes are already materialized in this worktree. Keep all semantic fixes intact and make ONLY the minimal edits needed to fix the deterministic build/test/lint errors below. Do NOT emit `apiChangeRequest`.',
+            'Your semantic audit fixes are already materialized in this worktree.',
         },
       },
       diagnosticPack: {
@@ -240,7 +242,7 @@ export async function resolveAuditFindingChunk(
       worktreePath: repairLease.path,
       cacheDir: repairLease.cacheDir,
       env: repairLease.env,
-      attempt: round + repairAttempt,
+      attempt: repairAttempt,
       label: `Unit audit deterministic repair: ${unit.id}${chunkLabel}`,
       meta: { round, repairAttempt, phase: 'audit-det-repair' },
       ...(isolated ? { writablePaths: allowedPaths.map((path) => join(repairLease.path, path)) } : {}),

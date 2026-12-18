@@ -222,7 +222,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
             json: {
               status: 'completed',
               summary: 'Introduced regression',
-              documents: [],
             },
           };
         },
@@ -330,9 +329,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               status: 'completed',
               summary: 'initial impl',
               taskId: req.taskId!,
-              implementedFiles: ['crates/u1/src/core.rs'],
-              testFiles: ['crates/u1/src/core.rs'],
-              dischargedPlaceholders: [],
             },
           };
         },
@@ -344,7 +340,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
                 status: 'completed',
                 summary: 'contested parity debt',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   {
@@ -364,7 +359,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               status: 'completed',
               summary: 'stage4 cross-unit audit clean',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
               verdicts: [{
                 findingId: 'audit-debt:u1:parity:crates/u1/src/core.rs:edge_case',
@@ -389,7 +383,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
                 summary: 'stage3 tuned',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/u1/src/core.rs:edge_case'],
-                modifiedFiles: ['crates/u1/src/core.rs'],
               },
             };
           }
@@ -399,8 +392,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           if (
             (req.prompt.includes('Stage 4 Full-Workspace Repair Contract')
               || req.prompt.includes('Stage 4 Full-Workspace Architectural Remediation'))
-            && (req.prompt.includes('DO NOT emit `apiChangeRequest`')
-              || req.prompt.includes('NEVER emit `apiChangeRequest`'))
+            && (req.prompt.includes('Local diagnostic repair') || req.prompt.includes('Workspace remediation'))
           ) {
             sawFullWorkspaceContract = true;
           }
@@ -426,11 +418,10 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
             // Ignored apiChangeRequest with ZERO edits -> stall 1/2, should retry with history!
             return {
               json: {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'mistakenly emitted apiChangeRequest in stage4',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['oracle'],
-                modifiedFiles: [],
                 apiChangeRequest: {
                   targetUnit: 'u1',
                   kind: 'additive',
@@ -453,7 +444,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
                 summary: 'partial progress: 1 of 3 missing symbols fixed',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['oracle'],
-                modifiedFiles: ['crates/u1/src/core.rs'],
               },
             };
           }
@@ -469,7 +459,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
                 summary: 'incremental progress: 2 of 3 fixed',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['oracle'],
-                modifiedFiles: ['crates/u1/src/core.rs'],
               },
             };
           }
@@ -484,7 +473,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               summary: 'all missing symbols resolved',
               resolvedFindingIds: ['oracle'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/core.rs'],
             },
           };
         },
@@ -571,11 +559,10 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           stallResolverCalls += 1;
           return {
             json: {
-              status: 'needs-review',
+              status: 'failed',
               summary: 'stalled with zero edits',
               resolvedFindingIds: [],
               unresolvedFindingIds: ['oracle'],
-              modifiedFiles: [],
             },
           };
         },
@@ -692,7 +679,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               summary: `multi-step edit ${multiStepCalls}`,
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/core.rs'],
             },
           };
         },
@@ -766,7 +752,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
                   summary: `edit ${unchangedEditCalls}`,
                   resolvedFindingIds: [],
                   unresolvedFindingIds: [],
-                  modifiedFiles: ['crates/u1/src/core.rs'],
                 },
               };
             },
@@ -830,7 +815,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               summary: 'should not be called',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         },
@@ -902,7 +886,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               summary: 'fixed diff oracle',
               resolvedFindingIds: ['oracle-verify:differential-failed'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/core.rs'],
             },
           };
         },

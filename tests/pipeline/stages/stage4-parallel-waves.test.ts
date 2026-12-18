@@ -77,7 +77,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'Fixed alpha cluster',
               resolvedFindingIds: ['alpha'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
             },
           };
         }
@@ -93,7 +92,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
             summary: 'Fixed beta cluster',
             resolvedFindingIds: ['beta'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
           },
         };
       },
@@ -197,7 +195,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'wave edit',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
             },
           };
         }
@@ -221,7 +218,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'reconciled beta onto alpha cleanly',
               resolvedFindingIds: ['beta'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
             },
           };
         }
@@ -320,7 +316,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'wave edit',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         }
@@ -343,7 +338,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'fixed beta post-merge regression cleanly',
               resolvedFindingIds: ['beta'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u2/src/impl_u2.rs'],
             },
           };
         }
@@ -438,7 +432,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'unexpected serial',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         }
@@ -456,7 +449,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'Fixed alpha',
               resolvedFindingIds: ['alpha'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
             },
           };
         }
@@ -473,7 +465,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
             summary: 'Fixed beta',
             resolvedFindingIds: ['beta'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
           },
         };
       },
@@ -576,7 +567,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
             summary: 'wave edit',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: [],
           },
         };
       },
@@ -670,7 +660,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
               summary: 'Fixed clippy unused_mut warning',
               resolvedFindingIds: ['lint'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u2/src/impl_u2.rs'],
             },
           };
         }
@@ -685,7 +674,6 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
             summary: 'wave fix',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: [],
           },
         };
       },

@@ -13,6 +13,7 @@ import {
 } from '../../../workspace/index.js';
 import { bestEffortCleanup, bestEffortObservability } from '../../../util/error-policy.js';
 import { runUnitDeterministicGates } from './certification.js';
+import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from './deferred-audit.js';
 import { prepareVerificationTree, verificationLockfileCommand } from '../../../verification/workspace/prepare.js';
 import {
   computeProfileFingerprint,
@@ -44,6 +45,13 @@ export async function publishCertifiedUnit(
   }
 
   const pureTreeOid = asTreeOid(state.currentUnitTreeOid);
+  const deferredPaths = gateOutcome.certStatus === 'certified' ? deferredTaskAuditPaths(ctx, unit.id) : new Set<string>();
+  const checkDeferredCoverage = async (treeOid: string): Promise<string | undefined> => {
+    if (deferredPaths.size === 0) return undefined;
+    const entries = await ctx.gitRepo.readTreeEntries(treeOid);
+    const uncovered = uncoveredDeferredAuditPaths(generation, deferredPaths, entries, gateOutcome.checks);
+    return uncovered.length > 0 ? `Publication tree ${treeOid} lacks current deferred-task coverage for: ${uncovered.join(', ')}` : undefined;
+  };
   const unitSourceSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
   const certifiableGates = gateOutcome.checks.filter(
     (g) => !isSemanticAuditGate(g) || g.treeOid === pureTreeOid,
@@ -107,6 +115,8 @@ export async function publishCertifiedUnit(
         prepareComposedTree: verificationLockfileCommand(ctx) && (async ({ treeOid, worktreePath, env, cacheDir }) => {
           const prepared = await prepareVerificationTree(ctx, { path: worktreePath, env, cacheDir }, treeOid);
           if (prepared === treeOid) return;
+          const missingCoverage = await checkDeferredCoverage(prepared);
+          if (missingCoverage) return { passed: false, summary: missingCoverage, gateResults: [] };
           const det = await runUnitDeterministicGates(ctx, unit, worktreePath, prepared, env, cacheDir, workspacePackageNames);
           return {
             passed: det.passed,
@@ -122,11 +132,15 @@ export async function publishCertifiedUnit(
             ctx, unit, rebaseCtx.worktreePath, rebaseCtx.treeOid, rebaseCtx.env, rebaseCtx.cacheDir, workspacePackageNames,
           );
           if (detCheck.passed) {
-            return { passed: true, gateResults: detCheck.results };
+            const missingCoverage = await checkDeferredCoverage(rebaseCtx.treeOid);
+            return missingCoverage
+              ? { passed: false, gateResults: detCheck.results, summary: missingCoverage }
+              : { passed: true, gateResults: detCheck.results };
           }
           const pack = buildDiagnosticPack(detCheck.failedResults);
           const prompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
+            resolverProfile: 'local',
             unitId: unit.id,
             taskContext: {
               targetFiles: [unit.targetPath],
@@ -165,10 +179,13 @@ export async function publishCertifiedUnit(
           const recheck = await runUnitDeterministicGates(
             ctx, unit, rebaseCtx.worktreePath, resolvedTreeOid, rebaseCtx.env, rebaseCtx.cacheDir, workspacePackageNames,
           );
+          const missingCoverage = recheck.passed ? await checkDeferredCoverage(resolvedTreeOid) : undefined;
           return {
-            passed: recheck.passed,
+            passed: recheck.passed && !missingCoverage,
             gateResults: recheck.results,
-            ...(recheck.passed ? { resolvedTreeOid } : { summary: buildDiagnosticPack(recheck.failedResults).summary }),
+            ...(recheck.passed && !missingCoverage
+              ? { resolvedTreeOid }
+              : { summary: missingCoverage ?? buildDiagnosticPack(recheck.failedResults).summary }),
           };
         },
       }),

@@ -69,7 +69,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
             summary: `Applied fix for round ${req.attempt}`,
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -121,7 +120,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     const resumed = await makeRuntime().resume({ until: 'verified' });
     expect(resumed.status).toBe('stopped');
 
-    // Resolver attempts are strictly monotonic across sessions (never reset to 1, 2)
+    // Recorded resolver rounds remain monotonic across sessions.
     expect(resolverAttemptsSeen).toEqual([1, 2, 4, 5]);
     expect(resolverDiagDirsSeen.map((d) => d.split('/').pop())).toEqual([
       'round-1',
@@ -230,7 +229,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
               summary: `No edits on round ${req.attempt}`,
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: [],
             },
           };
         }
@@ -247,7 +245,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
             summary: `Applied fix on round ${req.attempt}`,
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -363,7 +360,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
           json: {
             status: 'completed',
             summary: 'Wrote e2e test',
-            suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: ['u1'], scenarios: ['smoke'] }],
           },
         };
       },
@@ -373,7 +369,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
           json: {
             status: 'completed',
             summary: 'Wrote migration docs',
-            documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
           },
         };
       },
@@ -406,7 +401,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
             summary: `Attempted e2e fix ${req.attempt}`,
             resolvedFindingIds: [],
             unresolvedFindingIds: ['e2e'],
-            modifiedFiles: ['tests/e2e.rs'],
           },
         };
       },
@@ -518,7 +512,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
               summary: 'Fixed u2 major defects',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/u2/src/impl_u2.rs'],
             },
           };
         }
@@ -529,7 +522,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
             summary: 'Fixed u1 critical defects',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },

@@ -151,7 +151,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'Stage 3 unit audit passed',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
             },
@@ -166,7 +165,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: fixed ? 'Confirmed export fixed' : 'Export still missing',
               outputFiles: [],
-              passed: fixed,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
               verdicts: [
@@ -185,7 +183,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'Cross-unit audit found missing export',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [
                 {
@@ -207,7 +204,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             status: 'completed',
             summary: 'Cross-unit audit clean',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
             findings: [],
           },
@@ -229,7 +225,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             summary: 'Fixed cross-unit audit finding',
             resolvedFindingIds: ['missing-export:crates/u1/src/impl_u1.rs:core_fn'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -298,7 +293,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             summary: 'should not be called',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: [],
           },
         };
       },
@@ -356,7 +350,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'unit audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
             },
@@ -367,7 +360,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             status: 'completed',
             summary: 'unresolved cross-unit finding',
             outputFiles: [],
-            passed: false,
             coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
             findings: [
               {
@@ -390,7 +382,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             summary: 'should not run with maxConvergenceRounds=1',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: [],
           },
         };
       },
@@ -448,7 +439,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
           json: {
             status: 'completed',
             summary: 'Added initial e2e test',
-            suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: ['u1'], scenarios: ['smoke'] }],
           },
         };
       },
@@ -458,7 +448,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
           json: {
             status: 'completed',
             summary: 'Added migration docs',
-            documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
           },
         };
       },
@@ -469,7 +458,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'Stage 3 audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
             },
@@ -484,7 +472,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'verified audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
             },
@@ -499,7 +486,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: fixed ? 'final audit confirmed fixed' : 'draft marker still present',
               outputFiles: [],
-              passed: fixed,
               coverage: { checkedFiles: ['MIGRATION.md', 'tests/e2e.rs'], checkedSymbols: [] },
               findings: [],
               verdicts: [
@@ -518,7 +504,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'final audit found doc mismatch',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['MIGRATION.md'], checkedSymbols: [] },
               findings: [
                 {
@@ -539,7 +524,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             status: 'completed',
             summary: 'final audit ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['MIGRATION.md', 'tests/e2e.rs'], checkedSymbols: [] },
             findings: [],
           },
@@ -555,7 +539,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               summary: 'Repaired broken E2E test',
               resolvedFindingIds: ['e2e'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['tests/e2e.rs'],
             },
           };
         }
@@ -567,7 +550,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             summary: 'Fixed final audit doc finding',
             resolvedFindingIds: ['docs:MIGRATION.md:stale-note'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['MIGRATION.md'],
           },
         };
       },
@@ -656,7 +638,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'Stage 3 unit audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
             },
@@ -674,7 +655,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: fixed ? 'Confirmed semantic fix' : 'Still missing fix',
               outputFiles: [],
-              passed: fixed,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
               verdicts: [
@@ -694,7 +674,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'failed',
               summary: 'Audit failed with concrete defect',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [
                 {
@@ -714,7 +693,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             status: 'completed',
             summary: 'Cross-unit audit passed',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
             findings: [],
           },
@@ -733,7 +711,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             summary: 'Fixed semantic-status audit finding',
             resolvedFindingIds: ['parity:u1:semantic-status'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/u1/src/impl_u1.rs'],
           },
         };
       },
@@ -817,7 +794,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       auditor: async (req) => {
         if (!req.prompt.includes('Cross-Unit Final Audit Scope')) {
           return {
-            json: { status: 'completed', summary: 'stage3 ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] }, findings: [] },
+            json: { status: 'completed', summary: 'stage3 ok', outputFiles: [], coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] }, findings: [] },
           };
         }
         const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
@@ -837,7 +814,6 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: 'Confirmation result',
               outputFiles: [],
-              passed: verdicts.every((v) => v.status === 'confirmed-fixed'),
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: ['run_u1'] },
               findings: [],
               verdicts,
@@ -871,14 +847,13 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
               status: 'completed',
               summary: `audit missing ${openFindings.map((f) => f.id).join(', ')}`,
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] },
               findings: openFindings,
             },
           };
         }
         return {
-          json: { status: 'completed', summary: 'audit clean', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] }, findings: [] },
+          json: { status: 'completed', summary: 'audit clean', outputFiles: [], coverage: { checkedFiles: ['crates/u1/src/impl_u1.rs'], checkedSymbols: [] }, findings: [] },
         };
       },
       resolver: async (req) => {
@@ -886,7 +861,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         const tag = resolverRound === 1 ? 'AUDIT_STEP_1' : 'AUDIT_STEP_1 AUDIT_STEP_2';
         await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', `// ${tag}\npub fn run_u1() -> i32 { 1 }\n`);
         return {
-          json: { status: 'completed', summary: `applied ${tag}`, resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] },
+          json: { status: 'completed', summary: `applied ${tag}`, resolvedFindingIds: [], unresolvedFindingIds: [], },
         };
       },
     });

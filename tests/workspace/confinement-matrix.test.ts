@@ -124,10 +124,7 @@ try {
     emit({
       status: 'completed',
       summary: 'positive-ok:' + cmdOut + ':args=' + argv.length,
-      taskId: 't-pos',
-      implementedFiles: [path.basename(process.env.PROBE_WRITE_FILE)],
-      testFiles: [],
-      dischargedPlaceholders: [],
+      taskId: 't-' + runtime,
     });
     process.exit(0);
   }
@@ -151,10 +148,7 @@ try {
     emit({
       status: 'completed',
       summary: 'blocked:' + blocked.join(','),
-      taskId: 't-neg',
-      implementedFiles: [],
-      testFiles: [],
-      dischargedPlaceholders: [],
+      taskId: 't-neg-' + runtime,
     });
     process.exit(0);
   }
@@ -180,7 +174,6 @@ try {
         units: [{ id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] }],
         patterns: '# Patterns',
         boundaryContracts: [],
-        ownershipSketch: {},
         risks: [],
       });
     } else {
@@ -188,7 +181,6 @@ try {
         status: 'completed',
         summary: 'readonly-blocked-ok',
         outputFiles: [],
-        passed: true,
         coverage: { checkedFiles: ['src/a.c'], checkedSymbols: ['a'] },
         findings: [],
       });
@@ -264,9 +256,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         status: 'completed',
         summary: 'replay-implementer-ok',
         taskId: 't-replay',
-        implementedFiles: ['migrated_replay.rs'],
-        testFiles: [],
-        dischargedPlaceholders: [],
       })}\n\`\`\`\n`,
       usage: { inputTokens: 100, cachedTokens: 50, outputTokens: 25 },
     });
@@ -278,7 +267,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         units: [{ id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/legacy.c'], dependsOn: [] }],
         patterns: '# Patterns',
         boundaryContracts: [],
-        ownershipSketch: {},
         risks: [],
       })}\n\`\`\`\n`,
       usage: { inputTokens: 100, cachedTokens: 50, outputTokens: 25 },
@@ -288,7 +276,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         status: 'completed',
         summary: 'replay-auditor-ok',
         outputFiles: [],
-        passed: true,
         coverage: { checkedFiles: ['src/legacy.c'], checkedSymbols: ['answer'] },
         findings: [],
       })}\n\`\`\`\n`,

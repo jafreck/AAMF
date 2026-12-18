@@ -202,6 +202,7 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
       const resolverLease = await ensureLease(runtime.activeTreeOid);
       const resolverPrompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
+        resolverProfile: 'scoped',
         unitId: unit.id,
         taskContext: {
           targetFiles: [unit.targetPath],

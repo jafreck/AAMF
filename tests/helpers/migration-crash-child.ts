@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { RESOLVER_PROFILES } from '../../src/agents/role-schemas.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import type { FaultInjector } from '../../src/workspace/index.js';
 import { createMigrationFixture } from './migration-fixture.js';
@@ -26,23 +27,31 @@ const repairScope = repairStage === 4 ? 'stage4-oracle-cold-' : finalRoleRepair 
 if (action === 'resume') {
   if (cut === 'rewind.after-fence') fixture.implement();
   if (cut === 'unit.after-task-wip' || cut === 'unit.after-intent') fixture.audit(3);
-  if (cut === 'rewind.after-fence') fixture.audit(3, 2);
+  if (cut === 'rewind.after-fence') fixture.audit(3);
   if (cut !== 'stage5.after-verified') fixture.audit(5, cut === 'stage5.before-doc-writer' ? 2 : 1);
   if (finalRoleRepair) fixture.script.agent('e2e-tester', { stage: 5 }, () => ({
-    output: { status: 'completed', summary: 'Retain the already-published end-to-end test', outputFiles: [], suites: [] },
+    output: { status: 'completed', summary: 'Retain the already-published end-to-end test', outputFiles: [] },
   }));
   else fixture.finalize({ artifacts: cut === 'stage5.before-doc-writer' });
 } else {
   fixture.architect();
   if (cut !== 'rewind.after-fence') {
     fixture.implement();
-    fixture.audit(3, 2);
+    fixture.audit(3);
   }
   if (cut === 'stage5.after-verified' || cut === 'stage5.before-doc-writer' || repairStage === 5) fixture.audit(5);
-  if (repairStage) fixture.script.agent('resolver', { stage: repairStage }, () => ({
-    output: { status: 'completed', summary: 'Restore workspace build', outputFiles: [], blockedFindings: [], resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [fixture.targetFile] },
-    edits: [{ path: fixture.targetFile, content: `${fixture.output(1)}// REPAIR_READY\n` }],
-  }));
+  if (repairStage) {
+    const profile = repairStage === 4 ? 'workspace' : 'local';
+    fixture.script.agent('resolver', { stage: repairStage, attempt: 1 }, ({ request }) => {
+      if (request.prompt.resolverProfile !== profile) {
+        throw new Error(`Expected ${profile} resolver for ${cut}, got ${request.prompt.resolverProfile}`);
+      }
+      return {
+        output: RESOLVER_PROFILES[profile].schema.parse({ status: 'completed', summary: 'Restore workspace build' }),
+        edits: [{ path: fixture.targetFile, content: `${fixture.output(1)}// REPAIR_READY\n` }],
+      };
+    });
+  }
   if (cut === 'stage5.before-doc-writer') fixture.finalize({ artifacts: true, beforeDocs: () => pause({}) });
   if (finalRoleRepair) fixture.finalize({ artifacts: true });
 }

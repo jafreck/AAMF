@@ -1,4 +1,5 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
+import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
 /**
  * Targeted unit & edge-case tests for AAMF v2 pipeline modules:
  *   - `src/pipeline/runtime/contracts.ts` (`parseStopBoundary`, `resolveUnitPackageName`,
@@ -205,7 +206,8 @@ function createMockSandbox(
         if (res.fail) {
           return { exitCode: 1, stdout: '', stderr: res.fail, durationMs: 1, timedOut: false };
         }
-        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json ?? {}, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json ?? {});
+        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({ textContent }),
@@ -618,7 +620,8 @@ describe('pipeline contracts & stage2 pure helpers', () => {
 
   it('converts AuditorOutput to GateResult accurately', () => {
     const res = auditorOutputToGateResult('unit-audit:u1', 2, 'a'.repeat(40), 15, {
-      passed: false,
+      status: 'completed',
+      outputFiles: [],
       summary: 'Found issue',
       coverage: { checkedFiles: ['src/a.rs'], checkedSymbols: ['fn_a'] },
       findings: [{ id: 'f1', severity: 'major', category: 'parity', message: 'mismatch' }],
@@ -695,7 +698,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 units: [{ id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] }],
                 patterns: '# P',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -766,7 +768,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             units,
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           },
         };
@@ -782,9 +783,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             status: 'completed',
             summary: 'impl a',
             taskId: req.taskId!,
-            implementedFiles: ['crates/u1/src/a.rs'],
-            testFiles: ['crates/u1/src/a.rs'],
-            dischargedPlaceholders: [],
           },
         };
       }
@@ -794,7 +792,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             status: 'completed',
             summary: 'audit ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/u1/src/a.rs'], checkedSymbols: ['a'] },
             findings: [],
           },
@@ -806,7 +803,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
           json: {
             status: 'completed',
             summary: 'e2e',
-            suites: [{ name: 'e2e', filePath: 'tests/e2e.rs', coveredUnits: ['u1'], scenarios: ['s'] }],
           },
         };
       }
@@ -816,7 +812,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
           json: {
             status: 'completed',
             summary: 'docs',
-            documents: [{ path: 'README.md', kind: 'readme', title: 'README' }],
           },
         };
       }
@@ -1033,7 +1028,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               submoduleSplits: {
                 'src/mega.c': [
                   { name: 'mega part 1', targetPath: 'crates/engine/src/mega_p1.rs', startLine: 1, endLine: 200, symbols: ['mega_exec'] },
@@ -1057,9 +1051,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId ?? 'engine-t01',
               summary: 'Implemented',
               outputFiles: [outFile],
-              implementedFiles: [outFile],
-              testFiles: [outFile],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -1075,7 +1066,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'Passed audit',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [targetPath ?? 'crates/engine/src/scc_a.rs'], checkedSymbols: ['scc_a_fn'] },
               placeholderWitnesses: obligations,
               findings: [],
@@ -1164,7 +1154,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -1185,9 +1174,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 taskId: req.taskId ?? 'core-t01',
                 summary: 'partial impl',
                 outputFiles: [outRel],
-                implementedFiles: [outRel],
-                testFiles: [outRel],
-                dischargedPlaceholders: [],
               },
             };
           }
@@ -1273,9 +1259,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId ?? persistedTaskId,
               summary: 'fixed impl',
               outputFiles: [outRel],
-              implementedFiles: [outRel],
-              testFiles: [outRel],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -1285,7 +1268,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_calc'] },
               findings: [],
             },
@@ -1422,7 +1404,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -1448,9 +1429,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 taskId: req.taskId ?? `${uid}-t01`,
                 summary: `impl ${uid}`,
                 outputFiles: [outRel],
-                implementedFiles: [outRel],
-                testFiles: [outRel],
-                dischargedPlaceholders: [],
               },
             };
           }
@@ -1464,12 +1442,11 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                     status: 'completed',
                     summary: '3 audit findings',
                     outputFiles: [],
-                    passed: false,
                     coverage: { checkedFiles: ['crates/heavy/src/heavy.rs'], checkedSymbols: ['heavy_fn'] },
                     findings: [
-                      { id: 'f1', severity: 'critical', category: 'parity', message: 'issue 1' },
-                      { id: 'f2', severity: 'major', category: 'parity', message: 'issue 2' },
-                      { id: 'f3', severity: 'major', category: 'parity', message: 'issue 3' },
+                      { id: 'f1', severity: 'critical', category: 'parity', message: 'issue 1', repairPaths: ['crates/heavy/src/heavy.rs'] },
+                      { id: 'f2', severity: 'major', category: 'parity', message: 'issue 2', repairPaths: ['crates/heavy/src/heavy.rs'] },
+                      { id: 'f3', severity: 'major', category: 'parity', message: 'issue 3', repairPaths: ['crates/heavy/src/heavy.rs'] },
                     ],
                   },
                 };
@@ -1481,7 +1458,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 status: 'completed',
                 summary: 'audit ok',
                 outputFiles: [],
-                passed: true,
                 coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] },
                 findings: [],
               },
@@ -1572,7 +1548,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               patterns: '# Patterns',
               charter: '# Charter\n- Error codes in core.',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -1586,9 +1561,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 taskId: req.taskId ?? 'core-t01',
                 summary: 'implemented core',
                 outputFiles: ['crates/core/src/core.rs'],
-                implementedFiles: ['crates/core/src/core.rs'],
-                testFiles: ['crates/core/src/core.rs'],
-                dischargedPlaceholders: [],
               },
             };
           }
@@ -1597,13 +1569,10 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             // Attempt 1 requests API evolution on non-ancestor/unknown unit -> rejected before calling resolver!
             return {
               json: {
-                status: 'needs-review',
+                status: 'failed',
                 taskId: req.taskId ?? 'app-t01',
                 summary: 'Requested invalid target unit',
                 outputFiles: [],
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: {
                   targetUnit: 'nonexistent',
                   kind: 'additive',
@@ -1617,13 +1586,10 @@ describe('pipeline/runtime & stages edge-case flows', () => {
             // Attempt 2 requests valid additive API evolution on upstream `core`
             return {
               json: {
-                status: 'needs-review',
+                status: 'failed',
                 taskId: req.taskId ?? 'app-t01',
                 summary: 'Need weak_handle accessor on core',
                 outputFiles: [],
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: {
                   targetUnit: 'core',
                   kind: 'additive',
@@ -1642,9 +1608,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId ?? 'app-t01',
               summary: 'implemented app against evolved core@v2',
               outputFiles: ['crates/app/src/app.rs'],
-              implementedFiles: ['crates/app/src/app.rs'],
-              testFiles: ['crates/app/src/app.rs'],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -1662,7 +1625,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               outputFiles: ['crates/core/src/core.rs'],
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/core/src/core.rs'],
             },
           };
         }
@@ -1673,7 +1635,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] },
               findings: [],
             },
@@ -1733,7 +1694,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -1747,14 +1707,11 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId ?? 'core-t01',
               summary: 'impl',
               outputFiles: [outRel],
-              implementedFiles: [outRel],
-              testFiles: [outRel],
-              dischargedPlaceholders: [],
             },
           };
         }
         if (req.role === 'auditor') {
-          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
+          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
           unitAuditCalls += 1;
           if (unitAuditCalls === 1) {
             return {
@@ -1762,7 +1719,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 status: 'completed',
                 summary: 'found bug_a + out-of-unit license issue',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
@@ -1777,7 +1733,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'bug_a contested plus an unlinked nitpick',
               outputFiles: [],
-              passed: false,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [
                 { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
@@ -1795,7 +1750,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               outputFiles: ['crates/core/src/core.rs'],
               resolvedFindingIds: [],
               unresolvedFindingIds: ['parity:crates/core/src/core.rs:bug_a'],
-              modifiedFiles: ['crates/core/src/core.rs'],
             },
           };
         }
@@ -1863,7 +1817,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               units: [{ id: 'u1', name: 'U1', targetPath: 'crates/u1', sourceFiles: ['src/a.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -1876,9 +1829,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId ?? 'u1-t01',
               summary: 'done',
               outputFiles: ['crates/u1/src/a.rs'],
-              implementedFiles: ['crates/u1/src/a.rs'],
-              testFiles: ['crates/u1/src/a.rs'],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -1888,7 +1838,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/a.rs'], checkedSymbols: ['a'] },
               findings: [],
             },
@@ -2048,7 +1997,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -2073,9 +2021,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId!,
               summary: `impl ${uid}`,
               outputFiles: [rel],
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [`${uid}_fn`],
             },
           };
         }
@@ -2089,7 +2034,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 status: 'completed',
                 summary: 'u1 unit audit failed',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
                 findings: [{ id: 'parity:crates/u1/src/u1.rs:u1_fn', severity: 'critical', category: 'parity', message: 'fatal u1 defect', filePath: 'crates/u1/src/u1.rs', repairPaths: ['crates/u1/src/u1.rs'] }],
               },
@@ -2100,7 +2044,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
               verdicts: [{
                 findingId: 'audit-debt:u1:parity:crates/u1/src/u1.rs:u1_fn',
@@ -2173,7 +2116,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -2187,14 +2129,11 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               taskId: req.taskId ?? 'core-t01',
               summary: 'impl',
               outputFiles: [outRel],
-              implementedFiles: [outRel],
-              testFiles: [outRel],
-              dischargedPlaceholders: [],
             },
           };
         }
         if (req.role === 'auditor') {
-          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
+          if (req.taskId) return { json: { status: 'completed', summary: 'task audit passed', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: [] }, findings: [] } };
           unitAuditCalls += 1;
           if (unitAuditCalls === 1) {
             sawUnitScopePrompt =
@@ -2218,7 +2157,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
                 status: 'completed',
                 summary: 'found parity bug',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   {
@@ -2242,7 +2180,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               status: 'completed',
               summary: 'all findings resolved',
               outputFiles: [],
-              passed: sawPartialFixOnNextAudit,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [],
               ...(sawPartialFixOnNextAudit ? { verdicts: [{ findingId: 'parity:crates/core/src/core.rs:core_fn', status: 'confirmed-fixed', evidence: 'verified crates/core/src/core.rs' }] } : {}),
@@ -2264,7 +2201,6 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               outputFiles: ['crates/core/src/core.rs'],
               resolvedFindingIds: ['parity:crates/core/src/core.rs:core_fn'],
               unresolvedFindingIds: ['policy:LICENSE.md:out-of-scope'],
-              modifiedFiles: ['crates/core/src/core.rs'],
             },
           };
         }
