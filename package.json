@@ -27,7 +27,6 @@
   "dependencies": {
     "@babel/parser": "^7.29.15",
     "@cadre-dev/framework": "0.11.0",
-    "@iarna/toml": "^2.2.5",
     "@jafreck/lore": "0.8.1",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
@@ -35,6 +34,7 @@
     "elkjs": "^0.12.2",
     "p-limit": "^7.3.3",
     "saxes": "^6.0.0",
+    "smol-toml": "^1.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

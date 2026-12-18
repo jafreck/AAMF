@@ -230,6 +230,26 @@ describe('shared workspace services', () => {
     }
   });
 
+  it('reads existing Cargo dependencies structurally and never writes an unparseable manifest', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-cargo-'));
+    try {
+      const rust = join(dir, 'Cargo.toml');
+      const pack = resolveTargetLanguagePack('rust');
+      const authored = { added: [], modified: [], deleted: [] };
+      const original = '[package]\nname = "u"\n\n[ dependencies ]\nserde = "1"\n';
+      await writeFile(rust, original);
+      await applyDeclarativeWiring(dir, { manifestDeps: { 'foo-bar': '1' } }, authored, pack);
+      expect(await readFile(rust, 'utf8')).toBe(original);
+
+      const dotted = 'dependencies.serde = "1"\n\n[package]\nname = "u"\n';
+      await writeFile(rust, dotted);
+      await applyDeclarativeWiring(dir, { manifestDeps: { serde: '2' } }, authored, pack);
+      expect(await readFile(rust, 'utf8')).toBe(dotted);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not overwrite malformed manifest groups or create empty groups when another change succeeds', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-preserve-'));
     try {
