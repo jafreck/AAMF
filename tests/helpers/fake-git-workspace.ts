@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
+import pLimit from 'p-limit';
 import {
   PromotionReceiptSchema,
   type PromotionReceipt,
@@ -1047,7 +1048,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
   private readonly store: FakeGitStore;
   private readonly activeLeases = new Set<string>();
   private readonly cacheSeedsDir: string;
-  private readonly promoteLocks = new Map<string, Promise<void>>();
+  private readonly seedLocks = new Map<string, ReturnType<typeof pLimit>>();
 
   constructor(options: WorktreePoolOptions, store: FakeGitStore) {
     this.gitDir = resolve(options.gitDir);
@@ -1056,6 +1057,15 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     this.runWorktreesDir = join(store.workspaceRoot, 'worktrees', this.runId);
     this.cacheSeedsDir = join(store.workspaceRoot, 'cache-seeds');
     this.store = store;
+  }
+
+  private seedLock(key: string) {
+    let lock = this.seedLocks.get(key);
+    if (!lock) {
+      lock = pLimit(1);
+      this.seedLocks.set(key, lock);
+    }
+    return lock;
   }
 
   async acquire(baseCommit: string, options?: AcquireWorktreeOptions): Promise<WorktreeLease> {
@@ -1086,13 +1096,17 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
         await mem.mkdir(cacheDir, { recursive: true, mode: 0o700 });
         if (options.cacheKey) {
           const seedKey = `${options.cacheSeed.seedSubdir}:${options.cacheKey}`;
-          const seedDir = this.store.cacheSeeds.get(seedKey);
-          if (seedDir) {
-            await mem.cp(seedDir, cacheDir, { recursive: true, force: true });
-            for (const strip of options.cacheSeed.stripPaths ?? []) {
-              await mem.rm(join(cacheDir, strip), { recursive: true, force: true });
+          const dest = cacheDir;
+          const stripPaths = options.cacheSeed.stripPaths ?? [];
+          await this.seedLock(seedKey)(async () => {
+            const seedDir = this.store.cacheSeeds.get(seedKey);
+            if (seedDir) {
+              await mem.cp(seedDir, dest, { recursive: true, force: true });
+              for (const strip of stripPaths) {
+                await mem.rm(join(dest, strip), { recursive: true, force: true });
+              }
             }
-          }
+          });
         }
         env[options.cacheSeed.envVar] = cacheDir;
       }
@@ -1131,15 +1145,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     cacheSeed: WorkspaceCacheSeedSpec,
   ): Promise<boolean> {
     const seedKey = `${cacheSeed.seedSubdir}:${cacheKey}`;
-    const prev = this.promoteLocks.get(seedKey) ?? Promise.resolve();
-    let releaseLock!: () => void;
-    const next = new Promise<void>((resolveLock) => {
-      releaseLock = resolveLock;
-    });
-    const chained = prev.then(() => next);
-    this.promoteLocks.set(seedKey, chained);
-    await prev;
-    try {
+    return this.seedLock(seedKey)(async () => {
       const dest = join(this.cacheSeedsDir, cacheSeed.seedSubdir, cacheKey);
       const parent = dirname(dest);
       await mem.mkdir(parent, { recursive: true, mode: 0o700 });
@@ -1152,12 +1158,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
       await mem.rename(staging, dest);
       this.store.cacheSeeds.set(seedKey, dest);
       return true;
-    } finally {
-      releaseLock();
-      if (this.promoteLocks.get(seedKey) === chained) {
-        this.promoteLocks.delete(seedKey);
-      }
-    }
+    });
   }
 
   async cleanupOrphans(): Promise<number> {
