@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { hostname } from 'node:os';
+import { buildUnitPrefix } from '../../agents/unit-prefix.js';
 import { join, resolve } from 'node:path';
 import {
   SourceIndexService,
@@ -201,6 +202,7 @@ export async function openRuntimeResources(
 
     const promptAssembler = new PromptAssembler(spec, {
       templateRoot: runtimeOptions.templateRoot,
+      unitPrefixFor: unitId => buildUnitPrefix(ctx, [unitId]),
     });
 
     const launcher = new AgentLauncher({

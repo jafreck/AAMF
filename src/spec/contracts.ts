@@ -194,10 +194,16 @@ const ParityBlobIdentitySchema = z.object({
 }).strict();
 const Sha256DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
 
+export const ParityCitationsSchema = z.object({
+  checkedPaths: z.array(z.string().min(1)).min(1),
+  sourceRefs: z.array(z.string().min(1)).min(1),
+  binaryDigests: z.record(z.string().min(1), Sha256DigestSchema).optional(),
+}).strict();
+
 const Stage4SourceParityEvidenceSchema = z.object({
+  ...ParityCitationsSchema.shape,
   obligationId: z.string().min(1),
   reviewedTreeOid: z.string().min(1),
-  checkedPaths: z.array(z.string().min(1)).min(1),
   binaryAssets: z.array(z.object({
     path: z.string().min(1),
     sourcePath: z.string().min(1),

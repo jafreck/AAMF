@@ -32,7 +32,8 @@ export async function makeSourceParityFixtureAudit(
     }
     return {
       findingId: id, status: 'confirmed-fixed' as const,
-      evidence: `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: ${explain(path, patches)}`,
+      evidence: explain(path, patches),
+      parity: { checkedPaths: [path], sourceRefs: [sourceRef] },
     };
   }));
   return {

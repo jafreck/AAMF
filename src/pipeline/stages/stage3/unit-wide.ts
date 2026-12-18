@@ -26,7 +26,7 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
   const sortedLeaves = [...unitTasks].sort((a, b) => a.id.localeCompare(b.id));
   const leafOwnershipLines = sortedLeaves.map((t) => {
     const paths = t.ownedPaths.length > 0 ? [...t.ownedPaths].sort() : [unit.targetPath];
-    return `- \`${t.id}\`: ${paths.map((p) => `\`${p}\``).join(', ')}`;
+    return `- \`${t.id}\`: ${paths.map((p) => `\`${p}\``).join(', ')} (source: ${t.sourceFiles.join(', ')})`;
   });
   const scipSharedTypes = buildScipSharedTypeInventory(ctx.sourceIndex?.graph, unit);
   const spineExtraSections: Record<string, string> = {
@@ -48,7 +48,7 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
     unitId: unit.id,
     name: `JIT Unit Spine: ${unit.name}`,
     description: `Author internal state/dispatch spine for wide unit "${unit.id}" against live compiled upstream APIs so parallel leaf tasks can implement concurrently.`,
-    sourceFiles: unit.sourceFiles.slice(0, 8),
+    sourceFiles: [],
     symbolNames: [],
     ownedPaths: [unit.targetPath],
     dependsOn: [],
@@ -108,7 +108,7 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     ctx, plan, unit, generation, effectiveMode, unitTasks, branch, state,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames, workerPool,
     schedulePriorities, ensureBaseInitialized, releaseUnitLease, releaseUnitSlot,
-    withTempUnitLease, persistWipCheckpoint, refreshUpstreamTargetContext,
+    withTempUnitLease, persistWipCheckpoint,
   } = handle;
   const policyEngine = ctx.migrationPolicy;
 
@@ -172,7 +172,6 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
           branch.setForkCommit(newBaseCommit);
           branch.setForkTree(newBaseTreeOid);
           state.pinnedDependencyVersions = preRebaseDeps;
-          await refreshUpstreamTargetContext(health.treeOid);
           return { treeOid: health.treeOid, commitOid: savedCommit };
         },
       });
@@ -337,7 +336,7 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     unitId: unit.id,
     name: `Final Unit Integration: ${unit.name}`,
     description: `Wire and clean up all internal seams across "${unit.targetPath}" after parallel leaf merges so the unit builds and passes all unit tests cohesively.`,
-    sourceFiles: unit.sourceFiles.slice(0, 8),
+    sourceFiles: [],
     symbolNames: [],
     ownedPaths: [unit.targetPath],
     dependsOn: unitTasks.map((t) => t.id),
@@ -358,7 +357,10 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     apiEvolution,
     apiBudget: unitApiBudget,
     onUnitRebased,
-    ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
+    extraTaskSections: {
+      'Merged Leaf Modules': unitTasks.map(t => `- ${t.id}: ${t.ownedPaths.join(', ')}`).join('\n'),
+      ...integrateExtraSections,
+    },
     workspacePackageNames,
   });
 

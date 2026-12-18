@@ -355,11 +355,11 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               summary: 'stage4 cross-unit audit clean',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
-              verdicts: obligationIds.map((findingId) => ({
+              verdicts: obligationIds.length ? obligationIds.map((findingId) => ({
                 findingId,
                 status: 'confirmed-fixed',
                 evidence: 'Verified edge case in crates/u1/src/core.rs::core_fn',
-              })),
+              })) : undefined,
               findings: [],
             },
           };

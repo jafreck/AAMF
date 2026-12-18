@@ -909,6 +909,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
         diffTrees: async () => [{ path: 'crates/core/src/lib.rs' }],
         onLaunch: async () => { throw new Error('Bypassed the scripted launcher'); },
       }),
+      promptAssembler: new PromptAssembler(spec),
       launcher: new AgentLauncher({ spec, backend: script.backend, sandbox: script.sandbox }),
     };
     const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });

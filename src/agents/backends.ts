@@ -498,12 +498,8 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     const modelControlError = claudeModelControlError(req.model);
     if (modelControlError) throw new Error(modelControlError);
     const command = req.cliCommand?.trim() || 'claude';
-    const systemPrompt = req.prompt.unitPrefix.length > 0
-      ? `${req.prompt.systemPrefix}${LAYER_SEPARATOR}${req.prompt.unitPrefix}`
-      : req.prompt.systemPrefix;
-    const dynamicPrompt = req.prompt.dynamicSuffix.length > 0
-      ? req.prompt.dynamicSuffix
-      : 'Execute your assigned role instructions and emit the required aamf-json block.';
+    const dynamicPrompt = [req.prompt.unitPrefix, req.prompt.dynamicSuffix].filter(Boolean).join(LAYER_SEPARATOR)
+      || 'Execute your assigned role instructions and emit the required aamf-json block.';
 
     const builtInTools = getClaudeBuiltInTools(req.capabilities);
     const disallowedTools = getClaudeDisallowedTools(req.capabilities);
@@ -517,7 +513,7 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
       '-p',
       dynamicPrompt,
       '--append-system-prompt',
-      systemPrompt,
+      req.prompt.systemPrefix,
       '--output-format',
       'json',
       '--model',

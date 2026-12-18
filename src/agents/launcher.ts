@@ -351,6 +351,7 @@ export class AgentLauncher {
   async launch<R extends AgentRole>(
     req: LaunchAgentRequest<R>,
   ): Promise<LaunchAgentResult<R>> {
+    if (req.prompt.role !== req.role) throw new Error(`Cannot dispatch ${req.prompt.role} prompt as ${req.role}`);
     const profile = req.prompt.resolverProfile;
     if (req.role === 'resolver' ? !profile || !Object.hasOwn(RESOLVER_PROFILES, profile) : profile !== undefined) {
       throw new Error('Exactly resolver invocations require a valid resolver job profile');
@@ -456,11 +457,11 @@ export class AgentLauncher {
         const roots = options.writableRoots;
         const cmdSpec = this.backend.buildCommand({
           role: req.role,
-          capabilities: roleDef.capabilities,
+          capabilities: req.prompt.repairOutputOnly ? ['read', 'search'] : roleDef.capabilities,
           prompt: activePrompt,
           model,
           cliCommand: this.spec.agents.cliCommand,
-          mcpServers: req.mcpServers,
+          mcpServers: req.prompt.repairOutputOnly ? undefined : req.mcpServers,
           cwd,
           taskId: req.taskId,
           unitId: req.unitId,
@@ -655,7 +656,7 @@ export class AgentLauncher {
         };
       }
 
-      const roleParsed = parseRoleOutput(req.role, finalRawText, req.prompt.resolverProfile, req.prompt.repairOutputOnly);
+      const roleParsed = parseRoleOutput(req.role, finalRawText, req.prompt.resolverProfile, req.prompt.repairOutputOnly, req.prompt.auditProfile);
       if (!roleParsed.ok) {
         const invocation = await emitRecord('failed', roleParsed.error);
         return {

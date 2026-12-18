@@ -14,7 +14,7 @@ import {
   defineFlow,
   step,
 } from '@cadre-dev/framework/flow';
-import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { buildUnitPrefix } from '../../../agents/unit-prefix.js';
 import { RemediationBatchSchema, type RemediationBatch, type Stage5AuditShardSnapshot, type UnitCertificate } from '../../../spec/contracts.js';
 import {
   buildDiagnosticPack,
@@ -105,11 +105,17 @@ async function runFinalizationRoleImpl(
         extraSections['Previous Attempt Feedback'] =
           `Attempt ${roleAttempt - 1} failed (${previousRoleError}). Complete the task cleanly and return a valid \`aamf-json\` block.`;
       }
-      const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+      const publicUnits = ctx.frozenPlan?.units.filter(unit => unit.isPublicBoundary || unit.externalContract);
+      const workspaceUnit = buildUnitPrefix(ctx, publicUnits?.map(unit => unit.id));
       const prompt = await ctx.promptAssembler.assemble({
         role,
         ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-        taskContext: { extraSections },
+        taskContext: { requiredSections: {
+          ...extraSections,
+          'Configured Target Commands': JSON.stringify({
+            build: ctx.spec.target.commands.build, test: ctx.spec.target.commands.test,
+          }),
+        } },
       });
 
       const launched = await launchStageAgent(ctx, {

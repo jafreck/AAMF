@@ -296,8 +296,9 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     const sysPrompt = cmd.args[cmd.args.indexOf('--append-system-prompt') + 1];
     const dynPrompt = cmd.args[cmd.args.indexOf('-p') + 1];
     expect(sysPrompt).toContain(auditorPrompt.systemPrefix);
-    expect(sysPrompt).toContain(auditorPrompt.unitPrefix);
-    expect(dynPrompt).toBe(auditorPrompt.dynamicSuffix);
+    expect(sysPrompt).not.toContain(auditorPrompt.unitPrefix);
+    expect(dynPrompt?.startsWith(auditorPrompt.unitPrefix)).toBe(true);
+    expect(dynPrompt?.endsWith(auditorPrompt.dynamicSuffix)).toBe(true);
 
     const allowed = cmd.args[cmd.args.indexOf('--allowedTools') + 1];
     const disallowed = cmd.args[cmd.args.indexOf('--disallowedTools') + 1];
@@ -1104,6 +1105,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         role: 'implementer',
         capabilities: ROLE_REGISTRY.implementer.capabilities,
         prompt: {
+          role: 'implementer',
           systemPrefix: '',
           unitPrefix: '',
           dynamicSuffix: '',

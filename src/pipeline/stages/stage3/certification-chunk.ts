@@ -221,7 +221,7 @@ export async function resolveAuditFindingChunk(
       resolverProfile: 'scoped-local',
       unitId: unit.id,
       taskContext: {
-        targetFiles: [unit.targetPath],
+        targetFiles: allowedPaths,
         extraSections: {
           'Preserve Semantic Fixes':
             'Your semantic audit fixes are already materialized in this worktree.',

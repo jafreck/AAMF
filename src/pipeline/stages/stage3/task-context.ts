@@ -324,6 +324,8 @@ export async function assembleImplementerPrompt(
     sourceFiles: [...sourceCtx.sourceFiles],
     sourceCoverage: [...sourceCtx.sourceCoverage],
     targetFiles: [...allowedWritePaths],
+    obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
+    requiredSections: sourceCtx.baseExtraSections,
   };
   const diagnostics = state.baselineRepairDiagnostics ?? state.diagnosticPack;
   if (attempt > 1 || diagnostics !== undefined) {
@@ -336,36 +338,19 @@ export async function assembleImplementerPrompt(
       role: 'implementer',
       unitId: unit.id,
       maxDynamicBytes: STAGE3_MAX_DYNAMIC_BYTES,
-      taskContext: {
-        ...taskContract,
-        obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
-        extraSections: sourceCtx.baseExtraSections,
-      },
+      taskContext: taskContract,
       implementerRetryDiff: diff,
       diagnosticPack: diagnostics,
     });
   }
 
-  const attemptExtraSections: Record<string, string> = { ...sourceCtx.baseExtraSections };
-  let unitTargetContext: string | undefined;
-  try {
-    unitTargetContext = await readTargetContextForPrefixes(
-      ctx,
-      state.checkpointTreeOid,
-      [unit.targetPath],
-      {
-        maxBytes: 12 * 1024,
-        ...(!sourceCtx.ownsFullUnit ? { excludePrefixes: allowedWritePaths } : {}),
-      },
-    );
-  } catch (sigErr) {
-    ctx.logger.debug(
-      `Could not read optional target context for task "${task.id}": ${formatErrorMessage(sigErr)}`,
-    );
-  }
-  if (unitTargetContext) {
-    attemptExtraSections['Unit Spine & Sibling Target Context'] = unitTargetContext;
-  }
+  const upstream = input.plan.units.filter(dep => unit.dependsOn.includes(dep.id)).map(dep => dep.targetPath);
+  const unitTargetContext = await readTargetContextForPrefixes(
+    ctx, state.checkpointTreeOid, [unit.targetPath, ...upstream], {
+      maxBytes: 12 * 1024,
+      excludePrefixes: sourceCtx.ownsFullUnit ? [] : allowedWritePaths,
+    },
+  );
 
   return ctx.promptAssembler.assemble({
     role: 'implementer',
@@ -374,8 +359,9 @@ export async function assembleImplementerPrompt(
     taskContext: {
       ...taskContract,
       symbolSignatures: [...sourceCtx.symbolSignatures],
-      obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
-      extraSections: attemptExtraSections,
+      extraSections: unitTargetContext ? {
+        'Unit Spine & Sibling Target Context / Upstream Target Context': unitTargetContext,
+      } : undefined,
     },
   });
 }

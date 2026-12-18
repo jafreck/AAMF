@@ -113,8 +113,7 @@ describe('roles, templates, and schemas', () => {
     }
 
     const auditorTemplate = await readFile(resolveTemplatePath('auditor'), 'utf-8');
-    expect(auditorTemplate).toContain('close it as invalid');
-    expect(auditorTemplate).toContain('workspace-root non-code assets');
+    expect(auditorTemplate).toContain('as invalid with concrete evidence');
     expect(auditorTemplate).toContain('internal buffer slack');
     expect(auditorTemplate).toContain('OS-level syscalls');
     expect(auditorTemplate).toContain('policy-compliant target standard-library semantics');
@@ -384,6 +383,17 @@ describe('roles, templates, and schemas', () => {
     if (!schemaErr.ok) {
       expect(schemaErr.error).toContain('schema validation failed');
     }
+  });
+
+  it('uses the same stage-specific auditor schema for instructions and validation', () => {
+    const raw = '```aamf-json\n' + JSON.stringify({
+      status: 'completed', summary: 'missing upstream type',
+      coverage: { checkedFiles: ['core.api'], checkedSymbols: [] },
+      apiChangeRequest: { targetUnit: 'base', kind: 'additive', reason: 'type missing', proposedApi: 'Token' },
+    }) + '\n```';
+    expect(renderSchemaSummary('auditor', undefined, false, 'discovery')).not.toContain('apiChangeRequest');
+    expect(parseRoleOutput('auditor', raw, undefined, false, 'discovery').ok).toBe(false);
+    expect(parseRoleOutput('auditor', raw, undefined, false, 'task').ok).toBe(true);
   });
 
   it('rejects resolver side channels not consumed by that job', () => {

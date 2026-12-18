@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AuditorFindingVerdict, AuditorOutput } from '../../../agents/index.js';
 import { auditorReportsNoBlockers } from '../../../agents/role-schemas.js';
-import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { buildUnitPrefix } from '../../../agents/unit-prefix.js';
 import type {
   GateFinding,
   Stage5InvalidFinding,
@@ -36,13 +36,13 @@ import {
 import { isEditableManifestPath } from '../../../workspace/manifests.js';
 import { resolveSourceRefSnippetsSection } from '../../convergence/repair-planning.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
-import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import { runWithSpan } from '../../runtime/context.js';
 import {
   formatBoundedList,
   isAuditCandidateFile,
   type Stage5CrossUnitAuditShard,
 } from './audit-shards.js';
-import { runStage5ObligationVerdicts, type Stage5ObligationVerdictItem } from './audit-verdicts.js';
+import { launchStage5AuditJob, runStage5ObligationVerdicts, type Stage5ObligationVerdictItem } from './audit-verdicts.js';
 
 export const MAX_SHARD_RETRIES = 1;
 const MAX_CONFIRMATION_DIFF_CHARS = 24_000;
@@ -465,31 +465,25 @@ export async function runStage5DiffConfirmation(
         }
       }
       const sourceRefSnippets = await resolveSourceRefSnippetsSection(ctx, openFindings);
-      const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+      const reviewPaths = [...changedFiles, ...openFindings.flatMap(effectiveRepairPaths)];
+      const units = ctx.frozenPlan?.units.filter(unit => reviewPaths.some(path =>
+        isPathInsidePrefix(path, unit.targetPath) || isPathInsidePrefix(unit.targetPath, path)));
+      const workspaceUnit = buildUnitPrefix(ctx, units?.map(unit => unit.id));
 
       const lease = await ctx.worktreePool.acquire(commitOid, {
         leaseId: `stage5-confirm-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
       });
 
       try {
-        let launched: Awaited<ReturnType<typeof ctx.launcher.launch<'auditor'>>> | undefined;
-        let evidenceError: string | undefined;
-        for (let retry = 0; retry <= MAX_SHARD_RETRIES; retry++) {
-          if (ctx.signal?.aborted) {
-            throw new Error(`Stage 5 diff-anchored confirmation (${scopeLabel}) cancelled`);
-          }
-
-          const retryFeedback =
-            evidenceError
-            ?? (retry > 0 && launched && !launched.ok
-              ? `Previous confirmation attempt failed (${launched.error}). Emit a schema-valid \`aamf-json\` report with explicit \`verdicts\` for every open finding ID.`
-              : undefined);
-
-          const prompt = await ctx.promptAssembler.assemble({
+        const { effectiveOutput, errorMessage } = await launchStage5AuditJob(
+          { ctx, generation, scope: `${scopeLabel}:diff-confirmation`, leasePath: lease.path, attempt: round },
+          retryFeedback => ctx.promptAssembler.assemble({
             role: 'auditor',
+            auditProfile: 'confirmation',
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
             taskContext: {
-              extraSections: buildStage5DiffConfirmationPromptSections({
+              targetFiles: requiredFiles,
+              requiredSections: buildStage5DiffConfirmationPromptSections({
                 scopeLabel,
                 treeOid,
                 preRoundTree,
@@ -500,41 +494,15 @@ export async function runStage5DiffConfirmation(
                 changedFiles,
                 operatorOraclePassed,
                 ...(resolverFeedback && resolverFeedback.length > 0 ? { resolverFeedback } : {}),
-                ...(sourceRefSnippets ? { sourceRefSnippets } : {}),
                 ...(retryFeedback ? { retryFeedback } : {}),
               }),
+              extraSections: sourceRefSnippets ? { 'Upstream Source Reference Snippets': sourceRefSnippets } : undefined,
             },
-          });
-
-          launched = await launchStageAgent(ctx, {
-            role: 'auditor',
-            stage: 5,
-            generation,
-            scope: `${scopeLabel}:diff-confirmation`,
-            prompt,
-            workspace: lease.path,
-            attempt: round + retry,
-          });
-
-          if (launched.ok) {
-            evidenceError =
-              launched.output.status !== 'completed'
-                ? `Confirmation returned status ${launched.output.status}; complete the audit before closing findings.`
-                : auditCoverageError(launched.output, 'diff-confirmation', treeOid, requiredFiles);
-            if (!evidenceError) break;
-            ctx.logger.warn(`Stage 5 confirmation (${scopeLabel}) rejected: ${evidenceError}`);
-            continue;
-          }
-          if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
-            throw new Error(`Stage 5 diff-anchored confirmation (${scopeLabel}) cancelled: ${launched.error}`);
-          }
-          if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
-          ctx.logger.warn(
-            `Stage 5 diff-anchored confirmation (${scopeLabel}, round ${round}) returned ${launched.errorKind} error (${launched.error}); retrying once`,
-          );
-        }
-
-        const effectiveOutput = launched?.ok && !evidenceError ? launched.output : undefined;
+          }),
+          output => output.status !== 'completed'
+            ? `Confirmation returned status ${output.status}; complete the audit before closing findings.`
+            : auditCoverageError(output, 'diff-confirmation', treeOid, requiredFiles),
+        );
 
         if (!effectiveOutput) {
           return {
@@ -550,10 +518,7 @@ export async function runStage5DiffConfirmation(
             checkedSymbols: [],
             changedFiles,
             durationMs: Date.now() - start,
-            errorMessage:
-              launched && !launched.ok
-                ? launched.error
-                : evidenceError ?? 'Diff-anchored confirmation auditor invocation failed without output',
+            errorMessage,
           };
         }
 

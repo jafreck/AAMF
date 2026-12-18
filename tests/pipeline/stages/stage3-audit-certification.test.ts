@@ -478,11 +478,11 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               summary: 'stage4 cross-unit audit ok',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
-              verdicts: mode === 'oracle' ? [{
+              verdicts: mode === 'oracle' && req.prompt.includes('### Assigned Obligation Records') ? [{
                 findingId: 'audit-debt:core:parity:crates/core/src/core.rs:contested',
                 status: 'confirmed-fixed',
                 evidence: 'Verified crates/core/src/core.rs::core_fn against src/core.c',
-              }] : [],
+              }] : undefined,
               findings: [],
             };
           }

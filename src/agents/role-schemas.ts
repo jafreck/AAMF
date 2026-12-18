@@ -12,6 +12,7 @@ import {
   CompilationUnitSpecSchema,
   DeclarativeWiringDeltaSchema,
   GateFindingSchema,
+  ParityCitationsSchema,
   type AgentRole,
 } from '../spec/contracts.js';
 export { ApiChangeRequestSchema, type ApiChangeRequest } from '../spec/contracts.js';
@@ -94,6 +95,7 @@ export const AuditorFindingVerdictSchema = z.object({
   findingId: z.string().min(1),
   status: z.enum(['confirmed-fixed', 'incomplete', 'invalid']),
   evidence: z.string().min(1),
+  parity: ParityCitationsSchema.optional(),
 }).strict();
 
 export type AuditorFindingVerdict = z.infer<typeof AuditorFindingVerdictSchema>;
@@ -111,7 +113,7 @@ const AuditorBaseObjectSchema = z.object({
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
-export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ctx) => {
+function checkAudit(data: z.infer<typeof AuditorBaseObjectSchema>, ctx: z.RefinementCtx) {
   if (
     auditorReportsNoBlockers(data)
     && data.coverage.checkedFiles.length === 0
@@ -136,7 +138,22 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
       });
     }
   }
+}
+
+const OrdinaryAudit = AuditorBaseObjectSchema.extend({
+  verdicts: z.array(AuditorFindingVerdictSchema.omit({ parity: true })).optional(),
 });
+const FinalAudit = OrdinaryAudit.omit({ placeholderWitnesses: true, apiChangeRequest: true });
+export const AUDIT_PROFILES = {
+  task: OrdinaryAudit.superRefine(checkAudit),
+  unit: OrdinaryAudit.omit({ placeholderWitnesses: true }).superRefine(checkAudit),
+  discovery: FinalAudit.omit({ verdicts: true }).superRefine(checkAudit),
+  confirmation: FinalAudit.superRefine(checkAudit),
+  obligation: FinalAudit.superRefine(checkAudit),
+  parity: AuditorBaseObjectSchema.omit({ placeholderWitnesses: true, apiChangeRequest: true }).superRefine(checkAudit),
+};
+export type AuditProfile = keyof typeof AUDIT_PROFILES;
+export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine(checkAudit);
 
 export type AuditorOutput = z.infer<typeof AuditorOutputSchema>;
 
@@ -174,14 +191,14 @@ export type ResolverOutput = Omit<z.infer<typeof ResolverOutputSchema>, 'blocked
   & { readonly blockedFindings?: z.infer<typeof ResolverOutputSchema>['blockedFindings'] };
 
 const BasicResolverSchema = ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true, blockedFindings: true });
+const PackageResolverSchema = ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true });
 export const RESOLVER_PROFILES = {
   scoped: { schema: ResolverOutputSchema.omit({ blockedFindings: true }), tier: 'frontier' },
   'scoped-local': { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, blockedFindings: true }), tier: 'balanced' },
   local: { schema: BasicResolverSchema, tier: 'balanced' },
-  workspace: { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true }), tier: 'frontier' },
-  wave: { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true }), tier: 'balanced' },
+  workspace: { schema: PackageResolverSchema, tier: 'frontier' },
+  wave: { schema: PackageResolverSchema, tier: 'balanced' },
   maintainer: { schema: BasicResolverSchema, tier: 'frontier' },
-  merge: { schema: BasicResolverSchema, tier: 'balanced' },
 } as const;
 export type ResolverProfile = keyof typeof RESOLVER_PROFILES;
 
@@ -234,26 +251,29 @@ function canonicalizeJson(value: unknown): unknown {
   return value;
 }
 
-const schemaSummaryCache = new Map<AgentRole | ResolverProfile | 'implementer-recovery', string>();
+const schemaSummaryCache = new Map<z.ZodType, string>();
 
-function outputSchema<R extends AgentRole>(role: R, profile?: ResolverProfile): z.ZodType<RoleOutputMap[R]> {
-  return role === 'resolver' && profile !== undefined
-    ? RESOLVER_PROFILES[profile].schema as unknown as z.ZodType<RoleOutputMap[R]>
-    : ROLE_OUTPUT_SCHEMAS[role];
+function outputSchema<R extends AgentRole>(role: R, profile?: ResolverProfile, audit?: AuditProfile): z.ZodType<RoleOutputMap[R]> {
+  const schemas: typeof ROLE_OUTPUT_SCHEMAS = {
+    ...ROLE_OUTPUT_SCHEMAS,
+    resolver: profile ? RESOLVER_PROFILES[profile].schema : ResolverOutputSchema,
+    auditor: audit ? AUDIT_PROFILES[audit] : AuditorOutputSchema,
+  };
+  return schemas[role];
 }
 
 /**
  * Render a deterministic JSON Schema summary for `role` to be injected into
  * Layer 1 by `prompt-assembler.ts`.
  */
-export function renderSchemaSummary(role: AgentRole, profile?: ResolverProfile, repairOutputOnly = false): string {
-  const key = repairOutputOnly ? 'implementer-recovery' : profile ?? role;
+export function renderSchemaSummary(role: AgentRole, profile?: ResolverProfile, repairOutputOnly = false, audit?: AuditProfile): string {
+  const key = repairOutputOnly ? ImplementerRecoverySchema : outputSchema(role, profile, audit);
   const cached = schemaSummaryCache.get(key);
   if (cached !== undefined) {
     return cached;
   }
 
-  const rawJsonSchema = z.toJSONSchema(repairOutputOnly ? ImplementerRecoverySchema : outputSchema(role, profile), {
+  const rawJsonSchema = z.toJSONSchema(key, {
     io: 'input',
     unrepresentable: 'any',
   });
@@ -345,6 +365,7 @@ export function parseRoleOutput<R extends AgentRole>(
   rawText: string,
   profile?: ResolverProfile,
   repairOutputOnly = false,
+  audit?: AuditProfile,
 ): ParseRoleOutputResult<R> {
   const isolated = isolateLastCompleteFencedBlock(rawText, 'aamf-json');
   const extracted = extractCadreJsonWithError(isolated ?? rawText, 'aamf-json', { select: 'last' });
@@ -360,7 +381,7 @@ export function parseRoleOutput<R extends AgentRole>(
     ...rest,
     ...(wiringDelta !== null ? { wiringDelta } : {}),
     ...(apiChangeRequest !== null ? { apiChangeRequest } : {}),
-  })) as unknown as z.ZodType<RoleOutputMap[R]> : outputSchema(role, profile);
+  })) as unknown as z.ZodType<RoleOutputMap[R]> : outputSchema(role, profile, audit);
   const validated = schema.safeParse(extracted.parsed);
   if (!validated.success) {
     const issues = validated.error.issues

@@ -581,11 +581,11 @@ describe('Stage 3 certification and retained work', () => {
               summary: 'ok',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
-              verdicts: [{
+              verdicts: req.prompt.includes('### Assigned Obligation Records') ? [{
                 findingId: 'audit-debt:u1:parity:crates/u1/src/u1.rs:u1_fn',
                 status: 'confirmed-fixed',
                 evidence: 'Reviewed crates/u1/src/u1.rs::u1_fn',
-              }],
+              }] : undefined,
               findings: [],
             },
           };

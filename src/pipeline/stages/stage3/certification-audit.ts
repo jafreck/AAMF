@@ -276,6 +276,7 @@ async function runShardedUnitAuditSweepImpl(
 
     const prompt = await ctx.promptAssembler.assemble({
       role: 'auditor',
+      auditProfile: 'unit',
       unitId: unit.id,
       jobDirectives: Object.fromEntries([
         ['Unit Gate Scope', extraSections['Unit Gate Scope']!],

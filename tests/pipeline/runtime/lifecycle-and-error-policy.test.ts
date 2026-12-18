@@ -210,6 +210,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       },
       languagePack: {
         id: 'rust',
+        unitRootBarrels: [],
         manifestNames: ['Cargo.toml'],
         manifestExtensions: [],
         excludePatterns: [],

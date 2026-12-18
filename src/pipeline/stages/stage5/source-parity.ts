@@ -36,13 +36,12 @@ export function sourceParityCitations(scope: Stage4SourceParityScope): readonly 
   return scope.sourceRefs.length > 0 ? scope.sourceRefs : Object.keys(scope.contracts);
 }
 
-export function readSourceParityCitations(evidence: string, path: string, sourceRefs?: readonly string[]): string[] | undefined {
-  const target = /^Target:[ \t]*([^\r\n]+)/m.exec(evidence)?.[1];
-  const source = /^Source:[ \t]*([^\r\n]+)/m.exec(evidence)?.[1];
-  const reasoning = /^Parity:[ \t]*(\S[^\r\n]*)/m.exec(evidence)?.[1];
-  const paths = [...new Set([...(target?.matchAll(/`([^`]+)`/g) ?? [])].map((match) => match[1]!))].sort();
-  if (paths.includes(path) && paths.every((p) => p !== '.' && normalizeGitPath(p) === p) && source && reasoning
-    && (sourceRefs ? sourceRefs.some((ref) => source.includes(`\`${ref}\``)) : /`[^`]+`/.test(source))) return paths;
+type Citations = Pick<ParityEvidence, 'checkedPaths' | 'sourceRefs' | 'binaryDigests'>;
+
+export function hasSourceParityCitations(citations: Citations, path: string, sourceRefs?: readonly string[]): boolean {
+  return citations.checkedPaths.includes(path)
+    && citations.checkedPaths.every(p => p !== '.' && normalizeGitPath(p) === p)
+    && citations.sourceRefs.some(ref => ref.trim() && (!sourceRefs || sourceRefs.includes(ref)));
 }
 
 /** Reconstruct the accepted Stage 4 range on the recorded line, not the physical undo history. */
@@ -205,12 +204,8 @@ export function createSourceParityEvidenceCheck(ctx: { readonly gitRepo: GitTree
     const evidence = verdict?.sourceParity;
     if (verdict?.status !== 'confirmed-fixed' || !evidence || evidence.obligationId !== ob.id
       || !evidence.checkedPaths.includes(ob.subject)) return;
-    const targetCitations = readSourceParityCitations(
-      verdict.evidence, ob.subject, scope && sourceParityCitations(scope),
-    );
-    if (!targetCitations || targetCitations.length !== evidence.checkedPaths.length
-      || targetCitations.some((path) => !evidence.checkedPaths.includes(path))) return;
-    if (!binaryParityCitationsMatch(verdict.evidence, targetCitations, evidence.binaryAssets)) return;
+    if (!verdict.evidence.trim() || !hasSourceParityCitations(evidence, ob.subject, scope && sourceParityCitations(scope))
+      || !binaryParityCitationsMatch(evidence, evidence.binaryAssets)) return;
     if (evidence.reviewedTreeOid === treeOid) return evidence;
     let changes = changedByTree.get(evidence.reviewedTreeOid);
     if (!changes) {
@@ -224,14 +219,11 @@ export function createSourceParityEvidenceCheck(ctx: { readonly gitRepo: GitTree
 }
 
 export function binaryParityCitationsMatch(
-  evidence: string,
-  targetPaths: readonly string[],
+  citations: Citations,
   assets?: ParityEvidence['binaryAssets'],
 ): boolean {
-  const source = /^Source:[ \t]*([^\r\n]+)/m.exec(evidence)?.[1];
-  const parity = /^Parity:[ \t]*([^\r\n]+)/m.exec(evidence)?.[1];
-  return assets?.every(({ path, sourcePath, sourceSha256, reviewed }) =>
-    targetPaths.includes(path) && reviewed?.sha256 === sourceSha256
-    && source?.includes(`\`${sourcePath}\``) && parity?.includes(`\`${sourceSha256}\``),
-  ) ?? true;
+  return Object.keys(citations.binaryDigests ?? {}).length === (assets?.length ?? 0)
+    && (assets ?? []).every(({ path, sourcePath, sourceSha256, reviewed }) =>
+      citations.checkedPaths.includes(path) && reviewed?.sha256 === sourceSha256
+      && citations.sourceRefs.includes(sourcePath) && citations.binaryDigests?.[path] === sourceSha256);
 }

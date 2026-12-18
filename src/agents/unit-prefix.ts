@@ -1,5 +1,5 @@
-import type { PromptAssembler, UnitPrefixInput } from './index.js';
-import type { BoundaryContract, CompilationUnitSpec, FrozenPlan } from '../spec/index.js';
+import type { UnitPrefixInput } from './prompt-assembler.js';
+import type { BoundaryContract, FrozenPlan } from '../spec/index.js';
 
 export interface WorkspacePrefixContext {
   readonly frozenPlan?: Pick<FrozenPlan, 'units' | 'cycleBreaks' | 'boundaryContracts'>;
@@ -8,94 +8,10 @@ export interface WorkspacePrefixContext {
 }
 
 /**
- * Format relevant cross-unit `cycleBreaks` (matching `fromUnit`, `toUnit`, or
- * `units`) and boundary contracts for a compilation unit into a deterministic,
- * path-agnostic Layer 2 prefix section.
- */
-export function formatUnitCrossUnitContracts(
-  unit: CompilationUnitSpec,
-  plan: Pick<FrozenPlan, 'cycleBreaks' | 'boundaryContracts'>,
-): string | undefined {
-  const relevantCycleBreaks = (plan.cycleBreaks ?? []).filter(
-    (cb) =>
-      cb.fromUnit === unit.id
-      || cb.toUnit === unit.id
-      || Boolean(cb.units?.includes(unit.id)),
-  );
-
-  const depSet = new Set(unit.dependsOn);
-  const relevantBoundaries: BoundaryContract[] = [];
-  const seenBoundary = new Set<string>();
-  for (const bc of plan.boundaryContracts ?? []) {
-    if (bc.unitId !== unit.id && !depSet.has(bc.unitId)) continue;
-    const key = `${bc.unitId}\0${bc.contract}`;
-    if (seenBoundary.has(key)) continue;
-    seenBoundary.add(key);
-    relevantBoundaries.push(bc);
-  }
-  if (unit.externalContract) {
-    const key = `${unit.id}\0${unit.externalContract}`;
-    if (!seenBoundary.has(key)) {
-      seenBoundary.add(key);
-      relevantBoundaries.push({ unitId: unit.id, contract: unit.externalContract });
-    }
-  }
-
-  if (relevantCycleBreaks.length === 0 && relevantBoundaries.length === 0) {
-    return undefined;
-  }
-
-  const lines: string[] = [];
-  if (relevantCycleBreaks.length > 0) {
-    lines.push('### Explicit Cross-Unit Cycle Breaks');
-    for (const cb of relevantCycleBreaks) {
-      const extraUnits = cb.units && cb.units.length > 0 ? ` [units: ${cb.units.join(', ')}]` : '';
-      lines.push(`- \`${cb.fromUnit}\` <-> \`${cb.toUnit}\`${extraUnits}: ${cb.contract}`);
-    }
-  }
-  if (relevantBoundaries.length > 0) {
-    if (lines.length > 0) lines.push('');
-    lines.push('### Cross-Unit Boundary Contracts');
-    for (const bc of relevantBoundaries) {
-      const types = bc.sharedTypes && bc.sharedTypes.length > 0 ? ` (shared types: ${bc.sharedTypes.join(', ')})` : '';
-      lines.push(`- \`${bc.unitId}\`: ${bc.contract}${types}`);
-    }
-  }
-  return lines.join('\n');
-}
-
-/**
- * Register deterministic Layer 2 unit prefixes for every unit in `plan`,
- * propagating relevant cross-unit `cycleBreaks`, boundary contracts,
- * `charter.md`, and `patterns.md`.
- */
-export function registerUnitPrefixesForPlan(
-  promptAssembler: PromptAssembler,
-  plan: Pick<FrozenPlan, 'units' | 'cycleBreaks' | 'boundaryContracts'>,
-  options: {
-    readonly charterMd?: string;
-    readonly patternsMd?: string;
-    readonly upstreamTargetContextByUnit?: ReadonlyMap<string, string>;
-  } = {},
-): void {
-  for (const unit of plan.units) {
-    const crossUnitContracts = formatUnitCrossUnitContracts(unit, plan);
-    const upstreamTargetContext = options.upstreamTargetContextByUnit?.get(unit.id);
-    promptAssembler.registerUnitPrefix(unit.id, {
-      architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
-      ...(crossUnitContracts ? { crossUnitContracts } : {}),
-      charterMd: options.charterMd,
-      patternsMd: options.patternsMd,
-      ...(upstreamTargetContext ? { upstreamTargetContext } : {}),
-    });
-  }
-}
-
-/**
- * Build a Layer 2 workspace prefix, optionally limited to a repair package's units.
+ * Project a frozen assignment and its direct boundary contracts, never a worktree.
  * Per-unit source files are supplied separately, where needed.
  */
-export function buildStage4WorkspaceUnitPrefix(
+export function buildUnitPrefix(
   ctx: WorkspacePrefixContext,
   unitIds?: readonly string[],
 ): UnitPrefixInput | undefined {
@@ -106,6 +22,7 @@ export function buildStage4WorkspaceUnitPrefix(
 
   if (plan && plan.units.length > 0) {
     const sortedUnits = plan.units.filter((unit) => !selectedIds || selectedIds.has(unit.id)).sort((a, b) => a.id.localeCompare(b.id));
+    const boundaryIds = new Set(sortedUnits.flatMap(unit => [unit.id, ...unit.dependsOn]));
     architecture = sortedUnits
       .map((u) => {
         const deps = u.dependsOn.length > 0 ? u.dependsOn.join(', ') : 'none';
@@ -126,7 +43,7 @@ export function buildStage4WorkspaceUnitPrefix(
     const boundaries: BoundaryContract[] = [];
     const seenBoundary = new Set<string>();
     for (const bc of plan.boundaryContracts ?? []) {
-      if (selectedIds && !selectedIds.has(bc.unitId)) continue;
+      if (selectedIds && !boundaryIds.has(bc.unitId)) continue;
       const key = `${bc.unitId}\0${bc.contract}`;
       if (seenBoundary.has(key)) continue;
       seenBoundary.add(key);

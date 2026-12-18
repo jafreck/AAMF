@@ -7,7 +7,6 @@ import {
   SourceIndexService,
   type SourceIndexResult,
 } from '../../analysis/index.js';
-import { registerUnitPrefixesForPlan } from '../../agents/unit-prefix.js';
 import { fileExists } from '../../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verification/index.js';
 import { FlowSnapshotPayloadSchema, SandboxService, type ActivePlanBinding } from '../../workspace/index.js';
@@ -188,19 +187,7 @@ async function reconcilePersistedRecoveryState(
 
 }
 
-// ─── Phase 4: Derive Projections ─────────────────────────────────────────────
-
-function restoreRecoveredWork(ctx: PipelineContext): void {
-  if (ctx.frozenPlan) {
-    registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
-      charterMd: ctx.charterMd,
-      patternsMd: ctx.patternsMd,
-    });
-  }
-
-}
-
-/** Single authoritative recovery pipeline: `Read → Validate → Reconcile → Derive`. */
+/** Single authoritative recovery pipeline: `Read → Validate → Reconcile`. */
 export async function hydratePersistedState(
   ctx: PipelineContext,
   options?: HydratePersistedStateOptions,
@@ -208,7 +195,6 @@ export async function hydratePersistedState(
   const raw = await readPersistedRecoveryInputs(ctx, options);
   const validated = validatePersistedRecoveryInputs(raw);
   await reconcilePersistedRecoveryState(ctx, validated);
-  restoreRecoveredWork(ctx);
 }
 
 export function stageIndexForSafePoint(name: string): number {

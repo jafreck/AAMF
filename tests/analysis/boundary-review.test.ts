@@ -126,14 +126,14 @@ describe('Pillar 1: $0 Lore Boundary Review Report & Layer 2 Charter', () => {
       target: { outputPath: './out', language: 'rust' },
     });
     const assembler = new PromptAssembler(spec);
-    assembler.registerUnitPrefix('core', {
+    const unit = {
       architecture: 'Unit core',
       charterMd: '# Charter\n- Error codes live in core::ErrorCode.\n- Connection mutex owned by runtime.',
       patternsMd: '# Patterns\nUse Result<T, ErrorCode>.',
-    });
+    };
 
-    const p1 = await assembler.assemble({ role: 'implementer', unitId: 'core' });
-    const p2 = await assembler.assemble({ role: 'implementer', unitId: 'core' });
+    const p1 = await assembler.assemble({ role: 'implementer', unit });
+    const p2 = await assembler.assemble({ role: 'implementer', unit });
     expect(p1.unitPrefix).toContain('## Cross-Cutting Contract Charter (charter.md)');
     expect(p1.unitPrefix).toContain('Error codes live in core::ErrorCode.');
     expect(p1.layer2Sha256).toBe(p2.layer2Sha256);

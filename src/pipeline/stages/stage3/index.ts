@@ -26,7 +26,6 @@ import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, normali
 import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
 import { UnrecordedPublicationError } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
 import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
 
@@ -104,14 +103,6 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     boundary.kind === 'unit' && boundary.unitId
       ? filterPlanForTargetUnit(plan, boundary.unitId)
       : plan;
-
-  // Ensure every unit's Layer 2 prefix carries relevant cross-unit cycleBreaks
-  // and seam contracts (idempotent via fingerprint check when already registered
-  // in Stage 2 or hydratePersistedState).
-  registerUnitPrefixesForPlan(ctx.promptAssembler, plan, {
-    charterMd: ctx.charterMd,
-    patternsMd: ctx.patternsMd,
-  });
 
   // Hydrate already-certified/provisional units & existing safe cuts on resume
   const preCompletedUnitIds = new Set<string>();

@@ -250,9 +250,8 @@ describe('Stage 5 cold certification and resume', () => {
         }
         return makeConfirmAudit(assignments.map(({ id, path, sourceRef }) => ({
           findingId: id, status: 'confirmed-fixed',
-          evidence: `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: ${path === targetPath
-            ? `Declared source and target bytes match at \`${sha256}\`.`
-            : 'Changed behavior matches the mapped source.'}`,
+          evidence: path === targetPath ? 'Declared source and target bytes match.' : 'Changed behavior matches the mapped source.',
+          parity: { checkedPaths: [path], sourceRefs: [sourceRef], ...(path === targetPath ? { binaryDigests: { [path]: sha256 } } : {}) },
         })), { files: assignments.map(({ path }) => path) });
       },
     }, oracle).resume({ until: 'verified' });
@@ -365,9 +364,8 @@ describe('Stage 5 cold certification and resume', () => {
           }
           return {
             findingId, status: 'confirmed-fixed' as const,
-            evidence: mode === 'missing' && path === leaf
-              ? `Verified ${path} on passing oracle`
-              : `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: The changed behavior matches the mapped implementation; the redundant shim has no independent behavior.`,
+            evidence: 'The changed behavior matches the mapped implementation; the redundant shim has no independent behavior.',
+            ...(mode === 'missing' && path === leaf ? {} : { parity: { checkedPaths: [path], sourceRefs: [sourceRef] } }),
           };
         });
         return makeConfirmAudit(verdicts, { files: paths, findings });

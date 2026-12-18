@@ -416,7 +416,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                 attempt3SawPriorFiles = true;
               }
               attempt3SawChangelog = req.prompt.split('### API Evolution Diff')[1]?.includes('+pub fn core_ext()') ?? false;
-              attempt3CandidateDiff = req.prompt.split('### Current Candidate Diff')[1]?.split('## Retry Diagnostics')[0];
+              attempt3CandidateDiff = req.prompt.split('### Current Candidate Diff')[1]?.split('\n```\n')[0];
               // Modify app.rs ONLY — helper.rs must STILL be in final merged tree (proves checkpointTreeOid stayed pre-task base!)
               await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// ATT3_USES_CORE_EXT\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               return { json: { status: 'completed', summary: 'att3', taskId: req.taskId, } };

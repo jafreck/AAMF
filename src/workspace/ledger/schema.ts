@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 14;
+export const RUN_LEDGER_SCHEMA_VERSION = 15;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (

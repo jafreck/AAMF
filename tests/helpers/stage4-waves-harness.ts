@@ -149,7 +149,8 @@ export function makeStandardAgentHandler(
         coverage: { checkedFiles: parity.map(({ path }) => path), checkedSymbols: [] },
         verdicts: parity.map(({ id, path, sourceRef }) => ({
           findingId: id, status: 'confirmed-fixed',
-          evidence: `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: The repaired fixture implements the mapped result for the changed branch.`,
+          evidence: 'The repaired fixture implements the mapped result for the changed branch.',
+          parity: { checkedPaths: [path], sourceRefs: [sourceRef] },
         })),
       } };
     }

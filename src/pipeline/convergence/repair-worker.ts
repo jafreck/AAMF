@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
+import { buildUnitPrefix } from '../../agents/unit-prefix.js';
 import type { RemediationBatch } from '../../spec/contracts.js';
 import { launchStageAgent, runWithSpan } from '../runtime/context.js';
 import { resolveConvergenceCacheKey } from './helpers.js';
@@ -75,7 +75,7 @@ export async function runRepairWorker(
       const sourceSnippets = await resolveSourceRefSnippetsSection(ctx, findings);
       const history = formatFindingHistorySection(pkg.findingIds, findingHistory);
       const resultsHeading = stage === 4 || cold ? 'Assigned Verification Findings' : 'Assigned Raw Audit Findings';
-      const unit = buildStage4WorkspaceUnitPrefix(ctx, pkg.targetUnits);
+      const unit = buildUnitPrefix(ctx, pkg.targetUnits);
       const attempt = batch.coldAttempt ?? round;
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
@@ -88,10 +88,11 @@ export async function runRepairWorker(
             'Use a focused reproduction or regression test for the assigned findings. AAMF runs the workspace acceptance checks.',
           ].join('\n'),
         },
-        taskContext: { extraSections: {
+        taskContext: { requiredSections: {
           'Assigned Work Package': `\`${pkg.id}\` — ${pkg.title}${roundLabel ? ` (${roundLabel})` : ''}\n\nScope: \`${scopeLabel}\``,
           ...(cold ? { 'Cold Verification Repair': 'Preserve the audited behavior and prior finalization changes.' } : {}),
           [resultsHeading]: findings.map(formatRawFindingBlock).join('\n'),
+        }, extraSections: {
           ...(sourceContext ? { 'Upstream Source Context': sourceContext } : {}),
           ...(sourceSnippets ? { 'Upstream Source Reference Snippets': sourceSnippets } : {}),
           ...(history ? { 'Prior Remediation Attempt History': history } : {}),

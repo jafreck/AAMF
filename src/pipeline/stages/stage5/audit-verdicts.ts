@@ -3,7 +3,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AuditorOutput } from '../../../agents/index.js';
 import { usableAuditOutput } from '../../../agents/launcher.js';
-import type { AssemblePromptRequest, AssembledPrompt } from '../../../agents/prompt-assembler.js';
+import { PromptBudgetError, type AssemblePromptRequest, type AssembledPrompt } from '../../../agents/prompt-assembler.js';
 import type { ObligationRecord, Stage5ObligationVerdictEvidence } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { isBlockingFinding } from '../../../policy/repair.js';
@@ -19,7 +19,7 @@ import {
   collectMappedUpstreamRefs,
   MAX_SHARD_OBLIGATIONS_IN_PROMPT,
 } from './audit-shards.js';
-import { binaryParityCitationsMatch, readSourceParityCitations, sourceParityCitations, type Stage4SourceParityScope } from './source-parity.js';
+import { binaryParityCitationsMatch, hasSourceParityCitations, sourceParityCitations, type Stage4SourceParityScope } from './source-parity.js';
 
 type BinaryAssetEvidence = NonNullable<NonNullable<Stage5ObligationVerdictEvidence['sourceParity']>['binaryAssets']>[number];
 
@@ -254,16 +254,16 @@ function obligationVerdictEvidenceError(
     const blocked = output.findings.some((finding) => finding.id === id && isBlockingFinding(finding));
     if (!verdict || verdicts?.length !== 1 || !verdict.evidence.trim()
       || (verdict.status === 'incomplete') !== blocked
-      || (!blocked && !citesStage5CheckedCode(verdict.evidence, output.coverage))) {
+      || (!blocked && !parityCitations && !citesStage5CheckedCode(verdict.evidence, output.coverage))) {
       return `Missing or inconsistent obligation verdict for ${id}; cite live target code or emit an incomplete verdict and matching blocking finding.`;
     }
     if (parityCitations && !blocked) {
-      const citations = readSourceParityCitations(verdict.evidence, subject, parityCitations);
-      if (verdict.status !== 'confirmed-fixed' || !citations
-        || !citations.every((file) => output.coverage.checkedFiles.some((checked) => normalizeGitPath(checked) === file))) {
+      const citations = verdict.parity;
+      if (verdict.status !== 'confirmed-fixed' || !citations || !hasSourceParityCitations(citations, subject, parityCitations)
+        || !citations.checkedPaths.every((file) => output.coverage.checkedFiles.some((checked) => normalizeGitPath(checked) === file))) {
         return `Missing scoped source-parity evidence for ${id}; cite the assigned target and a mapped source/contract and explain the changed behavior.`;
       }
-      if (!binaryParityCitationsMatch(verdict.evidence, citations, binaryAssets)) {
+      if (!binaryParityCitationsMatch(citations, binaryAssets)) {
         return `Missing or mismatched binary source-parity evidence for ${id}; require matching source and reviewed SHA-256 digests and cite them, or report a blocking finding.`;
       }
     }
@@ -278,6 +278,7 @@ function buildVerdictRequest(
 ): AssemblePromptRequest {
   return {
     role: 'auditor',
+    auditProfile: items.some(item => item.parityCitations) ? 'parity' : 'obligation',
     buildProfiles: [],
     jobDirectives: {
       'Focused Obligation Verdict Scope': [
@@ -289,10 +290,10 @@ function buildVerdictRequest(
           'For Stage 4 source-parity records, independently check the changed hunks (including deleted behavior) against the mapped source functions and relevant contracts on the current tree. Do not review the whole unit, even when the file is in a certified leaf.',
           'Use the read-only file tool to read every assigned patch artifact completely. Page through successive line ranges to EOF if a read is bounded; do not rely on a preview. If an artifact cannot be read in full, report failure instead of giving a passing verdict.',
           'Use `confirmed-fixed` only if parity is established; do not use `invalid` to dispose of a required parity review. Oracle, build/test success, and generic coverage do not establish parity.',
-          'For each passing parity verdict, provide three labeled evidence lines: `Target:` list only backticked checked file paths: the exact changed path and all relevant target files used as evidence; `Source:` cite exact mapped upstream references when supplied, or the declared contract IDs when none are mapped, in backticks; `Parity:` explain how the current behavior preserves the mapped source and applicable contracts for the changed hunks. For a deletion inspect the immutable diff, list the deleted path in `coverage.checkedFiles`, and account for the removed behavior explicitly.',
+          'For each passing verdict set `parity.checkedPaths` to the changed path and every target dependency inspected. List each in `coverage.checkedFiles`, including deletions. In `parity.sourceRefs` cite mapped source references or, if none, declared contract IDs. Explain behavior, including removals, in `evidence`.',
         ] : []),
         ...(items.some((item) => item.binaryAssets?.length) ? [
-          'For each binary comparison use the supplied immutable tree/blob/mode identities and host-computed SHA-256 evidence instead of reading opaque bytes. Verify the declared source-to-target mapping and matching digest on the current reviewed tree before confirming parity. Cite the asset target under `Target:`, its exact source under `Source:`, and the matching SHA-256 under `Parity:`, all in backticks. A missing or mismatched reviewed blob cannot pass; return an incomplete verdict with a blocking finding.',
+          'For binary comparisons verify the declared mapping and matching host digests. Include the exact source path in `parity.sourceRefs` and map each target path to its matching SHA-256 in `parity.binaryDigests`. A missing or mismatched blob requires an incomplete verdict and blocking finding.',
         ] : []),
       ].join('\n'),
     },
@@ -394,7 +395,7 @@ export async function runStage5ObligationVerdicts(
       try {
         prompt = await ctx.promptAssembler.assemble(buildVerdictRequest(treeOid, prepared));
       } catch (error) {
-        if (!(error instanceof RangeError) || !error.message.includes('Layer 3 bytes')) throw error;
+        if (!(error instanceof PromptBudgetError)) throw error;
         budgetError = error;
       }
       if (prompt) {
@@ -430,12 +431,11 @@ export async function runStage5ObligationVerdicts(
     for (const verdict of result.effectiveOutput.verdicts ?? []) {
       if (verdict.status !== 'incomplete') {
         const parity = parityById.get(verdict.findingId);
-        const checkedPaths = parity && readSourceParityCitations(verdict.evidence, parity.obligation.subject, parity.parityCitations);
         verdicts.set(verdict.findingId, {
           treeOid, status: verdict.status, evidence: verdict.evidence,
-          ...(checkedPaths ? { sourceParity: {
-            obligationId: verdict.findingId, reviewedTreeOid: treeOid, checkedPaths,
-            ...(parity?.binaryAssets ? { binaryAssets: parity.binaryAssets } : {}),
+          ...(parity && verdict.parity ? { sourceParity: {
+            ...verdict.parity, obligationId: verdict.findingId, reviewedTreeOid: treeOid,
+            ...(parity.binaryAssets ? { binaryAssets: parity.binaryAssets } : {}),
           } } : {}),
         });
       }

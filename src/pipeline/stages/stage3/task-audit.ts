@@ -303,6 +303,7 @@ export async function evaluateAndRunTaskAudit(params: {
   }
   const auditPrompt = await ctx.promptAssembler.assemble({
     role: 'auditor',
+    auditProfile: 'task',
     unitId: unit.id,
     maxDynamicBytes: STAGE3_MAX_DYNAMIC_BYTES,
     ...(isTaskReaudit ? { diagnosticPack: {

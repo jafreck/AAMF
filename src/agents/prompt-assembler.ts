@@ -33,7 +33,7 @@ import { resolveLanguagePack } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { dirname, join } from 'node:path';
 import { resolveTemplatePath } from './roles.js';
-import { renderSchemaSummary, RESOLVER_PROFILES, type ResolverProfile } from './role-schemas.js';
+import { renderSchemaSummary, RESOLVER_PROFILES, type AuditProfile, type ResolverProfile } from './role-schemas.js';
 
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
 export const STAGE3_MAX_DYNAMIC_BYTES = 192 * 1024;
@@ -58,8 +58,6 @@ export interface UnitPrefixInput {
   readonly patternsMd?: string;
   /** Cross-Cutting Contract Charter (`charter.md`) produced in Stage 1. */
   readonly charterMd?: string;
-  /** Selected exact-tree indexed signatures or literal excerpts for upstream units. */
-  readonly upstreamTargetContext?: string;
 }
 
 export interface SourceSnippet {
@@ -91,13 +89,14 @@ export interface DiagnosticPack {
 
 export interface AssemblePromptRequest {
   readonly role: AgentRole;
+  readonly auditProfile?: AuditProfile;
   readonly resolverProfile?: ResolverProfile;
   readonly repairOutputOnly?: boolean;
   /** Host-owned scope directives, not untrusted model or tool data. */
   readonly jobDirectives?: Readonly<Record<string, string>>;
-  /** Optional unit identifier for Layer 2 prefix caching across tasks in the same unit. */
+  /** Select the unit from the run's frozen plan. */
   readonly unitId?: string;
-  /** Unit-invariant inputs for Layer 2. If omitted when `unitId` is cached, reuses the cached Layer 2. */
+  /** Explicit scope for a multi-unit or standalone invocation. */
   readonly unit?: UnitPrefixInput;
   /** Dynamic 1-hop task context packet for Layer 3. */
   readonly taskContext?: TaskContextPacket;
@@ -107,11 +106,13 @@ export interface AssemblePromptRequest {
   readonly diagnosticPack?: DiagnosticPack;
   /** Select the Stage 3 retry context. An empty patch means the materialized candidate has no authored changes. */
   readonly implementerRetryDiff?: string;
-  /** Layer 3 byte cap, which must fit the assigned source coverage. Defaults to 96 KiB. */
+  /** Shared unit + assignment byte cap. Defaults to 96 KiB. */
   readonly maxDynamicBytes?: number;
 }
 
 export interface AssembledPrompt {
+  readonly role: AgentRole;
+  readonly auditProfile?: AuditProfile;
   readonly resolverProfile?: ResolverProfile;
   readonly repairOutputOnly?: boolean;
   readonly systemPrefix: string;
@@ -124,20 +125,16 @@ export interface AssembledPrompt {
 }
 
 export interface PromptAssemblerOptions {
+  readonly unitPrefixFor?: (unitId: string) => UnitPrefixInput | undefined;
   /** Override the bundled role template directory (primarily for tests). */
   readonly templateRoot?: string;
-  /** Override default Layer 3 dynamic byte budget. */
+  /** Override the default unit + assignment byte budget. */
   readonly maxDynamicBytes?: number;
 }
 
 interface CachedLayer {
   readonly text: string;
   readonly sha256: string;
-}
-
-interface CachedUnitLayer {
-  readonly fingerprint: string;
-  readonly layer: CachedLayer;
 }
 
 function sha256Hex(content: string): string {
@@ -152,6 +149,7 @@ function compilePolicySection(spec: MigrationSpec): string {
     `- **Style**: ${policy.style}`,
     `- **FFI Policy**: ${policy.ffi}`,
     `- **API Compatibility**: ${policy.apiCompatibility}`,
+    `- **External Dependencies**: ${policy.allowExternalDependencies ? 'permitted subject to policy' : 'prohibited'}`,
     `- **Strict Dead-Code Lint**: ${policy.strictDeadCodeLint ? 'enabled' : 'disabled'}`,
   ];
 
@@ -179,7 +177,7 @@ function compilePolicySection(spec: MigrationSpec): string {
   return lines.join('\n');
 }
 
-function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMetadata): string {
+function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMetadata, supportsWiring: boolean): string {
   const sourceLanguages = [...new Set(
     spec.source.language,
   )];
@@ -197,10 +195,10 @@ function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMeta
   }
   lines.push(`- **Source Extension**: \`${pack.sourceExtension}\``);
 
-  if (pack.manifestNames.length > 0) {
+  if (supportsWiring && pack.manifestNames.length > 0) {
     lines.push(`- **Root Workspace Manifests** (protected outside your unit's writable path; use \`wiringDelta.manifestDeps\` when not directly writable): ${pack.manifestNames.map((m) => `\`${m}\``).join(', ')}`);
   }
-  if (pack.unitRootBarrels.length > 0) {
+  if (supportsWiring && pack.unitRootBarrels.length > 0) {
     lines.push(`- **Unit Root Barrels** (writable on stateful unit branches and spine/integration passes; protected in scoped leaf mode — import sibling modules directly and do not emit \`wiringDelta.exports\` from scoped leaves): ${pack.unitRootBarrels.map((b) => `\`${b}\``).join(', ')}`);
   }
 
@@ -242,14 +240,6 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
 
   const sections: string[] = [];
 
-  if (unit.architecture && unit.architecture.trim().length > 0) {
-    sections.push(`## Unit Architecture\n\n${unit.architecture.trim()}`);
-  }
-
-  if (unit.crossUnitContracts && unit.crossUnitContracts.trim().length > 0) {
-    sections.push(`## Cross-Unit Seam & Cycle-Break Contracts\n\n${unit.crossUnitContracts.trim()}`);
-  }
-
   if (unit.charterMd && unit.charterMd.trim().length > 0) {
     sections.push(`## Cross-Cutting Contract Charter (charter.md)\n\n${unit.charterMd.trim()}`);
   }
@@ -258,8 +248,12 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
     sections.push(`## Shared Patterns (patterns.md)\n\n${unit.patternsMd.trim()}`);
   }
 
-  if (unit.upstreamTargetContext && unit.upstreamTargetContext.trim().length > 0) {
-    sections.push(`## Upstream Target Context\n\n${unit.upstreamTargetContext.trim()}`);
+  if (unit.architecture?.trim()) {
+    sections.push(`## Unit Architecture\n\n${unit.architecture.trim()}`);
+  }
+
+  if (unit.crossUnitContracts?.trim()) {
+    sections.push(`## Cross-Unit Seam & Cycle-Break Contracts\n\n${unit.crossUnitContracts.trim()}`);
   }
 
   const text = sections.join('\n\n');
@@ -273,7 +267,8 @@ function truncateUtf8(text: string, maxBytes: number): string {
     return text;
   }
   const suffixBytes = Buffer.byteLength(LAYER3_TRUNCATION, 'utf-8');
-  const budget = Math.max(0, maxBytes - suffixBytes);
+  if (maxBytes < suffixBytes) return '';
+  const budget = maxBytes - suffixBytes;
   const buf = Buffer.from(text, 'utf-8');
   // Avoid splitting a multi-byte UTF-8 sequence by backing up from continuation bytes (10xxxxxx)
   let cut = Math.min(budget, buf.length);
@@ -372,7 +367,7 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
   return sections.length > 0 ? sections.join('\n\n') : undefined;
 }
 
-function compileDiagnosticPackSection(pack: DiagnosticPack, diffTitle = 'Failed Diff'): string {
+function compileDiagnosticPackSection(pack: DiagnosticPack): string {
   const sections: string[] = [
     `## Retry Diagnostics (Attempt ${pack.attempt})`,
     `**Failure Reason**: ${pack.reason}`,
@@ -394,14 +389,6 @@ function compileDiagnosticPackSection(pack: DiagnosticPack, diffTitle = 'Failed 
       lines.push(`- [\`${f.id}\`] **${f.severity.toUpperCase()}** (${f.category})${loc}${repair}: ${f.message}${fix}`);
     }
     sections.push(lines.join('\n'));
-  }
-
-  if (pack.failedDiff && pack.failedDiff.trim().length > 0) {
-    sections.push(`### ${diffTitle}\n\n\`\`\`diff\n${pack.failedDiff.trimEnd()}\n\`\`\``);
-  }
-
-  if (pack.commandOutput && pack.commandOutput.trim().length > 0) {
-    sections.push(`### Verification Output\n\n\`\`\`\n${pack.commandOutput.trimEnd()}\n\`\`\``);
   }
 
   return sections.join('\n\n');
@@ -437,81 +424,62 @@ function compileAssignedCoverage(coverage: NonNullable<TaskContextPacket['source
   ].join('\n');
 }
 
+export class PromptBudgetError extends RangeError {}
+
 function compileLayer3(
   spec: MigrationSpec,
   request: AssemblePromptRequest,
-  defaultMaxBytes: number,
-): string {
-  const maxBytes = request.maxDynamicBytes ?? defaultMaxBytes;
-  const coverage = request.taskContext?.sourceCoverage;
-  const assignment = [
-    ...(coverage?.length ? [compileAssignedCoverage(coverage)] : []),
-    ...Object.entries(request.jobDirectives ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
-    ...Object.entries(request.taskContext?.requiredSections ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
-  ].join('\n\n');
-  if (request.implementerRetryDiff !== undefined) {
-    return compileImplementerRetryContext(spec, request, request.implementerRetryDiff, assignment, maxBytes);
-  }
-  const assignmentBytes = Buffer.byteLength(assignment, 'utf-8');
-  if (assignmentBytes > maxBytes) {
-    throw new RangeError(`Prompt assignment requires ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
-  }
-  const optionalBudget = maxBytes - (assignment ? assignmentBytes + 2 : 0);
-  if (optionalBudget <= 0) return assignment;
-  const nonDiagSections: string[] = [];
-
-  if (request.taskContext) {
-    const taskSection = compileTaskContextSection(request.taskContext);
-    if (taskSection) nonDiagSections.push(taskSection);
-  }
-
-  const profiles = request.buildProfiles ?? spec.source.buildProfiles;
-  const profileSection = compileBuildProfilesSection(profiles);
-  if (profileSection) nonDiagSections.push(profileSection);
-
-  const diagSection = request.diagnosticPack
-    ? compileDiagnosticPackSection(request.diagnosticPack)
-    : undefined;
-  const optional = boundLayer3Context(nonDiagSections.join('\n\n'), diagSection, optionalBudget);
-  return [assignment, optional].filter(Boolean).join('\n\n');
-}
-
-function compileImplementerRetryContext(
-  spec: MigrationSpec,
-  request: AssemblePromptRequest,
-  candidateDiff: string,
-  assignment: string,
   maxBytes: number,
 ): string {
-  const { task, targetFiles, obligations, extraSections, sourceFiles } = request.taskContext ?? {};
-  const required = [
-    assignment,
-    compileTaskContextSection({ task, targetFiles, obligations, extraSections }),
+  const { task, targetFiles, obligations, requiredSections, extraSections, sourceCoverage, sourceFiles, symbolSignatures } = request.taskContext ?? {};
+  const { diagnosticPack: diagnostics, implementerRetryDiff: candidateDiff } = request;
+  const retry = candidateDiff !== undefined;
+  const assignment = [
+    ...Object.entries(request.jobDirectives ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
+    compileTaskContextSection({ task, targetFiles, obligations, extraSections: requiredSections }),
     compileBuildProfilesSection(request.buildProfiles ?? spec.source.buildProfiles),
-    'Edit the materialized candidate in place. Use focused checks as needed; AAMF runs the full acceptance gates.',
+    retry && 'Edit the materialized candidate in place. Use focused checks as needed; AAMF runs the full acceptance gates.',
   ].filter(Boolean).join('\n\n');
-  const patch = candidateDiff.trimEnd();
-  const source = compileTaskContextSection({ sourceFiles });
+  const patch = candidateDiff?.trimEnd();
+  const extras = compileTaskContextSection({ symbolSignatures, extraSections });
   const sections = [
-    {
+    ...(retry ? [{
       prefix: patch ? '### Current Candidate Diff\n\n```diff\n' : '### Current Candidate Diff\n\n',
       text: patch || 'No authored changes in the materialized retry tree.',
       suffix: patch ? '\n```' : '',
-    },
-    ...(request.diagnosticPack
-      ? [{ prefix: '', text: compileDiagnosticPackSection(request.diagnosticPack, 'API Evolution Diff'), suffix: '' }]
-      : []),
-    ...(source ? [{ prefix: '', text: source, suffix: '' }] : []),
+    }] : []),
+    ...(diagnostics?.failedDiff?.trim() ? [{
+      prefix: `### ${retry ? 'API Evolution Diff' : 'Failed Diff'}\n\n\`\`\`diff\n`,
+      text: diagnostics.failedDiff.trimEnd(), suffix: '\n```',
+    }] : []),
+    ...(diagnostics?.commandOutput?.trim() ? [{
+      prefix: '### Verification Output\n\n```\n', text: diagnostics.commandOutput.trimEnd(), suffix: '\n```',
+    }] : []),
+    ...(extras ? [{ prefix: '', text: extras, suffix: '' }] : []),
   ].map((section, index) => {
     const bytes = Buffer.byteLength(section.text);
     return { ...section, index, bytes, minimum: Math.min(bytes, Buffer.byteLength(LAYER3_TRUNCATION)) };
   });
-  let remaining = maxBytes - Buffer.byteLength(required) - sections.reduce(
+  const reserve = sections.reduce(
     (total, section) => total + Buffer.byteLength(section.prefix + section.suffix) + section.minimum + 2, 0,
   );
-  if (remaining < 0) {
-    throw new RangeError(`Stage 3 retry task contract and context markers exceed the ${maxBytes}-byte Layer 3 budget`);
+  const source = compileTaskContextSection({ sourceFiles });
+  const requiredText = (inline: boolean) => [
+    assignment,
+    sourceCoverage?.length && compileAssignedCoverage(inline ? sourceCoverage : sourceCoverage.map(span =>
+      span.status === 'inline' ? { ...span, status: 'retrieval-required' } : span)),
+    inline && source,
+    diagnostics && compileDiagnosticPackSection(diagnostics),
+  ].filter(Boolean).join('\n\n');
+  let required = requiredText(Boolean(source));
+  if (source && Buffer.byteLength(required) + reserve > maxBytes) required = requiredText(false);
+  const requiredBytes = Buffer.byteLength(required);
+  const minimum = requiredBytes + (retry ? reserve : 0);
+  if (minimum > maxBytes) {
+    throw new PromptBudgetError(`Prompt assignment requires ${minimum} bytes, exceeding the ${maxBytes}-byte budget`);
   }
+  let remaining = maxBytes - requiredBytes - reserve;
+  if (remaining < 0) return required;
 
   // Give each evidence section room, redistributing space unused by shorter sections.
   const bounded: string[] = [];
@@ -523,82 +491,30 @@ function compileImplementerRetryContext(
   return [required, ...bounded].join('\n\n');
 }
 
-function boundLayer3Context(nonDiagRaw: string, diagSection: string | undefined, maxBytes: number): string {
-  if (!diagSection) return truncateUtf8(nonDiagRaw, maxBytes);
-
-  const combinedRaw = nonDiagRaw.length > 0 ? `${nonDiagRaw}\n\n${diagSection}` : diagSection;
-  if (Buffer.byteLength(combinedRaw, 'utf-8') <= maxBytes) {
-    return combinedRaw;
-  }
-
-  // Reserve UTF-8 byte budget for diagnosticPack first so large inventories
-  // or source contexts NEVER push retry/refinement diagnostics off the end.
-  if (nonDiagRaw.length === 0) {
-    return truncateUtf8(diagSection, maxBytes);
-  }
-
-  const sepBytes = Buffer.byteLength('\n\n', 'utf-8');
-  const diagBytes = Buffer.byteLength(diagSection, 'utf-8');
-  const nonDiagBytes = Buffer.byteLength(nonDiagRaw, 'utf-8');
-  const minContextReserve = Math.min(nonDiagBytes, Math.floor(maxBytes * 0.25));
-  const maxDiagBudget = Math.max(0, maxBytes - sepBytes - minContextReserve);
-  const protectedDiag =
-    diagBytes <= maxDiagBudget
-      ? diagSection
-      : truncateUtf8(diagSection, maxDiagBudget);
-  const actualDiagBytes = Buffer.byteLength(protectedDiag, 'utf-8');
-  const remainingContextBudget = Math.max(0, maxBytes - actualDiagBytes - sepBytes);
-
-  if (remainingContextBudget <= 0) {
-    return truncateUtf8(diagSection, maxBytes);
-  }
-
-  const boundedContext = truncateUtf8(nonDiagRaw, remainingContextBudget);
-  return [boundedContext, protectedDiag].filter(Boolean).join('\n\n');
-}
-
-function computeUnitFingerprint(unit: UnitPrefixInput): string {
-  return sha256Hex(
-    JSON.stringify({
-      architecture: unit.architecture ?? '',
-      crossUnitContracts: unit.crossUnitContracts ?? '',
-      charterMd: unit.charterMd ?? '',
-      patternsMd: unit.patternsMd ?? '',
-      upstreamTargetContext: unit.upstreamTargetContext ?? '',
-    }),
-  );
-}
-
-/**
- * 3-Layer Prefix-Cache-First Prompt Assembler.
- *
- * Caches compiled Layer 1 strings per `role` and compiled Layer 2 strings per
- * `(role, unitId)` so repeated tasks and retries within the same compilation
- * unit emit byte-for-byte identical prefixes.
- */
 export class PromptAssembler {
   private readonly spec: MigrationSpec;
   private readonly languagePack: LanguagePackMetadata;
   private readonly templateRoot?: string;
   private readonly defaultMaxDynamicBytes: number;
-  private readonly layer1Cache = new Map<AgentRole | ResolverProfile | 'implementer-recovery', CachedLayer>();
-  private readonly layer2ByRoleUnit = new Map<string, CachedUnitLayer>();
-  private readonly layer2ByUnit = new Map<string, CachedUnitLayer>();
+  private readonly unitPrefixFor?: PromptAssemblerOptions['unitPrefixFor'];
+  private readonly layer1Cache = new Map<AgentRole | ResolverProfile | AuditProfile | 'implementer-recovery', CachedLayer>();
 
   constructor(spec: MigrationSpec, options: PromptAssemblerOptions = {}) {
     this.spec = spec;
     this.languagePack = resolveLanguagePack(spec.target.language, spec.languages);
     this.templateRoot = options.templateRoot;
+    this.unitPrefixFor = options.unitPrefixFor;
     this.defaultMaxDynamicBytes = options.maxDynamicBytes ?? DEFAULT_MAX_DYNAMIC_BYTES;
   }
 
   /** Compile (or retrieve from cache) the immutable Layer 1 system prefix for `role`. */
-  async getLayer1(role: AgentRole, resolverProfile?: ResolverProfile, repairOutputOnly = false): Promise<CachedLayer> {
+  private async getLayer1({ role, resolverProfile, repairOutputOnly, auditProfile }: AssemblePromptRequest): Promise<CachedLayer> {
     if (role === 'resolver' ? !resolverProfile || !Object.hasOwn(RESOLVER_PROFILES, resolverProfile) : resolverProfile !== undefined) {
       throw new Error('Exactly resolver prompts require a valid resolver job profile');
     }
     if (repairOutputOnly && role !== 'implementer') throw new Error('Trailer recovery is only for implementers');
-    const key = repairOutputOnly ? 'implementer-recovery' : resolverProfile ?? role;
+    if (auditProfile && role !== 'auditor') throw new Error('Audit profiles are only for auditors');
+    const key = repairOutputOnly ? 'implementer-recovery' : resolverProfile ?? auditProfile ?? role;
     const cached = this.layer1Cache.get(key);
     if (cached) return cached;
 
@@ -614,11 +530,16 @@ export class PromptAssembler {
 
     const parts: string[] = [
       AAMF_EXECUTION_CONTRACT,
+      ...(!repairOutputOnly ? [
+        compilePolicySection(this.spec),
+        compileLanguageHintsSection(this.spec, this.languagePack,
+          role === 'implementer' || resolverProfile === 'scoped' || resolverProfile === 'scoped-local'),
+      ] : []),
       rawTemplate.trim(),
-      ...(resolverProfile ? [(await readFile(join(dirname(templatePath), 'resolver-jobs', `${resolverProfile}.md`), 'utf-8')).trim()] : []),
-      renderSchemaSummary(role, resolverProfile, repairOutputOnly),
-      compilePolicySection(this.spec),
-      compileLanguageHintsSection(this.spec, this.languagePack),
+      ...(resolverProfile ? [(await readFile(join(dirname(templatePath), 'resolver-jobs', `${resolverProfile === 'wave' ? 'workspace' : resolverProfile}.md`), 'utf-8')).trim()] : []),
+      ...(auditProfile === 'task' || auditProfile === 'unit'
+        ? [(await readFile(join(dirname(templatePath), 'auditor-jobs', 'stage3.md'), 'utf-8')).trim()] : []),
+      renderSchemaSummary(role, resolverProfile, repairOutputOnly, auditProfile),
     ];
 
     const guidance = compileGuidanceSection(this.spec);
@@ -633,67 +554,14 @@ export class PromptAssembler {
     return entry;
   }
 
-  /** Pre-compile and cache a Layer 2 unit prefix for `unitId` (invalidating stale per-role entries). */
-  registerUnitPrefix(unitId: string, unit: UnitPrefixInput): CachedLayer {
-    const fingerprint = computeUnitFingerprint(unit);
-    const existing = this.layer2ByUnit.get(unitId);
-    if (existing && existing.fingerprint === fingerprint) {
-      return existing.layer;
-    }
-    const layer = compileLayer2(unit);
-    this.layer2ByUnit.set(unitId, { fingerprint, layer });
-    const suffix = `\0${unitId}`;
-    for (const key of [...this.layer2ByRoleUnit.keys()]) {
-      if (key.endsWith(suffix)) {
-        this.layer2ByRoleUnit.delete(key);
-      }
-    }
-    return layer;
-  }
-
-  /** Resolve (and cache per `(role, unitId)`) the immutable Layer 2 unit prefix. */
-  private resolveLayer2(role: AgentRole, unitId?: string, unit?: UnitPrefixInput): CachedLayer {
-    if (!unitId) {
-      return compileLayer2(unit);
-    }
-
-    const pairKey = `${role}\0${unitId}`;
-
-    if (unit === undefined) {
-      const fromPair = this.layer2ByRoleUnit.get(pairKey);
-      if (fromPair) return fromPair.layer;
-      const fromUnit = this.layer2ByUnit.get(unitId);
-      if (fromUnit) {
-        this.layer2ByRoleUnit.set(pairKey, fromUnit);
-        return fromUnit.layer;
-      }
-      return compileLayer2(undefined);
-    }
-
-    const fingerprint = computeUnitFingerprint(unit);
-    const cachedPair = this.layer2ByRoleUnit.get(pairKey);
-    if (cachedPair && cachedPair.fingerprint === fingerprint) {
-      return cachedPair.layer;
-    }
-
-    const cachedUnit = this.layer2ByUnit.get(unitId);
-    if (cachedUnit && cachedUnit.fingerprint === fingerprint) {
-      this.layer2ByRoleUnit.set(pairKey, cachedUnit);
-      return cachedUnit.layer;
-    }
-
-    const compiled = compileLayer2(unit);
-    const record: CachedUnitLayer = { fingerprint, layer: compiled };
-    this.layer2ByUnit.set(unitId, record);
-    this.layer2ByRoleUnit.set(pairKey, record);
-    return compiled;
-  }
-
   /** Assemble all 3 layers into an immutable, prefix-cache-first prompt payload. */
   async assemble(request: AssemblePromptRequest): Promise<AssembledPrompt> {
-    const layer1 = await this.getLayer1(request.role, request.resolverProfile, request.repairOutputOnly);
-    const layer2 = this.resolveLayer2(request.role, request.unitId, request.unit);
-    const dynamicSuffix = compileLayer3(this.spec, request, this.defaultMaxDynamicBytes);
+    const layer1 = await this.getLayer1(request);
+    const layer2 = compileLayer2(request.unit ?? (request.unitId ? this.unitPrefixFor?.(request.unitId) : undefined));
+    const maxBytes = request.maxDynamicBytes ?? this.defaultMaxDynamicBytes;
+    const prefixBytes = layer2.text ? Buffer.byteLength(layer2.text + LAYER_SEPARATOR) : 0;
+    if (prefixBytes > maxBytes) throw new PromptBudgetError(`Unit context requires ${prefixBytes} bytes, exceeding the ${maxBytes}-byte budget`);
+    const dynamicSuffix = compileLayer3(this.spec, request, maxBytes - prefixBytes);
 
     const combinedParts = [layer1.text, layer2.text, dynamicSuffix].filter(
       (part) => part.length > 0,
@@ -702,6 +570,8 @@ export class PromptAssembler {
     const estimatedTokens = Math.ceil(Buffer.byteLength(combinedPrompt, 'utf-8') / 4);
 
     return Object.freeze({
+      role: request.role,
+      ...(request.auditProfile ? { auditProfile: request.auditProfile } : {}),
       ...(request.resolverProfile ? { resolverProfile: request.resolverProfile } : {}),
       ...(request.repairOutputOnly ? { repairOutputOnly: true } : {}),
       systemPrefix: layer1.text,
@@ -714,29 +584,4 @@ export class PromptAssembler {
     });
   }
 
-  /** Invalidate cached Layer 2 entries for a specific unit (e.g. after re-planning). */
-  invalidateUnit(unitId: string): void {
-    this.layer2ByUnit.delete(unitId);
-    const suffix = `\0${unitId}`;
-    for (const key of this.layer2ByRoleUnit.keys()) {
-      if (key.endsWith(suffix)) {
-        this.layer2ByRoleUnit.delete(key);
-      }
-    }
-  }
-
-  /** Clear all cached Layer 1 and Layer 2 entries. */
-  clearCache(): void {
-    this.layer1Cache.clear();
-    this.layer2ByRoleUnit.clear();
-    this.layer2ByUnit.clear();
-  }
-
-  /** Return current cache sizes for observability and testing. */
-  getCacheStats(): { readonly layer1Entries: number; readonly layer2Entries: number } {
-    return {
-      layer1Entries: this.layer1Cache.size,
-      layer2Entries: this.layer2ByRoleUnit.size,
-    };
-  }
 }

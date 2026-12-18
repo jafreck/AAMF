@@ -297,6 +297,7 @@ it.each(['deliverable removed', 'behavior regressed'] as const)('36: %s in final
         if (await access(join(cwd, path)).then(() => true, () => false)) files.push(path);
       }
       const ids = extractStage5ObligationIds(request.prompt.combinedPrompt);
+      if (!ids.length) return auditReply(files);
       return auditReply(files, [], { verdicts: ids.map((findingId) => ({
         findingId, status: 'confirmed-fixed', evidence: `Checked ${findingId} in ${h.targetFile}`,
       })) });

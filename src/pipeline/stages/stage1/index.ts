@@ -590,17 +590,22 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
         validatedProposal,
       );
       const patternsMd = finalArchitectOutput.patterns;
-      const charterMd = deriveCharterMarkdown(
+      const exportedCharter = deriveCharterMarkdown(
         ctx.spec.projectName,
         finalArchitectOutput,
         validatedProposal,
         finalBoundaryReview,
       );
+      // Unit prompts receive structured seams separately from shared conventions.
+      const charterMd = finalArchitectOutput.charter?.trim() || [
+        `# Cross-Cutting Contract Charter — ${ctx.spec.projectName}`,
+        ...finalArchitectOutput.risks.map(risk => `- ${risk}`),
+      ].join('\n');
 
       await Promise.all([
         atomicWrite(join(planDir, 'architecture.md'), architectureMd),
         atomicWrite(join(planDir, 'patterns.md'), `${patternsMd.trimEnd()}\n`),
-        atomicWrite(join(planDir, 'charter.md'), charterMd),
+        atomicWrite(join(planDir, 'charter.md'), exportedCharter),
         writeJson(join(planDir, 'boundary-review.json'), finalBoundaryReview),
         writeJson(join(planDir, 'architecture-proposal.json'), validatedProposal),
         writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),

@@ -240,7 +240,7 @@ async function recoverImplementerTrailer(
   const recovery = await ctx.promptAssembler.assemble({
     role: 'implementer',
     repairOutputOnly: true,
-    unitId: unit.id,
+    buildProfiles: [],
     jobDirectives: {
       'Task ID': task.id,
       'Owned Paths': allowedWritePaths.join('\n'),
