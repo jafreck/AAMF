@@ -408,13 +408,18 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     resources.defer(() => ledger.close());
     const points = ledger.listSafePoints();
+    const promotedTrees = ledger.getCommittedReceipts(res.generation)
+      .filter(({ receipt }) => receipt.opId.startsWith('remediation:stage4-'))
+      .map(({ receipt }) => receipt.resultTreeOid);
     const gates = ledger.listGateResults({ stage: 4 });
     const failed = gates.find(gate => !gate.passed && gate.findings.some(finding => finding.message.includes(regression)));
     expect(failed?.treeOid, 'regressed merge must have a failed gate bound to its tree').toEqual(expect.any(String));
-    expect(points.map(point => point.treeOid), 'regressed merge must never be published').not.toContain(failed?.treeOid);
+    expect(promotedTrees, 'regressed merge must not reach the integration head').not.toContain(failed?.treeOid);
+    expect(points.map(point => point.treeOid), 'regressed merge must not become a safe point').not.toContain(failed?.treeOid);
 
     const published = ledger.getSafePoint('oracle');
     expect(published).toBeDefined();
+    expect(promotedTrees).toContain(published?.treeOid);
     expect(gates).toEqual(expect.arrayContaining([
       expect.objectContaining({ passed: true, gateName: expect.stringMatching(/test$/), treeOid: published?.treeOid }),
     ]));
