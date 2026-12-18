@@ -181,6 +181,9 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           extraSections['Full Untruncated Verification Log & Failure Map'] = [
             `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`)`,
             `- Full untruncated verification/oracle log: \`${diagLogPath}\``,
+            ...(batch.verification === 'manifest-only' ? [
+              '- Use the grouped failures to select a fast targeted repro (one test or filtered case) while iterating, then run the full suite.',
+            ] : []),
           ].join('\n');
         }
         if (historySection) {
