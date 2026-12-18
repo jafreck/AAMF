@@ -40,14 +40,12 @@ export async function verifyMergedRepair(
   diffs: readonly TreeDiffEntry[],
   parentSpanId?: string,
 ): Promise<CandidateVerificationResult> {
-  const changedManifestPaths = diffs.filter(({ status, path }) =>
-    status !== 'D' && isEditableManifestPath(path, ctx.languagePack)).map(({ path }) => path);
   if (stage === 5 || mode === 'cold') {
     const checkpoint = await ctx.gitRepo.createLocalCheckpointCommit(baseCommit, treeOid, 'aamf: verify repair candidate');
     const result = await runFullVerification(ctx, checkpoint, treeOid, scopeLabel, { stage, warmCache: mode !== 'cold', parentSpanId });
     return { ...result, treeOid, coverage: 'candidate' };
   }
-  const key = resolveConvergenceCacheKey(ctx);
+  const changedManifestPaths = changedRepairManifests(ctx, diffs);
   const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
     { stage, kind: 'stage', id: scopeLabel, treeOid },
     async () => {
@@ -57,18 +55,50 @@ export async function verifyMergedRepair(
         });
         return { passed, results: executionResults ?? results };
       }
-      const lease = await ctx.worktreePool.acquire(baseCommit, {
-        ...(ctx.languagePack.cacheSeed ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: key } : {}),
-      });
-      try {
-        await ctx.gitRepo.materializeTreeToDir(treeOid, lease.path);
-        const { waiverScope } = convergenceWaiverOptions(stage);
-        return await runWarmDeterministicGates(ctx, lease, treeOid, `stage${stage}-repair`, changedManifestPaths, waiverScope, true);
-      } finally {
-        await lease.release();
-      }
+      return verifyDeterministicRepair(ctx, stage, `stage${stage}-repair`, baseCommit, treeOid, changedManifestPaths);
     });
   return { ...result, treeOid, coverage: mode === 'manifest-only' ? 'manifest-only' : 'candidate' };
+}
+
+function changedRepairManifests(ctx: LanguagePackContext, diffs: readonly TreeDiffEntry[]): string[] {
+  return diffs.filter(({ status, path }) =>
+    status !== 'D' && isEditableManifestPath(path, ctx.languagePack)).map(({ path }) => path);
+}
+
+async function verifyDeterministicRepair(
+  ctx: RemediationExecutionContext,
+  stage: RemediationStage,
+  scopeLabel: string,
+  baseCommit: string,
+  treeOid: string,
+  changedManifestPaths: readonly string[],
+) {
+  const lease = await ctx.worktreePool.acquire(baseCommit, {
+    ...(ctx.languagePack.cacheSeed ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey: resolveConvergenceCacheKey(ctx) } : {}),
+  });
+  try {
+    await ctx.gitRepo.materializeTreeToDir(treeOid, lease.path);
+    const { waiverScope } = convergenceWaiverOptions(stage);
+    return await runWarmDeterministicGates(ctx, lease, treeOid, scopeLabel, changedManifestPaths, waiverScope, true);
+  } finally {
+    await lease.release();
+  }
+}
+
+/** Diagnostic probe only; its receipts cannot stand in for full Stage 5 candidate verification. */
+export async function probeStage5RepairDeterministicGates(
+  ctx: RemediationExecutionContext,
+  scopeLabel: string,
+  packageKey: string,
+  baseCommit: string,
+  baseTree: string,
+  treeOid: string,
+): Promise<readonly GateResult[]> {
+  const diffs = await ctx.gitRepo.diffTrees(baseTree, treeOid);
+  const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
+    { stage: 5, kind: 'stage', id: packageKey, treeOid },
+    () => verifyDeterministicRepair(ctx, 5, scopeLabel, baseCommit, treeOid, changedRepairManifests(ctx, diffs)));
+  return result.failedResults;
 }
 
 export interface RepairPromotionInput {

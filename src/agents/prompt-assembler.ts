@@ -7,8 +7,8 @@
  *   Language Pack hints, and operator guidance.
  * - **Layer 2 (Unit-invariant prefix)**: unit architecture slice,
  *   Cross-Cutting Contract Charter (`charter.md`), and `patterns.md`.
- * - **Layer 3 (Dynamic bounded suffix)**: task 1-hop context packet, build-profile
- *   hints, and (on retry) `DiagnosticPack` failed diff and stable finding IDs.
+ * - **Layer 3 (Dynamic bounded suffix)**: task context, build profiles, and
+ *   retry evidence (candidate patch and diagnostics for Stage 3 implementers).
  *
  * CRITICAL INVARIANT: Layers 1 and 2 NEVER contain timestamps, invocation IDs,
  * attempt numbers, or absolute worktree paths.
@@ -105,6 +105,8 @@ export interface AssemblePromptRequest {
   readonly buildProfiles?: readonly SourceBuildProfile[];
   /** Retry diagnostics (failed diff, command output, stable finding IDs) for Layer 3. */
   readonly diagnosticPack?: DiagnosticPack;
+  /** Select the Stage 3 retry context. An empty patch means the materialized candidate has no authored changes. */
+  readonly implementerRetryDiff?: string;
   /** Layer 3 byte cap, which must fit the assigned source coverage. Defaults to 96 KiB. */
   readonly maxDynamicBytes?: number;
 }
@@ -264,12 +266,13 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
   return Object.freeze({ text, sha256: sha256Hex(text) });
 }
 
+const LAYER3_TRUNCATION = '\n... [truncated to stay within Layer 3 dynamic budget]';
+
 function truncateUtf8(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf-8') <= maxBytes) {
     return text;
   }
-  const suffix = '\n... [truncated to stay within Layer 3 dynamic budget]';
-  const suffixBytes = Buffer.byteLength(suffix, 'utf-8');
+  const suffixBytes = Buffer.byteLength(LAYER3_TRUNCATION, 'utf-8');
   const budget = Math.max(0, maxBytes - suffixBytes);
   const buf = Buffer.from(text, 'utf-8');
   // Avoid splitting a multi-byte UTF-8 sequence by backing up from continuation bytes (10xxxxxx)
@@ -277,7 +280,7 @@ function truncateUtf8(text: string, maxBytes: number): string {
   while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) {
     cut--;
   }
-  return buf.subarray(0, cut).toString('utf-8') + suffix;
+  return buf.subarray(0, cut).toString('utf-8') + LAYER3_TRUNCATION;
 }
 
 function compileBuildProfilesSection(profiles: readonly SourceBuildProfile[]): string | undefined {
@@ -369,7 +372,7 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
   return sections.length > 0 ? sections.join('\n\n') : undefined;
 }
 
-function compileDiagnosticPackSection(pack: DiagnosticPack): string {
+function compileDiagnosticPackSection(pack: DiagnosticPack, diffTitle = 'Failed Diff'): string {
   const sections: string[] = [
     `## Retry Diagnostics (Attempt ${pack.attempt})`,
     `**Failure Reason**: ${pack.reason}`,
@@ -394,7 +397,7 @@ function compileDiagnosticPackSection(pack: DiagnosticPack): string {
   }
 
   if (pack.failedDiff && pack.failedDiff.trim().length > 0) {
-    sections.push(`### Failed Diff\n\n\`\`\`diff\n${pack.failedDiff.trimEnd()}\n\`\`\``);
+    sections.push(`### ${diffTitle}\n\n\`\`\`diff\n${pack.failedDiff.trimEnd()}\n\`\`\``);
   }
 
   if (pack.commandOutput && pack.commandOutput.trim().length > 0) {
@@ -446,6 +449,9 @@ function compileLayer3(
     ...Object.entries(request.jobDirectives ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
     ...Object.entries(request.taskContext?.requiredSections ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
   ].join('\n\n');
+  if (request.implementerRetryDiff !== undefined) {
+    return compileImplementerRetryContext(spec, request, request.implementerRetryDiff, assignment, maxBytes);
+  }
   const assignmentBytes = Buffer.byteLength(assignment, 'utf-8');
   if (assignmentBytes > maxBytes) {
     throw new RangeError(`Prompt assignment requires ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
@@ -468,6 +474,53 @@ function compileLayer3(
     : undefined;
   const optional = boundLayer3Context(nonDiagSections.join('\n\n'), diagSection, optionalBudget);
   return [assignment, optional].filter(Boolean).join('\n\n');
+}
+
+function compileImplementerRetryContext(
+  spec: MigrationSpec,
+  request: AssemblePromptRequest,
+  candidateDiff: string,
+  assignment: string,
+  maxBytes: number,
+): string {
+  const { task, targetFiles, obligations, extraSections, sourceFiles } = request.taskContext ?? {};
+  const required = [
+    assignment,
+    compileTaskContextSection({ task, targetFiles, obligations, extraSections }),
+    compileBuildProfilesSection(request.buildProfiles ?? spec.source.buildProfiles),
+    'Edit the materialized candidate in place. Use focused checks as needed; AAMF runs the full acceptance gates.',
+  ].filter(Boolean).join('\n\n');
+  const patch = candidateDiff.trimEnd();
+  const source = compileTaskContextSection({ sourceFiles });
+  const sections = [
+    {
+      prefix: patch ? '### Current Candidate Diff\n\n```diff\n' : '### Current Candidate Diff\n\n',
+      text: patch || 'No authored changes in the materialized retry tree.',
+      suffix: patch ? '\n```' : '',
+    },
+    ...(request.diagnosticPack
+      ? [{ prefix: '', text: compileDiagnosticPackSection(request.diagnosticPack, 'API Evolution Diff'), suffix: '' }]
+      : []),
+    ...(source ? [{ prefix: '', text: source, suffix: '' }] : []),
+  ].map((section, index) => {
+    const bytes = Buffer.byteLength(section.text);
+    return { ...section, index, bytes, minimum: Math.min(bytes, Buffer.byteLength(LAYER3_TRUNCATION)) };
+  });
+  let remaining = maxBytes - Buffer.byteLength(required) - sections.reduce(
+    (total, section) => total + Buffer.byteLength(section.prefix + section.suffix) + section.minimum + 2, 0,
+  );
+  if (remaining < 0) {
+    throw new RangeError(`Stage 3 retry task contract and context markers exceed the ${maxBytes}-byte Layer 3 budget`);
+  }
+
+  // Give each evidence section room, redistributing space unused by shorter sections.
+  const bounded: string[] = [];
+  sections.sort((a, b) => a.bytes - a.minimum - (b.bytes - b.minimum)).forEach((section, i) => {
+    const extra = Math.min(section.bytes - section.minimum, Math.floor(remaining / (sections.length - i)));
+    remaining -= extra;
+    bounded[section.index] = section.prefix + truncateUtf8(section.text, section.minimum + extra) + section.suffix;
+  });
+  return [required, ...bounded].join('\n\n');
 }
 
 function boundLayer3Context(nonDiagRaw: string, diagSection: string | undefined, maxBytes: number): string {

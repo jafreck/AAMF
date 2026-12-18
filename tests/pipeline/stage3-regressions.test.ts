@@ -572,7 +572,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
 
     let implAttempt = 0;
     let attempt2SawPriorFile = false;
-    let attempt2PromptHadPriorNotice = false;
+    let attempt2PromptHadPriorDiff = false;
     let taskAuditCalls = 0;
     let reauditSawFrozenQueue = false;
 
@@ -605,7 +605,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
           } else {
             const existing = await readFile(filePath, 'utf-8').catch(() => '');
             attempt2SawPriorFile = existing.includes('ATTEMPT_1_MARKER');
-            attempt2PromptHadPriorNotice = req.prompt.includes('Prior Attempt Materialized');
+            attempt2PromptHadPriorDiff = req.prompt.includes('+// ATTEMPT_1_MARKER');
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `${existing.replace('x }', 'x + 1 }')}`);
           }
           return {
@@ -679,7 +679,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
     expect(res.status).toBe('stopped');
     expect(implAttempt).toBe(2);
     expect(attempt2SawPriorFile).toBe(true);
-    expect(attempt2PromptHadPriorNotice).toBe(true);
+    expect(attempt2PromptHadPriorDiff).toBe(true);
     expect(taskAuditCalls).toBe(2);
     expect(reauditSawFrozenQueue).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');

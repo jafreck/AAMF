@@ -317,6 +317,7 @@ export type RemediationFinding = z.infer<typeof RemediationFindingSchema>;
 export const RemediationFindingAttemptOutcomeSchema = z.enum([
   'promoted',
   'gate-failed',
+  'batch-rejected',
   'no-edits',
   'agent-failed',
 ]);
@@ -344,6 +345,16 @@ export const RemediationPackageStatusSchema = z.enum([
 
 export type RemediationPackageStatus = z.infer<typeof RemediationPackageStatusSchema>;
 
+const RemediationVerificationFailureSchema = z.object({
+  treeOid: z.string().min(1),
+  gateReceiptIds: z.array(z.string().min(1)).min(1),
+  findings: z.array(RemediationFindingSchema).min(1),
+}).strict();
+
+const CombinedRemediationVerificationFailureSchema = RemediationVerificationFailureSchema.extend({
+  packageIds: z.array(z.string().min(1)).min(2),
+});
+
 export const RemediationPackageSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -354,6 +365,7 @@ export const RemediationPackageSchema = z.object({
   commitOid: z.string().min(1).optional(),
   modifiedFiles: z.array(z.string().min(1)).optional(),
   failureReason: z.string().min(1).optional(),
+  verificationFailure: RemediationVerificationFailureSchema.optional(),
   scopeRequests: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
 }).strict();
 
@@ -371,7 +383,7 @@ export const RemediationBatchSchema = z.object({
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),
   findings: z.array(RemediationFindingSchema),
-  retryFindings: z.array(RemediationFindingSchema).optional(),
+  combinedVerificationFailure: CombinedRemediationVerificationFailureSchema.optional(),
 }).strict();
 
 export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
@@ -487,6 +499,7 @@ export const Stage5FlowStateSchema = z.object({
   confirmationCheckedSymbols: z.array(z.string()).default([]),
   findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)).default({}),
   activeBatch: RemediationBatchSchema.optional(),
+  combinedVerificationFailure: CombinedRemediationVerificationFailureSchema.optional(),
   resolverFeedback: z.array(Stage5ResolverFeedbackSchema).default([]),
   lastAuditedTree: z.string().min(1).optional(),
   lastAuditResult: GateResultSchema.optional(),
