@@ -2,10 +2,8 @@
  * Shared deterministic test harness for Stage 3 & regression test suites.
  */
 
-import { randomUUID } from 'node:crypto';
 import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import { cargoTestReport } from './test-reports.js';
@@ -32,32 +30,12 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 import { createKeyedFakeWorkspace } from './fake-git-workspace.js';
-import { isMemoryPath, newMemoryWorkspaceRoot } from './memory-workspace-fs.js';
+import { isMemoryPath } from './memory-workspace-fs.js';
+import { createTestResources, writeWorkspaceFile as writeTargetFile } from './test-resources.js';
 
-export function awaitBarrier<T>(promise: Promise<T>, label: string, timeoutMs = 20_000): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`Test barrier timed out after ${timeoutMs}ms: ${label}`)),
-      timeoutMs,
-    );
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
-}
+export { awaitSignal as awaitBarrier } from './test-signals.js';
 
-export async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
+export { writeWorkspaceFile as writeTargetFile } from './test-resources.js';
 
 export class MockAdapter implements AgentBackendAdapter {
   readonly name = 'replay' as const;
@@ -260,17 +238,11 @@ export const implDone = (taskId: string | undefined, _files: string[], summary =
 });
 
 export function createStage3Harness(subdir: string) {
-  const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', subdir);
-  const MEMORY_ROOT = newMemoryWorkspaceRoot();
-  const createdDirs: string[] = [];
+  const resources = createTestResources();
   const fakeWs = createKeyedFakeWorkspace();
 
-  async function makeTempDir(label: string, scratchRoot = MEMORY_ROOT): Promise<string> {
-    const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
-    await mkdir(dir, { recursive: true });
-    createdDirs.push(dir);
-    return dir;
-  }
+  const makeTempDir = (label: string, storage: 'memory' | 'disk' = 'memory') =>
+    resources.directory(storage, `${subdir}-${label}`);
 
   async function runWideUnitScenario(opts: {
     label: string;
@@ -381,14 +353,12 @@ export function createStage3Harness(subdir: string) {
 
   async function cleanup(): Promise<void> {
     fakeWs.clear();
-    while (createdDirs.length > 0) {
-      await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await resources.cleanup();
   }
 
   return {
-    SCRATCH_ROOT,
-    MEMORY_ROOT,
+
+
     fakeWs,
     makeTempDir,
     runWideUnitScenario,

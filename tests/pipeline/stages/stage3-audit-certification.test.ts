@@ -5,7 +5,10 @@ import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult } f
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { cargoTestReport } from '../../helpers/test-reports.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { awaitSignal } from '../../helpers/test-signals.js';
+import { fixtureSourceIndex } from '../../helpers/fixture-source-index.js';
+import { commandResult, createScriptedSandbox, fixedCommand, type ScriptedAgentRequest } from '../../helpers/scripted-sandbox.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-certification');
 
@@ -14,6 +17,208 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', () => {
+  it.for([
+    { overlay: 'rejected' },
+    { overlay: 'verified' },
+    { overlay: 'absent' },
+  ] as const)('resumes the upstream rebase with a $overlay audit overlay', async ({ overlay }, { onTestFinished }) => {
+    const runId = `${overlay}-evolution-overlay`;
+    const root = await makeTempDir(runId);
+    const sourceDir = join(root, 'source');
+    const targetRoot = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const units = [
+      { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
+      { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
+    ];
+    const core = 'crates/core/src/core.rs';
+    const app = 'crates/app/src/app.rs';
+    const side = 'crates/app/src/side.rs';
+    const initial = 'pub fn app_fn() -> i32 { 0 }\n';
+    const incompatible = 'pub fn app_fn() -> i32 { 13 }\n';
+    const repaired = 'pub fn app_fn() -> i32 { 1 }\n';
+    const sideFixed = 'pub fn side() -> i32 { 2 }\n';
+    const evolved = 'pub fn core_fn() -> i32 { 0 }\npub fn helper() -> i32 { 1 }\n';
+    const diagnostic = 'app repair is incompatible with the new upstream API';
+    const checkpoint = 'interrupt after persisting the retained API rebase';
+    const apiChangeRequest = {
+      targetUnit: 'core', kind: 'additive', reason: 'needs a shared helper', proposedApi: 'pub fn helper() -> i32',
+    };
+    const findings = [app, side].map(filePath => ({
+      id: `missing-export:${filePath}`, filePath, severity: 'major', category: 'missing-export',
+      message: `Restore ${filePath}`, repairPaths: [filePath],
+    }));
+    await writeTargetFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    await writeTargetFile(sourceDir, 'src/app.c', 'int app_fn(void) { return core_fn(); }\n');
+    const spec = parseMigrationSpec({
+      projectName: runId,
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetRoot, language: 'rust',
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const has = async (cwd: string, file: string, text: string) => {
+      try {
+        return (await readFile(join(cwd, file), 'utf8')) === text;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+    };
+    let interrupted = false;
+    const script = createScriptedSandbox(runId, {
+      agents: [
+        {
+          label: 'app depends on core',
+          when: req => req.role === 'architect' && req.dispatch?.stage === 1,
+          respond: () => ({ status: 'completed', summary: 'plan', units, patterns: '# Patterns', boundaryContracts: [], risks: [] }),
+        },
+        {
+          label: 'implement core',
+          when: req => req.role === 'implementer' && req.unitId === 'core',
+          respond: async req => {
+            await writeTargetFile(req.cwd, core, 'pub fn core_fn() -> i32 { 0 }\n');
+            return implDone(req.taskId, [core]);
+          },
+        },
+        {
+          label: 'implement app',
+          when: req => req.role === 'implementer' && req.unitId === 'app',
+          respond: async req => {
+            await writeTargetFile(req.cwd, app, initial);
+            await writeTargetFile(req.cwd, side, 'pub fn side() -> i32 { 0 }\n');
+            return implDone(req.taskId, [app, side]);
+          },
+        },
+        {
+          label: 'audit core',
+          when: req => req.role === 'auditor' && req.unitId === 'core',
+          repeat: true,
+          respond: () => ({ ...passingTaskAudit, coverage: { checkedFiles: [core], checkedSymbols: ['core_fn'] } }),
+        },
+        {
+          label: 'audit exact app candidate',
+          when: req => req.role === 'auditor' && req.unitId === 'app' && !req.taskId,
+          repeat: true,
+          respond: async req => {
+            const fixed = await Promise.all([has(req.cwd, app, repaired), has(req.cwd, side, sideFixed)]);
+            return {
+              ...passingTaskAudit, coverage: { checkedFiles: [app, side], checkedSymbols: ['app_fn', 'side'] },
+              findings: findings.filter((_, i) => !fixed[i]),
+              verdicts: findings.filter((_, i) => fixed[i])
+                .map(finding => ({ findingId: finding.id, status: 'confirmed-fixed', evidence: finding.filePath })),
+            };
+          },
+        },
+        {
+          label: 'publish upstream API change',
+          when: req => req.role === 'resolver' && req.unitId === 'core',
+          respond: async req => {
+            expect(req.prompt.combinedPrompt).toContain(apiChangeRequest.proposedApi);
+            await writeTargetFile(req.cwd, core, evolved);
+            return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [] };
+          },
+        },
+        {
+          label: 'repair disjoint app file',
+          when: req => req.role === 'resolver' && req.unitId === 'app' && req.prompt.dynamicSuffix.includes(findings[1]!.id),
+          respond: async req => {
+            await writeTargetFile(req.cwd, side, sideFixed);
+            return { status: 'completed', summary: 'fixed side', resolvedFindingIds: [findings[1]!.id], unresolvedFindingIds: [] };
+          },
+        },
+        {
+          label: `request evolution with ${overlay} app overlay`,
+          when: req => !interrupted && req.role === 'resolver' && req.unitId === 'app'
+            && req.prompt.dynamicSuffix.includes(findings[0]!.id),
+          respond: async req => {
+            if (overlay !== 'absent') await writeTargetFile(req.cwd, app, overlay === 'verified' ? repaired : incompatible);
+            return { status: 'failed', summary: 'needs helper', resolvedFindingIds: [], unresolvedFindingIds: [findings[0]!.id], apiChangeRequest };
+          },
+        },
+        ...(overlay === 'verified' ? [] : [{
+          label: 'repair app from the retained rebase',
+          when: (req: ScriptedAgentRequest) => interrupted && req.role === 'resolver' && req.unitId === 'app'
+            && req.prompt.dynamicSuffix.includes(findings[0]!.id),
+          respond: async (req: ScriptedAgentRequest) => {
+            expect(await readFile(join(req.cwd, app), 'utf8')).toBe(initial);
+            expect(await readFile(join(req.cwd, core), 'utf8')).toBe(evolved);
+            expect(await readFile(join(req.cwd, side), 'utf8')).toBe(sideFixed);
+            await writeTargetFile(req.cwd, app, repaired);
+            return { status: 'completed', summary: 'fixed app', resolvedFindingIds: [findings[0]!.id], unresolvedFindingIds: [] };
+          },
+        }]),
+      ],
+      commands: [
+        fixedCommand('mock-build'),
+        fixedCommand('mock-lint'),
+        {
+          label: 'reject incompatible overlay on evolved core', repeat: true,
+          when: req => req.command === 'mock-test',
+          respond: async req => await has(req.cwd, app, incompatible) && await has(req.cwd, core, evolved)
+            ? structuredGateFailure({ id: 'overlay-test', filePath: app, message: diagnostic })
+            : commandResult(cargoTestReport(2)),
+        },
+      ],
+    });
+    onTestFinished(() => script.assertConsumed());
+    const runtime = () => new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions, runId, backend: script.backend, sandbox: script.sandbox,
+      sourceIndexService: fixtureSourceIndex([
+        { path: 'src/core.c', symbolName: 'core_fn' },
+        { path: 'src/app.c', symbolName: 'app_fn', calls: ['core_fn'] },
+      ]),
+      createGitRepo(options) {
+        const repo = fakeWs.createGitRepo(options);
+        const save = repo.saveUnitWip.bind(repo);
+        repo.saveUnitWip = async input => {
+          const result = await save(input);
+          if (!interrupted && input.subject?.endsWith('app unit-gate-audit-rebase')) {
+            interrupted = true;
+            throw new Error(checkpoint);
+          }
+          return result;
+        };
+        return repo;
+      },
+    });
+    await expect(runtime().run({ until: 'unit:app' })).rejects.toThrow(checkpoint);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    onTestFinished(() => ledger.close());
+    const repo = fakeWs.createGitRepo({ targetRoot, stateDir, runId });
+    const at = async (tree: string, path: string) => repo.readBlob((await repo.readTreeEntries(tree)).get(path)!.oid);
+    const saved = ledger.getUnitWip('app', 0);
+    const failed = saved?.state.auditWip?.groups.find(group => group.findingIds.includes(findings[0]!.id));
+    if (overlay === 'rejected') {
+      expect(failed).toMatchObject({ status: 'failed', candidateTree: expect.any(String), failure: expect.stringContaining('unit-test:app') });
+      expect(ledger.listGateResults({ scopeId: 'app' })).toContainEqual(expect.objectContaining({
+        treeOid: failed!.candidateTree, passed: false,
+        findings: [expect.objectContaining({ message: diagnostic })],
+      }));
+      expect(await at(failed!.candidateTree!, app)).toBe(incompatible);
+    } else {
+      expect(failed?.status).not.toBe('failed');
+    }
+    expect(await at(saved!.treeOid, app)).toBe(overlay === 'verified' ? repaired : initial);
+    expect(await at(saved!.treeOid, core)).toBe(evolved);
+    expect(await at(saved!.treeOid, side)).toBe(sideFixed);
+    expect(ledger.listGateResults({ scopeId: 'app' })).toContainEqual(expect.objectContaining({
+      treeOid: saved!.treeOid, passed: true, gateName: 'unit-test:app',
+    }));
+    expect(ledger.getUnit('app')?.cert).toBeUndefined();
+
+    const resumed = await runtime().resume({ until: 'unit:app' });
+    const cert = resumed.stage3?.certifiedUnits.find(item => item.unitId === 'app');
+    expect(cert).toMatchObject({ status: 'certified', treeOid: expect.any(String) });
+    expect(await at(cert!.treeOid, app)).toBe(repaired);
+    expect(ledger.getCommittedReceipts(0).filter(({ receipt }) => receipt.kind === 'api-evolution')).toHaveLength(1);
+  });
+
   it.each([
     [1, false],
     [2, false],
@@ -392,13 +597,13 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
           maxConcurrentAuditors = Math.max(maxConcurrentAuditors, activeAuditors);
           enteredShards += 1;
           if (enteredShards === 3) releaseAllEntered();
-          await Promise.race([allEntered, new Promise((r) => setTimeout(r, 500))]);
+          await awaitSignal(allEntered, 'all unit audit shards');
 
           // Force reverse completion order: shard 3 -> shard 2 -> shard 1
           if (shardNum === 2) {
-            await Promise.race([shard3Done, new Promise((r) => setTimeout(r, 500))]);
+            await awaitSignal(shard3Done, 'shard 3 to reply before shard 2');
           } else if (shardNum === 1) {
-            await Promise.race([shard2Done, new Promise((r) => setTimeout(r, 500))]);
+            await awaitSignal(shard2Done, 'shard 2 to reply before shard 1');
           }
 
           completionOrder.push(shardNum);
@@ -483,6 +688,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
     let activeReauditShards = 0;
     let maxConcurrentReauditShards = 0;
     let reauditEntered = 0;
+    const firstSweepShard3 = Promise.withResolvers<void>();
     let releaseReaudit!: () => void;
     const bothReauditEntered = new Promise<void>((r) => {
       releaseReaudit = r;
@@ -548,7 +754,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               maxConcurrentResolvers = Math.max(maxConcurrentResolvers, activeResolvers);
               resolverWorktrees.add(req.cwd);
               if (activeResolvers === 2) releaseResolvers();
-              await Promise.race([bothResolversEntered, new Promise((resolve) => setTimeout(resolve, 500))]);
+              await awaitSignal(bothResolversEntered, 'both disjoint repair groups');
               activeResolvers -= 1;
               if (prompt.includes('parity:shard1:bug')) await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', '// fixed shard 1\npub fn f_1(x: i32) -> i32 { x + 1 }\n');
               if (prompt.includes('parity:shard3:bug')) await writeTargetFile(req.cwd, 'crates/core/src/mod_14.rs', '// fixed shard 3\npub fn f_14(x: i32) -> i32 { x + 14 }\n');
@@ -576,7 +782,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               // Sweep 1: shard 3 finishes faster than shard 1; both report major bugs, shard 2 passes
               if (attempt === 1) {
                 if (shardNum === 1) {
-                  await new Promise((r) => setTimeout(r, 30));
+                  await awaitSignal(firstSweepShard3.promise, 'initial shard 3 reply before shard 1');
                   return {
                     exitCode: 0,
                     stdout: `\`\`\`aamf-json\n${JSON.stringify({
@@ -601,6 +807,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                   };
                 }
                 if (shardNum === 3) {
+                  firstSweepShard3.resolve();
                   return {
                     exitCode: 0,
                     stdout: `\`\`\`aamf-json\n${JSON.stringify({
@@ -645,7 +852,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               maxConcurrentReauditShards = Math.max(maxConcurrentReauditShards, activeReauditShards);
               reauditEntered += 1;
               if (reauditEntered === 2) releaseReaudit();
-              await Promise.race([bothReauditEntered, new Promise((r) => setTimeout(r, 500))]);
+              await awaitSignal(bothReauditEntered, 'both scoped re-audit shards');
               activeReauditShards -= 1;
 
               if (shardNum === 1) {

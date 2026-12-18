@@ -18,10 +18,8 @@
  *      private receipt directory, including for read-only roles.
  */
 
-import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -41,22 +39,15 @@ import {
   type SandboxExecutor,
 } from '../../src/spec/index.js';
 import { SandboxService } from '../../src/workspace/index.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'confinement-matrix');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `confinement-matrix-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 /**
@@ -482,7 +473,6 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         `const s = net.connect({ host: '127.0.0.1', port: ${loopbackPort} });`,
         `s.on('connect', () => { s.destroy(); process.exit(0); });`,
         `s.on('error', () => { process.exit(42); });`,
-        `setTimeout(() => process.exit(43), 3000);`,
       ].join(' ');
 
       const offlineNet = await realSandbox.exec({
@@ -491,8 +481,9 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
         cwd: worktreeA,
         profile: 'offline-verify',
         writableRoots: [worktreeA],
+        timeoutMs: 10_000,
       });
-      expect(offlineNet.exitCode).not.toBe(0);
+      expect(offlineNet).toMatchObject({ timedOut: false, exitCode: 42 });
 
       const onlineNet = await realSandbox.exec({
         command: process.execPath,

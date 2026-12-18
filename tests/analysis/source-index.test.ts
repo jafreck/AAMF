@@ -296,12 +296,14 @@ describe('analysis/source-index', () => {
 
     // 3. Full build + real LoreHttpServer + subsequent v3 fingerprint reuse
     let buildCount = 0;
+    let breakBuild = false;
     const svc = new SourceIndexService({
       stateDir,
       createBuilder: (candidateDbPath, cfg) => ({
         resolveConfiguration: async () => ({ lsp: null, scip: { enabled: true } }),
         build: async () => {
           buildCount += 1;
+          if (breakBuild) throw new Error('fixture index builder failed');
           seedLoreDb(candidateDbPath, cfg.sourceRoot, cfg.walkerConfig.branch);
         },
       }),
@@ -327,6 +329,31 @@ describe('analysis/source-index', () => {
       expect(res2.fingerprint).toBe(res1.fingerprint);
     } finally {
       await res2.close();
+    }
+
+    breakBuild = true;
+    const changedSpec = {
+      ...spec,
+      source: { ...spec.source, exclude: [...spec.source.exclude, 'src/core/b.c'] },
+    };
+    await expect(svc.index(changedSpec)).rejects.toThrow('fixture index builder failed');
+    expect(buildCount).toBe(2);
+    const retained = await svc.index(spec);
+    try {
+      expect(retained.fingerprint).toBe(res1.fingerprint);
+      expect(buildCount).toBe(2);
+    } finally {
+      await retained.close();
+    }
+
+    breakBuild = false;
+    await writeFile(join(sourceRoot, 'src/core/a.c'), 'int alpha(void) { return 7; }\n', 'utf-8');
+    const changed = await svc.index(spec);
+    try {
+      expect(buildCount).toBe(3);
+      expect(changed.fingerprint).not.toBe(res1.fingerprint);
+    } finally {
+      await changed.close();
     }
   });
 });

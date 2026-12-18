@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import { AamfRuntime, areDeterministicGatesPassing, buildStage4FailureManifestJson, formatStage4FailureSummaryMarkdown, partitionStage4FailureClusters } from '../../../src/pipeline/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateResult } from '../../../src/spec/index.js';
-import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
+import { MockBackendAdapter, waveSourceIndex, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-clustering');
 
@@ -348,7 +348,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       runId: 'run-warm-cold-cert',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     const res = await runtime.run({ until: 'verified' });
@@ -463,7 +463,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       runId: 'run-broken-build-serial',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     const res = await runtime.run({ until: 'verified' });
@@ -591,7 +591,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       runId: 'run-no-debt-wave',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/alpha.c', symbolName: 'alpha' },
         { path: 'src/beta.c', symbolName: 'beta' },
       ]),

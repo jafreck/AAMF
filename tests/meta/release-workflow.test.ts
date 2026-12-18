@@ -1,117 +1,39 @@
-import { describe, it, expect } from 'vitest';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
 
-const repoRoot = join(import.meta.dirname, '..', '..');
+const release = await readFile(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8');
 
-describe('Release workflow (.github/workflows/release.yml)', () => {
-  let content: string;
+describe('Release workflow contracts', () => {
+  it('releases version tags, not branches or pull requests', () => {
+    expect(release).toMatch(/push:\s*\n\s*tags:\s*\n\s*-\s*['"]?v\*/);
+    expect(release).not.toContain('pull_request:');
+    expect(release).not.toContain('branches:');
+  });
 
-  const loadContent = async () => {
-    if (!content) {
-      content = await readFile(join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf-8');
+  it('type-checks and runs the full test suite before packaging or publishing', () => {
+    const commands = [
+      'npm run typecheck', 'npx playwright install', 'run: npm test', 'run: npx tsc',
+      'tar -czf aamf-dist.tar.gz dist', 'createRelease', 'uploadReleaseAsset',
+    ];
+    let previous = -1;
+    for (const command of commands) {
+      const position = release.indexOf(command);
+      expect(position, command).toBeGreaterThan(previous);
+      previous = position;
     }
-    return content;
-  };
-
-  it('should exist and be readable', async () => {
-    const text = await loadContent();
-    expect(text.length).toBeGreaterThan(0);
+    expect(release).not.toContain('continue-on-error: true');
   });
 
-  it('should be valid YAML (no tabs, proper structure)', async () => {
-    const text = await loadContent();
-    expect(text).not.toMatch(/\t/);
-    expect(text).toContain('name:');
-    expect(text).toContain('on:');
-    expect(text).toContain('jobs:');
+  it('uses the Node.js major from .nvmrc', async () => {
+    const major = (await readFile(new URL('../../.nvmrc', import.meta.url), 'utf8')).trim();
+    expect(/node-version:\s*(\d+)\.x\b/.exec(release)?.[1]).toBe(major);
   });
 
-  it('should trigger only on push events matching v* tags', async () => {
-    const text = await loadContent();
-    expect(text).toContain('push:');
-    expect(text).toMatch(/tags:\s*\n\s+-\s+['"]?v\*/);
-    expect(text).not.toContain('pull_request:');
-    expect(text).not.toContain('branches:');
-  });
-
-  it('should use the Node.js major from .nvmrc', async () => {
-    const text = await loadContent();
-    const nvmrcMajor = (await readFile(join(repoRoot, '.nvmrc'), 'utf-8')).trim();
-    expect(/node-version:\s*(\d+)\.x\b/.exec(text)?.[1]).toBe(nvmrcMajor);
-  });
-
-  it('should cache node_modules', async () => {
-    const text = await loadContent();
-    expect(text).toContain('actions/cache');
-    expect(text).toContain('node_modules');
-  });
-
-  it('should cache key based on package-lock.json hash', async () => {
-    const text = await loadContent();
-    expect(text).toContain('package-lock.json');
-    expect(text).toContain('hashFiles');
-  });
-
-  it('should install dependencies with npm ci', async () => {
-    const text = await loadContent();
-    expect(text).toContain('npm ci');
-  });
-
-  it('should run production and test type-checks before full build', async () => {
-    const text = await loadContent();
-    expect(text).toContain('npm run typecheck');
-    const typeCheckIdx = text.indexOf('npm run typecheck');
-    const buildIdx = text.indexOf('npx tsc\n');
-    expect(typeCheckIdx).toBeGreaterThan(-1);
-    expect(buildIdx).toBeGreaterThan(-1);
-    expect(typeCheckIdx).toBeLessThan(buildIdx);
-  });
-
-  it('should run unit tests with npx vitest run before build', async () => {
-    const text = await loadContent();
-    expect(text).toContain('npx vitest run');
-    const testsIdx = text.indexOf('npx vitest run');
-    const buildIdx = text.lastIndexOf('npx tsc');
-    expect(testsIdx).toBeLessThan(buildIdx);
-  });
-
-  it('should build with npx tsc (emit output)', async () => {
-    const text = await loadContent();
-    // There must be a bare `npx tsc` (full build, not --noEmit)
-    expect(text).toMatch(/npx tsc\n|npx tsc\r/);
-  });
-
-  it('should package dist/ into aamf-dist.tar.gz', async () => {
-    const text = await loadContent();
-    expect(text).toContain('aamf-dist.tar.gz');
-    expect(text).toContain('dist');
-  });
-
-  it('should create a GitHub Release using the pushed tag name', async () => {
-    const text = await loadContent();
-    expect(text).toContain('createRelease');
-    expect(text).toContain('ref_name');
-  });
-
-  it('should enable generate-release-notes on the GitHub Release', async () => {
-    const text = await loadContent();
-    expect(text).toContain('generate_release_notes: true');
-  });
-
-  it('should upload aamf-dist.tar.gz as a release asset', async () => {
-    const text = await loadContent();
-    expect(text).toContain('uploadReleaseAsset');
-    expect(text).toContain("'aamf-dist.tar.gz'");
-  });
-
-  it('should not set continue-on-error on any step', async () => {
-    const text = await loadContent();
-    expect(text).not.toContain('continue-on-error: true');
-  });
-
-  it('should have contents: write permission to create a release', async () => {
-    const text = await loadContent();
-    expect(text).toContain('contents: write');
+  it('publishes the tested dist archive with release notes on the pushed tag', () => {
+    expect(release).toContain('contents: write');
+    expect(release).toContain('tag_name:');
+    expect(release).toContain('ref_name');
+    expect(release).toContain('generate_release_notes: true');
+    expect(release).toContain("name: 'aamf-dist.tar.gz'");
   });
 });

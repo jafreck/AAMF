@@ -7,6 +7,7 @@ import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
 import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
+import { awaitSignal } from '../../helpers/test-signals.js';
 
 const { fakeWs, makeTempDir, runWideUnitScenario, cleanup } = createStage3Harness('stage3-unit-branch');
 
@@ -667,7 +668,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             if (leafACalls === 1) {
               bothReadyCount += 1;
               if (bothReadyCount === 2) releaseBoth();
-              await Promise.race([bothReady, new Promise((r) => setTimeout(r, 500))]);
+              await awaitSignal(bothReady, 'both leaves before requesting spine evolution');
               return {
                 status: 'failed',
                 summary: 'a wants spine helper_a',
@@ -683,7 +684,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             if (leafBCalls === 1) {
               bothReadyCount += 1;
               if (bothReadyCount === 2) releaseBoth();
-              await Promise.race([bothReady, new Promise((r) => setTimeout(r, 500))]);
+              await awaitSignal(bothReady, 'both leaves before requesting spine evolution');
               return {
                 status: 'failed',
                 summary: 'b wants spine helper_b',
@@ -699,7 +700,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         }
         if (req.role === 'resolver') {
           spineEvoResolverCalls += 1;
-          await new Promise((r) => setTimeout(r, 30));
           await writeTargetFile(
             req.cwd,
             'crates/app/src/lib.rs',

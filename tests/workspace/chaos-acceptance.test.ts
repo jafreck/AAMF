@@ -16,12 +16,8 @@
  * checkout 100% untouched.
  */
 
-import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   GitWorkspaceRepo,
@@ -31,34 +27,13 @@ import {
   WorktreePool,
 } from '../../src/workspace/index.js';
 import type { GateResult, UnitCertificate } from '../../src/spec/contracts.js';
+import { createTestResources } from '../helpers/test-resources.js';
+import { runTestGit as gitIn } from '../helpers/native-git.js';
 
-const execFileAsync = promisify(execFile);
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'chaos-acceptance');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
-
-async function gitIn(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Operator',
-      GIT_AUTHOR_EMAIL: 'op@example.com',
-      GIT_COMMITTER_NAME: 'Operator',
-      GIT_COMMITTER_EMAIL: 'op@example.com',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
-    encoding: 'utf-8',
-  });
-  return stdout;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `chaos-acceptance-${label}`);
 
 function okGate(treeOid: string, gateName: string): GateResult {
   return {
@@ -128,10 +103,7 @@ async function authorA2(worktreePath: string): Promise<void> {
 }
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 describe('Slice 1 Chaos-First Acceptance Test', () => {

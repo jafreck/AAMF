@@ -271,6 +271,31 @@ describe('createCommandGate test evidence', () => {
     expect(await run()).toMatchObject({ passed: false, results: [{ evidence: { testsPassed: 0, testEvidenceStatus: 'missing' } }] });
   });
 
+  it.each([true, false])('certifies the tree only when zero-exit TRX evidence agrees with its counters (valid: %s)', async (valid) => {
+    const report = [
+      '<TestRun><Results><UnitTestResult executionId="a" testName="keeps state" outcome="Passed"/></Results>',
+      `<ResultSummary outcome="Completed"><Counters total="${valid ? 1 : 2}" passed="1"/></ResultSummary></TestRun>`,
+    ].join('');
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(request) {
+        const dir = request.env?.['AAMF_TEST_REPORT_DIR'];
+        if (!dir) throw new Error('Missing TRX report directory');
+        await writeFile(join(dir, 'results.trx'), report);
+        return { exitCode: 0, stdout: '1 passed', stderr: '', durationMs: 1, timedOut: false };
+      },
+    };
+    const gate = createCommandGate({
+      name: 'test', tier: 1, kind: 'test', command: 'dotnet test', cwd: process.cwd(), sandbox,
+      languagePack: resolveLanguageMetadata('csharp'),
+    });
+    const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID })]);
+    expect(summary).toMatchObject({
+      passed: valid,
+      results: [{ treeOid: TREE_OID, evidence: { testEvidenceStatus: valid ? 'verified' : 'invalid', testsPassed: valid ? 1 : 0 } }],
+    });
+  });
+
   it('executes constructed commands verbatim via SandboxExecutor with profile=offline-verify', async () => {
     const { sandbox, requests } = makeMockSandbox(() => ({
       exitCode: 0,

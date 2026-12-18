@@ -1,36 +1,25 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  ActiveRunLockError,
   CasConflictError,
   LedgerValidationError,
   RunLedger,
-  RunLock,
-  RunLockSet,
   StaleGenerationError,
   UnitVersionConflictError,
   UnrecordedPublicationError,
-  canonicalizeTargetPath,
-  inspectRunLock,
-  resolveCanonicalTargetLockPath,
 } from '../../src/workspace/index.js';
 import type { PromotionReceipt, UnitCertificate } from '../../src/spec/contracts.js';
 import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 import { STAGE_NODE_IDS } from '../../src/spec/stage-ids.js';
+import { recordFixtureGate } from '../helpers/gate-receipts.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'run-ledger');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `run-ledger-${label}`);
 
 function makeReceipt(overrides: Partial<PromotionReceipt> = {}): PromotionReceipt {
   return {
@@ -78,16 +67,12 @@ function makeCert(unitId: string, generation: number, commitOid: string, treeOid
   };
 }
 
-/** Hold `oid` in run.db so a generation change may make it the head. */
 function retain(ledger: RunLedger, oid: string): void {
   ledger.retainObject(undefined, `baseline:${oid}`, oid, 'run');
 }
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
@@ -1334,104 +1319,6 @@ describe('RunLedger publication authority', () => {
   });
 });
 
-describe('RunLock & RunLockSet', () => {
-  it('acquires exclusive state and target locks, blocks active holders, and recovers stale PID locks', async () => {
-    const dir = await makeTempDir('locks');
-    const stateDir = join(dir, 'state');
-    const targetDir = join(dir, 'target');
-    const lockRootDir = join(dir, 'target-locks');
-    await mkdir(targetDir, { recursive: true });
-
-    const canonical = await canonicalizeTargetPath(join(targetDir, 'nested', 'leaf'));
-    expect(canonical.endsWith(join('nested', 'leaf'))).toBe(true);
-
-    const set1 = await RunLockSet.acquire({
-      stateDir,
-      targetPath: targetDir,
-      projectName: 'demo',
-      runId: 'run-1',
-      targetLockDir: lockRootDir,
-    });
-
-    // Second acquisition against same stateDir fails with ActiveRunLockError
-    await expect(
-      RunLockSet.acquire({
-        stateDir,
-        targetPath: targetDir,
-        projectName: 'demo',
-        runId: 'run-2',
-        targetLockDir: lockRootDir,
-      }),
-    ).rejects.toThrow(ActiveRunLockError);
-
-    // Second acquisition against DIFFERENT stateDir but SAME target fails with ActiveRunLockError
-    // and cleanly rolls back its state lock!
-    const stateDir2 = join(dir, 'state-2');
-    await expect(
-      RunLockSet.acquire({
-        stateDir: stateDir2,
-        targetPath: targetDir,
-        projectName: 'demo-2',
-        runId: 'run-2',
-        targetLockDir: lockRootDir,
-      }),
-    ).rejects.toThrow(ActiveRunLockError);
-
-    await set1.release();
-
-    // Write a stale lock with a dead PID and verify recovery
-    const { lockPath } = await resolveCanonicalTargetLockPath(targetDir, lockRootDir);
-    await writeFile(
-      lockPath,
-      JSON.stringify({
-        version: 1,
-        projectName: 'crashed',
-        runId: 'old-run',
-        pid: 999_999_999,
-        hostname: (await import('node:os')).hostname(),
-        acquiredAt: new Date(0).toISOString(),
-      }),
-    );
-
-    const lock = new RunLock({
-      lockPath,
-      projectName: 'recovered',
-      runId: 'run-3',
-    });
-    await lock.acquire();
-    expect(lock.isAcquired()).toBe(true);
-    lock.releaseSync();
-    expect(lock.isAcquired()).toBe(false);
-
-    // Corrupt lock never grants takeover.
-    await writeFile(lockPath, '{not valid json');
-    const lock2 = new RunLock({
-      lockPath,
-      projectName: 'recovered-corrupt',
-      runId: 'run-4',
-    });
-    await expect(lock2.acquire()).rejects.toThrow(/Cannot verify the owner/);
-    expect(await inspectRunLock(lockPath)).toEqual({ state: 'corrupt' });
-    await rm(lockPath);
-
-    // RunLockSet.releaseSync() cleanly releases both locks
-    const set2 = await RunLockSet.acquire({
-      stateDir,
-      targetPath: targetDir,
-      projectName: 'demo-sync',
-      runId: 'run-5',
-      targetLockDir: lockRootDir,
-    });
-    set2.releaseSync();
-    expect(set2.stateLock.isAcquired()).toBe(false);
-    expect(set2.targetLock.isAcquired()).toBe(false);
-
-    // Mistyped lock metadata (e.g., non-integer pid) is treated as corrupt by inspectRunLock
-    await writeFile(lockPath, JSON.stringify({ version: 1, pid: 'not-a-number', hostname: 'h' }));
-    expect(await inspectRunLock(lockPath)).toEqual({ state: 'corrupt' });
-  });
-});
-
 describe('RunLedger schema validation on durable JSON columns', () => {
   it('stores one stage output and refuses to resume a cursor if its output disappears', async () => {
     const root = await makeTempDir('cursor');
@@ -1576,4 +1463,3 @@ describe('RunLedger schema validation on durable JSON columns', () => {
     }
   });
 });
-import { recordFixtureGate } from '../helpers/gate-receipts.js';

@@ -15,6 +15,7 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { awaitSignal } from '../helpers/test-signals.js';
 import { formatRunResult } from '../../src/index.js';
 import {
   ReportGenerator,
@@ -633,10 +634,7 @@ describe('8 core migration invariants', () => {
           onAgent: makeStandardAgentHandler(fix.units, {
             onImplementer: async (ctx) => {
               if (ctx.unitId && ctx.unitId !== firstToFinish && !firstCompleted) {
-                await Promise.race([
-                  firstDone,
-                  new Promise<void>((r) => setTimeout(r, 250)),
-                ]);
+                await awaitSignal(firstDone, `${firstToFinish} to finish implementation first`);
               }
               if (ctx.unitId === firstToFinish) {
                 firstCompleted = true;

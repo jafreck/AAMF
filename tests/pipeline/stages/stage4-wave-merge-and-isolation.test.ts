@@ -6,9 +6,10 @@ import { isPureTimeoutOracleFailure } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding, type GateResult } from '../../../src/spec/index.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
-import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
+import { MockBackendAdapter, waveSourceIndex, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
+import { awaitSignal } from '../../helpers/test-signals.js';
 
-const { DISK_ROOT, fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-wave-merge-and-isolation');
+const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-wave-merge-and-isolation');
 
 afterAll(async () => {
   await cleanup();
@@ -163,7 +164,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       runId: 'run-wave-spans',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/alpha.c', symbolName: 'alpha' },
         { path: 'src/beta.c', symbolName: 'beta' },
       ]),
@@ -415,7 +416,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         return undefined;
       }),
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/alpha.c', symbolName: 'alpha' },
         { path: 'src/beta.c', symbolName: 'beta' },
       ]),
@@ -525,7 +526,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         runId: 'run-timeout-retry',
         sandbox,
         backend: new MockBackendAdapter(),
-        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+        sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
       });
 
       const res = await runtime.run({ until: 'verified' });
@@ -577,12 +578,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
             return { json: { status: 'completed', summary: 'fast cluster 0', resolvedFindingIds: [], unresolvedFindingIds: [], } };
           }
           // Cluster 1 waits until Cluster 0's merge verification has already started!
-          await Promise.race([
-            stragglerGate,
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('Pipelined merge deadlocked waiting for straggler')), 5_000),
-            ),
-          ]);
+          await awaitSignal(stragglerGate, 'the first wave merge to start before the straggler finishes');
           stragglerFinished = true;
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// BETA_FIXED\npub fn run_u2() -> i32 { 20 }\n');
           return { json: { status: 'completed', summary: 'slow cluster 1', resolvedFindingIds: [], unresolvedFindingIds: [], } };
@@ -623,7 +619,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         runId: 'run-pipelined-merge',
         sandbox,
         backend: new MockBackendAdapter(),
-        sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        sourceIndexService: waveSourceIndex([
           { path: 'src/alpha.c', symbolName: 'alpha' },
           { path: 'src/beta.c', symbolName: 'beta' },
         ]),
@@ -636,7 +632,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
   });
 
   it('delivers shared Layer 2 charter/patterns/architecture and full per-cluster findings (>25 total) without global truncation to Stage 4 wave workers and workspace-seam auditor', async () => {
-    const root = await makeTempDir('stage4-layer2-and-full-findings', DISK_ROOT);
+    const root = await makeTempDir('stage4-layer2-and-full-findings');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -754,6 +750,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-layer2-full-findings',
       sandbox: createMockSandbox(handler, async (req) => {
         if (req.command === 'verify-oracle') {
@@ -780,7 +777,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         return undefined;
       }),
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/alpha.c', symbolName: 'alpha' },
         { path: 'src/beta.c', symbolName: 'beta' },
       ]),

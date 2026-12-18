@@ -3,10 +3,9 @@
  * propagation through Stage 3 & resume.
  */
 
-import { randomUUID } from 'node:crypto';
 import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { findStronglyConnectedComponents } from '@jafreck/lore';
 import { cargoTestReport } from '../../helpers/test-reports.js';
@@ -34,24 +33,13 @@ import {
 } from '../../../src/spec/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
-import { newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
+import { createTestResources, writeWorkspaceFile as writeTargetFile } from '../../helpers/test-resources.js';
 
-const SCRATCH_ROOT = newMemoryWorkspaceRoot();
-const createdDirs: string[] = [];
+const resources = createTestResources();
 const fakeWs = createKeyedFakeWorkspace();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
-
-async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
+const makeTempDir = (label: string) =>
+  resources.directory('memory', `stage1-architect-${label}`);
 
 class MockAdapter implements AgentBackendAdapter {
   readonly name = 'replay' as const;
@@ -361,9 +349,7 @@ function buildLargeArchitectureFixture() {
 
 afterAll(async () => {
   fakeWs.clear();
-  while (createdDirs.length > 0) {
-    await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks propagation', () => {

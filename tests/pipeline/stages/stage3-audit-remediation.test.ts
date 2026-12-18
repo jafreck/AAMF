@@ -3,12 +3,17 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec, type SandboxExecutor } from '../../../src/spec/index.js';
-import { RunLedger } from '../../../src/workspace/index.js';
+import { RunLedger, type WorkspaceGitRepo } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
 import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
+import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
+import { fixtureSourceIndex } from '../../helpers/fixture-source-index.js';
+import { commandResult, createScriptedSandbox, fixedCommand, type ScriptedAgentRequest } from '../../helpers/scripted-sandbox.js';
+import { createTestResources, writeWorkspaceFile } from '../../helpers/test-resources.js';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 
-const { SCRATCH_ROOT, fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-remediation');
+const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-remediation');
 
 afterAll(async () => {
   await cleanup();
@@ -136,156 +141,316 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     }
   });
 
-  it.concurrent('chunks Unit-Gate audit resolution into <= 8-finding batches, records failed recheckDet to RunLedger, and repairs deterministic errors without discarding semantic fixes', async () => {
-    const root = await makeTempDir('unit-gate-chunk-and-repair');
+  it.concurrent('certifies both audit chunks after repairing lint without discarding the first edit', async ({ onTestFinished }) => {
+    const resources = createTestResources();
+    onTestFinished(() => resources.cleanup());
+    const root = await resources.directory('memory', 'chunked-audit');
+    const workspace = createKeyedFakeWorkspace();
+    resources.defer(() => workspace.clear());
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
-    await mkdir(join(sourceDir, 'src'), { recursive: true });
-    await writeFile(join(sourceDir, 'src/core.c'), 'int core_fn(int x) { return x + 1; }\n');
-
+    const runId = 'run-unit-chunk-repair';
+    const file = 'crates/core/src/core.rs';
+    const original = 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n';
+    const broken = '// LINT_ERR\n' + original.replace('{ x }', '{ x + 1 }');
+    const repaired = broken.replace('LINT_ERR', 'lint repaired');
+    const final = '// second semantic edit\n' + repaired;
+    const lintDiagnostic = 'error: clippy::unused_var in first semantic edit';
+    const findings = Array.from({ length: 10 }, (_, i) => ({
+      id: `parity:core:bug_${String(i + 1).padStart(2, '0')}`,
+      severity: 'major' as const, category: 'parity', message: `defect ${i + 1}`,
+      filePath: file, repairPaths: [file], line: 1,
+    }));
+    await writeWorkspaceFile(sourceDir, 'src/core.c', 'int core_fn(int x) { return x + 1; }\n');
     const spec = parseMigrationSpec({
       projectName: 'unit-gate-chunk-repair',
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', lint: 'mock-lint' },
+        commands: { build: 'mock-build', test: 'mock-test', lint: 'mock-lint', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
       agents: { runtime: 'replay' },
       pipeline: { stateDir, confinement: { enabled: false } },
     });
-
-    let auditCalls = 0;
-    const resolverPrompts: string[] = [];
-    let resolverCalls = 0;
-
+    const content = (cwd: string) => readFile(join(cwd, file), 'utf8');
+    const audit = { ...passingTaskAudit, coverage: { checkedFiles: [file], checkedSymbols: ['core_fn'] } };
+    const edit = (next: string) => async ({ cwd }: { cwd: string }) => {
+      await writeWorkspaceFile(cwd, file, next);
+      return { status: 'completed', summary: 'edited core', resolvedFindingIds: [], unresolvedFindingIds: [] };
+    };
+    const script = createScriptedSandbox('chunked unit audit', {
+      agents: [
+        {
+          label: 'plan core',
+          when: req => req.role === 'architect' && req.dispatch?.stage === 1,
+          respond: () => ({
+            status: 'completed', summary: 'single unit', outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+            patterns: '# Patterns', boundaryContracts: [],
+          }),
+        },
+        {
+          label: 'implement core',
+          when: req => req.role === 'implementer' && req.unitId === 'core',
+          respond: async req => {
+            await writeWorkspaceFile(req.cwd, file, original);
+            return { status: 'completed', summary: 'implemented', taskId: req.taskId };
+          },
+        },
+        {
+          label: 'initial unit audit',
+          when: async req => req.role === 'auditor' && !req.taskId && await content(req.cwd) === original,
+          respond: () => ({ ...audit, findings }),
+        },
+        ...[
+          { before: original, next: broken, chunk: '1/2', group: findings.slice(0, 8) },
+          { before: repaired, next: final, chunk: '2/2', group: findings.slice(8) },
+        ].map(({ before, next, chunk, group }) => ({
+          label: `repair chunk ${chunk}`,
+          when: async (req: ScriptedAgentRequest) =>
+            req.role === 'resolver' && req.unitId === 'core'
+            && req.prompt.resolverProfile === 'scoped' && await content(req.cwd) === before,
+          respond: async (req: ScriptedAgentRequest) => {
+            expect(req.prompt.combinedPrompt).toContain(`chunk ${chunk}`);
+            for (const finding of findings) {
+              if (group.includes(finding)) expect(req.prompt.dynamicSuffix).toContain(finding.id);
+              else expect(req.prompt.dynamicSuffix).not.toContain(finding.id);
+            }
+            return edit(next)(req);
+          },
+        })),
+        {
+          label: 'repair lint on first edit',
+          when: async req => req.role === 'resolver' && req.unitId === 'core'
+            && req.prompt.resolverProfile === 'scoped-local' && await content(req.cwd) === broken,
+          respond: req => {
+            expect(req.prompt.combinedPrompt).toContain('Preserve Semantic Fixes');
+            return edit(repaired)(req);
+          },
+        },
+        {
+          label: 'confirm both repairs',
+          when: async req => req.role === 'auditor' && !req.taskId && await content(req.cwd) === final,
+          respond: () => ({
+            ...audit, verdicts: findings.map(({ id }) => ({
+              findingId: id, status: 'confirmed-fixed', evidence: `verified ${file}`,
+            })),
+          }),
+        },
+      ],
+      commands: [
+        fixedCommand('mock-build'),
+        fixedCommand('mock-test', cargoTestReport(2)),
+        {
+          label: 'lint candidate',
+          when: req => req.command === 'mock-lint',
+          respond: async req => await content(req.cwd) === broken ? commandResult('', 1, lintDiagnostic) : commandResult(),
+          repeat: true,
+        },
+      ],
+    });
+    onTestFinished(() => script.assertConsumed());
     const rt = new AamfRuntime(spec, {
-      ...fakeWs.runtimeOptions,
-      runId: 'run-unit-chunk-repair',
-      backend: new MockAdapter(),
-      sourceIndexService: createFakeSourceIndex(sourceDir, [
-        { path: 'src/core.c', symbol: 'core_fn', lines: 20 },
-      ]),
-      sandbox: createMockSandbox(
-        async (req) => {
-          if (req.role === 'architect') {
-            return {
-              status: 'completed',
-              summary: 'single unit',
-              outputFiles: [],
-              units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
-              patterns: '# Patterns',
-              boundaryContracts: [],
-              risks: [],
-            };
-          }
-          if (req.role === 'implementer') {
-            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return {
-              status: 'completed',
-              summary: 'implemented',
-              taskId: req.taskId,
-            };
-          }
-          if (req.role === 'auditor') {
-            if (req.taskId) return passingTaskAudit;
-            auditCalls += 1;
-            if (auditCalls === 1) {
-              const findings = Array.from({ length: 10 }, (_, i) => ({
-                id: `parity:core:bug_${String(i + 1).padStart(2, '0')}`,
-                severity: 'major' as const,
-                category: 'parity',
-                message: `defect ${i + 1}`,
-                filePath: 'crates/core/src/core.rs',
-                repairPaths: ['crates/core/src/core.rs'],
-                line: 1,
-              }));
-              return {
-                status: 'completed',
-                summary: '10 findings',
-                outputFiles: [],
-                coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
-                findings,
-              };
-            }
-            const content = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
-            expect(content).toContain('SEMANTIC_CHUNK_1');
-            expect(content).toContain('SEMANTIC_CHUNK_2');
-            expect(content).toContain('CLIPPY_REPAIRED');
-            return {
-              status: 'completed',
-              summary: 'all 10 resolved',
-              outputFiles: [],
-              coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
-              findings: [],
-              verdicts: Array.from({ length: 10 }, (_, i) => ({ findingId: `parity:core:bug_${String(i + 1).padStart(2, '0')}`, status: 'confirmed-fixed', evidence: 'verified crates/core/src/core.rs' })),
-            };
-          }
-          if (req.role === 'resolver') {
-            resolverCalls += 1;
-            resolverPrompts.push(req.prompt);
-            if (resolverCalls === 1) {
-              // Chunk 1 semantic edit introduces a transient lint warning
-              await writeTargetFile(
-                req.cwd,
-                'crates/core/src/core.rs',
-                '// SEMANTIC_CHUNK_1 LINT_ERR\npub fn core_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() {}\n',
-              );
-              return { status: 'completed', summary: 'chunk 1', resolvedFindingIds: [], unresolvedFindingIds: [], };
-            }
-            if (resolverCalls === 2) {
-              // Localized deterministic repair preserves SEMANTIC_CHUNK_1 and fixes LINT_ERR
-              const prev = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
-              expect(prev).toContain('SEMANTIC_CHUNK_1');
-              await writeTargetFile(
-                req.cwd,
-                'crates/core/src/core.rs',
-                prev.replace('LINT_ERR', 'CLIPPY_REPAIRED'),
-              );
-              return { status: 'completed', summary: 'repaired lint', resolvedFindingIds: [], unresolvedFindingIds: [], };
-            }
-            // Chunk 2 semantic edit builds on top of committed chunk 1
-            const prev = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8');
-            expect(prev).toContain('SEMANTIC_CHUNK_1');
-            expect(prev).toContain('CLIPPY_REPAIRED');
-            await writeTargetFile(req.cwd, 'crates/core/src/core.rs', `// SEMANTIC_CHUNK_2\n${prev}`);
-            return { status: 'completed', summary: 'chunk 2', resolvedFindingIds: [], unresolvedFindingIds: [], };
-          }
-          return { status: 'completed', summary: 'ok', outputFiles: [] };
-        },
-        async (req) => {
-          if (req.command.includes('mock-lint')) {
-            const content = await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf-8').catch(() => '');
-            if (content.includes('LINT_ERR')) {
-              return { exitCode: 1, stdout: '', stderr: 'error: clippy::unused_var on SEMANTIC_CHUNK_1', durationMs: 2, timedOut: false };
-            }
-          }
-          return undefined;
-        },
-      ),
+      ...workspace.runtimeOptions,
+      runId, backend: script.backend, sandbox: script.sandbox,
+      sourceIndexService: fixtureSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn', estimatedLines: 20 }]),
     });
 
     const res = await rt.run({ until: 'unit:core' });
     expect(res.status).toBe('stopped');
-    expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
-    // 3 resolver invocations: chunk 1/2 -> localized det-repair -> chunk 2/2
-    expect(resolverCalls).toBe(3);
-    expect(resolverPrompts[0]).toContain('chunk 1/2');
-    expect(resolverPrompts[1]).toContain('Preserve Semantic Fixes');
-    expect(resolverPrompts[2]).toContain('chunk 2/2');
 
-    // Failed recheckDet gate was durably recorded in RunLedger (never silently lost)
-    const ledger = new RunLedger(join(stateDir, 'run.db'));
-    try {
-      const lintGates = ledger
-        .listGateResults({ scopeKind: 'unit', scopeId: 'core' })
-        .filter((g) => g.gateName === 'unit-lint:core');
-      expect(lintGates.some((g) => !g.passed)).toBe(true);
-      expect(lintGates.some((g) => g.passed)).toBe(true);
-    } finally {
-      ledger.close();
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    resources.defer(() => ledger.close());
+    const repo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId });
+    const fileAt = async (tree: string) => repo.readBlob((await repo.readTreeEntries(tree)).get(file)!.oid);
+    const failed = ledger.listGateResults({ scopeId: 'core' }).find(g => g.gateName === 'unit-lint:core' && !g.passed);
+    expect(failed?.treeOid, 'failed lint gate must name its candidate').toEqual(expect.any(String));
+    expect(await fileAt(failed!.treeOid!)).toBe(broken);
+    const cert = ledger.getUnit('core')?.cert;
+    expect(cert?.status).toBe('certified');
+    expect(await fileAt(cert!.treeOid)).toBe(final);
+    expect(cert?.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ gateName: 'unit-lint:core', passed: true, treeOid: cert?.treeOid }),
+    ]));
+  });
+
+  it.for([
+    { fault: 'independently passing edits fail together', at: 'gates' },
+    { fault: 'a scoped resolver produces no verified candidate', at: 'resolver' },
+    { fault: 'Git rejects the combination with a merge conflict', at: 'merge' },
+  ] as const)('retains the first verified repair when $fault', async ({ at: faultAt }, { onTestFinished }) => {
+    const resources = createTestResources();
+    onTestFinished(() => resources.cleanup());
+    const root = await resources.directory('memory', 'combined-audit');
+    const workspace = createKeyedFakeWorkspace();
+    resources.defer(() => workspace.clear());
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const runId = 'combined-audit';
+    const edits = ['alpha', 'beta'].map(name => ({
+      file: `crates/core/src/${name}.rs`,
+      initial: `pub fn ${name}() -> i32 { 0 }\n`,
+      repaired: `pub fn ${name}() -> i32 { 1 }\n`,
+      finding: {
+        id: `missing-export:${name}`, severity: 'major' as const, category: 'missing-export',
+        message: `Restore ${name} behavior`, filePath: `crates/core/src/${name}.rs`,
+        repairPaths: [`crates/core/src/${name}.rs`],
+      },
+    }));
+    const diagnostic = 'alpha and beta repairs cannot coexist';
+    const fileAt = async (repo: WorkspaceGitRepo, tree: string, file: string) => {
+      const entry = (await repo.readTreeEntries(tree)).get(file);
+      return entry && repo.readBlob(entry.oid);
+    };
+    const findings = edits.map(edit => edit.finding);
+    const audit = { ...passingTaskAudit, coverage: { checkedFiles: edits.map(edit => edit.file), checkedSymbols: ['core_fn'] } };
+    let repairCheckpoint: ReturnType<RunLedger['getUnitWip']>;
+    const repairedFiles = async (cwd: string) => {
+      const contents = await Promise.all(edits.map(edit => readFile(join(cwd, edit.file), 'utf8')));
+      return edits.filter((edit, index) => contents[index] === edit.repaired);
+    };
+    await writeWorkspaceFile(sourceDir, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    const spec = parseMigrationSpec({
+      projectName: runId,
+      source: { path: sourceDir, language: 'c' },
+      target: {
+        outputPath: targetDir, language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', lint: 'mock-lint', unitBuild: 'mock-build', unitTest: 'mock-unit-test' },
+      },
+      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      agents: { runtime: 'replay', concurrency: 3 },
+      pipeline: { stateDir, confinement: { enabled: false } },
+    });
+    const script = createScriptedSandbox('combined unit audit', {
+      agents: [
+        {
+          label: 'plan core',
+          when: req => req.role === 'architect' && req.dispatch?.stage === 1,
+          respond: () => ({
+            status: 'completed', summary: 'single unit', outputFiles: [],
+            units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+            patterns: '# Patterns', boundaryContracts: [],
+          }),
+        },
+        {
+          label: 'implement core',
+          when: req => req.role === 'implementer' && req.unitId === 'core',
+          respond: async req => {
+            for (const edit of edits) await writeWorkspaceFile(req.cwd, edit.file, edit.initial);
+            return { status: 'completed', summary: 'implemented', taskId: req.taskId };
+          },
+        },
+        {
+          label: 'audit initial or retained tree',
+          when: req => req.role === 'auditor' && req.unitId === 'core' && !req.taskId,
+          repeat: true,
+          respond: async req => {
+            const fixed = await repairedFiles(req.cwd);
+            if (fixed.length === 1) {
+              const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+              try {
+                repairCheckpoint = ledger.getUnitWip('core', 0);
+              } finally {
+                ledger.close();
+              }
+            }
+            return {
+              ...audit, findings: findings.filter(finding => !fixed.some(edit => edit.finding === finding)),
+              verdicts: fixed.map(edit => ({ findingId: edit.finding.id, status: 'confirmed-fixed', evidence: edit.file })),
+            };
+          },
+        },
+        ...edits.map(edit => ({
+          label: edit.finding.id,
+          when: (req: ScriptedAgentRequest) => req.role === 'resolver' && req.unitId === 'core'
+            && req.prompt.resolverProfile === 'scoped' && req.prompt.dynamicSuffix.includes(edit.finding.id),
+          respond: async (req: ScriptedAgentRequest) => {
+            expect(await repairedFiles(req.cwd)).toEqual([]);
+            if (faultAt === 'resolver' && edit === edits[1]) {
+              return { status: 'failed', summary: 'no candidate', resolvedFindingIds: [], unresolvedFindingIds: [edit.finding.id] };
+            }
+            await writeWorkspaceFile(req.cwd, edit.file, edit.repaired);
+            return { status: 'completed', summary: edit.finding.message, resolvedFindingIds: [edit.finding.id], unresolvedFindingIds: [] };
+          },
+        })),
+      ],
+      commands: [
+        fixedCommand('mock-build'),
+        fixedCommand('mock-lint'),
+        {
+          label: 'test for incompatible edits', repeat: true,
+          when: req => req.command === 'mock-unit-test',
+          respond: async req => faultAt === 'gates' && (await repairedFiles(req.cwd)).length === 2
+            ? structuredGateFailure({ id: 'combined-test', filePath: edits[1]!.file, message: diagnostic })
+            : commandResult(cargoTestReport(2)),
+        },
+      ],
+    });
+    onTestFinished(() => script.assertConsumed());
+    const runtime = new AamfRuntime(spec, {
+      ...workspace.runtimeOptions,
+      runId, backend: script.backend, sandbox: script.sandbox,
+      sourceIndexService: fixtureSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      createGitRepo(options) {
+        const repo = workspace.createGitRepo(options);
+        if (faultAt !== 'merge') return repo;
+        const merge = repo.mergeTrees.bind(repo);
+        repo.mergeTrees = async (base, ours, theirs) => {
+          const [alpha, beta] = edits;
+          if (await fileAt(repo, ours, alpha!.file) === alpha!.repaired
+              && await fileAt(repo, theirs, beta!.file) === beta!.repaired) {
+            return { clean: false, conflictedPaths: [beta!.file] };
+          }
+          return merge(base, ours, theirs);
+        };
+        return repo;
+      },
+    });
+    await expect(runtime.run({ until: 'unit:core' })).rejects.toThrow(/blocked on structural completeness/);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    resources.defer(() => ledger.close());
+    const wip = ledger.getUnitWip('core', 0);
+    const retained = repairCheckpoint?.state.auditWip?.groups.find(group => group.status === 'landed');
+    const rejected = repairCheckpoint?.state.auditWip?.groups.find(group => group.status === 'failed');
+    expect(retained).toMatchObject({ candidateTree: wip?.treeOid, findingIds: [edits[0]!.finding.id] });
+    expect(rejected).toMatchObject({ findingIds: [edits[1]!.finding.id] });
+    expect(wip?.state.auditWip?.remainingFindings.map(finding => finding.id))
+      .toEqual(expect.arrayContaining(rejected!.findingIds));
+    expect(ledger.getUnit('core')).toMatchObject({ status: 'blocked' });
+    expect(ledger.getUnit('core')?.cert).toBeUndefined();
+    const repo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId });
+    const tests = ledger.listGateResults({ scopeId: 'core' }).filter(gate => gate.gateName === 'unit-test:core');
+    expect(tests).toContainEqual(expect.objectContaining({ passed: true, treeOid: retained?.candidateTree }));
+    for (const edit of edits) {
+      expect(await fileAt(repo, wip!.treeOid, edit.file)).toBe(retained?.findingIds.includes(edit.finding.id) ? edit.repaired : edit.initial);
+    }
+    if (faultAt !== 'resolver') {
+      expect(rejected).toMatchObject({ candidateTree: expect.any(String) });
+      expect(tests).toContainEqual(expect.objectContaining({ passed: true, treeOid: rejected?.candidateTree }));
+      for (const edit of edits) {
+        expect(await fileAt(repo, rejected!.candidateTree!, edit.file)).toBe(rejected?.findingIds.includes(edit.finding.id) ? edit.repaired : edit.initial);
+      }
+    }
+    if (faultAt === 'gates') {
+      expect(rejected?.failure).toContain('unit-test:core');
+      const failed = tests.find(gate => !gate.passed);
+      expect(failed).toMatchObject({
+        treeOid: expect.any(String), findings: [expect.objectContaining({ message: diagnostic })],
+      });
+      for (const edit of edits) {
+        expect(await fileAt(repo, failed!.treeOid, edit.file)).toBe(edit.repaired);
+      }
+    } else if (faultAt === 'merge') {
+      expect(rejected?.failure).toBe(edits[1]!.file);
+      expect(tests.filter(gate => !gate.passed)).toEqual([]);
+    } else {
+      expect(rejected?.candidateTree).toBeUndefined();
+      expect(rejected?.failure).toBe('Resolver produced no verified candidate');
     }
   });
 
@@ -783,7 +948,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
   });
 
   it.concurrent('retries only failed non-code Sweep-1 shards, excludes audit-error from code resolver, and checkpoints landed Phase 3B audit chunks to unit-wip', async () => {
-    const root = await makeTempDir('stage3-partial-shard-retry-and-wip', SCRATCH_ROOT);
+    const root = await makeTempDir('stage3-partial-shard-retry-and-wip', 'disk');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');

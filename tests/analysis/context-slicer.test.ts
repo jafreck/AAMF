@@ -1,18 +1,16 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdir, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { openDb, openReadOnly } from '@jafreck/lore';
+import { describe, it, expect, beforeAll } from 'vitest';
+import { openDb } from '@jafreck/lore';
 import { parseMigrationSpec, type TaskSpec } from '../../src/spec/index.js';
 import { renderTargetContext } from '../../src/analysis/target-context.js';
 import {
+  buildScipSharedTypeInventory,
   extractSourceGraphSnapshot,
   sliceTaskContext,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
 
-function seedContextDb(dbPath: string): void {
-  const db = openDb(dbPath);
+function contextGraph(): SourceGraphSnapshot {
+  const db = openDb(':memory:');
   try {
     db.prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)').run('main', 0);
     const insFile = db.prepare(
@@ -43,6 +41,7 @@ function seedContextDb(dbPath: string): void {
       `INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, resolution_method, layer, generation)
        VALUES (?, ?, ?, 'Frame', 'Frame', 'param', 1, 'scip_definition', 'baseline', 0)`,
     ).run(fTarget, sEncode, sFrame);
+    return extractSourceGraphSnapshot(db, { branch: 'main' });
   } finally {
     db.close();
   }
@@ -58,7 +57,6 @@ describe('analysis/context-slicer', () => {
     expect(result).toContain('Additional target context omitted.');
     expect(Buffer.byteLength(result!)).toBeLessThanOrEqual(200);
   });
-  let workDir: string;
   let graph: SourceGraphSnapshot;
 
   const task: TaskSpec = {
@@ -75,21 +73,8 @@ describe('analysis/context-slicer', () => {
     acceptanceCriteria: ['Compile and pass tests'],
   };
 
-  beforeEach(async () => {
-    workDir = join(import.meta.dirname, `.tmp-slicer-${randomUUID()}`);
-    await mkdir(workDir, { recursive: true });
-    const dbPath = join(workDir, 'kb.db');
-    seedContextDb(dbPath);
-    const db = openReadOnly(dbPath, { consumer: 'slicer-test' });
-    try {
-      graph = extractSourceGraphSnapshot(db, { branch: 'main' });
-    } finally {
-      db.close();
-    }
-  });
-
-  afterEach(async () => {
-    await rm(workDir, { recursive: true, force: true });
+  beforeAll(() => {
+    graph = contextGraph();
   });
 
   it.each(['src/Conditional.cs', 'src/generated'])('honors indexed C# build directives in %s', (file) => {
@@ -102,6 +87,27 @@ describe('analysis/context-slicer', () => {
     expect(packet.buildProfileHints).toEqual([
       { filePath: file, line: 1, directive: '#if PORTABLE', matchedProfiles: ['portable'], matchedDefines: ['PORTABLE'] },
     ]);
+  });
+
+  it('only reports conditionals from the file language and declared profiles', () => {
+    const text = [
+      '#ifdef UNDECLARED',
+      '#ifdef RELEASE',
+      '#if defined(FEATURE) /* ' + 'documented build switch '.repeat(8) + '*/',
+      '#endif',
+    ].join('\n');
+    const options = {
+      buildProfiles: [{ name: 'release', defines: ['-DFEATURE=1', 'invalid define'] }],
+      readFileText: () => text,
+    };
+    expect(sliceTaskContext(task, graph, options).buildProfileHints).toEqual([
+      {
+        filePath: 'src/codec.c', line: 3, directive: text.split('\n')[2]!.slice(0, 157) + '...',
+        matchedProfiles: ['release'], matchedDefines: ['-DFEATURE=1'],
+      },
+    ]);
+    expect(sliceTaskContext({ ...task, sourceFiles: ['notes.txt'], symbolNames: [] }, graph, options).buildProfileHints).toEqual([]);
+    expect(sliceTaskContext(task, graph, { ...options, buildProfiles: [] }).buildProfileHints).toEqual([]);
   });
 
   it('includes 1-hop callers, callees, referenced types, skeleton refs, and #ifdef build-profile hints deterministically', () => {
@@ -271,6 +277,7 @@ describe('analysis/context-slicer', () => {
       const packet = sliceTaskContext(assignment, graph, {
         maxBytes, readFileText: () => 'x'.repeat(maxBytes === 512 ? 440 : 13000),
       });
+
       expect(packet.assignedSourceCoverage[0]?.status).toBe('retrieval-required');
       expect(packet.sourceSpans[0]?.chunks?.map((c) => c.id)).toEqual(['src/codec.c:1-1']);
     }
@@ -281,6 +288,102 @@ describe('analysis/context-slicer', () => {
       expect(packet.assignedSourceCoverage[0]?.status).toBe('unavailable');
       expect(packet.sourceSpans[0]?.snippet).toBeUndefined();
     }
+  });
+
+  it('drops optional cross-file context before assigned UTF-8 bytes and preserves exact retrieval ranges', () => {
+    const assignment = { ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 1, endLine: 2 }] };
+    const snippet = '// \u00e9'.repeat(43) + '\nreturn 0;';
+    const opts = { readFileText: () => snippet, assignedInlineBytes: 2_000, assignedChunkLines: 1 };
+    const full = sliceTaskContext(assignment, graph, opts);
+    expect(full.referencedTypes).toMatchObject([{ symbolName: 'Frame', sourceFile: 'src/frame.h' }]);
+
+    const compact = sliceTaskContext(assignment, graph, { ...opts, maxBytes: 850 });
+    expect(compact.oneHopCallers).toEqual([]);
+    expect(compact.sourceSpans[0]?.snippet).toBe(snippet);
+    expect(compact.actualBytes).toBeLessThanOrEqual(850);
+
+    const retrieval = sliceTaskContext(assignment, graph, { ...opts, maxBytes: 660 });
+    expect(retrieval.assignedSourceCoverage).toEqual([
+      { filePath: 'src/codec.c', startLine: 1, endLine: 2, status: 'retrieval-required' },
+    ]);
+    expect(retrieval.sourceSpans[0]?.chunks?.map(chunk => chunk.id)).toEqual(['src/codec.c:1-1', 'src/codec.c:2-2']);
+    expect(retrieval.actualBytes).toBeLessThanOrEqual(660);
+  });
+
+  it('coalesces overlapping assignments and includes each selected type dependency only once', () => {
+    const ref = graph.typeRefs[0]!;
+    const frame = graph.symbolById.get(ref.type_id!)!;
+    const relationship = {
+      ref_id: 1, source_symbol_id: ref.symbol_id, source_name: ref.symbol_name, source_kind: ref.symbol_kind,
+      source_file_id: ref.symbol_file_id, source_file_path: ref.symbol_file_path,
+      target_symbol_id: frame.id, target_symbol_name: frame.name,
+      target_kind: frame.kind, target_file_id: frame.file_id, target_file_path: 'src/frame.h',
+      relationship_type: 'implements', line: 3, character: null, resolution_method: 'scip_definition',
+    };
+    const assignment = {
+      ...task,
+      sourceRanges: [
+        { filePath: 'src/codec.c', startLine: 3, endLine: 4 },
+        { filePath: 'src/codec.c', startLine: 1, endLine: 2 },
+        { filePath: 'src/codec.c', startLine: 1, endLine: 3 },
+        { filePath: 'src/codec.c', startLine: 7, endLine: 8 },
+      ],
+    };
+    const options = { readFileText: () => '1\n2\n3\n4\n5\n6\n7\n8\n' };
+    const withBoth = sliceTaskContext(assignment, { ...graph, relationships: [relationship] }, options);
+    expect(withBoth.sourceSpans.map(({ startLine, endLine, snippet }) => [startLine, endLine, snippet]))
+      .toEqual([[1, 4, '1\n2\n3\n4'], [7, 8, '7\n8']]);
+    expect(withBoth.referencedTypes).toMatchObject([{ symbolName: 'Frame', refKind: 'param' }]);
+
+    const relationshipsOnly = {
+      ...graph,
+      typeRefs: [],
+      relationships: [
+        { ...relationship, line: 6 },
+        { ...relationship, target_symbol_id: null, target_symbol_name: 'Unresolved' },
+        relationship,
+      ],
+    };
+    expect(sliceTaskContext(assignment, relationshipsOnly, options).referencedTypes)
+      .toMatchObject([{ symbolName: 'Frame', sourceFile: 'src/frame.h', refKind: 'implements' }]);
+    expect(sliceTaskContext({
+      ...assignment, sourceRanges: [{ filePath: 'src/codec.c', startLine: 1, endLine: 2 }],
+    }, relationshipsOnly, options).referencedTypes).toEqual([]);
+    expect(sliceTaskContext(assignment, relationshipsOnly, { ...options, includeNeighborSignatures: false }).referencedTypes)
+      .toEqual([]);
+  });
+
+  it('lists only confirmed intra-unit types with references from distinct files for the unit spine', () => {
+    const ref = graph.typeRefs[0]!;
+    const frame = graph.symbolById.get(ref.type_id!)!;
+    const header = 'src/frame.h';
+    const other = { ...frame, id: frame.id + 100, signature: null, name: 'Block' };
+    const singleFile = { ...frame, id: frame.id + 101, name: 'CodecPrivate' };
+    const external = { ...frame, id: frame.id + 102, name: 'External' };
+    const sourceFiles = ['src/codec.c', 'src/api.c', 'src/bitstream.c', header];
+    const snapshot = {
+      ...graph,
+      symbolById: new Map([...graph.symbolById, ...[other, singleFile, external].map(type => [type.id, type] as const)]),
+      typeRefs: [
+        ref,
+        { ...ref, symbol_file_path: 'src/api.c', type_file_path: null },
+        { ...ref, symbol_file_path: 'src/bitstream.c' },
+        { ...ref, symbol_file_path: 'outside.c' },
+        { ...ref, type_id: other.id, type_name: other.name },
+        { ...ref, type_id: other.id, type_name: other.name, symbol_file_path: 'src/api.c' },
+        { ...ref, type_id: singleFile.id, type_name: singleFile.name },
+        { ...ref, type_id: singleFile.id, type_name: singleFile.name, ref_line: 2 },
+        { ...ref, type_id: external.id, type_file_path: 'outside.h' },
+        { ...ref, type_id: external.id, type_file_path: 'outside.h', symbol_file_path: 'src/api.c' },
+        { ...ref, type_id: null, type_name: 'Unresolved' },
+      ],
+    };
+    expect(buildScipSharedTypeInventory(snapshot, { sourceFiles })?.split('\n').slice(1)).toEqual([
+      '- `Frame` (struct, 3 files, from `src/frame.h`): `typedef struct Frame { size_t len; } Frame;`',
+      '- `Block` (struct, 2 files, from `src/frame.h`)',
+    ]);
+    expect(buildScipSharedTypeInventory(snapshot, { sourceFiles: ['src/codec.c', header] })).toBeUndefined();
+    expect(buildScipSharedTypeInventory(undefined, { sourceFiles })).toBeUndefined();
   });
 
   it('preserves long assigned ranges with disjoint retrieval chunks and never evicts source for optional signatures', () => {

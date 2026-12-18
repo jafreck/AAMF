@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -18,16 +16,12 @@ import {
 } from '../../src/workspace/index.js';
 import type { LanguagePack } from '../../src/languages/types.js';
 import type { GateResult } from '../../src/spec/contracts.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'merge-queue');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `merge-queue-${label}`);
 
 const TEST_LANG_PACK: LanguagePack = {
   id: 'typescript',
@@ -72,10 +66,7 @@ function failingGate(treeOid: string, gateName = 'build-and-test'): GateResult {
 }
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 /** Unit tips live on registered `units` rows; publications only advance tips of known units. */

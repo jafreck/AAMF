@@ -3,6 +3,7 @@ import { FlowRunner, PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import type { WorkPriorityKey } from '../../../src/analysis/migration-scheduling.js';
 import { createStage3WorkerPool, runReadyUnits } from '../../../src/pipeline/stages/stage3/ready-units.js';
 import { makePlan, makeTask } from '../../helpers/migration-scheduling.js';
+import { awaitSignal } from '../../helpers/test-signals.js';
 
 describe('pipeline/stage3 ready units', () => {
   it('runs independent ready units concurrently', async () => {
@@ -34,7 +35,7 @@ describe('pipeline/stage3 ready units', () => {
           activeRoots += 1;
           maxConcurrentRoots = Math.max(maxConcurrentRoots, activeRoots);
           if (activeRoots === 2) releasePair();
-          await Promise.race([bothEntered, new Promise((r) => setTimeout(r, 200))]);
+          await awaitSignal(bothEntered, 'both independent root units to enter');
           activeRoots -= 1;
         }
         order.push(unit.id);
@@ -94,11 +95,19 @@ describe('pipeline/stage3 ready units', () => {
     await expect(runReadyUnits(plan, async () => { throw failed; }, { concurrency: 1 })).rejects.toBe(failed);
 
     const controller = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     const running = runReadyUnits(plan, async () => {
-      controller.abort();
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      entered.resolve();
+      await release.promise;
       return 'late';
     }, { concurrency: 1, signal: controller.signal });
+    try {
+      await awaitSignal(entered.promise, 'the running unit before abort');
+      controller.abort();
+    } finally {
+      release.resolve();
+    }
     await expect(running).rejects.toThrow('Stage 3 ready-unit flow aborted');
   });
 

@@ -20,16 +20,6 @@ const mockGit = {
   async materializeTreeToDir(_tree: string, dir: string) { await mkdir(dir, { recursive: true }); },
 };
 
-function deferred<T = void>() {
-  let resolve!: (val: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 describe('analysis/target-index', () => {
   let workDir: string;
 
@@ -153,8 +143,8 @@ describe('analysis/target-index', () => {
   it('silently discards stale jobs when generation bumps mid-flight without touching live DB or MCP state', async () => {
     const dbPath = join(workDir, 'kb-target.db');
     let currentGeneration = 1;
-    const gate = deferred();
-    const buildStarted = deferred();
+    const gate = Promise.withResolvers<void>();
+    const buildStarted = Promise.withResolvers<void>();
     let serverStarts = 0;
 
     const builderFactory: TargetIndexBuilderFactory = async (stagingPath) => ({
@@ -215,8 +205,8 @@ describe('analysis/target-index', () => {
 
   it('coalesces rapid dirty paths within the active generation into a single serialized update', async () => {
     const dbPath = join(workDir, 'kb-target.db');
-    const firstGate = deferred();
-    const firstStarted = deferred();
+    const firstGate = Promise.withResolvers<void>();
+    const firstStarted = Promise.withResolvers<void>();
     const calls: Array<{ op: 'build' | 'update'; files: string[] }> = [];
 
     const builderFactory: TargetIndexBuilderFactory = async (stagingPath) => ({
@@ -284,8 +274,8 @@ describe('analysis/target-index', () => {
     const older = await commit('older');
     const newer = await commit('newer');
     const dbPath = join(workDir, 'target.db');
-    const started = deferred();
-    const release = deferred();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     const indexed: string[] = [];
     const svc = new TargetIndexService({
       dbPath, targetRoot: target, getCurrentGeneration: () => 1, startMcpServer: false,
@@ -326,8 +316,8 @@ describe('analysis/target-index', () => {
   it('handles skipped-empty, generation switch in pending queue, and builder error cleanup', async () => {
     const dbPath = join(workDir, 'kb-target.db');
     let gen = 1;
-    const gate = deferred();
-    const started = deferred();
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
     let failNext = false;
 
     const svc = new TargetIndexService({

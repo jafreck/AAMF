@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -12,15 +10,11 @@ import {
 import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult, type SandboxExecutor } from '../../src/spec/index.js';
 import { ThreeAxisTimeoutController } from '../../src/util/process.js';
 import { SandboxService } from '../../src/workspace/sandbox.js';
+import { createTestResources } from '../helpers/test-resources.js';
+import { awaitSignal } from '../helpers/test-signals.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'agent-tests', 'v31-timeouts-422');
-const createdDirs: string[] = [];
-
-afterEach(async () => {
-  while (createdDirs.length > 0) {
-    await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
-  }
-});
+const resources = createTestResources();
+afterEach(() => resources.cleanup());
 
 describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classification', () => {
   it('distinguishes HTTP 422 safety/cybersecurity refusals from malformed-request 422s and parses Copilot textContent refusals', () => {
@@ -176,12 +170,9 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       vi.useRealTimers();
     }
 
-    // Real subprocess test via SandboxService (unconfined direct spawn for speed):
-    // silent stall hits inactivity axis cleanly and terminates!
-    const dir = join(SCRATCH_ROOT, `sandbox-${randomUUID().slice(0, 8)}`);
+    const dir = await resources.directory('disk', 'sandbox-timeouts');
     const workDir = join(dir, 'work');
     await mkdir(workDir, { recursive: true });
-    createdDirs.push(dir);
     const sandbox = new SandboxService({
       confinementEnabled: false,
       protectedRoots: {
@@ -193,32 +184,54 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       scratchBaseDir: join(dir, 'scratch'),
     });
 
-    const stallRes = await sandbox.exec({
-      command: process.execPath,
-      args: ['-e', 'setTimeout(() => {}, 10000)'],
-      cwd: workDir,
-      writableRoots: [workDir],
-      profile: 'offline-verify',
-      inactivityTimeoutMs: 120,
-      totalTimeoutMs: 5000,
-    });
-    expect(stallRes.timedOut).toBe(true);
-    expect(stallRes.timeoutAxis).toBe('inactivity');
+    const abort = new AbortController();
+    const request = {
+      command: process.execPath, cwd: workDir, writableRoots: [workDir],
+      profile: 'offline-verify', totalTimeoutMs: 5000, signal: abort.signal,
+    } as const;
+    let active: Promise<SandboxExecResult> | undefined;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const started = Promise.withResolvers<void>();
+      active = sandbox.exec({
+        ...request,
+        args: ['-e', 'console.log("ready"); setInterval(() => {}, 60000)'],
+        inactivityTimeoutMs: 120,
+        onOutputChunk: () => started.resolve(),
+      });
+      await awaitSignal(started.promise, 'the subprocess to report readiness');
+      await vi.advanceTimersByTimeAsync(120);
+      expect(await awaitSignal(active, 'inactivity to terminate the subprocess')).toMatchObject({
+        timedOut: true, timeoutAxis: 'inactivity',
+      });
 
-    // Issue 15: noisy stdout resets inactivityTimeoutMs but MUST NOT reset progressTimeoutMs
-    // when no progress event matches `isProgressChunk`!
-    const noisyNoProgress = await sandbox.exec({
-      command: process.execPath,
-      args: ['-e', 'setInterval(() => process.stdout.write("tick\\n"), 30)'],
-      cwd: workDir,
-      writableRoots: [workDir],
-      profile: 'offline-verify',
-      inactivityTimeoutMs: 1000,
-      progressTimeoutMs: 150,
-      totalTimeoutMs: 5000,
-      isProgressChunk: (chunk) => chunk.includes('PROGRESS_OK'),
-    });
-    expect(noisyNoProgress.timedOut).toBe(true);
-    expect(noisyNoProgress.timeoutAxis).toBe('progress');
+      const watcherReady = Promise.withResolvers<void>();
+      const nonProgressOutput = Promise.withResolvers<void>();
+      const outputSignal = join(workDir, 'emit-output');
+      await writeFile(outputSignal, '');
+      active = sandbox.exec({
+        ...request,
+        args: ['-e', 'require("node:fs").watch(process.argv[1], () => console.log("tick")); console.log("ready");', outputSignal],
+        inactivityTimeoutMs: 100,
+        progressTimeoutMs: 150,
+        isProgressChunk: chunk => chunk.includes('PROGRESS_OK'),
+        onOutputChunk: (chunk) => {
+          if (chunk.includes('ready')) watcherReady.resolve();
+          if (chunk.includes('tick')) nonProgressOutput.resolve();
+        },
+      });
+      await awaitSignal(watcherReady.promise, 'the subprocess to watch for the output signal');
+      await vi.advanceTimersByTimeAsync(75);
+      await writeFile(outputSignal, 'emit');
+      await awaitSignal(nonProgressOutput.promise, 'the subprocess to report non-progress output');
+      await vi.advanceTimersByTimeAsync(75);
+      expect(await awaitSignal(active, 'progress timeout despite recent stdout')).toMatchObject({
+        timedOut: true, timeoutAxis: 'progress',
+      });
+    } finally {
+      vi.useRealTimers();
+      abort.abort();
+      await active;
+    }
   });
 });

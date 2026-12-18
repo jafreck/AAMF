@@ -243,14 +243,24 @@ Use Node.js 26 (`nvm use`) and install the locked toolchain with `npm ci`. Build
 ```bash
 npm run lint               # typecheck:prod + typecheck:visualizer + typecheck:test + oxlint --type-aware
 npm run build              # tsc + bundle visualizer/src/ -> dist/
-npm test                   # vitest run (includes 8-invariant suite, quality benchmarks, and guardrails)
+npx playwright install chromium --only-shell # once for the real dashboard smoke tests
+npm test                   # all lanes, including agent-free integration and browser smoke
+npx vitest run --project fast # isolated units and contracts; no browser or migration toolchain
+npm test -- --project component --project native
 npm run benchmark:quality  # run the deterministic migration quality benchmark corpus
 npm run ci:local           # lint + build + CLI help smoke + vitest --coverage
+npm run test:coverage:client # separate source-mapped browser and Node-side client reports
 ```
 
-For in-process pipeline orchestration tests, use `createKeyedFakeWorkspace()` for Git and `newMemoryWorkspaceRoot()` for fixture files and pipeline state. The virtual root keeps atomic writes, plans, progress snapshots, and mock-agent logs off disk. Vitest routes `run.db` under a virtual root to a named in-memory SQLite database so separate runtime sessions can reopen the same ledger. Mock source indexes can build their synthetic graph with Lore's `openDb(':memory:')` and close it once the graph is extracted.
+Choose the smallest lane that proves the contract. Use `fast` for a transform, parser, or request/response contract. Use `component` when production stages, ledger operations, or projections must work together but Git and command responses can be simulated. Use `native` for actual Git, SQLite file durability, subprocesses, or browser interaction; a mixed file belongs to the heavier lane. Use `quality` for cross-stage invariants, escape-rate comparisons, and invocation or repair budgets. [The runner](../vitest.config.ts) assigns each file to one lane. Verify placement with `npx vitest list --filesOnly --project <lane>`; the unfiltered suite includes every lane.
 
-Use real temporary directories (outside the checkout) for subprocesses, native filesystem watchers, and tests of SQLite file availability, corruption, on-disk recovery, or durability. The virtual SQLite marker supports existence and size probes but is not a SQLite file. The workspace conformance suite exercises both backends, and end-to-end, chaos, and confinement tests retain real Git and worktrees.
+For in-process orchestration use [keyed fake Git](../tests/helpers/fake-git-workspace.ts) with a `memory` directory from [test resources](../tests/helpers/test-resources.ts). Vitest routes `run.db` under that root to a named in-memory SQLite database that can reopen across runtime sessions. Use the existing [source-graph fixture](../tests/helpers/fixture-source-index.ts) for synthetic indexes, and [plan and task builders](../tests/helpers/migration-scheduling.ts) for scheduler inputs. Use a `disk` directory for a native boundary, [hermetic Git](../tests/helpers/native-git.ts) when executing Git directly, and [workspace conformance](../tests/workspace/git-workspace-conformance.test.ts) to test the real and fake adapters against the same contract.
+
+Register cleanup as resources are acquired so leases, databases, children, and servers close before their roots. For new stage cases outside the agent-free harness, register explicit [scripted sandbox replies](../tests/helpers/scripted-sandbox.ts) keyed by request identity and deliberate fixture contents. Unexpected, ambiguous, and unused replies fail. Assert a durable result, not just how many times a double was called. For example, the [combined repair regression](../tests/pipeline/stages/stage3-audit-remediation.test.ts) makes two edits pass individually, then checks the recorded gate failure and unsettled findings and verifies that only the accepted bytes are retained. Run it with `npm test -- tests/pipeline/stages/stage3-audit-remediation.test.ts -t 'retains the first verified repair'`.
+
+Use fake clocks for elapsed-time behavior. For asynchronous progress, subscribe before triggering the operation and await the event, checkpoint, or readiness signal. A [named deadline](../tests/helpers/test-signals.ts) may fail a stuck test; it must never let a passing test advance.
+
+For wall-time comparisons, build once with `npm run pretest`, then run `npx vitest run --exclude '**/agent-free-*.test.ts' --maxWorkers 6 --reporter=dot` three times on each revision, without simultaneous profiling. Report the Vitest durations separately from the build. For scoped filesystem measurements on macOS, use Instruments File Activity on a single-thread runner (`npx vitest run <file> --pool=threads --maxWorkers 1`). Count fixture-path write operations and logical bytes separately from coverage/build output. A Node-only trace does not include child Git writes or represent full-suite I/O.
 
 ### Agent-free integration tests
 
@@ -274,7 +284,7 @@ The [target scaffold matrix](../tests/languages/scaffold-toolchains.test.ts) che
 | Repair convergence, cold verification, finalization rollback, native fencing, and delivery recovery | [Convergence and finalization](../tests/pipeline/runtime/agent-free-coverage-recovery.test.ts), [native recovery](../tests/pipeline/runtime/agent-free-coverage-recovery-native.test.ts) |
 | Stages 0–5, invalid agent replies, incorrect code, target MCP context, physical vs. semantic retries | [Guarded full flow](../tests/pipeline/runtime/agent-free-integration.test.ts), [quality benchmarks](../tests/benchmarks/migration-benchmarks.test.ts) |
 | Dry run, before/after Stage 0–5 checkpoint saves, Stage 4 ownership handoff, retry and rewind fences, adopt by ref/file/diff | [Guarded lifecycle](../tests/pipeline/runtime/agent-free-integration.test.ts), [Stage 4 handoff resume](../tests/pipeline/stages/stage4-ownership-handoff-resume.test.ts), [native runtime E2E](../tests/pipeline/runtime/end-to-end-flow.test.ts) |
-| Wide-unit integration, interrupted sharded discovery, selective re-audit, and a 129-shard/4-slot concurrency check | [Fanout resume](../tests/pipeline/runtime/agent-free-fanout-resume.test.ts), [sharded audit regressions](../tests/pipeline/stages/stage4-audit.test.ts) |
+| Wide-unit integration, interrupted sharded discovery, selective re-audit, and a 129-shard/4-slot concurrency check | [Fanout resume](../tests/pipeline/runtime/agent-free-fanout-resume.test.ts), [sharded audit regressions](../tests/pipeline/stages/stage5-shard-audit.test.ts) |
 | Git and patch conformance, worktree isolation, stale locks, on-disk failure and durability | [Workspace conformance](../tests/workspace/git-workspace-conformance.test.ts), [workspace chaos](../tests/workspace/chaos-acceptance.test.ts), [native crash recovery](../tests/pipeline/runtime/agent-free-native-crash.test.ts) |
 | Provider JSON and usage via the real adapter, Cadre node deadline and resume, native SCIP and the Node test reporter | [Transport and deadlines](../tests/pipeline/runtime/agent-free-transport.test.ts), [native toolchain](../tests/pipeline/runtime/agent-free-native-toolchain.test.ts) |
 | Read-only inspection, revisions, static export, and live invalidation | [Native crash recovery](../tests/pipeline/runtime/agent-free-native-crash.test.ts), [revision and export tests](../tests/observability/revision-invalidation.test.ts) |
@@ -290,3 +300,5 @@ The memory ledger uses the production schema with a scenario-owned SQLite connec
 ### Coverage
 
 Vitest (`v8` provider) enforces global coverage floors (**90% lines / 76% branches / 90% functions / 89% statements**) plus per-module thresholds across `src/index.ts`, `src/spec/`, `src/workspace/`, `src/analysis/`, `src/verification/`, `src/agents/`, `src/languages/`, `src/observability/`, and `src/pipeline/` in `vitest.config.ts`.
+
+CI uploads JSON test results and JSON/LCOV coverage even when tests fail. The [client coverage command](../vitest.client.config.ts) reports source-mapped Chromium execution from the [live and offline smoke tests](../tests/observability/visualizer-browser.test.ts) in `coverage/client/browser` and Node-side module coverage in `coverage/client/modules`. Chromium has its own 45% line and 30% branch floors; neither report changes the server thresholds.

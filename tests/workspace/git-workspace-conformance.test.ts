@@ -7,9 +7,7 @@
  * on this suite to guarantee the fake never drifts from real Git semantics.
  */
 
-import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, lstat, mkdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { UnitCertificate, UnitWipState } from '../../src/spec/contracts.js';
@@ -25,26 +23,20 @@ import {
   type WorkspaceWorktreePool,
 } from '../../src/workspace/index.js';
 import { FakeGitStore, FakeGitWorkspaceRepo, FakeWorktreePool } from '../helpers/fake-git-workspace.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
 const diskLstat = lstat;
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'conformance');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
 function pinRow(ledger: RunLedger, holder: string) {
   return ledger.listObjectPins().filter((pin) => pin.holder === holder);
 }
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `git-workspace-conformance-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    await rm(createdDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 interface ConformanceBackend {
@@ -101,8 +93,10 @@ const BACKENDS: readonly ConformanceBackend[] = [
 
 for (const backend of BACKENDS) {
   describe(`Git/Worktree contract conformance: ${backend.name}`, () => {
-    it('supports tree write/read/materialize/diff/patch with exclusions, executables, and symlinks', async () => {
-      const root = await makeTempDir('tree-ops');
+    it('supports tree write/read/materialize/diff/patch with exclusions, executables, and symlinks', async ({ onTestFinished }) => {
+      const resources = createTestResources();
+      onTestFinished(() => resources.cleanup());
+      const root = await resources.directory('disk', 'tree-ops');
       const { repo, workspaceRoot } = await backend.create({
         targetRoot: join(root, 'target'),
         stateDir: join(root, 'state'),

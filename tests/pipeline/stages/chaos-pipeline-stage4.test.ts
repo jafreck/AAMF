@@ -1,20 +1,17 @@
 /**
  * Full-Pipeline Chaos Suite — Assurance Labels & Convergence.
  *
- * Uses 100% real GitWorkspaceRepo and real Cadre WorktreePool (`auto` CoW mode)
- * matching production migrations.
+ * The finalization and mutation controls use native worktrees. Convergence
+ * decisions and diagnostic routing use the conformance-tested workspace fake.
  */
 
-import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   parseMigrationSpec,
   type CompilationUnitSpec,
 } from '../../../src/spec/index.js';
-import { GitWorkspaceRepo } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import {
   MockBackendAdapter,
@@ -23,28 +20,23 @@ import {
   makeStandardAgentHandler,
   writeTargetFile,
 } from '../../helpers/chaos-pipeline-harness.js';
+import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
+import { createTestResources } from '../../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'chaos-pipeline-stage4');
-const createdDirs: string[] = [];
-
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const resources = createTestResources();
+const workspace = createKeyedFakeWorkspace();
+const makeTempDir = (label: string, storage: 'memory' | 'disk' = 'memory') =>
+  resources.directory(storage, `stage4-chaos-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  workspace.clear();
+  await resources.cleanup();
 });
 
 describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergence)', () => {
   it('5a. Stage 5 rechecks the exact post-documentation tree with the operator oracle', async () => {
     {
-      const root = await makeTempDir('docs-diff');
+      const root = await makeTempDir('docs-diff', 'disk');
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
       const stateDir = join(root, 'state');
@@ -97,7 +89,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
   });
 
   it('verifies the candidate, rejects a mutation in a fresh copy, and certifies the unchanged final tree', async () => {
-    const root = await makeTempDir('mutation');
+    const root = await makeTempDir('mutation', 'disk');
     const sourceDir = join(root, 'source');
     const stateDir = join(root, 'state');
     await mkdir(join(sourceDir, 'src'), { recursive: true });
@@ -174,6 +166,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       ];
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-built-audited',
         sandbox: createMockSandbox(makeStandardAgentHandler(units)),
         backend: new MockBackendAdapter(),
@@ -238,6 +231,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-docs-broken',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -500,6 +494,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-stage4-convergence',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -520,7 +515,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       // Scratch diagnostic file cleaned up AND never leaked into the promoted Git tree
       expect(untruncatedDiagLogPath).toBeDefined();
       expect(await access(untruncatedDiagLogPath!).then(() => true, () => false)).toBe(false);
-      const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-stage4-convergence' });
+      const gitRepo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-stage4-convergence' });
       const entries = await gitRepo.readTreeEntries(res.stage5!.verifiedTree);
       expect([...entries.keys()].some((p) => p.includes('verification-output.log'))).toBe(false);
     }
@@ -576,6 +571,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-stage4-stall',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -703,6 +699,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-stage4-multistep',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -736,6 +733,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
       let unchangedEditCalls = 0;
       const runtimeS = new AamfRuntime(specS, {
+        ...workspace.runtimeOptions,
         runId: 'run-stage4-multistep-stall',
         sandbox: createMockSandbox(
           makeStandardAgentHandler(units, {
@@ -828,6 +826,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-stage4-zero-retries',
         sandbox,
         backend: new MockBackendAdapter(),
@@ -908,6 +907,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const runtime = new AamfRuntime(spec, {
+        ...workspace.runtimeOptions,
         runId: 'run-stage4-diff-streams',
         sandbox,
         backend: new MockBackendAdapter(),
