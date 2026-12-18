@@ -45,10 +45,7 @@ export interface GitPromoteHost {
   updateRefCas(ref: string, newOid: string, expectedOldOid: string): Promise<void>;
   updateRefsBatch(commands: readonly string[]): Promise<void>;
   versionRefCommands(unitId: string, version: number, commitOid: string): Promise<string[]>;
-  runGit(
-    args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
-  ): Promise<string>;
+  listRefs(prefixes: readonly string[]): Promise<string[]>;
 }
 
 export async function initIntegrationOp(
@@ -296,8 +293,9 @@ export async function recordSafePointOp(
     createdAt: input.createdAt ?? new Date().toISOString(),
   };
   const ref = host.safePointRef(input.name);
-  if ((await host.getRef(ref)) !== input.commitOid) await host.runGit(['update-ref', ref, input.commitOid]);
+  if ((await host.getRef(ref)) !== input.commitOid) await host.updateRefsBatch([`update ${ref} ${input.commitOid}`]);
   ledger.recordSafePoint(input.generation, record);
+  await host.faultInjector?.afterSafePoint?.(record);
   return record;
 }
 
@@ -350,9 +348,6 @@ export async function recordUnitCertificateOp(
 export async function clearAllAttemptRefsOp(host: GitPromoteHost): Promise<void> {
   await host.ensureRepository();
   const prefixes = [`${host.runRefPrefix}/attempts`, `${host.runRefPrefix}/attempts-encoded`];
-  const raw = (await host.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim();
-  if (!raw) return;
-  const deletes = [...new Set(raw.split('\n').map((r) => r.trim()).filter((r) => r.length > 0))]
-    .map((r) => `delete ${r}`);
+  const deletes = (await host.listRefs(prefixes)).map(ref => `delete ${ref}`);
   await bestEffortCleanup('clear all attempt refs', () => host.updateRefsBatch(deletes));
 }

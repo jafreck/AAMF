@@ -171,7 +171,7 @@ export interface MergeQueueContext {
 // ─── Composed helper capability contracts ────────────────────────────────────
 
 export interface UnitTargetContext extends GitTreeContext, LanguagePackContext {
-  readonly targetIndex?: Pick<TargetIndexService, 'readIndexedSignatures'>;
+  readonly targetIndex?: Partial<Pick<TargetIndexService, 'readIndexedSignatures'>>;
 }
 
 export interface UnitEditFinalizeContext extends GitTreeContext, LanguagePackContext, LoggerContext {}

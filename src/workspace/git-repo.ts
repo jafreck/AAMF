@@ -151,6 +151,8 @@ export type WorkspaceGitRepo = Pick<
   | 'materializeTreeToDir'
   | 'diffTrees'
   | 'diffTreesPatch'
+  | 'readCommitPatch'
+  | 'applyPatch'
   | 'readBlob'
   | 'readBlobBytes'
   | 'mergeTrees'
@@ -512,6 +514,21 @@ export class GitWorkspaceRepo {
     return diffTreesPatchOp(this.treeHost(), baseTree, targetTree, paths, maxChars);
   }
 
+  async readCommitPatch(ref: string): Promise<string | undefined> {
+    let commit: string;
+    try {
+      commit = (await this.runGit(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])).trim();
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 1) return undefined;
+      throw error;
+    }
+    return this.runGit(['diff-tree', '-p', '--no-commit-id', '--root', commit]);
+  }
+
+  async applyPatch(worktreePath: string, patch: string): Promise<void> {
+    await this.runGitRaw(['-C', worktreePath, 'apply', '--whitespace=nowarn', '-'], { stdin: patch });
+  }
+
   async readBlob(blobOid: string): Promise<string> {
     return (await loadBlobBytesOp(this.treeHost(), blobOid)).toString('utf-8');
   }
@@ -565,7 +582,7 @@ export class GitWorkspaceRepo {
       updateRefCas: (ref, n, o) => this.updateRefCas(ref, n, o),
       updateRefsBatch: (cmds) => this.updateRefsBatch(cmds),
       versionRefCommands: (u, v, c) => this.versionRefCommands(u, v, c),
-      runGit: (args, opts) => this.runGit(args, opts),
+      listRefs: async prefixes => [...new Set((await this.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim().split('\n').filter(Boolean))],
     };
   }
 
@@ -575,6 +592,7 @@ export class GitWorkspaceRepo {
       unitWipRef: (unitId, generation) => this.unitWipRef(unitId, generation),
       getCommitParents: (oid) => this.getCommitParents(oid),
       listReceiptsSince: (a, b) => this.listReceiptsSince(a, b),
+      listCommitsSince: async (from, to) => (await this.runGit(['rev-list', '--reverse', `${from}..${to}`])).trim().split('\n').filter(Boolean),
       readCommitMessage: (oid) => this.readCommitMessage(oid),
       promote: (ledger, req) => this.promote(ledger, req),
       recordSafePoint: (ledger, input) => this.recordSafePoint(ledger, input),

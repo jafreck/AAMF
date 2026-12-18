@@ -298,6 +298,7 @@ export async function evaluateAndRunTaskAudit(params: {
       role: 'auditor',
       stage: 3,
       generation,
+      scope: 'task-audit',
       prompt: auditPrompt,
       workspace: worktreePath,
       taskId: task.id,

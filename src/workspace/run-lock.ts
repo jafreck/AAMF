@@ -63,6 +63,7 @@ export interface RunLockOptions {
   readonly runId: string;
   readonly pid?: number;
   readonly hostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
   readonly targetPath?: string;
   readonly logger?: Pick<Logger, 'warn' | 'debug'>;
 }
@@ -75,6 +76,8 @@ export interface RunLockSetOptions {
   readonly targetLockDir?: string;
   readonly pid?: number;
   readonly hostname?: string;
+  readonly isPidAlive?: (pid: number) => boolean;
+  readonly findRepositoryRoot?: (canonicalTargetPath: string) => Promise<string | undefined>;
   readonly logger?: Pick<Logger, 'warn' | 'debug'>;
 }
 
@@ -172,6 +175,19 @@ export async function canonicalizeTargetPath(targetPath: string): Promise<string
   }
 }
 
+async function findGitRepositoryRoot(canonicalTargetPath: string): Promise<string | undefined> {
+  try {
+    // Explicitly address the target's Git directory; discovery can select the enclosing checkout.
+    const { stdout } = await execFileAsync('git', [`--git-dir=${join(canonicalTargetPath, '.git')}`, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    });
+    const common = stdout.trim();
+    return common.endsWith('/.git') || common.endsWith('\\.git') ? dirname(common) : await realpath(common);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Compute the canonical cross-run lock file path for a target repository so
  * concurrent AAMF runs cannot mutate the same target repository.
@@ -179,20 +195,10 @@ export async function canonicalizeTargetPath(targetPath: string): Promise<string
 export async function resolveCanonicalTargetLockPath(
   targetPath: string,
   lockRootDir?: string,
+  findRepositoryRoot = findGitRepositoryRoot,
 ): Promise<{ canonicalTargetPath: string; lockPath: string }> {
   const canonicalTargetPath = await canonicalizeTargetPath(targetPath);
-  let repositoryRoot = canonicalTargetPath;
-  try {
-    // Explicitly address the target's Git directory; discovery can select the enclosing checkout.
-    const { stdout } = await execFileAsync('git', [`--git-dir=${join(canonicalTargetPath, '.git')}`, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
-    });
-    const common = stdout.trim();
-    if (common.endsWith('/.git') || common.endsWith('\\.git')) repositoryRoot = dirname(common);
-    else repositoryRoot = await realpath(common);
-  } catch {
-    // Targets without a usable Git directory are locked by their canonical path.
-  }
+  const repositoryRoot = await findRepositoryRoot(canonicalTargetPath) ?? canonicalTargetPath;
   const root = lockRootDir
     ?? process.env['AAMF_TARGET_LOCK_DIR']
     ?? join(tmpdir(), 'aamf-target-locks');
@@ -227,6 +233,7 @@ export class RunLock {
   private readonly runId: string;
   private readonly pid: number;
   private readonly host: string;
+  private readonly checkPidAlive: (pid: number) => boolean;
   private readonly targetPath?: string;
   private readonly logger?: Pick<Logger, 'warn' | 'debug'>;
 
@@ -236,6 +243,7 @@ export class RunLock {
     this.runId = options.runId;
     this.pid = options.pid ?? process.pid;
     this.host = options.hostname ?? hostname();
+    this.checkPidAlive = options.isPidAlive ?? isPidAlive;
     this.targetPath = options.targetPath;
     this.logger = options.logger;
   }
@@ -335,7 +343,7 @@ export class RunLock {
   }
 
   private isActiveLock(metadata: Partial<RunLockMetadata>): boolean {
-    return isActiveRunLockMetadata(metadata, this.host);
+    return isActiveRunLockMetadata(metadata, this.host, this.checkPidAlive);
   }
 
   private isOwnedByCurrentRun(metadata: Partial<RunLockMetadata>): boolean {
@@ -408,6 +416,7 @@ export class RunLockSet {
     const { canonicalTargetPath, lockPath: targetLockPath } = await resolveCanonicalTargetLockPath(
       options.targetPath,
       options.targetLockDir,
+      options.findRepositoryRoot,
     );
     const stateLock = new RunLock({
       lockPath: join(resolve(options.stateDir), 'run.lock'),
@@ -415,6 +424,7 @@ export class RunLockSet {
       runId: options.runId,
       pid: options.pid,
       hostname: options.hostname,
+      isPidAlive: options.isPidAlive,
       targetPath: canonicalTargetPath,
       logger: options.logger,
     });
@@ -424,6 +434,7 @@ export class RunLockSet {
       runId: options.runId,
       pid: options.pid,
       hostname: options.hostname,
+      isPidAlive: options.isPidAlive,
       targetPath: canonicalTargetPath,
       logger: options.logger,
     });

@@ -8,6 +8,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
+import type { OpenLedgerConnection } from './connection-options.js';
 
 export const RUN_LEDGER_SCHEMA_VERSION = 7;
 
@@ -326,9 +327,15 @@ function hasRequiredSchema(db: DatabaseSync): boolean {
     && db.prepare('SELECT 1 FROM run_control WHERE singleton = 1').get() !== undefined;
 }
 
-export function openLedgerDatabase(dbPath: string, readOnly: boolean): DatabaseSync {
+const openDiskConnection: OpenLedgerConnection = (path, readOnly) => new DatabaseSync(path, { readOnly });
+
+export function openLedgerDatabase(
+  dbPath: string,
+  readOnly: boolean,
+  openConnection: OpenLedgerConnection = openDiskConnection,
+): DatabaseSync {
   if (!readOnly && dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath, { readOnly });
+  const db = openConnection(dbPath, readOnly);
   try {
     db.exec('PRAGMA busy_timeout = 5000');
     const version = db.prepare('PRAGMA user_version').get()!['user_version'];

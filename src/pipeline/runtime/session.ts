@@ -71,6 +71,7 @@ export async function withRuntimeSession<T>(
     spec: input.spec,
     runId: input.runId,
     targetLockDir: input.runtimeOptions.targetLockDir,
+    lockHost: input.runtimeOptions.lockHost,
     logger: input.logger,
   });
   const sessionId = randomUUID();

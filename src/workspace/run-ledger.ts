@@ -95,7 +95,8 @@ import {
   UnsupportedLedgerSchemaError,
   openLedgerDatabase,
 } from './ledger/schema.js';
-import { LedgerStatements } from './ledger/sql.js';
+import { assertSynchronousLedgerOperation, LedgerStatements } from './ledger/sql.js';
+import { flowCheckpointTarget, type LedgerWritePoint, type RunLedgerOptions } from './ledger/connection-options.js';
 import {
   endSessionOp,
   endSpanOp,
@@ -225,20 +226,19 @@ export class RunLedger {
   private readonly ownerStatement: StatementSync;
   private readonly advanceRevisionStatement: StatementSync;
   private readonly onWarn?: (message: string) => void;
+  private readonly onWrite?: RunLedgerOptions['onWrite'];
   private closed = false;
   private sessionId?: string;
   private writeFailure?: Error;
 
   constructor(
     dbPath: string,
-    options?: {
-      readonly readOnly?: boolean;
-      readonly onWarn?: (message: string) => void;
-    },
+    options?: RunLedgerOptions,
   ) {
     this.dbPath = dbPath;
     this.onWarn = options?.onWarn;
-    this.connection = openLedgerDatabase(dbPath, options?.readOnly ?? false);
+    this.onWrite = options?.onWrite;
+    this.connection = openLedgerDatabase(dbPath, options?.readOnly ?? false, options?.openConnection);
     this.db = new LedgerStatements(this.connection);
     this.ownerStatement = this.connection.prepare(`SELECT c.owner_session_id, s.exit_status
       FROM run_control c LEFT JOIN run_sessions s ON s.session_id = c.owner_session_id WHERE c.singleton = 1`);
@@ -328,7 +328,7 @@ export class RunLedger {
     this.connection.exec('BEGIN');
     try {
       const result = read();
-      this.assertSynchronous(result);
+      assertSynchronousLedgerOperation(result);
       this.connection.exec('COMMIT');
       return result;
     } finally {
@@ -459,7 +459,8 @@ export class RunLedger {
   }
 
   recordSafePoint(expectedGeneration: number, safePoint: SafePointRecord): void {
-    this.withImmediateTx(expectedGeneration, () => recordSafePointOp(this.db, expectedGeneration, safePoint));
+    this.withImmediateTx(expectedGeneration, () => recordSafePointOp(this.db, expectedGeneration, safePoint),
+      { target: { kind: 'safe-point', name: safePoint.name } });
   }
 
   clearPlanProjections(expectedGeneration: number): void {
@@ -519,7 +520,8 @@ export class RunLedger {
   }
 
   saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void {
-    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot), { projected: false });
+    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot),
+      { projected: false, target: this.onWrite && flowCheckpointTarget(flowId, snapshot) });
   }
 
   deleteFlowSnapshot(expectedGeneration: number, flowId: string): void {
@@ -534,7 +536,7 @@ export class RunLedger {
     },
   ): Stage4PendingSerialHandoff {
     return this.withImmediateTx(expectedGeneration, () =>
-      saveStage4PendingHandoffOp(this.db, expectedGeneration, handoff));
+      saveStage4PendingHandoffOp(this.db, expectedGeneration, handoff), { target: { kind: 'stage4-handoff', scope: handoff.scopeLabel } });
   }
 
   clearStage4PendingHandoff(expectedGeneration: number, scopeLabel: string): void {
@@ -825,7 +827,7 @@ export class RunLedger {
   private withImmediateTx<T>(
     expectedGeneration: number | undefined,
     fn: (meta: RunMetaRow) => T,
-    options: { readonly projected?: false } = {},
+    options: { readonly projected?: false; readonly target?: LedgerWritePoint['target'] } = {},
   ): T {
     return this.writeCommand('owner', options.projected === false ? 'checkpoint' : 'facts', () => {
       const meta = readRunMetaRow(this.db);
@@ -834,24 +836,29 @@ export class RunLedger {
         throw new StaleGenerationError(expectedGeneration, meta.generation);
       }
       return fn(meta);
-    });
+    }, options.target);
   }
 
-  private writeCommand<T>(authority: 'claim' | 'owner', visibility: 'facts' | 'checkpoint', perform: () => T): T {
+  private writeCommand<T>(authority: 'claim' | 'owner', visibility: 'facts' | 'checkpoint', perform: () => T, target?: LedgerWritePoint['target']): T {
     if (this.writeFailure) throw this.writeFailure;
     if (this.connection.isTransaction) throw new Error('Ledger commands require an independent write transaction');
     this.db.beginCommand();
+    const notify = (phase: LedgerWritePoint['phase']) => {
+      assertSynchronousLedgerOperation(this.onWrite?.({ phase, authority, visibility, sessionId: this.sessionId, target }));
+    };
+    let result: T;
     try {
+      notify('beforeBegin');
       this.connection.exec('BEGIN IMMEDIATE');
       if (authority === 'owner') this.assertOwner();
-      const result = perform();
-      this.assertSynchronous(result);
+      result = perform();
+      assertSynchronousLedgerOperation(result);
       if (this.writeFailure) throw this.writeFailure;
       if (visibility === 'facts' && this.db.changed && this.advanceRevisionStatement.run().changes !== 1) {
         throw new LedgerFactError('Cannot advance ledger revision: run control row missing');
       }
+      notify('beforeCommit');
       this.connection.exec('COMMIT');
-      return result;
     } catch (err) {
       const failure = this.noteWriteFailure(err);
       if (this.connection.isTransaction) {
@@ -861,11 +868,18 @@ export class RunLedger {
           this.writeFailure = new AggregateError([failure, rollbackError], 'Ledger transaction and rollback failed');
           throw this.writeFailure;
         }
+        try {
+          notify('afterRollback');
+        } catch (observerError) {
+          throw new AggregateError([failure, observerError], 'Ledger rollback observer failed');
+        }
       }
       throw failure;
     } finally {
       this.db.endCommand();
     }
+    notify('afterCommit');
+    return result;
   }
 
   private noteWriteFailure(error: unknown): unknown {
@@ -874,12 +888,5 @@ export class RunLedger {
         || ('code' in error && String(error.code).includes('SQLITE')))) return error;
     this.writeFailure ??= new Error(`Required run ledger write failed: ${error.message}`, { cause: error });
     return this.writeFailure;
-  }
-
-  private assertSynchronous(value: unknown): void {
-    if ((typeof value === 'object' && value !== null || typeof value === 'function')
-      && 'then' in value && typeof value.then === 'function') {
-      throw new Error('Ledger transactions must be synchronous');
-    }
   }
 }

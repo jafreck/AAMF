@@ -16,6 +16,7 @@ import {
   type PromotionKind,
   type PromotionReceipt,
   type ReceiptUnitMetadata,
+  type SafePointRecord,
   type UnitCertificate,
   type UnitWipState,
 } from '../../spec/contracts.js';
@@ -93,6 +94,8 @@ export class ImmutableRefConflictError extends Error {
 }
 
 export interface FaultInjector {
+  afterSafePoint?: (point: SafePointRecord) => Promise<void> | void;
+  afterUnitWip?: (point: { readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }) => Promise<void> | void;
   afterRecoveryIntent?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry' }) => Promise<void> | void;
   afterFence?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry'; readonly generation: number }) => Promise<void> | void;
   afterIntent?: (ctx: {

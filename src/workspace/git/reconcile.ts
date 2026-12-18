@@ -65,10 +65,8 @@ export interface GitReconcileHost {
     },
   ): Promise<SafePointRecord>;
   clearAllAttemptRefs(): Promise<void>;
-  runGit(
-    args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
-  ): Promise<string>;
+  listRefs(prefixes: readonly string[]): Promise<string[]>;
+  listCommitsSince(fromCommit: string, toCommit: string): Promise<string[]>;
 }
 
 export async function reconcileOp(host: GitReconcileHost, ledger: RunLedger): Promise<ReconcileResult> {
@@ -108,10 +106,7 @@ export async function reconcileOp(host: GitReconcileHost, ledger: RunLedger): Pr
   }
 
   // Git is strictly ahead of SQLite (crash between Step 2 and Step 3).
-  const commitListRaw = (
-    await host.runGit(['rev-list', '--reverse', `${meta.activeCommit}..${gitTip}`])
-  ).trim();
-  const commits = commitListRaw.length === 0 ? [] : commitListRaw.split('\n');
+  const commits = await host.listCommitsSince(meta.activeCommit, gitTip);
 
   let prevCommit = meta.activeCommit;
   const replayedCommits: string[] = [];
@@ -256,7 +251,7 @@ export async function finishPromotionCutsOp(host: GitReconcileHost, ledger: RunL
       await host.recordSafePoint(ledger, {
         generation: meta.generation,
         name: cut.name,
-        kind: 'cut',
+        kind: intent.receipt.kind === 'adopt' ? 'adopted' : 'cut',
         commitOid: intent.commitOid,
         treeOid: intent.resultTree,
         unitCerts: [...certs.values()],
@@ -295,9 +290,11 @@ export async function saveUnitWipOp(
   if (input.expectedOldCommit !== undefined) {
     await host.updateRefCas(ref, commitOid, input.expectedOldCommit);
   } else {
-    await host.runGit(['update-ref', ref, commitOid]);
+    await host.updateRefsBatch([`update ${ref} ${commitOid}`]);
   }
-  return { commitOid, treeOid: input.treeOid, state: validated };
+  const saved = { commitOid, treeOid: input.treeOid, state: validated };
+  await host.faultInjector?.afterUnitWip?.(saved);
+  return saved;
 }
 
 export async function loadUnitWipOp(
@@ -349,7 +346,7 @@ export async function clearUnitWipOp(
     if (expectedOldCommit.length === 0) return;
     await bestEffortCleanup(
       `delete CAS-fenced WIP ref ${ref}`,
-      () => host.runGit(['update-ref', '-d', ref, expectedOldCommit]),
+      () => host.updateRefsBatch([`delete ${ref} ${expectedOldCommit}`]),
     );
     return;
   }
@@ -357,19 +354,15 @@ export async function clearUnitWipOp(
   if (!existing) return;
   await bestEffortCleanup(
     `delete WIP ref ${ref}`,
-    () => host.runGit(['update-ref', '-d', ref, existing]),
+    () => host.updateRefsBatch([`delete ${ref} ${existing}`]),
   );
 }
 
 export async function clearAllUnitWipRefsOp(host: GitReconcileHost): Promise<void> {
   await host.ensureRepository();
   const prefix = host.runRefPrefix;
-  const raw = (await host.runGit(['for-each-ref', '--format=%(refname)', prefix])).trim();
-  if (!raw) return;
-  const deletes = raw
-    .split('\n')
-    .map((r) => r.trim())
-    .filter((r) => r.length > 0 && /\/gen-\d+\/unit-wip\//.test(r))
+  const deletes = (await host.listRefs([prefix]))
+    .filter((r) => /\/gen-\d+\/unit-wip\//.test(r))
     .map((r) => `delete ${r}`);
   await bestEffortCleanup('clear all unit WIP refs', () => host.updateRefsBatch(deletes));
 }
@@ -582,7 +575,7 @@ export async function resetUnitAndCertRefsForSafePointOp(
     `${host.runRefPrefix}/certs`,
     `${host.runRefPrefix}/certs-encoded`,
   ];
-  const raw = (await host.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim();
+  const refs = await host.listRefs(prefixes);
   const commands: string[] = [];
   const preserved = new Map<string, string>();
   for (const cert of preservedUnitCerts) {
@@ -590,12 +583,8 @@ export async function resetUnitAndCertRefsForSafePointOp(
     preserved.set(host.unitRef(cert.unitId), cert.commitOid);
     commands.push(...await host.versionRefCommands(cert.unitId, cert.unitVersion, cert.commitOid));
   }
-  if (raw) {
-    for (const ref of new Set(raw.split('\n'))) {
-      const trimmed = ref.trim();
-      if (!trimmed || preserved.has(trimmed)) continue;
-      commands.push(`delete ${trimmed}`);
-    }
+  for (const ref of refs) {
+    if (!preserved.has(ref)) commands.push(`delete ${ref}`);
   }
   for (const [ref, oid] of preserved) {
     commands.push(`update ${ref} ${oid}`);

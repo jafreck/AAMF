@@ -86,7 +86,7 @@ export async function readTargetContextForPrefixes(
   }
 
   if (candidatePaths.length === 0) return undefined;
-  const indexed = await ctx.targetIndex?.readIndexedSignatures(treeOid, candidatePaths, options.includePackageInternal ?? false)
+  const indexed = await ctx.targetIndex?.readIndexedSignatures?.(treeOid, candidatePaths, options.includePackageInternal ?? false)
     .catch((error: unknown) => {
       ctx.logger.debug(`Could not read the target index for ${treeOid}; using exact-tree excerpts: ${formatErrorMessage(error)}`);
       return undefined;
