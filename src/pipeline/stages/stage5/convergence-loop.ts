@@ -194,6 +194,7 @@ export async function runStage5AuditConvergenceLoop(
   let pass1PromotedEdits = flowState.pass1PromotedEdits;
   let preRoundTree: string | undefined = flowState.preRoundTree;
   let needsConfirmation = flowState.needsConfirmation;
+  let combinedVerificationFailure = flowState.combinedVerificationFailure;
   const confirmationCheckedFiles = new Set<string>(flowState.confirmationCheckedFiles);
   const confirmationCheckedSymbols = new Set<string>(flowState.confirmationCheckedSymbols);
   let resolverFeedback: Stage5ResolverFeedback[] = [...flowState.resolverFeedback];
@@ -241,6 +242,7 @@ export async function runStage5AuditConvergenceLoop(
       confirmationCheckedSymbols: [...confirmationCheckedSymbols],
       findingHistory,
       ...(batchToSave ? { activeBatch: batchToSave } : {}),
+      ...(combinedVerificationFailure ? { combinedVerificationFailure } : {}),
       resolverFeedback,
       ...(lastAuditedTree ? { lastAuditedTree } : {}),
       ...(auditResult && lastAuditedTree === activeTree ? { lastAuditResult: auditResult } : {}),
@@ -268,6 +270,12 @@ export async function runStage5AuditConvergenceLoop(
   const persistBatch = (batch: RemediationBatch): void => {
     if (discoveryPass === 1 && batch.lastPromotedTree !== batch.preBatchTree) pass1PromotedEdits = true;
     persistState(batch);
+  };
+
+  const updateCombinedVerificationFailure = (batch: RemediationBatch): void => {
+    if (batch.combinedVerificationFailure || batch.lastPromotedTree !== batch.preBatchTree) {
+      combinedVerificationFailure = batch.combinedVerificationFailure;
+    }
   };
 
   const stage5ConvergenceFlow = defineFlow<PipelineContext>(
@@ -300,6 +308,7 @@ export async function runStage5AuditConvergenceLoop(
             activeBatch,
           );
           if (resumed) {
+            updateCombinedVerificationFailure(resumed.batch);
             preRoundTree = batchPreTree;
             activeCommit = resumed.commitOid;
             activeTree = resumed.treeOid;
@@ -466,13 +475,17 @@ export async function runStage5AuditConvergenceLoop(
                     commitOid: activeCommit,
                     treeOid: activeTree,
                     globalRound: rounds.globalRound,
-                    blockingFindings: openFindings.filter(isBlockingFinding),
+                    blockingFindings: [
+                      ...(combinedVerificationFailure?.findings ?? []),
+                      ...openFindings.filter(isBlockingFinding),
+                    ],
                     findingHistory,
                     onPersist: persistBatch,
                     parentSpanId: rounds.spanId,
                   });
                   activeCommit = batchRes.commitOid;
                   activeTree = batchRes.treeOid;
+                  updateCombinedVerificationFailure(batchRes.batch);
                   if (batchRes.promotedCount > 0) {
                     if (discoveryPass === 1) pass1PromotedEdits = true;
                     resolverFeedback = [...batchRes.resolverFeedback];
@@ -583,6 +596,7 @@ export async function runStage5AuditConvergenceLoop(
                     }
 
                     openFindings = [...confirmRes.remainingOpenFindings];
+                    if (!hasBlockingFindings(openFindings)) combinedVerificationFailure = undefined;
 
                     const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
                       openFindings,

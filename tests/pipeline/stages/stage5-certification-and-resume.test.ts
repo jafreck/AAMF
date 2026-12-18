@@ -285,14 +285,138 @@ describe('Stage 5 cold certification and resume', () => {
     expect(noOracleRes.stage5?.assuranceLevel).toBe('built-and-audited');
   });
 
-  it('repartitions an opaque Stage 5 oracle regression with all open findings before trying promotion again', async () => {
+  it('isolates a deterministic Stage 5 regression and resumes only the pending package', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-isolated-build-failure', concurrency: 1, maxConvergenceRounds: 4 });
+    const app = 'crates/app/src/impl_app.rs';
+    const core = 'crates/core/src/impl_core.rs';
+    const findings = [app, core].map((path, i): GateFinding => ({
+      id: `parity:${i === 0 ? 'app' : 'core'}`,
+      severity: 'critical', category: 'parity', message: 'Incorrect result', filePath: path, repairPaths: [path],
+    }));
+    const ac = new AbortController();
+    const resolved: string[] = [];
+    const runtime = () => ws.makeRuntime({
+      auditor: async (req) => {
+        if (!isStage5AuditRequest(req)) return makePassingAudit();
+        const remaining = [];
+        for (const finding of findings) {
+          const text = await readFile(join(req.cwd, finding.filePath!), 'utf8');
+          expect(text).not.toContain('BROKEN_CORE');
+          if (!text.includes('FIXED') && (isStage5ConfirmationRequest(req) || `parity:${req.unitId}` === finding.id)) {
+            remaining.push(finding);
+          }
+        }
+        return makeStage5AuditResponse(req, remaining);
+      },
+      resolver: async (req) => {
+        const fixingApp = req.prompt.includes('`parity:app`');
+        expect(req.prompt.includes('`parity:core`')).toBe(!fixingApp);
+        const retryCore = !fixingApp && resolved.includes('core');
+        expect(req.prompt.includes('independent core build regression')).toBe(retryCore);
+        resolved.push(fixingApp ? 'app' : 'core');
+        await writeTargetFile(req.cwd, fixingApp ? app : core, fixingApp || retryCore ? '// FIXED\n' : '// BROKEN_CORE\n');
+        return makeResolverOk('Updated implementation');
+      },
+    }, async (req) => {
+      if (req.command === 'mock-build' && (await readFile(join(req.cwd, core), 'utf8').catch(() => '')).includes('BROKEN_CORE')) {
+        return { exitCode: 1, stdout: '', stderr: 'independent core build regression', durationMs: 1, timedOut: false };
+      }
+      if (req.command === 'verify-oracle' && !ac.signal.aborted
+        && (await readFile(join(req.cwd, app), 'utf8').catch(() => '')).includes('FIXED')
+        && !(await readFile(join(req.cwd, core), 'utf8')).includes('BROKEN_CORE')) ac.abort();
+      return undefined;
+    });
+
+    await expect(runtime().run({ until: 'verified', signal: ac.signal })).rejects.toThrow();
+    const interrupted = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      const snap = interrupted.getFlowSnapshot(stage5ScopeFlowId('verified'))?.snapshot as { metadata?: Record<string, unknown> };
+      const saved = Stage5FlowStateSchema.parse(snap.metadata?.[STAGE5_STATE_METADATA_KEY]);
+      const batch = saved.activeBatch!;
+      expect(interrupted.getHead()).toBe(batch.preBatchCommit);
+      expect(batch.packages.map((pkg) => pkg.status)).toEqual(['pending', 'failed']);
+      expect(batch.combinedVerificationFailure).toBeUndefined();
+      const failure = batch.packages[1]!.verificationFailure!;
+      expect(saved.findingHistory['parity:app']).toBeUndefined();
+      expect(saved.findingHistory['parity:core']?.at(-1)?.outcome).toBe('gate-failed');
+      const buildFailures = interrupted.listGateResults({ generation: 0 }).filter((gate) => gate.gateName === 'verified-build' && !gate.passed);
+      const isolated = buildFailures.find((gate) => gate.id === failure.gateReceiptIds[0]);
+      expect(isolated).toMatchObject({ scopeId: `remediation:${batch.batchId}:package:wp-2`, treeOid: failure.treeOid });
+      const combined = buildFailures.find((gate) => gate.scopeId === 'verified')!;
+      const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: 'isolation-evidence' });
+      expect((await repo.diffTrees(batch.preBatchTree, failure.treeOid)).map(({ path }) => path)).toEqual([core]);
+      expect((await repo.diffTrees(batch.preBatchTree, combined.treeOid)).map(({ path }) => path).sort()).toEqual([app, core]);
+    } finally {
+      interrupted.close();
+    }
+
+    const result = await runtime().resume({ until: 'verified' });
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect(resolved).toEqual(['app', 'core', 'app', 'core']);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      const repairs = ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair').map(({ receipt }) => receipt);
+      expect(repairs.map((receipt) => receipt.authoredDelta.modified)).toEqual([[app], [core]]);
+      for (const receipt of repairs) {
+        expect(receipt.gateEvidence).toContainEqual(expect.objectContaining({
+          treeOid: receipt.resultTreeOid, passed: true, evidence: expect.objectContaining({ gateKind: 'oracle' }),
+        }));
+      }
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('cold-verifies complementary fixes to two disjoint failures on a red baseline', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage5-cold-disjoint-fixes' });
+    const paths = ['app', 'core'].map((id) => `crates/${id}/src/impl_${id}.rs`);
+    const buildFailures: string[][] = [];
+    const resolved: string[] = [];
+    await ws.makeRuntime().run({ until: 'oracle' });
+    const result = await ws.makeRuntime({
+      resolver: async (req) => {
+        expect(req.prompt).toContain('Cold Verification Repair');
+        const assigned = paths.filter((path) => req.prompt.includes(`\`${path}\``));
+        expect(assigned).toHaveLength(1);
+        resolved.push(assigned[0]!);
+        await writeTargetFile(req.cwd, assigned[0]!, '// COLD_FIXED\n');
+        return makeResolverOk('Fixed cold build');
+      },
+    }, async (req) => {
+      if (req.command !== 'mock-build' || req.env?.['CARGO_TARGET_DIR']) return undefined;
+      const findings: GateFinding[] = [];
+      for (const path of paths) {
+        if (!(await readFile(join(req.cwd, path), 'utf8')).includes('COLD_FIXED')) {
+          findings.push({ id: `cold:${path}`, severity: 'critical', category: 'build', message: 'Cold build defect', repairPaths: [path] });
+        }
+      }
+      buildFailures.push(findings.flatMap((f) => f.repairPaths ?? []));
+      if (findings.length) return {
+        exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify({ findings })}`, stderr: '', durationMs: 1, timedOut: false,
+      };
+      return undefined;
+    }).resume({ fromSafePoint: 'oracle', until: 'verified' });
+    expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
+    expect([...resolved].sort()).toEqual(paths);
+    expect(buildFailures).toEqual([paths, []]);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      const repairs = ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair').map(({ receipt }) => receipt);
+      expect(repairs).toHaveLength(1);
+      expect(repairs[0]?.repairPackageFiles).toEqual({ 'wp-1': [paths[0]], 'wp-2': [paths[1]] });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('repartitions an opaque combined Stage 5 oracle regression without assigning it to a package', async () => {
     const ws = await harness.setupWorkspace({ label: 'verify-before-promote', concurrency: 1, maxConvergenceRounds: 4 });
     const seenOraclePayloads: string[] = [];
     let architectCalls = 0;
     let auditRound = 0;
     let wpCoreAttempts = 0;
     let wpAppAttempts = 0;
-    let sawGateFailedHistory = false;
+    let sawBatchRejectionHistory = false;
 
     const result = await ws
       .makeRuntime(
@@ -374,9 +498,22 @@ describe('Stage 5 cold certification and resume', () => {
             const core = req.prompt.includes('`parity:core:1`');
             const app = req.prompt.includes('`parity:app:1`');
             if (core && app) {
-              sawGateFailedHistory = req.prompt.includes('`gate-failed`');
+              sawBatchRejectionHistory = req.prompt.includes('`batch-rejected`');
+              expect(req.prompt).not.toContain('`gate-failed`');
               expect(req.prompt).toContain('oracle regression detected in lease');
               expect(req.prompt).toContain('Write scope: workspace-wide');
+              const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+              try {
+                const snap = ledger.getFlowSnapshot(stage5ScopeFlowId('verified'))?.snapshot as { metadata?: Record<string, unknown> };
+                const state = Stage5FlowStateSchema.parse(snap.metadata?.[STAGE5_STATE_METADATA_KEY]);
+                const failure = state.combinedVerificationFailure!;
+                expect(failure.packageIds).toEqual(['wp-1', 'wp-2']);
+                expect(ledger.listGateResults({ treeOid: failure.treeOid }).find((gate) => gate.id === failure.gateReceiptIds[0]))
+                  .toMatchObject({ evidence: { gateKind: 'oracle' }, passed: false, scopeId: 'verified' });
+                expect(Object.values(state.findingHistory).map((attempts) => attempts.at(-1)?.retryVerification)).toEqual([undefined, undefined]);
+              } finally {
+                ledger.close();
+              }
               await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* CORE_FIXED_CLEAN */ 1 }\n');
               await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* APP_FIXED_CLEAN */ 1 }\n');
               return makeResolverOk('Repaired both oracle regressions together');
@@ -406,7 +543,7 @@ describe('Stage 5 cold certification and resume', () => {
           if (req.command === 'verify-oracle') {
             const core = await readFile(join(req.cwd, 'crates/core/src/impl_core.rs'), 'utf-8').catch(() => '');
             const app = await readFile(join(req.cwd, 'crates/app/src/impl_app.rs'), 'utf-8').catch(() => '');
-            if (core.includes('ORACLE_BROKEN') || app.includes('ORACLE_BROKEN')) {
+            if (core.includes('ORACLE_BROKEN') && app.includes('ORACLE_BROKEN')) {
               seenOraclePayloads.push('broken');
               return {
                 exitCode: 1,
@@ -428,7 +565,7 @@ describe('Stage 5 cold certification and resume', () => {
     expect(wpCoreAttempts).toBe(1);
     expect(wpAppAttempts).toBe(1);
     expect(seenOraclePayloads).toEqual(['broken']);
-    expect(sawGateFailedHistory).toBe(true);
+    expect(sawBatchRejectionHistory).toBe(true);
 
     // Verify no promoted commit on integration ever contained ORACLE_BROKEN!
     const headLedger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });

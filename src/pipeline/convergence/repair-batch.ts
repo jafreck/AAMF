@@ -7,7 +7,10 @@ import { UnrecordedPublicationError, type RunLedger, type TreeDiffEntry, type Wo
 import { normalizeUniqueRepoPrefixes, overlayScopedDelta } from '../../workspace/paths.js';
 import type { RunPlanContext } from '../runtime/capabilities.js';
 import { runWithSpan } from '../runtime/context.js';
-import { RepairPromotionCoordinator, repairPromotionKey, verifyMergedRepair, type CandidateVerificationResult } from './repair-merge.js';
+import { isOracleGateRow } from './helpers.js';
+import {
+  probeStage5RepairDeterministicGates, RepairPromotionCoordinator, repairPromotionKey, verifyMergedRepair, type CandidateVerificationResult,
+} from './repair-merge.js';
 import {
   buildDeterministicRemediationBatch, collectVerificationRepairFindings, MAX_FINDING_HISTORY_ENTRIES, unownedRepairPaths,
   type NewRemediationBatch, type RemediationContext,
@@ -37,7 +40,9 @@ export async function repairFailedColdVerification(input: RemediationContext & {
   if (!result) throw new Error(`Cold repair ${input.activeBatch?.batchId} no longer owns the integration tip`);
   while (result.promotedCount === 0 && (result.batch.coldAttempt ?? 1) < input.maxAttempts) {
     const { batch } = result;
-    const findings = new Map([...(batch.retryFindings ?? []), ...batch.findings].map((finding) => [finding.id, finding]));
+    const retryFindings = batch.combinedVerificationFailure?.findings
+      ?? batch.packages.flatMap((pkg) => pkg.verificationFailure?.findings ?? []);
+    const findings = new Map([...retryFindings, ...batch.findings].map((finding) => [finding.id, finding]));
     for (const pkg of batch.packages) {
       for (const [id, paths] of Object.entries(pkg.scopeRequests ?? {})) {
         const finding = findings.get(id);
@@ -179,6 +184,17 @@ async function executeRemediationBatch(
 
 type StagedRepair = { readonly index: number; readonly outcome: Extract<WorkPackageWorkerOutcome, { status: 'candidate' }> };
 
+function verificationFailure(treeOid: string, failures: readonly GateResult[]): NonNullable<RemediationPackage['verificationFailure']> {
+  return {
+    treeOid,
+    gateReceiptIds: failures.map((gate) => {
+      if (gate.treeOid !== treeOid || !gate.gateReceiptId) throw new Error(`Unrecorded repair failure for tree ${treeOid}`);
+      return gate.gateReceiptId;
+    }),
+    findings: collectVerificationRepairFindings(failures),
+  };
+}
+
 async function executeRemediationBatchImpl(
   input: RemediationContext,
   batch: RemediationBatch,
@@ -191,10 +207,10 @@ async function executeRemediationBatchImpl(
   const promotion = new RepairPromotionCoordinator(ctx);
   let commitOid = batch.lastPromotedCommit;
   let treeOid = batch.lastPromotedTree;
-  let retryFindings = batch.retryFindings;
+  let combinedVerificationFailure = batch.combinedVerificationFailure;
 
   const snapshot = (): RemediationBatch => ({
-    ...batch, lastPromotedCommit: commitOid, lastPromotedTree: treeOid, packages: [...packages], retryFindings,
+    ...batch, lastPromotedCommit: commitOid, lastPromotedTree: treeOid, packages: [...packages], combinedVerificationFailure,
   });
   const persist = () => onPersist(snapshot());
   const cancelled = () => {
@@ -285,26 +301,84 @@ async function executeRemediationBatchImpl(
   ] : []);
 
   const outcomes: { clusterId: string; status: string; invocationId: string; error?: string }[] = [];
-  const admit = async (staged: readonly StagedRepair[], nextTree: string) => {
-    const diffs = await ctx.gitRepo.diffTrees(treeOid, nextTree);
-    const verify = await verifyMergedRepair(ctx, stage, batch.verification, scopeLabel, commitOid, nextTree, diffs, parentSpanId);
+  const verifyCandidate = async (nextTree: string) => {
     cancelled();
-    if (verify.passed) {
-      await promote(staged, nextTree, diffs, verify);
+    const diffs = await ctx.gitRepo.diffTrees(treeOid, nextTree);
+    const verification = await verifyMergedRepair(ctx, stage, batch.verification, scopeLabel, commitOid, nextTree, diffs, parentSpanId);
+    cancelled();
+    return { diffs, verification };
+  };
+  const failPackageVerification = ({ index, outcome }: StagedRepair, candidateTree: string, failures: readonly GateResult[]) => {
+    const evidence = verificationFailure(candidateTree, failures);
+    const reason = `Candidate failed host verification [${failures.map(({ gateName }) => gateName).join(', ')}] on tree ${candidateTree}`;
+    fail(index, 'gate-failed', reason, outcome, evidence.findings);
+    if (stage === 5 || batch.verification === 'cold') packages[index] = { ...packages[index]!, verificationFailure: evidence };
+  };
+  const admit = async (
+    staged: readonly StagedRepair[],
+    nextTree: string,
+    { diffs, verification }: Awaited<ReturnType<typeof verifyCandidate>>,
+  ) => {
+    if (verification.passed) {
+      await promote(staged, nextTree, diffs, verification);
     } else {
-      const failed = verify.results.filter(({ passed }) => !passed);
-      const reason = `Candidate failed host verification [${failed.map(({ gateName }) => gateName).join(', ')}]`;
-      const failures = collectVerificationRepairFindings(verify.results);
-      if (batch.verification === 'cold') retryFindings = failures;
-      const [first] = staged;
-      for (const repair of staged) {
-        fail(repair.index, 'gate-failed', reason, repair.outcome, repair === first ? failures : undefined);
+      const failures = verification.results.filter(({ passed }) => !passed);
+      if (staged.length === 1) {
+        failPackageVerification(staged[0]!, nextTree, failures);
+      } else {
+        const packageIds = staged.map(({ index }) => packages[index]!.id);
+        combinedVerificationFailure = { ...verificationFailure(nextTree, failures), packageIds };
+        const reason = `Combined candidate failed host verification [${failures.map(({ gateName }) => gateName).join(', ')}] on tree ${nextTree}`;
+        for (const { index, outcome } of staged) fail(index, 'batch-rejected', reason, outcome);
       }
     }
     for (const { index, outcome } of staged) {
-      outcomes.push({ clusterId: packages[index]!.id, status: verify.passed ? 'merged' : 'regressed', invocationId: outcome.invocationId, error: packages[index]!.failureReason });
+      outcomes.push({ clusterId: packages[index]!.id, status: verification.passed ? 'merged' : 'regressed', invocationId: outcome.invocationId, error: packages[index]!.failureReason });
     }
     persist();
+  };
+
+  const overlay = async (onto: string, { index, outcome }: StagedRepair) => {
+    const pkg = packages[index]!;
+    const next = onto === baseTree ? outcome.treeOid
+      : await overlayScopedDelta(ctx.gitRepo, baseTree, outcome.treeOid, onto, outcome.modifiedFiles);
+    const authored = (await ctx.gitRepo.diffTrees(onto, next)).map(({ path }) => path);
+    const workerFiles = new Set(outcome.modifiedFiles);
+    if (authored.length !== outcome.modifiedFiles.length || unownedRepairPaths(pkg, authored).length > 0
+      || authored.some((path) => !workerFiles.has(path))) {
+      throw new Error(`Overlay changed the write footprint of repair package ${pkg.id}`);
+    }
+    return next;
+  };
+
+  const admitStage5 = async (staged: readonly StagedRepair[], stagedTree: string) => {
+    const combined = await verifyCandidate(stagedTree);
+    if (staged.length > 1 && batch.verification !== 'cold' && !combined.verification.passed
+      && combined.verification.results.some((gate) => !gate.passed && !isOracleGateRow(gate))) {
+      // Check each delta on the same baseline. Oracle failures on the overlay
+      // aren't package evidence, and a cold baseline may already be red.
+      const retained: StagedRepair[] = [];
+      for (const repair of staged) {
+        cancelled();
+        const key = remediationPackageKey(batch.batchId, packages[repair.index]!.id);
+        const failures = await probeStage5RepairDeterministicGates(ctx, scopeLabel, key, baseCommit, baseTree, repair.outcome.treeOid);
+        cancelled();
+        if (failures.length > 0) {
+          failPackageVerification(repair, repair.outcome.treeOid, failures);
+          persist();
+        } else {
+          retained.push(repair);
+        }
+      }
+      if (retained.length === 0) return;
+      if (retained.length < staged.length) {
+        let retainedTree = baseTree;
+        for (const repair of retained) retainedTree = await overlay(retainedTree, repair);
+        await admit(retained, retainedTree, await verifyCandidate(retainedTree));
+        return;
+      }
+    }
+    await admit(staged, stagedTree, combined);
   };
 
   const merge = async () => {
@@ -327,25 +401,18 @@ async function executeRemediationBatchImpl(
         persist();
         continue;
       }
-      const onto = stage === 4 ? treeOid : stagedTree;
-      const next = onto === baseTree ? outcome.treeOid
-        : await overlayScopedDelta(ctx.gitRepo, baseTree, outcome.treeOid, onto, outcome.modifiedFiles);
-      const authored = (await ctx.gitRepo.diffTrees(onto, next)).map(({ path }) => path);
-      const workerFiles = new Set(outcome.modifiedFiles);
-      if (authored.length !== outcome.modifiedFiles.length || unownedRepairPaths(pkg, authored).length > 0
-        || authored.some((path) => !workerFiles.has(path))) {
-        throw new Error(`Overlay changed the write footprint of repair package ${pkg.id}`);
-      }
+      const repair = { index, outcome };
+      const next = await overlay(stage === 4 ? treeOid : stagedTree, repair);
       // Checkpoint explicit expansion requests while the package is still pending, before any publication.
       if (outcome.scopeRequests.size > 0) persist();
       if (stage === 4) {
-        await admit([{ index, outcome }], next);
+        await admit([repair], next, await verifyCandidate(next));
       } else {
-        staged.push({ index, outcome });
+        staged.push(repair);
         stagedTree = next;
       }
     }
-    if (staged.length > 0) await admit(staged, stagedTree);
+    if (staged.length > 0) await admitStage5(staged, stagedTree);
   };
 
   try {
