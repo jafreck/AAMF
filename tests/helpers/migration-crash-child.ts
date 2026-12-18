@@ -63,10 +63,13 @@ if (action === 'resume') {
   }
   if (cut === 'stage5.after-verified' || cut === 'stage5.before-doc-writer' || repairStage === 5) fixture.audit(5);
   if (repairStage) {
-    const profile = repairStage === 4 ? 'workspace' : 'local';
+    const profile = repairStage === 4 ? 'workspace' : 'wave';
     fixture.script.agent('resolver', { stage: repairStage, attempt: 1 }, ({ request }) => {
       if (request.prompt.resolverProfile !== profile) {
         throw new Error(`Expected ${profile} resolver for ${cut}, got ${request.prompt.resolverProfile}`);
+      }
+      if (repairStage === 5 && !request.prompt.combinedPrompt.includes('### Cold Verification Repair')) {
+        throw new Error(`Expected cold verification repair context for ${cut}`);
       }
       return {
         output: RESOLVER_PROFILES[profile].schema.parse({ status: 'completed', summary: 'Restore workspace build' }),

@@ -244,7 +244,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
     }
   });
 
-  it('6. Stage 4 iterative full-workspace convergence: full-workspace prompt, warm cache env, untruncated read-only log, open audit-debt, multi-round convergence, and fast stall detection', async () => {
+  it('6. Stage 4 converges across rounds with workspace scope, bounded diagnostics, warm cache, and repair history', async () => {
     const { computeStage4FailureSignature } = await import('../../../src/pipeline/index.js');
 
     const sigA = computeStage4FailureSignature([
@@ -272,10 +272,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
     expect(sigA.signature).toBe(sigB.signature);
 
     // 6a: Multi-round iterative convergence (>3 rounds) with:
-    // - Open audit-debt fed into Stage 4 resolver prompt
-    // - Untruncated verification log written in readOnlyDirs (NEVER committed into promoted Git tree!)
+    // - Only current verification findings and bounded output, not historical audit debt or full logs
     // - Warm cache env (`CARGO_TARGET_DIR`) + `cacheDir` in `writableRoots`
-    // - Round 1: emits ignored apiChangeRequest with 0 edits -> retry reminder on Round 2
+    // - Round 1: emits an invalid apiChangeRequest with 0 edits -> history on Round 2
     // - Round 2: returns partial `status: "failed"` WITH real edits -> preserved & promoted!
     // - Round 3: makes incremental progress (remaining symbols 2 -> 1) -> resets stall counter
     // - Round 4: fixes final symbol -> passes all cold gates + oracle!
@@ -306,12 +305,8 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       ];
 
       let stage4ResolverRound = 0;
-      let sawFullWorkspaceContract = false;
-      let sawOpenAuditDebtInPrompt = false;
       let sawWarmCacheEnvAndWritableDir = false;
-      let sawStallReminderAfterApiReq = false;
-      let untruncatedDiagLogPath: string | undefined;
-      let untruncatedLogContent = '';
+      const longTailMarker = 'ORACLE_FAILURE_TAIL_DETAIL';
 
       const handler = makeStandardAgentHandler(units, {
         implementer: async (req) => {
@@ -332,7 +327,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           const focused = await makeSourceParityFixtureAudit(req.prompt, req.readableRoots);
           if (focused) return { json: focused };
 
-          // Leave contested parity debt on Stage 3 unit gate so Stage 4 sees open audit-debt!
+          // Leave contested Stage 3 parity debt; it is not a Stage 4 verification failure.
           if (req.unitId === 'u1') {
             return {
               json: {
@@ -391,33 +386,22 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
 
           // Stage 4 full-workspace resolver
           stage4ResolverRound += 1;
-          if (
-            (req.prompt.includes('Stage 4 Full-Workspace Repair Contract')
-              || req.prompt.includes('Stage 4 Full-Workspace Architectural Remediation'))
-            && (req.prompt.includes('Local diagnostic repair') || req.prompt.includes('Workspace remediation'))
-          ) {
-            sawFullWorkspaceContract = true;
-          }
-          if (req.prompt.includes('Prior Remediation Attempt History')) {
-            sawStallReminderAfterApiReq = true;
-          }
+          expect(req.prompt).toContain('Write scope: workspace-wide');
+          expect(req.prompt).toContain('Assigned Verification Findings');
+          expect(req.prompt).not.toContain('edge case parity debt for stage4');
+          expect(req.prompt).not.toContain('verification-output.log');
+          expect(req.readableRoots ?? []).not.toContain(join(stateDir, 'stage4-diagnostics', 'g0', 'oracle', `round-${stage4ResolverRound}`));
+          if (stage4ResolverRound === 2) expect(req.prompt).toContain('Prior Remediation Attempt History');
           const cacheDir = req.env?.['CARGO_TARGET_DIR'];
           if (cacheDir && req.writableRoots?.includes(cacheDir)) {
             sawWarmCacheEnvAndWritableDir = true;
           }
-          const logMatch = /`([^`]+verification-output\.log)`/.exec(req.prompt);
-          if (logMatch?.[1]) {
-            untruncatedDiagLogPath = logMatch[1];
-            const logDir = untruncatedDiagLogPath.slice(0, untruncatedDiagLogPath.lastIndexOf('/'));
-            expect(req.readableRoots).toContain(logDir);
-            expect(untruncatedDiagLogPath.startsWith(req.cwd)).toBe(false);
-            if (stage4ResolverRound === 1) {
-              untruncatedLogContent = await readFile(untruncatedDiagLogPath, 'utf-8');
-            }
-          }
-
           if (stage4ResolverRound === 1) {
-            // Ignored apiChangeRequest with ZERO edits -> stall 1/2, should retry with history!
+            expect(req.prompt).toContain('Effective command: `verify-oracle`');
+            expect(req.prompt).toContain('command output truncated');
+            expect(req.prompt).toContain(`\n        ${longTailMarker}`);
+            expect(req.prompt).not.toContain('x'.repeat(2_400));
+            // Invalid apiChangeRequest with zero edits -> the next round gets attempt history.
             return {
               json: {
                 status: 'failed',
@@ -480,7 +464,6 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
         },
       });
 
-      const longTailMarker = 'UNTRUNCATED_SYMBOL_88_TAIL_MARKER';
       const sandbox = createMockSandbox(handler, async (req) => {
         if (req.command === 'verify-oracle') {
           const content = await readFile(join(req.cwd, 'crates/u1/src/core.rs'), 'utf-8').catch(() => '');
@@ -514,15 +497,8 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       expect(res.stage4?.operatorOraclePassed).toBe(true);
       expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
       expect(stage4ResolverRound).toBe(4);
-      expect(sawFullWorkspaceContract).toBe(true);
-      expect(sawOpenAuditDebtInPrompt).toBe(false);
       expect(sawWarmCacheEnvAndWritableDir).toBe(true);
-      expect(sawStallReminderAfterApiReq).toBe(true);
-      expect(untruncatedLogContent).toContain(longTailMarker);
-
-      // Scratch diagnostic file cleaned up AND never leaked into the promoted Git tree
-      expect(untruncatedDiagLogPath).toBeDefined();
-      expect(await access(untruncatedDiagLogPath!).then(() => true, () => false)).toBe(false);
+      await expect(access(join(stateDir, 'stage4-diagnostics'))).rejects.toMatchObject({ code: 'ENOENT' });
       const gitRepo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-stage4-convergence' });
       const entries = await gitRepo.readTreeEntries(res.stage5!.verifiedTree);
       expect([...entries.keys()].some((p) => p.includes('verification-output.log'))).toBe(false);
@@ -846,7 +822,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
     }
   });
 
-  it('6f. Stage 4 differential oracle failure includes stdout & stderr in diagnostic log', async () => {
+  it('6f. Stage 4 differential repair prompt includes both streams from only the failed command', async () => {
     {
       const root = await makeTempDir('stage4-diff-oracle-streams');
       const sourceDir = join(root, 'source');
@@ -863,7 +839,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           language: 'rust',
           commands: { build: 'mock-build', test: 'mock-test' },
         },
-        oracle: { captureCommand: 'capture-oracle', differentialCommand: 'diff-verify' },
+        oracle: { captureCommand: 'capture-oracle', verifyCommand: 'companion-verify', differentialCommand: 'diff-verify' },
         verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: { stateDir, confinement: { enabled: false } },
@@ -873,14 +849,15 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
         { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
       ];
       let diffFixed = false;
-      let diagLogText = '';
-
       const handler = makeStandardAgentHandler(units, {
         resolver: async (req) => {
-          const logMatch = /`([^`]+verification-output\.log)`/.exec(req.prompt);
-          if (logMatch?.[1]) {
-            diagLogText = await readFile(logMatch[1], 'utf-8');
-          }
+          expect(req.prompt).toContain('gate: oracle-verify / differential');
+          expect(req.prompt).toContain('Effective command: `diff-verify`');
+          const commandOutput = req.prompt.split('Command output:\n\n')[1];
+          expect(commandOutput).toContain('DIFF_ORACLE_STDOUT_DETAIL');
+          expect(commandOutput).toContain('DIFF_ORACLE_STDERR_DETAIL');
+          expect(req.prompt).not.toContain('PASSING_COMPANION_OUTPUT');
+          expect(req.prompt).not.toContain('verification-output.log');
           diffFixed = true;
           await writeTargetFile(
             req.cwd,
@@ -899,6 +876,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       });
 
       const sandbox = createMockSandbox(handler, async (req) => {
+        if (req.command === 'companion-verify') {
+          return { exitCode: 0, stdout: 'PASSING_COMPANION_OUTPUT\n', stderr: '', durationMs: 1, timedOut: false };
+        }
         if (req.command === 'diff-verify') {
           if (!diffFixed) {
             return {
@@ -924,8 +904,8 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
 
       const res = await runtime.run({ until: 'verified' });
       expect(res.status).toBe('stopped');
-      expect(diagLogText).toContain('DIFF_ORACLE_STDOUT_DETAIL');
-      expect(diagLogText).toContain('DIFF_ORACLE_STDERR_DETAIL');
+      expect(diffFixed).toBe(true);
+      expect(res.stage4?.operatorOraclePassed).toBe(true);
     }
   });
 });
