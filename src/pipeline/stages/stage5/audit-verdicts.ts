@@ -8,6 +8,7 @@ import type { ObligationRecord, Stage5ObligationVerdictEvidence } from '../../..
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { isBlockingFinding } from '../../../policy/repair.js';
 import { formatErrorMessage } from '../../../util/error-policy.js';
+import { indexAuditAnswers } from '../../../verification/unit-audit.js';
 import { digestSourceAsset } from '../../../workspace/assets.js';
 import { requireSourceSnapshot } from '../../../analysis/source-index.js';
 import { BinaryTreePatchError, type TreeEntry } from '../../../workspace/git-repo.js';
@@ -246,18 +247,17 @@ function obligationVerdictEvidenceError(
   if (output.status !== 'completed' && (items.some((item) => item.parityCitations) || !output.findings.some(isBlockingFinding))) {
     return `Incomplete auditor status: ${output.status}`;
   }
-  const itemIds = new Set(items.map(({ obligation }) => obligation.id));
-  if (output.verdicts?.some(verdict => !itemIds.has(verdict.findingId))
-    || new Set(output.findings.map(f => f.id)).size !== output.findings.length
-    || output.findings.some((finding) => !itemIds.has(finding.id))) {
+  const answers = indexAuditAnswers(output, items.map(item => item.obligation));
+  if (typeof answers === 'string') return answers;
+  if (output.findings.some(finding => !answers.has(finding.id))) {
     return 'Unexpected verdict or finding ID; only report on the assigned exact obligation IDs.';
   }
+  const blockers = new Set(output.findings.filter(isBlockingFinding).map(finding => finding.id));
   for (const item of items) {
     const { obligation: { id, subject }, parityCitations, binaryAssets } = item;
-    const verdicts = output.verdicts?.filter((verdict) => verdict.findingId === id);
-    const verdict = verdicts?.[0];
-    const blocked = output.findings.some((finding) => finding.id === id && isBlockingFinding(finding));
-    if (!verdict || verdicts?.length !== 1 || !verdict.evidence.trim()
+    const verdict = answers.get(id);
+    const blocked = blockers.has(id);
+    if (!verdict || !verdict.evidence.trim()
       || (verdict.status === 'incomplete') !== blocked
       || (!blocked && !parityCitations && !citesStage5CheckedCode(verdict.evidence, output.coverage, item.requiredTargetPaths ?? item.targetPaths))) {
       return `Missing or inconsistent obligation verdict for ${id}; cite live target code or emit an incomplete verdict and matching blocking finding.`;

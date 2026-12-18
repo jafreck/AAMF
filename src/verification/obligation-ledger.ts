@@ -223,40 +223,32 @@ export function findMatchingObligationWaiver(
 }
 
 /** Audit-debt obligations waived or discharged on the expected tree (or retired at their unit certificate). */
-export function settledAuditDebtIds(
+export function evaluateAuditDebt(
   certificates: readonly UnitCertificate[],
   records: readonly ObligationRecord[],
   expectedTreeOid?: string,
-): string[] {
+) {
   const unitTrees = new Map(certificates.map((cert) => [cert.unitId, cert.treeOid]));
-  return records.filter((ob) => {
-    if (ob.kind !== 'audit-debt') return false;
+  const settled = new Set<string>();
+  const pending = new Set<string>();
+  for (const ob of records) {
+    if (ob.kind !== 'audit-debt') continue;
     const retiredUnit = taskDeferredAuditUnit(ob);
     const retiredAtUnitCertificate = retiredUnit !== undefined && ob.evidenceTreeOid !== undefined
       && unitTrees.get(retiredUnit) === ob.evidenceTreeOid;
-    return ob.status === 'waived' || (ob.status === 'discharged'
-      && (expectedTreeOid === undefined || (ob.evidenceTreeOid !== undefined && ob.evidenceTreeOid === expectedTreeOid) || retiredAtUnitCertificate));
-  }).map((ob) => ob.id);
-}
-
-/** A retired task-level obligation cannot stand in for a missing unit-level verdict. */
-export function openAuditDebtUnits(
-  certificates: readonly UnitCertificate[],
-  records: readonly ObligationRecord[],
-  expectedTreeOid?: string,
-): string[] {
-  const settled = new Set(settledAuditDebtIds(certificates, records, expectedTreeOid));
-  const pending = new Set<string>();
-  for (const ob of records) {
-    if (ob.kind === 'audit-debt' && !settled.has(ob.id) && ob.unitId) pending.add(ob.unitId);
+    if (ob.status === 'waived' || (ob.status === 'discharged'
+      && (expectedTreeOid === undefined || ob.evidenceTreeOid === expectedTreeOid || retiredAtUnitCertificate))) {
+      settled.add(ob.id);
+    } else if (ob.unitId) pending.add(ob.unitId);
   }
+  // A retired task-level obligation cannot stand in for a missing unit-level verdict.
   for (const cert of certificates) {
     if (cert.status === 'provisional'
       && cert.openAuditDebt?.some((f) => !settled.has(`audit-debt:${cert.unitId}:${f.id}`))) {
       pending.add(cert.unitId);
     }
   }
-  return [...pending].sort();
+  return { openAuditDebtUnits: [...pending].sort(), settledAuditDebtIds: [...settled] };
 }
 
 /** Authoritative lifecycle manager for `ObligationRecord` entries. */
@@ -327,65 +319,27 @@ export class ObligationLedger {
     evidenceOrWitness?: string | ObligationWitness,
   ): ObligationRecord {
     const existing = this.requireRecord(id);
-    if (typeof evidenceTreeOidOrWitness !== 'string') {
-      const parsed = ObligationWitnessSchema.parse(evidenceTreeOidOrWitness);
-      const trimmedTree = parsed.treeOid.trim();
-      const trimmedSummary = parsed.summary.trim();
-      if (!trimmedTree) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
-      if (!trimmedSummary) throw new Error(`Cannot discharge obligation '${id}': witness summary must be non-empty`);
-      const normalizedWitness: ObligationWitness = { ...parsed, treeOid: trimmedTree, summary: trimmedSummary };
-      return this.put({
-        ...this.baseFields(existing),
-        status: 'discharged',
-        evidenceTreeOid: trimmedTree,
-        evidence: trimmedSummary,
-        witness: normalizedWitness,
-      });
-    }
-
-    const trimmedTree = evidenceTreeOidOrWitness.trim();
+    const proof = typeof evidenceTreeOidOrWitness === 'string' ? evidenceOrWitness : evidenceTreeOidOrWitness;
+    const witness = typeof proof === 'object' ? ObligationWitnessSchema.parse(proof) : undefined;
+    const trimmedTree = (typeof evidenceTreeOidOrWitness === 'string' ? evidenceTreeOidOrWitness : evidenceTreeOidOrWitness.treeOid).trim();
     if (!trimmedTree) throw new Error(`Cannot discharge obligation '${id}': concrete evidenceTreeOid is required`);
-
-    if (evidenceOrWitness !== undefined && typeof evidenceOrWitness !== 'string') {
-      const parsed = ObligationWitnessSchema.parse(evidenceOrWitness);
-      const witnessTree = parsed.treeOid.trim();
-      const trimmedSummary = parsed.summary.trim();
-      if (witnessTree !== trimmedTree) {
-        throw new Error(
-          `Cannot discharge obligation '${id}': witness treeOid '${witnessTree}' does not match evidenceTreeOid '${trimmedTree}'`,
-        );
-      }
-      if (!trimmedSummary) throw new Error(`Cannot discharge obligation '${id}': witness summary must be non-empty`);
-      const normalizedWitness: ObligationWitness = { ...parsed, treeOid: witnessTree, summary: trimmedSummary };
-      return this.put({
-        ...this.baseFields(existing),
-        status: 'discharged',
-        evidenceTreeOid: trimmedTree,
-        evidence: trimmedSummary,
-        witness: normalizedWitness,
-      });
+    if (witness && witness.treeOid.trim() !== trimmedTree) {
+      throw new Error(`Cannot discharge obligation '${id}': witness treeOid '${witness.treeOid.trim()}' does not match evidenceTreeOid '${trimmedTree}'`);
     }
-
-    if (typeof evidenceOrWitness === 'string') {
-      const trimmedEvidence = evidenceOrWitness.trim();
-      if (!trimmedEvidence) {
-        throw new Error(`Cannot discharge obligation '${id}': concrete non-empty evidence is required`);
-      }
-      if (trimmedEvidence === 'Verified during Stage 5 certification') {
-        throw new Error(`Cannot discharge obligation '${id}': generic rubber-stamp evidence is rejected; provide an attributable witness`);
-      }
-      return this.put({
-        ...this.baseFields(existing),
-        status: 'discharged',
-        evidenceTreeOid: trimmedTree,
-        evidence: trimmedEvidence,
-      });
+    const evidence = typeof proof === 'string' ? proof.trim() : witness?.summary.trim();
+    if (evidence === '') {
+      const reason = witness ? 'witness summary must be non-empty' : 'concrete non-empty evidence is required';
+      throw new Error(`Cannot discharge obligation '${id}': ${reason}`);
     }
-
+    if (!witness && evidence === 'Verified during Stage 5 certification') {
+      throw new Error(`Cannot discharge obligation '${id}': generic rubber-stamp evidence is rejected; provide an attributable witness`);
+    }
     return this.put({
       ...this.baseFields(existing),
       status: 'discharged',
       evidenceTreeOid: trimmedTree,
+      ...(evidence ? { evidence } : {}),
+      ...(witness && evidence ? { witness: { ...witness, treeOid: trimmedTree, summary: evidence } } : {}),
     });
   }
 

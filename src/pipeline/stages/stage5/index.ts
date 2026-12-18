@@ -20,15 +20,9 @@ import {
   type Stage5AuditShardSnapshot,
   type UnitCertificate,
 } from '../../../spec/contracts.js';
-import {
-  evaluateObligationClosure,
-  formatObligationClosureReason,
-  openAuditDebtUnits,
-} from '../../../verification/index.js';
 import { parseScalarWithSchema, Stage5AssuranceReceiptSchema } from '../../../workspace/ledger-schemas.js';
 import {
   flushStageCheckpointMetadata,
-  hasBehavioralOracleOnTree,
   hasColdCertificationOnTree,
   readIntegrationTip,
   verificationProfileId,
@@ -46,7 +40,7 @@ import {
   stage5ScopeFlowId,
 } from './convergence-loop.js';
 import { runGuardedStage5Finalization } from './finalization.js';
-import { settleRemainingObligations } from './obligations.js';
+import { requireClosedObligations, settleRemainingObligations } from './obligations.js';
 import { createSourceParityEvidenceCheck, registerStage4SourceParity, sourceParityWitnessVerdict } from './source-parity.js';
 
 export {
@@ -199,37 +193,13 @@ async function runStage5Impl(
             });
           }
 
-          await settleRemainingObligations(
-            ctx,
-            verifiedTree,
-            hasBehavioralOracleOnTree(ctx, generation, verifiedTree),
-            verifiedAuditShards,
-          );
+          await settleRemainingObligations(ctx, verifiedTree, verifiedAuditShards);
 
           unitCerts = ctx.ledger
             .listUnits()
             .map((u) => u.cert)
             .filter((c): c is UnitCertificate => c !== undefined);
-          const safePointsBeforeVerified = ctx.ledger.listSafePoints();
-          const verifiedObligations = ctx.obligationLedger.list();
-          const closure = evaluateObligationClosure({
-            obligations: verifiedObligations,
-            expectedTreeOid: verifiedTree,
-            unitCertificates: unitCerts,
-            safePoints: safePointsBeforeVerified,
-          });
-          if (!closure.closed) {
-            throw new Error(
-              `Stage 5 Obligation Ledger not closed before safe/verified: ${formatObligationClosureReason(closure)}`,
-            );
-          }
-
-          const unsettledUnits = openAuditDebtUnits(unitCerts, verifiedObligations, verifiedTree);
-          if (unsettledUnits.length > 0) {
-            throw new Error(
-              `Stage 5 cannot certify safe/verified while provisional unit(s) carry unwaived open audit debt: ${unsettledUnits.join(', ')}`,
-            );
-          }
+          requireClosedObligations(ctx, 'verified', verifiedTree, unitCerts);
 
           await ctx.gitRepo.recordSafePoint(ctx.ledger, {
             generation,

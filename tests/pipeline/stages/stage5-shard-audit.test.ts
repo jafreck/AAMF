@@ -656,7 +656,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     obligations.push(obligation);
     await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 2 })).resolves.toMatchObject({
       passed: false, evidence: { auditorInvocationFailed: true },
-      findings: [{ message: expect.stringContaining(`Missing or inconsistent obligation verdict for ${obligation.id}`) }],
+      findings: [{ message: expect.stringContaining(`Duplicate or unassigned verdict ID: ${obligation.id}`) }],
     });
     duplicate = false;
     await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 3 })).resolves.toMatchObject({

@@ -1,319 +1,160 @@
-/**
- * Stage 5 attributable obligation settlement, tree-bound re-verification,
- * and finalization rollback restoration.
- *
- * @module pipeline/stages/stage5/obligations
- */
-
 import { isDeepStrictEqual } from 'node:util';
-import type { ObligationLedger } from '../../../verification/obligation-ledger.js';
 import type {
-  ObligationRecord,
-  ObligationWitness,
-  Stage5AuditShardSnapshot,
-  Stage5ObligationVerdictEvidence,
+  ObligationRecord, ObligationWitness, Stage5AuditShardSnapshot, Stage5ObligationVerdictEvidence,
+  UnitCertificate,
 } from '../../../spec/contracts.js';
-import { resolveSourceAssetRole } from '../../../spec/schema.js';
+import { resolveSourceAssetRole, type OperatorWaiver } from '../../../spec/schema.js';
 import {
-  findMatchingObligationWaiver,
-  isPassingBehavioralOracle,
+  evaluateAuditDebt, evaluateObligationClosure, findMatchingObligationWaiver,
+  formatObligationClosureReason, isPassingBehavioralOracle,
 } from '../../../verification/index.js';
 import { normalizeGitPath } from '../../../workspace/paths.js';
 import { verificationProfileId } from '../../convergence/helpers.js';
 import type { PipelineContext } from '../../runtime/context.js';
 import { createSourceParityEvidenceCheck } from './source-parity.js';
 
-function matchTreeArtifacts(
-  treeEntries: ReadonlyMap<string, { readonly oid: string }>,
-  rawPath: string,
-): { readonly paths: readonly string[]; readonly blobOids: Readonly<Record<string, string>> } | undefined {
-  const normalized = normalizeGitPath(rawPath);
-  if (!normalized) return undefined;
-  const exact = treeEntries.get(normalized);
-  if (exact) {
-    return { paths: [normalized], blobOids: { [normalized]: exact.oid } };
-  }
-  const prefix = `${normalized}/`;
-  const matchedPaths: string[] = [];
-  const blobOids: Record<string, string> = {};
-  for (const [entryPath, entry] of treeEntries) {
-    if (entryPath.startsWith(prefix)) {
-      matchedPaths.push(entryPath);
-      blobOids[entryPath] = entry.oid;
-    }
-  }
-  if (matchedPaths.length === 0) return undefined;
-  matchedPaths.sort((a, b) => a.localeCompare(b));
-  return { paths: matchedPaths, blobOids };
+function matchTreeArtifacts(entries: ReadonlyMap<string, { readonly oid: string }>, rawPath: string) {
+  const path = normalizeGitPath(rawPath);
+  if (!path) return;
+  const paths = entries.has(path) ? [path] : [...entries.keys()]
+    .filter(file => file.startsWith(`${path}/`)).sort((a, b) => a.localeCompare(b));
+  if (paths.length) return { paths, blobOids: Object.fromEntries(paths.map(file => [file, entries.get(file)!.oid])) };
 }
 
 export async function settleRemainingObligations(
   ctx: PipelineContext,
-  targetTreeOid: string,
-  operatorOraclePassed: boolean,
+  treeOid: string,
   auditShards: readonly Stage5AuditShardSnapshot[],
-  options?: { readonly reverifyIds?: ReadonlySet<string> },
+  reverifyIds?: ReadonlySet<string>,
 ): Promise<void> {
   const generation = ctx.getGeneration();
-  const profileId = verificationProfileId(ctx.spec);
-  const profileByName = new Map(ctx.spec.source.buildProfiles.map((p) => [p.name, p]));
-  const assetByPath = new Map(
-    ctx.spec.source.assets.map((asset) => [normalizeGitPath(asset.path) ?? asset.path.trim(), asset]),
-  );
-
-  const passingGates = ctx.ledger
-    .listEffectiveGateResults(generation, targetTreeOid)
-    .filter((row) => row.passed && !row.deferred);
-  const findLastGate = (pred: (row: (typeof passingGates)[number]) => boolean) => {
-    for (let i = passingGates.length - 1; i >= 0; i--) {
-      if (pred(passingGates[i]!)) return passingGates[i]!;
-    }
-    return undefined;
-  };
-  const currentProfile = (row: (typeof passingGates)[number]): boolean =>
-    row.evidence?.['verificationProfileId'] === profileId;
-  const passingOracleGate = findLastGate((g) => isPassingBehavioralOracle(g) && currentProfile(g));
-  const executableGate = findLastGate(
-    (g) => (g.evidence?.['gateKind'] === 'build' || g.evidence?.['gateKind'] === 'test') && currentProfile(g),
-  );
-  const findProfileBuildGate = (profileName: string) => findLastGate(
-    (g) => g.evidence?.['gateKind'] === 'build' && g.evidence['buildProfile'] === profileName && currentProfile(g),
-  );
-  const findBoundaryWitnessGate = (boundaryId: string | undefined) => boundaryId === undefined ? undefined : findLastGate(
-    (g) => g.evidence?.['gateKind'] === 'contract-witness' && g.evidence['boundaryId'] === boundaryId && currentProfile(g),
-  );
-
-  const passingShards = auditShards.filter((s) => s.lastPassed);
-  const verdictByObId = new Map<string, Stage5ObligationVerdictEvidence & { readonly shardId: string }>();
-  for (const shard of passingShards) {
-    for (const [obId, verdict] of Object.entries(shard.obligationVerdicts ?? {})) {
-      if (verdict.treeOid === targetTreeOid && !verdictByObId.has(obId)) {
-        verdictByObId.set(obId, { ...verdict, shardId: shard.shardId });
-      }
+  const profile = verificationProfileId(ctx.spec);
+  const subject = { treeOid, verificationProfileId: profile };
+  const gates = ctx.ledger.listEffectiveGateResults(generation, treeOid).filter(g =>
+    g.passed && !g.deferred && g.evidence?.['verificationProfileId'] === profile);
+  const oracle = gates.findLast(isPassingBehavioralOracle);
+  const executable = gates.findLast(g => g.evidence?.['gateKind'] === 'build' || g.evidence?.['gateKind'] === 'test');
+  const profiles = new Map(ctx.spec.source.buildProfiles.map(p => [p.name, p]));
+  const assets = new Map(ctx.spec.source.assets.map(a => [normalizeGitPath(a.path) ?? a.path.trim(), a]));
+  const checkParity = createSourceParityEvidenceCheck(ctx, treeOid);
+  const verdicts = new Map<string, Stage5ObligationVerdictEvidence & { shardId: string }>();
+  for (const shard of auditShards) {
+    if (!shard.lastPassed) continue;
+    for (const [id, verdict] of Object.entries(shard.obligationVerdicts ?? {})) {
+      if (verdict.treeOid !== treeOid) continue;
+      if (verdicts.has(id)) throw new Error(`Multiple verdict owners for obligation ${id} on ${treeOid}`);
+      verdicts.set(id, { ...verdict, shardId: shard.shardId });
     }
   }
 
-  let treeEntriesCache: ReadonlyMap<string, { readonly oid: string }> | undefined;
-  const getTreeEntries = async (): Promise<ReadonlyMap<string, { readonly oid: string }>> => {
-    if (!treeEntriesCache) {
-      treeEntriesCache = await ctx.gitRepo.readTreeEntries(targetTreeOid);
-    }
-    return treeEntriesCache;
-  };
-
-  const reverifyIds = options?.reverifyIds;
-  const checkParityEvidence = createSourceParityEvidenceCheck(ctx, targetTreeOid);
-  const candidates = ctx.obligationLedger
-    .list()
-    .filter((ob) => ob.status === 'open' || ob.kind === 'stage4-source-parity'
-      || (reverifyIds?.has(ob.id) === true && ob.status === 'discharged'));
-  const changes: Array<(draft: ObligationLedger) => void> = [];
-
-  const dischargeWithWitness = (ob: ObligationRecord, witness: ObligationWitness): void => {
-    changes.push(draft => { draft.discharge(ob.id, witness); });
-  };
-
-  const failReverifyIfNeeded = (ob: ObligationRecord): void => {
-    if (ob.status === 'discharged' && reverifyIds?.has(ob.id)) {
-      changes.push(draft => { draft.reopen(ob.id); });
-    }
-  };
-
-  for (const ob of candidates) {
-    const coveringVerdict = verdictByObId.get(ob.id);
+  let entries: Awaited<ReturnType<typeof ctx.gitRepo.readTreeEntries>> | undefined;
+  async function evidenceFor(ob: ObligationRecord): Promise<ObligationWitness | { unavailable: string } | undefined> {
+    const verdict = verdicts.get(ob.id);
+    const audit = verdict && {
+      ...subject, kind: 'auditor-verdict' as const, shardId: verdict.shardId, verdict: verdict.status,
+      evidenceText: verdict.evidence, summary: verdict.evidence,
+    };
     if (ob.kind === 'stage4-source-parity') {
-      const sourceParity = await checkParityEvidence(ob, coveringVerdict);
-      if (coveringVerdict && sourceParity) {
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict', treeOid: targetTreeOid, shardId: coveringVerdict.shardId,
-          verdict: 'confirmed-fixed', evidenceText: coveringVerdict.evidence, summary: coveringVerdict.evidence,
-          sourceParity, verificationProfileId: profileId,
-        });
-      } else {
-        changes.push(draft => { draft.reopen(ob.id); });
-      }
-      continue;
+      const sourceParity = await checkParity(ob, verdict);
+      return audit && sourceParity ? { ...audit, sourceParity } : undefined;
     }
-    const matchingWaiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
-    if (matchingWaiver) {
-      changes.push(draft => { draft.waive(ob.id, matchingWaiver); });
-      continue;
-    }
-
     if (ob.kind === 'audit-debt') {
-      if (coveringVerdict && (operatorOraclePassed || ob.id.startsWith('routed-audit:'))) {
-        if (!ob.id.startsWith('routed-audit:') && operatorOraclePassed && passingOracleGate) {
-          const rawCmds = passingOracleGate.evidence?.['commandsRun'];
-          const commandsRun = Array.isArray(rawCmds)
-            ? rawCmds.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-            : [];
-          dischargeWithWitness(ob, {
-            kind: 'behavioral-oracle',
-            treeOid: targetTreeOid,
-            gateName: passingOracleGate.gateName,
-            commandsRun: commandsRun.length > 0 ? commandsRun : ['verify'],
-            verificationProfileId: profileId,
-            provenance: `auditor-shard:${coveringVerdict.shardId}`,
-            summary: `${coveringVerdict.evidence} (confirmed by oracle "${passingOracleGate.gateName}")`,
-          });
-        } else {
-          dischargeWithWitness(ob, {
-            kind: 'auditor-verdict',
-            treeOid: targetTreeOid,
-            shardId: coveringVerdict.shardId,
-            verdict: coveringVerdict.status,
-            evidenceText: coveringVerdict.evidence,
-            verificationProfileId: profileId,
-            summary: coveringVerdict.evidence,
-          });
-        }
-      } else {
-        failReverifyIfNeeded(ob);
-      }
-      continue;
+      if (!audit || ob.id.startsWith('routed-audit:')) return audit;
+      if (!oracle) return;
+      const commands = oracle.evidence?.['commandsRun'];
+      if (!Array.isArray(commands)) throw new Error(`Oracle ${oracle.gateName} has no recorded commands`);
+      return {
+        ...subject, kind: 'behavioral-oracle', gateName: oracle.gateName,
+        commandsRun: commands.filter((c): c is string => typeof c === 'string' && !!c.trim()),
+        provenance: `auditor-shard:${audit.shardId}`,
+        summary: `${audit.evidenceText} (confirmed by oracle "${oracle.gateName}")`,
+      };
     }
-
-    if (ob.kind === 'build-profile') {
-      const profile = profileByName.get(ob.subject);
-      if (profile?.platform && profile.platform !== process.platform) {
-        changes.push(draft => { draft.markUnverified(
-          ob.id,
-          `Build profile "${ob.subject}" targets platform "${profile.platform}", unavailable on host "${process.platform}"`,
-        ); });
-        continue;
+    if (ob.kind === 'build-profile' || ob.kind === 'boundary-contract') {
+      const build = ob.kind === 'build-profile';
+      const platform = build && profiles.get(ob.subject)?.platform;
+      if (platform && platform !== process.platform) {
+        return { unavailable: `Build profile "${ob.subject}" targets platform "${platform}", unavailable on host "${process.platform}"` };
       }
-      const profileBuildGate = findProfileBuildGate(ob.subject);
-      if (profileBuildGate) {
-        const effectiveCommand =
-          typeof profileBuildGate.evidence?.['effectiveCommand'] === 'string'
-            ? profileBuildGate.evidence['effectiveCommand']
-            : undefined;
-        dischargeWithWitness(ob, {
-          kind: 'command',
-          treeOid: targetTreeOid,
-          gateName: profileBuildGate.gateName,
-          ...(effectiveCommand ? { command: effectiveCommand } : {}),
-          exitCode: 0,
-          passed: true,
-          verificationProfileId: profileId,
-          provenance: coveringVerdict ? `auditor-shard:${coveringVerdict.shardId}` : `build-profile:${ob.subject}`,
-          summary: `Build profile "${ob.subject}" verified on host "${process.platform}" via passing profile build "${profileBuildGate.gateName}"`,
-        });
-        continue;
+      const gate = gates.findLast(g => build
+        ? g.evidence?.['gateKind'] === 'build' && g.evidence['buildProfile'] === ob.subject
+        : ob.unitId !== undefined && g.evidence?.['gateKind'] === 'contract-witness' && g.evidence['boundaryId'] === ob.unitId);
+      if (gate) {
+        const command = gate.evidence?.[build ? 'effectiveCommand' : 'witnessCommand'];
+        return {
+          ...subject, kind: 'command', gateName: gate.gateName, exitCode: 0, passed: true,
+          ...(typeof command === 'string' ? { command } : {}),
+          provenance: build ? (audit ? `auditor-shard:${audit.shardId}` : `build-profile:${ob.subject}`) : `boundary:${ob.unitId}`,
+          summary: build
+            ? `Build profile "${ob.subject}" verified on host "${process.platform}" via passing profile build "${gate.gateName}"`
+            : `Boundary contract "${ob.subject}" verified by passing witness "${gate.gateName}" for boundary "${ob.unitId}"`,
+        };
       }
-      if (!ctx.spec.target.commands.build) {
-        changes.push(draft => { draft.markUnverified(
-          ob.id,
-          `Build profile "${ob.subject}" has no profile build witness because target.commands.build is not configured`,
-        ); });
-      } else {
-        failReverifyIfNeeded(ob);
+      if (build && !ctx.spec.target.commands.build) {
+        return { unavailable: `Build profile "${ob.subject}" has no profile build witness because target.commands.build is not configured` };
       }
-      continue;
     }
-
     if (ob.kind === 'non-code-asset') {
-      const assetKey = normalizeGitPath(ob.subject) ?? ob.subject.trim();
-      const asset = assetByPath.get(assetKey);
-      const role = asset ? resolveSourceAssetRole(asset) : 'deliverable';
-      const expectedTargetPath = asset?.targetPath ?? ob.subject;
-      const treeEntries = await getTreeEntries();
-      const matched = matchTreeArtifacts(treeEntries, expectedTargetPath);
+      const asset = assets.get(normalizeGitPath(ob.subject) ?? ob.subject.trim());
+      entries ??= await ctx.gitRepo.readTreeEntries(treeOid);
+      const matched = matchTreeArtifacts(entries, asset?.targetPath ?? ob.subject);
       if (matched) {
         const preview = matched.paths.slice(0, 3).join(', ');
         const suffix = matched.paths.length > 3 ? ` (+${matched.paths.length - 3} more)` : '';
-        dischargeWithWitness(ob, {
-          kind: 'verified-artifact',
-          treeOid: targetTreeOid,
-          paths: [...matched.paths],
-          blobOids: { ...matched.blobOids },
-          provenance: `git-tree:${targetTreeOid.slice(0, 12)}`,
+        return {
+          kind: 'verified-artifact', treeOid, ...matched, provenance: `git-tree:${treeOid.slice(0, 12)}`,
           summary: `Verified non-code asset "${ob.subject}" in candidate tree at ${preview}${suffix}`,
-        });
-        continue;
+        };
       }
-      if (role !== 'deliverable' && coveringVerdict) {
-        const evidenceText = `Non-deliverable ${role} asset "${ob.subject}" audited by shard "${coveringVerdict.shardId}": ${coveringVerdict.evidence}`;
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: coveringVerdict.shardId,
-          verdict: coveringVerdict.status,
-          evidenceText,
-          verificationProfileId: profileId,
-          provenance: `asset-role:${role}`,
-          summary: evidenceText,
-        });
-        continue;
-      }
-      failReverifyIfNeeded(ob);
-      continue;
+      const role = asset && resolveSourceAssetRole(asset);
+      if (!audit || !role || role === 'deliverable') return;
+      const summary = `Non-deliverable ${role} asset "${ob.subject}" audited by shard "${audit.shardId}": ${audit.evidenceText}`;
+      return { ...audit, summary, evidenceText: summary, provenance: `asset-role:${role}` };
     }
-
-    if (ob.kind === 'boundary-contract') {
-      const boundaryGate = findBoundaryWitnessGate(ob.unitId);
-      if (boundaryGate) {
-        const witnessCommand =
-          typeof boundaryGate.evidence?.['witnessCommand'] === 'string'
-            ? boundaryGate.evidence['witnessCommand']
-            : undefined;
-        dischargeWithWitness(ob, {
-          kind: 'command',
-          treeOid: targetTreeOid,
-          gateName: boundaryGate.gateName,
-          ...(witnessCommand ? { command: witnessCommand } : {}),
-          exitCode: 0,
-          passed: true,
-          verificationProfileId: profileId,
-          provenance: `boundary:${ob.unitId}`,
-          summary: `Boundary contract "${ob.subject}" verified by passing witness "${boundaryGate.gateName}" for boundary "${ob.unitId}"`,
-        });
-        continue;
-      }
-      if (coveringVerdict && executableGate) {
-        const evidenceText = `Boundary contract "${ob.subject}" verified by passing shard "${coveringVerdict.shardId}" and gate "${executableGate.gateName}": ${coveringVerdict.evidence}`;
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: coveringVerdict.shardId,
-          verdict: coveringVerdict.status,
-          evidenceText,
-          verificationProfileId: profileId,
-          provenance: `gate:${executableGate.gateName}`,
-          summary: evidenceText,
-        });
-        continue;
-      }
-      failReverifyIfNeeded(ob);
-      continue;
-    }
-
-    if (ob.kind === 'entry-point') {
-      if (coveringVerdict && executableGate) {
-        const evidenceText = `Entry point "${ob.subject}" verified by passing shard "${coveringVerdict.shardId}" and gate "${executableGate.gateName}": ${coveringVerdict.evidence}`;
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: coveringVerdict.shardId,
-          verdict: coveringVerdict.status,
-          evidenceText,
-          verificationProfileId: profileId,
-          provenance: `gate:${executableGate.gateName}`,
-          summary: evidenceText,
-        });
-        continue;
-      }
-      failReverifyIfNeeded(ob);
+    if (audit && executable && (ob.kind === 'entry-point' || ob.kind === 'boundary-contract')) {
+      const label = ob.kind === 'entry-point' ? 'Entry point' : 'Boundary contract';
+      const summary = `${label} "${ob.subject}" verified by passing shard "${audit.shardId}" and gate "${executable.gateName}": ${audit.evidenceText}`;
+      return { ...audit, summary, evidenceText: summary, provenance: `gate:${executable.gateName}` };
     }
   }
+
+  // Read asynchronous Git evidence before entering the synchronous, generation-fenced edit.
+  const candidates = ctx.obligationLedger.list().filter(ob => ob.status === 'open' || ob.kind === 'stage4-source-parity'
+    || (ob.status === 'discharged' && reverifyIds?.has(ob.id)));
+  const decisions: Array<{
+    ob: ObligationRecord;
+    waiver?: OperatorWaiver;
+    evidence?: ObligationWitness | { unavailable: string };
+  }> = [];
+  for (const ob of candidates) {
+    const waiver = ob.kind === 'stage4-source-parity' ? undefined : findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
+    decisions.push({ ob, waiver, evidence: waiver ? undefined : await evidenceFor(ob) });
+  }
   ctx.obligationLedger.edit(generation, draft => {
-    for (const before of candidates) {
-      if (!isDeepStrictEqual(draft.get(before.id), before)) {
-        throw new Error(`Obligation ${before.id} changed during settlement`);
-      }
+    for (const { ob, waiver, evidence } of decisions) {
+      if (!isDeepStrictEqual(draft.get(ob.id), ob)) throw new Error(`Obligation ${ob.id} changed during settlement`);
+      if (waiver) draft.waive(ob.id, waiver);
+      else if (evidence && 'unavailable' in evidence) draft.markUnverified(ob.id, evidence.unavailable);
+      else if (evidence) draft.discharge(ob.id, evidence);
+      else if (ob.status === 'discharged' || ob.kind === 'stage4-source-parity') draft.reopen(ob.id);
     }
-    for (const change of changes) change(draft);
   });
+}
+
+export function requireClosedObligations(
+  ctx: PipelineContext, boundary: 'verified' | 'final', treeOid: string, unitCertificates: readonly UnitCertificate[],
+): void {
+  const obligations = ctx.obligationLedger.list();
+  const closure = evaluateObligationClosure({
+    obligations, expectedTreeOid: treeOid, unitCertificates, safePoints: ctx.ledger.listSafePoints(),
+  });
+  if (!closure.closed) {
+    throw new Error(`Stage 5 Obligation Ledger not closed before safe/${boundary}: ${formatObligationClosureReason(closure)}`);
+  }
+  const { openAuditDebtUnits: unsettled } = evaluateAuditDebt(unitCertificates, obligations, treeOid);
+  if (unsettled.length) {
+    throw new Error(`Stage 5 cannot certify safe/${boundary} while provisional unit(s) carry unwaived open audit debt: ${unsettled.join(', ')}`);
+  }
 }
 
 export function restoreObligationSnapshot(
@@ -326,8 +167,7 @@ export function restoreObligationSnapshot(
       if (orig.status === 'open') {
         draft.reopen(orig.id);
       } else if (orig.status === 'discharged' && orig.evidenceTreeOid) {
-        if (orig.witness) draft.discharge(orig.id, orig.witness);
-        else draft.discharge(orig.id, orig.evidenceTreeOid, orig.evidence);
+        draft.discharge(orig.id, orig.evidenceTreeOid, orig.witness ?? orig.evidence);
       } else if (orig.status === 'unverified' && orig.evidence) {
         draft.markUnverified(orig.id, orig.evidence);
       } else if (orig.status === 'waived') {

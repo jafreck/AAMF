@@ -321,6 +321,40 @@ describe('Stage 5 confirmation contracts', () => {
 });
 
 describe('Stage 5 subject-specific obligation witnesses', () => {
+  it('settles provisional debt only with one current owner and the recorded full oracle for this profile', async () => {
+    const { MigrationSpecSchema } = await import('../../../src/spec/schema.js');
+    const { ObligationLedger } = await import('../../../src/verification/index.js');
+    const spec = MigrationSpecSchema.parse({
+      projectName: 'debt', source: { path: '/src', language: 'c' }, target: { outputPath: '/out', language: 'rust' },
+    });
+    const treeOid = 'd'.repeat(40);
+    const id = 'audit-debt:api:limit';
+    const obligations = new ObligationLedger({
+      initialRecords: [{ id, kind: 'audit-debt', subject: 'limit', status: 'open' }],
+    });
+    const gate = {
+      gateName: 'oracle', passed: true, treeOid,
+      evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'], verificationProfileId: 'other' },
+    };
+    const ctx = {
+      spec, getGeneration: () => 0, obligationLedger: obligations, ledger: { listEffectiveGateResults: () => [gate] },
+    } as unknown as PipelineContext;
+    const shard = {
+      shardId: 'api', discoveryPassesRun: 1, lastPassed: true, lastCheckedFiles: ['api.rs'], lastCheckedSymbols: [],
+      obligationVerdicts: { [id]: { treeOid, status: 'confirmed-fixed' as const, evidence: 'Limit checked in api.rs' } },
+    };
+    await settleRemainingObligations(ctx, treeOid, [shard]);
+    expect(obligations.get(id)?.status).toBe('open');
+    gate.evidence.verificationProfileId = verificationProfileId(spec);
+    await expect(settleRemainingObligations(ctx, treeOid, [shard, { ...shard, shardId: 'second' }]))
+      .rejects.toThrow(/Multiple verdict owners/);
+    expect(obligations.get(id)?.status).toBe('open');
+    await settleRemainingObligations(ctx, treeOid, [shard]);
+    expect(obligations.get(id)?.witness).toMatchObject({
+      kind: 'behavioral-oracle', commandsRun: ['differential'], provenance: 'auditor-shard:api', treeOid,
+    });
+  });
+
   it('settles build profiles and boundary contracts only with receipts naming the exact subject', async () => {
     const { MigrationSpecSchema } = await import('../../../src/spec/schema.js');
     const { ObligationLedger } = await import('../../../src/verification/index.js');
@@ -360,7 +394,6 @@ describe('Stage 5 subject-specific obligation witnesses', () => {
         gitRepo: { readTreeEntries: async () => new Map() },
       } as unknown as PipelineContext,
       tree,
-      false,
       [],
     );
 
