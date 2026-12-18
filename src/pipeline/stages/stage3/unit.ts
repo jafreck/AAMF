@@ -349,7 +349,7 @@ async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<
       res: taskRes,
       checkpointTreeOid: state.currentUnitTreeOid,
     });
-  }, { flowName: `Unit "${unit.id}" task DAG`, concurrency: 1, signal: ctx.signal, completed: completedTaskSet });
+  }, { unitId: unit.id, signal: ctx.signal, completed: completedTaskSet });
 }
 
 async function runUnitCertifyPhase(handle: UnitExecutionHandle): Promise<PublishableUnitGateOutcome> {

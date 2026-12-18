@@ -86,9 +86,8 @@ export async function runAndMergeStepBLeafWithDriver(
     cacheSeed: ctx.languagePack.cacheSeed,
     cacheKey: ctx.cacheKey,
   });
-  if (leafLease.cacheDir) await ensureDir(leafLease.cacheDir);
-
   try {
+    if (leafLease.cacheDir) await ensureDir(leafLease.cacheDir);
     const stepBOnUnitRebased = async (): Promise<{ readonly rebasedTreeOid: string }> => {
       const res = await rebaseUnitStepB();
       leafState.baseTreeOid = res.treeOid;

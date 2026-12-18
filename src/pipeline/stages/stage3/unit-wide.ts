@@ -4,8 +4,8 @@ import { applyDeclarativeWiring } from '../../../languages/wiring.js';
 import type { DeclarativeWiringDelta, TaskSpec } from '../../../spec/index.js';
 import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
+import { runUnitTaskDag } from './ready-units.js';
 import {
-  StepBDrainStopError,
   finalizeVerifiedTask,
   runAndMergeStepBLeaf,
   runTaskOnUnitBranch,
@@ -111,7 +111,6 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     withTempUnitLease, persistWipCheckpoint, refreshUpstreamTargetContext,
   } = handle;
   const policyEngine = ctx.migrationPolicy;
-  const completedTaskSet = branch.completedTaskIds;
 
   await releaseUnitLease();
   releaseUnitSlot();
@@ -184,34 +183,10 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     return chained;
   };
 
-  const taskIds = new Set(unitTasks.map(task => task.id));
-  const pendingDeps = new Map<string, Set<string>>();
-  const dependents = new Map<string, TaskSpec[]>();
-  for (const task of unitTasks) {
-    if (completedTaskSet.has(task.id)) continue;
-    const pending = new Set(task.dependsOn.filter(dep => taskIds.has(dep) && !completedTaskSet.has(dep)));
-    pendingDeps.set(task.id, pending);
-    for (const dep of pending) {
-      const downstream = dependents.get(dep) ?? [];
-      downstream.push(task);
-      dependents.set(dep, downstream);
-    }
-  }
-  const active = new Set<Promise<void>>();
-  let stepBFatalError: unknown;
-  const stepBQueueAbort = new AbortController();
-  const stepBQueueSignal = ctx.signal
-    ? AbortSignal.any([ctx.signal, stepBQueueAbort.signal])
-    : stepBQueueAbort.signal;
-  const recordStepBFatalError = (err: unknown): void => {
-    if (stepBFatalError === undefined) {
-      stepBFatalError = err;
-      stepBQueueAbort.abort(new StepBDrainStopError());
-    }
-  };
+  let stepBSignal: AbortSignal | undefined;
   const shouldStopStepB = (): boolean =>
     policyEngine.unit.decideStepBDrain({
-      hasFatalError: stepBFatalError !== undefined,
+      hasFatalError: Boolean(stepBSignal?.aborted),
       signalAborted: Boolean(ctx.signal?.aborted),
     }) === 'stop-drain';
 
@@ -229,63 +204,44 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     shouldStop: shouldStopStepB,
   });
 
-  const submitLeaf = (task: TaskSpec): void => {
-    if (shouldStopStepB()) return;
-    const leafPriority = schedulePriorities.getWideLeafPriority(unit.id, task.id);
-    ctx.logger.debug(
-      `Stage 3 scheduling wide-unit leaf "${task.id}" in unit "${unit.id}" (cpTail=${leafPriority.criticalPathTail}, serialSteps=${leafPriority.remainingSerialSteps})`,
-    );
-    const running = workerPool
-      .run(
-        leafPriority,
-        async () => {
-          if (shouldStopStepB()) return;
-          const localQueue = await ensureStepBQueue();
-          try {
-            await runAndMergeStepBLeaf({
-              ctx,
-              plan,
-              unit,
-              task,
-              generation,
-              localQueue,
-              apiEvolution,
-              apiBudget: unitApiBudget,
-              workspacePackageNames,
-              getPriorLeafWiringDeltas,
-              rebaseUnitStepB,
-              evolveLocalSpine,
-              shouldStop: shouldStopStepB,
-              onPersistBaselineRepair: (treeOid) => persistWipCheckpoint(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
-              onPersistLeafMerge: (leafRes, nextTreeOid) =>
-                branch.saveVerifiedTask(nextTreeOid, `aamf: unit ${unit.id} leaf ${task.id}`, task.id, leafRes),
-            });
-          } catch (err) {
-            recordStepBFatalError(err);
-            throw err;
-          }
-          // Submit newly ready work before the shared slot is released.
-          for (const dependent of dependents.get(task.id) ?? []) {
-            const pending = pendingDeps.get(dependent.id)!;
-            pending.delete(task.id);
-            if (pending.size === 0) submitLeaf(dependent);
-          }
-        },
-        stepBQueueSignal,
-      )
-      .catch((err) => {
-        if (!(err instanceof StepBDrainStopError) && stepBFatalError === undefined) recordStepBFatalError(err);
-      })
-      .finally(() => { active.delete(running); });
-    active.add(running);
-  };
-
-  for (const task of unitTasks) {
-    if (pendingDeps.get(task.id)?.size === 0) submitLeaf(task);
-  }
-  while (active.size > 0) await Promise.all([...active]);
-  if (stepBFatalError !== undefined) throw stepBFatalError;
-  if (ctx.signal?.aborted) throw new Error(`Unit "${unit.id}" aborted during Step B`);
+  await runUnitTaskDag(unitTasks, async (task, signal) => {
+    // Cadre stops the group on failure. Use that signal for cooperative drain, not to
+    // cancel an already-running attempt or discard its verified result.
+    stepBSignal ??= signal;
+    const localQueue = await ensureStepBQueue();
+    await runAndMergeStepBLeaf({
+      ctx,
+      plan,
+      unit,
+      task,
+      generation,
+      localQueue,
+      apiEvolution,
+      apiBudget: unitApiBudget,
+      workspacePackageNames,
+      getPriorLeafWiringDeltas,
+      rebaseUnitStepB,
+      evolveLocalSpine,
+      shouldStop: shouldStopStepB,
+      onPersistBaselineRepair: (treeOid) => persistWipCheckpoint(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
+      onPersistLeafMerge: (leafRes, nextTreeOid) =>
+        branch.saveVerifiedTask(nextTreeOid, `aamf: unit ${unit.id} leaf ${task.id}`, task.id, leafRes),
+    });
+  }, {
+    unitId: unit.id,
+    signal: ctx.signal,
+    completed: branch.completedTaskIds,
+    admission: {
+      workerPool,
+      getPriority: (task) => {
+        const priority = schedulePriorities.getWideLeafPriority(unit.id, task.id);
+        ctx.logger.debug(
+          `Stage 3 scheduling wide-unit leaf "${task.id}" in unit "${unit.id}" (cpTail=${priority.criticalPathTail}, serialSteps=${priority.remainingSerialSteps})`,
+        );
+        return priority;
+      },
+    },
+  });
 
   if (localQueuePromise) {
     const mergedTip = (await localQueuePromise).getTip();
