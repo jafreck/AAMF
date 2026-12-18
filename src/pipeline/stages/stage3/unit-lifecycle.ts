@@ -110,8 +110,9 @@ export async function readUnitDependencyVersions(
   fallbackCommit: string,
 ): Promise<Record<string, string>> {
   const versions: Record<string, string> = {};
+  const tips = await ctx.gitRepo.getUnitTips(unit.dependsOn);
   for (const depId of unit.dependsOn) {
-    const unitTip = await ctx.gitRepo.getUnitTip(depId);
+    const unitTip = tips.get(depId);
     const ledgerRow = ctx.ledger.getUnit(depId);
     versions[depId] = unitTip ?? ledgerRow?.unitCommit ?? ledgerRow?.certCommit ?? fallbackCommit;
   }

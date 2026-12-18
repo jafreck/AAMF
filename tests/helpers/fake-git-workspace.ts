@@ -552,6 +552,15 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     return this.getRef(this.unitRef(unitId));
   }
 
+  async getUnitTips(unitIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    const tips = new Map<string, string>();
+    for (const unitId of unitIds) {
+      const tip = await this.getUnitTip(unitId);
+      if (tip !== undefined) tips.set(unitId, tip);
+    }
+    return tips;
+  }
+
   async nextUnitVersion(unitId: string, currentVersion = 0): Promise<number> {
     const prefix = this.unitVersionRef(unitId, 1).slice(0, -1);
     for (const ref of this.store.refs.keys()) {
