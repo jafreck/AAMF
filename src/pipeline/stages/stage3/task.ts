@@ -2,10 +2,9 @@ import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runti
 import type { LaunchAgentResult } from '../../../agents/launcher.js';
 import { lostImplementerRequest } from '../../../agents/role-schemas.js';
 import { asTaskId, asTreeOid } from '../../../spec/index.js';
-import { applyTemporaryUnitWiring } from '../../units/wiring.js';
+import { wireUnitCandidate } from '../../units/wiring.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import { type TaskRetryKind } from '../../../policy/index.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
 import { prepareVerificationTree } from '../../../verification/workspace/prepare.js';
 import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
 import {
@@ -171,45 +170,20 @@ async function executeTaskAttempt(
     }
 
     await stripUntouchedPreLaunchWiring(input, wiringHandle);
-    const validated = await snapshotAndValidateTaskCandidate(
+    const prepared = await snapshotAndValidateTaskCandidate(
       input, sourceCtx, state, attempt, launched.output.wiringDelta ?? state.pendingWiringDelta, wiringOptions,
     );
-    if (!validated.ok) return 'retry';
+    if (!prepared) return 'retry';
     if (launched.output.apiChangeRequest) {
-      state.pendingWiringDelta = validated.prepared.effectiveWiringDelta;
-      if (validated.prepared.diffs.length > 0) {
-        state.lastValidAttemptTreeOid = validated.prepared.candidateTreeOid;
+      state.pendingWiringDelta = prepared.effectiveWiringDelta;
+      if (prepared.diffs.length > 0) {
+        state.lastValidAttemptTreeOid = prepared.candidateTreeOid;
       }
       await handleImplementerApiChangeRequest(input, sourceCtx, state, launched.output.apiChangeRequest, attempt);
       return 'retry';
     }
 
-    const verifyOutcome = await verifyTaskCandidate({
-      input,
-      sourceCtx,
-      state,
-      prepared: validated.prepared,
-      attempt,
-      generation,
-      wiringOptions,
-    });
-    if (verifyOutcome.kind !== 'accept') return verifyOutcome.kind;
-    const attemptId = ctx.getActivity?.()?.attemptId;
-    if (attemptId !== undefined) ctx.ledger.recordAttempt(generation, {
-      attemptId, taskId: asTaskId(task.id), baseTreeOid: asTreeOid(state.checkpointTreeOid),
-      authoredTree: validated.prepared.candidateTreeOid, status: 'passed',
-    });
-
-    return buildAcceptedTaskResult({
-      input,
-      state,
-      prepared: validated.prepared,
-      dischargedObligationIds: verifyOutcome.dischargedObligationIds,
-      attempt,
-      audited: verifyOutcome.audited,
-      auditedPaths: verifyOutcome.auditedPaths,
-      deferredParallelTestRaceNote: verifyOutcome.deferredParallelTestRaceNote,
-    });
+    return verifyTaskCandidate(input, sourceCtx, state, prepared, attempt, generation, wiringOptions);
 }
 
 async function recoverImplementerTrailer(
@@ -335,147 +309,69 @@ async function handleImplementerLaunchFailure(params: {
   }
 }
 
-async function verifyTaskCandidate(params: {
-  readonly input: RunTaskOnBranchInput;
-  readonly sourceCtx: ReturnType<typeof prepareTaskSourceContext>;
-  readonly state: TaskAttemptState;
-  readonly prepared: PreparedTaskCandidate;
-  readonly attempt: number;
-  readonly generation: number;
-  readonly wiringOptions: DeclarativeWiringOptions;
-}): Promise<
-  | {
-      readonly kind: 'accept';
-      readonly audited: boolean;
-      readonly auditedPaths?: readonly string[];
-      readonly dischargedObligationIds: readonly string[];
-      readonly deferredParallelTestRaceNote?: string;
-    }
-  | { readonly kind: 'retry' }
-  | { readonly kind: 'baseline-repaired' }
-> {
-  const { input, sourceCtx, state, prepared, attempt, generation, wiringOptions } = params;
+async function verifyTaskCandidate(
+  input: RunTaskOnBranchInput, sourceCtx: ReturnType<typeof prepareTaskSourceContext>,
+  state: TaskAttemptState, prepared: PreparedTaskCandidate, attempt: number, generation: number,
+  wiringOptions: DeclarativeWiringOptions,
+): Promise<RunTaskOnBranchResult | 'retry' | 'baseline-repaired'> {
   const { ctx, unit, task, worktreePath } = input;
-  const { candidate, candidateTreeOid, authoredDelta, candidateEntries, effectiveWiringDelta } = prepared;
+  const { candidate, candidateTreeOid, authoredDelta, effectiveWiringDelta } = prepared;
   const livePriorLeafWiringDeltas = !sourceCtx.ownsFullUnit ? (input.getPriorLeafWiringDeltas?.() ?? []) : [];
-  const applyCandidateTempWiring = () =>
-    applyTemporaryUnitWiring({
-      ctx,
-      worktreePath,
-      unitTargetPath: unit.targetPath,
-      treeOid: candidateTreeOid,
-      treeEntries: candidateEntries,
-      wiringDeltas: livePriorLeafWiringDeltas,
-      ...(effectiveWiringDelta ? { activeWiringDelta: { delta: effectiveWiringDelta, authoredDelta } } : {}),
-      options: wiringOptions,
-    });
-
-  let tempLeafWiringApplied = false;
-  let temporaryLockfile = false;
-  let verificationTreeOid: string = candidateTreeOid;
-  let skipTempWiringRestore = false;
-  let verificationThrew = false;
-  let verificationError: unknown;
+  const tempLeafWiringApplied = !sourceCtx.ownsFullUnit && (await wireUnitCandidate(
+    ctx, worktreePath, unit.targetPath, candidate, livePriorLeafWiringDeltas, wiringOptions,
+    effectiveWiringDelta ? { delta: effectiveWiringDelta, authoredDelta } : undefined,
+  )).applied;
+  let restorePure = true;
+  let originalError: unknown;
+  let auditOutcome: Awaited<ReturnType<typeof evaluateAndRunTaskAudit>>;
+  let deferredParallelTestRaceNote: string | undefined;
 
   try {
-    if (!sourceCtx.ownsFullUnit) {
-      const tempWiring = await candidate.snapshotVerificationView(applyCandidateTempWiring, { worktreeIsPure: true });
-      tempLeafWiringApplied = tempWiring.applied;
-      verificationTreeOid = tempWiring.treeOid;
-      if (verificationTreeOid !== candidateTreeOid) {
-        prepared.manifests = await candidate.readManifests(ctx.languagePack, 'wired');
-      }
-    }
-
-    const preparedVerificationTree = await prepareVerificationTree(ctx, {
+    const verificationTreeOid = await prepareVerificationTree(ctx, {
       path: worktreePath, env: input.env, cacheDir: input.cacheDir,
-    }, verificationTreeOid);
-    temporaryLockfile = preparedVerificationTree !== verificationTreeOid;
-    verificationTreeOid = preparedVerificationTree;
+    }, candidate.wiredTreeOid);
+    restorePure = tempLeafWiringApplied || verificationTreeOid !== candidateTreeOid;
     const detOutcome = await runTaskDeterministicGates({
-      input,
-      sourceCtx,
-      state,
-      prepared,
-      attempt,
-      generation,
-      wiringOptions,
-      livePriorLeafWiringDeltas,
-      tempLeafWiringApplied,
-      initialVerificationTreeOid: verificationTreeOid,
-      applyCandidateTempWiring,
-      verification: verificationService(ctx),
+      input, sourceCtx, state, prepared, attempt, generation, wiringOptions,
+      livePriorLeafWiringDeltas, tempLeafWiringApplied, verificationTreeOid,
     });
-    if (detOutcome.kind === 'baseline-repaired') {
-      skipTempWiringRestore = detOutcome.skipTempWiringRestore;
-      return { kind: 'baseline-repaired' };
-    }
-    if (detOutcome.kind === 'failed') {
-      skipTempWiringRestore = detOutcome.skipTempWiringRestore;
-      return { kind: 'retry' };
+    if (detOutcome.kind === 'retry') return 'retry';
+    if (detOutcome.kind !== 'passed') {
+      restorePure = false; // The baseline path already installed the retained checkpoint or rebased edit.
+      if (detOutcome.kind === 'baseline-failed') throw detOutcome.error;
+      return 'baseline-repaired';
     }
 
-    const auditOutcome = await evaluateAndRunTaskAudit({
-      input,
-      sourceCtx,
-      state,
-      prepared,
+    deferredParallelTestRaceNote = detOutcome.deferredParallelTestRaceNote;
+    auditOutcome = await evaluateAndRunTaskAudit({
+      input, sourceCtx, state, prepared, attempt, generation, verificationTreeOid,
       allResults: detOutcome.allResults,
-      verificationTreeOid: detOutcome.verificationTreeOid,
-      attempt,
-      generation,
     });
-    skipTempWiringRestore = auditOutcome.skipTempWiringRestore;
-    if (auditOutcome.kind === 'retry') return { kind: 'retry' };
-    return {
-      kind: 'accept',
-      audited: auditOutcome.audited,
-      auditedPaths: auditOutcome.auditedPaths,
-      dischargedObligationIds: auditOutcome.dischargedObligationIds,
-      ...(detOutcome.deferredParallelTestRaceNote !== undefined
-        ? { deferredParallelTestRaceNote: detOutcome.deferredParallelTestRaceNote }
-        : {}),
-    };
+    if (auditOutcome.skipTempWiringRestore) restorePure = false;
+    if (auditOutcome.kind === 'retry') return 'retry';
   } catch (err) {
-    if (err instanceof Error && (err as Error & { skipTempWiringRestore?: boolean }).skipTempWiringRestore) {
-      skipTempWiringRestore = true;
-    }
-    verificationThrew = true;
-    verificationError = err;
+    originalError = err;
     throw err;
   } finally {
-    if ((tempLeafWiringApplied || temporaryLockfile) && !skipTempWiringRestore) {
+    if (restorePure) {
       await requireWorkspaceRestore(
         `task ${task.id} restore pure candidate after temporary leaf wiring`,
         () => candidate.restore(),
-        {
-          worktreePath,
-          ...(verificationThrew ? { originalError: verificationError } : {}),
-          logger: ctx.logger,
-        },
+        { worktreePath, originalError, logger: ctx.logger },
       );
     }
   }
-}
 
-async function buildAcceptedTaskResult(params: {
-  readonly input: RunTaskOnBranchInput;
-  readonly state: TaskAttemptState;
-  readonly prepared: PreparedTaskCandidate;
-  readonly dischargedObligationIds: readonly string[];
-  readonly attempt: number;
-  readonly audited: boolean;
-  readonly auditedPaths?: readonly string[];
-  readonly deferredParallelTestRaceNote?: string;
-}): Promise<RunTaskOnBranchResult> {
-  const { input, state, prepared, dischargedObligationIds, attempt, audited, auditedPaths, deferredParallelTestRaceNote } = params;
-  const { ctx } = input;
-  const { candidateTreeOid, authoredDelta, candidateEntries, effectiveWiringDelta } = prepared;
-
+  const attemptId = ctx.getActivity?.()?.attemptId;
+  if (attemptId !== undefined) ctx.ledger.recordAttempt(generation, {
+    attemptId, taskId: asTaskId(task.id), baseTreeOid: asTreeOid(state.checkpointTreeOid),
+    authoredTree: candidateTreeOid, status: 'passed',
+  });
+  const { audited, auditedPaths, dischargedObligationIds } = auditOutcome;
   let auditedFileBlobs: Record<string, string> | undefined;
   if (auditedPaths?.length) {
     const checked = new Set(auditedPaths.map(normPath));
-    const finalEntries = candidateEntries ?? (await ctx.gitRepo.readTreeEntries(candidateTreeOid));
+    const finalEntries = await candidate.entries();
     const blobs: Record<string, string> = {};
     for (const rel of [...authoredDelta.added, ...authoredDelta.modified]) {
       if (!checked.has(normPath(rel))) continue;

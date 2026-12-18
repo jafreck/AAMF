@@ -89,6 +89,41 @@ describe('CandidateWorkspace', () => {
     expect((await candidate.entries('wired')).has('node_modules/dependency/index.js')).toBe(false);
   });
 
+  it('projects cumulative resolver edits onto the pure base and rejects changes to owned temporary wiring', async () => {
+    const { git, candidate: base, path, set } = await setup();
+    await set('src/lib.rs', 'pure');
+    await set('src/remove.rs', 'old');
+    await base.snapshot();
+    await base.snapshotVerificationView(() => set('src/lib.rs', 'wired'));
+    await set('src/leaf.rs', 'first round');
+    await rm(join(path, 'src/remove.rs'));
+    const edit = new CandidateWorkspace(git, path);
+    const first = await edit.snapshotScoped('core', base, ['src'], rust);
+    expect(first.violation).toBeUndefined();
+    expect(await edit.read('src/lib.rs', 'wired')).toBe('wired');
+    expect(await edit.read('src/lib.rs')).toBe('pure');
+    expect((await edit.entries()).has('src/remove.rs')).toBe(false);
+
+    await set('src/lib.rs', 'edited wiring');
+    expect((await edit.snapshotScoped('core', base, ['src'], rust)).violation).toMatch(/temporary verification wiring/);
+    await git.materializeTreeToDir(first.treeOid, path);
+    expect(await readFile(join(path, 'src/leaf.rs'), 'utf8')).toBe('first round');
+    expect(await readFile(join(path, 'src/lib.rs'), 'utf8')).toBe('pure');
+  });
+
+  it('rejects symlink replacement and unowned deletions before overlay', async () => {
+    const { candidate, path, set } = await setup();
+    await set('src/other.rs', 'base');
+    await symlink('other.rs', join(path, 'src/link.rs'));
+    const base = await candidate.snapshot();
+    await rm(join(path, 'src/link.rs'));
+    await set('src/link.rs', 'new');
+    expect((await candidate.snapshotScoped('core', base, ['src'], rust)).violation).toMatch(/Symlinks.*src\/link.rs/);
+    const regular = await candidate.snapshot();
+    await rm(join(path, 'src/other.rs'));
+    expect((await candidate.snapshotScoped('core', regular, ['src/link.rs'], rust)).violation).toMatch(/outside allowed paths.*src\/other.rs/);
+  });
+
   it('distinguishes authored replacement characters from invalid UTF-8 bytes', async () => {
     const { candidate, path, set } = await setup();
     const source = '// \uFFFD\nfn main() {}\n';

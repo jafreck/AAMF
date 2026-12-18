@@ -1,99 +1,37 @@
-import { launchStageAgent, runWithSpan } from '../runtime/context.js';
-import type {
-  UnitEditFinalizeContext,
-  UnitRepairContext,
-  UnitResolverLaunchContext,
-} from '../runtime/capabilities.js';
 import { stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { launchStageAgent, runWithSpan } from '../runtime/context.js';
+import type { UnitRepairContext, UnitResolverLaunchContext } from '../runtime/capabilities.js';
 import type { AssembledPrompt } from '../../agents/index.js';
-import type { CompilationUnitSpec, DeclarativeWiringDelta, GateFinding } from '../../spec/index.js';
+import type { CompilationUnitSpec, GateFinding } from '../../spec/index.js';
 import { buildDiagnosticPack, formatDiagnosticExcerpt } from '../../verification/index.js';
 import { runPreparedUnitChecks } from '../../verification/workspace/prepare.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { requireWorkspaceRestore } from '../../util/error-policy.js';
-import { CandidateWorkspace } from '../../workspace/index.js';
-import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
-import { isPathInsidePrefix, overlayScopedDelta } from '../../workspace/paths.js';
+import { CandidateWorkspace, type CandidateView } from '../../workspace/index.js';
 
-export async function finalizeScopedUnitEdit(input: {
-  readonly ctx: UnitEditFinalizeContext;
-  readonly unit: CompilationUnitSpec;
+interface UnitCheckout {
   readonly worktreePath: string;
-  readonly baseTreeOid: string;
-  readonly allowedPaths: readonly string[];
-  readonly wiringDelta?: DeclarativeWiringDelta;
-  readonly wiringOptions?: DeclarativeWiringOptions;
-}): Promise<{
-  readonly treeOid: string;
-  readonly diffs: readonly { readonly path: string; readonly status: string }[];
-  readonly violation?: string;
-}> {
-  const { ctx, unit, worktreePath, baseTreeOid, allowedPaths, wiringDelta, wiringOptions } = input;
-  if (wiringDelta) {
-    await applyDeclarativeWiring(
-      worktreePath,
-      wiringDelta,
-      { added: [], modified: [], deleted: [] },
-      ctx.languagePack,
-      unit.targetPath,
-      ctx.logger,
-      wiringOptions,
-    );
-  }
-  const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher);
-  const treeOid = await candidate.snapshot({
-    baseTreeOid, manifestPack: ctx.languagePack, lockfiles: { ownedPaths: allowedPaths, expectedPaths: allowedPaths },
-  });
-  const diffs = await candidate.diff(baseTreeOid);
-  const violation = validateUnitScopedDiffs(unit, diffs, allowedPaths);
-  return { treeOid, diffs, ...(violation ? { violation } : {}) };
+  readonly cacheDir?: string;
+  readonly env: Readonly<Record<string, string>>;
 }
 
-export function validateUnitScopedDiffs(
-  unit: CompilationUnitSpec,
-  diffs: readonly { readonly path: string; readonly oldMode: string; readonly newMode: string }[],
-  allowedPaths: readonly string[],
-): string | undefined {
-  const symlinks: string[] = [];
-  const outside: string[] = [];
-  for (const d of diffs) {
-    if (d.newMode === '120000' || d.oldMode === '120000') {
-      symlinks.push(d.path);
-      continue;
-    }
-    const inAllowed = allowedPaths.some((p) => isPathInsidePrefix(d.path, p));
-    if (!inAllowed) {
-      outside.push(d.path);
-    }
-  }
-  if (symlinks.length > 0) {
-    return `Symlinks are prohibited in unit "${unit.id}": ${symlinks.join(', ')}`;
-  }
-  if (outside.length > 0) {
-    return `Task edited files outside allowed paths (${allowedPaths.join(', ')}): ${outside.join(', ')}`;
-  }
-  return undefined;
-}
-
-export async function launchUnitResolver(input: {
+export async function launchUnitResolver(input: UnitCheckout & {
   readonly ctx: UnitResolverLaunchContext;
   readonly subjectTree: string;
   readonly unitId: string;
   readonly generation: number;
   readonly prompt: AssembledPrompt;
-  readonly worktreePath: string;
   readonly writablePaths?: readonly string[];
-  readonly cacheDir?: string;
-  readonly env: Readonly<Record<string, string>>;
   readonly attempt: number;
   readonly label: string;
   readonly meta?: Readonly<Record<string, unknown>>;
 }) {
+  const { ctx, unitId, label, meta, worktreePath, cacheDir, env, generation, prompt, subjectTree, attempt } = input;
   const writablePaths = input.writablePaths && await Promise.all(input.writablePaths.map(async (path) => {
-    if (!isPathInsideRoot(input.worktreePath, path)) throw new Error(`Repair path outside worktree: ${path}`);
+    if (!isPathInsideRoot(worktreePath, path)) throw new Error(`Repair path outside worktree: ${path}`);
     let current = path;
-    while (current !== input.worktreePath) {
+    while (current !== worktreePath) {
       try {
         await stat(current);
         return current;
@@ -104,45 +42,36 @@ export async function launchUnitResolver(input: {
     }
     return current;
   }));
-  return runWithSpan(
-    input.ctx,
-    {
-      stage: 3,
-      kind: 'unit-resolver',
-      unitId: input.unitId,
-      label: input.label,
-      ...(input.meta ? { meta: input.meta } : {}),
-    },
-    () =>
-      launchStageAgent(input.ctx, {
-        role: 'resolver',
-        stage: 3,
-        generation: input.generation,
-        prompt: input.prompt,
-        subjectTree: input.subjectTree,
-        workspace: { path: input.worktreePath, cacheDir: input.cacheDir, env: input.env, writablePaths },
-        unitId: input.unitId,
-        attempt: input.attempt,
-      }),
-  );
+  return runWithSpan(ctx, { stage: 3, kind: 'unit-resolver', unitId, label, meta }, () =>
+    launchStageAgent(ctx, {
+      role: 'resolver', stage: 3, generation, prompt, subjectTree, unitId, attempt,
+      workspace: { path: worktreePath, cacheDir, env, writablePaths },
+    }));
+}
+
+export function runUnitHealth(
+  ctx: UnitRepairContext, generation: number, unit: CompilationUnitSpec, candidate: CandidateWorkspace,
+  checkout: Pick<UnitCheckout, 'env' | 'cacheDir'>, scope: { kind: 'task' | 'unit'; id: string },
+  namePrefix: string,
+) {
+  return runPreparedUnitChecks(ctx, generation, { stage: 3, ...scope }, {
+    unit, worktreePath: candidate.worktreePath, treeOid: candidate.pureTreeOid, namePrefix, tier: 1,
+    env: checkout.env, cacheDir: checkout.cacheDir,
+    readUnitFile: path => candidate.readUnitFile(unit.targetPath, path, 'wired'),
+  }, candidate.wiredTreeOid);
 }
 
 /**
- * Shared bounded unit-scoped resolver loop (max 2 rounds, no `apiChangeRequest`
- * dispatch). Validates diffs strictly inside `unit.targetPath`, runs `unitBuild`
- * + `unitTest`, overlays ONLY the resolver's diffs onto `pureTreeOid` (zero
- * temp-wiring leakage), and fails closed by restoring `pureTreeOid` on error.
+ * Bounded local repair cannot dispatch API requests or edit temporary wiring.
+ * Each round builds on the last valid edit, but ownership and pure-tree overlay
+ * always use the original wired base, so partial progress survives retries.
  */
-async function runBoundedUnitResolver(input: {
+export async function runBoundedUnitResolver(input: Pick<UnitCheckout, 'env' | 'cacheDir'> & {
   readonly ctx: UnitRepairContext;
   readonly unit: CompilationUnitSpec;
   readonly label: string;
   readonly gatePrefix: string;
-  readonly worktreePath: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly cacheDir?: string;
-  readonly pureTreeOid: string;
-  readonly wiredTreeOid: string;
+  readonly base: CandidateWorkspace;
   readonly extraSections: Readonly<Record<string, string>>;
   readonly initialReason: string;
   readonly initialCommandOutput: string;
@@ -150,173 +79,78 @@ async function runBoundedUnitResolver(input: {
   readonly requireDiff?: boolean;
   readonly allowedPaths?: readonly string[];
 }): Promise<string> {
-  const { ctx, unit, label, gatePrefix, worktreePath, env, cacheDir, pureTreeOid, wiredTreeOid } = input;
+  const { ctx, unit, label, gatePrefix, env, cacheDir, base } = input;
+  const { worktreePath } = base;
   const generation = ctx.getGeneration();
   const maxRounds = 2;
-  let currentWiredTreeOid = wiredTreeOid;
-  let lastError = input.initialReason;
-  let lastCommandOutput: string | undefined = input.initialCommandOutput;
-  let lastFindings: readonly GateFinding[] | undefined = input.initialFindings;
-  const temporaryPaths = new Set((await ctx.gitRepo.diffTrees(pureTreeOid, wiredTreeOid)).map((d) => d.path));
-
-  for (let round = 1; round <= maxRounds; round++) {
-    const prompt = await ctx.promptAssembler.assemble({
-      role: 'resolver',
-      resolverProfile: 'local',
-      unitId: unit.id,
-      taskContext: { targetFiles: input.allowedPaths ?? [unit.targetPath], extraSections: input.extraSections },
-      diagnosticPack: {
-        attempt: round,
-        reason: `${label} for unit "${unit.id}" (round ${round}/${maxRounds}): ${lastError}`,
-        commandOutput: lastCommandOutput ?? lastError,
-        ...(lastFindings && lastFindings.length > 0 ? { findings: lastFindings } : {}),
-      },
-    });
-    const resolved = await launchUnitResolver({
-      ctx,
-      subjectTree: currentWiredTreeOid,
-      unitId: unit.id,
-      generation,
-      prompt,
-      worktreePath,
-      cacheDir,
-      env,
-      attempt: round,
-      label: `${label}: ${unit.id} (round ${round}/${maxRounds})`,
-      meta: { round, phase: gatePrefix },
-    }).catch(async (error: unknown) => {
-      await requireWorkspaceRestore(
-        `${label} pure-tree restore after terminal dispatch failure for unit "${unit.id}"`,
-        () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
-        { worktreePath, originalError: error, logger: ctx.logger },
-      );
-      throw error;
-    });
-    const disposition = ctx.migrationPolicy.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
-    if (disposition === 'cancelled') {
-      const cancelError = new Error(
-        `${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`,
-      );
-      await requireWorkspaceRestore(
-        `${label} pure-tree restore on cancellation for unit "${unit.id}"`,
-        () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
-        { worktreePath, originalError: cancelError, logger: ctx.logger },
-      );
-      throw cancelError;
-    }
-    if (disposition === 'skip') {
-      lastError = resolved.ok ? 'Resolver skipped' : resolved.error;
-      lastCommandOutput = undefined;
-      lastFindings = undefined;
-      await requireWorkspaceRestore(
-        `${label} wired-tree restore after skipped round for unit "${unit.id}"`,
-        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
-        { worktreePath, logger: ctx.logger },
-      );
-      continue;
-    }
-    if (disposition === 'reject-api') {
-      lastError = `apiChangeRequest is disallowed during ${label} for unit "${unit.id}"; all fixes must stay inside "${unit.targetPath}"`;
-      lastCommandOutput = undefined;
-      lastFindings = undefined;
-      ctx.logger.warn(lastError);
-      await requireWorkspaceRestore(
-        `${label} wired-tree restore after rejected apiChangeRequest for unit "${unit.id}"`,
-        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
-        { worktreePath, logger: ctx.logger },
-      );
-      continue;
-    }
-
-    const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher);
-    const candidateWiredTreeOid = await candidate.snapshot({
-      baseTreeOid: wiredTreeOid, manifestPack: ctx.languagePack,
-      lockfiles: { ownedPaths: input.allowedPaths ?? [unit.targetPath], expectedPaths: input.allowedPaths ?? [unit.targetPath] },
-    });
-    const diffs = await candidate.diff(wiredTreeOid);
-    const roundDiffs = await candidate.diff(currentWiredTreeOid);
-    const temporaryEdits = diffs.filter((d) => temporaryPaths.has(d.path)).map((d) => d.path);
-    const violation = validateUnitScopedDiffs(unit, diffs, input.allowedPaths ?? [unit.targetPath])
-      ?? (temporaryEdits.length > 0
-        ? `Resolver edited temporary verification wiring in unit "${unit.id}": ${temporaryEdits.join(', ')}`
-        : undefined);
-    if (violation || (input.requireDiff && diffs.length === 0) || (!resolved.ok && roundDiffs.length === 0)) {
-      lastError =
-        violation
-        ?? (!resolved.ok ? resolved.error : `Resolver produced no edits inside "${unit.targetPath}"`);
-      lastCommandOutput = undefined;
-      lastFindings = undefined;
-      ctx.logger.warn(`${label} round ${round}/${maxRounds} for unit "${unit.id}": ${lastError}`);
-      await requireWorkspaceRestore(
-        `${label} wired-tree restore after invalid edit for unit "${unit.id}"`,
-        () => ctx.gitRepo.materializeTreeToDir(currentWiredTreeOid, worktreePath),
-        { worktreePath, logger: ctx.logger },
-      );
-      continue;
-    }
-
-    const evolvedPureTreeOid = await overlayScopedDelta(ctx.gitRepo, wiredTreeOid, candidateWiredTreeOid, pureTreeOid, input.allowedPaths ?? [unit.targetPath]);
-    const gates = await runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'unit', id: unit.id }, {
-      unit,
-      worktreePath,
-      treeOid: evolvedPureTreeOid,
-      readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path),
-      env,
-      cacheDir,
-      namePrefix: gatePrefix,
-      tier: 1,
-      includeLint: false,
-    }, candidateWiredTreeOid);
-    const results = gates.results;
-    if (gates.passed) {
-      await requireWorkspaceRestore(
-        `${label} pure-tree restore after passing repair for unit "${unit.id}"`,
-        () => ctx.gitRepo.materializeTreeToDir(evolvedPureTreeOid, worktreePath),
-        { worktreePath, logger: ctx.logger },
-      );
-      return evolvedPureTreeOid;
-    }
-
-    currentWiredTreeOid = candidateWiredTreeOid;
-    const pack = buildDiagnosticPack(results.filter((result) => !result.passed));
-    const excerpt = formatDiagnosticExcerpt(pack);
-    ctx.logger.warn(
-      `${label} round ${round}/${maxRounds} for unit "${unit.id}" failed gates: ${pack.summary}${excerpt ? ` | ${excerpt}` : ''}`,
-    );
-    lastError = pack.summary;
-    lastCommandOutput = pack.commandOutput;
-    lastFindings = pack.findings;
-  }
-
-  const exhaustError = new Error(
-    `${label} failed for unit "${unit.id}" after ${maxRounds} round(s): ${lastError}`,
+  const allowedPaths = input.allowedPaths ?? [unit.targetPath];
+  let current = base;
+  let reason = input.initialReason;
+  let commandOutput: string | undefined = input.initialCommandOutput;
+  let findings = input.initialFindings;
+  const restore = (candidate: CandidateWorkspace, view: CandidateView, originalError?: unknown) => requireWorkspaceRestore(
+    `${label} ${view}-tree restore for unit "${unit.id}"`,
+    () => candidate.restore(view),
+    { worktreePath, originalError, logger: ctx.logger },
   );
-  await requireWorkspaceRestore(
-    `${label} pure-tree restore after exhausting rounds for unit "${unit.id}"`,
-    () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
-    { worktreePath, originalError: exhaustError, logger: ctx.logger },
-  );
-  throw exhaustError;
-}
 
-/** Unit repair policy: bounded resolver, strict ownership, pure-tree overlay, and fail-closed restoration. */
-export class UnitRepairEngine {
-  constructor(private readonly ctx: UnitRepairContext) {}
+  try {
+    for (let round = 1; round <= maxRounds; round++) {
+      const subjectTree = current.wiredTreeOid;
+      const prompt = await ctx.promptAssembler.assemble({
+        role: 'resolver', resolverProfile: 'local', unitId: unit.id,
+        taskContext: { targetFiles: allowedPaths, extraSections: input.extraSections },
+        diagnosticPack: {
+          attempt: round, reason: `${label} for unit "${unit.id}" (round ${round}/${maxRounds}): ${reason}`,
+          commandOutput: commandOutput ?? reason,
+          ...(findings?.length ? { findings } : {}),
+        },
+      });
+      const resolved = await launchUnitResolver({
+        ctx, subjectTree, unitId: unit.id, generation, prompt, worktreePath, cacheDir, env,
+        attempt: round, label: `${label}: ${unit.id} (round ${round}/${maxRounds})`, meta: { round, phase: gatePrefix },
+      });
+      const disposition = ctx.migrationPolicy.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
+      if (disposition === 'cancelled') {
+        throw new Error(`${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
+      }
+      commandOutput = undefined;
+      findings = undefined;
+      if (disposition !== 'candidate') {
+        reason = disposition === 'reject-api'
+          ? `apiChangeRequest is disallowed during ${label} for unit "${unit.id}"; all fixes must stay inside "${unit.targetPath}"`
+          : resolved.ok ? 'Resolver skipped' : resolved.error;
+        if (disposition === 'reject-api') ctx.logger.warn(reason);
+        await restore(current, 'wired');
+        continue;
+      }
 
-  launch(input: Omit<Parameters<typeof launchUnitResolver>[0], 'ctx'>) {
-    return launchUnitResolver({ ...input, ctx: this.ctx });
+      const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher);
+      const { violation, diffs } = await candidate.snapshotScoped(unit.id, base, allowedPaths, ctx.languagePack);
+      const noProgress = !resolved.ok && !(await candidate.diff(subjectTree, 'wired')).length;
+      if (violation || (input.requireDiff && !diffs.length) || noProgress) {
+        reason = violation ?? (!resolved.ok ? resolved.error : `Resolver produced no edits inside "${unit.targetPath}"`);
+        ctx.logger.warn(`${label} round ${round}/${maxRounds} for unit "${unit.id}": ${reason}`);
+        await restore(current, 'wired');
+        continue;
+      }
+
+      const gates = await runUnitHealth(ctx, generation, unit, candidate, input, { kind: 'unit', id: unit.id }, gatePrefix);
+      if (gates.passed) {
+        await restore(candidate, 'pure');
+        return candidate.pureTreeOid;
+      }
+      current = candidate;
+      const pack = buildDiagnosticPack(gates.failedResults);
+      const excerpt = formatDiagnosticExcerpt(pack);
+      ctx.logger.warn(`${label} round ${round}/${maxRounds} for unit "${unit.id}" failed gates: ${pack.summary}${excerpt ? ` | ${excerpt}` : ''}`);
+      reason = pack.summary;
+      commandOutput = pack.commandOutput;
+      findings = pack.findings;
+    }
+    throw new Error(`${label} failed for unit "${unit.id}" after ${maxRounds} round(s): ${reason}`);
+  } catch (error) {
+    await restore(base, 'pure', error);
+    throw error;
   }
-
-  bounded(input: Omit<Parameters<typeof runBoundedUnitResolver>[0], 'ctx'>) {
-    return runBoundedUnitResolver({ ...input, ctx: this.ctx });
-  }
-
-  finalize(input: Omit<Parameters<typeof finalizeScopedUnitEdit>[0], 'ctx'>) {
-    return finalizeScopedUnitEdit({ ...input, ctx: this.ctx });
-  }
-
-  validate(unit: CompilationUnitSpec, diffs: Parameters<typeof validateUnitScopedDiffs>[1], allowedPaths: readonly string[]) {
-    return validateUnitScopedDiffs(unit, diffs, allowedPaths);
-  }
-
 }

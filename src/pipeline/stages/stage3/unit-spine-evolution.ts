@@ -1,10 +1,10 @@
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
-import { UnitRepairEngine } from '../../units/repair.js';
-import { applyTemporaryUnitWiring } from '../../units/wiring.js';
+import { runBoundedUnitResolver } from '../../units/repair.js';
+import { wireUnitCandidate } from '../../units/wiring.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import type { CompilationUnitSpec, UnitWipWiringEntry } from '../../../spec/index.js';
-import { CandidateWorkspace, type UnitLocalMergeQueue, type WorktreeLease } from '../../../workspace/index.js';
+import type { UnitLocalMergeQueue, WorktreeLease } from '../../../workspace/index.js';
 import { StepBDrainStopError } from './task.js';
 
 const MAX_COALESCED_SPINE_EVOLUTIONS = 4;
@@ -71,26 +71,17 @@ async function evolveWideUnitSpineBatchImpl(input: SpineEvolutionInput): Promise
     const evolved = await localQueue.applyUnitEvolution({
       evolve: async ({ currentTreeOid }) =>
         withWorktreeLease(async (tempLease) => {
-          await ctx.gitRepo.materializeTreeToDir(currentTreeOid, tempLease.path);
-          const candidate = new CandidateWorkspace(ctx.gitRepo, tempLease.path, ctx.excludeMatcher, currentTreeOid);
-          const wired = await candidate.snapshotVerificationView(() => applyTemporaryUnitWiring({
-            ctx,
-            worktreePath: tempLease.path,
-            unitTargetPath: unit.targetPath,
-            treeOid: currentTreeOid,
-            wiringDeltas: getWiringEntries().map((e) => e.delta),
-            options: wiringOptions,
-          }));
+          const wired = await wireUnitCandidate(
+            ctx, tempLease.path, unit.targetPath, currentTreeOid, getWiringEntries().map(e => e.delta), wiringOptions,
+          );
 
-          const evolvedPureTreeOid = await new UnitRepairEngine(ctx).bounded({
-            unit,
+          const evolvedPureTreeOid = await runBoundedUnitResolver({
+            ctx, unit,
             label: 'Intra-unit spine evolution',
             gatePrefix: 'spine-evo',
-            worktreePath: tempLease.path,
+            base: wired.candidate,
             env: tempLease.env,
             cacheDir: tempLease.cacheDir,
-            pureTreeOid: currentTreeOid,
-            wiredTreeOid: wired.treeOid,
             requireDiff: true,
             extraSections: {
               'Intra-Unit Spine Evolution Request': [

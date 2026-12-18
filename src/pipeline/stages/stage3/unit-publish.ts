@@ -1,5 +1,5 @@
 import { runWithSpan } from '../../runtime/context.js';
-import { UnitRepairEngine } from '../../units/repair.js';
+import { launchUnitResolver } from '../../units/repair.js';
 import { normalizeSourcePath } from '../../../analysis/index.js';
 import { asTreeOid, type EvidenceClass, type GateFinding, type GateResult, type ReceiptUnitMetadata, type UnitCertificate } from '../../../spec/index.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
@@ -156,7 +156,8 @@ export async function publishCertifiedUnit(
               findings: pack.findings,
             },
           });
-          const resolved = await new UnitRepairEngine(ctx).launch({
+          const resolved = await launchUnitResolver({
+            ctx,
             subjectTree: rebaseCtx.treeOid,
             unitId: unit.id,
             generation,

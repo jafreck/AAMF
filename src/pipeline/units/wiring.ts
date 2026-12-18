@@ -5,6 +5,34 @@ import type { Logger } from '../../logging/logger.js';
 import type { GitTreeEntryReader } from '../../workspace/git-repo.js';
 import { isPathInsidePrefix } from '../../workspace/paths.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../languages/wiring.js';
+import { CandidateWorkspace } from '../../workspace/candidate.js';
+import type { UnitEditFinalizeContext } from '../runtime/capabilities.js';
+
+/** A freshly snapshotted edit is already materialized; a pinned tree must be checked out first. */
+export async function wireUnitCandidate(
+  ctx: UnitEditFinalizeContext, worktreePath: string, unitTargetPath: string,
+  base: string | CandidateWorkspace, wiringDeltas: readonly DeclarativeWiringDelta[],
+  options?: DeclarativeWiringOptions, activeWiringDelta?: { delta: DeclarativeWiringDelta; authoredDelta: AuthoredDelta },
+) {
+  const candidate = typeof base === 'string'
+    ? new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, base)
+    : base;
+  const view = await candidate.snapshotVerificationView(async () => applyTemporaryUnitWiring({
+    ctx, worktreePath, unitTargetPath, treeOid: candidate.pureTreeOid,
+    treeEntries: ctx.languagePack.syncModuleTree ? await candidate.entries() : undefined,
+    wiringDeltas, options, activeWiringDelta,
+  }), { worktreeIsPure: typeof base !== 'string' });
+  return { candidate, ...view };
+}
+
+export async function applyUnitEditWiring(
+  ctx: TemporaryUnitWiringContext, worktreePath: string, unitTargetPath: string,
+  delta: DeclarativeWiringDelta | undefined, options?: DeclarativeWiringOptions,
+) {
+  if (delta) await applyDeclarativeWiring(
+    worktreePath, delta, { added: [], modified: [], deleted: [] }, ctx.languagePack, unitTargetPath, ctx.logger, options,
+  );
+}
 
 export interface TemporaryUnitWiringContext {
   readonly gitRepo: GitTreeEntryReader;
@@ -40,15 +68,7 @@ export async function applyTemporaryUnitWiring(input: {
   let manifestWiringApplied = false;
 
   for (const delta of wiringDeltas) {
-    await applyDeclarativeWiring(
-      worktreePath,
-      delta,
-      { added: [], modified: [], deleted: [] },
-      ctx.languagePack,
-      unitTargetPath,
-      ctx.logger,
-      options,
-    );
+    await applyUnitEditWiring(ctx, worktreePath, unitTargetPath, delta, options);
     applied = true;
     if (hasManifestWiring(delta)) manifestWiringApplied = true;
   }

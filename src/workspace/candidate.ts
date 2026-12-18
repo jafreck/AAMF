@@ -1,13 +1,14 @@
 import { posix } from 'node:path';
-import type { GateResult } from '../spec/contracts.js';
+import type { GateFinding, GateResult } from '../spec/contracts.js';
 import { asCommitOid, asTreeOid, type CommitOid, type TreeOid } from '../spec/ids.js';
 import type { ExcludeMatcher, TreeDiffEntry, TreeEntry, WorkspaceGitRepo } from './git-repo.js';
 import { isManifestPath, snapshotWithManifestAwareLockfiles, type ManifestPack } from './manifests.js';
-import { normalizeGitPath } from './paths.js';
+import { isPathInsidePrefix, normalizeGitPath, overlayScopedDelta } from './paths.js';
 import type { SnapshotLockfileOptions } from './lockfiles.js';
 
 export type CandidateGit = Pick<WorkspaceGitRepo,
-  'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'readBlobBytes' | 'materializeTreeToDir' | 'diffTrees' | 'diffTreesPatch'>;
+  'writeTreeFromDir' | 'readTreeEntries' | 'readBlob' | 'readBlobBytes' | 'materializeTreeToDir' |
+  'buildTreeFromEntries' | 'diffTrees' | 'diffTreesPatch'>;
 
 export type CandidateView = 'pure' | 'wired';
 
@@ -263,20 +264,60 @@ export class CandidateWorkspace {
     });
   }
 
-  async snapshot(options: CandidateSnapshotOptions = {}): Promise<TreeOid> {
-    const baseTreeOid = options.baseTreeOid ?? this.pure;
-    const rawTreeOid = options.lockfiles && baseTreeOid
+  private async capture({ baseTreeOid, lockfiles, manifestPack }: CandidateSnapshotOptions): Promise<TreeOid> {
+    const rawTreeOid = lockfiles && baseTreeOid
       ? (await snapshotWithManifestAwareLockfiles({
           gitRepo: this.git, excludeMatcher: this.excludeMatcher,
-          languagePack: options.manifestPack ?? { manifestNames: [], manifestExtensions: [] },
-        }, baseTreeOid, this.worktreePath, options.lockfiles)).treeOid
+          languagePack: manifestPack ?? { manifestNames: [], manifestExtensions: [] },
+        }, baseTreeOid, this.worktreePath, lockfiles)).treeOid
       : await this.git.writeTreeFromDir(this.worktreePath, this.excludeMatcher);
-    const treeOid = asTreeOid(rawTreeOid);
+    return asTreeOid(rawTreeOid);
+  }
+
+  async snapshot(options: CandidateSnapshotOptions = {}): Promise<TreeOid> {
+    const baseTreeOid = options.baseTreeOid ?? this.pure;
+    const treeOid = await this.capture({ ...options, baseTreeOid });
     this.pure = treeOid;
     this.base = baseTreeOid !== undefined ? asTreeOid(baseTreeOid) : undefined;
     this.wired = undefined;
     this.pruneEntryIndexes();
     return treeOid;
+  }
+
+  /** Check the complete observed edit, including deletions and mode changes, before any scoped overlay. */
+  async snapshotScoped(
+    unitId: string, base: string | CandidateWorkspace, allowedPaths: readonly string[], manifestPack: ManifestPack,
+    findings?: readonly GateFinding[],
+  ) {
+    const baseTreeOid = typeof base === 'string' ? base : base.wiredTreeOid;
+    const pureBase = typeof base === 'string' ? base : base.pureTreeOid;
+    const observed = await this.capture({
+      baseTreeOid, manifestPack, lockfiles: { ownedPaths: allowedPaths, expectedPaths: allowedPaths, findings },
+    });
+    const diffs = await this.git.diffTrees(baseTreeOid, observed);
+    const symlinks = diffs.filter(d => d.newMode === '120000' || d.oldMode === '120000');
+    const outside = diffs.filter(d => !allowedPaths.some(path => isPathInsidePrefix(d.path, path)));
+    let violation = symlinks.length
+      ? `Symlinks are prohibited in unit "${unitId}": ${symlinks.map(d => d.path).join(', ')}`
+      : outside.length
+        ? `Task edited files outside allowed paths (${allowedPaths.join(', ')}): ${outside.map(d => d.path).join(', ')}`
+        : undefined;
+
+    // A resolver edits a wired checkout. Reject changes to the overlay itself,
+    // even inside the unit, and project only the observed edit onto the pure base.
+    const wired = baseTreeOid !== pureBase;
+    if (wired) {
+      const temporary = new Set((await this.git.diffTrees(pureBase, baseTreeOid)).map(d => d.path));
+      const edited = diffs.filter(d => temporary.has(d.path)).map(d => d.path);
+      if (edited.length) violation ??= `Resolver edited temporary verification wiring in unit "${unitId}": ${edited.join(', ')}`;
+    }
+    this.pure = violation ? asTreeOid(pureBase) : wired
+      ? asTreeOid(await overlayScopedDelta(this.git, baseTreeOid, observed, pureBase, allowedPaths))
+      : observed;
+    this.base = asTreeOid(pureBase);
+    this.wired = wired ? observed : undefined;
+    this.pruneEntryIndexes();
+    return { treeOid: this.pureTreeOid, diffs, violation };
   }
 
   /** Skip materialization only if the checkout still matches the pure snapshot. */

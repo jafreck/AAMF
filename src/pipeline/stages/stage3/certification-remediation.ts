@@ -169,7 +169,7 @@ export async function runAuditRemediationRound(params: {
           );
           const lease = await ensureLease(candidate);
           await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
-          const det = await runDeterministicGates(lease.path, candidate, lease.env, lease.cacheDir);
+          const det = await runDeterministicGates(lease, candidate);
           if (det.passed) {
             overlayPassed = true;
             runtime.activeTreeOid = candidate;
@@ -217,7 +217,7 @@ export async function runAuditRemediationRound(params: {
       if (mergedTree !== runtime.activeTreeOid) {
         const lease = await ensureLease(mergedTree);
         await ctx.gitRepo.materializeTreeToDir(mergedTree, lease.path);
-        const mergedDet = await runDeterministicGates(lease.path, mergedTree, lease.env, lease.cacheDir);
+        const mergedDet = await runDeterministicGates(lease, mergedTree);
         if (!mergedDet.passed) {
           ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} regressed combined verification; preserving candidate ${outcome.treeOid}`);
           await recordFailure(idx, buildDiagnosticPack(mergedDet.failedResults).summary, outcome.treeOid);

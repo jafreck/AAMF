@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { PipelineContext } from '../../runtime/context.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import { UnitRepairEngine } from '../../units/repair.js';
-import { applyTemporaryUnitWiring } from '../../units/wiring.js';
+import { runBoundedUnitResolver, runUnitHealth } from '../../units/repair.js';
+import { wireUnitCandidate } from '../../units/wiring.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import {
@@ -18,8 +18,7 @@ import {
   formatDiagnosticExcerpt,
 } from '../../../verification/index.js';
 import { runWithSpan } from '../../runtime/context.js';
-import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
-import { CandidateWorkspace, StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
+import { StaleUnitEpochError, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
 import { ensureDir } from '../../../util/fs.js';
 import {
@@ -232,13 +231,11 @@ function createStepBBaselineRepairHandler(params: {
       if (!owner && seam.length === 0) return undefined;
       const ownedPaths = owner?.ownedPaths.filter((owned) => paths.some((path) => isPathInsidePrefix(path, owned))) ?? seam;
       const base = localQueue.getTip();
-      await ctx.gitRepo.materializeTreeToDir(base.treeOid, leafLease.path);
-      await applyTemporaryUnitWiring({ ctx, worktreePath: leafLease.path, unitTargetPath: unit.targetPath, treeOid: base.treeOid, wiringDeltas: getPriorLeafWiringDeltas(), options: wiringOptions });
-      const wired = await ctx.gitRepo.writeTreeFromDir(leafLease.path, ctx.excludeMatcher);
+      const wired = await wireUnitCandidate(ctx, leafLease.path, unit.targetPath, base.treeOid, getPriorLeafWiringDeltas(), wiringOptions);
       const pack = buildDiagnosticPack([result]);
-      const repaired = await new UnitRepairEngine(ctx).bounded({
-        unit, label: 'Shared baseline repair', gatePrefix: 'baseline-repair', worktreePath: leafLease.path,
-        env: leafLease.env, cacheDir: leafLease.cacheDir, pureTreeOid: base.treeOid, wiredTreeOid: wired,
+      const repaired = await runBoundedUnitResolver({
+        ctx, unit, label: 'Shared baseline repair', gatePrefix: 'baseline-repair',
+        env: leafLease.env, cacheDir: leafLease.cacheDir, base: wired.candidate,
         extraSections: { 'Shared Baseline': 'Repair only the attributed owning task or shared seam; do not modify the innocent leaf.' },
         initialReason: `Shared baseline failure: ${pack.summary}`, initialCommandOutput: pack.commandOutput ?? '',
         initialFindings: result.findings, requireDiff: true, allowedPaths: ownedPaths,
@@ -277,23 +274,15 @@ async function rebaseAndVerifyStaleLeaf(params: {
   const rebasedLeafTreeOid = await overlayScopedDelta(
     ctx.gitRepo, leafBaseTreeOid, activeLeafRes.treeOid, freshTip.treeOid, leafAllowedPaths,
   );
-  await ctx.gitRepo.materializeTreeToDir(rebasedLeafTreeOid, leafLease.path);
-  const rebasedCandidate = new CandidateWorkspace(ctx.gitRepo, leafLease.path, ctx.excludeMatcher, rebasedLeafTreeOid);
-  const wired = await rebasedCandidate.snapshotVerificationView(() => applyTemporaryUnitWiring({
-    ctx, worktreePath: leafLease.path, unitTargetPath: unit.targetPath, treeOid: rebasedLeafTreeOid,
-    wiringDeltas: getPriorLeafWiringDeltas(),
-    ...(activeLeafRes.wiringDelta ? { activeWiringDelta: { delta: activeLeafRes.wiringDelta, authoredDelta: activeLeafRes.authoredDelta } } : {}),
-    options: wiringOptions,
-  }));
+  const { candidate } = await wireUnitCandidate(
+    ctx, leafLease.path, unit.targetPath, rebasedLeafTreeOid, getPriorLeafWiringDeltas(), wiringOptions,
+    activeLeafRes.wiringDelta ? { delta: activeLeafRes.wiringDelta, authoredDelta: activeLeafRes.authoredDelta } : undefined,
+  );
 
   const health = await runWithSpan(ctx, {
     stage: 3, kind: 'unit-wip-health', unitId: unit.id, taskId: task.id, generation, label: `Rebased leaf health: ${task.id}`,
-  }, () => runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'task', id: task.id }, {
-    unit, worktreePath: leafLease.path, treeOid: rebasedLeafTreeOid,
-    readUnitFile: (path) => rebasedCandidate.readUnitFile(unit.targetPath, path, 'wired'),
-    env: leafLease.env, cacheDir: leafLease.cacheDir, namePrefix: 'wip-health', tier: 1,
-  }, wired.treeOid));
-  await rebasedCandidate.restore();
+  }, () => runUnitHealth(ctx, generation, unit, candidate, leafLease, { kind: 'task', id: task.id }, 'wip-health'));
+  await candidate.restore();
 
   if (health.passed) {
     const rebasedDiffs = await ctx.gitRepo.diffTrees(freshTip.treeOid, rebasedLeafTreeOid);

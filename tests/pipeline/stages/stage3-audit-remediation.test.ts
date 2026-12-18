@@ -1090,7 +1090,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         resolverPrompts.push(req.prompt);
         const p1 = await readFile(join(req.cwd, 'crates/core/src/mod_01.rs'), 'utf-8');
         await writeTargetFile(req.cwd, 'crates/core/src/mod_01.rs', `// FIXED_S1\n${p1}`);
-        // Create a #[cfg(test)]-only file wired via #[path] in a test module; finalizeScopedUnitEdit
+        // Create a #[cfg(test)]-only file wired via #[path] in a test module; resolveUnitEdit
         // must NOT overwrite actions/mod.rs with an unconditional `pub mod parity_tests;`.
         await writeTargetFile(req.cwd, 'crates/core/src/actions/mod.rs', 'pub fn run() {}\n');
         await writeTargetFile(req.cwd, 'crates/core/src/actions/parity_tests.rs', '#[test] fn parity() {}\n');
