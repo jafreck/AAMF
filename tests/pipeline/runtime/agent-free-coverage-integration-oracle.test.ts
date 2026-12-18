@@ -2,6 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
+import { DEFAULT_FLOW_ID } from '../../../src/pipeline/flow.js';
 import { writeFixture } from '../../helpers/migration-fixture.js';
 import { processResult } from '../../helpers/scripted-migration-io.js';
 import { audit, blob, cert, checks, content, coverageHarness, implement, port, ports, source, text } from './coverage-integration-fixture.js';
@@ -103,6 +104,7 @@ it('27: fresh resumes reuse a retry-only change but rerun material profile chang
     const material = parseMigrationSpec({
       ...retry, target: { ...retry.target, commands: { ...retry.target.commands, build: 'coverage-build revised' } },
     });
+    h.discardCursor(DEFAULT_FLOW_ID);
     await expect(h.runtime({}, material).resume(stop)).resolves.toMatchObject(sameRun);
     const after = cold();
     expect(after).toHaveLength(2);

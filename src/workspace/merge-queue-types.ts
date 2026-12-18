@@ -11,7 +11,6 @@ import type {
   GateResult,
   PromotionReceipt,
   ReceiptUnitMetadata,
-  SafePointRecord,
 } from '../spec/contracts.js';
 import type { CommitOid, TreeOid, UnitId } from '../spec/ids.js';
 import type { PublishedCandidate, VerifiedCandidate } from './candidate.js';
@@ -150,10 +149,7 @@ interface UnitBranchMergeCandidateBase {
   }) => ReceiptUnitMetadata;
   readonly initialGateResults?: readonly GateResult[];
   readonly allowProvisionalAuditDebt?: boolean;
-  readonly recordSafeCut?: {
-    readonly nextCutName: () => string;
-    readonly onRecorded?: (safePoint: SafePointRecord) => void;
-  };
+  readonly recordSafeCut?: true;
   readonly prerequisiteReceipts?: readonly string[];
   readonly cacheKey?: string;
   readonly signal?: AbortSignal;

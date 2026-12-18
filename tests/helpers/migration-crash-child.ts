@@ -23,6 +23,7 @@ const pause = async (event: { opId?: string; commitOid?: string }) => {
 };
 const fixture = await createMigrationFixture(root, 'typescript', action === 'interrupt');
 const finalRoleRepair = cut === 'stage5.final-role-repair.after-commit';
+const acceptance = cut === 'stage5.before-acceptance' || cut === 'stage5.after-acceptance';
 const repairStage = cut === 'stage4.serial-repair.after-commit' ? 4 : cut === 'stage5.cold-repair.after-commit' || finalRoleRepair ? 5 : undefined;
 const repairScope = repairStage === 4 ? 'stage4-oracle-cold-' : finalRoleRepair ? 'stage5-final-doc-writer-cold-' : 'stage5-verified-cold-';
 if (action === 'resume') {
@@ -48,13 +49,10 @@ if (action === 'resume') {
       if (output?.verdicts?.length !== 1) throw new Error('Expected exactly one Stage 4 source-parity verdict');
       return { output };
     });
-  } else if (cut !== 'stage5.after-verified') {
-    fixture.audit(5, cut === 'stage5.before-doc-writer' ? 2 : 1);
+  } else if (cut !== 'stage5.after-verified' && !acceptance) {
+    fixture.audit(5);
   }
-  if (finalRoleRepair) fixture.script.agent('e2e-tester', { stage: 5 }, () => ({
-    output: { status: 'completed', summary: 'Retain the already-published end-to-end test', outputFiles: [] },
-  }));
-  else fixture.finalize({ artifacts: cut === 'stage5.before-doc-writer' });
+  if (!finalRoleRepair && !acceptance) fixture.finalize({ artifacts: cut === 'stage5.before-doc-writer', docsOnly: cut === 'stage5.before-doc-writer' });
 } else {
   fixture.architect();
   if (cut !== 'rewind.after-fence') {
@@ -78,10 +76,12 @@ if (action === 'resume') {
     });
   }
   if (cut === 'stage5.before-doc-writer') fixture.finalize({ artifacts: true, beforeDocs: () => pause({}) });
-  if (finalRoleRepair) fixture.finalize({ artifacts: true });
+  if (acceptance) fixture.audit(5, 2);
+  if (finalRoleRepair || acceptance) fixture.finalize({ artifacts: true });
 }
 const faults: FaultInjector = {
   async beforeCommit(event) {
+    if (cut === 'stage5.before-acceptance' && event.opId.startsWith('stage5:accept:')) await pause(event);
     if ((cut === 'unit.before-commit' && event.kind === 'unit-publish') || (cut === 'adopt.before-commit' && event.kind === 'adopt')) await pause(event);
   },
   async afterProjection(event) {
@@ -89,9 +89,10 @@ const faults: FaultInjector = {
     if (repairStage && event.kind === 'repair' && event.opId.startsWith(`remediation:stage${repairStage}-batch-`)) await pause(event);
   },
   async afterUnitWip(event) {
-    if (cut === 'unit.after-task-wip' && event.state.completedTaskIds.length > 0) await pause({ commitOid: event.commitOid });
+    if (cut === 'unit.after-task-wip' && event.work.some(item => item.kind === 'task')) await pause({ commitOid: event.commitOid });
   },
   async afterSafePoint(point) {
+    if (cut === 'stage5.after-acceptance' && point.name === 'final') await pause({ commitOid: point.commitOid });
     if (cut === 'stage5.after-verified' && point.name === 'verified') await pause({ commitOid: point.commitOid });
   },
   async afterFence(event) { if (cut === 'rewind.after-fence' && event.kind === 'rewind') await pause({ opId: event.id }); },

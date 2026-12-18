@@ -17,11 +17,9 @@ import {
   type GateFinding,
   type GateResult,
   type RemediationBatch,
-  type RemediationFindingAttempt,
   type Stage5AuditShardSnapshot,
   type Stage5FlowState,
   type Stage5InvalidFinding,
-  type Stage5ResolverFeedback,
 } from '../../../spec/contracts.js';
 import {
   buildDiagnosticPack,
@@ -36,7 +34,8 @@ import {
 } from '../../convergence/helpers.js';
 import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
 import {
-  recoverRemediationBatchFence,
+  activeRemediationBatch,
+  remediationHistory,
   resumeRemediationBatch,
   startRemediationBatch,
 } from '../../convergence/repair-batch.js';
@@ -118,6 +117,12 @@ export async function runStage5AuditConvergenceLoop(
   options: Stage5AuditConvergenceOptions,
 ): Promise<Stage5AuditConvergenceResult> {
   const { ctx, scopeLabel, parentSpanId, auditFailurePrefix, verifyFailurePrefix, stallPrefix } = options;
+  if ((scopeLabel === 'final') !== Boolean(ctx.finalization)) throw new Error('Invalid Stage 5 publication scope');
+  const readTip = async () => {
+    if (!ctx.finalization) return readIntegrationTip(ctx);
+    const revision = ctx.finalization.read();
+    return { activeCommit: revision.commitOid, activeTree: revision.treeOid };
+  };
 
   const rounds = new ConvergenceRounds(ctx, scopeLabel, parentSpanId);
   const { priorRounds, maxAttempts } = rounds;
@@ -169,11 +174,10 @@ export async function runStage5AuditConvergenceLoop(
     createDefault: createDefaultStage5FlowState,
     stageLabel: 'Stage 5',
   });
-  if (
-    (flowState.discoveryPass > 0 || flowState.activeBatch || flowState.converged)
-    && flowState.checkpointTree !== activeTree
-    && !(flowState.activeBatch && (await recoverRemediationBatchFence(ctx, flowState.activeBatch, activeCommit, activeTree)))
-  ) {
+  const resumedBatch = flowState.activeBatch
+    ? await activeRemediationBatch(ctx, 5, scopeLabel, flowState.activeBatch, activeCommit, activeTree) : undefined;
+  if (flowState.activeBatch ? !resumedBatch : (flowState.discoveryPass > 0 || flowState.converged) && flowState.checkpointTree !== activeTree) {
+    if (ctx.finalization) throw new Error('Stage 5 final audit checkpoint does not match the private revision');
     ctx.logger.warn(`Stage 5 (${scopeLabel}): integration changed since the last checkpoint; restarting discovery`);
     ctx.ledger.deleteFlowSnapshot(generation, flowId);
     flowState = createDefaultStage5FlowState();
@@ -182,22 +186,26 @@ export async function runStage5AuditConvergenceLoop(
     hydrateStage5AuditState(auditState, flowState.auditShards);
   }
 
-  let pendingColdBatch = flowState.activeBatch?.verification === 'cold' ? flowState.activeBatch : undefined;
+  let pendingColdBatch = resumedBatch?.verification === 'cold' ? resumedBatch : undefined;
 
-  const findingHistory: Record<string, RemediationFindingAttempt[]> = {};
-  for (const [fid, attempts] of Object.entries(flowState.findingHistory)) {
-    findingHistory[fid] = [...attempts];
-  }
+  let lastBatchId = flowState.lastBatchId;
+  const findingHistory = remediationHistory(ctx, 5, scopeLabel, lastBatchId);
   let openFindings: GateFinding[] = [...flowState.openFindings];
   let invalidFindings: Stage5InvalidFinding[] = [...flowState.invalidFindings];
   let discoveryPass = flowState.discoveryPass;
   let lastDiscoveryTree = flowState.lastDiscoveryTree;
   let preRoundTree: string | undefined = flowState.preRoundTree;
   let needsConfirmation = flowState.needsConfirmation;
-  let combinedVerificationFailure = flowState.combinedVerificationFailure;
+  let combinedFailureBatchId = flowState.combinedFailureBatchId;
+  const repairState = (id: string) => {
+    const state = ctx.ledger.getRemediationBatch(generation, id);
+    if (state?.stage !== 5 || state.scope !== scopeLabel || state.planHash !== ctx.getRunPlanHash() || state.finalizationId !== ctx.finalization?.id) {
+      throw new Error(`Missing Stage 5 (${scopeLabel}) repair ${id}`);
+    }
+    return state;
+  };
   const confirmationCheckedFiles = new Set<string>(flowState.confirmationCheckedFiles);
   const confirmationCheckedSymbols = new Set<string>(flowState.confirmationCheckedSymbols);
-  let resolverFeedback: Stage5ResolverFeedback[] = [...flowState.resolverFeedback];
   let lastAuditedTree: string | undefined = flowState.lastAuditedTree;
   let auditResult: GateResult | undefined =
     flowState.lastAuditedTree === activeTree ? flowState.lastAuditResult : undefined;
@@ -239,10 +247,9 @@ export async function runStage5AuditConvergenceLoop(
       needsConfirmation,
       confirmationCheckedFiles: [...confirmationCheckedFiles],
       confirmationCheckedSymbols: [...confirmationCheckedSymbols],
-      findingHistory,
-      ...(batchToSave ? { activeBatch: batchToSave } : {}),
-      ...(combinedVerificationFailure ? { combinedVerificationFailure } : {}),
-      resolverFeedback,
+      lastBatchId,
+      ...(batchToSave ? { activeBatch: { batchId: batchToSave.batchId, executionSpanId: batchToSave.executionSpanId } } : {}),
+      combinedFailureBatchId,
       ...(lastAuditedTree ? { lastAuditedTree } : {}),
       ...(auditResult && lastAuditedTree === activeTree ? { lastAuditResult: auditResult } : {}),
       consecutiveZeroBurndownRounds,
@@ -270,8 +277,9 @@ export async function runStage5AuditConvergenceLoop(
     && (lastDiscoveryTree !== activeTree || !allShardsPassed(auditState));
 
   const updateCombinedVerificationFailure = (batch: RemediationBatch): void => {
+    lastBatchId = batch.batchId;
     if (batch.combinedVerificationFailure || batch.lastPromotedTree !== batch.preBatchTree) {
-      combinedVerificationFailure = batch.combinedVerificationFailure;
+      combinedFailureBatchId = batch.combinedVerificationFailure ? batch.batchId : undefined;
     }
   };
 
@@ -283,13 +291,13 @@ export async function runStage5AuditConvergenceLoop(
         name: `Stage 5 (${scopeLabel}): Resume Active Remediation Batch`,
         run: async (execCtx) => {
           currentExecCtx = execCtx;
-          const activeBatch = flowState.activeBatch;
+          const activeBatch = resumedBatch;
           if (pendingColdBatch) return { resumed: false };
           if (!activeBatch) {
             persistState(undefined, false);
             return { resumed: false };
           }
-          ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+          ({ activeCommit, activeTree } = await readTip());
           const batchPreTree = preRoundTree ?? activeBatch.preBatchTree;
           const resumed = await resumeRemediationBatch(
             {
@@ -309,7 +317,6 @@ export async function runStage5AuditConvergenceLoop(
             preRoundTree = batchPreTree;
             activeCommit = resumed.commitOid;
             activeTree = resumed.treeOid;
-            resolverFeedback.push(...resumed.resolverFeedback);
             const promoted = resumed.promotedCount > 0 || activeTree !== batchPreTree;
             if (promoted || resumed.resolverFeedback.length > 0) needsConfirmation = true;
           }
@@ -331,7 +338,7 @@ export async function runStage5AuditConvergenceLoop(
             name: `Stage 5 (${scopeLabel}): Sharded Seam Discovery`,
             run: async (execCtx) => {
               currentExecCtx = execCtx;
-              ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+              ({ activeCommit, activeTree } = await readTip());
 
               if (hasBlockingFindings(openFindings) || !needsDiscovery()) {
                 return { skipped: true, discoveryPass, openFindings: openFindings.length };
@@ -429,7 +436,7 @@ export async function runStage5AuditConvergenceLoop(
             run: async (execCtx) => {
               currentExecCtx = execCtx;
               if (rounds.sessionAttempt >= maxAttempts) return { skipped: true };
-              ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+              ({ activeCommit, activeTree } = await readTip());
 
               const action = ctx.migrationPolicy.repair.selectAudit({
                 openBlockingFindings: hasBlockingFindings(openFindings),
@@ -448,8 +455,9 @@ export async function runStage5AuditConvergenceLoop(
                 commitOid: activeCommit,
                 treeOid: activeTree,
                 globalRound: rounds.globalRound,
+                previousBatchId: lastBatchId,
                 blockingFindings: [
-                  ...(combinedVerificationFailure?.findings ?? []),
+                  ...(combinedFailureBatchId ? repairState(combinedFailureBatchId).batch.combinedVerificationFailure!.findings : []),
                   ...openFindings.filter(isBlockingFinding),
                 ],
                 findingHistory,
@@ -460,14 +468,12 @@ export async function runStage5AuditConvergenceLoop(
               activeTree = batchRes.treeOid;
               updateCombinedVerificationFailure(batchRes.batch);
               if (batchRes.promotedCount > 0) {
-                resolverFeedback = [...batchRes.resolverFeedback];
                 needsConfirmation = true;
                 persistState(undefined, false);
                 return { promotedCount: batchRes.promotedCount };
               }
 
               if (batchRes.resolverFeedback.length > 0) {
-                resolverFeedback = [...batchRes.resolverFeedback];
                 needsConfirmation = true;
                 persistState(undefined, false);
                 ctx.logger.info(
@@ -510,9 +516,9 @@ export async function runStage5AuditConvergenceLoop(
                   return { skipped: true };
                 }
 
-                ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+                ({ activeCommit, activeTree } = await readTip());
                 const effectivePreRoundTree = preRoundTree ?? activeTree;
-                const feedbackForConfirm = [...resolverFeedback];
+                const feedbackForConfirm = lastBatchId ? repairState(lastBatchId).decisions.flatMap(d => d.feedback ?? []) : [];
                 const records = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
                 const obligationsByShard = collectStage5VerdictObligations(records, auditState.shards, activeTree);
                 const openIds = new Set(openFindings.map((f) => f.id));
@@ -553,7 +559,6 @@ export async function runStage5AuditConvergenceLoop(
                   );
                 }
 
-                resolverFeedback = [];
                 needsConfirmation = false;
                 preRoundTree = activeTree;
                 lastAuditedTree = activeTree;
@@ -590,7 +595,7 @@ export async function runStage5AuditConvergenceLoop(
 
                 openFindings = [...confirmRes.remainingOpenFindings];
                 if (!hasBlockingFindings(openFindings)) {
-                  combinedVerificationFailure = undefined;
+                  combinedFailureBatchId = undefined;
                   for (const st of auditState.shardStates.values()) {
                     if (st.pendingConfirmation) {
                       st.lastPassed = true;
@@ -675,7 +680,7 @@ export async function runStage5AuditConvergenceLoop(
         dependsOn: [`stage5-convergence-loop-${scopeLabel}`],
         run: async (execCtx) => {
           currentExecCtx = execCtx;
-          ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+          ({ activeCommit, activeTree } = await readTip());
 
           if (hasBlockingFindings(openFindings)) {
             const pack = buildDiagnosticPack([makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings)]);

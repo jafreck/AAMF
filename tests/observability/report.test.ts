@@ -54,10 +54,8 @@ function seedLedgerWithGates(
     packageName: 'core',
     targetPath: 'crates/core',
     status: 'certified',
-    certCommit: cert.commitOid,
-    certTree: cert.treeOid,
-    cert,
   });
+  ledger.recordUnitCertificate(0, cert);
   ledger.upsertTask(0, {
     taskId: 't1',
     unitId: 'core',

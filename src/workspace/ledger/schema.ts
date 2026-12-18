@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 17;
+export const RUN_LEDGER_SCHEMA_VERSION = 18;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS plan_bindings (
   source_fingerprint TEXT NOT NULL CHECK(length(source_fingerprint) > 0)
 );
 CREATE TABLE IF NOT EXISTS recovery_intents (
-  id TEXT PRIMARY KEY, data_json TEXT NOT NULL
+  id TEXT PRIMARY KEY, data_json TEXT NOT NULL,
+  certificate_set_id INTEGER NOT NULL REFERENCES certificate_sets(id)
 );
 CREATE TABLE IF NOT EXISTS generation_changes (
   generation INTEGER PRIMARY KEY,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS run_meta (
 
 CREATE TABLE IF NOT EXISTS intents (
   op_id TEXT PRIMARY KEY,
+  finalization_id TEXT,
   generation INTEGER NOT NULL,
   kind TEXT NOT NULL,
   task_id TEXT,
@@ -67,10 +69,44 @@ CREATE TABLE IF NOT EXISTS intents (
   candidate_tree TEXT,
   result_tree TEXT NOT NULL,
   receipt_json TEXT NOT NULL,
-  commit_oid TEXT NOT NULL UNIQUE,
+  commit_oid TEXT NOT NULL,
   created_at TEXT NOT NULL,
   committed_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_public_commit ON intents(commit_oid) WHERE finalization_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_private_commit ON intents(finalization_id, commit_oid) WHERE finalization_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS remediation_batches (
+  generation INTEGER NOT NULL,
+  batch_id TEXT NOT NULL,
+  finalization_id TEXT,
+  previous_batch_id TEXT,
+  plan_hash TEXT NOT NULL,
+  stage INTEGER NOT NULL CHECK(stage IN (4, 5)),
+  scope TEXT NOT NULL,
+  plan_json TEXT NOT NULL,
+  combined_failure_json TEXT,
+  PRIMARY KEY(generation, batch_id),
+  FOREIGN KEY(generation, previous_batch_id) REFERENCES remediation_batches(generation, batch_id)
+);
+CREATE TABLE IF NOT EXISTS remediation_packages (
+  generation INTEGER NOT NULL,
+  batch_id TEXT NOT NULL,
+  package_id TEXT NOT NULL,
+  invocation_id TEXT NOT NULL UNIQUE REFERENCES invocations(id),
+  op_id TEXT REFERENCES intents(op_id),
+  op_index INTEGER,
+  rejection_json TEXT,
+  PRIMARY KEY(generation, batch_id, package_id),
+  FOREIGN KEY(generation, batch_id) REFERENCES remediation_batches(generation, batch_id),
+  UNIQUE(op_id, op_index),
+  CHECK((op_id IS NULL) = (op_index IS NULL)),
+  CHECK((op_id IS NULL) = (rejection_json IS NOT NULL))
+);
+CREATE VIEW IF NOT EXISTS remediation_decisions AS
+SELECT p.generation, p.batch_id, p.package_id, p.invocation_id, i.commit_oid, i.expected_parent, i.result_tree,
+  COALESCE(p.rejection_json, json_extract(i.receipt_json, '$.remediation.packages[' || p.op_index || ']')) AS decision
+FROM remediation_packages p LEFT JOIN intents i ON p.op_id = i.op_id AND p.generation = i.generation
+  AND i.kind = 'repair' AND json_extract(i.receipt_json, '$.remediation.batchId') = p.batch_id;
 CREATE TABLE IF NOT EXISTS unit_versions (
   unit_id TEXT NOT NULL,
   version INTEGER NOT NULL CHECK(version >= 1),
@@ -84,6 +120,10 @@ CREATE TABLE IF NOT EXISTS object_pins (
   PRIMARY KEY(holder, oid)
 );
 CREATE INDEX IF NOT EXISTS idx_object_pins_oid ON object_pins(oid);
+CREATE TABLE IF NOT EXISTS finalization_revisions (
+  generation INTEGER PRIMARY KEY,
+  revision_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS exports (
   id INTEGER PRIMARY KEY,
   generation INTEGER NOT NULL,
@@ -99,6 +139,21 @@ CREATE TABLE IF NOT EXISTS exports (
   CHECK(confirmed_at IS NOT NULL OR previous_oid IS NULL)
 );
 
+CREATE TABLE IF NOT EXISTS certificate_revisions (
+  id INTEGER PRIMARY KEY,
+  digest TEXT NOT NULL UNIQUE,
+  cert_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS certificate_sets (
+  id INTEGER PRIMARY KEY,
+  member_count INTEGER NOT NULL CHECK(member_count >= 0)
+);
+CREATE TABLE IF NOT EXISTS certificate_members (
+  set_id INTEGER NOT NULL REFERENCES certificate_sets(id),
+  ordinal INTEGER NOT NULL,
+  certificate_id INTEGER NOT NULL REFERENCES certificate_revisions(id),
+  PRIMARY KEY(set_id, ordinal)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS units (
   unit_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
@@ -107,15 +162,16 @@ CREATE TABLE IF NOT EXISTS units (
   status TEXT NOT NULL,
   unit_version INTEGER NOT NULL DEFAULT 0,
   unit_commit TEXT,
-  cert_commit TEXT,
-  cert_tree TEXT,
-  cert_json TEXT,
+  certificate_id INTEGER REFERENCES certificate_revisions(id),
   execution_mode TEXT CHECK(execution_mode IN ('stateful-unit-branch', 'wide-unit')),
   execution_max_parallel_width INTEGER,
   execution_zero_spine INTEGER NOT NULL DEFAULT 0,
   CHECK((execution_mode IS NULL) = (execution_max_parallel_width IS NULL)),
   CHECK(execution_zero_spine = 0 OR execution_mode = 'wide-unit')
 );
+
+CREATE VIEW IF NOT EXISTS current_units AS
+  SELECT u.*, c.cert_json FROM units u LEFT JOIN certificate_revisions c ON c.id = u.certificate_id;
 
 CREATE TABLE IF NOT EXISTS tasks (
   task_id TEXT PRIMARY KEY,
@@ -126,8 +182,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL,
   integrated_commit TEXT,
   authored_tree TEXT,
-  last_attempt_id TEXT,
-  wip_completed INTEGER NOT NULL DEFAULT 0
+  last_attempt_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -156,7 +211,7 @@ CREATE TABLE IF NOT EXISTS safe_points (
   kind TEXT NOT NULL CHECK(kind IN ('stage','cut','adopted')),
   commit_oid TEXT NOT NULL,
   tree_oid TEXT NOT NULL,
-  unit_certs_json TEXT NOT NULL,
+  certificate_set_id INTEGER NOT NULL REFERENCES certificate_sets(id),
   created_at TEXT NOT NULL,
   active_line INTEGER NOT NULL CHECK(active_line IN (0, 1)),
   current_record INTEGER NOT NULL CHECK(current_record IN (0, 1))
@@ -168,6 +223,15 @@ CREATE TABLE IF NOT EXISTS unit_wip (
   commit_oid TEXT NOT NULL,
   tree_oid TEXT NOT NULL,
   state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unit_wip_work (
+  id INTEGER PRIMARY KEY,
+  unit_id TEXT NOT NULL REFERENCES unit_wip(unit_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('task', 'spine', 'integrate')),
+  task_id TEXT NOT NULL,
+  commit_oid TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  UNIQUE(unit_id, kind, task_id)
 );
 CREATE TABLE IF NOT EXISTS verification_reuses (
   generation INTEGER NOT NULL,
@@ -245,6 +309,8 @@ CREATE TABLE IF NOT EXISTS verification_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_verification_runs_span ON verification_runs(span_id);
 CREATE INDEX IF NOT EXISTS idx_verification_runs_round ON verification_runs(round_span_id);
+CREATE INDEX IF NOT EXISTS idx_cold_proofs ON verification_runs(generation, tree_oid, profile_id)
+  WHERE cold = 1 AND status = 'passed' AND verification_tree_oid = tree_oid;
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,

@@ -19,56 +19,22 @@
  * @module pipeline/stages/stage3
  */
 
-import { createHash } from 'node:crypto';
+import { planDag } from '@cadre-dev/framework/flow';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
-import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, type UnitExecutionMode, } from '../../../analysis/index.js';
-import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
-import { UnrecordedPublicationError } from '../../../workspace/index.js';
+import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, type UnitExecutionMode } from '../../../analysis/index.js';
+import type { FrozenPlan } from '../../../spec/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
 import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
 
-async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, generation: number): Promise<void> {
-  const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() }, ctx.ledger);
-  if (!wip) return;
-  const operationId = `unit-publish:${createHash('sha256').update(JSON.stringify([ctx.runId, generation, unitId, wip.treeOid])).digest('hex')}`;
-  const matches = (receipt: PromotionReceipt): boolean => receipt.kind === 'unit-publish' && receipt.unitId === unitId
-    && (receipt.opId === operationId || receipt.gateEvidence.some((gate) => gate.evidence?.['operationId'] === operationId)
-      || ctx.ledger.getIntent(receipt.opId)?.candidateTree === wip.treeOid);
-  const cert = ctx.ledger.getUnit(unitId)?.cert;
-  let published = cert?.treeOid === wip.treeOid;
-  if (!published && cert?.commitOid) {
-    const receipt = ctx.ledger.getReceipt(cert.commitOid);
-    published = receipt !== undefined && matches(receipt);
-  }
-  if (!published) {
-    const tip = ctx.ledger.getHead();
-    try {
-      const receipts = ctx.ledger.listReceiptsSince(wip.state.forkCommit, tip);
-      published = receipts.some((entry) => matches(entry.receipt));
-    } catch (error) {
-      if (error instanceof UnrecordedPublicationError) return;
-      throw error;
-    }
-  }
-  if (published) await ctx.gitRepo.clearUnitWip(unitId, generation, ctx.ledger, wip.commitOid);
-}
-
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  if (!unitById.has(targetUnitId)) {
+  const dag = planDag({ nodes: plan.units });
+  if (!dag.nodes.has(targetUnitId)) {
     throw new Error(`Stop boundary unit "${targetUnitId}" does not exist in frozen plan`);
   }
-  const neededUnits = new Set<string>();
-  const visit = (id: string): void => {
-    if (neededUnits.has(id)) return;
-    neededUnits.add(id);
-    for (const dep of unitById.get(id)?.dependsOn ?? []) visit(dep);
-  };
-  visit(targetUnitId);
-
-  const units = plan.units.filter((u) => neededUnits.has(u.id));
+  const units = plan.units.filter(u => u.id === targetUnitId || dag.nodes.get(u.id)!.downstreamIds.includes(targetUnitId));
+  const neededUnits = new Set(units.map(u => u.id));
   const tasks = plan.tasks.filter((t) => neededUnits.has(t.unitId));
   const width = computeEffectiveParallelWidth(tasks);
   return {
@@ -104,64 +70,13 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
       ? filterPlanForTargetUnit(plan, boundary.unitId)
       : plan;
 
-  // Hydrate already-certified/provisional units & existing safe cuts on resume
   const preCompletedUnitIds = new Set<string>();
-  const certifiedUnitsMap = new Map<string, UnitCertificate>();
-  const safeCuts: string[] = [];
-  const cutCounter = { value: 0 };
-
-  for (const sp of ctx.ledger.listSafePoints()) {
-    if (sp.kind === 'cut' && sp.name.startsWith('cut-')) {
-      const idx = Number.parseInt(sp.name.slice('cut-'.length), 10);
-      if (Number.isFinite(idx) && idx > cutCounter.value) cutCounter.value = idx;
-      safeCuts.push(sp.name);
-    }
-  }
-
   for (const unit of effectivePlan.units) {
-    const row = ctx.ledger.getUnit(unit.id);
-    if (row?.cert && (row.status === 'certified' || row.status === 'provisional')) {
-      const refCommit = ctx.ledger.getUnitTip(unit.id);
-      if (refCommit || row.certCommit) {
-        await cleanupPublishedUnitWip(ctx, unit.id, ctx.getGeneration());
-        const cert = row.cert;
-        // All recovered obligation updates for this certificate land together.
-        const unitSources = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
-        ctx.obligationLedger.edit(ctx.getGeneration(), draft => {
-        for (const ob of draft.list({ status: 'open' })) {
-          if (ob.kind === 'source-file' && (ob.unitId === unit.id || unitSources.has(normalizeSourcePath(ob.subject)))) {
-            draft.discharge(ob.id, {
-              kind: 'unit-certificate',
-              treeOid: cert.treeOid,
-              unitId: unit.id,
-              unitVersion: cert.unitVersion,
-              certCommitOid: cert.commitOid,
-              evidenceClass: cert.evidenceClass,
-              status: cert.status,
-              summary: `Recovered unit "${unit.id}@v${cert.unitVersion}" (${cert.status}) from authoritative certificate`,
-            });
-          }
-        }
-        for (const debt of cert.openAuditDebt ?? []) {
-          const obId = `audit-debt:${unit.id}:${debt.id}`;
-          if (draft.get(obId)) continue;
-          draft.seed([
-            {
-              id: obId,
-              kind: 'audit-debt',
-              subject: `[${debt.category}] ${debt.filePath ?? unit.targetPath}: ${debt.message}`,
-              targetPath: debt.filePath ?? unit.targetPath,
-              unitId: unit.id,
-            },
-          ]);
-        }
-        });
-        preCompletedUnitIds.add(unit.id);
-        certifiedUnitsMap.set(unit.id, row.cert);
-      }
+    const cert = ctx.ledger.getUnit(unit.id)?.cert;
+    if (cert?.status === 'certified' || cert?.status === 'provisional') {
+      preCompletedUnitIds.add(unit.id);
     }
   }
-  const apiEvolution = new ApiEvolutionCoordinator(ctx, effectivePlan);
   const workspacePackageNames = effectivePlan.units
     .map((u) => u.packageName ?? u.id)
     .filter((n): n is string => Boolean(n));
@@ -180,7 +95,10 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     if (preCompletedUnitIds.has(unit.id)) continue;
     const rawWip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash }, ctx.ledger);
     const unitTaskIdSet = taskIdsByUnit.get(unit.id) ?? new Set<string>();
-    if (rawWip && rawWip.state.completedTaskIds.every((id) => unitTaskIdSet.has(id))) {
+    if (rawWip) {
+      if (rawWip.work.some(item => item.kind === 'task' && !unitTaskIdSet.has(item.taskId))) {
+        throw new Error(`Unit WIP task binding mismatch for ${unit.id}`);
+      }
       preloadedWipByUnit.set(unit.id, rawWip);
       unitModeOverrides.set(unit.id, rawWip.state.mode);
     }
@@ -195,6 +113,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     unitModeOverrides.size > 0 ? unitModeOverrides : undefined,
   );
   const workerPool = createStage3WorkerPool(ctx.spec.agents.concurrency);
+  const apiEvolution = new ApiEvolutionCoordinator(ctx, effectivePlan, schedulePriorities.unitDag);
 
   // Decouple ready-unit admission from worker capacity for multi-worker runs (`concurrency > 1`):
   // Stage 3 concurrency is globally bounded by `workerPool` and worktrees are acquired lazily upon
@@ -203,7 +122,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
   // worktrees/build caches mid-unit between sibling units with zero parallelism gain.
   const unitAdmissionConcurrency =
     ctx.spec.agents.concurrency <= 1 ? 1 : Math.max(1, effectivePlan.units.length);
-  const unitCerts = await runReadyUnits(
+  await runReadyUnits(
     effectivePlan,
     (unit, signal) => runWithSpan(
       ctx,
@@ -213,8 +132,6 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
         plan: effectivePlan,
         unit,
         apiEvolution,
-        safeCuts,
-        cutCounter,
         workspacePackageNames,
         workerPool,
         schedulePriorities,
@@ -229,29 +146,21 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     },
   );
 
-  for (const [uid, cert] of unitCerts) {
-    certifiedUnitsMap.set(uid, cert);
-  }
-  // Refresh from authoritative ledger so any upstream certificates upgraded via
-  // ApiEvolutionCoordinator during downstream execution are reflected accurately.
-  for (const unit of effectivePlan.units) {
-    const latestCert = ctx.ledger.getUnit(unit.id)?.cert;
-    if (latestCert) {
-      certifiedUnitsMap.set(unit.id, latestCert);
-    }
-  }
+  const certifiedUnits = effectivePlan.units.map(unit => {
+    const cert = ctx.ledger.getUnit(unit.id)?.cert;
+    if (!cert || cert.status === 'blocked') throw new Error(`Missing accepted certificate for unit "${unit.id}"`);
+    return cert;
+  });
 
   const integratedTasks = effectivePlan.tasks
     .filter((t) => ctx.ledger.getTask(t.id)?.status === 'integrated')
     .map((t) => t.id)
     .sort();
 
-  const output: Stage3Output = {
+  return {
     integratedTasks,
-    certifiedUnits: [...certifiedUnitsMap.values()].sort((a, b) => a.unitId.localeCompare(b.unitId)),
-    safeCuts,
+    certifiedUnits: certifiedUnits.sort((a, b) => a.unitId.localeCompare(b.unitId)),
+    safeCuts: ctx.ledger.listSafeCutNames(),
     ...(boundary.kind === 'unit' && boundary.unitId ? { stoppedAtUnit: boundary.unitId } : {}),
   };
-  ctx.stage3 = output;
-  return output;
 }

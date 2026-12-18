@@ -10,7 +10,6 @@
  * @module agents/backends
  */
 
-import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -24,10 +23,9 @@ import {
   reconcileTokenUsage,
   type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
-import { InvocationUsageStatusSchema, type AgentCapability, type AgentRole, type InvocationRecord } from '../spec/contracts.js';
+import { InvocationUsageStatusSchema, type AgentCapability, type InvocationRecord } from '../spec/contracts.js';
 import { claudeModelControlError, type AgentRuntime } from '../spec/schema.js';
-import type { ResolvedModel } from './model-router.js';
-import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
+import type { AgentAssignment } from './launcher.js';
 import { hasCompleteAamfJsonBlock } from './role-schemas.js';
 
 // ─── Shared Backend Contracts ────────────────────────────────────────────────
@@ -42,28 +40,7 @@ export interface McpServerConfig {
   readonly [key: string]: unknown;
 }
 
-export interface BackendCommandRequest {
-  readonly role: AgentRole;
-  readonly capabilities: readonly AgentCapability[];
-  readonly prompt: AssembledPrompt;
-  readonly model: ResolvedModel;
-  readonly cliCommand?: string;
-  readonly mcpServers?: Readonly<Record<string, McpServerConfig>>;
-  readonly cwd?: string;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly attempt?: number;
-  readonly dispatch?: {
-    readonly stage: number;
-    readonly generation: number;
-    readonly sessionId?: string;
-    readonly scope?: string;
-    readonly transportRetries: number;
-  };
-  readonly platform?: NodeJS.Platform;
-  readonly replayDir?: string;
-  readonly extraEnv?: Readonly<Record<string, string | undefined>>;
-}
+export type BackendCommandRequest = AgentAssignment & { readonly platform?: NodeJS.Platform };
 
 export interface BackendCommandSpec {
   readonly command: string;
@@ -184,14 +161,6 @@ export function getClaudeDisallowedTools(capabilityList: readonly AgentCapabilit
   if (!capabilities.has('write')) disallowed.push('Edit', 'Write', 'NotebookEdit');
   if (!capabilities.has('execute')) disallowed.push('Bash');
   return disallowed;
-}
-
-export function filterAuthorizedMcpServers(
-  capabilities: readonly AgentCapability[],
-  servers?: Readonly<Record<string, McpServerConfig>>,
-): Record<string, McpServerConfig> | undefined {
-  const source = servers?.['aamf-kb'];
-  return source && capabilities.includes('source-kb') ? { 'aamf-kb': source } : undefined;
 }
 
 // ─── Transient Failure, HTTP 422 & Retry-After Parsing ───────────────────────
@@ -509,11 +478,8 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       args.push('--deny-tool=shell');
     }
 
-    const authorizedMcp = filterAuthorizedMcpServers(req.capabilities, req.mcpServers);
-    if (authorizedMcp) {
-      for (const [serverName, cfg] of Object.entries(authorizedMcp)) {
-        args.push('--additional-mcp-config', JSON.stringify({ mcpServers: { [serverName]: cfg } }));
-      }
+    if (req.mcpServers) {
+      args.push('--additional-mcp-config', JSON.stringify({ mcpServers: req.mcpServers }));
     }
 
     return {
@@ -601,15 +567,14 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     const modelControlError = claudeModelControlError(req.model);
     if (modelControlError) throw new Error(modelControlError);
     const command = req.cliCommand?.trim() || 'claude';
-    const dynamicPrompt = [req.prompt.unitPrefix, req.prompt.dynamicSuffix].filter(Boolean).join(LAYER_SEPARATOR)
+    const dynamicPrompt = req.prompt.userPrompt
       || 'Execute your assigned role instructions and emit the required aamf-json block.';
 
     const builtInTools = getClaudeBuiltInTools(req.capabilities);
     const disallowedTools = getClaudeDisallowedTools(req.capabilities);
-    const authorizedMcp = filterAuthorizedMcpServers(req.capabilities, req.mcpServers);
     const allowedTools = [
       ...builtInTools,
-      ...Object.keys(authorizedMcp ?? {}).map((name) => `mcp__${name}__*`),
+      ...Object.keys(req.mcpServers ?? {}).map((name) => `mcp__${name}__*`),
     ];
 
     const args: string[] = [
@@ -637,8 +602,8 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
     }
 
     args.push('--strict-mcp-config');
-    if (authorizedMcp) {
-      args.push('--mcp-config', JSON.stringify({ mcpServers: authorizedMcp }));
+    if (req.mcpServers) {
+      args.push('--mcp-config', JSON.stringify({ mcpServers: req.mcpServers }));
     }
 
     if (args.some(arg => Buffer.byteLength(arg) >= 128 * 1024)
@@ -750,30 +715,22 @@ function sanitizeReplayKey(value: string): string {
   return value.replace(/[^A-Za-z0-9.-]/gu, (char) => `%${char.codePointAt(0)!.toString(16)}%`);
 }
 
-export function dispatchJob(role: AgentRole, prompt: AssembledPrompt): string {
-  return prompt.repairOutputOnly ? 'implementer-recovery' : prompt.auditProfile ?? prompt.resolverProfile ?? role;
-}
-
 /**
  * Compute the ordered candidate fixture filenames checked in `replayDir` for a
  * given request. Task-scoped requests never resolve to role-wide fixtures.
  */
-export function getReplayCandidateFilenames(req: Pick<
-  BackendCommandRequest,
-  'role' | 'taskId' | 'attempt' | 'prompt' | 'dispatch' | 'unitId'
->): string[] {
-  const job = dispatchJob(req.role, req.prompt);
+export function getReplayCandidateFilenames(req: BackendCommandRequest): string[] {
+  const { job } = req.prompt;
   const role = sanitizeReplayKey(req.prompt.resolverProfile || req.prompt.auditProfile ? `${req.role}-${job}` : job);
   const task = req.taskId ? sanitizeReplayKey(req.taskId) : undefined;
-  const scope = req.dispatch?.scope;
+  const { scope, transportRetries: retry } = req.dispatch;
   const subject = task ? `__task__${task}` : req.unitId ? `__unit__${sanitizeReplayKey(req.unitId)}` : '';
   const key = `${role}${subject}${scope ? `__scope__${sanitizeReplayKey(scope)}` : ''}`;
-  const attempt = req.attempt ?? 1;
-  const retry = req.dispatch?.transportRetries ?? 0;
+  const { attempt } = req;
   const exact = `${key}__attempt-${attempt}${retry ? `__retry-${retry}` : ''}`;
   if (retry || attempt !== 1) return [`${exact}.json`];
   const candidates = [`${exact}.json`];
-  if (!task) candidates.push(`${key}__${createHash('sha256').update(req.prompt.combinedPrompt).digest('hex').slice(0, 12)}.json`);
+  if (!task) candidates.push(`${key}__${req.dispatch.rendered.sha256.slice(0, 12)}.json`);
   return [...candidates, `${key}.json`];
 }
 

@@ -35,6 +35,9 @@ import type {
 } from './types.js';
 import { LedgerFactError } from './types.js';
 import { getTaskRow } from './entities.js';
+import { stringifyStructuredFacts } from './structured-json.js';
+
+const stageIds = Object.values(STAGE_NODE_IDS);
 
 interface VerificationStart {
   readonly stage: number | null;
@@ -190,6 +193,7 @@ export function listGateResultRows(
   const params: SQLInputValue[] = [];
   for (const [column, value] of [
     ['scope_kind', filter.scopeKind], ['scope_id', filter.scopeId], ['generation', filter.generation],
+    ['verification_id', filter.verificationId],
     ['tree_oid', filter.treeOid], ['stage', filter.stage], ['session_id', filter.sessionId],
     [gateSpanSql, filter.spanId], ['unit_id', filter.unitId], ['passed', filter.passed === undefined ? undefined : Number(filter.passed)],
   ] as const) {
@@ -267,29 +271,25 @@ export function saveFlowSnapshotOp(
   snapshot: unknown,
 ): void {
   const raw = FlowSnapshotPayloadSchema.parse(snapshot);
+  if (raw.flowId !== undefined && raw.flowId !== flowId) throw new Error(`Checkpoint row ${flowId} contains cursor for ${raw.flowId}`);
   if (raw.completedExecutionIds) {
-    const outputs = { ...raw.outputs };
-    const executionOutputs = { ...raw.executionOutputs };
-    for (const id of raw.completedExecutionIds) {
-      if (!isStageExecution(flowId, id)) continue;
-      const stage = id.slice(flowId.length + 1);
-      const value = executionOutputs[id] ?? outputs[stage];
+    const completed = new Set(raw.completedExecutionIds);
+    if (completed.size !== raw.completedExecutionIds.length) throw new Error(`Invalid checkpoint execution cursor for ${flowId}`);
+    // The cursor is diagnostic for migration stages. Store each completed result
+    // once and never infer a deletion from a shorter --until run.
+    for (const stage of stageIds) {
+      const id = `${flowId}/${stage}`;
+      const value = raw.executionOutputs?.[id] ?? raw.outputs?.[stage];
+      delete raw.outputs?.[stage];
+      delete raw.executionOutputs?.[id];
+      if (!completed.has(id)) continue;
       if (value === undefined) throw new Error(`Missing output for completed stage ${id}`);
-      const output = stage === STAGE_NODE_IDS.stage2 ? Stage2CheckpointSchema.parse(value) : value;
+      const output = (stage === STAGE_NODE_IDS.stage2 ? Stage2CheckpointSchema : StageOutputPayloadSchema).parse(value);
       db.prepare(`INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)
         ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json
         WHERE stage_outputs.generation != excluded.generation OR stage_outputs.output_json != excluded.output_json`)
         .run(flowId, stage, expectedGeneration, stringifyStructuredFacts(output));
-      delete outputs[stage];
-      delete executionOutputs[id];
     }
-    // Cadre will retain outputs for invalidated executions unless the adapter strips them.
-    for (const stage of Object.keys(outputs)) if (isStageExecution(flowId, `${flowId}/${stage}`)) delete outputs[stage];
-    for (const id of Object.keys(executionOutputs)) {
-      if (isStageExecution(flowId, id)) delete executionOutputs[id];
-    }
-    raw.outputs = outputs;
-    raw.executionOutputs = executionOutputs;
   }
   db.prepare(
     `INSERT INTO flow_snapshots (flow_id, generation, snapshot_json, updated_at)
@@ -311,19 +311,10 @@ export function getStageOutputsMap(db: LedgerSql, flowId: string, generation: nu
     .all(flowId, generation) as RawRow[];
   return Object.fromEntries(rows.map((row) => {
     const stageId = str(row['stage_id']);
-    return [
-      stageId,
-      parseJsonWithSchema(
-        str(row['output_json']),
-        StageOutputPayloadSchema,
-        `stage_outputs.output_json (${flowId}/${stageId})`,
-      ),
-    ];
+    const value = parseJsonWithSchema(str(row['output_json']), StageOutputPayloadSchema, `stage_outputs.output_json (${flowId}/${stageId})`);
+    if (!stageIds.some(id => id === stageId)) throw new Error(`Unknown durable stage ${flowId}/${stageId}`);
+    return [stageId, value];
   }));
-}
-
-function isStageExecution(flowId: string, id: string): boolean {
-  return id.startsWith(`${flowId}/`) && Object.values(STAGE_NODE_IDS).some(stage => id === `${flowId}/${stage}`);
 }
 
 export function getFlowSnapshotRow(
@@ -339,13 +330,13 @@ export function getFlowSnapshotRow(
     throw new Error(`Checkpoint row ${flowId} contains cursor for ${snapshot.flowId}`);
   }
   const generation = num(row['generation']);
-  const stageIds = snapshot.completedExecutionIds?.filter(id => isStageExecution(flowId, id)) ?? [];
-  if (stageIds.length > 0) {
+  const references = stageIds.filter(stage => snapshot.completedExecutionIds?.includes(`${flowId}/${stage}`));
+  if (references.length > 0) {
     const stageOutputs = getStageOutputsMap(db, flowId, generation);
     snapshot.outputs ??= {};
     snapshot.executionOutputs ??= {};
-    for (const id of stageIds) {
-      const stage = id.slice(flowId.length + 1);
+    for (const stage of references) {
+      const id = `${flowId}/${stage}`;
       if (stageOutputs[stage] === undefined) throw new Error(`Missing durable output for completed stage ${id}`);
       snapshot.outputs[stage] = stageOutputs[stage];
       snapshot.executionOutputs[id] = stageOutputs[stage];
@@ -416,4 +407,3 @@ export function listFlowSnapshotRows(db: LedgerSql): FlowSnapshotRow[] {
     };
   });
 }
-import { stringifyStructuredFacts } from './structured-json.js';

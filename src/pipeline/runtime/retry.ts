@@ -124,7 +124,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
       const recovery = resources.ledger.getRecovery();
       finishPendingRetryCleanup(resources.ctx, recovery);
       await resources.worktreePool.cleanupOrphans();
-      await hydratePersistedState(resources.ctx, { flowId });
+      await hydratePersistedState(resources.ctx, flowId);
 
       const plan = resources.ctx.frozenPlan;
       if (!plan) {

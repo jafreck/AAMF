@@ -52,7 +52,7 @@ import type { RunLockSetOptions } from '../../workspace/run-lock.js';
 import type { RunLedgerOptions } from '../../workspace/ledger/connection-options.js';
 import { verificationProfileId } from '../convergence/helpers.js';
 import type { ActivityContext, SpanResultSetter } from './capabilities.js';
-import type { PipelineContext } from './context.js';
+import { assignmentPins, type PipelineContext } from './context.js';
 import type { StopBoundary } from './contracts.js';
 import type { PreflightOptions } from './preflight.js';
 
@@ -202,6 +202,7 @@ export async function openRuntimeResources(
 
     const promptAssembler = new PromptAssembler(spec, {
       templateRoot: runtimeOptions.templateRoot,
+      pinsFor: role => assignmentPins(ctx, role),
       unitPrefixFor: unitId => buildUnitPrefix(ctx, [unitId]),
     });
 
@@ -306,7 +307,6 @@ export async function openRuntimeResources(
       signal: input.signal,
       taskGuidanceOverrides: input.taskGuidanceOverrides,
       sessionId: input.sessionId,
-      ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
       startSpan,
       endSpan,
       withSpan,

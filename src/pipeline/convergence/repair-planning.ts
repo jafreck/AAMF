@@ -361,6 +361,7 @@ export interface RemediationContext {
 }
 
 export interface NewRemediationBatch extends RemediationContext {
+  readonly previousBatchId?: string;
   readonly globalRound: number;
   readonly blockingFindings: readonly RemediationFinding[];
   readonly verification?: RemediationBatch['verification'];
@@ -415,6 +416,7 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
 
   return {
     batchId,
+    previousBatchId: input.previousBatchId,
     verification: input.verification,
     coldAttempt: input.coldAttempt,
     sourceRound: globalRound,

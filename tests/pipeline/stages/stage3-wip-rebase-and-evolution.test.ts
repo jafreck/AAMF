@@ -62,7 +62,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
     const sourceIndexService = createFakeSourceIndex(sourceDir, files);
 
     // Run 1: certify `core`, then stop before `high` and `resumed` finish so we can seed a durable
-    // `loadedWip` for `resumed` at `forkCommit = core@v1` with `integrateDone: true` (`needsResumeHealth = false`).
+    // `loadedWip` for `resumed` at `forkCommit = core@v1` with all tasks accepted.
     const rt1 = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-wip-queued-evo-pin',
@@ -102,7 +102,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
     });
     await expect(rt1.run({ until: 'verified' })).rejects.toThrow(/pause after core/);
 
-    // Seed durable WIP for `resumed` with all tasks completed and `integrateDone: true` at `core@v1` tip
+    // Seed durable WIP for `resumed` with all tasks completed at `core@v1` tip
     const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-queued-evo-pin' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
@@ -121,6 +121,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       const wipTreeOid = await gitRepo.writeTreeFromDir(seedDir);
       await gitRepo.saveUnitWip({
         ledger,
+        accepted: { kind: 'task', taskId: resumedTask.taskId },
         state: {
           version: 1,
           runId: 'run-wip-queued-evo-pin',
@@ -130,11 +131,8 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
           mode: 'stateful-unit-branch',
           forkCommit,
           forkTreeOid,
-          completedTaskIds: [resumedTask.taskId],
-          spineDone: false,
-          integrateDone: true,
-          wiringDeltas: [],
-          dischargedObligationIds: [],
+          zeroSpine: false,
+          dependencyVersions: { core: forkCommit },
           updatedAt: new Date().toISOString(),
         },
         treeOid: wipTreeOid,

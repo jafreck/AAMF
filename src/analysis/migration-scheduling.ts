@@ -87,6 +87,7 @@ export interface Stage3UnitScheduleInfo {
 }
 
 export interface Stage3SchedulePriorities {
+  readonly unitDag: DagPlan;
   readonly unitPriorities: readonly UnitPriorityInfo[];
   readonly unitsById: ReadonlyMap<string, Stage3UnitScheduleInfo>;
   getStatefulTaskPriority(
@@ -582,6 +583,7 @@ export function computeStage3SchedulePriorities(
   };
 
   return {
+    unitDag,
     unitPriorities,
     unitsById,
     getStatefulTaskPriority,

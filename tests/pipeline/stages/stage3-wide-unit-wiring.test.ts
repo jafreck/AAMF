@@ -546,39 +546,31 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
         },
       );
 
-    // Run 1: crashes right before `driver` leaf; varint, expr, index, vocab are persisted in WIP
+    // Inject #396 overlapping exports as contributions from the first three accepted leaves.
+    const overlapping = [
+      'pub use varint::{fts5_get_varint_len, fts5_put_varint};',
+      'varint::fts5_get_varint_len',
+      'pub use varint::{fts5_get_varint, fts5_get_varint_len};',
+    ];
     const rt1 = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-legacy-fts5',
+      createGitRepo(options) {
+        const repo = fakeWs.createGitRepo(options);
+        const save = repo.saveUnitWip.bind(repo);
+        repo.saveUnitWip = input => {
+          if (input.accepted?.kind !== 'task' || !overlapping.length) return save(input);
+          return save({ ...input, accepted: { ...input.accepted, wiringDelta: { exports: [overlapping.shift()!] } } });
+        };
+        return repo;
+      },
       backend: new MockAdapter(),
       sourceIndexService,
       sandbox: makeSandbox(),
     });
     await expect(rt1.run({ until: 'unit:fts5' })).rejects.toThrow(/simulated crash/);
 
-    // Inject legacy #396 overlapping `wiringDeltas` into the persisted WIP checkpoint
-    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-legacy-fts5' });
-    const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
-    const planHash = ledgerCheck.getRunMeta()!.planHash;
-    ledgerCheck.startSession({ sessionId: 'inject-wiring-wip', generation: 0, pid: process.pid, hostname: 'fixture', command: 'retry' });
-    const existingWip = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash }, ledgerCheck);
-    expect(existingWip).toBeDefined();
-    expect(existingWip!.state.mode).toBe('wide-unit');
-    await gitRepo.saveUnitWip({
-      ledger: ledgerCheck,
-      state: {
-        ...existingWip!.state,
-        wiringDeltas: [
-          { taskId: 'legacy-t1', delta: { exports: ['pub use varint::{fts5_get_varint_len, fts5_put_varint};'] } },
-          { taskId: 'legacy-t2', delta: { exports: ['varint::fts5_get_varint_len'] } },
-          { taskId: 'legacy-t3', delta: { exports: ['pub use varint::{fts5_get_varint, fts5_get_varint_len};'] } },
-        ],
-      },
-      treeOid: existingWip!.treeOid,
-      expectedOldCommit: existingWip!.commitOid,
-      subject: 'inject legacy #396 overlapping fts5 wiringDeltas',
-    });
-    ledgerCheck.close();
+    expect(overlapping).toEqual([]);
 
     // Run 2: resume cleanly replays legacy exports through mergeRustBarrelWiring without duplicates!
     crashOnDriver = false;

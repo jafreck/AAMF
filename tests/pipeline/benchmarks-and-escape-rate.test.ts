@@ -166,8 +166,8 @@ class BenchmarkReplayBackend implements AgentBackendAdapter {
       unitId: req.unitId,
       taskId: req.taskId,
       attempt: req.attempt ?? 1,
-      layer1Sha256: req.prompt.layer1Sha256,
-      layer2Sha256: req.prompt.layer2Sha256,
+      layer1Sha256: req.dispatch.system.sha256,
+      layer2Sha256: req.dispatch.unit.sha256,
     });
     return {
       command: 'bench-agent',

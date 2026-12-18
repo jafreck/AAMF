@@ -17,89 +17,33 @@ import type {
   ObligationRecord,
   ObligationStatus,
   PromotionReceipt,
+  RemediationBatch,
+  RemediationDecision,
   SafePointRecord,
   UnitCertificate,
+  UnitRevision,
 } from '../spec/contracts.js';
 import { asTaskId, asTreeOid, type RunId } from '../spec/ids.js';
-import { LedgerValidationError, parseJsonWithSchema } from './ledger-schemas.js';
-import {
-  clearPlanProjectionsOp,
-  deleteObligationOp,
-  getLatestAttemptRow,
-  getObligationRow,
-  getSafePointRow,
-  getTaskRow,
-  getUnitRow,
-  initRunOp,
-  listAttemptRows,
-  listObligationRows,
-  listSafePointRows,
-  listTaskRows,
-  listUnitRows,
-  markTaskWipCompletedOp,
-  readRunMetaRow,
-  recordAttemptOp,
-  recordSafePointOp,
-  recordUnitCertificateOp,
-  updateRunStatusOp,
-  upsertObligationOp,
-  upsertTaskOp,
-  upsertUnitOp,
-} from './ledger/entities.js';
-import {
-  beginVerificationOp,
-  deleteFlowSnapshotOp,
-  endVerificationOp,
-  getGateResultRow,
-  getFlowSnapshotRow,
-  getLatestFlowStatusRow,
-  getStageOutputsMap,
-  listFlowSnapshotRows,
-  listGateResultRows,
-  listGateResultSummaryRows,
-  recordGateDispositionOp,
-  saveFlowSnapshotOp,
-} from './ledger/gates-and-flows.js';
+import { LedgerValidationError, parseJsonWithSchema, type FinalizationRevision } from './ledger-schemas.js';
+import * as entities from './ledger/entities.js';
+import * as verification from './ledger/gates-and-flows.js';
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readCostRollup } from './ledger/view-queries.js';
+import { decideRemediation, openRemediation, priorRemediationDecisions, readRemediation } from './ledger/remediation.js';
 import { createObligationStore } from './ledger/obligation-store.js';
-import { confirmExport, listExports, recordExportRequest, type ExportConfirmation, type ExportRequestFact } from './ledger/exports.js';
-import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
 import {
-  beginRecoveryOp,
-  bumpGenerationOp,
-  commitPublicationOp,
-  fenceRecoveryOp,
-  getCommittedReceiptRows,
-  getIntentByCommitRow,
-  getIntentRow,
-  getRecoveryRow,
-  getVerificationSourceGenerationsOp,
-  listGenerationChangesOp,
-  listActiveLineReceiptRows,
-  listReceiptsSinceRows,
-  listRecoveryRows,
-  reuseVerifiedSafePointOp,
-  updateRecoveryOp,
-} from './ledger/projections.js';
+  acceptFinalizationOp, advanceFinalizationOp, checkpointFinalizationRoleOp, closeFinalizationOp,
+  getFinalizationRow, openFinalizationOp, prepareFinalizationOp,
+  type FinalizationBase,
+} from './ledger/finalization.js';
+import { confirmExport, listExports, recordExportRequest, type ExportConfirmation, type ExportRequestFact } from './ledger/exports.js';
+import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitRevisionInput } from './ledger/unit-wip.js';
+import * as publications from './ledger/projections.js';
 import { getUnitVersionRow, listObjectPinRows, listUnitVersionRows, nextUnitVersionRow, releaseObjectsOp, retainObjectsOp } from './ledger/objects.js';
 import { RUN_LEDGER_SCHEMA_VERSION, UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError, openLedgerDatabase } from './ledger/schema.js';
 import { assertSynchronousLedgerOperation, LedgerStatements } from './ledger/sql.js';
 import { flowCheckpointTarget, type LedgerWritePoint, type RunLedgerOptions } from './ledger/connection-options.js';
-import {
-  endSessionOp,
-  endSpanOp,
-  getCumulativeMergeMetricsRow,
-  getFailureSummary,
-  getTokenBudgetUsageRow,
-  recordSessionMergeMetricsOp,
-  listInvocationRows,
-  listSessionRows,
-  listSpanRows,
-  claimSessionOp,
-  startSpanOp,
-  writeInvocationOp,
-} from './ledger/telemetry.js';
+import * as telemetry from './ledger/telemetry.js';
 import {
   CasConflictError,
   UnitVersionConflictError,
@@ -128,6 +72,7 @@ import {
   type ListSafePointsFilter,
   type ListSpansFilter,
   type ListInvocationsFilter,
+  type FinalizationAcceptance,
   type ListAttemptsFilter,
   type ListGateResultsFilter,
   type LedgerPage,
@@ -175,7 +120,6 @@ export interface ActivePlanBinding {
   readonly plan: FrozenPlan;
   readonly sourceFingerprint: string;
 }
-export type { UnitWipCheckpoint };
 
 export class RunLedger {
   readonly dbPath: string;
@@ -227,12 +171,12 @@ export class RunLedger {
       if (runId === undefined) {
         this.db.prepare('UPDATE run_control SET run_id = ? WHERE singleton = 1').run(input.runId);
       }
-      return initRunOp(this.db, input);
+      return entities.initRunOp(this.db, input);
     });
   }
 
   getRunMeta(): RunMetaRow | undefined {
-    return readRunMetaRow(this.db);
+    return entities.readRunMetaRow(this.db);
   }
 
   getRunIdentity(): string | undefined {
@@ -297,52 +241,115 @@ export class RunLedger {
   }
 
   updateRunStatus(expectedGeneration: number, status: string): void {
-    this.withImmediateTx(expectedGeneration, (meta) => updateRunStatusOp(this.db, meta.runId, status));
+    this.withImmediateTx(expectedGeneration, (meta) => entities.updateRunStatusOp(this.db, meta.runId, status));
   }
 
   // ─── Run Head, Publications & Receipts ───────────────────────────────────
 
   /** The accepted run head. Git branches never decide where the run is. */
   getHead(): string {
-    const meta = readRunMetaRow(this.db);
+    const meta = entities.readRunMetaRow(this.db);
     if (!meta) throw new Error('Run ledger is not initialized');
     return meta.activeCommit;
   }
 
   /** Accept a prepared, pinned publication with one compare-and-swap transaction. */
   commitPublication(expectedGeneration: number, input: CommitPublicationInput): { readonly safePoint?: SafePointRecord } {
-    return this.withImmediateTx(expectedGeneration, meta => commitPublicationOp(this.db, meta, input));
+    return this.withImmediateTx(expectedGeneration, meta => {
+      if (input.finalization?.kind === 'private') {
+        advanceFinalizationOp(this.db, meta, input.finalization, input.commitOid, input.receipt);
+        return {};
+      }
+      if (input.finalization) return { safePoint: acceptFinalizationOp(this.db, meta, input.finalization, input) };
+      if ((input.receipt.kind === 'stage' || input.receipt.kind === 'repair') && getFinalizationRow(this.db, expectedGeneration)) {
+        throw new Error('Stage 5 finalization requires an explicit private publication scope');
+      }
+      return publications.commitPublicationOp(this.db, meta, input);
+    });
+  }
+
+  openFinalization(generation: number, base: FinalizationBase): FinalizationRevision {
+    return this.withImmediateTx(generation, meta => openFinalizationOp(this.db, meta, base));
+  }
+
+  getFinalization(generation: number): FinalizationRevision | undefined {
+    return getFinalizationRow(this.db, generation);
+  }
+
+  listFinalizationReceipts(id: string) {
+    return publications.getCommittedReceiptRows(this.db, undefined, id);
+  }
+
+  checkpointFinalizationRole(revision: FinalizationRevision, failingTest?: FinalizationRevision['failingTest']): void {
+    this.withImmediateTx(revision.generation, meta => checkpointFinalizationRoleOp(this.db, meta, revision, failingTest));
+  }
+
+  discardFinalization(generation: number, id: string, flowIds: readonly string[]): void {
+    this.withImmediateTx(generation, () => closeFinalizationOp(this.db, generation, id, flowIds));
+  }
+
+  prepareFinalization(revision: FinalizationRevision, prepared: NonNullable<FinalizationRevision['prepared']>): void {
+    this.withImmediateTx(revision.generation, meta => prepareFinalizationOp(this.db, meta, revision, prepared));
+  }
+
+  acceptUnchangedFinalization(acceptance: FinalizationAcceptance): SafePointRecord {
+    return this.withImmediateTx(acceptance.revision.generation, meta => acceptFinalizationOp(this.db, meta, acceptance));
+  }
+
+  private repairRevision(generation: number, expectedId?: string) {
+    const revision = getFinalizationRow(this.db, generation);
+    if (revision?.id !== expectedId) throw new Error('Stale finalization repair scope');
+    return revision;
+  }
+
+  openRemediationBatch(generation: number, stage: 4 | 5, scope: string, batch: RemediationBatch, finalizationId?: string): void {
+    this.withImmediateTx(generation, meta => openRemediation(this.db, meta, stage, scope, batch, this.repairRevision(generation, finalizationId)));
+  }
+
+  rejectRemediationPackages(generation: number, batchId: string, decisions: readonly RemediationDecision[],
+    combined?: RemediationBatch['combinedVerificationFailure'], finalizationId?: string): void {
+    this.withImmediateTx(generation, meta => decideRemediation(this.db, meta, batchId, decisions, combined, undefined,
+      this.repairRevision(generation, finalizationId)));
+  }
+
+  getRemediationBatch(generation: number, batchId: string) {
+    const read = () => readRemediation(this.db, generation, batchId);
+    return this.connection.isTransaction ? read() : this.readSnapshot(read);
+  }
+
+  priorRemediationDecisions(generation: number, stage: 4 | 5, scope: string, batchId: string) {
+    return priorRemediationDecisions(this.db, generation, stage, scope, batchId);
   }
 
   getIntent(opId: string): IntentRow | undefined {
-    return getIntentRow(this.db, opId);
+    return publications.getIntentRow(this.db, opId);
   }
 
   getReceipt(commitOid: string): PromotionReceipt | undefined {
-    return getIntentByCommitRow(this.db, commitOid)?.receipt;
+    return publications.getIntentByCommitRow(this.db, commitOid)?.receipt;
   }
 
   listReceiptsSince(fromCommit: string, toCommit: string): Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> {
-    return listReceiptsSinceRows(this.db, fromCommit, toCommit);
+    return publications.listReceiptsSinceRows(this.db, fromCommit, toCommit);
   }
 
   /** Receipts on the active line, oldest first, back to the latest rewind or the run root. */
-  listActiveLineReceipts(): ReturnType<typeof listActiveLineReceiptRows> {
-    return listActiveLineReceiptRows(this.db);
+  listActiveLineReceipts(): ReturnType<typeof publications.listActiveLineReceiptRows> {
+    return publications.listActiveLineReceiptRows(this.db);
   }
 
   getCommittedReceipts(generation?: number): Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> {
-    return getCommittedReceiptRows(this.db, generation);
+    return publications.getCommittedReceiptRows(this.db, generation);
   }
 
   getUnitTip(unitId: string): string | undefined {
-    return getUnitRow(this.db, unitId)?.unitCommit;
+    return entities.getUnitRow(this.db, unitId)?.unitCommit;
   }
 
   getUnitTips(unitIds: readonly string[]): Record<string, string> {
     const tips: Record<string, string> = {};
     for (const unitId of unitIds) {
-      const tip = getUnitRow(this.db, unitId)?.unitCommit;
+      const tip = entities.getUnitRow(this.db, unitId)?.unitCommit;
       if (tip) tips[unitId] = tip;
     }
     return tips;
@@ -391,27 +398,27 @@ export class RunLedger {
   // ─── Recovery ────────────────────────────────────────────────────────────
 
   getRecovery(): RecoveryIntent | undefined {
-    return getRecoveryRow(this.db);
+    return publications.getRecoveryRow(this.db);
   }
 
   listRecoveries(page?: LedgerPage): RecoveryIntent[] {
-    return listRecoveryRows(this.db, page);
+    return publications.listRecoveryRows(this.db, page);
   }
 
   listGenerationChanges(page?: LedgerPage): GenerationChange[] {
-    return listGenerationChangesOp(this.db, page);
+    return publications.listGenerationChangesOp(this.db, page);
   }
 
   beginRecovery(input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>): RecoveryIntent {
-    return this.withImmediateTx(undefined, () => beginRecoveryOp(this.db, input));
+    return this.withImmediateTx(undefined, () => publications.beginRecoveryOp(this.db, input));
   }
 
   fenceRecovery(id: string): RecoveryIntent {
-    return this.withImmediateTx(undefined, (meta) => fenceRecoveryOp(this.db, meta, id));
+    return this.withImmediateTx(undefined, (meta) => publications.fenceRecoveryOp(this.db, meta, id));
   }
 
   updateRecovery(id: string, patch: Pick<Partial<RecoveryIntent>, 'state' | 'commitOid'>): RecoveryIntent {
-    return this.withImmediateTx(undefined, () => updateRecoveryOp(this.db, id, patch));
+    return this.withImmediateTx(undefined, () => publications.updateRecoveryOp(this.db, id, patch));
   }
 
   applyRetryObligationCleanup(
@@ -422,42 +429,38 @@ export class RunLedger {
   ): boolean {
     return this.withImmediateTx(generation, () => {
       if (recoveryId !== undefined) {
-        const recovery = getRecoveryRow(this.db);
+        const recovery = publications.getRecoveryRow(this.db);
         if (recovery?.id !== recoveryId || recovery.kind !== 'retry' || recovery.state !== 'done' || recovery.generation !== generation) {
           throw new Error(`Cannot clean obligations for inactive retry recovery: ${recoveryId}`);
         }
         if (recovery.retryObligationsCleaned) return false;
-        updateRecoveryOp(this.db, recoveryId, { retryObligationsCleaned: true });
+        publications.updateRecoveryOp(this.db, recoveryId, { retryObligationsCleaned: true });
       }
-      for (const obligation of reopened) upsertObligationOp(this.db, generation, obligation);
-      for (const id of retired) deleteObligationOp(this.db, id);
+      for (const obligation of reopened) entities.upsertObligationOp(this.db, generation, obligation);
+      for (const id of retired) entities.deleteObligationOp(this.db, id);
       return true;
     });
   }
 
   bumpGeneration(newActiveCommit: string, reason: string, options?: BumpGenerationOptions): number {
-    return this.withImmediateTx(undefined, (meta) => bumpGenerationOp(this.db, meta, newActiveCommit, options, { reason }));
+    return this.withImmediateTx(undefined, (meta) => publications.bumpGenerationOp(this.db, meta, newActiveCommit, options, { reason }));
   }
 
   // ─── Units, Tasks, Attempts, Safe Points, Obligations, Gates, Flows ──────
 
   upsertUnit(expectedGeneration: number, input: UpsertUnitInput): void {
-    this.withImmediateTx(expectedGeneration, () => upsertUnitOp(this.db, expectedGeneration, input));
+    this.withImmediateTx(expectedGeneration, () => entities.upsertUnitOp(this.db, expectedGeneration, input));
   }
 
   recordUnitCertificate(expectedGeneration: number, cert: UnitCertificate): void {
-    this.withImmediateTx(expectedGeneration, () => recordUnitCertificateOp(this.db, expectedGeneration, cert));
+    this.withImmediateTx(expectedGeneration, () => entities.recordUnitCertificateOp(this.db, expectedGeneration, cert));
   }
 
   upsertTask(expectedGeneration: number, input: UpsertTaskInput): void {
-    this.withImmediateTx(expectedGeneration, () => upsertTaskOp(this.db, expectedGeneration, input));
+    this.withImmediateTx(expectedGeneration, () => entities.upsertTaskOp(this.db, expectedGeneration, input));
   }
 
-  markTaskWipCompleted(expectedGeneration: number, taskId: string, unitId: string, completed = true): void {
-    this.withImmediateTx(expectedGeneration, () => markTaskWipCompletedOp(this.db, taskId, unitId, completed));
-  }
-
-  getUnitWip(unitId: string, generation: number): UnitWipCheckpoint | undefined {
+  getUnitWip(unitId: string, generation: number): UnitRevision | undefined {
     return getUnitWipRow(this.db, unitId, generation);
   }
 
@@ -465,8 +468,8 @@ export class RunLedger {
     return listUnretainedUnitWipCommits(this.db);
   }
 
-  saveUnitWip(checkpoint: UnitWipCheckpoint, expectedOldCommit: string): void {
-    this.withImmediateTx(checkpoint.state.generation, meta => saveUnitWipOp(this.db, meta, checkpoint, expectedOldCommit));
+  saveUnitWip(input: UnitRevisionInput, expectedOldCommit: string): UnitRevision {
+    return this.withImmediateTx(input.state.generation, meta => saveUnitWipOp(this.db, meta, input, expectedOldCommit));
   }
 
   clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): void {
@@ -474,17 +477,17 @@ export class RunLedger {
   }
 
   recordAttempt(expectedGeneration: number, input: RecordAttemptInput): void {
-    this.withImmediateTx(expectedGeneration, () => recordAttemptOp(this.db, expectedGeneration, input, this.sessionId));
+    this.withImmediateTx(expectedGeneration, () => entities.recordAttemptOp(this.db, expectedGeneration, input, this.sessionId));
   }
 
   recordSafePoint(expectedGeneration: number, safePoint: SafePointRecord): void {
-    this.withImmediateTx(expectedGeneration, () => recordSafePointOp(this.db, expectedGeneration, safePoint),
+    this.withImmediateTx(expectedGeneration, () => entities.recordSafePointOp(this.db, expectedGeneration, safePoint),
       { target: { kind: 'safe-point', name: safePoint.name } });
   }
 
   clearPlanProjections(expectedGeneration: number): void {
     this.withImmediateTx(expectedGeneration, () => {
-      clearPlanProjectionsOp(this.db);
+      entities.clearPlanProjectionsOp(this.db);
       this.db.prepare('UPDATE run_control SET active_plan_id = NULL WHERE singleton = 1 AND active_plan_id IS NOT NULL').run();
     });
   }
@@ -495,11 +498,11 @@ export class RunLedger {
       const verified = FrozenPlanSchema.parse(plan);
       this.db.prepare('INSERT INTO plan_bindings (plan_id, generation, plan_json, source_fingerprint) VALUES (?, ?, ?, ?)')
         .run(planId, expectedGeneration, JSON.stringify(verified), sourceFingerprint);
-      clearPlanProjectionsOp(this.db);
-      for (const unit of verified.units) upsertUnitOp(this.db, expectedGeneration, {
+      entities.clearPlanProjectionsOp(this.db);
+      for (const unit of verified.units) entities.upsertUnitOp(this.db, expectedGeneration, {
         unitId: unit.id, packageName: unit.packageName, targetPath: unit.targetPath, status: 'pending',
       });
-      for (const task of verified.tasks) upsertTaskOp(this.db, expectedGeneration, {
+      for (const task of verified.tasks) entities.upsertTaskOp(this.db, expectedGeneration, {
         taskId: task.id, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn, status: 'pending',
       });
       this.db.prepare('UPDATE run_control SET active_plan_id = ? WHERE singleton = 1').run(planId);
@@ -508,7 +511,7 @@ export class RunLedger {
   }
 
   upsertObligation(expectedGeneration: number, obligation: ObligationRecord): void {
-    this.withImmediateTx(expectedGeneration, () => upsertObligationOp(this.db, expectedGeneration, obligation));
+    this.withImmediateTx(expectedGeneration, () => entities.upsertObligationOp(this.db, expectedGeneration, obligation));
   }
 
   obligationStore(waivers: ConstructorParameters<typeof ObligationLedger>[0] = {}): ObligationStore {
@@ -516,26 +519,26 @@ export class RunLedger {
   }
 
   deleteObligation(expectedGeneration: number, obligationId: string): void {
-    this.withImmediateTx(expectedGeneration, () => deleteObligationOp(this.db, obligationId));
+    this.withImmediateTx(expectedGeneration, () => entities.deleteObligationOp(this.db, obligationId));
   }
 
   recordGateDisposition(expectedGeneration: number, input: RecordGateDispositionInput): void {
     this.withImmediateTx(expectedGeneration, () => {
       this.requireExecutionSession(input.sessionId);
-      recordGateDispositionOp(this.db, expectedGeneration, input);
+      verification.recordGateDispositionOp(this.db, expectedGeneration, input);
     });
   }
 
   getGateResult(id: string): GateResultRow | undefined {
-    return getGateResultRow(this.db, id);
+    return verification.getGateResultRow(this.db, id);
   }
 
-  beginVerification(generation: number, input: Parameters<typeof beginVerificationOp>[3]): string {
-    return this.withImmediateTx(generation, () => beginVerificationOp(this.db, generation, this.sessionId, input));
+  beginVerification(generation: number, input: Parameters<typeof verification.beginVerificationOp>[3]): string {
+    return this.withImmediateTx(generation, () => verification.beginVerificationOp(this.db, generation, this.sessionId, input));
   }
 
   endVerification(generation: number, id: string, passed: boolean, gates: readonly RecordGateResultInput[]): void {
-    this.withImmediateTx(generation, () => endVerificationOp(this.db, generation, this.sessionId, id, passed, gates));
+    this.withImmediateTx(generation, () => verification.endVerificationOp(this.db, generation, this.sessionId, id, passed, gates));
   }
 
   listVerifications(generation?: number, treeOid?: string): VerificationExecution[] {
@@ -543,87 +546,98 @@ export class RunLedger {
       .all(generation ?? null, generation ?? null, treeOid ?? null, treeOid ?? null).map(mapVerification);
   }
 
+  coldProofs(generation: number, treeOid: string, profileId: string) {
+    return publications.coldProofs(this.db, generation, treeOid, profileId);
+  }
+
   saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void {
-    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot),
+    this.withImmediateTx(expectedGeneration, () => verification.saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot),
       { projected: false, target: this.onWrite && flowCheckpointTarget(flowId, snapshot) });
   }
 
   deleteFlowSnapshot(expectedGeneration: number, flowId: string): void {
-    this.withImmediateTx(expectedGeneration, () => deleteFlowSnapshotOp(this.db, flowId), { projected: false });
+    this.withImmediateTx(expectedGeneration, () => verification.deleteFlowSnapshotOp(this.db, flowId), { projected: false });
   }
 
   getStageOutputs(flowId: string, generation: number): Record<string, unknown> {
-    return getStageOutputsMap(this.db, flowId, generation);
+    return verification.getStageOutputsMap(this.db, flowId, generation);
   }
 
   listSafePoints(filter?: ListSafePointsFilter): SafePointRecord[] {
-    return listSafePointRows(this.db, filter);
+    return entities.listSafePointRows(this.db, filter);
+  }
+
+  listSafeCutNames(): string[] {
+    return this.db.prepare(`SELECT name FROM safe_points WHERE current_record = 1 AND kind = 'cut'
+      AND name GLOB 'cut-*' ORDER BY id`).all().map(row => String(row['name']));
+  }
+
+  nextSafeCutName(): string {
+    const row = this.db.prepare(`SELECT COALESCE(MAX(CAST(substr(name, 5) AS INTEGER)), 0) + 1 AS next
+      FROM safe_points WHERE name GLOB 'cut-[0-9]*' AND substr(name, 5) NOT GLOB '*[^0-9]*'`).get();
+    return `cut-${Number(row!['next'])}`;
   }
 
   listSafePointHistory(options?: { page?: LedgerPage; newest?: boolean; activeLine?: boolean }): { readonly id: string; readonly activeLine: boolean; readonly point: SafePointRecord }[] {
     const { page, newest, activeLine } = options ?? {};
     return this.db.prepare(`SELECT rowid AS id, * FROM safe_points ${activeLine ? 'WHERE active_line = 1' : ''}
       ORDER BY rowid ${newest ? 'DESC' : 'ASC'} ${page ? 'LIMIT ? OFFSET ?' : ''}`).all(...(page ? [page.limit, page.offset] : [])).map(row => ({
-      id: String(row['id']), activeLine: row['active_line'] === 1, point: mapSafePoint(row),
+      id: String(row['id']), activeLine: row['active_line'] === 1, point: mapSafePoint(this.db, row),
     }));
   }
 
   getHistoricalSafePoint(id: string): SafePointRecord | undefined {
     const row = this.db.prepare('SELECT * FROM safe_points WHERE rowid = ?').get(id);
-    return row && mapSafePoint(row);
+    return row && mapSafePoint(this.db, row);
   }
 
   reuseVerifiedSafePoint(expectedGeneration: number, treeOid: string): void {
-    this.withImmediateTx(expectedGeneration, () => reuseVerifiedSafePointOp(this.db, expectedGeneration, treeOid));
-  }
-
-  getVerificationSourceGenerations(generation: number, treeOid: string): number[] {
-    return getVerificationSourceGenerationsOp(this.db, generation, treeOid);
+    this.withImmediateTx(expectedGeneration, () => publications.reuseVerifiedSafePointOp(this.db, expectedGeneration, treeOid));
   }
 
   listEffectiveGateResults(generation: number, treeOid: string): GateResultRow[] {
-    return this.getVerificationSourceGenerations(generation, treeOid).flatMap(source =>
+    return publications.getVerificationSourceGenerationsOp(this.db, generation, treeOid).flatMap(source =>
       this.listGateResults({ generation: source, treeOid, passed: source === generation ? undefined : true }));
   }
 
   getSafePoint(name: string): SafePointRecord | undefined {
-    return getSafePointRow(this.db, name);
+    return entities.getSafePointRow(this.db, name);
   }
 
   listUnits(page?: LedgerPage): UnitRow[] {
-    return listUnitRows(this.db, page);
+    return entities.listUnitRows(this.db, page);
   }
 
   getUnit(unitId: string): UnitRow | undefined {
-    return getUnitRow(this.db, unitId);
+    return entities.getUnitRow(this.db, unitId);
   }
 
   listTasks(filter?: { readonly unitId?: string; readonly status?: string }): TaskRow[] {
-    return listTaskRows(this.db, filter);
+    return entities.listTaskRows(this.db, filter);
   }
 
   getTask(taskId: string): TaskRow | undefined {
-    return getTaskRow(this.db, taskId);
+    return entities.getTaskRow(this.db, taskId);
   }
 
   listAttempts(taskOrFilter?: string | ListAttemptsFilter): AttemptRow[] {
-    return listAttemptRows(this.db, typeof taskOrFilter === 'string' ? { taskId: taskOrFilter } : taskOrFilter);
+    return entities.listAttemptRows(this.db, typeof taskOrFilter === 'string' ? { taskId: taskOrFilter } : taskOrFilter);
   }
 
   getLatestAttempt(taskId: string, generation: number): AttemptRow | undefined {
-    return getLatestAttemptRow(this.db, taskId, generation);
+    return entities.getLatestAttemptRow(this.db, taskId, generation);
   }
 
   listObligations(filter?: { readonly status?: ObligationStatus; readonly unitId?: string; readonly page?: LedgerPage }): ObligationRecord[] {
-    return listObligationRows(this.db, filter);
+    return entities.listObligationRows(this.db, filter);
   }
 
   getObligation(id: string): ObligationRecord | undefined {
-    return getObligationRow(this.db, id);
+    return entities.getObligationRow(this.db, id);
   }
 
   listGateResults(filter?: ListGateResultsFilter): GateResultRow[] {
-    return listGateResultRows(this.db, filter);
+    return verification.listGateResultRows(this.db, filter);
   }
 
   listGateResultSummaries(filter?: {
@@ -631,19 +645,19 @@ export class RunLedger {
     readonly scopeId?: string;
     readonly generation?: number;
   }): GateResultSummaryRow[] {
-    return listGateResultSummaryRows(this.db, filter);
+    return verification.listGateResultSummaryRows(this.db, filter);
   }
 
   getFlowSnapshot(flowId: string): FlowSnapshotRow | undefined {
-    return getFlowSnapshotRow(this.db, flowId);
+    return verification.getFlowSnapshotRow(this.db, flowId);
   }
 
   getLatestFlowStatus(generation?: number): FlowStatusSummary | undefined {
-    return getLatestFlowStatusRow(this.db, generation);
+    return verification.getLatestFlowStatusRow(this.db, generation);
   }
 
   listFlowSnapshots(): FlowSnapshotRow[] {
-    return listFlowSnapshotRows(this.db);
+    return verification.listFlowSnapshotRows(this.db);
   }
 
   // ─── Invocations, Sessions, Spans & Telemetry ────────────────────────────
@@ -663,7 +677,7 @@ export class RunLedger {
         .get(input.attemptId, this.sessionId ?? null, input.generation, input.taskId ?? null)) {
         throw new LedgerFactError(`Invocation ${input.id} does not match open attempt ${input.attemptId}`);
       }
-      writeInvocationOp(this.db, { ...input, usageStatus: undefined, usageByModel: undefined }, true);
+      telemetry.writeInvocationOp(this.db, { ...input, usageStatus: undefined, usageByModel: undefined }, true);
     });
   }
 
@@ -675,12 +689,12 @@ export class RunLedger {
       ).get(input.id)) {
         throw new LedgerFactError(`No reserved invocation: ${input.id}`);
       }
-      writeInvocationOp(this.db, input, false);
+      telemetry.writeInvocationOp(this.db, input, false);
     });
   }
 
   listInvocations(filter?: ListInvocationsFilter): InvocationLedgerRow[] {
-    return listInvocationRows(this.db, filter);
+    return telemetry.listInvocationRows(this.db, filter);
   }
 
   getInvocation(id: string): InvocationLedgerRow | undefined {
@@ -689,7 +703,7 @@ export class RunLedger {
   }
 
   getTokenBudgetUsage(): { totalTokens: number; incompleteInvocations: number } {
-    return getTokenBudgetUsageRow(this.db);
+    return telemetry.getTokenBudgetUsageRow(this.db);
   }
 
   getCostSummary(breakdowns = true): CostSummary {
@@ -698,7 +712,7 @@ export class RunLedger {
 
   getActiveLineSafePoint(name: string) {
     const row = this.db.prepare('SELECT * FROM safe_points WHERE name = ? AND active_line = 1 ORDER BY rowid LIMIT 1').get(name);
-    return row && mapSafePoint(row);
+    return row && mapSafePoint(this.db, row);
   }
 
   readReportFacts(requestedTreeOid?: string) {
@@ -728,13 +742,13 @@ export class RunLedger {
   }
 
   getFailures(generation?: number): FailureSummary {
-    return getFailureSummary(this.db, generation);
+    return telemetry.getFailureSummary(this.db, generation);
   }
 
   /** Runtime calls this only while holding both run and target exclusion. */
   startSession(input: StartSessionInput, runId = this.getRunIdentity()): RunSessionRow {
     if (!runId) throw new Error('Run identity is required to acquire ledger ownership');
-    const session = this.writeCommand('claim', 'facts', () => claimSessionOp(this.db, runId, readRunMetaRow(this.db), input));
+    const session = this.writeCommand('claim', 'facts', () => telemetry.claimSessionOp(this.db, runId, entities.readRunMetaRow(this.db), input));
     this.sessionId = input.sessionId;
     return session;
   }
@@ -742,21 +756,21 @@ export class RunLedger {
   recordSessionMergeMetrics(sessionId: string, metrics: MergeMetricsSnapshot): void {
     this.withImmediateTx(undefined, () => {
       this.requireExecutionSession(sessionId);
-      recordSessionMergeMetricsOp(this.db, sessionId, metrics);
+      telemetry.recordSessionMergeMetricsOp(this.db, sessionId, metrics);
     });
   }
 
   endSession(sessionId: string, input: EndSessionInput): void {
     this.writeCommand('owner', 'facts', () => {
       this.requireExecutionSession(sessionId);
-      endSessionOp(this.db, sessionId, input);
-      const meta = readRunMetaRow(this.db);
-      if (meta && input.runStatus !== undefined) updateRunStatusOp(this.db, meta.runId, input.runStatus, input.reason);
+      telemetry.endSessionOp(this.db, sessionId, input);
+      const meta = entities.readRunMetaRow(this.db);
+      if (meta && input.runStatus !== undefined) entities.updateRunStatusOp(this.db, meta.runId, input.runStatus, input.reason);
     });
   }
 
   listSessions(): RunSessionRow[] {
-    return listSessionRows(this.db);
+    return telemetry.listSessionRows(this.db);
   }
 
   getSession(id: string): RunSessionRow | undefined {
@@ -765,19 +779,19 @@ export class RunLedger {
   }
 
   getCumulativeMergeMetrics(): MergeMetricsSnapshot {
-    return getCumulativeMergeMetricsRow(this.db);
+    return telemetry.getCumulativeMergeMetricsRow(this.db);
   }
 
   startSpan(input: StartSpanInput): string {
     return this.withImmediateTx(input.generation, () => {
       this.requireExecutionSession(input.sessionId);
-      const id = startSpanOp(this.db, input);
+      const id = telemetry.startSpanOp(this.db, input);
       if (input.kind === 'task-attempt') {
         if (input.taskId === undefined || input.taskAttemptBaseTree === undefined || input.unitId === undefined
           || this.getTask(input.taskId)?.unitId !== input.unitId) {
           throw new LedgerFactError('Task attempt must reference its bound task, unit and base tree');
         }
-        recordAttemptOp(this.db, input.generation, {
+        entities.recordAttemptOp(this.db, input.generation, {
           attemptId: id, taskId: asTaskId(input.taskId), baseTreeOid: asTreeOid(input.taskAttemptBaseTree),
           status: 'started', createdAt: input.startedAt,
         }, this.sessionId);
@@ -791,11 +805,11 @@ export class RunLedger {
 
   endSpan(spanId: string, input: EndSpanInput): void {
     this.withImmediateTx(undefined, (meta) =>
-      endSpanOp(this.db, spanId, input, this.sessionId, meta.generation));
+      telemetry.endSpanOp(this.db, spanId, input, this.sessionId, meta.generation));
   }
 
   listSpans(filter?: ListSpansFilter): ActivitySpanRow[] {
-    return listSpanRows(this.db, filter);
+    return telemetry.listSpanRows(this.db, filter);
   }
 
   // ─── Internal Transaction Guard ──────────────────────────────────────────
@@ -818,7 +832,7 @@ export class RunLedger {
     options: { readonly projected?: false; readonly target?: LedgerWritePoint['target'] } = {},
   ): T {
     return this.writeCommand('owner', options.projected === false ? 'checkpoint' : 'facts', () => {
-      const meta = readRunMetaRow(this.db);
+      const meta = entities.readRunMetaRow(this.db);
       if (!meta) throw new Error('RunLedger has not been initialized (run_meta is empty)');
       if (expectedGeneration !== undefined && meta.generation !== expectedGeneration) {
         throw new StaleGenerationError(expectedGeneration, meta.generation);

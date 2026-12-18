@@ -28,10 +28,12 @@ import {
   JsonRecordSchema,
   PersistedObligationEvidenceSchema,
   StringArraySchema,
-  UnitCertificateListSchema,
+  LedgerValidationError,
+  RecoveryIntentSchema,
   parseJsonWithSchema,
   parseScalarWithSchema,
 } from '../ledger-schemas.js';
+import type { LedgerSql } from './sql.js';
 import type {
   ActivitySpanRow,
   AttemptRow,
@@ -197,9 +199,11 @@ export function mapUnit(row: RawRow): UnitRow {
   const unitId = parseScalarWithSchema(row['unit_id'], UnitIdSchema, 'units.unit_id');
   const packageName = optStr(row['package_name']);
   const unitCommit = optStr(row['unit_commit']);
-  const certCommit = optStr(row['cert_commit']);
-  const certTree = optStr(row['cert_tree']);
-  const certRaw = optStr(row['cert_json']);
+  const cert = row['certificate_id'] == null ? undefined
+    : parseJsonWithSchema(str(row['cert_json']), UnitCertificateSchema, `unit certificate (${unitId})`);
+  if (cert && (cert.unitId !== unitId || cert.commitOid !== unitCommit || cert.unitVersion !== row['unit_version'])) {
+    throw new LedgerValidationError(`unit certificate (${unitId})`, 'revision does not match current unit');
+  }
   const executionMode = optStr(row['execution_mode']);
   return {
     unitId,
@@ -209,11 +213,7 @@ export function mapUnit(row: RawRow): UnitRow {
     status: str(row['status']),
     unitVersion: num(row['unit_version'] ?? 0),
     ...(unitCommit !== undefined ? { unitCommit } : {}),
-    ...(certCommit !== undefined ? { certCommit } : {}),
-    ...(certTree !== undefined ? { certTree } : {}),
-    ...(certRaw !== undefined
-      ? { cert: parseJsonWithSchema(certRaw, UnitCertificateSchema, `units.cert_json (${unitId})`) }
-      : {}),
+    ...(cert && { cert, certCommit: cert.commitOid, certTree: cert.treeOid }),
     ...(executionMode === 'stateful-unit-branch' || executionMode === 'wide-unit'
       ? { execution: {
         mode: executionMode,
@@ -247,7 +247,7 @@ export function mapTask(row: RawRow): TaskRow {
     ...(integratedCommit !== undefined ? { integratedCommit } : {}),
     ...(authoredTree !== undefined ? { authoredTree } : {}),
     ...(lastAttemptId !== undefined ? { lastAttemptId } : {}),
-    wipCompleted: num(row['wip_completed'] ?? 0) === 1,
+    wipCompleted: num(row['retained_task']) === 1,
   };
 }
 
@@ -277,7 +277,23 @@ export function mapAttempt(row: RawRow): AttemptRow {
   };
 }
 
-export function mapSafePoint(row: RawRow): SafePointRecord {
+function readCertificateSet(db: LedgerSql, row: RawRow) {
+  const id = num(row['certificate_set_id']);
+  const count = db.prepare('SELECT member_count FROM certificate_sets WHERE id = ?').get(id);
+  const revisions = db.prepare(`SELECT c.cert_json FROM certificate_members m
+    JOIN certificate_revisions c ON c.id = m.certificate_id WHERE m.set_id = ? ORDER BY m.ordinal`).all(id);
+  if (revisions.length !== count?.['member_count']) {
+    throw new LedgerValidationError(`certificate set ${id}`, 'missing certificate revisions');
+  }
+  return revisions.map(r => parseJsonWithSchema(str(r['cert_json']), UnitCertificateSchema, `certificate set ${id}`));
+}
+
+export function mapRecovery(db: LedgerSql, row: RawRow) {
+  const recovery = parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json');
+  return { ...recovery, preservedUnitCerts: readCertificateSet(db, row) };
+}
+
+export function mapSafePoint(db: LedgerSql, row: RawRow): SafePointRecord {
   const name = str(row['name']);
   return {
     name,
@@ -285,11 +301,7 @@ export function mapSafePoint(row: RawRow): SafePointRecord {
     kind: parseScalarWithSchema(row['kind'], SafePointKindSchema, `safe_points.kind (${name})`),
     commitOid: str(row['commit_oid']),
     treeOid: str(row['tree_oid']),
-    unitCerts: parseJsonWithSchema(
-      str(row['unit_certs_json']),
-      UnitCertificateListSchema,
-      `safe_points.unit_certs_json (${name})`,
-    ),
+    unitCerts: readCertificateSet(db, row),
     createdAt: str(row['created_at']),
   };
 }

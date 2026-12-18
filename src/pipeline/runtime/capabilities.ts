@@ -65,7 +65,13 @@ export interface GenerationContext {
   getGeneration(): number;
 }
 
+export interface FinalizationScope {
+  readonly id: string;
+  read(): import('../../workspace/ledger-schemas.js').FinalizationRevision;
+}
+
 export interface RunPlanContext extends GenerationContext {
+  readonly finalization?: FinalizationScope;
   getRunPlanHash(): string;
 }
 
@@ -219,12 +225,6 @@ export interface ConvergenceVerificationContext
     SessionContext,
     LoggerContext,
     SpanLifecycleContext {}
-
-export interface ConvergenceRollbackContext
-  extends GitRepoContext,
-    LedgerContext,
-    RunPlanContext,
-    LoggerContext {}
 
 export interface RemediationPlanningContext
   extends SpecContext,

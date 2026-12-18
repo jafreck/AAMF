@@ -199,12 +199,12 @@ it('19: saved downstream WIP survives transitive upstream evolution but its old 
     expect(last.id).not.toBe(first.id);
     implement(h, { taskId: first.id }, { [alpha]: content('alpha', 7) });
     audit(h, { scope: 'task-audit', taskId: first.id });
-    h.fault.git = { afterUnitWip: ({ state }) => {
-      if (state.unitId === 'app' && state.completedTaskIds.includes(first.id)) throw new Error('coverage stop after saved predecessor');
+    h.fault.git = { afterUnitWip: ({ state, work }) => {
+      if (state.unitId === 'app' && work.some(item => item.taskId === first.id)) throw new Error('coverage stop after saved predecessor');
     } };
     await expect(h.runtime().resume({ until: 'unit:app' })).rejects.toThrow(/coverage stop/);
     const saved = h.read(ledger => ledger.getUnitWip('app', 0))!;
-    expect(saved.state.completedTaskIds).toEqual([first.id]);
+    expect(saved.work).toMatchObject([{ kind: 'task', taskId: first.id }]);
     const stale = h.read(ledger => ledger.listGateResults().find(gate => gate.gateName === `task-test:${first.id}` && gate.passed))!;
     expect(await blob(h, stale.treeOid, upstream)).toBe(content('up'));
     h.fault.git = {};

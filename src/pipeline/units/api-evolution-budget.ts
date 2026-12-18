@@ -8,7 +8,8 @@
 import { randomUUID } from 'node:crypto';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
 import { buildUnitWiringDepConstraints } from '../../languages/wiring.js';
-import type { CompilationUnitSpec, FrozenPlan, UnitWipState } from '../../spec/contracts.js';
+import type { CompilationUnitSpec, FrozenPlan, UnitRevision } from '../../spec/contracts.js';
+import { unitProgress } from './revision.js';
 import { runApiEvolutionUnitChecks } from './verification.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { overlayScopedDelta } from '../../workspace/paths.js';
@@ -100,11 +101,7 @@ export class ApiEvolutionBudget {
 
 export interface LoadedWipDependent {
   readonly unit: CompilationUnitSpec;
-  readonly wip: {
-    readonly commitOid: string;
-    readonly treeOid: string;
-    readonly state: UnitWipState;
-  };
+  readonly wip: UnitRevision;
 }
 
 export interface ApiEvolutionResult {
@@ -120,68 +117,17 @@ export interface ApiEvolutionResult {
   readonly error?: string;
 }
 
-export function getTransitiveAncestors(plan: FrozenPlan, unitId: string): Set<string> {
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  const ancestors = new Set<string>();
-  const visit = (id: string): void => {
-    for (const dep of unitById.get(id)?.dependsOn ?? []) {
-      if (!ancestors.has(dep)) {
-        ancestors.add(dep);
-        visit(dep);
-      }
-    }
-  };
-  visit(unitId);
-  return ancestors;
-}
-
-export function findActiveTransitiveDependents(
-  plan: FrozenPlan,
-  upstreamUnitId: string,
-  isUnitActive: (unitId: string) => boolean,
-): CompilationUnitSpec[] {
-  const dependentsByUnit = new Map<string, string[]>(plan.units.map((u) => [u.id, []]));
-  for (const unit of plan.units) {
-    for (const dep of unit.dependsOn) {
-      dependentsByUnit.get(dep)?.push(unit.id);
-    }
-  }
-
-  const visited = new Set<string>();
-  const queue: string[] = [...(dependentsByUnit.get(upstreamUnitId) ?? [])].sort();
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    if (visited.has(cur)) continue;
-    visited.add(cur);
-    for (const next of dependentsByUnit.get(cur) ?? []) {
-      if (!visited.has(next)) queue.push(next);
-    }
-  }
-
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  return [...visited]
-    .filter((id) => isUnitActive(id))
-    .map((id) => unitById.get(id))
-    .filter((u): u is CompilationUnitSpec => u !== undefined)
-    .sort((a, b) => a.id.localeCompare(b.id));
-}
-
 export async function loadActiveWipDependents(
   ctx: ApiEvolutionContext,
-  plan: FrozenPlan,
-  targetUnitId: string,
+  dependents: readonly CompilationUnitSpec[],
   generation: number,
   planHash: string,
 ): Promise<LoadedWipDependent[]> {
-  const nonActiveDependents = findActiveTransitiveDependents(plan, targetUnitId, (uid) => {
-    const row = ctx.ledger.getUnit(uid);
-    return row?.status !== 'certified' && row?.status !== 'provisional';
-  });
   const loaded: LoadedWipDependent[] = [];
-  for (const depUnit of nonActiveDependents) {
+  for (const depUnit of dependents) {
     const wip = await ctx.gitRepo.loadUnitWip(depUnit.id, { generation, planHash }, ctx.ledger);
     if (!wip) continue;
-    if (wip.state.completedTaskIds.length === 0 && !wip.state.spineDone) continue;
+    if (!wip.work.length && !wip.state.zeroSpine) continue;
     loaded.push({ unit: depUnit, wip });
   }
   return loaded;
@@ -223,13 +169,14 @@ export async function verifyWipDependents(
         );
         const candidate = new CandidateWorkspace(ctx.gitRepo, scratchLease.path, ctx.excludeMatcher, overlaidTreeOid);
         await candidate.restore();
-        if (wip.state.mode === 'wide-unit' && !wip.state.integrateDone) {
+        const progress = unitProgress(wip.work, wip.state.zeroSpine);
+        if (wip.state.mode === 'wide-unit' && !progress.integrateDone) {
           await candidate.snapshotVerificationView(() => applyTemporaryUnitWiring({
             ctx,
             worktreePath: scratchLease.path,
             unitTargetPath: depUnit.targetPath,
             treeOid: overlaidTreeOid,
-            wiringDeltas: wip.state.wiringDeltas.map((e) => e.delta),
+            wiringDeltas: progress.wiringDeltas,
             options: buildUnitWiringDepConstraints(plan, depUnit),
           }));
         }

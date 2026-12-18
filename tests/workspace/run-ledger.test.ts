@@ -76,7 +76,55 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
-  it.each([6, 8, 12, 14])('rejects ledger version %i even with the current tables', async version => {
+  it('rolls back the entire repair wave on misattribution and replays an exact acceptance once', () => {
+    const ledger = new RunLedger(':memory:');
+    const receipt = makeReceipt({ kind: 'repair', authoredDelta: { modified: ['a', 'b'], added: [], deleted: [] } });
+    const batchId = 'wave';
+    const commitOid = '3'.repeat(40);
+    try {
+      ledger.initRun({ runId: receipt.runId, planHash: receipt.planHash, activeCommit: receipt.expectedParentCommit });
+      const ids = ['a', 'b'];
+      ledger.openRemediationBatch(0, 5, 'verified', {
+        batchId, sourceRound: 1, preBatchCommit: receipt.expectedParentCommit, preBatchTree: 'base',
+        lastPromotedCommit: receipt.expectedParentCommit, lastPromotedTree: 'base',
+        findings: ids.map(id => ({ id, severity: 'major', category: 'parity', message: id })),
+        packages: ids.map(id => ({ id, status: 'pending', title: id, findingIds: [id], targetUnits: [], affectedPaths: [id] })),
+      });
+      const packages = ids.map(id => {
+        ledger.recordInvocation({
+          id, generation: 0, stage: 5, role: 'resolver', model: 'test', attempt: 1, inputTokens: 1, cachedTokens: 0,
+          outputTokens: 1, costUsd: 0, durationMs: 1, transportRetries: 0, status: 'ok',
+        });
+        return { workPackageId: id, invocationId: id, outcome: 'promoted' as const, round: 1, summary: id, findings: [{ id }], modifiedFiles: [id] };
+      });
+      const accept = (candidate: PromotionReceipt) => ledger.commitPublication(0, { commitOid, receipt: candidate });
+      const valid = { ...receipt, remediation: { batchId, packages } };
+      for (const invalid of [
+        { ...valid, planHash: 'foreign' },
+        { ...valid, authoredDelta: { ...valid.authoredDelta, added: ['unattributed'] } },
+        ...[
+          [...packages].reverse(),
+          [packages[0]!, { ...packages[1]!, modifiedFiles: ['a'] }],
+          [packages[0]!, { ...packages[1]!, findings: [{ id: 'a' }] }],
+          [packages[0]!, { ...packages[1]!, invocationId: 'missing' }],
+        ].map(packages => ({ ...receipt, remediation: { batchId, packages } })),
+      ]) {
+        expect(() => accept(invalid)).toThrow(/remediation|resolver invocation/i);
+        expect(ledger.getHead()).toBe(receipt.expectedParentCommit);
+        expect(ledger.getReceipt(commitOid)).toBeUndefined();
+        expect(ledger.getRemediationBatch(0, batchId)?.decisions).toEqual([]);
+      }
+      accept(valid);
+      accept(valid);
+      expect(ledger.getHead()).toBe(commitOid);
+      expect(ledger.getRemediationBatch(0, batchId)?.decisions).toEqual(packages);
+      expect(ledger.priorRemediationDecisions(0, 5, 'verified', batchId)).toEqual(packages);
+      expect(ledger.priorRemediationDecisions(0, 5, 'final', batchId)).toEqual([]);
+      expect(ledger.getRemediationBatch(1, batchId)).toBeUndefined();
+    } finally { ledger.close(); }
+  });
+
+  it.each([6, 8, 12, 14, 17])('rejects ledger version %i even with the current tables', async version => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();
     const db = new DatabaseSync(path);
@@ -296,6 +344,39 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ).toThrow(StaleGenerationError);
     } finally {
       ledger.close();
+    }
+  });
+
+  it('shares immutable certificates across cuts but preserves different dependency vectors at one unit version', async () => {
+    const path = join(await makeTempDir('certificate-history'), 'run.db');
+    const ledger = new RunLedger(path);
+    const cert = makeCert('consumer', 0, 'a'.repeat(40), 'b'.repeat(40));
+    const rechecked = { ...cert, dependencyVersions: { upstream: 'c'.repeat(40) } };
+    const point = {
+      name: 'verified', generation: 0, kind: 'stage' as const, commitOid: cert.commitOid,
+      treeOid: cert.treeOid, unitCerts: [cert], createdAt: cert.certifiedAt,
+    };
+    try {
+      ledger.initRun({ runId: 'history', planHash: cert.planHash, activeCommit: cert.commitOid });
+      ledger.recordUnitCertificate(0, cert);
+      ledger.recordSafePoint(0, point);
+      ledger.recordSafePoint(0, { ...point, name: 'another' });
+      ledger.recordUnitCertificate(0, rechecked);
+      ledger.recordSafePoint(0, { ...point, unitCerts: [rechecked] });
+    } finally {
+      ledger.close();
+    }
+    const reader = new RunLedger(path, { readOnly: true });
+    const db = new DatabaseSync(path);
+    try {
+      expect(reader.getUnit(cert.unitId)?.cert).toEqual(rechecked);
+      expect(reader.listSafePointHistory().map(entry => entry.point.unitCerts)).toEqual([[cert], [cert], [rechecked]]);
+      expect(db.prepare('SELECT count(*) AS n FROM certificate_revisions').get()?.['n']).toBe(2);
+      db.prepare('DELETE FROM certificate_members WHERE set_id = (SELECT certificate_set_id FROM safe_points WHERE name = ?)').run('another');
+      expect(() => reader.getSafePoint('another')).toThrow(/missing certificate revisions/);
+    } finally {
+      db.close();
+      reader.close();
     }
   });
 
@@ -706,7 +787,36 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it('tracks activity_spans, wip_completed, gate duration_ms, invocation started_at/session_id, and bumpGeneration cleanup', async () => {
+  it('fences stale unit writers and rejects work belonging to another unit without moving the retained tip', async () => {
+    const path = join(await makeTempDir('private-revision'), 'run.db');
+    const writer = new RunLedger(path);
+    const successor = new RunLedger(path);
+    try {
+      writer.initRun({ runId: 'r', planHash: 'p', activeCommit: 'base' });
+      writer.startSession({ sessionId: 'first', generation: 0, pid: process.pid, hostname: 'host', command: 'run' });
+      writer.upsertTask(0, { taskId: 'other', unitId: 'v', ownedPaths: [], dependsOn: [], status: 'pending' });
+      const revision = writer.saveUnitWip({
+        commitOid: 'spine', treeOid: 'tree', accepted: { kind: 'spine', taskId: 'spine:u' },
+        state: {
+          version: 1, runId: 'r', planHash: 'p', generation: 0, unitId: 'u', mode: 'wide-unit',
+          forkCommit: 'base', forkTreeOid: 'base-tree', dependencyVersions: {}, zeroSpine: false, updatedAt: new Date().toISOString(),
+        },
+      }, '');
+      successor.startSession({ sessionId: 'second', generation: 0, pid: process.pid, hostname: 'host', command: 'resume' });
+      const next = { ...revision, commitOid: 'next', accepted: { kind: 'task' as const, taskId: 'other' } };
+      expect(() => writer.saveUnitWip(next, revision.commitOid)).toThrow(/Stale run ledger owner/);
+      expect(() => writer.clearUnitWip('u', 0, revision.commitOid)).toThrow(/Stale run ledger owner/);
+      expect(() => successor.saveUnitWip(next, revision.commitOid)).toThrow(/task binding mismatch/);
+      expect(successor.getTask('other')?.wipCompleted).toBe(false);
+      expect(successor.getUnitWip('u', 0)).toEqual(revision);
+      expect(successor.listObjectPins()).toContainEqual({ holder: 'wip:u', oid: 'spine', generation: 0 });
+    } finally {
+      successor.close();
+      writer.close();
+    }
+  });
+
+  it('tracks activity spans, retained task membership, gate duration, invocation sessions, and generation cleanup', async () => {
     const dir = await makeTempDir('spans-wip');
     const ledger = new RunLedger(join(dir, 'run.db'));
     try {
@@ -733,11 +843,20 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
 
       expect(ledger.getTask('T1')?.wipCompleted).toBe(false);
-      ledger.markTaskWipCompleted(0, 'T1', 'u1', true);
-      ledger.markTaskWipCompleted(0, 'T2', 'u1', true);
+      const revision = ledger.saveUnitWip({
+        commitOid: '4'.repeat(40), treeOid: t0, accepted: { kind: 'task', taskId: 'T1' },
+        state: {
+          version: 1, runId: 'run-tel', planHash: 'plan-1', generation: 0, unitId: 'u1', mode: 'stateful-unit-branch',
+          forkCommit: c0, forkTreeOid: t0, dependencyVersions: {}, zeroSpine: false, updatedAt: new Date().toISOString(),
+        },
+      }, '');
       expect(ledger.getTask('T1')).toMatchObject({ status: 'pending', wipCompleted: true });
-      // Does not overwrite status = 'integrated'
-      expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: true });
+      expect(ledger.listTasks({ unitId: 'u1' }).map(task => task.wipCompleted)).toEqual([true, false]);
+      expect(() => ledger.saveUnitWip({
+        ...revision, commitOid: '5'.repeat(40), accepted: { kind: 'task', taskId: 'T1' },
+      }, revision.commitOid)).toThrow(/UNIQUE/);
+      expect(ledger.getUnitWip('u1', 0)).toEqual(revision);
+      expect(ledger.listObjectPins()).toContainEqual({ holder: 'wip:u1', oid: revision.commitOid, generation: 0 });
 
       // Spans: start, end with meta merge, filter
       const parentId = ledger.startSpan({
@@ -847,21 +966,21 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         createdAt: '2026-01-01T00:00:00.000Z',
       });
 
-      // bumpGeneration interrupts running spans from older generations and resets wip_completed
+      // Generation changes retire all private work, including work for preserved units.
       retain(ledger, c1);
       const nextGen = ledger.bumpGeneration(c1, 'rewind', {
         preservedTaskIds: new Set(['T2']),
       });
       expect(nextGen).toBe(1);
       expect(ledger.getTask('T1')).toMatchObject({ status: 'pending', wipCompleted: false });
-      expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: true });
+      expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: false });
       const parentSpanAfter = ledger.listSpans({ generation: 0 }).find((s) => s.spanId === parentId);
       expect(parentSpanAfter?.status).toBe('interrupted');
       expect(parentSpanAfter?.interruptedAt).toBeDefined();
       expect(parentSpanAfter).not.toHaveProperty('durationMs');
 
-      // Stale generation fence on markTaskWipCompleted
-      expect(() => ledger.markTaskWipCompleted(0, 'T1', 'u1', true)).toThrow(StaleGenerationError);
+      expect(() => ledger.saveUnitWip(revision, '')).toThrow(StaleGenerationError);
+      expect(ledger.getUnitWip('u1', 0)).toBeUndefined();
 
       ledger.recordSafePoint(1, {
         name: 'skeleton',
@@ -880,7 +999,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it('resets terminal run_meta status on bumpGeneration, clears wip_completed on integrate/receipt replay, clamps crashed span timestamps, and closes running spans on endSession', async () => {
+  it('preserves replaced WIP on publication, resets terminal status on rewind, clamps crashed spans and closes running spans', async () => {
     const dir = await makeTempDir('ledger-regressions');
     const ledger = new RunLedger(join(dir, 'run.db'));
     try {
@@ -901,29 +1020,25 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         ownedPaths: ['crates/u1/src/a.rs'],
         dependsOn: [],
         status: 'pending',
-        wipCompleted: true,
       });
+      const previous = ledger.saveUnitWip({
+        commitOid: '4'.repeat(40), treeOid: t1, accepted: { kind: 'task', taskId: 'T1' },
+        state: {
+          version: 1, runId: 'run-reg-1', planHash: 'h'.repeat(64), generation: 0, unitId: 'u1', mode: 'stateful-unit-branch',
+          forkCommit: c0, forkTreeOid: t1, dependencyVersions: {}, zeroSpine: false, updatedAt: new Date().toISOString(),
+        },
+      }, '');
+      const replacement = ledger.saveUnitWip({ ...previous, commitOid: '5'.repeat(40) }, previous.commitOid);
       expect(ledger.getTask('T1')?.wipCompleted).toBe(true);
 
-      // upsertTask with status: 'integrated' defaults wipCompleted to false
-      ledger.upsertTask(0, {
-        taskId: 'T1',
-        unitId: 'u1',
-        ownedPaths: ['crates/u1/src/a.rs'],
-        dependsOn: [],
-        status: 'integrated',
-        integratedCommit: c1,
-      });
-      expect(ledger.getTask('T1')).toMatchObject({ status: 'integrated', wipCompleted: false });
-
-      // Accepting a publication clears wip_completed as well
-      ledger.markTaskWipCompleted(0, 'T1', 'u1', true);
-      expect(ledger.getTask('T1')?.wipCompleted).toBe(true);
       ledger.commitPublication(0, {
         commitOid: c1,
         receipt: {
           version: 1,
           opId: 'op-unit-pub-1',
+          candidateTreeOid: t1,
+          unitMeta: { consumedUnitCommit: previous.commitOid, status: 'certified', unitVersion: 1,
+            dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
           runId: 'run-reg-1',
           generation: 0,
           planHash: 'h'.repeat(64),
@@ -939,6 +1054,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         },
       });
       expect(ledger.getTask('T1')).toMatchObject({ status: 'integrated', wipCompleted: false });
+      expect(ledger.getUnitWip('u1', 0)).toEqual(replacement);
+      expect(ledger.listObjectPins()).toContainEqual({ holder: 'wip:u1', oid: replacement.commitOid, generation: 0 });
 
       // Crashed span with started_at > last_heartbeat_at is clamped to started_at (no timestamp inversion)
       ledger.startSession({
@@ -1300,7 +1417,8 @@ describe('RunLedger schema validation on durable JSON columns', () => {
       const rawDb = new DatabaseSync(dbPath);
       try {
         // 1. recovery_intents.data_json
-        rawDb.prepare('INSERT INTO recovery_intents (id, data_json) VALUES (?, ?)').run('active', JSON.stringify({ id: 'bad' }));
+        const empty = rawDb.prepare('INSERT INTO certificate_sets(member_count) VALUES (0)').run();
+        rawDb.prepare('INSERT INTO recovery_intents (id, data_json, certificate_set_id) VALUES (?, ?, ?)').run('active', JSON.stringify({ id: 'bad' }), empty.lastInsertRowid);
         rawDb.exec("UPDATE run_control SET active_recovery_id = 'active' WHERE singleton = 1");
         expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
         rawDb.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run('{broken', 'active');
@@ -1337,12 +1455,16 @@ describe('RunLedger schema validation on durable JSON columns', () => {
         expect(() => ledger.listInvocations()).toThrow(LedgerValidationError);
         rawDb.prepare('DELETE FROM invocations').run();
 
-        // 6. safe_points.unit_certs_json
+        // 6. Malformed certificate referenced by a safe point.
+        const set = rawDb.prepare('INSERT INTO certificate_sets(member_count) VALUES (1)').run();
         rawDb.prepare(
-          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at, active_line, current_record)
+          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, certificate_set_id, created_at, active_line, current_record)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
-        ).run('sp-bad', 0, 'stage', c0, t0, JSON.stringify(['invalid']), now);
+        ).run('sp-bad', 0, 'stage', c0, t0, set.lastInsertRowid, now);
+        const cert = rawDb.prepare('INSERT INTO certificate_revisions (digest, cert_json) VALUES (?, ?)').run('bad', '"invalid"');
+        rawDb.prepare('INSERT INTO certificate_members VALUES (?, 0, ?)').run(set.lastInsertRowid, cert.lastInsertRowid);
         expect(() => ledger.getSafePoint('sp-bad')).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM certificate_members').run();
         rawDb.prepare('DELETE FROM safe_points').run();
 
         // 7. attempts.diagnostic_json

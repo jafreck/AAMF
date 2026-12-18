@@ -3,10 +3,10 @@ import { join } from 'node:path';
 import { afterAll, expect, it, vi } from 'vitest';
 import {
   RepairPromotionCoordinator, STAGE4_FLOW_ID, STAGE4_STATE_METADATA_KEY, STAGE5_STATE_METADATA_KEY,
-  recoverRemediationBatchFence, stage5ScopeFlowId,
+  activeRemediationBatch, stage5ScopeFlowId,
 } from '../../../src/pipeline/index.js';
 import {
-  Stage4FlowStateSchema, Stage5FlowStateSchema, type GateFinding, type RemediationBatch, type SandboxExecRequest,
+  Stage4FlowStateSchema, Stage5FlowStateSchema, type GateFinding, type SandboxExecRequest,
 } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
@@ -80,7 +80,9 @@ it.each([1, 2])('recovers the exact Stage 5 batch receipt at concurrency %i with
     const path = req.prompt.includes('core audit symptom') ? core : app;
     calls.push(path);
     await writeTargetFile(req.cwd, path, '// REPAIRED\n');
-    return makeResolverOk('Fixed assigned findings');
+    return makeResolverOk('Fixed assigned findings', {
+      unresolvedFindingIds: ['parity-app', 'parity-core'], notes: `Check latest ${path}`,
+    });
   };
   const createGitRepo = harness.fakeWs.runtimeOptions.createGitRepo;
   let interrupted = false;
@@ -104,21 +106,38 @@ it.each([1, 2])('recovers the exact Stage 5 batch receipt at concurrency %i with
   try {
     const row = ledger.getFlowSnapshot(stage5ScopeFlowId('verified'));
     const { activeBatch } = Stage5FlowStateSchema.parse((row?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_STATE_METADATA_KEY]);
-    expect(activeBatch?.packages.map(({ status }) => status)).toEqual(['pending', 'pending']);
+    expect(activeBatch).not.toHaveProperty('packages');
     const repo = createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
     const context = { gitRepo: repo, ledger, getGeneration: () => 0, getRunPlanHash: () => ledger.getRunMeta()!.planHash, logger: { info: () => undefined } };
     const head = ledger.getHead();
     const headTree = await repo.getCommitTree(head);
-    const recovered = await recoverRemediationBatchFence(context, activeBatch!, head, headTree);
-    expect(await recoverRemediationBatchFence(context, activeBatch!, head, 'wrong-tree')).toBeUndefined();
-    const foreign: RemediationBatch = { ...activeBatch!, batchId: 'foreign-batch' };
-    expect(await recoverRemediationBatchFence(context, foreign, head, headTree)).toBeUndefined();
-    expect(recovered?.batch.packages.map(({ modifiedFiles }) => modifiedFiles)).toEqual([[app], [core]]);
-    expect(recovered?.gateEvidence.filter(({ evidence }) => evidence?.['gateKind'] === 'oracle')).toEqual([
+    const resume = (ctx = context, scope = 'verified', reference = activeBatch!, tree = headTree) =>
+      activeRemediationBatch(ctx, 5, scope, reference, head, tree);
+    expect(await resume(context, 'verified', activeBatch!, 'wrong-tree')).toBeUndefined();
+    expect(await resume(context, 'verified', { batchId: 'foreign-batch' })).toBeUndefined();
+    expect(await resume(context, 'final')).toBeUndefined();
+    expect(await resume({ ...context, getGeneration: () => 1 })).toBeUndefined();
+    expect(await resume({ ...context, getRunPlanHash: () => 'other' })).toBeUndefined();
+    expect((await resume())?.packages.map(({ modifiedFiles }) => modifiedFiles)).toEqual([[app], [core]]);
+    const { decisions } = ledger.getRemediationBatch(0, activeBatch!.batchId)!;
+    expect(decisions).toMatchObject([app, core].map((path, i) => {
+      const id = i === 0 ? 'parity-app' : 'parity-core';
+      return {
+        invocationId: expect.any(String), outcome: 'promoted', workPackageId: `wp-${i + 1}`,
+        findings: [{ id }], feedback: { findingIds: [id], summary: `Fixed assigned findings — Check latest ${path}` },
+      };
+    }));
+    expect(ledger.getReceipt(head)?.gateEvidence.filter(({ evidence }) => evidence?.['gateKind'] === 'oracle')).toEqual([
       expect.objectContaining({ treeOid: headTree, passed: true }),
     ]);
   } finally { ledger.close(); }
-  expect((await ws.makeRuntime({ auditor: twoAuditFindings, resolver }).resume({ until: 'verified' })).stage5?.assuranceLevel).toBe('differentially-verified');
+  const confirmations: string[] = [];
+  const auditor = async (req: AgentHandlerContext) => {
+    if (isStage5ConfirmationRequest(req)) confirmations.push(req.prompt);
+    return twoAuditFindings(req);
+  };
+  expect((await ws.makeRuntime({ auditor, resolver }).resume({ until: 'verified' })).stage5?.assuranceLevel).toBe('differentially-verified');
+  for (const path of [app, core]) expect(confirmations.join('\n')).toContain(`Check latest ${path}`);
   expect(calls.sort()).toEqual([app, core]);
 });
 
@@ -152,8 +171,13 @@ it.each(['beforeCommit', 'afterProjection'] as const)('resumes Stage 4 interrupt
   try {
     const snapshot = ledger.getFlowSnapshot(STAGE4_FLOW_ID);
     const checkpoint = Stage4FlowStateSchema.parse((snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE4_STATE_METADATA_KEY]);
-    expect(checkpoint.activeBatch?.packages.map(({ status }) => status)).toEqual(['pending', 'pending']);
-    expect(ledger.getHead() === checkpoint.activeBatch?.lastPromotedCommit).toBe(phase === 'beforeCommit');
+    const { batch, decisions } = ledger.getRemediationBatch(0, checkpoint.activeBatch!.batchId)!;
+    expect(batch.packages.map(({ status }) => status)).toEqual([phase === 'beforeCommit' ? 'pending' : 'promoted', 'pending']);
+    expect(ledger.getHead() === batch.preBatchCommit).toBe(phase === 'beforeCommit');
+    expect(ledger.getHead()).toBe(batch.lastPromotedCommit);
+    expect(decisions).toMatchObject(phase === 'beforeCommit' ? [] : [{
+      outcome: 'promoted', summary: 'Applied repair', modifiedFiles: [u1], workPackageId: 'wp-1',
+    }]);
   } finally { ledger.close(); }
   expect((await ws.makeRuntime({ resolver }, twoOracleFindings).resume({ until: 'oracle' })).stage4?.operatorOraclePassed).toBe(true);
   const after = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
@@ -304,8 +328,10 @@ it('keeps a repair pending when host verification is cancelled', async () => {
   try {
     const snapshot = ledger.getFlowSnapshot(STAGE4_FLOW_ID);
     const state = Stage4FlowStateSchema.parse((snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE4_STATE_METADATA_KEY]);
-    expect(state.activeBatch?.packages.map(({ status, failureReason }) => [status, failureReason])).toEqual([['pending', undefined]]);
-    expect(state.findingHistory).toEqual({});
+    const { batch, decisions } = ledger.getRemediationBatch(0, state.activeBatch!.batchId)!;
+    expect(batch.packages.map(({ status, failureReason }) => [status, failureReason])).toEqual([['pending', undefined]]);
+    expect(decisions).toEqual([]);
+    expect(state.lastBatchId).toBeUndefined();
     expect(ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair')).toEqual([]);
   } finally { ledger.close(); }
 });

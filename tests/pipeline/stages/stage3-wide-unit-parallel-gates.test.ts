@@ -327,7 +327,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
       const planHash = ledger.getRunMeta()!.planHash;
       const wip = await gitRepo.loadUnitWip('wide', { generation: 0, planHash }, ledger);
       expect(wip).toBeDefined();
-      expect(wip!.state.completedTaskIds).toContain(leaf2TaskId);
+      expect(wip!.work).toContainEqual(expect.objectContaining({ kind: 'task', taskId: leaf2TaskId }));
       const wipEntries = await gitRepo.readTreeEntries(wip!.treeOid);
       expect(await gitRepo.readBlob(wipEntries.get('crates/wide/src/b.rs')!.oid)).toContain('LEAF_B_SAVED');
       expect(await gitRepo.readBlob(wipEntries.get('crates/wide/src/spine.rs')!.oid)).toContain('SPINE_V2_DRAIN');
@@ -877,9 +877,10 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-backcompat' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     const init = await repo.initRun(ledger, { planHash: 'plan-abc' });
-    const saved = await repo.saveUnitWip({
+    const first = await repo.saveUnitWip({
       ledger,
       expectedOldCommit: '',
+      accepted: { kind: 'task', taskId: 'leaf-1' },
       state: {
         version: 1,
         runId: 'run-wip-backcompat',
@@ -889,19 +890,22 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         mode: 'wide-unit',
         forkCommit: init.commitOid,
         forkTreeOid: init.treeOid,
-        completedTaskIds: ['leaf-1', 'leaf-2'],
-        spineDone: true,
-        integrateDone: false,
-        wiringDeltas: [],
-        dischargedObligationIds: [],
+        zeroSpine: true,
+        dependencyVersions: {},
         updatedAt: new Date().toISOString(),
       },
       treeOid: init.treeOid,
     });
+    const saved = await repo.saveUnitWip({
+      ledger, expectedOldCommit: first.commitOid, state: first.state, treeOid: first.treeOid,
+      accepted: { kind: 'task', taskId: 'leaf-2' },
+    });
     const loaded = await repo.loadUnitWip('clr-gc', { generation: 0, planHash: 'plan-abc' }, ledger);
     ledger.close();
     expect(loaded?.commitOid).toBe(saved.commitOid);
-    expect(loaded?.state.completedTaskIds).toEqual(['leaf-1', 'leaf-2']);
-    expect(loaded?.state.parallelTestRaceNotes).toBeUndefined();
+    expect(loaded?.work).toEqual([
+      { kind: 'task', taskId: 'leaf-1', commitOid: first.commitOid },
+      { kind: 'task', taskId: 'leaf-2', commitOid: saved.commitOid },
+    ]);
   });
 });

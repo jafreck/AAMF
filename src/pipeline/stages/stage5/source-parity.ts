@@ -48,6 +48,7 @@ export function hasSourceParityCitations(citations: Citations, path: string, sou
 export async function registerStage4SourceParity(
   ctx: SourceParityRegistrationContext,
   activeCommit: string,
+  mode: 'register' | 'validate' = 'register',
 ): Promise<Stage4SourceParityScopes> {
   const generation = ctx.getGeneration();
   const { ledger, gitRepo, frozenPlan: plan } = ctx;
@@ -173,10 +174,13 @@ export async function registerStage4SourceParity(
   }
   ctx.obligationLedger.edit(generation, (draft) => {
     for (const old of draft.list({ kind: 'stage4-source-parity' })) {
-      if (!scopes.has(old.id)) draft.remove(old.id);
+      if (scopes.has(old.id)) continue;
+      if (mode === 'validate') fail(`unexpected obligation record ${old.id}`);
+      draft.remove(old.id);
     }
     for (const [id, { path, unitId }] of scopes) {
       const existing = draft.get(id);
+      if (!existing && mode === 'validate') fail(`missing obligation record ${id}`);
       if (!existing) draft.seed([{ id, kind: 'stage4-source-parity', subject: path, ...(unitId ? { unitId } : {}) }]);
       else if (existing.kind !== 'stage4-source-parity' || existing.subject !== path || existing.unitId !== unitId) {
         fail(`inconsistent obligation record ${id}`);

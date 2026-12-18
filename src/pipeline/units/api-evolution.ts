@@ -20,6 +20,7 @@ import type { UnitCommandInput } from '../../verification/workspace/gates.js';
 import { prepareVerificationTree, verificationLockfileCommand } from '../../verification/workspace/prepare.js';
 import { createHash, randomUUID } from 'node:crypto';
 import pLimit from 'p-limit';
+import { planDag, type DagPlan } from '@cadre-dev/framework/flow';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
 import { asTreeOid } from '../../spec/ids.js';
 import type {
@@ -30,8 +31,6 @@ import type { ComposedTreePreparation } from '../../workspace/merge-queue-types.
 import {
   ApiEvolutionBudget,
   computeUnitApiEvolutionCeiling,
-  findActiveTransitiveDependents,
-  getTransitiveAncestors,
   loadActiveWipDependents,
   verifyWipDependents,
   type ApiEvolutionBudgetCheck,
@@ -41,7 +40,6 @@ import {
 export {
   ApiEvolutionBudget,
   computeUnitApiEvolutionCeiling,
-  findActiveTransitiveDependents,
   type ApiEvolutionBudgetCheck,
   type ApiEvolutionResult,
 };
@@ -53,16 +51,14 @@ export {
  * requests targeting distinct upstream units execute concurrently.
  */
 export class ApiEvolutionCoordinator {
-  private readonly ctx: ApiEvolutionContext;
-  private readonly plan: FrozenPlan;
   private readonly unitLocks = new Map<string, ReturnType<typeof pLimit>>();
-  private readonly maxMaintainerRounds: number;
+  private readonly maxMaintainerRounds = 2;
 
-  constructor(ctx: ApiEvolutionContext, plan: FrozenPlan, maxMaintainerRounds = 2) {
-    this.ctx = ctx;
-    this.plan = plan;
-    this.maxMaintainerRounds = Math.max(1, maxMaintainerRounds);
-  }
+  constructor(
+    private readonly ctx: ApiEvolutionContext,
+    private readonly plan: FrozenPlan,
+    private readonly unitDag: DagPlan = planDag({ nodes: plan.units }),
+  ) {}
 
   private getUnitLock(unitId: string): ReturnType<typeof pLimit> {
     let lock = this.unitLocks.get(unitId);
@@ -93,8 +89,8 @@ export class ApiEvolutionCoordinator {
       };
     }
 
-    const ancestors = getTransitiveAncestors(this.plan, requestingUnitId);
-    if (!ancestors.has(targetUnit.id)) {
+    const downstream = this.unitDag.nodes.get(targetUnit.id)!.downstreamIds;
+    if (!downstream.includes(requestingUnitId)) {
       return {
         merged: false,
         targetUnit: targetUnit.id,
@@ -102,6 +98,11 @@ export class ApiEvolutionCoordinator {
       };
     }
 
+    const dependents = downstream.map(id => unitById.get(id)!).sort((a, b) => a.id.localeCompare(b.id));
+    const active = (unit: CompilationUnitSpec) => {
+      const status = this.ctx.ledger.getUnit(unit.id)?.status;
+      return status === 'certified' || status === 'provisional';
+    };
     // Serialize strictly per target upstream unit (never globally across unrelated units!)
     return this.getUnitLock(targetUnit.id)(async () => {
       const generation = this.ctx.getGeneration();
@@ -146,8 +147,7 @@ export class ApiEvolutionCoordinator {
 
         const wipDependents = await loadActiveWipDependents(
           this.ctx,
-          this.plan,
-          targetUnit.id,
+          dependents.filter(unit => !active(unit)),
           generation,
           runPlanHash,
         );
@@ -200,7 +200,6 @@ export class ApiEvolutionCoordinator {
             });
 
             const launched = await launchStageAgent(this.ctx, {
-              role: 'resolver',
               subjectTree: candidateTreeOid,
               stage: 3,
               generation,
@@ -284,11 +283,7 @@ export class ApiEvolutionCoordinator {
           }
 
           // Step (b) & (c): Empirical Compatibility Gate across already-certified/provisional dependents (zero LLM calls!)
-          const getActiveDependentsNow = (): CompilationUnitSpec[] =>
-            findActiveTransitiveDependents(this.plan, targetUnit.id, (uid) => {
-              const row = this.ctx.ledger.getUnit(uid);
-              return row?.status === 'certified' || row?.status === 'provisional';
-            });
+          const getActiveDependentsNow = () => dependents.filter(active);
 
           const activeDependents = getActiveDependentsNow();
           const verifiedDependentIds = new Set(activeDependents.map((d) => d.id));
@@ -374,7 +369,6 @@ export class ApiEvolutionCoordinator {
               });
 
               const coLaunched = await launchStageAgent(this.ctx, {
-                role: 'resolver',
                 subjectTree: candidateTreeOid,
                 stage: 3,
                 generation,

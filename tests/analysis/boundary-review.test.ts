@@ -136,6 +136,6 @@ describe('Pillar 1: $0 Lore Boundary Review Report & Layer 2 Charter', () => {
     const p2 = await assembler.assemble({ role: 'implementer', unit });
     expect(p1.unitPrefix).toContain('## Cross-Cutting Contract Charter (charter.md)');
     expect(p1.unitPrefix).toContain('Error codes live in core::ErrorCode.');
-    expect(p1.layer2Sha256).toBe(p2.layer2Sha256);
+    expect(p1.segments.unit).toEqual(p2.segments.unit);
   });
 });

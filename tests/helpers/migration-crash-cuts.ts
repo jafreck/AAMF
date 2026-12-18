@@ -9,6 +9,8 @@ export const nativeMigrationCuts = [
   'stage5.final-role-repair.after-commit',
   'stage5.after-verified',
   'stage5.before-doc-writer',
+  'stage5.before-acceptance',
+  'stage5.after-acceptance',
 ] as const;
 
 export type NativeMigrationCut = typeof nativeMigrationCuts[number];

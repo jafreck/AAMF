@@ -103,7 +103,6 @@ export async function runRepairWorker(
         } },
       });
       const resolved = await launchStageAgent(ctx, {
-        role: 'resolver',
         stage,
         generation: ctx.getGeneration(),
         scope: `${scopeLabel}:round-${round}:${pkg.id}`,

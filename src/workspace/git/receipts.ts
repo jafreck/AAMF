@@ -16,7 +16,7 @@ import {
   type ReceiptUnitMetadata,
   type SafePointRecord,
   type UnitCertificate,
-  type UnitWipState,
+  type UnitRevision,
 } from '../../spec/contracts.js';
 
 export const ZERO_OID_SHA1 = '0'.repeat(40);
@@ -71,7 +71,7 @@ export class ExportConflictError extends Error {
 export interface FaultInjector {
   afterUnitWipPin?: (point: { readonly commitOid: string; readonly generation: number }) => Promise<void> | void;
   afterSafePoint?: (point: SafePointRecord) => Promise<void> | void;
-  afterUnitWip?: (point: { readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }) => Promise<void> | void;
+  afterUnitWip?: (point: UnitRevision) => Promise<void> | void;
   afterRecoveryIntent?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry' }) => Promise<void> | void;
   afterFence?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry'; readonly generation: number }) => Promise<void> | void;
   /** Runs after the candidate commit is pinned and before the ledger accepts it. */
@@ -126,6 +126,7 @@ export interface MergeTreesResult {
 }
 
 export interface PromoteRequest {
+  readonly finalization?: import('../ledger/types.js').CommitPublicationInput['finalization'];
   readonly opId?: string;
   readonly generation: number;
   readonly planHash: string;

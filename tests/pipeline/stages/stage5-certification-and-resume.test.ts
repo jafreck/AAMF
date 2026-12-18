@@ -97,9 +97,9 @@ describe('Stage 5 certification contracts', () => {
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
     ledger.initRun({ runId: 'run-atomic', planHash: 'plan-hash', activeCommit: 'c'.repeat(40) });
     const tree = 'b'.repeat(40);
-    const record = (checks: readonly [string, boolean][]) => {
+    const record = (checks: readonly [string, boolean][], verificationTreeOid?: string) => {
       const id = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: tree,
-        cold: true, profileId: verificationProfileId(ws.spec), spanId: null });
+        verificationTreeOid, cold: true, profileId: verificationProfileId(ws.spec), spanId: null });
       ledger.endVerification(0, id, checks.every(([, passed]) => passed), checks.map(([kind, passed]) => ({
         id: `${id}:${kind}`, stage: 4, scopeKind: 'stage', scopeId: 'oracle',
         gateName: kind === 'source-policy' ? kind : `oracle-${kind}`,
@@ -114,6 +114,8 @@ describe('Stage 5 certification contracts', () => {
     const fakeCtx = { spec: ws.spec, ledger };
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
     record([['build', true], ['lint', true], ['test', true], ['oracle', true]]);
+    expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
+    record([['build', true], ['lint', true], ['test', true], ['oracle', true], ['source-policy', true]], 'c'.repeat(40));
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
     record([['build', true], ['lint', true], ['test', true], ['oracle', true], ['source-policy', true]]);
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(true);
@@ -651,13 +653,12 @@ describe('Stage 5 cold certification and resume', () => {
     try {
       const snap = interrupted.getFlowSnapshot(stage5ScopeFlowId('verified'))?.snapshot as { metadata?: Record<string, unknown> };
       const saved = Stage5FlowStateSchema.parse(snap.metadata?.[STAGE5_STATE_METADATA_KEY]);
-      const batch = saved.activeBatch!;
+      const { batch, decisions } = interrupted.getRemediationBatch(0, saved.activeBatch!.batchId)!;
       expect(interrupted.getHead()).toBe(batch.preBatchCommit);
       expect(batch.packages.map((pkg) => pkg.status)).toEqual(['pending', 'failed']);
       expect(batch.combinedVerificationFailure).toBeUndefined();
       const failure = batch.packages[1]!.verificationFailure!;
-      expect(saved.findingHistory['parity:app']).toBeUndefined();
-      expect(saved.findingHistory['parity:core']?.at(-1)?.outcome).toBe('gate-failed');
+      expect(decisions).toMatchObject([{ outcome: 'gate-failed', findings: [{ id: 'parity:core' }] }]);
       const buildFailures = interrupted.listGateResults({ generation: 0 }).filter((gate) => gate.gateName === 'verified-build' && !gate.passed);
       const isolated = buildFailures.find((gate) => gate.id === failure.gateReceiptIds[0]);
       expect(isolated).toMatchObject({ scopeId: `remediation:${batch.batchId}:package:wp-2`, treeOid: failure.treeOid });
@@ -722,7 +723,9 @@ describe('Stage 5 cold certification and resume', () => {
     try {
       const repairs = ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair').map(({ receipt }) => receipt);
       expect(repairs).toHaveLength(1);
-      expect(repairs[0]?.remediation?.packageFiles).toEqual({ 'wp-1': [paths[0]], 'wp-2': [paths[1]] });
+      expect(repairs[0]?.remediation?.packages).toMatchObject([
+        { workPackageId: 'wp-1', modifiedFiles: [paths[0]] }, { workPackageId: 'wp-2', modifiedFiles: [paths[1]] },
+      ]);
     } finally {
       ledger.close();
     }
@@ -825,11 +828,12 @@ describe('Stage 5 cold certification and resume', () => {
               try {
                 const snap = ledger.getFlowSnapshot(stage5ScopeFlowId('verified'))?.snapshot as { metadata?: Record<string, unknown> };
                 const state = Stage5FlowStateSchema.parse(snap.metadata?.[STAGE5_STATE_METADATA_KEY]);
-                const failure = state.combinedVerificationFailure!;
+                const failure = ledger.getRemediationBatch(0, state.combinedFailureBatchId!)!.batch.combinedVerificationFailure!;
                 expect(failure.packageIds).toEqual(['wp-1', 'wp-2']);
                 expect(ledger.listGateResults({ treeOid: failure.treeOid }).find((gate) => gate.id === failure.gateReceiptIds[0]))
                   .toMatchObject({ evidence: { gateKind: 'oracle' }, passed: false, scopeId: 'verified' });
-                expect(Object.values(state.findingHistory).map((attempts) => attempts.at(-1)?.retryVerification)).toEqual([undefined, undefined]);
+                const rejected = ledger.priorRemediationDecisions(0, 5, 'verified', state.lastBatchId!);
+                expect(rejected.flatMap(d => d.findings.map(f => f.retryVerification))).toEqual([undefined, undefined]);
               } finally {
                 ledger.close();
               }
@@ -1396,8 +1400,9 @@ describe('Stage 5 cold certification and resume', () => {
     const persisted = Stage5FlowStateSchema.parse(
       (snapRow?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_STATE_METADATA_KEY],
     );
-    expect(persisted.activeBatch?.packages.find((p) => p.id === 'wp-1')?.status).toBe('pending');
-    expect(persisted.activeBatch?.packages.find((p) => p.id === 'wp-2')?.status).toBe('pending');
+    expect(ledgerCheck.getRemediationBatch(0, persisted.activeBatch!.batchId)?.batch.packages).toMatchObject([
+      { id: 'wp-1', status: 'pending' }, { id: 'wp-2', status: 'pending' },
+    ]);
     ledgerCheck.close();
 
     // Resume re-runs both unpromoted packages and verifies their combination.

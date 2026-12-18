@@ -33,7 +33,7 @@ import { resolveLanguagePack } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { dirname, join } from 'node:path';
 import { resolveTemplatePath } from './roles.js';
-import { renderSchemaSummary, RESOLVER_PROFILES, type AuditProfile, type ResolverProfile } from './role-schemas.js';
+import { jobName, renderSchemaSummary, type AgentJob } from './role-schemas.js';
 
 export const DEFAULT_MAX_DYNAMIC_BYTES = 96 * 1024;
 export const STAGE3_MAX_DYNAMIC_BYTES = 192 * 1024;
@@ -87,11 +87,7 @@ export interface DiagnosticPack {
   readonly findings?: readonly GateFinding[];
 }
 
-export interface AssemblePromptRequest {
-  readonly role: AgentRole;
-  readonly auditProfile?: AuditProfile;
-  readonly resolverProfile?: ResolverProfile;
-  readonly repairOutputOnly?: boolean;
+export interface AssemblePromptRequest<R extends AgentRole = AgentRole> extends AgentJob<R> {
   /** Host-owned scope directives, not untrusted model or tool data. */
   readonly jobDirectives?: Readonly<Record<string, string>>;
   /** Select the unit from the run's frozen plan. */
@@ -110,21 +106,28 @@ export interface AssemblePromptRequest {
   readonly maxDynamicBytes?: number;
 }
 
-export interface AssembledPrompt {
-  readonly role: AgentRole;
-  readonly auditProfile?: AuditProfile;
-  readonly resolverProfile?: ResolverProfile;
-  readonly repairOutputOnly?: boolean;
+export interface AssignmentPins {
+  readonly sourceFingerprint?: string;
+  readonly planId?: string;
+  readonly planHash?: string;
+}
+
+export interface AssembledPrompt<R extends AgentRole = AgentRole> extends AgentJob<R> {
+  readonly job: ReturnType<typeof jobName>;
+  readonly pins?: AssignmentPins;
+  readonly unitId?: string;
+  readonly taskId?: string;
   readonly systemPrefix: string;
   readonly unitPrefix: string;
   readonly dynamicSuffix: string;
+  readonly userPrompt: string;
   readonly combinedPrompt: string;
-  readonly layer1Sha256: string;
-  readonly layer2Sha256: string;
+  readonly segments: Readonly<Record<'system' | 'unit' | 'prefix' | 'rendered', ReturnType<typeof segment>>>;
   readonly estimatedTokens: number;
 }
 
 export interface PromptAssemblerOptions {
+  readonly pinsFor?: (role: AgentRole) => AssignmentPins;
   readonly unitPrefixFor?: (unitId: string) => UnitPrefixInput | undefined;
   /** Override the bundled role template directory (primarily for tests). */
   readonly templateRoot?: string;
@@ -134,11 +137,11 @@ export interface PromptAssemblerOptions {
 
 interface CachedLayer {
   readonly text: string;
-  readonly sha256: string;
+  readonly segment: ReturnType<typeof segment>;
 }
 
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content, 'utf-8').digest('hex');
+function segment(text: string) {
+  return Object.freeze({ sha256: createHash('sha256').update(text).digest('hex'), bytes: Buffer.byteLength(text) });
 }
 
 function compilePolicySection(spec: MigrationSpec): string {
@@ -235,7 +238,7 @@ function compileGuidanceSection(spec: MigrationSpec): string | undefined {
 
 function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
   if (!unit) {
-    return Object.freeze({ text: '', sha256: sha256Hex('') });
+    return Object.freeze({ text: '', segment: segment('') });
   }
 
   const sections: string[] = [];
@@ -257,7 +260,7 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
   }
 
   const text = sections.join('\n\n');
-  return Object.freeze({ text, sha256: sha256Hex(text) });
+  return Object.freeze({ text, segment: segment(text) });
 }
 
 const LAYER3_TRUNCATION = '\n... [truncated to stay within Layer 3 dynamic budget]';
@@ -495,25 +498,18 @@ export class PromptAssembler {
   private readonly languagePack: LanguagePackMetadata;
   private readonly templateRoot?: string;
   private readonly defaultMaxDynamicBytes: number;
-  private readonly unitPrefixFor?: PromptAssemblerOptions['unitPrefixFor'];
-  private readonly layer1Cache = new Map<AgentRole | ResolverProfile | AuditProfile | 'implementer-recovery', CachedLayer>();
+  private readonly layer1Cache = new Map<AssembledPrompt['job'], CachedLayer>();
 
-  constructor(spec: MigrationSpec, options: PromptAssemblerOptions = {}) {
+  constructor(spec: MigrationSpec, private readonly options: PromptAssemblerOptions = {}) {
     this.spec = spec;
     this.languagePack = resolveLanguagePack(spec.target.language, spec.languages);
     this.templateRoot = options.templateRoot;
-    this.unitPrefixFor = options.unitPrefixFor;
     this.defaultMaxDynamicBytes = options.maxDynamicBytes ?? DEFAULT_MAX_DYNAMIC_BYTES;
   }
 
   /** Compile (or retrieve from cache) the immutable Layer 1 system prefix for `role`. */
-  private async getLayer1({ role, resolverProfile, repairOutputOnly, auditProfile }: AssemblePromptRequest): Promise<CachedLayer> {
-    if (role === 'resolver' ? !resolverProfile || !Object.hasOwn(RESOLVER_PROFILES, resolverProfile) : resolverProfile !== undefined) {
-      throw new Error('Exactly resolver prompts require a valid resolver job profile');
-    }
-    if (repairOutputOnly && role !== 'implementer') throw new Error('Trailer recovery is only for implementers');
-    if (auditProfile && role !== 'auditor') throw new Error('Audit profiles are only for auditors');
-    const key = repairOutputOnly ? 'implementer-recovery' : resolverProfile ?? auditProfile ?? role;
+  private async getLayer1(job: AgentJob, key: AssembledPrompt['job']): Promise<CachedLayer> {
+    const { role, resolverProfile, repairOutputOnly, auditProfile } = job;
     const cached = this.layer1Cache.get(key);
     if (cached) return cached;
 
@@ -538,7 +534,7 @@ export class PromptAssembler {
       ...(resolverProfile ? [(await readFile(join(dirname(templatePath), 'resolver-jobs', `${resolverProfile === 'wave' ? 'workspace' : resolverProfile}.md`), 'utf-8')).trim()] : []),
       ...(auditProfile === 'task' || auditProfile === 'unit'
         ? [(await readFile(join(dirname(templatePath), 'auditor-jobs', 'stage3.md'), 'utf-8')).trim()] : []),
-      renderSchemaSummary(role, resolverProfile, repairOutputOnly, auditProfile),
+      renderSchemaSummary(job),
     ];
 
     const guidance = compileGuidanceSection(this.spec);
@@ -547,39 +543,42 @@ export class PromptAssembler {
     const text = parts.join('\n\n');
     const entry: CachedLayer = Object.freeze({
       text,
-      sha256: sha256Hex(text),
+      segment: segment(text),
     });
     this.layer1Cache.set(key, entry);
     return entry;
   }
 
   /** Assemble all 3 layers into an immutable, prefix-cache-first prompt payload. */
-  async assemble(request: AssemblePromptRequest): Promise<AssembledPrompt> {
-    const layer1 = await this.getLayer1(request);
-    const layer2 = compileLayer2(request.unit ?? (request.unitId ? this.unitPrefixFor?.(request.unitId) : undefined));
+  async assemble<R extends AgentRole>(request: AssemblePromptRequest<R>): Promise<AssembledPrompt<R>> {
+    // Capture the assignment before template I/O can yield to a different run or task.
+    const { role, resolverProfile, auditProfile, repairOutputOnly, unitId } = request;
+    const job = { role, resolverProfile, auditProfile, repairOutputOnly };
+    const key = jobName(job);
+    const pins = this.options.pinsFor && Object.freeze({ ...this.options.pinsFor(role) });
+    const taskId = request.taskContext?.task?.id;
+    const layer2 = compileLayer2(request.unit ?? (unitId ? this.options.unitPrefixFor?.(unitId) : undefined));
     const maxBytes = request.maxDynamicBytes ?? this.defaultMaxDynamicBytes;
     const prefixBytes = layer2.text ? Buffer.byteLength(layer2.text + LAYER_SEPARATOR) : 0;
     if (prefixBytes > maxBytes) throw new PromptBudgetError(`Unit context requires ${prefixBytes} bytes, exceeding the ${maxBytes}-byte budget`);
     const dynamicSuffix = compileLayer3(this.spec, request, maxBytes - prefixBytes);
+    const layer1 = await this.getLayer1(job, key);
 
-    const combinedParts = [layer1.text, layer2.text, dynamicSuffix].filter(
-      (part) => part.length > 0,
-    );
-    const combinedPrompt = combinedParts.join(LAYER_SEPARATOR);
-    const estimatedTokens = Math.ceil(Buffer.byteLength(combinedPrompt, 'utf-8') / 4);
+    const userPrompt = [layer2.text, dynamicSuffix].filter(Boolean).join(LAYER_SEPARATOR);
+    const combinedPrompt = [layer1.text, userPrompt].filter(Boolean).join(LAYER_SEPARATOR);
+    const segments = Object.freeze({
+      system: layer1.segment, unit: layer2.segment,
+      prefix: layer2.text ? segment(layer1.text + LAYER_SEPARATOR + layer2.text) : layer1.segment,
+      rendered: segment(combinedPrompt),
+    });
 
     return Object.freeze({
-      role: request.role,
-      ...(request.auditProfile ? { auditProfile: request.auditProfile } : {}),
-      ...(request.resolverProfile ? { resolverProfile: request.resolverProfile } : {}),
-      ...(request.repairOutputOnly ? { repairOutputOnly: true } : {}),
+      ...job, job: key, unitId, taskId, pins,
       systemPrefix: layer1.text,
       unitPrefix: layer2.text,
       dynamicSuffix,
-      combinedPrompt,
-      layer1Sha256: layer1.sha256,
-      layer2Sha256: layer2.sha256,
-      estimatedTokens,
+      userPrompt, combinedPrompt, segments,
+      estimatedTokens: Math.ceil(segments.rendered.bytes / 4),
     });
   }
 

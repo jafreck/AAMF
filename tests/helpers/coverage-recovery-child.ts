@@ -51,7 +51,7 @@ const faults: FaultInjector = {
     }
   },
   async afterUnitWip(event) {
-    if (action === 'wip' && event.state.completedTaskIds.length) await hold({ commitOid: event.commitOid });
+    if (action === 'wip' && event.work.some(item => item.kind === 'task')) await hold({ commitOid: event.commitOid });
   },
   ...(action === 'lock-owner' ? {
     async afterSafePoint(point) { if (point.name === 'skeleton') await hold({ commitOid: point.commitOid }); },

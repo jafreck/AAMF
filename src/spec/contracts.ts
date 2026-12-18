@@ -366,7 +366,7 @@ const RemediationVerificationFailureSchema = z.object({
   findings: z.array(RemediationFindingSchema).min(1),
 }).strict();
 
-const CombinedRemediationVerificationFailureSchema = RemediationVerificationFailureSchema.extend({
+export const CombinedRemediationVerificationFailureSchema = RemediationVerificationFailureSchema.extend({
   packageIds: z.array(z.string().min(1)).min(2),
 });
 
@@ -388,6 +388,7 @@ export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
 
 export const RemediationBatchSchema = z.object({
   batchId: z.string().min(1),
+  previousBatchId: z.string().min(1).optional(),
   verification: z.enum(['manifest-only', 'cold']).optional(),
   coldAttempt: z.number().int().positive().optional(),
   sourceRound: z.number().int().positive(),
@@ -408,6 +409,17 @@ export const RemediationBatchSchema = z.object({
 }).strict();
 
 export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
+
+export const RemediationReferenceSchema = RemediationBatchSchema.pick({ batchId: true, executionSpanId: true });
+export type RemediationReference = z.infer<typeof RemediationReferenceSchema>;
+
+export const RemediationPlanSchema = RemediationBatchSchema.omit({
+  executionSpanId: true, lastPromotedCommit: true, lastPromotedTree: true, combinedVerificationFailure: true,
+}).extend({
+  packages: z.array(RemediationPackageSchema.pick({
+    id: true, title: true, findingIds: true, targetUnits: true, affectedPaths: true,
+  })),
+});
 
 export const GateTierSchema = z.union([
   z.literal(0),
@@ -450,8 +462,8 @@ export type ConvergenceFailureSignature = z.infer<typeof ConvergenceFailureSigna
 
 /** Explicit serializable Cadre checkpoint state for Stage 4 (`aamf-migration/stage4`). */
 export const Stage4FlowStateSchema = z.object({
-  findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)).default({}),
-  activeBatch: RemediationBatchSchema.optional(),
+  lastBatchId: z.string().min(1).optional(),
+  activeBatch: RemediationReferenceSchema.optional(),
   consecutiveZeroEditRounds: z.number().int().nonnegative().default(0),
   consecutiveSameFailureWithEdits: z.number().int().nonnegative().default(0),
   previousFailureSig: ConvergenceFailureSignatureSchema.optional(),
@@ -504,6 +516,18 @@ export const Stage5ResolverFeedbackSchema = z.object({
 
 export type Stage5ResolverFeedback = z.infer<typeof Stage5ResolverFeedbackSchema>;
 
+export const RemediationDecisionSchema = RemediationFindingAttemptSchema.omit({
+  requiredPaths: true, retryVerification: true,
+}).extend({
+  invocationId: z.string().min(1),
+  findings: z.array(RemediationFindingAttemptSchema.pick({ requiredPaths: true, retryVerification: true })
+    .extend({ id: z.string().min(1) })).min(1),
+  feedback: Stage5ResolverFeedbackSchema.optional(),
+  scopeRequests: RemediationPackageSchema.shape.scopeRequests,
+  verificationFailure: RemediationVerificationFailureSchema.optional(),
+});
+export type RemediationDecision = z.infer<typeof RemediationDecisionSchema>;
+
 /** Explicit serializable Cadre checkpoint state for Stage 5 (`aamf-migration/stage5/<scope>`). */
 export const Stage5FlowStateSchema = z.object({
   checkpointTree: z.string().min(1).optional(),
@@ -516,10 +540,9 @@ export const Stage5FlowStateSchema = z.object({
   needsConfirmation: z.boolean().default(false),
   confirmationCheckedFiles: z.array(z.string()).default([]),
   confirmationCheckedSymbols: z.array(z.string()).default([]),
-  findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)).default({}),
-  activeBatch: RemediationBatchSchema.optional(),
-  combinedVerificationFailure: CombinedRemediationVerificationFailureSchema.optional(),
-  resolverFeedback: z.array(Stage5ResolverFeedbackSchema).default([]),
+  lastBatchId: z.string().min(1).optional(),
+  activeBatch: RemediationReferenceSchema.optional(),
+  combinedFailureBatchId: z.string().min(1).optional(),
   lastAuditedTree: z.string().min(1).optional(),
   lastAuditResult: GateResultSchema.optional(),
   consecutiveZeroBurndownRounds: z.number().int().nonnegative().default(0),
@@ -627,6 +650,7 @@ export const ReceiptUnitMetadataSchema = z.object({
   targetPath: z.string().min(1).optional(),
   packageName: z.string().min(1).optional(),
   taskAuthoredTreeOid: z.string().min(1).optional(),
+  consumedUnitCommit: z.string().min(1).optional(),
   certificatePlanHash: z.string().min(1).optional(),
   certificationGateCount: z.number().int().nonnegative().optional(),
   obligationEffects: z.array(z.discriminatedUnion('kind', [
@@ -655,10 +679,10 @@ export const PromotionReceiptSchema = z.object({
   authoredDelta: AuthoredDeltaSchema,
   wiringPaths: z.array(z.string().min(1)),
   gateEvidence: z.array(GateResultSchema),
-  /** Per-package edits staged before a repair wave's combined verification. */
+  /** Exact decisions accepted with this publication, in frozen package order. */
   remediation: z.object({
     batchId: z.string().min(1),
-    packageFiles: z.record(z.string().min(1), z.array(z.string().min(1))),
+    packages: z.array(RemediationDecisionSchema).min(1),
   }).strict().optional(),
   /** Crash-recovery metadata embedded on `unit-publish` and `api-evolution` receipts. */
   unitMeta: ReceiptUnitMetadataSchema.optional(),
@@ -676,13 +700,6 @@ export const DeclarativeWiringDeltaSchema = z.object({
 }).strict();
 
 export type DeclarativeWiringDelta = z.infer<typeof DeclarativeWiringDeltaSchema>;
-
-export const UnitWipWiringEntrySchema = z.object({
-  taskId: z.string().min(1),
-  delta: DeclarativeWiringDeltaSchema,
-}).strict();
-
-export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
 
 export const ApiChangeRequestSchema = z.object({
   targetUnit: z.string().min(1),
@@ -728,20 +745,30 @@ export const UnitWipStateSchema = z.object({
   mode: z.enum(['stateful-unit-branch', 'wide-unit']),
   forkCommit: z.string().min(1),
   forkTreeOid: z.string().min(1),
-  completedTaskIds: z.array(z.string().min(1)),
-  spineDone: z.boolean(),
-  integrateDone: z.boolean(),
-  wiringDeltas: z.array(UnitWipWiringEntrySchema),
-  dischargedObligationIds: z.array(z.string().min(1)),
-  /** Per-file Git blob OIDs that passed immediate task-audit with zero deferred audit debt. */
-  auditedFileBlobs: z.record(z.string().min(1), z.string().min(1)).optional(),
-  /** Cross-module parallel test-race notes deferred from Wide-Unit Step B leaves to Step C. */
-  parallelTestRaceNotes: z.array(z.string().min(1)).optional(),
+  dependencyVersions: z.record(z.string().min(1), z.string().min(1)),
+  zeroSpine: z.boolean(),
   auditWip: UnitAuditWipSchema.optional(),
   updatedAt: z.string().min(1),
 }).strict();
 
 export type UnitWipState = z.infer<typeof UnitWipStateSchema>;
+
+export const UnitWorkSchema = z.object({
+  kind: z.enum(['task', 'spine', 'integrate']),
+  taskId: z.string().min(1),
+  wiringDelta: DeclarativeWiringDeltaSchema.optional(),
+  dischargedObligationIds: z.array(z.string().min(1)).optional(),
+  auditedFileBlobs: z.record(z.string().min(1), z.string().min(1)).optional(),
+  deferredParallelTestRaceNote: z.string().min(1).optional(),
+}).strict();
+export type UnitWork = z.infer<typeof UnitWorkSchema>;
+
+export interface UnitRevision {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly state: UnitWipState;
+  readonly work: readonly (UnitWork & { readonly commitOid: string })[];
+}
 
 // ─── Invocation Accounting ───────────────────────────────────────────────────
 

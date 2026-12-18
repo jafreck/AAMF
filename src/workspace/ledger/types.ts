@@ -12,6 +12,7 @@ import type {
   UnitCertificate,
 } from '../../spec/contracts.js';
 import type { RunId, TaskId, TreeOid, UnitId } from '../../spec/ids.js';
+import type { FinalizationRevision } from '../ledger-schemas.js';
 
 export class StaleGenerationError extends Error {
   readonly expectedGeneration: number;
@@ -244,6 +245,7 @@ export interface AttemptRow {
 }
 
 export interface ListGateResultsFilter {
+  readonly verificationId?: string;
   readonly scopeKind?: string;
   readonly scopeId?: string;
   readonly generation?: number;
@@ -483,11 +485,19 @@ export interface UnitVersionBinding {
   readonly commitOid: string;
 }
 
+export interface FinalizationAcceptance {
+  readonly revision: FinalizationRevision;
+  readonly flowIds: readonly string[];
+  readonly signal?: AbortSignal;
+}
+
 /**
  * One accepted publication. The ledger compares the head and dependency tips
  * and applies every effect in a single transaction.
  */
 export interface CommitPublicationInput {
+  readonly finalization?: { readonly kind: 'private'; readonly id: string; readonly phase: FinalizationRevision['phase'] }
+    | ({ readonly kind: 'accept' } & FinalizationAcceptance);
   readonly commitOid: string;
   readonly receipt: PromotionReceipt;
   /** Dependency vector the candidate was verified against (unit id to unit tip). */
@@ -511,9 +521,6 @@ export interface UpsertUnitInput {
   readonly status: string;
   readonly unitVersion?: number;
   readonly unitCommit?: string;
-  readonly certCommit?: string;
-  readonly certTree?: string;
-  readonly cert?: UnitCertificate;
   /** Records the selected Stage 3 execution; omitted upserts keep the recorded selection. */
   readonly execution?: UnitExecutionRecord;
 }
@@ -527,7 +534,6 @@ export interface UpsertTaskInput {
   readonly integratedCommit?: string;
   readonly authoredTree?: string;
   readonly lastAttemptId?: string;
-  readonly wipCompleted?: boolean;
 }
 
 export interface RecordAttemptInput {

@@ -52,7 +52,7 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
           logger: ctx.logger,
         });
 
-      const sourceIndex = await runWithSpan(
+      const sourceIndex = ctx.sourceIndex ?? await runWithSpan(
         ctx,
         {
           stage: 0,
@@ -147,7 +147,7 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         unitCerts: [],
       });
 
-      const output: Stage0Output = {
+      return {
         safePointCommit: safePoint.commitOid,
         safePointTree: safePoint.treeOid,
         fingerprint: sourceIndex.fingerprint,
@@ -155,8 +155,6 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         ...(oracleBaselineDir !== undefined ? { oracleBaselineDir } : {}),
         ...(oracleBaselineRef !== undefined ? { oracleBaselineRef } : {}),
       };
-      ctx.stage0 = output;
-      return output;
     },
   );
 }

@@ -153,6 +153,11 @@ describe('runtime state recovery', () => {
       expect(invocations).toBe(1);
       expect(observed).toContain('persisted-cache');
 
+      db.prepare(`UPDATE flow_snapshots SET snapshot_json = json_set(snapshot_json,
+        '$.completedExecutionIds', json('[]'), '$.status', 'failed')`).run();
+      expect((await runtime.resume()).stage2).toEqual(first.stage2);
+      expect(invocations).toBe(1);
+
       const ledger = new RunLedger(dbPath);
       try {
         ledger.startSession({ sessionId: 'replace', generation: 0, command: 'resume', hostname: 'test', pid: process.pid });
@@ -304,6 +309,7 @@ describe('runtime state recovery', () => {
       ledger,
       treeOid: wipTree,
       expectedOldCommit: '',
+      accepted: { kind: 'task', taskId: 'task-core-1' },
       state: {
         version: 1,
         runId,
@@ -313,11 +319,8 @@ describe('runtime state recovery', () => {
         mode: 'stateful-unit-branch',
         forkCommit: init.commitOid,
         forkTreeOid: init.treeOid,
-        completedTaskIds: ['task-core-1'],
-        spineDone: true,
-        integrateDone: false,
-        wiringDeltas: [],
-        dischargedObligationIds: [],
+        zeroSpine: false,
+        dependencyVersions: {},
         updatedAt: now,
       },
     });
@@ -568,10 +571,9 @@ describe('runtime state recovery', () => {
     expect(head).not.toBe(init.commitOid);
     const cert = ledger.getUnit('published')?.cert;
     expect(cert).toBeDefined();
-    await repo.saveUnitWip({ ledger, treeOid: init.treeOid, expectedOldCommit: '', state: {
+    await repo.saveUnitWip({ ledger, treeOid: init.treeOid, expectedOldCommit: '', accepted: { kind: 'task', taskId: 't' }, state: {
       version: 1, runId, generation: 0, planHash, unitId: 'pending', mode: 'stateful-unit-branch',
-      forkCommit: head, forkTreeOid: init.treeOid, completedTaskIds: ['t'], spineDone: true, integrateDone: false,
-      wiringDeltas: [], dischargedObligationIds: [], updatedAt: now,
+      forkCommit: head, forkTreeOid: init.treeOid, zeroSpine: false, dependencyVersions: {}, updatedAt: now,
     } });
     const wip = ledger.getUnitWip('pending', 0);
     ledger.close();

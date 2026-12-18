@@ -128,6 +128,9 @@ export class RepairPromotionCoordinator {
       opId: `${input.operationKey}:attempt:${randomUUID()}`,
       generation: this.ctx.getGeneration(),
       planHash: this.ctx.getRunPlanHash(),
+      ...(this.ctx.finalization ? { finalization: {
+        kind: 'private' as const, id: this.ctx.finalization.id, phase: this.ctx.finalization.read().phase,
+      } } : {}),
       kind: 'repair' as const,
       expectedParentCommit: input.baseCommit,
       resultTreeOid: input.resultTree,

@@ -15,7 +15,7 @@ const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
 describe('ordinary Stage 3 resume WIP cleanup', () => {
-  it('clears published WIP after a post-commit publication crash without manually invoking the helper', async () => {
+  it('retires the consumed revision before a post-commit crash and leaves later WIP untouched on resume', async () => {
     const root = join(process.cwd(), '.audit-state-tests', `stage3-wip-${process.pid}`);
     dirs.push(root);
     const source = join(root, 'source');
@@ -37,23 +37,23 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
     await mkdir(join(wipDir, 'crates/u/src'), { recursive: true });
     await writeFile(join(wipDir, 'crates/u/src/lib.rs'), 'pub fn published() {}\n');
     const wipTree = await repo.writeTreeFromDir(wipDir);
-    const wip = await repo.saveUnitWip({ ledger, treeOid: wipTree, expectedOldCommit: '', state: {
+    const wip = await repo.saveUnitWip({ ledger, treeOid: wipTree, expectedOldCommit: '', accepted: { kind: 'task', taskId: 't' }, state: {
       version: 1, runId, generation: 0, planHash: 'plan', unitId: 'u', mode: 'stateful-unit-branch',
-      forkCommit: init.commitOid, forkTreeOid: init.treeOid, completedTaskIds: ['t'], spineDone: false, integrateDone: true,
-      wiringDeltas: [], dischargedObligationIds: [], updatedAt: new Date().toISOString(),
+      forkCommit: init.commitOid, forkTreeOid: init.treeOid, zeroSpine: false, dependencyVersions: {}, updatedAt: new Date().toISOString(),
     } });
     const operationId = `unit-publish:${createHash('sha256').update(JSON.stringify([runId, 0, 'u', wipTree])).digest('hex')}`;
     repo.setFaultInjector({ afterProjection: ({ kind }) => { if (kind === 'unit-publish') throw new Error('crash'); } });
     await expect(repo.promote(ledger, { opId: operationId, generation: 0, planHash: 'plan', kind: 'unit-publish', unitId: 'u',
       expectedParentCommit: init.commitOid, candidateTreeOid: wipTree, resultTreeOid: init.treeOid,
-      unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
+      unitMeta: { consumedUnitCommit: wip.commitOid, status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
       unitVersionRefs: [{ unitId: 'u', version: 1 }],
     })).rejects.toThrow('crash');
     const published = ledger.getIntent(operationId)!.commitOid;
     expect(ledger.getHead()).toBe(published);
     expect(ledger.getUnitTip('u')).toBe(published);
     repo.setFaultInjector(undefined);
-    expect(await repo.loadUnitWip('u', { generation: 0, planHash: 'plan' }, ledger)).toBeDefined();
+    expect(await repo.loadUnitWip('u', { generation: 0, planHash: 'plan' }, ledger)).toBeUndefined();
+    expect(ledger.listObjectPins().some(pin => pin.holder === 'wip:u')).toBe(false);
     ledger.close();
 
     const spec = parseMigrationSpec({ projectName: 'wip-resume', source: { path: source, language: 'c' },

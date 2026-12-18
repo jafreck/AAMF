@@ -11,8 +11,10 @@ import { z } from 'zod';
 import {
   AssuranceLevelSchema,
   GateFindingSchema,
+  GateResultSchema,
+  ObligationRecordSchema,
   ObligationWitnessSchema,
-  UnitCertificateSchema,
+  RemediationBatchSchema,
 } from '../spec/contracts.js';
 
 export class LedgerValidationError extends Error {
@@ -60,6 +62,26 @@ export function parseScalarWithSchema<T>(
 }
 
 export const StringArraySchema = z.array(z.string());
+export const FinalizationRevisionSchema = z.strictObject({
+  id: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  verifiedCommit: z.string().min(1),
+  verifiedTree: z.string().min(1),
+  profileId: z.string().min(1),
+  baseDigest: z.string().min(1),
+  commitOid: z.string().min(1),
+  treeOid: z.string().min(1),
+  phase: z.enum(['e2e-tester', 'doc-writer', 'audit']),
+  awaitingVerification: z.boolean(),
+  failingTest: RemediationBatchSchema.shape.failingTest,
+  prepared: z.strictObject({
+    verificationId: z.string().min(1),
+    audit: GateResultSchema.optional(),
+    decisions: z.array(ObligationRecordSchema),
+  }).optional(),
+});
+export type FinalizationRevision = z.infer<typeof FinalizationRevisionSchema>;
+
 export const Stage5AssuranceReceiptSchema = z.object({
   assuranceLevel: AssuranceLevelSchema,
   assuranceReasons: StringArraySchema,
@@ -69,7 +91,6 @@ export const Stage5AssuranceReceiptSchema = z.object({
 }).strict();
 export type Stage5AssuranceReceipt = z.infer<typeof Stage5AssuranceReceiptSchema>;
 export const JsonRecordSchema = z.record(z.string(), z.unknown());
-export const UnitCertificateListSchema = z.array(UnitCertificateSchema);
 export const GateFindingListSchema = z.array(GateFindingSchema);
 
 export const RecoveryIntentKindSchema = z.enum(['rewind', 'retry']);
@@ -93,7 +114,6 @@ export const RecoveryIntentSchema = z.object({
   treeOid: z.string().min(1),
   targetSafePointId: z.string().optional(),
   retainedSafePointIds: z.array(z.string()).optional(),
-  preservedUnitCerts: UnitCertificateListSchema,
   preservedTasks: z.array(PreservedTaskSpecSchema),
   invalidatedUnits: z.array(z.string().min(1)).optional(),
   retryObligationsCleaned: z.literal(true).optional(),

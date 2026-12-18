@@ -36,7 +36,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       const coreTree = await repo.writeTreeFromDir(l1.path);
       await l1.release();
 
-      let cut1Commit = '';
       const corePub = await queue.submitUnitBranch({
         generation: 0,
         planHash: 'plan-i34',
@@ -54,15 +53,11 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           evidenceClass: 'unit-tests-only',
           prerequisiteContracts: {},
         }),
-        recordSafeCut: {
-          nextCutName: () => 'cut-1',
-          onRecorded: (sp) => {
-            cut1Commit = sp.commitOid;
-          },
-        },
+        recordSafeCut: true,
       });
       expect(corePub.status).toBe('merged');
       if (corePub.status !== 'merged') throw new Error('expected core merged');
+      const cut1Commit = ledger.getSafePoint('cut-1')?.commitOid;
       expect(cut1Commit).toBe(corePub.commitOid);
 
       // 2. Inject a crash right after run.db accepts a PROVISIONAL unit-publish for `app`.

@@ -516,7 +516,6 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
             });
 
             return launchStageAgent(ctx, {
-              role: 'architect',
               stage: 1,
               generation,
               prompt,
@@ -628,7 +627,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
       });
       ctx.ledger.recordProposedUnits(generation, validatedProposal.units);
 
-      const output: Stage1Output = {
+      return {
         safePointCommit: safePoint.commitOid,
         safePointTree: safePoint.treeOid,
         proposal: validatedProposal,
@@ -638,8 +637,6 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
         repairRounds,
         unitCount: validatedProposal.units.length,
       };
-      ctx.stage1 = output;
-      return output;
     },
   );
 }

@@ -3,7 +3,7 @@ import { runBoundedUnitResolver } from '../../units/repair.js';
 import { wireUnitCandidate } from '../../units/wiring.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
-import type { CompilationUnitSpec, UnitWipWiringEntry } from '../../../spec/index.js';
+import type { CompilationUnitSpec, DeclarativeWiringDelta } from '../../../spec/index.js';
 import type { UnitLocalMergeQueue, WorktreeLease } from '../../../workspace/index.js';
 import { StepBDrainStopError } from './task.js';
 
@@ -28,7 +28,7 @@ export interface SpineEvolutionInput {
   readonly items: readonly SpineEvolutionItem[];
   readonly withWorktreeLease: <T>(fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
   readonly getLocalQueue: () => Promise<UnitLocalMergeQueue>;
-  readonly getWiringEntries: () => readonly UnitWipWiringEntry[];
+  readonly getWiringDeltas: () => readonly DeclarativeWiringDelta[];
   readonly wiringOptions?: DeclarativeWiringOptions;
   readonly persistWipCheckpoint: (treeOid: string, subject: string) => Promise<string>;
 }
@@ -48,7 +48,7 @@ async function evolveWideUnitSpineBatch(input: SpineEvolutionInput): Promise<Spi
 }
 
 async function evolveWideUnitSpineBatchImpl(input: SpineEvolutionInput): Promise<SpineEvolutionResult> {
-  const { ctx, unit, items, withWorktreeLease, getLocalQueue, getWiringEntries, wiringOptions, persistWipCheckpoint } = input;
+  const { ctx, unit, items, withWorktreeLease, getLocalQueue, getWiringDeltas, wiringOptions, persistWipCheckpoint } = input;
   const taskList = items.map((it) => it.requestingTaskId).join(', ');
   const requestLines =
     items.length === 1
@@ -72,7 +72,7 @@ async function evolveWideUnitSpineBatchImpl(input: SpineEvolutionInput): Promise
       evolve: async ({ currentTreeOid }) =>
         withWorktreeLease(async (tempLease) => {
           const wired = await wireUnitCandidate(
-            ctx, tempLease.path, unit.targetPath, currentTreeOid, getWiringEntries().map(e => e.delta), wiringOptions,
+            ctx, tempLease.path, unit.targetPath, currentTreeOid, getWiringDeltas(), wiringOptions,
           );
 
           const evolvedPureTreeOid = await runBoundedUnitResolver({

@@ -7,7 +7,7 @@ import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.j
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
 import { runUnitTaskDag } from './ready-units.js';
 import {
-  finalizeVerifiedTask,
+  acceptVerifiedTask,
   runAndMergeStepBLeaf,
   runTaskOnUnitBranch,
 } from './task.js';
@@ -20,8 +20,8 @@ import { createSpineEvolutionCoalescer } from './unit-spine-evolution.js';
 
 async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promise<void> {
   const {
-    ctx, plan, unit, generation, unitTasks, branch, state, apiEvolution, unitApiBudget,
-    workspacePackageNames, ensureUnitLease, persistWipCheckpoint, onUnitRebased,
+    ctx, plan, unit, unitTasks, revisions, apiEvolution, unitApiBudget,
+    workspacePackageNames, ensureUnitLease, onUnitRebased,
   } = handle;
   const sortedLeaves = [...unitTasks].sort((a, b) => a.id.localeCompare(b.id));
   const leafOwnershipLines = sortedLeaves.map((t) => {
@@ -66,7 +66,7 @@ async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promise<void>
     env: spineLease.env,
     cacheDir: spineLease.cacheDir,
     allowedWritePaths: [unit.targetPath],
-    checkpointTreeOid: state.currentUnitTreeOid,
+    checkpointTreeOid: revisions.treeOid,
     apiEvolution,
     apiBudget: unitApiBudget,
     onUnitRebased,
@@ -74,35 +74,15 @@ async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promise<void>
     workspacePackageNames,
   });
 
-  const candidateDischarged = new Set(branch.dischargedObligations);
-  for (const obId of spineRes.dischargedObligationIds) candidateDischarged.add(obId);
-  state.currentUnitCommit = await persistWipCheckpoint(
-    spineRes.treeOid,
-    `aamf: unit ${unit.id} jit-spine`,
-    {
-      spineDone: true,
-      dischargedObligationIds: [...candidateDischarged],
-    },
-  );
-  branch.setSpineDone(true);
-  for (const obId of spineRes.dischargedObligationIds) branch.discharge(obId);
-  state.currentUnitTreeOid = spineRes.treeOid;
-  await finalizeVerifiedTask({
-    ctx,
-    generation,
-    unitId: unit.id,
-    taskId: spineTask.id,
-    res: spineRes,
-    checkpointTreeOid: state.currentUnitTreeOid,
-  });
+  await acceptVerifiedTask(handle, 'spine', spineTask.id, spineRes);
 }
 
 export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: readonly UnitTransition[]): Promise<void> {
   const {
-    ctx, plan, unit, generation, effectiveMode, unitTasks, branch, state,
+    ctx, plan, unit, generation, effectiveMode, unitTasks, revisions,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames, workerPool,
     schedulePriorities, ensureBaseInitialized, releaseUnitLease, releaseUnitSlot,
-    withTempUnitLease, persistWipCheckpoint,
+    withTempUnitLease,
   } = handle;
   const policyEngine = ctx.migrationPolicy;
 
@@ -119,10 +99,10 @@ export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: rea
           gitRepo: ctx.gitRepo,
           unitId: unit.id,
           unitTargetPath: unit.targetPath,
-          initialCommit: state.currentUnitCommit,
-          initialTreeOid: state.currentUnitTreeOid,
-          initialForkCommit: branch.forkCommit,
-          initialForkTreeOid: branch.forkTreeOid,
+          initialCommit: revisions.commit ?? revisions.state.forkCommit,
+          initialTreeOid: revisions.treeOid,
+          initialForkCommit: revisions.state.forkCommit,
+          initialForkTreeOid: revisions.state.forkTreeOid,
         });
       })();
     }
@@ -130,7 +110,7 @@ export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: rea
   };
 
   const getPriorLeafWiringDeltas = (): readonly DeclarativeWiringDelta[] =>
-    branch.wiringEntries.map((entry) => entry.delta);
+    revisions.progress.wiringDeltas;
 
   let stepBRebaseChain: Promise<void> = Promise.resolve();
   const rebaseUnitStepB = (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
@@ -149,24 +129,21 @@ export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: rea
               ctx,
               unit,
               mode: effectiveMode,
-              integrateDone: branch.integrateDone,
+              integrateDone: revisions.progress.integrateDone,
               worktreePath: tempLease.path,
               env: tempLease.env,
               cacheDir: tempLease.cacheDir,
               pureTreeOid: rebasedTreeOid,
-              wiringEntries: branch.wiringEntries,
+              wiringDeltas: revisions.progress.wiringDeltas,
               wiringOptions,
               upstreamChangelogDiff,
             }),
           );
-          const savedCommit = await persistWipCheckpoint(
+          const savedCommit = await revisions.rebase(
             health.treeOid,
             health.repaired ? `aamf: unit-wip ${unit.id} step-b rebase and repair` : `aamf: unit-wip ${unit.id} step-b rebase`,
-            { forkCommit: newBaseCommit, forkTreeOid: newBaseTreeOid },
+            { forkCommit: newBaseCommit, forkTreeOid: newBaseTreeOid, dependencyVersions: preRebaseDeps },
           );
-          branch.setForkCommit(newBaseCommit);
-          branch.setForkTree(newBaseTreeOid);
-          state.pinnedDependencyVersions = preRebaseDeps;
           return { treeOid: health.treeOid, commitOid: savedCommit };
         },
       });
@@ -192,20 +169,11 @@ export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: rea
       return withTempUnitLease(localQueue.getTip().forkCommit, 'spine-evo', fn);
     },
     getLocalQueue: ensureStepBQueue,
-    getWiringEntries: () => branch.wiringEntries,
+    getWiringDeltas: getPriorLeafWiringDeltas,
     wiringOptions,
-    persistWipCheckpoint: (treeOid, subject) => persistWipCheckpoint(treeOid, subject),
+    persistWipCheckpoint: (treeOid, subject) => revisions.repair(treeOid, subject),
     shouldStop: shouldStopStepB,
   });
-
-  const adoptMergedTip = async () => {
-    if (!localQueuePromise) return;
-    const mergedTip = (await localQueuePromise).getTip();
-    branch.setForkCommit(mergedTip.forkCommit);
-    branch.setForkTree(mergedTip.forkTreeOid);
-    state.currentUnitCommit = mergedTip.commitOid;
-    state.currentUnitTreeOid = mergedTip.treeOid;
-  };
 
   const integrate = phases.includes('integrate');
   await runUnitTaskDag(phases.includes('leaves') ? unitTasks : [], async (task, signal) => {
@@ -227,14 +195,14 @@ export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: rea
       rebaseUnitStepB,
       evolveLocalSpine,
       shouldStop: shouldStopStepB,
-      onPersistBaselineRepair: (treeOid) => persistWipCheckpoint(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
+      onPersistBaselineRepair: (treeOid) => revisions.repair(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
       onPersistLeafMerge: (leafRes, nextTreeOid) =>
-        branch.saveVerifiedTask(nextTreeOid, `aamf: unit ${unit.id} leaf ${task.id}`, task.id, leafRes),
+        acceptVerifiedTask(handle, 'task', task.id, leafRes, nextTreeOid),
     });
   }, {
     unitId: unit.id,
     signal: ctx.signal,
-    completed: branch.completedTaskIds,
+    completed: revisions.progress.tasks,
     admission: {
       workerPool,
       schedulePriorities,
@@ -242,31 +210,27 @@ export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: rea
         await runWideUnitSpinePhase(handle);
         await releaseUnitLease();
       } : undefined,
-      integrate: integrate ? async () => {
-        await adoptMergedTip();
-        await runWideUnitIntegratePhase(handle);
-      } : undefined,
+      integrate: integrate ? () => runWideUnitIntegratePhase(handle) : undefined,
     },
   });
-
-  if (!integrate) await adoptMergedTip();
 }
 
 async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<void> {
   const {
-    ctx, plan, unit, generation, effectiveZeroSpine, unitTasks, branch, state,
+    ctx, plan, unit, generation, effectiveZeroSpine, unitTasks, revisions,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames,
-    ensureUnitLease, persistWipCheckpoint, onUnitRebased,
+    ensureUnitLease, onUnitRebased,
   } = handle;
   const policy = ctx.migrationPolicy;
   const lease = await ensureUnitLease();
 
   let stepCPreWired = false;
-  if (branch.wiringEntries.length > 0) {
-    for (const entry of branch.wiringEntries) {
+  const { wiringDeltas, parallelTestRaceNotes } = revisions.progress;
+  if (wiringDeltas.length > 0) {
+    for (const delta of wiringDeltas) {
       await applyDeclarativeWiring(
         lease.path,
-        entry.delta,
+        delta,
         { added: [], modified: [], deleted: [] },
         ctx.languagePack,
         unit.targetPath,
@@ -280,13 +244,13 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
     const syncRes = await ctx.languagePack.syncModuleTree(join(lease.path, unit.targetPath), ctx.logger);
     if (syncRes.filesUpdated.length > 0) stepCPreWired = true;
   }
-  if (stepCPreWired) {
-    state.currentUnitTreeOid = await new CandidateWorkspace(ctx.gitRepo, lease.path, ctx.excludeMatcher).snapshot();
-  }
+  const integrationTree = stepCPreWired
+    ? await new CandidateWorkspace(ctx.gitRepo, lease.path, ctx.excludeMatcher).snapshot()
+    : revisions.treeOid;
 
   const canSkipStepCLlm = policy.unit.skipWideIntegration({
     zeroSpine: effectiveZeroSpine,
-    raceNotes: branch.parallelTestRaceNotes,
+    raceNotes: parallelTestRaceNotes,
     hasModuleSync: Boolean(ctx.languagePack.syncModuleTree),
     requiresExplicitBarrelIntegration: Boolean(ctx.languagePack.requiresExplicitBarrelIntegration),
   });
@@ -294,7 +258,7 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
     const detStepC = await runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'unit', id: unit.id }, {
       unit,
       worktreePath: lease.path,
-      treeOid: state.currentUnitTreeOid,
+      treeOid: integrationTree,
       env: lease.env,
       cacheDir: lease.cacheDir,
       namePrefix: 'zero-spine-integrate',
@@ -304,30 +268,27 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
       ctx.logger.info(
         `Stage 3 unit "${unit.id}" Zero-Spine deterministic Step C passed build/tests; skipping LLM integration pass`,
       );
-      state.currentUnitCommit = await persistWipCheckpoint(
-        state.currentUnitTreeOid,
-        `aamf: unit ${unit.id} zero-spine deterministic integration`,
-        { integrateDone: true },
-      );
-      branch.setIntegrateDone(true);
+      await revisions.accept(integrationTree, `aamf: unit ${unit.id} zero-spine deterministic integration`, {
+        kind: 'integrate', taskId: `integrate:${unit.id}`,
+      });
       return;
     }
   }
 
-  const mergedDelta = await ctx.gitRepo.diffTrees(branch.forkTreeOid, state.currentUnitTreeOid);
+  const mergedDelta = await ctx.gitRepo.diffTrees(revisions.state.forkTreeOid, integrationTree);
   const integrateExtraSections: Record<string, string> =
-    branch.parallelTestRaceNotes.length > 0
+    parallelTestRaceNotes.length > 0
       ? {
           'Deferred Cross-Module Parallel Test Races': [
             'One or more Step B leaf tasks encountered a cross-module parallel `task-test` race (passing serially with single-threaded execution and passing in leaf-scoped parallel execution, while failing under full parallel unit tests).',
             'Locate and serialize all unguarded process-global state mutations in this unit\'s tests so the full parallel suite passes reliably at Step C and Unit Gate:',
             ...(ctx.languagePack.promptHints?.testRaceRepair ? [ctx.languagePack.promptHints.testRaceRepair] : []),
-            ...branch.parallelTestRaceNotes.map((note) => `- ${note}`),
+            ...parallelTestRaceNotes.map((note) => `- ${note}`),
           ].join('\n'),
         }
       : {};
   integrateExtraSections['Merged Wide-Unit Changes'] = [
-    `Against fork ${branch.forkTreeOid}, current tree ${state.currentUnitTreeOid}:`,
+    `Against fork ${revisions.state.forkTreeOid}, current tree ${integrationTree}:`,
     ...mergedDelta.map(change => `- ${change.status} ${JSON.stringify(change.path)}`),
   ].join('\n');
 
@@ -353,7 +314,7 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
     env: lease.env,
     cacheDir: lease.cacheDir,
     allowedWritePaths: [unit.targetPath],
-    checkpointTreeOid: state.currentUnitTreeOid,
+    checkpointTreeOid: integrationTree,
     apiEvolution,
     apiBudget: unitApiBudget,
     onUnitRebased,
@@ -361,25 +322,5 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
     workspacePackageNames,
   });
 
-  const candidateDischarged = new Set(branch.dischargedObligations);
-  for (const obId of intRes.dischargedObligationIds) candidateDischarged.add(obId);
-  state.currentUnitCommit = await persistWipCheckpoint(
-    intRes.treeOid,
-    `aamf: unit ${unit.id} final-integration`,
-    {
-      integrateDone: true,
-      dischargedObligationIds: [...candidateDischarged],
-    },
-  );
-  branch.setIntegrateDone(true);
-  for (const obId of intRes.dischargedObligationIds) branch.discharge(obId);
-  state.currentUnitTreeOid = intRes.treeOid;
-  await finalizeVerifiedTask({
-    ctx,
-    generation,
-    unitId: unit.id,
-    taskId: integrateTask.id,
-    res: intRes,
-    checkpointTreeOid: state.currentUnitTreeOid,
-  });
+  await acceptVerifiedTask(handle, 'integrate', integrateTask.id, intRes);
 }

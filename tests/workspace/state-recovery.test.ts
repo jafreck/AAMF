@@ -212,7 +212,7 @@ describe('durable state recovery', () => {
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {}, getCurrentUpstreamTips: async () => ({}),
         initialGateResults: [okGate(h.init.treeOid)],
         buildUnitMeta: () => ({ status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} }),
-        recordSafeCut: { nextCutName: () => 'cut-1' },
+        recordSafeCut: true,
       })).rejects.toThrow('crash');
       h.repo.setFaultInjector();
       const head = h.ledger.getHead();
@@ -288,7 +288,7 @@ describe('durable state recovery', () => {
         },
         validateBeforePublication: async () => { before++; events.push('guard'); },
         validateUnderWriterLock: async () => { guards++; return { ok: true }; },
-        recordSafeCut: { nextCutName: () => 'cut-1' },
+        recordSafeCut: true,
       });
       expect(result.status).toBe('merged');
       expect(guards).toBe(2);

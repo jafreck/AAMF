@@ -82,7 +82,11 @@ export type ImplementerOutput = z.infer<typeof ImplementerOutputSchema>;
 const ImplementerRecoverySchema = ImplementerOutputSchema.extend({
   wiringDelta: DeclarativeWiringDeltaSchema.nullable(),
   apiChangeRequest: ApiChangeRequestSchema.nullable(),
-});
+}).transform(({ wiringDelta, apiChangeRequest, ...rest }) => ({
+  ...rest,
+  ...(wiringDelta !== null ? { wiringDelta } : {}),
+  ...(apiChangeRequest !== null ? { apiChangeRequest } : {}),
+}));
 
 export const AuditorCoverageSchema = z.object({
   checkedFiles: z.array(z.string().min(1)),
@@ -253,11 +257,30 @@ function canonicalizeJson(value: unknown): unknown {
 
 const schemaSummaryCache = new Map<z.ZodType, string>();
 
-function outputSchema<R extends AgentRole>(role: R, profile?: ResolverProfile, audit?: AuditProfile): z.ZodType<RoleOutputMap[R]> {
+export interface AgentJob<R extends AgentRole = AgentRole> {
+  readonly role: R;
+  readonly resolverProfile?: R extends 'resolver' ? ResolverProfile : never;
+  readonly auditProfile?: R extends 'auditor' ? AuditProfile : never;
+  readonly repairOutputOnly?: R extends 'implementer' ? boolean : never;
+}
+
+export function jobName({ role, resolverProfile, auditProfile, repairOutputOnly }: AgentJob) {
+  if (role === 'resolver' ? !resolverProfile || !Object.hasOwn(RESOLVER_PROFILES, resolverProfile) : resolverProfile !== undefined) {
+    throw new Error('Exactly resolver prompts require a valid resolver job profile');
+  }
+  if (repairOutputOnly && role !== 'implementer') throw new Error('Trailer recovery is only for implementers');
+  if (auditProfile !== undefined && (role !== 'auditor' || !Object.hasOwn(AUDIT_PROFILES, auditProfile))) {
+    throw new Error('Only auditors may select a valid audit profile');
+  }
+  return repairOutputOnly ? 'implementer-recovery' : resolverProfile ?? auditProfile ?? role;
+}
+
+function outputSchema<R extends AgentRole>({ role, resolverProfile, auditProfile, repairOutputOnly }: AgentJob<R>): z.ZodType<RoleOutputMap[R]> {
   const schemas: typeof ROLE_OUTPUT_SCHEMAS = {
     ...ROLE_OUTPUT_SCHEMAS,
-    resolver: profile ? RESOLVER_PROFILES[profile].schema : ResolverOutputSchema,
-    auditor: audit ? AUDIT_PROFILES[audit] : AuditorOutputSchema,
+    implementer: repairOutputOnly ? ImplementerRecoverySchema : ImplementerOutputSchema,
+    resolver: resolverProfile ? RESOLVER_PROFILES[resolverProfile].schema : ResolverOutputSchema,
+    auditor: auditProfile ? AUDIT_PROFILES[auditProfile] : AuditorOutputSchema,
   };
   return schemas[role];
 }
@@ -266,8 +289,8 @@ function outputSchema<R extends AgentRole>(role: R, profile?: ResolverProfile, a
  * Render a deterministic JSON Schema summary for `role` to be injected into
  * Layer 1 by `prompt-assembler.ts`.
  */
-export function renderSchemaSummary(role: AgentRole, profile?: ResolverProfile, repairOutputOnly = false, audit?: AuditProfile): string {
-  const key = repairOutputOnly ? ImplementerRecoverySchema : outputSchema(role, profile, audit);
+export function renderSchemaSummary(job: AgentJob): string {
+  const key = outputSchema(job);
   const cached = schemaSummaryCache.get(key);
   if (cached !== undefined) {
     return cached;
@@ -361,11 +384,8 @@ export type ParseRoleOutputResult<R extends AgentRole> =
  * registered for `role`.
  */
 export function parseRoleOutput<R extends AgentRole>(
-  role: R,
+  job: AgentJob<R>,
   rawText: string,
-  profile?: ResolverProfile,
-  repairOutputOnly = false,
-  audit?: AuditProfile,
 ): ParseRoleOutputResult<R> {
   const isolated = isolateLastCompleteFencedBlock(rawText, 'aamf-json');
   const extracted = extractCadreJsonWithError(isolated ?? rawText, 'aamf-json', { select: 'last' });
@@ -377,17 +397,12 @@ export function parseRoleOutput<R extends AgentRole>(
     return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
   }
 
-  const schema = repairOutputOnly ? ImplementerRecoverySchema.transform(({ wiringDelta, apiChangeRequest, ...rest }) => ({
-    ...rest,
-    ...(wiringDelta !== null ? { wiringDelta } : {}),
-    ...(apiChangeRequest !== null ? { apiChangeRequest } : {}),
-  })) as unknown as z.ZodType<RoleOutputMap[R]> : outputSchema(role, profile, audit);
-  const validated = schema.safeParse(extracted.parsed);
+  const validated = outputSchema(job).safeParse(extracted.parsed);
   if (!validated.success) {
     const issues = validated.error.issues
       .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
       .join('; ');
-    return { ok: false, error: `schema validation failed for ${role}: ${issues}` };
+    return { ok: false, error: `schema validation failed for ${job.role}: ${issues}` };
   }
 
   return { ok: true, data: validated.data };

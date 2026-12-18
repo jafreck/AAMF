@@ -125,13 +125,14 @@ it('38: resumes a partial Stage 4 parallel wave, replaying only the unfinished p
     const batch = () => {
       const snapshot = read(ledger => ledger.getFlowSnapshot(STAGE4_FLOW_ID)?.snapshot) as
         { metadata?: Record<string, unknown> } | undefined;
-      return Stage4FlowStateSchema.parse(snapshot?.metadata?.[STAGE4_STATE_METADATA_KEY]).activeBatch;
+      const { activeBatch } = Stage4FlowStateSchema.parse(snapshot?.metadata?.[STAGE4_STATE_METADATA_KEY]);
+      return read(ledger => ledger.getRemediationBatch(0, activeBatch!.batchId)!.batch);
     };
     const repairs = () => read(ledger => ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair'));
     const resolvers = () => read(ledger => ledger.listInvocations().filter(item => item.stage === 4 && item.role === 'resolver'));
     const before = batch()!;
     expect(before.packages).toMatchObject([
-      { id: 'wp-1', status: 'pending', targetUnits: ['api'] },
+      { id: 'wp-1', status: 'promoted', targetUnits: ['api'], commitOid: cut.commitOid, modifiedFiles: [firstPath] },
       { id: 'wp-2', status: 'pending', targetUnits: ['core'] },
     ]);
     expect(cut.opId).toEqual(expect.stringContaining(`remediation:${before.batchId}:package:wp-1:attempt:`));
@@ -140,13 +141,13 @@ it('38: resumes a partial Stage 4 parallel wave, replaying only the unfinished p
     const committed = repairs();
     expect(committed).toMatchObject([{
       commitOid: cut.commitOid, receipt: {
-        opId: cut.opId, expectedParentCommit: before.lastPromotedCommit,
+        opId: cut.opId, expectedParentCommit: before.preBatchCommit,
         authoredDelta: { added: [], modified: [firstPath], deleted: [] },
       },
     }]);
     const git = repo();
     const firstTree = committed[0]!.receipt.resultTreeOid;
-    expect((await git.diffTrees(before.lastPromotedTree, firstTree)).map(diff => diff.path)).toEqual([firstPath]);
+    expect((await git.diffTrees(before.preBatchTree, firstTree)).map(diff => diff.path)).toEqual([firstPath]);
     const beforeCalls = resolvers();
     expect(beforeCalls.map(item => item.status).sort()).toEqual(['ok', 'pending']);
     await first.killed();
@@ -206,13 +207,15 @@ it('38: resumes a SIGKILLed atomic Stage 5 repair wave without replaying either 
     expect(before.resolvers.map(item => item.status)).toEqual(['ok', 'ok']);
     const snapshot = read(ledger => ledger.getFlowSnapshot(stage5ScopeFlowId('verified'))?.snapshot) as
       { metadata?: Record<string, unknown> } | undefined;
-    const batch = Stage5FlowStateSchema.parse(snapshot?.metadata?.[STAGE5_STATE_METADATA_KEY]).activeBatch;
-    expect(batch?.lastPromotedCommit).not.toBe(cut.commitOid);
-    expect(batch?.packages.map(pkg => pkg.status)).toEqual(['pending', 'pending']);
+    const { activeBatch } = Stage5FlowStateSchema.parse(snapshot?.metadata?.[STAGE5_STATE_METADATA_KEY]);
+    const { batch, decisions } = read(ledger => ledger.getRemediationBatch(0, activeBatch!.batchId)!);
+    expect(batch.lastPromotedCommit).toBe(cut.commitOid);
+    expect(batch.packages.map(pkg => pkg.status)).toEqual(['promoted', 'promoted']);
     const receipt = before.receipts[0]!.receipt;
     expect(receipt.remediation?.batchId).toBe(batch?.batchId);
-    expect(Object.values(receipt.remediation?.packageFiles ?? {}).flat().sort()).toEqual(cut.workers);
-    expect(Object.keys(receipt.remediation?.packageFiles ?? {})).toHaveLength(2);
+    expect(receipt.remediation?.packages).toEqual(decisions);
+    expect(decisions.flatMap(d => d.modifiedFiles).sort()).toEqual(cut.workers);
+    expect(decisions).toHaveLength(2);
     expect(receipt.gateEvidence).toContainEqual(expect.objectContaining({
       treeOid: receipt.resultTreeOid, passed: true, evidence: expect.objectContaining({ gateKind: 'oracle' }),
     }));
@@ -273,7 +276,7 @@ it.each(['pin', 'object'] as const)('40: missing native WIP %s fails integrity w
     const git = repo();
     const gitDir = await git.getGitDir();
     const saved = read(ledger => ledger.getUnitWip('core', 0));
-    expect(saved).toMatchObject({ commitOid: cut.commitOid, state: { completedTaskIds: [expect.any(String)] } });
+    expect(saved).toMatchObject({ commitOid: cut.commitOid, work: [{ kind: 'task', taskId: expect.any(String), commitOid: cut.commitOid }] });
     const unrelated = read(ledger => ledger.getSafePoint('skeleton')!.commitOid);
     const otherPin = `refs/aamf/coverage-unrelated/${unrelated}`;
     await exec('git', ['--git-dir', gitDir, 'update-ref', otherPin, unrelated]);

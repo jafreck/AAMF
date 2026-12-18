@@ -1,11 +1,11 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { z } from 'zod';
 import { CompilationUnitSpecSchema, FrozenPlanSchema } from '../../spec/contracts.js';
-import { RecoveryIntentSchema, parseJsonWithSchema } from '../ledger-schemas.js';
+import { parseJsonWithSchema } from '../ledger-schemas.js';
 import { getTaskRow, getUnitRow, listObligationRows, listTaskRows, listUnitRows } from './entities.js';
 import { gateProjectionSql } from './gates-and-flows.js';
 import {
-  mapAttempt, mapGateResult, mapInvocation, mapObligation, mapRunMeta, mapSafePoint, mapSession, mapSpan, mapUnit,
+  mapAttempt, mapGateResult, mapInvocation, mapObligation, mapRecovery, mapRunMeta, mapSafePoint, mapSession, mapSpan, mapUnit,
   mapVerification, num, optNum, optStr, str, type RawRow,
 } from './mappers.js';
 import { readSessionWork, readSessionTotals, readStageActivity } from './read-aggregates.js';
@@ -346,7 +346,7 @@ export function readTimeline(db: DatabaseSync, marker: ReadControl, page?: ReadP
   if (!meta) return { marker, owner: readSession(db, marker.ownerSessionId), facts: undefined };
   const g = meta.generation;
   const { plan, proposedUnits } = readPlan(db);
-  const rows = after === null ? [] : db.prepare(`SELECT * FROM units ${after === undefined ? '' : 'WHERE unit_id > ?'}
+  const rows = after === null ? [] : db.prepare(`SELECT * FROM current_units ${after === undefined ? '' : 'WHERE unit_id > ?'}
     ORDER BY unit_id ${page ? 'LIMIT ?' : ''}`).all(...(after === undefined ? [] : [after]), ...(page ? [page.limit + 1] : []));
   const bindings = new Map((plan?.units ?? proposedUnits)?.map(binding => [binding.id, binding]));
   const units = after === null ? [] : !plan && !db.prepare('SELECT 1 FROM units LIMIT 1').get()
@@ -428,7 +428,7 @@ export function readHistory(db: DatabaseSync, marker: ReadControl, page?: ReadPa
   const rowKey = (index: number) => after?.[index] as number | null | undefined;
   const sessions = sessionPage(db, page, rowKey(5));
   const safePoints = paginationRows(db, 'safe_points', page, rowKey(6), 'id,name,kind,generation,commit_oid,tree_oid,created_at,active_line');
-  const recoveries = paginationRows(db, 'recovery_intents', page, rowKey(7), 'data_json');
+  const recoveries = paginationRows(db, 'recovery_intents', page, rowKey(7), 'data_json,certificate_set_id');
   const generations = paginationRows(db, 'generation_changes', page, rowKey(8));
   const obligationAfter = after?.[9];
   const obligationRows = obligationAfter === null ? [] : db.prepare(`SELECT * FROM obligations
@@ -447,8 +447,7 @@ export function readHistory(db: DatabaseSync, marker: ReadControl, page?: ReadPa
     ]) : undefined,
     ...sessions,
     safePoints: safePoints.items.map(safePointSummary),
-    recoveries: recoveries.items.map(row =>
-      parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json')),
+    recoveries: recoveries.items.map(row => mapRecovery(db, row)),
     generations: generations.items.map(row => ({
       generation: num(row['generation']), previousGeneration: num(row['previous_generation']),
       sessionId: optStr(row['session_id']), recoveryId: optStr(row['recovery_id']), reason: optStr(row['reason']),
@@ -502,7 +501,7 @@ export function readInspector(
   const invocation = generation === undefined || matchedInvocation?.generation === generation ? matchedInvocation : undefined;
   const pointRow = kind === 'safe-point' && /^[1-9]\d*$/.test(id)
     ? db.prepare('SELECT * FROM safe_points WHERE id = ?').get(id) : undefined;
-  const point = pointRow ? mapSafePoint(pointRow) : undefined;
+  const point = pointRow ? mapSafePoint(db, pointRow) : undefined;
   const roundRow = kind === 'round' ? db.prepare(`SELECT * FROM activity_spans WHERE span_id = ?
     AND round_span_id = span_id AND ((stage = 4 AND kind = 'stage4-round') OR (stage = 5 AND kind = 'stage5-round'))`).get(id) : undefined;
   const round = roundRow && mapSpan(roundRow);

@@ -5,6 +5,7 @@
  * @module workspace/ledger/entities
  */
 
+import { createHash } from 'node:crypto';
 import { HEAD_PIN_HOLDER, recordUnitVersionOp, retainObjectsOp } from './objects.js';
 import type { SQLInputValue } from 'node:sqlite';
 import { namedMutation, type LedgerSql } from './sql.js';
@@ -95,15 +96,11 @@ export function updateRunStatusOp(db: LedgerSql, runId: string, status: string, 
 
 export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: UpsertUnitInput): void {
   const unitId = asUnitId(input.unitId);
-  const parsedCert = input.cert ? UnitCertificateSchema.parse(input.cert) : undefined;
-  const certJson = parsedCert ? JSON.stringify(parsedCert) : null;
-  const unitVersion = input.unitVersion ?? parsedCert?.unitVersion ?? 0;
-  const unitCommit = input.unitCommit ?? input.certCommit ?? parsedCert?.commitOid ?? null;
   const execution = input.execution;
   db.prepare(
-    `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json,
+    `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit,
        execution_mode, execution_max_parallel_width, execution_zero_spine)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(unit_id) DO UPDATE SET
        generation = excluded.generation,
        package_name = excluded.package_name,
@@ -111,9 +108,7 @@ export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: U
        status = excluded.status,
        unit_version = excluded.unit_version,
        unit_commit = excluded.unit_commit,
-       cert_commit = excluded.cert_commit,
-       cert_tree = excluded.cert_tree,
-       cert_json = excluded.cert_json,
+       certificate_id = NULL,
        execution_mode = CASE WHEN excluded.execution_mode IS NULL THEN units.execution_mode ELSE excluded.execution_mode END,
        execution_max_parallel_width = CASE WHEN excluded.execution_mode IS NULL
          THEN units.execution_max_parallel_width ELSE excluded.execution_max_parallel_width END,
@@ -125,47 +120,46 @@ export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: U
     input.packageName ?? null,
     input.targetPath,
     input.status,
-    unitVersion,
-    unitCommit,
-    input.certCommit ?? null,
-    input.certTree ?? null,
-    certJson,
+    input.unitVersion ?? 0,
+    input.unitCommit ?? null,
     execution?.mode ?? null,
     execution ? Math.max(0, Math.round(execution.maxParallelWidth)) : null,
     execution?.zeroSpine ? 1 : 0,
   );
 }
 
+// Revalidating dependencies can change the certificate without changing the unit's commit or version.
+function retainCertificate(db: LedgerSql, cert: UnitCertificate): number | bigint {
+  const json = stringifyStructuredFacts(cert);
+  const digest = createHash('sha256').update(json).digest('hex');
+  const existing = db.prepare('SELECT id FROM certificate_revisions WHERE digest = ?').get(digest);
+  if (existing) return Number(existing['id']);
+  return db.prepare('INSERT INTO certificate_revisions(digest, cert_json) VALUES (?, ?)').run(digest, json).lastInsertRowid;
+}
+
 const setUnitCertificate = namedMutation<{
-  unitId: string; generation: number; status: string; version: number; commitOid: string; treeOid: string; json: string;
-}>(`INSERT INTO units (unit_id, generation, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
-    VALUES ($unitId, $generation, $unitId, $status, $version, $commitOid, $commitOid, $treeOid, $json)
+  unitId: string; generation: number; status: string; version: number; commitOid: string; certificate: number | bigint;
+}>(`INSERT INTO units (unit_id, generation, target_path, status, unit_version, unit_commit, certificate_id)
+    VALUES ($unitId, $generation, $unitId, $status, $version, $commitOid, $certificate)
     ON CONFLICT(unit_id) DO UPDATE SET generation = $generation, status = $status, unit_version = $version,
-      unit_commit = $commitOid, cert_commit = $commitOid, cert_tree = $treeOid, cert_json = $json
-    WHERE (units.generation, units.status, units.unit_version, units.unit_commit, units.cert_commit, units.cert_tree, units.cert_json)
-      IS NOT ($generation, $status, $version, $commitOid, $commitOid, $treeOid, $json)`);
+      unit_commit = $commitOid, certificate_id = $certificate
+    WHERE (units.generation, units.certificate_id) IS NOT ($generation, $certificate)`);
 
 export function recordUnitCertificateOp(db: LedgerSql, expectedGeneration: number, cert: UnitCertificate): void {
   const parsed = UnitCertificateSchema.parse(cert);
   recordUnitVersionOp(db, { unitId: parsed.unitId, version: parsed.unitVersion, commitOid: parsed.commitOid });
   setUnitCertificate(db, {
     unitId: parsed.unitId, generation: expectedGeneration, status: parsed.status, version: parsed.unitVersion,
-    commitOid: parsed.commitOid, treeOid: parsed.treeOid, json: stringifyStructuredFacts(parsed),
+    commitOid: parsed.commitOid, certificate: retainCertificate(db, parsed),
   });
 }
 
 export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: UpsertTaskInput): void {
-  const explicitWip =
-    input.wipCompleted !== undefined
-      ? (input.wipCompleted ? 1 : 0)
-      : input.status === 'integrated'
-        ? 0
-        : null;
   db.prepare(
     `INSERT INTO tasks (
        task_id, unit_id, generation, owned_paths_json, depends_on_json,
-       status, integrated_commit, authored_tree, last_attempt_id, wip_completed
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       status, integrated_commit, authored_tree, last_attempt_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(task_id) DO UPDATE SET
        unit_id = excluded.unit_id,
        generation = excluded.generation,
@@ -174,8 +168,7 @@ export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: U
        status = excluded.status,
        integrated_commit = excluded.integrated_commit,
        authored_tree = excluded.authored_tree,
-       last_attempt_id = excluded.last_attempt_id,
-       wip_completed = CASE WHEN ? IS NOT NULL THEN ? ELSE tasks.wip_completed END`,
+       last_attempt_id = excluded.last_attempt_id`,
   ).run(
     input.taskId,
     input.unitId,
@@ -186,24 +179,14 @@ export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: U
     input.integratedCommit ?? null,
     input.authoredTree ?? null,
     input.lastAttemptId ?? null,
-    explicitWip ?? 0,
-    explicitWip,
-    explicitWip,
   );
 }
 
-export function markTaskWipCompletedOp(
-  db: LedgerSql,
-  taskId: string,
-  unitId: string,
-  completed = true,
-): void {
-  db.prepare(`UPDATE tasks SET wip_completed = ?1 WHERE task_id = ?2 AND unit_id = ?3 AND wip_completed <> ?1`).run(
-    completed ? 1 : 0,
-    taskId,
-    unitId,
-  );
-}
+const taskProjection = `SELECT tasks.*, status <> 'integrated' AND EXISTS (
+    SELECT 1 FROM unit_wip_work w JOIN unit_wip u ON u.unit_id = w.unit_id
+    WHERE w.unit_id = tasks.unit_id AND w.kind = 'task' AND w.task_id = tasks.task_id
+      AND u.generation = tasks.generation
+  ) AS retained_task FROM tasks`;
 
 export function recordAttemptOp(db: LedgerSql, expectedGeneration: number, input: RecordAttemptInput, sessionId?: string): void {
   const taskId = asTaskId(input.taskId);
@@ -227,12 +210,27 @@ export function recordAttemptOp(db: LedgerSql, expectedGeneration: number, input
   db.prepare('UPDATE tasks SET last_attempt_id = ? WHERE task_id = ?').run(input.attemptId, taskId);
 }
 
-export function recordSafePointOp(db: LedgerSql, expectedGeneration: number, safePoint: SafePointRecord): void {
-  const validatedCerts = safePoint.unitCerts.map((c) => UnitCertificateSchema.parse(c));
+export function retainCertificateSet(db: LedgerSql, certs: readonly UnitCertificate[] | 'current'): number | bigint {
+  const { lastInsertRowid: id } = certs === 'current'
+    ? db.prepare('INSERT INTO certificate_sets(member_count) SELECT COUNT(certificate_id) FROM units').run()
+    : db.prepare('INSERT INTO certificate_sets(member_count) VALUES (?)').run(certs.length);
+  if (certs === 'current') {
+    db.prepare(`INSERT INTO certificate_members(set_id, ordinal, certificate_id)
+      SELECT ?, row_number() OVER (ORDER BY unit_id) - 1, certificate_id FROM units WHERE certificate_id IS NOT NULL`).run(id);
+  } else {
+    const link = db.prepare('INSERT INTO certificate_members(set_id, ordinal, certificate_id) VALUES (?, ?, ?)');
+    certs.forEach((cert, index) => link.run(id, index, retainCertificate(db, UnitCertificateSchema.parse(cert))));
+  }
+  return id;
+}
+
+export function recordSafePointOp(
+  db: LedgerSql, expectedGeneration: number, safePoint: Omit<SafePointRecord, 'unitCerts'> & { unitCerts: readonly UnitCertificate[] | 'current' },
+): void {
   db.prepare('UPDATE safe_points SET active_line = 0, current_record = 0 WHERE name = ? AND current_record = 1')
     .run(safePoint.name);
   db.prepare(
-    `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at, active_line, current_record)
+    `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, certificate_set_id, created_at, active_line, current_record)
      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
   ).run(
     safePoint.name,
@@ -240,7 +238,7 @@ export function recordSafePointOp(db: LedgerSql, expectedGeneration: number, saf
     safePoint.kind,
     safePoint.commitOid,
     safePoint.treeOid,
-    stringifyStructuredFacts(validatedCerts),
+    retainCertificateSet(db, safePoint.unitCerts),
     safePoint.createdAt,
   );
 }
@@ -314,34 +312,29 @@ export function listSafePointRows(db: LedgerSql, filter?: ListSafePointsFilter):
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at
-       FROM safe_points ${where} ORDER BY created_at ASC`,
+      `SELECT * FROM safe_points ${where} ORDER BY created_at ASC`,
     )
     .all(...params) as RawRow[];
-  return rows.map((row) => mapSafePoint(row));
+  return rows.map((row) => mapSafePoint(db, row));
 }
 
 export function getSafePointRow(db: LedgerSql, name: string): SafePointRecord | undefined {
   const row = db
     .prepare('SELECT * FROM safe_points WHERE name = ? AND current_record = 1')
     .get(name) as RawRow | undefined;
-  return row ? mapSafePoint(row) : undefined;
+  return row ? mapSafePoint(db, row) : undefined;
 }
-
-const UNIT_COLUMNS = `unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json,
-  execution_mode, execution_max_parallel_width, execution_zero_spine`;
 
 export function listUnitRows(db: LedgerSql, page?: LedgerPage): UnitRow[] {
   const rows = db
-    .prepare(`SELECT ${UNIT_COLUMNS}
-      FROM units ORDER BY unit_id ASC ${page ? 'LIMIT ? OFFSET ?' : ''}`)
+    .prepare(`SELECT * FROM current_units ORDER BY unit_id ASC ${page ? 'LIMIT ? OFFSET ?' : ''}`)
     .all(...(page ? [page.limit, page.offset] : [])) as RawRow[];
   return rows.map((row) => mapUnit(row));
 }
 
 export function getUnitRow(db: LedgerSql, unitId: string): UnitRow | undefined {
   const row = db
-    .prepare(`SELECT ${UNIT_COLUMNS} FROM units WHERE unit_id = ?`)
+    .prepare('SELECT * FROM current_units WHERE unit_id = ?')
     .get(unitId) as RawRow | undefined;
   return row ? mapUnit(row) : undefined;
 }
@@ -363,9 +356,7 @@ export function listTaskRows(
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-              status, integrated_commit, authored_tree, last_attempt_id, wip_completed
-       FROM tasks ${where} ORDER BY task_id ASC`,
+      `${taskProjection} ${where} ORDER BY task_id ASC`,
     )
     .all(...params) as RawRow[];
   return rows.map((row) => mapTask(row));
@@ -374,9 +365,7 @@ export function listTaskRows(
 export function getTaskRow(db: LedgerSql, taskId: string): TaskRow | undefined {
   const row = db
     .prepare(
-      `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-              status, integrated_commit, authored_tree, last_attempt_id, wip_completed
-       FROM tasks WHERE task_id = ?`,
+      `${taskProjection} WHERE task_id = ?`,
     )
     .get(taskId) as RawRow | undefined;
   return row ? mapTask(row) : undefined;

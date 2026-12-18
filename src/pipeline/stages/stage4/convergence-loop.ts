@@ -15,7 +15,7 @@ import {
   type ConvergenceRounds,
   type FullVerifyOutcome,
 } from '../../convergence/helpers.js';
-import { startRemediationBatch } from '../../convergence/repair-batch.js';
+import { startRemediationBatch, type remediationHistory } from '../../convergence/repair-batch.js';
 import { collectVerificationRepairFindings } from '../../convergence/repair-planning.js';
 import {
   type IntegrationCursor,
@@ -24,6 +24,7 @@ import {
 
 export interface Stage4LoopStateHolder {
   flowState: Stage4FlowState;
+  readonly findingHistory: ReturnType<typeof remediationHistory>;
   lastVerifyOutcome: FullVerifyOutcome | undefined;
 }
 
@@ -191,7 +192,8 @@ export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): Flo
               roundLabel,
               blockingFindings: collectVerificationRepairFindings(roundResults),
               verification: redBaseline ? 'manifest-only' : undefined,
-              findingHistory: holder.flowState.findingHistory,
+              previousBatchId: holder.flowState.lastBatchId,
+              findingHistory: holder.findingHistory,
               onPersist: (updated) => checkpointState(execCtx, updated),
               ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
             });
@@ -200,6 +202,7 @@ export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): Flo
             const progress = repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, batchRes.promotedCount > 0 || batchRes.expandedScope);
             holder.flowState = {
               ...holder.flowState,
+              lastBatchId: batchRes.batch.batchId,
               consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,
             };
             checkpointState(execCtx);

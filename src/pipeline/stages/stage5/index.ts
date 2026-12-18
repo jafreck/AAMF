@@ -89,22 +89,42 @@ async function runStage5Impl(
   let { activeCommit: verifiedCommit, activeTree: verifiedTree } = input?.integration
     ? { activeCommit: input.integration.commitOid, activeTree: input.integration.treeOid }
     : await readIntegrationTip(ctx);
-  const sourceParityScopes = await registerStage4SourceParity(ctx, verifiedCommit);
-  const checkParityEvidence = createSourceParityEvidenceCheck(ctx, verifiedTree);
-
   const existingVerifiedSp = ctx.ledger.getSafePoint('verified');
+  const recovery = ctx.ledger.getRecovery();
+  const existingFinal = ctx.ledger.getActiveLineSafePoint('final');
+  const accepted = existingFinal?.generation === generation ? existingFinal : undefined;
+  const pending = ctx.ledger.getFinalization(generation);
+  if (pending) {
+    ctx.ledger.openFinalization(generation, { verifiedCommit, verifiedTree, profileId: verificationProfileId(ctx.spec) });
+  }
+  if (accepted) {
+    // SQLite may have accepted the final tree immediately before a crash writing reports or the outer checkpoint.
+    if (accepted.commitOid !== verifiedCommit || accepted.treeOid !== verifiedTree
+      || existingVerifiedSp?.generation !== generation
+      || !await ctx.gitRepo.isAncestor(existingVerifiedSp.commitOid, accepted.commitOid)
+      || !hasColdCertificationOnTree(ctx, generation, accepted.treeOid)) {
+      throw new Error('Stage 5 accepted finalization no longer matches the current integration or verification profile');
+    }
+    requireClosedObligations(ctx, 'final', accepted.treeOid, accepted.unitCerts);
+    verifiedCommit = existingVerifiedSp.commitOid;
+    verifiedTree = existingVerifiedSp.treeOid;
+  }
+  const sourceParityScopes = await registerStage4SourceParity(ctx, verifiedCommit, pending || accepted ? 'validate' : 'register');
+  const evidenceTree = accepted?.treeOid ?? verifiedTree;
+  const checkParityEvidence = createSourceParityEvidenceCheck(ctx, evidenceTree);
+
   const rewoundToVerified =
-    ctx.fromSafePoint === 'verified'
-    && existingVerifiedSp !== undefined
-    && existingVerifiedSp.treeOid === verifiedTree;
+    recovery?.kind === 'rewind' && recovery.target === 'verified' && recovery.generation === generation
+    && recovery.commitOid === verifiedCommit && recovery.targetCommit === existingVerifiedSp?.commitOid;
   const alreadyAtCurrentGenVerified =
     existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree
     && (existingVerifiedSp.generation === generation || rewoundToVerified)
     && hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree)
     && (await Promise.all(ctx.obligationLedger.list({ kind: 'stage4-source-parity' }).map(async (ob) =>
-      ob.evidenceTreeOid === verifiedTree && await checkParityEvidence(ob, sourceParityWitnessVerdict(ob), sourceParityScopes.get(ob.id)),
+      ob.evidenceTreeOid === evidenceTree && await checkParityEvidence(ob, sourceParityWitnessVerdict(ob), sourceParityScopes.get(ob.id)),
     ))).every(Boolean);
+  if ((pending || accepted) && !alreadyAtCurrentGenVerified) throw new Error('Stage 5 finalization lost its verified base');
 
   let verifiedAuditShards: readonly Stage5AuditShardSnapshot[] = [];
   let unitCerts: UnitCertificate[] = ctx.ledger
@@ -112,8 +132,8 @@ async function runStage5Impl(
     .map((u) => u.cert)
     .filter((c): c is UnitCertificate => c !== undefined);
 
-  let finalCommit = verifiedCommit;
-  let finalTree = verifiedTree;
+  let finalCommit = accepted?.commitOid ?? verifiedCommit;
+  let finalTree = accepted?.treeOid ?? verifiedTree;
   const stoppedAtVerified = boundary.kind === 'verified';
   let stage5Output: Stage5Output | undefined;
 
@@ -124,6 +144,7 @@ async function runStage5Impl(
         id: 'stage5-verified-certification',
         name: 'Stage 5: Cross-Unit Parity Audit & safe/verified',
         run: async () => {
+          if (accepted) return { verifiedCommit, verifiedTree, skipped: true };
           if (alreadyAtCurrentGenVerified) {
             const sourceGen = existingVerifiedSp.generation;
             if (rewoundToVerified && sourceGen !== generation) {
@@ -223,6 +244,7 @@ async function runStage5Impl(
               name: 'Stage 5: Finalization & safe/final',
               dependsOn: ['stage5-verified-certification'],
               run: async () => {
+                if (accepted) return { finalCommit, finalTree };
                 const res = await runGuardedStage5Finalization({
                   ctx,
                   generation,
@@ -279,6 +301,5 @@ async function runStage5Impl(
 
   await runCadreFlowUnwrapped(topStage5Flow, ctx, { cancelMessage: 'Stage 5 cancelled' });
 
-  ctx.stage5 = stage5Output!;
   return stage5Output!;
 }
