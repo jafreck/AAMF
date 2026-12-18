@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -205,21 +205,25 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
         timedOut: true, timeoutAxis: 'inactivity',
       });
 
-      const firstTick = Promise.withResolvers<void>();
-      const laterTick = Promise.withResolvers<void>();
-      let advanced = false;
+      const watcherReady = Promise.withResolvers<void>();
+      const nonProgressOutput = Promise.withResolvers<void>();
+      const outputSignal = join(workDir, 'emit-output');
+      await writeFile(outputSignal, '');
       active = sandbox.exec({
         ...request,
-        args: ['-e', 'setInterval(() => console.log("tick"), 30)'],
+        args: ['-e', 'require("node:fs").watch(process.argv[1], () => console.log("tick")); console.log("ready");', outputSignal],
         inactivityTimeoutMs: 100,
         progressTimeoutMs: 150,
         isProgressChunk: chunk => chunk.includes('PROGRESS_OK'),
-        onOutputChunk: () => (advanced ? laterTick : firstTick).resolve(),
+        onOutputChunk: (chunk) => {
+          if (chunk.includes('ready')) watcherReady.resolve();
+          if (chunk.includes('tick')) nonProgressOutput.resolve();
+        },
       });
-      await awaitSignal(firstTick.promise, 'the first non-progress output');
+      await awaitSignal(watcherReady.promise, 'the subprocess to watch for the output signal');
       await vi.advanceTimersByTimeAsync(75);
-      advanced = true;
-      await awaitSignal(laterTick.promise, 'non-progress output after advancing time');
+      await writeFile(outputSignal, 'emit');
+      await awaitSignal(nonProgressOutput.promise, 'the subprocess to report non-progress output');
       await vi.advanceTimersByTimeAsync(75);
       expect(await awaitSignal(active, 'progress timeout despite recent stdout')).toMatchObject({
         timedOut: true, timeoutAxis: 'progress',
