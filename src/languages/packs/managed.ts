@@ -1,11 +1,13 @@
-import type { LanguagePackMetadata } from '../types.js';
+import type { LanguagePackDefinition } from '../types.js';
 import { preprocessorDirective } from '../build-directives.js';
 import { dotnetTestOutput } from '../test-reporters.js';
+import { scaffoldCSharp } from '../scaffolders.js';
 
 /** Managed-runtime and functional built-in Language Pack metadata (C#, Java, Kotlin, Scala, Elixir, Haskell, Dart). */
-export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
+export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'csharp',
+    scaffold: scaffoldCSharp,
     buildProfileDirective: preprocessorDirective,
     testOutputs: [dotnetTestOutput],
     defaultTestRunner: 'dotnet',

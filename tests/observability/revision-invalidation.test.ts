@@ -422,7 +422,8 @@ it('pages convergence and timeline by recorded order without importing unrelated
     const timeline = await get('/api/timeline?limit=1') as TimelinePayload;
     expect(timeline.units).toMatchObject([{ unitId: 'a-unit', spans: [] }]);
     expect(timeline).toMatchObject({
-      sessions: [{ sessionId: 'second', index: 2, pauseBeforeMs: 2100 }], activeWallTimeMs: 2925, pausedTimeMs: 2100,
+      sessions: [{ sessionId: 'second', index: 2, durationMs: 1850, pauseBeforeMs: 2100 }],
+      activeWallTimeMs: 2925, pausedTimeMs: 2100, calendarSpanMs: 5025,
     });
     const timelineNext = await get(`/api/timeline?limit=1&cursor=${timeline.nextCursor}`) as TimelinePayload;
     expect(timelineNext.units[0]).toMatchObject({ unitId: 'z-unit', spanCount: 52 });

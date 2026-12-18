@@ -17,7 +17,7 @@ import type { Stage2Output } from '../../runtime/contracts.js';
 import { join } from 'node:path';
 import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import {
-  buildFreezePlanOptions, freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
+  freezeExecutablePlan, type ProposedUnit, } from '../../../analysis/index.js';
 import type { ScaffoldResult } from '../../../languages/types.js';
 import type { CompilationUnitSpec } from '../../../spec/contracts.js';
 import { ensureDir, writeJson } from '../../../util/fs.js';
@@ -45,7 +45,7 @@ function toCompilationUnitSpecs(units: readonly ProposedUnit[]): CompilationUnit
 async function verifyScaffoldBuild(ctx: PipelineContext, lease: WorktreeLease, generation: number, scaffoldTreeOid: string): Promise<GateRunSummary | undefined> {
   const service = verificationService(ctx);
   const buildGate = (treeOid: string) => service.command({
-    scope: { kind: 'workspace', operation: 'scaffold' }, kind: 'build', name: 'stage2-scaffold-build',
+    scope: { kind: 'workspace' }, kind: 'build', name: 'stage2-scaffold-build',
     tier: 1, treeOid, worktreePath: lease.path, env: lease.env, cacheDir: lease.cacheDir,
   });
   const initial = buildGate(scaffoldTreeOid);
@@ -104,9 +104,8 @@ async function verifyScaffoldBuild(ctx: PipelineContext, lease: WorktreeLease, g
  *    persists frozen units, tasks, and intra-unit cycle stub obligations, promotes
  *    the baseline commit, and records restart safe point `skeleton`.
  */
-export async function runStage2(ctx: PipelineContext, input?: import('../../runtime/context.js').Stage2Input): Promise<Stage2Output> {
-  const sourceIndex = input?.sourceIndex ?? ctx.sourceIndex;
-  const proposal = input?.proposal ?? ctx.proposal;
+export async function runStage2(ctx: PipelineContext): Promise<Stage2Output> {
+  const { sourceIndex, proposal } = ctx;
   if (!sourceIndex || !proposal) {
     throw new Error('Stage 2 requires Stage 0 sourceIndex and Stage 1 proposal');
   }
@@ -155,23 +154,21 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
               dirsCreated: 0,
               filesSkipped: 0,
             };
-            if (ctx.languagePack.scaffold) {
-              await ctx.languagePack.scaffold(
-                {
-                  outputPath: scaffoldLease.path,
-                  targetLanguage: ctx.spec.target.language,
-                  targetFramework: ctx.spec.target.framework,
-                  projectName: ctx.spec.projectName,
-                  compilationUnits: toCompilationUnitSpecs(proposal.units),
-                  buildCommand: ctx.spec.target.commands.build,
-                  customPacks: ctx.spec.languages,
-                  commandTimeoutMs: ctx.spec.verification.commandTimeoutMs,
-                  signal: ctx.signal,
-                },
-                scaffoldResult,
-                ctx.logger,
-              );
-            }
+            await ctx.languagePack.scaffold(
+              {
+                outputPath: scaffoldLease.path,
+                targetLanguage: ctx.spec.target.language,
+                targetFramework: ctx.spec.target.framework,
+                projectName: ctx.spec.projectName,
+                compilationUnits: toCompilationUnitSpecs(proposal.units),
+                buildCommand: ctx.spec.target.commands.build,
+                customPacks: ctx.spec.languages,
+                commandTimeoutMs: ctx.spec.verification.commandTimeoutMs,
+                signal: ctx.signal,
+              },
+              scaffoldResult,
+              ctx.logger,
+            );
 
             const materializedAssets = await materializeDeclaredAssets(
               ctx.spec.source.path,
@@ -226,7 +223,6 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
         proposal,
         sourceIndex.graph,
         ctx.spec,
-        buildFreezePlanOptions(ctx.spec),
       );
 
       // Register Layer 2 unit prefixes with unit architecture, cross-unit seam/cycle-break
@@ -234,7 +230,6 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
       registerUnitPrefixesForPlan(ctx.promptAssembler, frozen.plan, {
         charterMd: ctx.charterMd,
         patternsMd: ctx.patternsMd,
-        fallbackCycleBreaks: proposal.cycleBreaks,
       });
 
       // Persist frozen units, tasks, and intra-unit cycle stub obligations

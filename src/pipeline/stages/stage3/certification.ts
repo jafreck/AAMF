@@ -3,7 +3,6 @@ import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import { buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import {
   resolvePolicySpec,
   type CompilationUnitSpec,
@@ -116,10 +115,8 @@ async function runUnitDeterministicGatesImpl(
   const common = { scope: { kind: 'unit', unit }, tier: 2, treeOid, worktreePath, env, cacheDir, packageName: unitPkg } as const;
   const build = verification.command({ ...common, kind: 'build', name: `unit-build:${unit.id}` });
   const boundaryCheck = verification.boundaryCheck({ unit, treeOid, worktreePath, env, cacheDir, packageName: unitPkg });
-  const witness = verification.publicBoundaryWitness({ unit, treeOid, build, boundaryCheck });
-  if (witness.build) steps.push(witness.build);
-  if (witness.boundaryCheck) steps.push(witness.boundaryCheck);
-  if (witness.witness) steps.push(witness.witness);
+  if (build) steps.push(build);
+  if (boundaryCheck) steps.push(boundaryCheck);
   const test = verification.command({ ...common, kind: 'test', name: `unit-test:${unit.id}` });
   if (test) steps.push(test);
   const lint = verification.command({ ...common, kind: 'lint', name: `unit-lint:${unit.id}` });
@@ -134,40 +131,22 @@ async function runUnitDeterministicGatesImpl(
   const hasSliceOracle = Boolean(ctx.spec.oracle.sliceCommands?.[unit.id]);
   const hasUnitOracle = Boolean(ctx.spec.oracle.unitCommand);
 
-  if (hasSliceOracle) {
+  for (const [mode, enabled] of [['slice', hasSliceOracle], ['unit', hasUnitOracle]] as const) {
+    if (!enabled) continue;
+    const name = `oracle-${mode}:${unit.id}`;
     steps.push({
-      name: `oracle-slice:${unit.id}`,
+      name,
       tier: 2,
       gateKind: 'oracle',
       run: () =>
         ctx.oracleRunner.verifyTarget(worktreePath, baselineDir, {
           treeOid,
-          mode: 'slice',
+          mode,
           unitId: unit.id,
           sourceRoot: ctx.spec.source.path,
           sourceFingerprint: ctx.sourceIndex?.fingerprint,
           requireBaselineManifest: ctx.oracleBaselineDir !== undefined,
-          onCommandComplete: () => assertTreeUnchanged(`oracle-slice:${unit.id}`),
-          env,
-          signal: ctx.signal,
-        }),
-    });
-  }
-
-  if (hasUnitOracle) {
-    steps.push({
-      name: `oracle-unit:${unit.id}`,
-      tier: 2,
-      gateKind: 'oracle',
-      run: () =>
-        ctx.oracleRunner.verifyTarget(worktreePath, baselineDir, {
-          treeOid,
-          mode: 'unit',
-          unitId: unit.id,
-          sourceRoot: ctx.spec.source.path,
-          sourceFingerprint: ctx.sourceIndex?.fingerprint,
-          requireBaselineManifest: ctx.oracleBaselineDir !== undefined,
-          onCommandComplete: () => assertTreeUnchanged(`oracle-unit:${unit.id}`),
+          onCommandComplete: () => assertTreeUnchanged(name),
           env,
           signal: ctx.signal,
         }),
@@ -302,7 +281,7 @@ async function runPostRepairUnitReaudit(params: {
 
 export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Promise<UnitGateOutcome> {
   const { ctx, plan, unit, ensureLease, releaseLease, acquireOrYieldSlot, releaseSlot, auditedFileBlobs, workerPool, schedulePriorities } = input;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const maxAuditRounds = ctx.spec.verification.maxAuditRounds;
   const runtime = createUnitGateRuntime(input);
 

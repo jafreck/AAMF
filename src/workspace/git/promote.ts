@@ -86,7 +86,7 @@ function buildReceipt(runId: string, opId: string, request: PromoteRequest): Pro
     authoredDelta: request.authoredDelta ?? { added: [], modified: [], deleted: [] },
     wiringPaths: [...(request.wiringPaths ?? [])],
     gateEvidence: [...(request.gateEvidence ?? [])],
-    ...(request.repairPackageFiles ? { repairPackageFiles: request.repairPackageFiles } : {}),
+    ...(request.remediation ? { remediation: request.remediation } : {}),
     ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
     timestamp: new Date().toISOString(),
   });

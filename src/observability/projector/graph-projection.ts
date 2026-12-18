@@ -38,9 +38,9 @@ export async function projectRunState(stateDir: string, options: ProjectRunState
   return result.snapshot;
 }
 
-export function projectOpening(marker: ReadRevision, owner: RunSessionRow, options: ProjectRunStateOptions) {
+export function projectOpening(marker: ReadRevision, owner: RunSessionRow) {
   const { runId, revision } = marker;
-  const base = createWaitingSnapshot(owner.configuration?.projectName ?? options.fallbackProjectName, () => Date.parse(owner.startedAt));
+  const base = createWaitingSnapshot(owner.configuration?.projectName ?? runId, owner.startedAt);
   return {
     ...base, runId, revision, generation: owner.generation,
     runStatus: owner.exitStatus === 'failed' ? 'failed' as const : 'unknown' as const,
@@ -58,14 +58,14 @@ function projectRunStateInternal(
   const dbPath = join(resolvedDir, 'run.db');
   const { availability: ledger, data } = readDashboardLedger(dbPath, reader => reader.bootstrap(full), options.openLedgerConnection);
   if (!data?.facts) {
-    return { ledger, ...(data?.owner ? { snapshot: projectOpening(data.marker, data.owner, options) } : {}) };
+    return { ledger, ...(data?.owner ? { snapshot: projectOpening(data.marker, data.owner) } : {}) };
   }
 
   const { facts: dataset, owner, marker } = data;
   const { meta, plan, cost, cumulativeMerge } = dataset;
   const currentGeneration = meta.generation;
   const configuration = owner?.configuration;
-  const projectName = configuration?.projectName ?? options.fallbackProjectName ?? 'migration';
+  const projectName = configuration?.projectName ?? meta.runId;
   const currentStage = marker.currentStage ?? 0;
   const stageLabel = dataset.stageLabel
     ?? (marker.currentStage === undefined ? 'No stage entry recorded' : STAGE_META[currentStage]!.fullLabel);
@@ -130,8 +130,8 @@ function projectRunStateInternal(
     });
   }
   const sessionProj = projectSessions({
-    rawSessions: dataset.sessions, meta, activity: dataset.sessionActivity,
-    indexOffset: dataset.indexOffset, precedingSessions: dataset.precedingSessions, totals: dataset.sessionTotals,
+    rawSessions: dataset.sessions, workBySession: dataset.sessionWork,
+    indexOffset: dataset.indexOffset, precedingSessions: dataset.precedingSessions,
   });
   const stage4 = projectRecordedConvergence(dataset.stage4, currentGeneration, 4, dataset.cost, dataset.openObligationCounts, dataset.openObligationItems);
   const stage5 = projectRecordedConvergence(dataset.stage5, currentGeneration, 5, dataset.cost, dataset.openObligationCounts, dataset.openObligationItems);
@@ -163,20 +163,17 @@ function projectRunStateInternal(
       stageLabel,
       startedAt: meta.createdAt,
       updatedAt: meta.updatedAt,
-      wallTimeMs: sessionProj.activeWallTimeMs,
-      activeWallTimeMs: sessionProj.activeWallTimeMs,
-      calendarSpanMs: sessionProj.calendarSpanMs,
-      pausedTimeMs: sessionProj.pausedTimeMs,
+      wallTimeMs: dataset.sessionTotals.activeWallTimeMs,
+      ...dataset.sessionTotals,
       totalComputeMs: cost.durationMs,
       totalGateMs: dataset.stageActivity.totalGateMs,
-      sessionCount: dataset.sessionTotals.sessionCount,
       sessions: sessionProj.sessions,
       stages,
       activeWorkers: 0,
       pendingInvocations: dataset.pendingCount,
       activeAgents: dataset.pending.map(inv => ({
         id: inv.id, stage: inv.stage, role: inv.role, unitId: inv.unitId, taskId: inv.taskId, attempt: inv.attempt,
-        model: inv.model, startedAt: inv.dispatchedAt ?? inv.createdAt, label: `${inv.role} · no terminal record`,
+        model: inv.model, startedAt: inv.registeredAt, label: `${inv.role} · no terminal record`,
         hasLogFile: inv.transcriptPath !== undefined, sessionId: inv.sessionId,
       })),
       maxWorkers: configuration?.maxWorkers,

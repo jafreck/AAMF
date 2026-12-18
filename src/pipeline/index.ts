@@ -33,4 +33,4 @@ export {
 } from '../verification/workspace/diagnostics.js';
 export { buildStage4DeterministicGateSteps } from '../verification/workspace/gates.js';
 export { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../workspace/paths.js';
-export { getMigrationPolicy, migrationPolicy, type MigrationPolicy } from '../policy/index.js';
+export { migrationPolicy, type MigrationPolicy } from '../policy/index.js';

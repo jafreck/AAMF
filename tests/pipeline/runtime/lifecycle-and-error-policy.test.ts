@@ -16,12 +16,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cargoTestReport } from '../../helpers/test-reports.js';
 import type { SourceIndexResult } from '../../../src/analysis/index.js';
 import { formatRunResult } from '../../../src/index.js';
-import { resolveTargetLanguagePack } from '../../../src/languages/registry.js';
-import { AamfRuntime, type PipelineContext, type PipelineRecipe } from '../../../src/pipeline/index.js';
+import { resolveLanguagePack } from '../../../src/languages/metadata.js';
+import { AamfRuntime, migrationPolicy, type PipelineContext, type PipelineRecipe } from '../../../src/pipeline/index.js';
 import { STAGE_NODE_IDS } from '../../../src/spec/stage-ids.js';
 import { runTaskOnUnitBranch } from '../../../src/pipeline/stages/stage3/task.js';
 import { ApiEvolutionBudget, type ApiEvolutionCoordinator } from '../../../src/pipeline/units/api-evolution.js';
-import { runBoundedUnitResolver } from '../../../src/pipeline/units/repair.js';
+import { UnitRepairEngine } from '../../../src/pipeline/units/repair.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type FrozenPlan, type TaskSpec } from '../../../src/spec/index.js';
 import { VerificationService } from '../../../src/verification/workspace/gates.js';
 import {
@@ -138,7 +138,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       projectName: 'restore-fail',
       source: { path: sourceDir, language: 'c' },
       target: { outputPath: targetDir, language: 'rust' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       agents: { runtime: 'replay' },
       verification: { maxTaskRetries: 0 },
     });
@@ -173,6 +173,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
     };
 
     const fakeCtx = {
+      migrationPolicy,
       spec,
       runId: 'run-restore',
       stateDir,
@@ -266,7 +267,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       projectName: 'candidate-restore-fail',
       source: { path: sourceDir, language: 'c' },
       target: { outputPath: targetDir, language: 'rust' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       agents: { runtime: 'replay' },
       verification: { maxTaskRetries: 0 },
     });
@@ -319,9 +320,10 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       ['oid-leaf', 'pub fn a() -> i32 { 1 }\n'],
     ]);
 
-    const languagePack = resolveTargetLanguagePack('rust');
+    const languagePack = resolveLanguagePack('rust');
 
     const fakeCtx = {
+      migrationPolicy,
       spec,
       runId: 'run-cand-restore',
       stateDir,
@@ -457,7 +459,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       projectName: 'repair-restore-fail',
       source: { path: sourceDir, language: 'c' },
       target: { outputPath: targetDir, language: 'rust' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       agents: { runtime: 'replay' },
     });
 
@@ -476,6 +478,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
     });
 
     const fakeCtx = {
+      migrationPolicy,
       spec,
       runId: 'run-repair-restore',
       stateDir,
@@ -519,8 +522,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
     } as unknown as PipelineContext;
 
     await expect(
-      runBoundedUnitResolver({
-        ctx: fakeCtx,
+      new UnitRepairEngine(fakeCtx).bounded({
         unit,
         worktreePath,
         env: {},
@@ -586,7 +588,7 @@ describe('unified run() and resume() lifecycle parity', () => {
       projectName: `proj-${label}`,
       source: { path: sourceDir, language: 'c' },
       target: { outputPath: targetDir, language: 'rust' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       agents: { runtime: 'replay' },
     });
 

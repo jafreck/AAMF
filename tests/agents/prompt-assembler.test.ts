@@ -320,8 +320,7 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
       projectName: 'polyglot-mig',
       source: {
         path: '/abs/source/pytorch',
-        language: 'cpp',
-        languages: ['cpp', 'c', 'python'],
+        language: ['cpp', 'c', 'python'],
       },
       target: {
         outputPath: '/abs/target/pytorch-rs',

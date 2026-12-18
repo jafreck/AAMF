@@ -89,8 +89,22 @@ export class UnitBranch {
     return commit;
   }
 
-  static resolveMode(scheduled: UnitWipState['mode'], loaded?: UnitWipState['mode']): UnitWipState['mode'] {
-    return loaded ?? scheduled;
+  saveVerifiedTask(treeOid: string, subject: string, taskId: string, evidence: {
+    readonly dischargedObligationIds: readonly string[];
+    readonly auditedFileBlobs?: Readonly<Record<string, string>>;
+    readonly wiringDelta?: UnitWipState['wiringDeltas'][number]['delta'];
+    readonly deferredParallelTestRaceNote?: string;
+  }): Promise<string> {
+    const { wiringDelta, deferredParallelTestRaceNote } = evidence;
+    return this.save(treeOid, subject, {
+      completedTaskIds: [...new Set([...this.completedTaskIds, taskId])],
+      dischargedObligationIds: [...new Set([...this.dischargedObligations, ...evidence.dischargedObligationIds])],
+      auditedFileBlobs: { ...this.auditedFileBlobs, ...evidence.auditedFileBlobs },
+      ...(wiringDelta ? { wiringDeltas: [...this.wiringEntries.filter(entry => entry.taskId !== taskId), { taskId, delta: wiringDelta }] } : {}),
+      ...(deferredParallelTestRaceNote ? {
+        parallelTestRaceNotes: [...new Set([...this.parallelTestRaceNotes, deferredParallelTestRaceNote])],
+      } : {}),
+    });
   }
 }
 

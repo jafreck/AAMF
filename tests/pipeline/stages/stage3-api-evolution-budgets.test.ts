@@ -31,9 +31,9 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test' },
       },
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 4, maxAuditRounds: 2 },
+      verification: { sampleRate: 1, maxTaskRetries: 4, maxAuditRounds: 2 },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, coalesceSmallTasks: false, wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 }, confinement: { enabled: false } },
+      pipeline: { stateDir, coalesceSmallTasks: false, wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 } },
     });
 
     let leafACalls = 0;
@@ -224,8 +224,8 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxAuditRounds: 2 },
     });
 
     const units = [
@@ -451,11 +451,11 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
       target: {
         outputPath: targetDirB,
         language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test', unitBoundaryCheck: 'mock-boundary-check {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir: stateDirB, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      pipeline: { stateDir: stateDirB },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     const rtB = new AamfRuntime(specB, {
@@ -538,9 +538,8 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
           commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
         },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
         verification: {
-          auditMode: 'risk-gated',
           sampleRate: 0,
           maxAuditRounds: 1,
           maxApiEvolutionsPerUnit: 2,
@@ -689,9 +688,8 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
           commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
         },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
         verification: {
-          auditMode: 'risk-gated',
           sampleRate: 0,
           maxAuditRounds: 1,
           maxApiEvolutionsPerUnit: 1,

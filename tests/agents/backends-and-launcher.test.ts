@@ -345,23 +345,22 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       }
     });
 
-    it('uses a distinct task namespace and requires opt-in for generic replay candidates', async () => {
+    it('never looks for role-wide replay fixtures for a task', async () => {
       const req = { role: 'implementer' as const, taskId: 'attempt-2', attempt: 2, prompt: await makePrompt('implementer') };
       expect(getReplayCandidateFilenames(req)).toEqual([
         'implementer__task__attempt-2__attempt-2.json', 'implementer__task__attempt-2.json',
       ]);
-      expect(getReplayCandidateFilenames({ ...req, allowGenericReplayFallback: true })).toContain('implementer__attempt-2.json');
       expect(getReplayCandidateFilenames({ ...req, taskId: undefined })).toContain('implementer.json');
       expect(getReplayCandidateFilenames({ ...req, taskId: 'a/b' })).not.toEqual(getReplayCandidateFilenames({ ...req, taskId: 'a_b' }));
     });
 
-    it('rejects replay output for a different task even with generic fallback enabled', async () => {
+    it('rejects replay output for a different task even from a task-scoped fixture', async () => {
       const launcher = new AgentLauncher({
-        spec: makeSpec({ runtime: 'replay', replayDir: '/fixtures', allowGenericReplayFallback: true }),
+        spec: makeSpec({ runtime: 'replay', replayDir: '/fixtures' }),
         sandbox: {
           confined: true,
           async exec(req) {
-            expect(req.args).toContain('implementer.json');
+            expect(req.args).toContain('implementer__task__expected.json');
             const output = {
               status: 'completed', summary: 'wrong task', taskId: 'different',
             };

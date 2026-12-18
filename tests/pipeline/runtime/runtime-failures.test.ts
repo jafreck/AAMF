@@ -37,7 +37,7 @@ describe('Runtime setup and stage failures', () => {
         commands: { build: 'mock-build', test: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const rtDry = new AamfRuntime(spec, { runId: 'run-dry' });
@@ -67,7 +67,7 @@ describe('Runtime setup and stage failures', () => {
         commands: { build: 'mock-build', test: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir: stateDir2, confinement: { enabled: false } },
+      pipeline: { stateDir: stateDir2 },
     });
     const rtS2Fail = new AamfRuntime(spec2, {
       ...fakeWs.runtimeOptions,
@@ -137,8 +137,8 @@ describe('Runtime setup and stage failures', () => {
         source: { path: sourceDir, language: 'c' },
         target: { outputPath, language: 'rust', commands: {} },
         agents: { runtime, concurrency: 1 },
-        pipeline: { stateDir: subStateDir, confinement: { enabled: false } },
-        verification: { auditMode: 'risk-gated', sampleRate: 0 },
+        pipeline: { stateDir: subStateDir },
+        verification: { sampleRate: 0 },
       });
 
     const makeAgentDelegate = (): SandboxExecutor =>

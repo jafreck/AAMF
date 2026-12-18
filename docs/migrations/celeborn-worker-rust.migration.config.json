@@ -10,8 +10,7 @@
   ],
   "source": {
     "path": "../celeborn",
-    "language": "scala",
-    "languages": ["scala", "java"],
+    "language": ["scala", "java"],
     "branch": "v0.7.0",
     "include": [
       "worker/src/main/**",
@@ -52,13 +51,11 @@
     },
     "git": {
       "authorName": "AAMF Migration Bot",
-      "authorEmail": "aamf@local.invalid",
-      "autoInit": true
+      "authorEmail": "aamf@local.invalid"
     }
   },
   "policy": {
     "style": "native-rewrite",
-    "ffi": "forbid",
     "apiCompatibility": "contract-defined",
     "prohibitedDependencies": [
       "jni", "j4rs", "bindgen", "cxx", "cc", "cmake",
@@ -76,7 +73,7 @@
     "strictDeadCodeLint": true
   },
   "verification": {
-    "auditMode": "every-task",
+    "sampleRate": 1,
     "maxTaskRetries": 3,
     "maxUnitRetries": 2,
     "maxAuditRounds": 3,
@@ -109,7 +106,6 @@
   },
   "pipeline": {
     "stateDir": ".aamf",
-    "maxLinesPerTask": 1200,
-    "confinement": { "enabled": true }
+    "maxLinesPerTask": 1200
   }
 }

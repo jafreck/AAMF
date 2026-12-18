@@ -8,7 +8,7 @@ import {
   mapAttempt, mapGateResult, mapInvocation, mapObligation, mapRunMeta, mapSafePoint, mapSession, mapSpan, mapUnit,
   mapVerification, num, optNum, optStr, str, type RawRow,
 } from './mappers.js';
-import { readSessionActivity, readSessionTotals, readStageActivity } from './read-aggregates.js';
+import { readSessionWork, readSessionTotals, readStageActivity } from './read-aggregates.js';
 import { readCursor, writeCursor, type CursorScope } from './read-cursor.js';
 import type { ReadPage, ReadRevision } from './read-types.js';
 import { getCumulativeMergeMetricsRow } from './telemetry.js';
@@ -213,6 +213,16 @@ export function readConvergenceSummary(db: DatabaseSync, marker: ReadRevision, s
   };
 }
 
+function readLatestNodeSpans(db: DatabaseSync, generation: number, unitId?: string) {
+  const taskScope = unitId === undefined
+    ? `((kind = 'task' AND task_id IS NOT NULL) OR (kind IN ('spine','integrate') AND unit_id IS NOT NULL))`
+    : `kind = 'task' AND task_id IN (SELECT task_id FROM tasks WHERE unit_id = ?)`;
+  return db.prepare(`SELECT * FROM activity_spans WHERE rowid IN (SELECT MAX(rowid) FROM activity_spans
+    WHERE generation = ? AND ${taskScope}
+    GROUP BY kind, CASE WHEN kind = 'task' THEN task_id ELSE unit_id END) ORDER BY rowid`)
+    .all(generation, ...(unitId === undefined ? [] : [unitId])).map(mapSpan);
+}
+
 export function readBootstrap(db: DatabaseSync, marker: ReadControl, full = false) {
   const meta = readMeta(db, marker);
   const owner = readSession(db, marker.ownerSessionId);
@@ -242,10 +252,7 @@ export function readBootstrap(db: DatabaseSync, marker: ReadControl, full = fals
       ORDER BY rowid DESC LIMIT 1`).get(marker.currentStage ?? 0)?.['label']),
     cost: readCostRollup(db, false),
     cumulativeMerge: getCumulativeMergeMetricsRow(db),
-    spans: db.prepare(`SELECT * FROM activity_spans WHERE rowid IN (SELECT MAX(rowid) FROM activity_spans
-      WHERE generation = ? AND ((kind = 'task' AND task_id IS NOT NULL)
-        OR (kind IN ('spine','integrate') AND unit_id IS NOT NULL))
-      GROUP BY kind, CASE WHEN kind = 'task' THEN task_id ELSE unit_id END) ORDER BY rowid`).all(g).map(mapSpan),
+    spans: readLatestNodeSpans(db, g),
     nodeInvocations: readNodeInvocations(db, g),
     nodeDurations: db.prepare(`SELECT kind, CASE WHEN kind = 'unit' THEN unit_id ELSE task_id END AS key,
       SUM(duration_ms) AS duration_ms FROM activity_spans WHERE generation = ? AND duration_ms IS NOT NULL
@@ -317,7 +324,7 @@ function sessionPage(db: DatabaseSync, page: ReadPage | undefined, before?: numb
     .map(row => [str(row['session_id']), { endedAt: optStr(row['ended_at']), index: num(row['session_index']) }] as const));
   return {
     sessions, indexOffset, precedingSessions, key,
-    sessionActivity: readSessionActivity(db, sessions.map(row => row.sessionId)),
+    sessionWork: readSessionWork(db, sessions.map(row => row.sessionId)),
   };
 }
 
@@ -555,6 +562,7 @@ export function readInspector(
     meta, invocation, point, round, unit, task, latest: latest && mapSpan(latest), plan, proposedUnits,
     session: kind === 'session' ? readSession(db, id) : undefined,
     tasks: kind === 'unit' ? listTaskRows(db, { unitId: id }) : [],
+    taskExecutions: kind === 'unit' ? readLatestNodeSpans(db, current, id) : [],
     obligations: trim(rawObligations).map(mapObligation),
     unitBreakdown: kind === 'unit' ? readUnitBreakdown(db, id, generation) : [],
     invocations, selected,

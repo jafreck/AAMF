@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { AgentBackendAdapter } from '../../src/agents/index.js';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import { RunLedger } from '../../src/workspace/index.js';
-import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import { OracleRunner } from '../../src/verification/oracle.js';
 import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
 import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
@@ -77,7 +77,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
         captureCommand: 'exit 99',
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const rtReuse = new AamfRuntime(reuseSpec, {
@@ -120,7 +120,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
         captureCommand: `${JSON.stringify(process.execPath)} -e "require('node:fs').writeFileSync(require('node:path').join(process.env.AAMF_ORACLE_DIR, 'fresh.json'), '{\\"fresh\\":true}')"`,
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir: staleStateDir, confinement: { enabled: false } },
+      pipeline: { stateDir: staleStateDir },
     });
 
     const rtStale = new AamfRuntime(staleSpec, {
@@ -139,7 +139,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
   });
 
   it('createLanguageExcludeMatcher ignores OS metadata files (.DS_Store, Thumbs.db, ._*) without excluding normal files', () => {
-    const matcher = createLanguageExcludeMatcher(resolveTargetLanguagePack('rust'));
+    const matcher = createLanguageExcludeMatcher(resolveLanguagePack('rust'));
     expect(matcher('.DS_Store', false)).toBe(true);
     expect(matcher('crates/core/.DS_Store', false)).toBe(true);
     expect(matcher('crates/core/._lib.rs', false)).toBe(true);
@@ -162,7 +162,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
       root,
       { modules: ['parse::part_01', 'fts3/part_02.rs', 'crate::fts3_eval', 'lib'] },
       { added: [], modified: [], deleted: [] },
-      resolveTargetLanguagePack('rust'),
+      resolveLanguagePack('rust'),
       'crates/syntax',
     );
     const libAfterWiring = await readFile(join(root, 'crates/syntax/src/lib.rs'), 'utf-8');
@@ -183,7 +183,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
       root,
       { modules: ['', '   ', 'invalid module name', 'crate::'] },
       { added: [], modified: [], deleted: [] },
-      resolveTargetLanguagePack('rust'),
+      resolveLanguagePack('rust'),
       'crates/syntax',
     );
     const libUnchanged = await readFile(join(root, 'crates/syntax/src/lib.rs'), 'utf-8');
@@ -213,9 +213,8 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 2 },
+      verification: { sampleRate: 1, maxTaskRetries: 2 },
     });
 
     let m1AuditCalls = 0;
@@ -353,9 +352,9 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       // Tight budget (maxTaskRetries: 1 => maxAttempts = 2) so burning an attempt on auditor apiChangeRequest would fail!
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 1, maxAuditRounds: 1 },
+      verification: { sampleRate: 1, maxTaskRetries: 1, maxAuditRounds: 1 },
     });
 
     let appImplCalls = 0;
@@ -498,7 +497,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
       ...spec,
       target: { ...spec.target, outputPath: rejTarget },
       pipeline: { ...spec.pipeline, stateDir: rejState },
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 2, maxAuditRounds: 2 },
+      verification: { sampleRate: 1, maxTaskRetries: 2, maxAuditRounds: 2 },
     });
     let rejAppImplCalls = 0;
     let rejAppAuditCalls = 0;
@@ -599,7 +598,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
         ],
       },
       { added: [], modified: [], deleted: [] },
-      resolveTargetLanguagePack('rust'),
+      resolveLanguagePack('rust'),
       'crates/demo',
       spyLogger,
     );

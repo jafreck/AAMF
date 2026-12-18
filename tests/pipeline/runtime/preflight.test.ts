@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
@@ -30,7 +30,7 @@ describe('pipeline/preflight (runPreflight)', () => {
       source: { path: sourceDir, language: 'typescript' },
       target: { outputPath: targetDir, language: 'rust', commands: { build: 'cargo build', test: 'cargo test' } },
       agents: { runtime: 'replay', replayDir },
-      pipeline: { stateDir, confinement: { enabled: true } },
+      pipeline: { stateDir },
     });
 
     const report = await runPreflight(spec, {
@@ -62,7 +62,7 @@ describe('pipeline/preflight (runPreflight)', () => {
     });
   });
 
-  it('fails closed when confinement is enabled and host OS confinement is unavailable', async () => {
+  it('fails closed when host OS confinement is unavailable', async () => {
     const root = await makeTempDir('confinement-fail');
     const sourceDir = join(root, 'src');
     const targetDir = join(root, 'target');
@@ -74,7 +74,7 @@ describe('pipeline/preflight (runPreflight)', () => {
       source: { path: sourceDir, language: 'c' },
       target: { outputPath: targetDir, language: 'rust' },
       agents: { runtime: 'copilot' },
-      pipeline: { stateDir, confinement: { enabled: true } },
+      pipeline: { stateDir },
     });
 
     const report = await runPreflight(spec, {
@@ -95,7 +95,7 @@ describe('pipeline/preflight (runPreflight)', () => {
     expect(confinement?.message).toContain('fail-closed');
   });
 
-  it('warns when confinement is disabled and fails on missing SCIP indexer or backend CLI', async () => {
+  it('fails on missing SCIP indexer or backend CLI', async () => {
     const root = await makeTempDir('missing-bins');
     const sourceDir = join(root, 'src');
     const targetDir = join(root, 'target');
@@ -107,21 +107,25 @@ describe('pipeline/preflight (runPreflight)', () => {
       source: { path: sourceDir, language: 'python' },
       target: { outputPath: targetDir, language: 'go', commands: { build: 'go build ./...' } },
       agents: { runtime: 'claude-code' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const report = await runPreflight(spec, {
+      sandbox: {
+        confined: true,
+        preflightCheck: async () => ({ ok: true, confined: true, platform: process.platform, mechanism: 'sandbox-exec' }),
+      },
       whichFn: async (bin) => (bin === 'git' || bin === 'go' ? `/usr/bin/${bin}` : undefined),
     });
 
     expect(report.ok).toBe(false);
-    expect(report.checks.find((c) => c.name === 'sandbox-confinement')?.severity).toBe('warning');
+    expect(report.checks.find((c) => c.name === 'sandbox-confinement')?.ok).toBe(true);
     expect(report.checks.find((c) => c.name === 'scip-indexer')?.ok).toBe(false);
     expect(report.checks.find((c) => c.name === 'agent-backend')?.ok).toBe(false);
     expect(report.checks.find((c) => c.name === 'target-toolchain')?.ok).toBe(true);
   });
 
-  it('covers missing source/git, healthy vs unhealthy target git, autoInit=false, unconfined sandbox, replay missing dir, custom SCIP lang, and missing toolchain', async () => {
+  it('distinguishes an uninitialized Git target from a corrupt one and reports missing capabilities', async () => {
     const root = await makeTempDir('edge-branches');
     const missingSrc = join(root, 'does-not-exist');
     const targetDir = join(root, 'target-no-git');
@@ -138,7 +142,7 @@ describe('pipeline/preflight (runPreflight)', () => {
         commands: { build: 'RUSTFLAGS=-Dwarnings nonexistent-cargo build' },
       },
       agents: { runtime: 'replay', replayDir: join(root, 'missing-replay') },
-      pipeline: { stateDir, confinement: { enabled: true } },
+      pipeline: { stateDir },
     });
 
     const rep1 = await runPreflight(spec1, {
@@ -161,7 +165,7 @@ describe('pipeline/preflight (runPreflight)', () => {
     expect(rep1.checks.find((c) => c.name === 'agent-backend')?.ok).toBe(false);
     expect(rep1.checks.find((c) => c.name === 'target-toolchain')?.ok).toBe(false);
 
-    // 2. autoInit: false on non-git target + copilot CLI resolved + no build/test commands
+    // 2. A non-Git target can be initialized by the runtime, not by preflight.
     const validSrc = join(root, 'valid-src');
     await mkdir(validSrc, { recursive: true });
     const spec2 = parseMigrationSpec({
@@ -170,18 +174,17 @@ describe('pipeline/preflight (runPreflight)', () => {
       target: {
         outputPath: targetDir,
         language: 'custom-lang',
-        git: { autoInit: false },
         commands: {},
       },
       agents: { runtime: 'copilot', cliCommand: 'my-copilot' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const rep2 = await runPreflight(spec2, {
       skipIndex: true,
       whichFn: async (bin) => (bin === 'git' || bin === 'my-copilot' ? `/bin/${bin}` : undefined),
     });
-    expect(rep2.ok).toBe(false);
-    expect(rep2.checks.find((c) => c.name === 'target-git')?.message).toContain('autoInit is false');
+    expect(rep2.checks.find((c) => c.name === 'target-git')).toMatchObject({ ok: true, message: expect.stringContaining('eligible') });
+    await expect(stat(join(targetDir, '.git'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(rep2.checks.find((c) => c.name === 'agent-backend')?.ok).toBe(true);
     expect(rep2.checks.find((c) => c.name === 'target-toolchain')?.ok).toBe(true);
 
@@ -194,7 +197,7 @@ describe('pipeline/preflight (runPreflight)', () => {
       source: { path: validSrc, language: 'c' },
       target: { outputPath: badGitTarget, language: 'custom-lang', commands: {} },
       agents: { runtime: 'copilot' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const rep3 = await runPreflight(spec3, {
       skipIndex: true,

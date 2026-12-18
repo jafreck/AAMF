@@ -18,6 +18,7 @@ import {
   effectiveRepairPaths,
   normalizeGitPath,
 } from '../../../workspace/paths.js';
+import { balanceRepairComponents } from '../../convergence/repair-planning.js';
 import {
   MAX_ITEMS_PER_CLUSTER_PROMPT,
   MIN_PARALLEL_WAVE_ITEMS,
@@ -173,21 +174,7 @@ export function partitionStage4FailureClusters(
     paths: ({ i }) => effectiveFootprints[i]!,
     connect: (a, b) => a.family.targetUnits.some((u) => b.family.targetUnits.includes(u)),
   });
-  const ownershipGroups = components.map((component) => {
-    const group = { families: [] as string[], targetUnits: new Set<string>(), items: [] as Stage4FailureItem[] };
-    for (const { family } of component) {
-      group.families.push(family.family);
-      for (const u of family.targetUnits) group.targetUnits.add(u);
-      group.items.push(...byFamily.get(family.family)!);
-    }
-    return group;
-  }).sort(
-    (a, b) =>
-      b.items.length - a.items.length
-      || (a.families[0] ?? '').localeCompare(b.families[0] ?? ''),
-  );
-
-  if (ownershipGroups.length < 2) {
+  if (components.length < 2) {
     return {
       totalItems: items.length,
       families,
@@ -196,36 +183,14 @@ export function partitionStage4FailureClusters(
     };
   }
 
-  const clusterCount = Math.min(input.maxClusters, ownershipGroups.length);
-  const buckets: Array<{
-    families: string[];
-    targetUnits: Set<string>;
-    items: Stage4FailureItem[];
-  }> = Array.from({ length: clusterCount }, () => ({
-    families: [],
-    targetUnits: new Set<string>(),
-    items: [],
-  }));
-
-  for (const group of ownershipGroups) {
-    let targetBucketIdx = 0;
-    for (let i = 1; i < buckets.length; i++) {
-      if (buckets[i]!.items.length < buckets[targetBucketIdx]!.items.length) {
-        targetBucketIdx = i;
-      }
-    }
-    const bucket = buckets[targetBucketIdx]!;
-    bucket.families.push(...group.families);
-    for (const u of group.targetUnits) bucket.targetUnits.add(u);
-    bucket.items.push(...group.items);
-  }
-
-  const clusters: Stage4FailureCluster[] = buckets
-    .filter((b) => b.items.length > 0)
-    .map((bucket, idx) => {
+  const buckets = balanceRepairComponents(components, input.maxClusters,
+    group => group.reduce((sum, { family }) => sum + family.count, 0));
+  const clusters: Stage4FailureCluster[] = buckets.map((bucket, idx) => {
+      const bucketFamilies = bucket.map(({ family }) => family.family);
+      const bucketItems = bucketFamilies.flatMap(family => byFamily.get(family)!);
       const labelTokens = [
         ...new Set(
-          bucket.families.flatMap((f) =>
+          bucketFamilies.flatMap((f) =>
             f.startsWith('units:')
               ? f.slice('units:'.length).split('+')
               : [f.replace(/^unit:/, '')],
@@ -233,15 +198,15 @@ export function partitionStage4FailureClusters(
         ),
       ];
       const label = labelTokens.slice(0, 3).join('+').slice(0, 48);
-      const targetUnits = [...bucket.targetUnits].sort();
+      const targetUnits = [...new Set(bucket.flatMap(({ family }) => family.targetUnits))].sort();
       return {
         clusterIndex: idx,
         clusterId: `cluster-${idx + 1}`,
         label: label || `cluster-${idx + 1}`,
-        families: bucket.families,
+        families: bucketFamilies,
         targetUnits,
-        items: bucket.items,
-        summary: buildClusterSummary(label || `cluster-${idx + 1}`, bucket.families, targetUnits, bucket.items),
+        items: bucketItems,
+        summary: buildClusterSummary(label || `cluster-${idx + 1}`, bucketFamilies, targetUnits, bucketItems),
       };
     });
 

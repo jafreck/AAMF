@@ -85,7 +85,7 @@ it.each(['corrected', 'exhausted'] as const)('10 validates ownership and cycles 
 it.each(['exact witness', 'wrong obligation ID', 'unchanged witness path'] as const)(
   '11 only closes an intra-unit cycle placeholder with its exact changed-file witness (%s)', async mode => {
     const h = await createMemoryMigrationHarness(async root => {
-      const f = await createMigrationFixture(root, 'typescript', false, 'every-task');
+      const f = await createMigrationFixture(root, 'typescript', false, 1);
       const sources = ['left.py', 'right.py'] as const;
       const symbols = ['left', 'right'] as const;
       for (const [i, file] of sources.entries()) {

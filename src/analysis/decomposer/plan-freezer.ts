@@ -18,7 +18,7 @@ import {
 } from '../../spec/index.js';
 import { isPathInsidePrefix } from '../../workspace/paths.js';
 import { computeEffectiveParallelWidth } from '../migration-scheduling.js';
-import type { LoreDatabase, SourceGraphSnapshot } from '../source-index.js';
+import type { SourceGraphSnapshot } from '../source-index.js';
 import { validateArchitectureProposal } from './proposal-validation.js';
 import { findSymbolTask } from './task-splitting.js';
 import {
@@ -89,22 +89,6 @@ function classifyDifficulty(input: DifficultyMetricsInput): {
       : difficultyScore >= 30 ? 'medium' : 'low';
 
   return { difficulty, difficultyScore };
-}
-
-/**
- * Build canonical `FreezePlanOptions` from `MigrationSpec` so Stage 1 dry-run
- * projections and Stage 2 actual DAG freezes use identical parameters.
- */
-export function buildFreezePlanOptions(
-  spec: MigrationSpec,
-  overrides: { readonly createdAt?: string; readonly db?: LoreDatabase } = {},
-): FreezePlanOptions {
-  return {
-    maxLinesPerTask: spec.pipeline.maxLinesPerTask,
-    coalesceSmallTasks: spec.pipeline.coalesceSmallTasks,
-    ...(overrides.db !== undefined ? { db: overrides.db } : {}),
-    ...(overrides.createdAt !== undefined ? { createdAt: overrides.createdAt } : {}),
-  };
 }
 
 function normalizeCycleBreaks(cycleBreaks?: readonly CycleBreak[]): CycleBreak[] {

@@ -11,7 +11,7 @@
 
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { resolveLanguageMetadata } from '../languages/metadata.js';
+import { resolveLanguagePack } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import {
   MigrationSpecSchema,
@@ -30,7 +30,7 @@ export function hydrateTargetCommands(
   explicit: TargetCommands,
   customPacks?: LanguagePackOverrides,
 ): TargetCommands {
-  const pack = resolveLanguageMetadata(targetLanguage, customPacks);
+  const pack = resolveLanguagePack(targetLanguage, customPacks);
   const defaults = pack.defaultCommands;
   if (!defaults) {
     return { ...explicit };

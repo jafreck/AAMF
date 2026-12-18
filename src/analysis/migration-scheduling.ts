@@ -8,7 +8,7 @@
  */
 
 import { posix } from 'node:path';
-import { FlowCycleError, planDag, type DagPlan } from '@cadre-dev/framework/flow';
+import { planDag, type DagPlan } from '@cadre-dev/framework/flow';
 import type { FrozenPlan, TaskSpec } from '../spec/index.js';
 
 export interface ParallelWidthReport {
@@ -614,14 +614,7 @@ export function projectUnitExecutionModes(
     else byUnit.set(task.unitId, [task]);
   }
   return new Map([...byUnit].map(([id, leaves]) => {
-    let decision: UnitExecutionModeDecision;
-    try {
-      decision = classifyUnitExecutionMode(leaves, thresholds);
-    } catch (error) {
-      if (!(error instanceof FlowCycleError)) throw error;
-      decision = { mode: 'stateful-unit-branch', maxParallelWidth: 0,
-        totalEstimatedLines: leaves.reduce((sum, t) => sum + (t.estimatedLines ?? 0), 0), taskCount: leaves.length };
-    }
+    const decision = classifyUnitExecutionMode(leaves, thresholds);
     return [id, explicitWide.has(id) && decision.mode !== 'wide-unit'
       ? { ...decision, mode: 'wide-unit' as const } : decision];
   }));

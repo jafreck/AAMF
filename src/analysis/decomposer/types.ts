@@ -162,7 +162,6 @@ export interface WorkingTask {
   deferredCycleDeps: Set<string>;
 }
 
-export const DEFAULT_MAX_LINES = 1500;
 export const DEFAULT_MIN_LINES = 30;
 export const DEFAULT_MAX_FILES_PER_TASK = 8;
 export const SCC_STRONG_EDGE_MIN_WEIGHT = 15;

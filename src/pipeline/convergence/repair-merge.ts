@@ -22,7 +22,6 @@ import { convergenceWaiverOptions, runConvergenceGates, runWarmDeterministicGate
 import { isEditableManifestPath, snapshotWithManifestAwareLockfiles } from '../../workspace/manifests.js';
 import type { SnapshotLockfileOptions } from '../../workspace/lockfiles.js';
 import { runFullVerification, runVerificationInLease } from './helpers.js';
-import { getMigrationPolicy } from '../../policy/index.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { publish } from '../../workspace/publication-gateway.js';
@@ -108,12 +107,7 @@ export interface RepairPromotionInput {
   readonly subject: string;
   readonly diffs?: readonly TreeDiffEntry[];
   readonly verification: CandidateVerificationResult;
-  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
-}
-
-export function repairPromotionKey(opId: string): string | undefined {
-  const suffix = /:attempt:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.exec(opId);
-  return suffix && suffix.index > 0 ? opId.slice(0, suffix.index) : undefined;
+  readonly remediation?: import('../../spec/contracts.js').PromotionReceipt['remediation'];
 }
 
 /** Publish admitted repair candidates after workers and merge reconciliation finish. */
@@ -137,7 +131,7 @@ export class RepairPromotionCoordinator {
       expectedParentCommit: input.baseCommit,
       resultTreeOid: input.resultTree,
       authoredDelta: authoredDeltaFromDiffs(diffs),
-      ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
+      ...(input.remediation ? { remediation: input.remediation } : {}),
       subject: input.subject,
     };
     const promoted = await publish(this.ctx.gitRepo, this.ctx.ledger,
@@ -429,7 +423,7 @@ export async function mergeCandidateWithResolution(
     extraPaths: [...(extraContextPaths ?? []), ...candidateAuthoredPaths],
   });
   const mergeSpanKind = stage === 4 ? 'stage4-merge-resolve' : 'stage5-merge-resolve';
-  const { repair } = getMigrationPolicy(ctx);
+  const { repair } = ctx.migrationPolicy;
   const maxMergeAttempts = repair.convergence.mergeRetries;
 
   let totalDurationMs = 0;

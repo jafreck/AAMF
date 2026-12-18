@@ -12,9 +12,8 @@
   ],
   "source": {
     "path": "./sqlite-src/sqlite",
-    "language": "c",
+    "language": ["c"],
     "branch": "aamf-sqlite-fixture",
-    "languages": ["c"],
     "includePatterns": [
       "src/**/*.{c,h}",
       "ext/fts3/**/*.{c,h}",
@@ -149,10 +148,7 @@
     "unitBuildCommand": "cargo build -p {unit}",
     "unitTestCommand": "cargo test -p {unit}",
     "formatCommand": "cargo fmt --all",
-    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
-    "git": {
-      "autoInit": true
-    }
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings"
   },
   "oracle": {
     "captureCommand": "node ../../verify-sqlite-rust.mjs --capture",

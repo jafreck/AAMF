@@ -8,16 +8,15 @@ import {
 import { UnitBranch } from '../../units/branch.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import { buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
-import { getMigrationPolicy, type UnitPhase } from '../../../policy/index.js';
+import { type UnitPhase } from '../../../policy/index.js';
 import type { CompilationUnitSpec, FrozenPlan, UnitCertificate } from '../../../spec/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { ensureDir } from '../../../util/fs.js';
 import { bestEffortCleanup } from '../../../util/error-policy.js';
 import { runUnitGateOnBranch } from './certification.js';
-import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
+import { runUnitTaskDag, type Stage3WorkerLease, type Stage3WorkerPool } from './ready-units.js';
 import { finalizeVerifiedTask, runTaskOnUnitBranch } from './task.js';
 import {
-  backfillDependencyVersions,
   readUnitDependencyVersions,
   rebaseUnitWorktreeOntoFreshTip,
   recoverLoadedUnitWip,
@@ -49,7 +48,7 @@ interface UnitExecutionInput {
 
 export async function executeUnitBranch(input: UnitExecutionInput): Promise<UnitCertificate> {
   const handle = createUnitExecutionHandle(input);
-  const policy = getMigrationPolicy(handle.ctx);
+  const policy = handle.ctx.migrationPolicy;
 
   try {
     if (input.loadedWip) {
@@ -121,10 +120,9 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     throw new Error(`Missing Stage 3 schedule info for unit "${unit.id}"`);
   }
   const unitTasks = unitScheduleInfo.orderedTasks;
-  const unitTaskIdSet = new Set(unitTasks.map((t) => t.id));
   const modeDecision = unitScheduleInfo.modeDecision;
 
-  const policy = getMigrationPolicy(ctx);
+  const policy = ctx.migrationPolicy;
   const effectiveMode = policy.unit.resolveMode(modeDecision.mode, loadedWip?.state.mode);
   const effectiveZeroSpine =
     effectiveMode === 'wide-unit'
@@ -204,10 +202,9 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
         });
 
         if (!baseInitialized) {
-          const rawPinned = await readUnitDependencyVersions(ctx, unit, '');
+          state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit);
           branch.setForkCommit(ctx.ledger.getHead());
           branch.setForkTree(await ctx.gitRepo.getCommitTree(branch.forkCommit));
-          state.pinnedDependencyVersions = backfillDependencyVersions(rawPinned, branch.forkCommit);
           state.currentUnitCommit = branch.forkCommit;
           state.currentUnitTreeOid = branch.forkTreeOid;
           baseInitialized = true;
@@ -270,14 +267,14 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
 
   const onUnitRebased = async (activeTreeOid: string): Promise<{ readonly rebasedTreeOid: string }> => {
     const activeLease = await ensureUnitLease(activeTreeOid);
-    const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
+    const preRebaseDeps = await readUnitDependencyVersions(ctx, unit);
     const rebased = await rebaseUnitWorktreeOntoFreshTip(
       ctx, unit, branch.forkTreeOid, activeTreeOid, activeLease.path,
     );
     branch.setForkCommit(rebased.newBaseCommit);
     branch.setForkTree(rebased.newBaseTreeOid);
     state.currentUnitTreeOid = rebased.rebasedTreeOid;
-    state.pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, branch.forkCommit);
+    state.pinnedDependencyVersions = preRebaseDeps;
     state.currentUnitCommit = branch.checkpoint.commit !== undefined
       ? await persistWipCheckpoint(state.currentUnitTreeOid, `aamf: unit-wip ${unit.id} rebase on api evolution`)
       : rebased.newBaseCommit;
@@ -292,7 +289,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
 
   return {
     ctx, plan, unit, generation, runPlanHash, effectiveMode, effectiveZeroSpine,
-    unitTasks, unitTaskIdSet, branch, state, wiringOptions, apiEvolution, unitApiBudget,
+    unitTasks, branch, state, wiringOptions, apiEvolution, unitApiBudget,
     workspacePackageNames, workerPool, schedulePriorities, safeCuts, cutCounter,
     getUnitLease: () => unitLease,
     ensureBaseInitialized,
@@ -311,12 +308,11 @@ async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<
   const {
     ctx, plan, unit, generation, unitTasks, branch, state, apiEvolution, unitApiBudget,
     workspacePackageNames, schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease,
-    ensureUnitLease, persistWipCheckpoint, onUnitRebased,
+    ensureUnitLease, onUnitRebased,
   } = handle;
   const completedTaskSet = branch.completedTaskIds;
 
-  for (const task of unitTasks) {
-    if (completedTaskSet.has(task.id)) continue;
+  await runUnitTaskDag(unitTasks, async (task) => {
     const taskPriority = schedulePriorities.getStatefulTaskPriority(unit.id, task.id, completedTaskSet);
     ctx.logger.debug(
       `Stage 3 scheduling stateful task "${task.id}" in unit "${unit.id}" (cpTail=${taskPriority.criticalPathTail}, serialSteps=${taskPriority.remainingSerialSteps})`,
@@ -338,24 +334,12 @@ async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<
       onUnitRebased,
       workspacePackageNames,
     });
-    const candidateCompleted = [...completedTaskSet, task.id];
-    const candidateDischarged = new Set(branch.dischargedObligations);
-    for (const obId of taskRes.dischargedObligationIds) candidateDischarged.add(obId);
-    const candidateAuditedBlobs = taskRes.auditedFileBlobs
-      ? { ...branch.auditedFileBlobs, ...taskRes.auditedFileBlobs }
-      : { ...branch.auditedFileBlobs };
-    state.currentUnitCommit = await persistWipCheckpoint(
+    state.currentUnitCommit = await branch.saveVerifiedTask(
       taskRes.treeOid,
       `aamf: unit ${unit.id} task ${task.id}`,
-      {
-        completedTaskIds: candidateCompleted,
-        dischargedObligationIds: [...candidateDischarged],
-        auditedFileBlobs: candidateAuditedBlobs,
-      },
+      task.id,
+      taskRes,
     );
-    branch.completeTask(task.id);
-    for (const obId of taskRes.dischargedObligationIds) branch.discharge(obId);
-    if (taskRes.auditedFileBlobs) branch.recordAuditedBlobs(taskRes.auditedFileBlobs);
     state.currentUnitTreeOid = taskRes.treeOid;
     await finalizeVerifiedTask({
       ctx,
@@ -365,7 +349,7 @@ async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<
       res: taskRes,
       checkpointTreeOid: state.currentUnitTreeOid,
     });
-  }
+  }, { flowName: `Unit "${unit.id}" task DAG`, concurrency: 1, signal: ctx.signal, completed: completedTaskSet });
 }
 
 async function runUnitCertifyPhase(handle: UnitExecutionHandle): Promise<PublishableUnitGateOutcome> {

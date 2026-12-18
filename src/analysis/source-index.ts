@@ -139,7 +139,7 @@ export function buildScipIndexConfig(
   const includeGlobs = [...spec.source.include];
   const excludeGlobs = [...spec.source.exclude];
   const languages = [...new Set(
-    (spec.source.languages ?? [spec.source.language]).map((l) => l.trim().toLowerCase()),
+    spec.source.language.map((l) => l.toLowerCase()),
   )].sort(cmp);
 
   const walkerConfig: WalkerConfig = { rootDir: sourceRoot, branch: spec.source.branch, includeGlobs, excludeGlobs };
@@ -173,7 +173,7 @@ export function buildScipIndexConfig(
   };
   const fingerprintConfiguration = {
     loreVersion: LORE_VERSION,
-    sourceLanguage: spec.source.language,
+    sourceLanguage: spec.source.language[0],
     sourceLanguages: languages,
     scipScope,
     scip: true,
@@ -292,23 +292,11 @@ export function extractSourceGraphSnapshot(
     .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
 
   const symbolMetricsById = new Map<number, SymbolMetricsRow>();
-  try {
-    const rawMetrics = db
-      .prepare('SELECT symbol_id, line_count, param_count, cyclomatic, max_nesting FROM effective_symbol_metrics')
-      .all() as SymbolMetricsRow[];
-    for (const row of rawMetrics) {
-      if (symbolById.has(row.symbol_id)) {
-        symbolMetricsById.set(row.symbol_id, {
-          symbol_id: row.symbol_id,
-          line_count: row.line_count,
-          param_count: row.param_count,
-          cyclomatic: row.cyclomatic,
-          max_nesting: row.max_nesting,
-        });
-      }
-    }
-  } catch {
-    // Minimal test DBs may lack effective_symbol_metrics; fall back to empty map.
+  const rawMetrics = db
+    .prepare('SELECT symbol_id, line_count, param_count, cyclomatic, max_nesting FROM effective_symbol_metrics')
+    .all() as SymbolMetricsRow[];
+  for (const row of rawMetrics) {
+    if (symbolById.has(row.symbol_id)) symbolMetricsById.set(row.symbol_id, row);
   }
 
   return {

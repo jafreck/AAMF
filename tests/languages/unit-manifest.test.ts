@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   isShellSafePackageName,
   readUnitManifestPackageName,
-  resolveTargetLanguagePack,
+  resolveLanguagePack,
   type LanguagePackOverrides,
   type UnitManifestReader,
 } from '../../src/languages/index.js';
@@ -16,7 +16,7 @@ function createMemoryReader(files: Record<string, string>): UnitManifestReader {
 }
 
 const manifestName = (language: string, file: string) => (content: string) =>
-  readUnitManifestPackageName(resolveTargetLanguagePack(language), createMemoryReader({ [file]: content }));
+  readUnitManifestPackageName(resolveLanguagePack(language), createMemoryReader({ [file]: content }));
 const parseCargoPackageName = manifestName('rust', 'Cargo.toml');
 const parsePackageJsonName = manifestName('typescript', 'package.json');
 const parsePyprojectPackageName = manifestName('python', 'pyproject.toml');
@@ -252,19 +252,19 @@ name = "ignored-url-name"
 
 describe('readUnitManifestPackageName', () => {
   it('reads package names through each pack manifest format, including aliases', async () => {
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('rs'), createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveLanguagePack('rs'), createMemoryReader({
       'Cargo.toml': '[package]\nname = "demo-rs"\n',
     }))).toBe('demo-rs');
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('ts'), createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveLanguagePack('ts'), createMemoryReader({
       'package.json': '{"name":"@demo/ts"}',
     }))).toBe('@demo/ts');
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('js'), createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveLanguagePack('js'), createMemoryReader({
       'package.json': '{"name":"demo-js"}',
     }))).toBe('demo-js');
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('py'), createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveLanguagePack('py'), createMemoryReader({
       'pyproject.toml': '[project]\nname = "demo-py"\n',
     }))).toBe('demo-py');
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('rs'), createMemoryReader({}))).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveLanguagePack('rs'), createMemoryReader({}))).toBeUndefined();
   });
 
   it('resolves nothing for packs without package-name manifests', async () => {
@@ -272,8 +272,8 @@ describe('readUnitManifestPackageName', () => {
       nim: { sourceExtension: '.nim', manifestNames: ['project.nimble'] },
     };
     const reader = createMemoryReader({ 'go.mod': 'module example.com/demo\n', 'project.nimble': 'name = "x"' });
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('go'), reader)).toBeUndefined();
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('nim', customPacks), reader)).toBeUndefined();
-    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('unknown-lang'), reader)).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveLanguagePack('go'), reader)).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveLanguagePack('nim', customPacks), reader)).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveLanguagePack('unknown-lang'), reader)).toBeUndefined();
   });
 });

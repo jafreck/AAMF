@@ -438,6 +438,7 @@ export function mapInvocation(row: RawRow): InvocationLedgerRow {
     ...(transcriptPath !== undefined ? { transcriptPath } : {}),
     ...(spanId !== undefined ? { spanId } : {}),
     ...(attemptId !== undefined ? { attemptId } : {}),
+    registeredAt: str(row['registered_at']),
     createdAt: str(row['created_at']),
   };
 }
@@ -445,6 +446,8 @@ export function mapInvocation(row: RawRow): InvocationLedgerRow {
 export function mapSession(row: RawRow): RunSessionRow {
   const fromSafePoint = optStr(row['from_safe_point']);
   const endedAt = optStr(row['ended_at']);
+  const durationMs = optNum(row['duration_ms']);
+  const pauseBeforeMs = optNum(row['pause_before_ms']);
   const interruptedAt = optStr(row['interrupted_at']);
   const previousSessionId = optStr(row['previous_session_id']);
   const configuration = optStr(row['configuration_json']);
@@ -458,6 +461,8 @@ export function mapSession(row: RawRow): RunSessionRow {
     ...(fromSafePoint !== undefined ? { fromSafePoint } : {}),
     startedAt: str(row['started_at']),
     ...(endedAt !== undefined ? { endedAt } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(pauseBeforeMs !== undefined ? { pauseBeforeMs } : {}),
     ...(interruptedAt !== undefined ? { interruptedAt } : {}),
     ...(previousSessionId !== undefined ? { previousSessionId } : {}),
     ...(configuration !== undefined

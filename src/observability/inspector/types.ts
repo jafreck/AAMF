@@ -30,6 +30,7 @@ export interface NodeInvocationDetail extends InvocationMetering {
   readonly status: 'running' | 'unsettled' | 'ok' | 'failed' | 'cancelled' | 'interrupted';
   readonly startedAt?: string;
   readonly dispatchedAt?: string;
+  readonly registeredAt: string;
   readonly createdAt: string;
   readonly completedAt?: string;
   readonly durationMs?: number;

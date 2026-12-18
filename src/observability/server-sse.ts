@@ -22,7 +22,7 @@ export async function loadSnapshotFromPlanFile(
 ): Promise<ProgressSnapshot> {
   const resolvedPath = resolve(planPath);
   const raw = await readJson<PlanPreviewFile>(resolvedPath);
-  return buildPlanPreviewSnapshot(raw, projectName, undefined, wideUnitThresholds);
+  return buildPlanPreviewSnapshot(raw, projectName, wideUnitThresholds);
 }
 
 /**
@@ -31,13 +31,9 @@ export async function loadSnapshotFromPlanFile(
  */
 export async function loadSnapshotFromStateDir(
   stateDir: string,
-  fallbackProjectName = 'migration',
   options: LoadSnapshotOptions = {},
 ): Promise<ProgressSnapshot | undefined> {
-  const result = await projectRunStateWithAvailability(stateDir, {
-    ...options,
-    fallbackProjectName,
-  });
+  const result = await projectRunStateWithAvailability(stateDir, options);
   throwIfLedgerFailed(result.ledger);
   return result.snapshot;
 }

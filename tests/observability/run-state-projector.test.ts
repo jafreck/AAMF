@@ -10,6 +10,7 @@ import {
   projectRunStateWithAvailability,
   UnreadableLedgerError,
 } from '../../src/observability/index.js';
+import { loadSnapshotFromPlanFile } from '../../src/observability/server-sse.js';
 import type { FrozenPlan } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
@@ -22,6 +23,24 @@ const makeTempDir = (label: string) =>
 
 afterEach(async () => {
   await resources.cleanup();
+});
+
+it('projects stable plan previews without assigning timestamps to unrecorded runs', async () => {
+  const dir = await makeTempDir('plan-preview');
+  const path = join(dir, 'plan.json');
+  const { createdAt, ...untimedPlan } = makePlan();
+  await writeJson(path, untimedPlan);
+  const preview = await loadSnapshotFromPlanFile(path, 'planned');
+  expect(preview.startedAt).toBeUndefined();
+  expect(preview.updatedAt).toBeUndefined();
+  expect(preview.tasks.map(task => task.taskId)).toEqual(['t1', 't2', 't3']);
+  expect(preview.units.map(unit => unit.unitId)).toEqual(['app', 'core']);
+  await writeJson(path, { ...untimedPlan, tasks: [...untimedPlan.tasks].reverse(), units: [...untimedPlan.units].reverse() });
+  expect(await loadSnapshotFromPlanFile(path, 'planned')).toEqual(preview);
+  await writeJson(path, { ...untimedPlan, createdAt });
+  const datedPreview = await loadSnapshotFromPlanFile(path, 'planned');
+  expect(datedPreview.startedAt).toBeUndefined();
+  expect(datedPreview.updatedAt).toBe(createdAt);
 });
 
 function makePlan(): FrozenPlan {

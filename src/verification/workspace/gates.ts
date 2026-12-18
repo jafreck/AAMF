@@ -33,7 +33,7 @@ export interface VerificationContext {
 export type VerificationScope =
   | { readonly kind: 'task'; readonly unit: CompilationUnitSpec; readonly taskId: string }
   | { readonly kind: 'unit'; readonly unit: CompilationUnitSpec }
-  | { readonly kind: 'workspace'; readonly operation: 'scaffold' | 'convergence' | 'adopt' };
+  | { readonly kind: 'workspace' };
 
 export interface VerificationCommand {
   readonly scope: VerificationScope;
@@ -73,7 +73,6 @@ export interface UnitCommandInput {
 }
 
 export interface WorkspaceGateOptions {
-  readonly operation?: 'scaffold' | 'convergence' | 'adopt';
   readonly waiverScope?: string;
   readonly tiers?: Partial<Record<'build' | 'lint' | 'test', GateTier>>;
 }
@@ -103,7 +102,7 @@ export class VerificationService {
   private effectiveCommand(raw: string, packageName?: string): string {
     const command = packageName === undefined ? raw : expandUnitCommand(raw, packageName);
     return this.ctx.spec.verification.offlineVerify
-      ? this.ctx.languagePack.applyOfflineVerifyFlag?.(command) ?? command
+      ? this.ctx.languagePack.applyOfflineVerifyFlag(command)
       : command;
   }
 
@@ -151,7 +150,7 @@ export class VerificationService {
       ...bindGate(gate, { treeOid: input.treeOid }, {
         gateKind: kind,
         waiverScope: kind === 'test'
-          ? input.waiverScope ?? (scope.kind === 'task' ? scope.taskId : scope.kind === 'unit' ? scope.unit.id : scope.operation)
+          ? input.waiverScope ?? (scope.kind === 'task' ? scope.taskId : scope.kind === 'unit' ? scope.unit.id : undefined)
           : undefined,
       }),
       command,
@@ -160,8 +159,9 @@ export class VerificationService {
 
   /** A configured downstream boundary check is distinct from the ordinary unit build. */
   boundaryCheck(input: UnitBoundaryCommandInput): BoundVerificationCommand | undefined {
+    if (!input.unit.isPublicBoundary && !input.unit.externalContract) return undefined;
     const raw = this.ctx.spec.target.commands.unitBoundaryCheck;
-    if (!raw || (!input.unit.isPublicBoundary && !input.unit.externalContract)) return undefined;
+    if (!raw) throw new Error(`Public boundary "${input.unit.id}" requires target.commands.unitBoundaryCheck`);
     const packageName = this.packageName(input.unit, input.packageName);
     const command = this.effectiveCommand(raw, packageName);
     const gate = createContractWitnessGate({
@@ -177,64 +177,13 @@ export class VerificationService {
     return { ...bindGate(gate, { treeOid: input.treeOid }, { gateKind: 'contract-witness' }), command };
   }
 
-  /** Attribute the public-boundary witness to its explicit check, or to the build when no check is configured. */
-  publicBoundaryWitness(input: {
-    readonly unit: CompilationUnitSpec;
-    readonly treeOid: string;
-    readonly build?: BoundVerificationCommand;
-    readonly boundaryCheck?: BoundVerificationCommand;
-    readonly tier?: GateTier;
-  }): { readonly build?: BoundGateStep; readonly boundaryCheck?: BoundGateStep; readonly witness?: BoundGateStep } {
-    const { unit, treeOid, build, boundaryCheck } = input;
-    if (!unit.externalContract && !unit.isPublicBoundary) return { build, boundaryCheck };
-    const configured = Boolean(this.ctx.spec.target.commands.unitBoundaryCheck);
-    let buildPassed: boolean | undefined;
-    let boundaryCheckPassed: boolean | undefined;
-    const track = (step: BoundVerificationCommand | undefined, update: (passed: boolean) => void): BoundGateStep | undefined =>
-      step && { ...step, run: async () => { const res = await step.run(); update(res.passed); return res; } };
-    const tier = input.tier ?? 2;
-    return {
-      build: track(build, (passed) => { buildPassed = passed; }),
-      boundaryCheck: track(boundaryCheck, (passed) => { boundaryCheckPassed = passed; }),
-      witness: {
-        name: `contract-witness:${unit.id}`, tier, gateKind: 'contract-witness',
-        run: async (): Promise<GateResult> => {
-          const passed = boundaryCheck
-            ? boundaryCheckPassed === true && (!build || buildPassed === true)
-            : !configured && build ? buildPassed === true : false;
-          const reason = configured && !boundaryCheck
-            ? 'configured unit-boundary-check was not supplied'
-            : !build && !boundaryCheck
-              ? 'no unit-build or unit-boundary-check was configured'
-              : build && buildPassed !== true
-                ? 'unit-build did not pass'
-                : 'unit-boundary-check did not pass';
-          return {
-            gateName: `contract-witness:${unit.id}`, tier, passed, treeOid, durationMs: 0,
-            findings: passed ? [] : [{
-              id: `contract-witness:${unit.id}:witness-failed`, severity: 'critical', category: 'contract-witness-failure',
-              message: `Public boundary witness '${unit.id}' failed because ${reason}`,
-            }],
-            evidence: {
-              gateKind: 'contract-witness', boundaryId: unit.id,
-              ...(boundaryCheck || (!configured && build) ? { witnessCommand: boundaryCheck?.command ?? build?.command } : {}),
-              ...(boundaryCheck ? { boundaryGate: boundaryCheck.name } : !configured && build ? { reusedGate: build.name } : {}),
-              exitCode: passed ? 0 : 1,
-            },
-          };
-        },
-      },
-    };
-  }
-
   workspace(lease: WorktreeLease, treeOid: string, label: string, env?: Readonly<Record<string, string | undefined>>, options?: WorkspaceGateOptions): BoundVerificationCommand[] {
     const steps: BoundVerificationCommand[] = [];
-    const operation = options?.operation ?? (label === 'adopt' ? 'adopt' : 'convergence');
     for (const kind of ['build', 'lint', 'test'] as const) {
       const input: VerificationCommand = {
-        scope: { kind: 'workspace', operation }, kind, name: `${label}-${kind}`, tier: options?.tiers?.[kind] ?? 3,
+        scope: { kind: 'workspace' }, kind, name: `${label}-${kind}`, tier: options?.tiers?.[kind] ?? 3,
         treeOid, worktreePath: lease.path, env, cacheDir: lease.cacheDir,
-        waiverScope: options?.waiverScope ?? (operation === 'adopt' ? 'adopt' : options?.operation === 'convergence' ? 'convergence' : ''),
+        waiverScope: options?.waiverScope,
       };
       if (kind === 'build') {
         steps.push(...this.profileBuilds(input));

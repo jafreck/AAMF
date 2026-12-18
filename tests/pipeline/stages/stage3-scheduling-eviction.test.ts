@@ -47,11 +47,10 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 2000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const stepBOrder: string[] = [];
@@ -168,11 +167,10 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     let wideUnitSpanId = '';
@@ -380,11 +378,10 @@ describe('Stage 3: Step B Eviction, Chain-Head Priority & Preempted Lease Releas
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const launchOrder: string[] = [];

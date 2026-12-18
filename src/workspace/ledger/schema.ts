@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 12;
+export const RUN_LEDGER_SCHEMA_VERSION = 13;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS invocations (
   session_id TEXT,
   dispatched_at TEXT,
   started_at TEXT,
+  registered_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   requested_model TEXT,
   cache_write_tokens INTEGER,
@@ -306,6 +307,8 @@ CREATE TABLE IF NOT EXISTS run_sessions (
   from_safe_point TEXT,
   started_at TEXT NOT NULL,
   ended_at TEXT,
+  duration_ms INTEGER CHECK(duration_ms >= 0),
+  pause_before_ms INTEGER CHECK(pause_before_ms > 0),
   interrupted_at TEXT,
   previous_session_id TEXT REFERENCES run_sessions(session_id),
   configuration_json TEXT,

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Logger } from '../../src/logging/logger.js';
-import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
 import { boundLine } from '../../src/verification/index.js';
@@ -16,7 +16,7 @@ import { GateRunner } from '../../src/verification/gate-runner.js';
 import { cargoTestReport } from '../helpers/test-reports.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
-import { IntegrationCursor, stageInput } from '../../src/pipeline/runtime/context.js';
+import { IntegrationCursor } from '../../src/pipeline/runtime/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
 
 describe('shared workspace services', () => {
@@ -35,7 +35,7 @@ describe('shared workspace services', () => {
       projectName: 'shared-gates', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' } },
     });
-    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false }) } };
+    const ctx = { spec, languagePack: resolveLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false }) } };
     const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
     const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'adopt', undefined, {
       waiverScope: 'adopt', tiers: { build: 1, lint: 2, test: 2 },
@@ -52,16 +52,16 @@ describe('shared workspace services', () => {
       projectName: 'waiver-alias', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { test: 'mock-test' } },
     });
-    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 0, timedOut: false }) } };
+    const ctx = { spec, languagePack: resolveLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 0, timedOut: false }) } };
     const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
     const stage5 = convergenceWaiverOptions(5);
     expect(stage5).toEqual({ waiverScope: 'stage5' });
     expect(convergenceWaiverOptions(4)).toEqual({ waiverScope: 'stage4' });
     const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'verified', undefined, stage5);
     expect(steps.find((step) => step.gateKind === 'test')).toMatchObject({ waiverScope: 'stage5' });
-    for (const scope of ['stage5', 'zero-tests:stage5', 'zero-tests:verified-test', '*']) {
+    for (const scope of ['stage5', 'zero-tests:stage5', 'zero-tests:verified-test', '*', 'zero-tests:*']) {
       const runner = new GateRunner({ waivers: [{ id: 'w', scope, reason: 'known empty suite' }] });
-      expect((await runner.runAll('tree', steps)).passed, scope).toBe(true);
+      expect((await runner.runAll('tree', steps)).passed, scope).toBe(scope === 'zero-tests:stage5');
     }
     const unrelated = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:unrelated', reason: 'not applicable' }] });
     expect((await unrelated.runAll('tree', steps)).passed).toBe(false);
@@ -121,22 +121,18 @@ describe('shared workspace services', () => {
     }
   });
 
-  it('binds explicit upstream stage inputs and scopes verification commands by task, unit and workspace', () => {
-    const explicit = { plan: 'explicit' };
-    expect(stageInput(explicit, { plan: 'hydrated' }, 'Stage 3')).toBe(explicit);
-    expect(stageInput(undefined, explicit, 'Stage 3')).toBe(explicit);
-    expect(() => stageInput(undefined, undefined, 'Stage 3')).toThrow('Stage 3 requires its explicit upstream input');
+  it('scopes verification commands by task, unit and workspace', () => {
     const spec = parseMigrationSpec({
       projectName: 'verification-service', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitTest: 'mock-unit {unit}' } },
     });
     const sandbox = { confined: true, exec: vi.fn(async () => ({ exitCode: 0, stdout: cargoTestReport(1), stderr: '', durationMs: 0, timedOut: false })) };
-    const service = new VerificationService({ spec, sandbox, languagePack: resolveTargetLanguagePack('rust') });
+    const service = new VerificationService({ spec, sandbox, languagePack: resolveLanguagePack('rust') });
     const unit = { id: 'u', name: 'Unit', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] };
     const common = { kind: 'test' as const, tier: 2 as const, treeOid: 'tree', worktreePath: '/target', packageName: 'actual-package' };
     const task = service.command({ ...common, scope: { kind: 'task', unit, taskId: 'task' }, name: 'task' });
     const unitGate = service.command({ ...common, scope: { kind: 'unit', unit }, name: 'unit' });
-    const workspace = service.command({ ...common, scope: { kind: 'workspace', operation: 'adopt' }, name: 'adopt' });
+    const workspace = service.command({ ...common, scope: { kind: 'workspace' }, name: 'adopt', waiverScope: 'adopt' });
     expect(task?.waiverScope).toBe('task');
     expect(unitGate?.waiverScope).toBe('u');
     expect(workspace?.waiverScope).toBe('adopt');
@@ -209,8 +205,8 @@ describe('shared workspace services', () => {
       const js = join(dir, 'package.json');
       await writeFile(rust, '[package]\nname = "u"\n\n[features]\ndefault = []\n');
       await writeFile(js, '{"name":"u","scripts":{"build":"keep"}}');
-      const rustPack = resolveTargetLanguagePack('rust');
-      const jsPack = resolveTargetLanguagePack('typescript');
+      const rustPack = resolveLanguagePack('rust');
+      const jsPack = resolveLanguagePack('typescript');
       expect(rustPack.mergeManifestWiring).toBeTypeOf('function');
       expect(jsPack.mergeManifestWiring).toBeTypeOf('function');
       const logger = new Logger({ logDir: dir, level: 'warn', console: false });
@@ -236,7 +232,7 @@ describe('shared workspace services', () => {
     const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-cargo-'));
     try {
       const rust = join(dir, 'Cargo.toml');
-      const pack = resolveTargetLanguagePack('rust');
+      const pack = resolveLanguagePack('rust');
       const authored = { added: [], modified: [], deleted: [] };
       const original = '[package]\nname = "u"\n\n[ dependencies ]\nserde = "1"\n';
       await writeFile(rust, original);
@@ -256,7 +252,7 @@ describe('shared workspace services', () => {
     const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-preserve-'));
     try {
       const js = join(dir, 'package.json');
-      const pack = resolveTargetLanguagePack('javascript');
+      const pack = resolveLanguagePack('javascript');
       const logger = new Logger({ logDir: dir, level: 'warn', console: false });
       const warnings = vi.spyOn(logger, 'warn');
       const authored = { added: [], modified: [], deleted: [] };

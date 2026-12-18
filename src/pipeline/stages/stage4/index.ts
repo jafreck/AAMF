@@ -37,7 +37,6 @@ import {
   readIntegrationTip,
 } from '../../convergence/helpers.js';
 import { resumeRemediationBatch } from '../../convergence/repair-batch.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import { ownershipReportValidator, recordOwnershipHandoff } from './wave-packages.js';
 import {
   IntegrationCursor,
@@ -242,7 +241,7 @@ async function runStage4Impl(
             if (result) {
               recordOwnershipHandoff(ctx, holder, scopeLabel, result.batch);
               if (result.promotedCount > 0) integration.advance(result.commitOid, result.treeOid);
-              const progress = getMigrationPolicy(ctx).repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0);
+              const progress = ctx.migrationPolicy.repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0);
               holder.flowState = {
                 ...holder.flowState,
                 consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,

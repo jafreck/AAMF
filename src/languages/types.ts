@@ -406,23 +406,24 @@ export interface LanguagePackMetadata {
 }
 
 /**
- * Full resolved language pack including optional built-in scaffolding,
- * post-generation module-tree synchronization, unit manifest package-name
- * resolution, and lint-policy adaptation hooks.
+ * Resolved pack. A hook is optional only when the operation is unsupported,
+ * not when consumers should try a different implementation.
  */
 export interface LanguagePack extends LanguagePackMetadata {
-  readonly scaffold?: LanguageScaffoldFn;
+  readonly scaffold: LanguageScaffoldFn;
   readonly syncModuleTree?: LanguageModuleSyncFn;
   readonly relaxDeadCodeLintCommand?: LanguageRelaxDeadCodeLintFn;
   readonly scopeUnitLintCommand?: LanguageScopeUnitLintFn;
-  readonly mergeBarrelWiring?: LanguageBarrelWiringMergeFn;
+  readonly mergeBarrelWiring: LanguageBarrelWiringMergeFn;
   readonly mergeManifestWiring?: LanguageManifestWiringFn;
   readonly buildSerialTestCommand?: LanguageBuildSerialTestFn;
   readonly buildScopedTestCommand?: LanguageBuildScopedTestFn;
   readonly verificationLockfile?: (commands: readonly (string | undefined)[]) => VerificationLockfileCommand | undefined;
-  readonly resolveModuleCandidates?: LanguageModuleCandidatesFn;
-  readonly applyOfflineVerifyFlag?: LanguageOfflineVerifyFlagFn;
+  readonly resolveModuleCandidates: LanguageModuleCandidatesFn;
+  readonly applyOfflineVerifyFlag: LanguageOfflineVerifyFlagFn;
 }
+
+export type LanguagePackDefinition = LanguagePackMetadata & Partial<Omit<LanguagePack, keyof LanguagePackMetadata>>;
 
 /**
  * Declarative config override or brand-new custom language pack provided via

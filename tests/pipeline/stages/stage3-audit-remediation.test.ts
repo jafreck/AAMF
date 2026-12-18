@@ -35,9 +35,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         commands: { build: 'mock-build', test: 'mock-test',
           unitBuild: mode === 'refresh-shared-lockfile' ? 'cargo build -p {unit}' : 'mock-unit-build', unitTest: 'mock-unit-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const file = 'crates/core/src/core.rs';
     const original = 'pub fn core_fn() -> i32 { 0 }\n';
@@ -171,9 +171,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test', lint: 'mock-lint', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      verification: { sampleRate: 0, maxAuditRounds: 2 },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const content = (cwd: string) => readFile(join(cwd, file), 'utf8');
     const audit = { ...passingTaskAudit, coverage: { checkedFiles: [file], checkedSymbols: ['core_fn'] } };
@@ -321,9 +321,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         outputPath: targetDir, language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test', lint: 'mock-lint', unitBuild: 'mock-build', unitTest: 'mock-unit-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const script = createScriptedSandbox('combined unit audit', {
       agents: [
@@ -476,9 +476,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           lint: 'mock-lint',
         },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxUnitRetries: 1, maxAuditRounds: 1 },
+      verification: { sampleRate: 0, maxUnitRetries: 1, maxAuditRounds: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]);
@@ -622,9 +622,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      verification: { sampleRate: 0, maxAuditRounds: 2 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const shardsByAttempt = new Map<number, number[]>();
@@ -779,9 +779,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      verification: { sampleRate: 0, maxAuditRounds: 2 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const shardsByAttempt = new Map<number, number[]>();
@@ -964,9 +964,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      verification: { sampleRate: 0, maxAuditRounds: 2 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const sweepCallsByShard = new Map<number, number[]>();

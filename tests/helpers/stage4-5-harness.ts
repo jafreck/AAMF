@@ -267,13 +267,15 @@ export function createStage45Harness(scratchSubdir: string) {
         target: {
           outputPath: targetDir,
           language: 'rust',
-          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', dependencyGraph: replayDependencyGraphCommand },
+          commands: {
+            build: 'mock-build', lint: 'mock-lint', test: 'mock-test',
+            unitBoundaryCheck: 'mock-boundary-check {unit}', dependencyGraph: replayDependencyGraphCommand,
+          },
         },
         ...(options.withOracle !== false
           ? { oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' } }
           : {}),
         verification: {
-          auditMode: 'risk-gated',
           sampleRate: 0,
           maxConvergenceRounds: options.maxConvergenceRounds ?? 6,
           ...(options.maxFinalRetries !== undefined ? { maxFinalRetries: options.maxFinalRetries } : {}),
@@ -286,7 +288,6 @@ export function createStage45Harness(scratchSubdir: string) {
         },
         pipeline: {
           stateDir,
-          confinement: { enabled: false },
         },
       });
 

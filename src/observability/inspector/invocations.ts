@@ -39,7 +39,7 @@ export function buildChronologicalTrace(params: {
   const attemptIds = new Set(params.attempts.map(row => row.attemptId));
   const items: ChronologicalTraceItem[] = [
     ...params.invocations.map((row): ChronologicalTraceItem => ({
-      kind: 'invocation', id: row.id, parentSpanId: row.spanId, timestamp: row.startedAt ?? row.dispatchedAt ?? row.createdAt,
+      kind: 'invocation', id: row.id, parentSpanId: row.spanId, timestamp: row.registeredAt,
       endedAt: row.completedAt, durationMs: row.durationMs, status: row.status,
       title: `${row.role} (attempt #${row.attempt})`, subtitle: row.model, generation: row.generation, sessionId: row.sessionId,
       role: row.role, taskId: row.taskId, unitId: row.unitId, invocationId: row.id,

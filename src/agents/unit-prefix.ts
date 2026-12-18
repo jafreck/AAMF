@@ -1,10 +1,8 @@
-import type { ArchitectureProposal } from '../analysis/index.js';
 import type { PromptAssembler, UnitPrefixInput } from './index.js';
-import type { BoundaryContract, CompilationUnitSpec, CycleBreak, FrozenPlan } from '../spec/index.js';
+import type { BoundaryContract, CompilationUnitSpec, FrozenPlan } from '../spec/index.js';
 
 export interface WorkspacePrefixContext {
   readonly frozenPlan?: Pick<FrozenPlan, 'units' | 'cycleBreaks' | 'boundaryContracts'>;
-  readonly proposal?: Pick<ArchitectureProposal, 'cycleBreaks'>;
   readonly charterMd?: string;
   readonly patternsMd?: string;
 }
@@ -17,13 +15,8 @@ export interface WorkspacePrefixContext {
 export function formatUnitCrossUnitContracts(
   unit: CompilationUnitSpec,
   plan: Pick<FrozenPlan, 'cycleBreaks' | 'boundaryContracts'>,
-  fallbackCycleBreaks?: readonly CycleBreak[],
 ): string | undefined {
-  const allCycleBreaks =
-    plan.cycleBreaks && plan.cycleBreaks.length > 0
-      ? plan.cycleBreaks
-      : (fallbackCycleBreaks ?? []);
-  const relevantCycleBreaks = allCycleBreaks.filter(
+  const relevantCycleBreaks = (plan.cycleBreaks ?? []).filter(
     (cb) =>
       cb.fromUnit === unit.id
       || cb.toUnit === unit.id
@@ -82,16 +75,11 @@ export function registerUnitPrefixesForPlan(
   options: {
     readonly charterMd?: string;
     readonly patternsMd?: string;
-    readonly fallbackCycleBreaks?: readonly CycleBreak[];
     readonly upstreamTargetContextByUnit?: ReadonlyMap<string, string>;
   } = {},
 ): void {
   for (const unit of plan.units) {
-    const crossUnitContracts = formatUnitCrossUnitContracts(
-      unit,
-      plan,
-      options.fallbackCycleBreaks,
-    );
+    const crossUnitContracts = formatUnitCrossUnitContracts(unit, plan);
     const upstreamTargetContext = options.upstreamTargetContextByUnit?.get(unit.id);
     promptAssembler.registerUnitPrefix(unit.id, {
       architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
@@ -129,12 +117,7 @@ export function buildStage4WorkspaceUnitPrefix(
       })
       .join('\n');
 
-    const cycleBreaks = (
-      plan.cycleBreaks && plan.cycleBreaks.length > 0
-        ? plan.cycleBreaks
-        : (ctx.proposal?.cycleBreaks ?? [])
-    )
-      .slice()
+    const cycleBreaks = [...(plan.cycleBreaks ?? [])]
       .sort(
         (a, b) =>
           a.fromUnit.localeCompare(b.fromUnit)

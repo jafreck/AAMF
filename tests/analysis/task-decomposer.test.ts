@@ -635,7 +635,7 @@ describe('analysis/task-decomposer', () => {
         const graph = extractSourceGraphSnapshot(reader, { branch: 'main' });
         const spec = parseMigrationSpec({
           projectName: 'polyglot-risk',
-          source: { path: '/src', language: 'c', languages: ['c', 'typescript', 'toy'] },
+          source: { path: '/src', language: ['c', 'typescript', 'toy'] },
           target: { outputPath: '/out', language: 'rust' },
         });
         const proposal: ArchitectureProposal = {

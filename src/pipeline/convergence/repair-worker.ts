@@ -5,7 +5,6 @@ import { buildDiagnosticPack } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { resolveConvergenceCacheKey } from './helpers.js';
 import type { SnapshotLockfileOptions } from '../../workspace/lockfiles.js';
-import { getMigrationPolicy } from '../../policy/index.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatFindingHistorySection, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, resolveSourceRefSnippetsSection, siblingOwnedEdits, type RemediationContext } from './repair-planning.js';
@@ -73,7 +72,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
   const packageAttempt = 1 + new Set(pkg.findingIds.flatMap(id =>
     (findingHistory[id] ?? []).filter(entry => entry.workPackageId === pkg.id).map(entry => entry.round),
   )).size;
-  const { repair } = getMigrationPolicy(ctx);
+  const { repair } = ctx.migrationPolicy;
   const cold = batch.verification === 'cold';
   const resolverProfile = pkg.ownership ? 'wave' : cold ? 'local' : 'workspace';
   const findingLabel = batch.verification ? 'Assigned Verification Findings'

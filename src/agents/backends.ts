@@ -62,7 +62,6 @@ export interface BackendCommandRequest {
   };
   readonly platform?: NodeJS.Platform;
   readonly replayDir?: string;
-  readonly allowGenericReplayFallback?: boolean;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
 }
 
@@ -656,11 +655,11 @@ function sanitizeReplayKey(value: string): string {
 
 /**
  * Compute the ordered candidate fixture filenames checked in `replayDir` for a
- * given request. Task-scoped requests permit generic fallbacks only when configured.
+ * given request. Task-scoped requests never resolve to role-wide fixtures.
  */
 export function getReplayCandidateFilenames(req: Pick<
   BackendCommandRequest,
-  'role' | 'taskId' | 'attempt' | 'prompt' | 'allowGenericReplayFallback'
+  'role' | 'taskId' | 'attempt' | 'prompt'
 >): string[] {
   const candidates: string[] = [];
   const role = sanitizeReplayKey(req.role);
@@ -671,7 +670,7 @@ export function getReplayCandidateFilenames(req: Pick<
   }
   if (task) {
     candidates.push(`${role}__task__${task}.json`);
-    if (!req.allowGenericReplayFallback) return candidates;
+    return candidates;
   }
   if (attempt !== undefined) {
     candidates.push(`${role}__attempt-${attempt}.json`);

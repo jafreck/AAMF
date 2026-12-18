@@ -38,7 +38,7 @@ afterAll(async () => {
 
 describe('Stage 5 certification contracts', () => {
   it('honors only the Stage 5 scope during full and warm Stage 5 verification', async () => {
-    for (const [label, scope, passed] of [['primary', 'stage5', true], ['stage4-only', 'zero-tests:stage4', false]] as const) {
+    for (const [label, scope, passed] of [['primary', 'zero-tests:stage5', true], ['stage4-only', 'zero-tests:stage4', false]] as const) {
       const ws = await harness.setupWorkspace({
         label: `stage5-waiver-${label}`, withOracle: false,
         policy: { waivers: [{ id: 'w', scope, reason: 'known empty workspace suite' }] },
@@ -146,13 +146,13 @@ describe('Stage 5 cold certification and resume', () => {
       auditor: async (req) => {
         if (!isStage5AuditRequest(req)) return makePassingAudit();
         if (isStage5ConfirmationRequest(req)) return makeStage5AuditResponse(req, []);
-        const second = req.prompt.includes('discovery pass 2');
-        if (second && req.unitId === 'core') {
+        const first = req.prompt.includes('discovery pass 1');
+        if (!first && req.unitId === 'core') {
           failures++;
           return { json: { ...makePassingAudit().json, status: 'failed', summary: 'Unavailable' } };
         }
-        const id = second ? 'app' : 'core';
-        return req.unitId === id ? makeFailingAudit([{
+        const id = first ? 'core' : 'app';
+        return req.unitId === id && (first || req.prompt.includes('discovery pass 2')) ? makeFailingAudit([{
           id: `parity:${id}`, severity: 'critical', category: 'parity',
           filePath: `crates/${id}/src/impl_${id}.rs`, message: 'Incorrect result',
         }]) : makePassingAudit();
@@ -163,8 +163,8 @@ describe('Stage 5 cold certification and resume', () => {
         return makeResolverOk('Repaired result');
       },
     }).run({ until: 'verified' });
-    await expect(run).rejects.toThrow('one or more cross-unit audit shards did not complete cleanly');
-    expect(failures).toBe(2);
+    await expect(run).rejects.toThrow(/Unavailable/);
+    expect(failures).toBe(4);
   });
 
   it('cold-verifies a repair without resolver artifacts and resumes a failed post-repair audit on its own tree', async () => {

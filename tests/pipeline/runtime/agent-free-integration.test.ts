@@ -21,7 +21,7 @@ afterEach(async () => {
 });
 
 async function setup(language?: 'typescript' | 'javascript', auditMode?: 'every-task' | 'risk-gated') {
-  harness = await createMemoryMigrationHarness(root => createMigrationFixture(root, language, true, auditMode));
+  harness = await createMemoryMigrationHarness(root => createMigrationFixture(root, language, true, auditMode === 'every-task' ? 1 : 0));
   return harness;
 }
 

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
-import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
+import { resolveLanguagePack } from '../../../src/languages/index.js';
 import { parseMigrationSpec, type SandboxExecutor } from '../../../src/spec/index.js';
 import { createCommandGate } from '../../../src/verification/gate-runner.js';
 import { bindResolvedDependencyGate } from '../../../src/verification/resolved-dependencies.js';
@@ -57,7 +57,7 @@ it.skipIf(unavailable.length > 0)('23: a green locked Cargo build and compliant 
       target: { language: 'rust', outputPath: app, commands: { build: 'cargo build --locked --offline' } },
       policy: { prohibitedDependencies: [leaf] },
     });
-    const languagePack = resolveTargetLanguagePack('rust');
+    const languagePack = resolveLanguagePack('rust');
     const seen: string[] = [];
     const sandbox: SandboxExecutor = {
       confined: false,

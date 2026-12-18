@@ -6,7 +6,7 @@
  */
 
 import { findStronglyConnectedComponents, type SymbolRow } from '@jafreck/lore';
-import { resolveLanguageMetadata } from '../../languages/metadata.js';
+import { resolveLanguagePack } from '../../languages/metadata.js';
 import type { LanguagePackMetadata } from '../../languages/types.js';
 import type { CompilationUnitSpec, MigrationSpec } from '../../spec/index.js';
 import { topologicalOrderOrThrow } from '../migration-scheduling.js';
@@ -22,7 +22,6 @@ import {
 } from './task-splitting.js';
 import {
   DEFAULT_MAX_FILES_PER_TASK,
-  DEFAULT_MAX_LINES,
   DEFAULT_MIN_LINES,
   SCC_STRONG_EDGE_MIN_SHARE,
   SCC_STRONG_EDGE_MIN_WEIGHT,
@@ -87,11 +86,11 @@ export function buildProvisionalWorkingGraph(
   spec: MigrationSpec,
   options: Pick<FreezePlanOptions, 'maxLinesPerTask' | 'minLinesPerTask' | 'coalesceSmallTasks' | 'maxFilesPerTask' | 'db'> = {},
 ): ProvisionalWorkingGraph {
-  const maxLines = options.maxLinesPerTask ?? spec.pipeline.maxLinesPerTask ?? DEFAULT_MAX_LINES;
+  const maxLines = options.maxLinesPerTask ?? spec.pipeline.maxLinesPerTask;
   const minLines = options.minLinesPerTask ?? DEFAULT_MIN_LINES;
-  const shouldCoalesce = options.coalesceSmallTasks ?? spec.pipeline.coalesceSmallTasks ?? true;
+  const shouldCoalesce = options.coalesceSmallTasks ?? spec.pipeline.coalesceSmallTasks;
   const maxFilesPerTask = options.maxFilesPerTask ?? DEFAULT_MAX_FILES_PER_TASK;
-  const pack = resolveLanguageMetadata(spec.target.language, spec.languages);
+  const pack = resolveLanguagePack(spec.target.language, spec.languages);
 
   const fileMappings: Record<string, string> = {};
   for (const [k, v] of Object.entries(proposal.fileMappings ?? {})) fileMappings[norm(k)] = norm(v);

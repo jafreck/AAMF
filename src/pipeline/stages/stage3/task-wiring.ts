@@ -1,4 +1,4 @@
-import { resolveModuleCandidatesForPack, type LanguagePack } from '../../../languages/index.js';
+import type { LanguagePack } from '../../../languages/types.js';
 import type { Logger } from '../../../logging/logger.js';
 import type { DeclarativeWiringDelta, GateFinding, GateResult } from '../../../spec/index.js';
 import type { GateRunner } from '../../../verification/index.js';
@@ -32,7 +32,7 @@ function moduleMapsToOwnedExistingFile(
   }
   prefixBases.push(nu && nu !== '.' ? nu : '');
 
-  const candidates = resolveModuleCandidatesForPack(pack, rawModule, prefixBases);
+  const candidates = pack.resolveModuleCandidates(rawModule, prefixBases);
   if (!candidates) return false;
 
   const exactCandidates = new Set(candidates.exact.map(normPath));

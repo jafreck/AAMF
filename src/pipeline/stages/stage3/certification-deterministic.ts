@@ -4,7 +4,6 @@ import { UnitRepairEngine } from '../../units/repair.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import type {
   CompilationUnitSpec,
   EvidenceClass,
@@ -167,7 +166,7 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
     ctx, unit, generation, wiringOptions, ensureLease, releaseLease, acquireOrYieldSlot,
     schedulePriorities, apiEvolutionNotes, runDeterministicGates,
   } = runtime;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
   let lastDetError = `Unit deterministic gates failed for "${unit.id}"`;
   let detPassed = false;

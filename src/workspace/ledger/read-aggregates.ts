@@ -2,29 +2,22 @@ import type { DatabaseSync } from 'node:sqlite';
 import { num, optStr, str } from './mappers.js';
 import type { ActivitySpanRow } from './types.js';
 
-export function readSessionActivity(db: DatabaseSync, sessionIds?: readonly string[]) {
-  const bounds = db.prepare(`SELECT
-    (SELECT MIN(started_at) FROM invocations) AS first_invocation,
-    (SELECT MAX(created_at) FROM invocations WHERE duration_ms IS NOT NULL) AS last_invocation,
-    (SELECT MAX(created_at) FROM gate_results) AS last_gate,
-    (SELECT MAX(created_at) FROM safe_points WHERE current_record = 1) AS last_safe_point`).get()!;
-  return {
-    workBySession: new Map(db.prepare(`SELECT session_id, COUNT(*) AS count, SUM(cost_usd) AS cost FROM invocations
-      WHERE session_id IS NOT NULL ${sessionIds === undefined ? '' : 'AND session_id IN (SELECT value FROM json_each(?))'}
-      GROUP BY session_id`).all(...(sessionIds === undefined ? [] : [JSON.stringify(sessionIds)]))
-      .map(row => [str(row['session_id']), { count: num(row['count']), cost: num(row['cost']) }])),
-    firstInvocation: optStr(bounds['first_invocation']),
-    latestActivity: [optStr(bounds['last_invocation']), optStr(bounds['last_gate']), optStr(bounds['last_safe_point'])],
-  };
+export function readSessionWork(db: DatabaseSync, sessionIds: readonly string[]) {
+  return new Map(db.prepare(`SELECT session_id, COUNT(*) AS count, SUM(cost_usd) AS cost FROM invocations
+    WHERE session_id IN (SELECT value FROM json_each(?)) GROUP BY session_id`).all(JSON.stringify(sessionIds))
+    .map(row => [str(row['session_id']), { count: num(row['count']), cost: num(row['cost']) }]));
 }
 
 export function readSessionTotals(db: DatabaseSync) {
-  const row = db.prepare(`SELECT COUNT(*) AS session_count, MIN(s.started_at) AS first_session, MAX(s.ended_at) AS last_session,
-      COALESCE(SUM(MAX(0, ROUND((unixepoch(s.ended_at, 'subsec') - unixepoch(s.started_at, 'subsec')) * 1000))), 0) AS active_ms,
-      COALESCE(SUM(MAX(0, ROUND((unixepoch(s.started_at, 'subsec') - unixepoch(p.ended_at, 'subsec')) * 1000))), 0) AS paused_ms
-    FROM run_sessions s LEFT JOIN run_sessions p ON p.session_id = s.previous_session_id AND p.rowid < s.rowid`).get()!;
+  const row = db.prepare(`SELECT COUNT(*) AS session_count, COALESCE(SUM(duration_ms), 0) AS active_ms,
+      COALESCE(SUM(pause_before_ms), 0) AS paused_ms,
+      (SELECT started_at FROM run_sessions ORDER BY rowid LIMIT 1) AS first_start,
+      (SELECT COALESCE(ended_at, started_at) FROM run_sessions ORDER BY rowid DESC LIMIT 1) AS latest_event
+    FROM run_sessions`).get()!;
+  const first = optStr(row['first_start']);
+  const latest = optStr(row['latest_event']);
   return {
-    firstSession: optStr(row['first_session']), lastSession: optStr(row['last_session']),
+    calendarSpanMs: first && latest ? Math.max(0, Date.parse(latest) - Date.parse(first)) : 0,
     activeWallTimeMs: num(row['active_ms']), pausedTimeMs: num(row['paused_ms']), sessionCount: num(row['session_count']),
   };
 }

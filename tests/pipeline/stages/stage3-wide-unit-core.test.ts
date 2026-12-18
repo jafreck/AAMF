@@ -41,9 +41,8 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
         coalesceSmallTasks: false,
         // Configure wide-unit threshold to trigger cleanly on 3 parallel 400-line tasks (1200 total)
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
     });
 
     const events: string[] = [];
@@ -147,9 +146,8 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -279,9 +277,8 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     let libRsAtStepCEntry = '';
@@ -373,9 +370,8 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+      verification: { sampleRate: 0, maxTaskRetries: 3 },
     });
 
     // Coordinate deterministic concurrency:
@@ -557,9 +553,8 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'every-task', maxTaskRetries: 2 },
+      verification: { sampleRate: 1, maxTaskRetries: 2 },
     });
 
     let spinePrompt = '';

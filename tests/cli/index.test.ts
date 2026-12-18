@@ -442,7 +442,7 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
       const state = configured();
       const stateOutput = join(root, 'state.html');
       await state.cli.parseAsync(['visualize', '-c', 'cfg.json', '--output', stateOutput], { from: 'user' });
-      expect(stateLoader).toHaveBeenCalledWith(stateDir, 'wide-cli', {
+      expect(stateLoader).toHaveBeenCalledWith(stateDir, {
         maxConvergenceRounds: spec.verification.maxConvergenceRounds,
         wideUnitThresholds: thresholds,
       });

@@ -35,7 +35,7 @@ async function seed(root: string) {
   const original = fixture.spec;
   const spec = parseMigrationSpec({
     ...original,
-    verification: { ...original.verification, auditMode: 'every-task' },
+    verification: { ...original.verification, sampleRate: 1 },
     pipeline: { ...original.pipeline, wideUnit: { ...original.pipeline.wideUnit, minParallelWidth: 3, minEstimatedLines: 1000 } },
   });
   fixture.script.agent('architect', { stage: 1 }, () => ({

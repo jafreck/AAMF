@@ -34,9 +34,9 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 4 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 4 },
       agents: { runtime: 'replay', concurrency: 4 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -299,9 +299,9 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 3 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 3 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -487,9 +487,9 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
           commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle', timeoutMs: 300_000 },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -554,9 +554,9 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
           commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
         agents: { runtime: 'replay', concurrency: 2 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -646,12 +646,12 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBoundaryCheck: 'mock-boundary-check {unit}' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

@@ -2,7 +2,7 @@
  * `$0` Pre-Flight Readiness Checker (`runPreflight`).
  *
  * Verifies source directory, target Git repository health, host OS confinement
- * capability (failing closed when `pipeline.confinement.enabled` is true),
+ * capability (failing closed),
  * SCIP indexer availability, agent backend CLI/replay dir, and target
  * LanguagePack toolchain commands before spending any LLM tokens.
  *
@@ -16,8 +16,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { collectHoistedBinDirs } from '@jafreck/lore';
-import { resolveLanguageMetadata } from '../../languages/metadata.js';
-import { resolveTargetLanguagePack } from '../../languages/registry.js';
+import { resolveLanguagePack } from '../../languages/metadata.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import { SandboxService } from '../../workspace/sandbox.js';
 
@@ -109,9 +108,9 @@ export async function runPreflight(
   spec: MigrationSpec,
   options: PreflightOptions = {},
 ): Promise<PreflightReport> {
-  const configuredLanguages = [...(spec.source.languages ?? [spec.source.language]), spec.target.language];
+  const configuredLanguages = [...spec.source.language, spec.target.language];
   const toolchainDirs = configuredLanguages.flatMap((lang) =>
-    (resolveLanguageMetadata(lang, spec.languages).toolchainBinDirs ?? []).map((dir) => join(homedir(), dir)),
+    (resolveLanguagePack(lang, spec.languages).toolchainBinDirs ?? []).map((dir) => join(homedir(), dir)),
   );
   const which = options.whichFn ?? ((binary: string) => defaultWhich(binary, [], toolchainDirs));
   const checks: PreflightCheckResult[] = [];
@@ -164,38 +163,22 @@ export async function runPreflight(
           message: `Target Git repository at ${targetPath} is unhealthy: ${(err as Error).message}`,
         });
       }
-    } else if (spec.target.git.autoInit) {
+    } else {
       checks.push({
         name: 'target-git',
         ok: true,
         severity: 'info',
         message: `Target path ${targetPath} eligible for safe autoInit (operator files untouched)`,
       });
-    } else {
-      checks.push({
-        name: 'target-git',
-        ok: false,
-        severity: 'error',
-        message: `Target path ${targetPath} is not a Git repository and target.git.autoInit is false`,
-      });
     }
   }
 
-  // 3. Host OS confinement check (fails closed when enabled and unsupported)
-  const confinementEnabled = spec.pipeline.confinement.enabled;
-  if (!confinementEnabled) {
-    checks.push({
-      name: 'sandbox-confinement',
-      ok: true,
-      severity: 'warning',
-      message: 'OS-level confinement is disabled in spec.pipeline.confinement.enabled=false',
-    });
-  } else {
+  // 3. Host OS confinement is mandatory.
+  {
     const stateDir = resolve(spec.pipeline.stateDir);
     const sandbox =
       options.sandbox
       ?? new SandboxService({
-        confinementEnabled: true,
         protectedRoots: {
           operatorRoot: targetPath,
           gitDir: join(targetPath, '.git'),
@@ -219,7 +202,7 @@ export async function runPreflight(
           name: 'sandbox-confinement',
           ok: false,
           severity: 'error',
-          message: `OS confinement enabled but not actively enforced (mechanism=${res.mechanism}, platform=${res.platform})`,
+          message: `OS confinement is not actively enforced (mechanism=${res.mechanism}, platform=${res.platform})`,
           details: { mechanism: res.mechanism, platform: res.platform },
         });
       }
@@ -242,11 +225,11 @@ export async function runPreflight(
       message: 'SCIP indexer check skipped (--skip-index)',
     });
   } else {
-    const langs = spec.source.languages ?? [spec.source.language];
+    const langs = spec.source.language;
     const missing: string[] = [];
     const found: string[] = [];
     for (const lang of langs) {
-      const candidates = resolveLanguageMetadata(lang, spec.languages).scipIndexers;
+      const candidates = resolveLanguagePack(lang, spec.languages).scipIndexers;
       if (!candidates || candidates.length === 0) {
         found.push(`${lang} (custom/unspecified)`);
         continue;
@@ -321,7 +304,7 @@ export async function runPreflight(
   }
 
   // 6. Target LanguagePack toolchain / hydrated commands
-  const pack = resolveTargetLanguagePack(spec.target.language, spec.languages);
+  const pack = resolveLanguagePack(spec.target.language, spec.languages);
   const commandsToCheck = [
     ['build', spec.target.commands.build],
     ['test', spec.target.commands.test],

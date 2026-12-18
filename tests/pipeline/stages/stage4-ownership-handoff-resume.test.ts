@@ -34,9 +34,9 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 6, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 6, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -217,9 +217,9 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
           commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds, stage4ParallelWidth: 2 },
+        verification: { sampleRate: 0, maxConvergenceRounds, stage4ParallelWidth: 2 },
         agents: { runtime: 'replay', concurrency: 2 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
     const units: CompilationUnitSpec[] = [
@@ -406,9 +406,9 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

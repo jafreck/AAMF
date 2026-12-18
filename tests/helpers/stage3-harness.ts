@@ -195,7 +195,7 @@ export function createFakeSourceIndex(
         );
         const symMap = new Map<string, { id: number; fileId: number }>();
         for (const f of files) {
-          const fid = Number(insFile.run(f.path, spec.source.branch, spec.source.language).lastInsertRowid);
+          const fid = Number(insFile.run(f.path, spec.source.branch, spec.source.language[0]).lastInsertRowid);
           const sid = Number(insSym.run(fid, f.symbol, f.lines ?? 20, `int ${f.symbol}(int x)`).lastInsertRowid);
           symMap.set(f.symbol, { id: sid, fileId: fid });
         }
@@ -290,7 +290,6 @@ export function createStage3Harness(subdir: string) {
         },
       },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxTaskRetries: opts.maxTaskRetries ?? 2,
         ...(opts.offlineVerify !== undefined ? { offlineVerify: opts.offlineVerify } : {}),
@@ -300,7 +299,6 @@ export function createStage3Harness(subdir: string) {
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
     });
     const baseSandbox = createMockSandbox(

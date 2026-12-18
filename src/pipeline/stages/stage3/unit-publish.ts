@@ -88,7 +88,7 @@ export async function publishCertifiedUnit(
         cacheKey: ctx.cacheKey,
         signal: ctx.signal,
         subject: gateOutcome.certStatus,
-        getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit, branch.forkCommit),
+        getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit),
         buildUnitMeta: ({ dependencyVersions, resultTreeOid, unitVersion }) => ({
           status: gateOutcome.certStatus,
           unitVersion,

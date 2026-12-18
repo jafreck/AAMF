@@ -1,17 +1,34 @@
-import type { LanguagePackMetadata } from '../types.js';
+import type { LanguagePackDefinition } from '../types.js';
 import { preprocessorDirective } from '../build-directives.js';
 import { cargoTestOutput } from '../test-reporters.js';
 import { cargoManifest } from '../manifest-formats.js';
 import { cargoDependencyGraph } from './cargo-dependency-graph.js';
+import { applyCargoOfflineVerifyFlag, cargoVerificationLockfile, relaxRustDeadCodeLintCommand, scopeRustUnitLintCommand } from '../lint-policy.js';
+import { syncRustModuleTree } from '../rust-module-sync.js';
+import { scaffoldRust } from '../scaffolders.js';
+import { buildRustScopedTestCommand, buildRustSerialTestCommand } from '../test-policy.js';
+import { mergeRustBarrelWiring, resolveRustModuleCandidates } from '../wiring/rust-barrel.js';
+import { mergeCargoManifestWiring } from '../wiring/manifest-hooks.js';
 
 const cFamilySyntax = {
   buildProfileDirective: preprocessorDirective,
-} satisfies Partial<LanguagePackMetadata>;
+};
 
 /** Systems-oriented built-in Language Pack metadata (Rust, C++, C, Zig, Objective-C). */
-export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
+export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'rust',
+    scaffold: scaffoldRust,
+    syncModuleTree: syncRustModuleTree,
+    relaxDeadCodeLintCommand: relaxRustDeadCodeLintCommand,
+    scopeUnitLintCommand: scopeRustUnitLintCommand,
+    mergeBarrelWiring: mergeRustBarrelWiring,
+    mergeManifestWiring: mergeCargoManifestWiring,
+    buildSerialTestCommand: buildRustSerialTestCommand,
+    buildScopedTestCommand: buildRustScopedTestCommand,
+    verificationLockfile: cargoVerificationLockfile,
+    resolveModuleCandidates: resolveRustModuleCandidates,
+    applyOfflineVerifyFlag: applyCargoOfflineVerifyFlag,
     aliases: ['rs'],
     sourceExtension: '.rs',
     usesSrcSubdir: true,

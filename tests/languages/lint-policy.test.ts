@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  relaxDeadCodeLintCommand,
   relaxRustDeadCodeLintCommand,
-  resolveTargetLanguagePack,
+  resolveLanguagePack,
   scopeRustUnitLintCommand,
-  scopeUnitLintCommand,
 } from '../../src/languages/index.js';
 
 describe('Language Pack lint policy', () => {
@@ -129,20 +127,21 @@ describe('Language Pack lint policy', () => {
 
   describe('registry dispatch across language packs', () => {
     it('wires Rust pack hooks and passes through undefined for packs without lint-policy hooks', () => {
-      const rustPack = resolveTargetLanguagePack('rs');
+      const rustPack = resolveLanguagePack('rs');
       expect(rustPack.relaxDeadCodeLintCommand).toBe(relaxRustDeadCodeLintCommand);
       expect(rustPack.scopeUnitLintCommand).toBe(scopeRustUnitLintCommand);
 
       expect(
-        relaxDeadCodeLintCommand('rust', 'cargo clippy --workspace -- -D warnings'),
+        rustPack.relaxDeadCodeLintCommand?.('cargo clippy --workspace -- -D warnings'),
       ).toBe('cargo clippy --workspace -- -D warnings -A dead_code');
       expect(
-        scopeUnitLintCommand('rust', 'cargo clippy --workspace -- -D warnings', 'sqlite-core'),
+        rustPack.scopeUnitLintCommand?.('cargo clippy --workspace -- -D warnings', 'sqlite-core'),
       ).toBe('cargo clippy -p sqlite-core -- -D warnings');
 
       for (const lang of ['typescript', 'python', 'go', 'csharp']) {
-        expect(relaxDeadCodeLintCommand(lang, 'cargo clippy --workspace -- -D warnings')).toBeUndefined();
-        expect(scopeUnitLintCommand(lang, 'cargo clippy --workspace -- -D warnings', 'pkg')).toBeUndefined();
+        const pack = resolveLanguagePack(lang);
+        expect(pack.relaxDeadCodeLintCommand).toBeUndefined();
+        expect(pack.scopeUnitLintCommand).toBeUndefined();
       }
     });
   });

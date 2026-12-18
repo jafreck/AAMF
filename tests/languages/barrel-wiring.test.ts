@@ -4,12 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  BUILT_IN_BARREL_WIRING_MERGERS,
   mergePythonBarrelWiring,
   mergeRustBarrelWiring,
   mergeTypeScriptBarrelWiring,
   normalizeRustTopLevelModuleIdent,
-  resolveTargetLanguagePack,
+  resolveLanguagePack,
 } from '../../src/languages/index.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { Logger } from '../../src/logging/logger.js';
@@ -31,17 +30,10 @@ afterEach(async () => {
 
 describe('LanguagePack.mergeBarrelWiring registry wiring', () => {
   it('registers built-in barrel mergers for rust, typescript, javascript, and python', () => {
-    expect(resolveTargetLanguagePack('rust').mergeBarrelWiring).toBe(mergeRustBarrelWiring);
-    expect(resolveTargetLanguagePack('typescript').mergeBarrelWiring).toBe(mergeTypeScriptBarrelWiring);
-    expect(resolveTargetLanguagePack('javascript').mergeBarrelWiring).toBe(mergeTypeScriptBarrelWiring);
-    expect(resolveTargetLanguagePack('python').mergeBarrelWiring).toBe(mergePythonBarrelWiring);
-    expect(resolveTargetLanguagePack('go').mergeBarrelWiring).toBeUndefined();
-    expect(Object.keys(BUILT_IN_BARREL_WIRING_MERGERS).sort()).toEqual([
-      'javascript',
-      'python',
-      'rust',
-      'typescript',
-    ]);
+    expect(resolveLanguagePack('rust').mergeBarrelWiring).toBe(mergeRustBarrelWiring);
+    expect(resolveLanguagePack('typescript').mergeBarrelWiring).toBe(mergeTypeScriptBarrelWiring);
+    expect(resolveLanguagePack('javascript').mergeBarrelWiring).toBe(mergeTypeScriptBarrelWiring);
+    expect(resolveLanguagePack('python').mergeBarrelWiring).toBe(mergePythonBarrelWiring);
   });
 });
 
@@ -439,17 +431,16 @@ describe('mergePythonBarrelWiring', () => {
   });
 });
 
-describe('applyDeclarativeWiring generic fallback', () => {
+describe('applyDeclarativeWiring with a generic pack', () => {
   it('deduplicates exports by normalized line and never injects // module: comments for packs without mergeBarrelWiring', async () => {
     const dir = await makeTempDir('generic-barrel');
-    const customPack = resolveTargetLanguagePack('zig', {
+    const customPack = resolveLanguagePack('zig', {
       zig: {
         sourceExtension: '.zig',
         usesSrcSubdir: true,
         unitRootBarrels: ['src/root.zig'],
       },
     });
-    expect(customPack.mergeBarrelWiring).toBeUndefined();
 
     const unitDir = join(dir, 'pkg');
     mkdirSync(join(unitDir, 'src'), { recursive: true });

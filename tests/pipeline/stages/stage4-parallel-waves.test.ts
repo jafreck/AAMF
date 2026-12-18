@@ -38,9 +38,9 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -165,9 +165,9 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -299,9 +299,9 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const script = createScriptedSandbox('clean wave merge with a test regression', {
       agents: [
@@ -446,9 +446,9 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -566,9 +566,9 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -669,9 +669,9 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

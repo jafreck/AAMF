@@ -96,11 +96,6 @@ const mergeOutcomesSchema = z.array(z.object({
   status: z.enum(['merged', 'conflicted', 'regressed', 'no-edits', 'failed', 'completed']),
 }));
 
-const wavePackagesSchema = z.array(z.object({
-  id: z.string(),
-  status: z.enum(['pending', 'promoted', 'failed']),
-}));
-
 function waveSummary(wave: ActivitySpanRow, spans: readonly ActivitySpanRow[], invocations: readonly InvocationLedgerRow[]): Stage4WaveSummary {
   const spansById = new Map(spans.map(span => [span.spanId, span]));
   const chain: ActivitySpanRow[] = [];
@@ -111,6 +106,9 @@ function waveSummary(wave: ActivitySpanRow, spans: readonly ActivitySpanRow[], i
   const workerByCluster = new Map<string, ActivitySpanRow>();
   let merge: ActivitySpanRow | undefined;
   for (const attempt of chain) {
+    for (const entry of mergeOutcomesSchema.parse(attempt.meta?.['outcomes'] ?? [])) {
+      outcomes.set(entry.clusterId, entry.status);
+    }
     const children = spans.filter(span => span.parentSpanId === attempt.spanId);
     for (const child of children.filter(span => span.kind === 'stage4-wave-worker')) {
       const clusterId = stringField(child, 'clusterId') ?? child.spanId;
@@ -123,10 +121,6 @@ function waveSummary(wave: ActivitySpanRow, spans: readonly ActivitySpanRow[], i
       for (const entry of mergeOutcomesSchema.parse(attemptMerge.meta?.['outcomes'] ?? [])) {
         outcomes.set(entry.clusterId, entry.status);
       }
-    }
-    for (const pkg of wavePackagesSchema.parse(attempt.meta?.['packages'] ?? [])) {
-      if (pkg.status === 'promoted') outcomes.set(pkg.id, 'merged');
-      if (pkg.status === 'failed' && !outcomes.has(pkg.id)) outcomes.set(pkg.id, 'failed');
     }
   }
   const workers = [...workerByCluster.values()].map(worker => {
@@ -151,7 +145,7 @@ function waveSummary(wave: ActivitySpanRow, spans: readonly ActivitySpanRow[], i
     runningCount: workers.filter(worker => worker.status === 'running').length,
     promotedCount: [...outcomes.values()].filter(status => status === 'merged').length,
     skippedCount: [...outcomes.values()].filter(status => status === 'conflicted' || status === 'regressed').length,
-    mergeStatus: merge?.status === 'ok' ? 'completed' : merge?.status === 'failed' ? 'failed' : 'pending',
+    mergeStatus: merge === undefined ? 'pending' : merge.status === 'running' ? 'merging' : merge.status === 'ok' ? 'completed' : merge.status,
     workers,
   };
 }

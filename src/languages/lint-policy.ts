@@ -7,7 +7,7 @@
  * @module languages/lint-policy
  */
 
-import type { LanguageRelaxDeadCodeLintFn, LanguageScopeUnitLintFn } from './types.js';
+import type { VerificationLockfileCommand } from './types.js';
 import { isShellSafePackageName } from './unit-manifest.js';
 
 export interface ShellToken {
@@ -297,10 +297,41 @@ export function scopeRustUnitLintCommand(
   return `${trimmed.slice(0, workspaceToken.start)}-p ${packageName}${trimmed.slice(workspaceToken.end)}`;
 }
 
-export const BUILT_IN_DEAD_CODE_LINT_RELAXERS: Readonly<Record<string, LanguageRelaxDeadCodeLintFn>> = {
-  rust: relaxRustDeadCodeLintCommand,
-};
+const CARGO_GLOBAL_VALUE_OPTION = String.raw`(?:--(?:color|config)|-[CZ])\s+(?:"[^"]*"|'[^']*'|\S+)`;
+const CARGO_GLOBAL_FLAG = String.raw`-[^\s=-][^\s]*|--[^\s=]+(?:=\S+)?`;
+const CARGO_OFFLINE_SEGMENT_RE = new RegExp(
+  String.raw`^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)`
+  + String.raw`(cargo(?:\s+\+[\w.-]+)?(?:\s+(?:${CARGO_GLOBAL_VALUE_OPTION}|${CARGO_GLOBAL_FLAG}))*\s+(?:build|test|clippy|check)(?:\s.*)?)$`,
+);
 
-export const BUILT_IN_UNIT_LINT_SCOPERS: Readonly<Record<string, LanguageScopeUnitLintFn>> = {
-  rust: scopeRustUnitLintCommand,
-};
+function appendOfflineToCargoSegment(segment: string): string {
+  if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
+  const cargoMatch = CARGO_OFFLINE_SEGMENT_RE.exec(segment);
+  if (!cargoMatch) return segment;
+  const prefix = cargoMatch[1]!;
+  const cargoCmd = cargoMatch[2]!;
+  const sepIdx = cargoCmd.indexOf(' -- ');
+  if (sepIdx >= 0) return `${prefix}${cargoCmd.slice(0, sepIdx)} --offline${cargoCmd.slice(sepIdx)}`;
+  return `${prefix}${cargoCmd} --offline`;
+}
+
+export function applyCargoOfflineVerifyFlag(command: string): string {
+  return command.split(/(\s*(?:&&|\|\||;)\s*)/)
+    .map((part, idx) => (idx % 2 === 0 ? appendOfflineToCargoSegment(part) : part))
+    .join('');
+}
+
+export function cargoVerificationLockfile(commands: readonly (string | undefined)[]): VerificationLockfileCommand | undefined {
+  for (const command of commands) {
+    const tokens = command && parseSimpleShellCommand(command);
+    if (!tokens) continue;
+    const cargo = findCargoSubcommand(tokens, 'build') ?? findCargoSubcommand(tokens, 'test');
+    if (!cargo || cargo.cargoIndex !== 0 || tokens.some(token => /^(?:--manifest-path|--lockfile-path)(?:=|$)/.test(token.value))) continue;
+    return {
+      command: tokens[0]!.value,
+      args: [...tokens.slice(1, cargo.subcommandIndex).map(token => token.value), 'update', '--workspace', '--offline'],
+      manifest: 'Cargo.toml',
+      lockfile: 'Cargo.lock',
+    };
+  }
+}

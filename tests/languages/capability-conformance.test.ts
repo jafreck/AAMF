@@ -5,9 +5,8 @@ import {
   isProtectedManifestFilename,
   listBuiltInLanguageIds,
   resolveGenericModuleCandidates,
-  resolveModuleCandidatesForPack,
   resolveRustModuleCandidates,
-  resolveTargetLanguagePack,
+  resolveLanguagePack,
   type LanguagePack,
   type LanguagePackOverrides,
 } from '../../src/languages/index.js';
@@ -31,7 +30,7 @@ afterEach(async () => {
 describe('Language Pack capability conformance', () => {
   it('lets pack capabilities drive manifest policy for a new ecosystem', async () => {
     const pack: LanguagePack = {
-      ...resolveTargetLanguagePack('toy', { toy: { sourceExtension: '.toy', manifestNames: ['Toy.toml', 'Toy.lock'] } }),
+      ...resolveLanguagePack('toy', { toy: { sourceExtension: '.toy', manifestNames: ['Toy.toml', 'Toy.lock'] } }),
       manifestFormats: [{
         name: 'Toy.toml',
         generatedLockfiles: ['Toy.lock'],
@@ -56,7 +55,7 @@ describe('Language Pack capability conformance', () => {
     expect(ids.length).toBeGreaterThanOrEqual(20);
 
     for (const id of ids) {
-      const pack = resolveTargetLanguagePack(id);
+      const pack = resolveLanguagePack(id);
       expect(pack.id).toBe(id);
       expect(pack.sourceExtension.startsWith('.')).toBe(true);
       expect(pack.estimatedLinesPerStub).toBeGreaterThanOrEqual(1);
@@ -77,7 +76,7 @@ describe('Language Pack capability conformance', () => {
 
       // Every built-in pack resolves a simple module reference to normalized exact + dir candidates
       const prefixBases = pack.usesSrcSubdir ? ['units/u/src', 'units/u'] : ['units/u'];
-      const candidates = resolveModuleCandidatesForPack(pack, 'alpha', prefixBases);
+      const candidates = pack.resolveModuleCandidates('alpha', prefixBases);
       expect(candidates).toBeDefined();
       expect(candidates!.exact).toContain(
         `${prefixBases[0]}/alpha${pack.sourceExtension}`,
@@ -86,17 +85,17 @@ describe('Language Pack capability conformance', () => {
     }
 
     // Rust-specific module-candidate hook semantics (raw idents, nested paths, reserved names)
-    const rustPack = resolveTargetLanguagePack('rust');
+    const rustPack = resolveLanguagePack('rust');
     expect(rustPack.resolveModuleCandidates).toBe(resolveRustModuleCandidates);
-    expect(resolveModuleCandidatesForPack(rustPack, 'pub mod r#type;', ['crates/u/src'])).toEqual({
+    expect(rustPack.resolveModuleCandidates('pub mod r#type;', ['crates/u/src'])).toEqual({
       exact: ['crates/u/src/type.rs', 'crates/u/src/type/mod.rs'],
       dirs: ['crates/u/src/type'],
     });
-    expect(resolveModuleCandidatesForPack(rustPack, 'parse::part_01', ['crates/u/src'])).toEqual({
+    expect(rustPack.resolveModuleCandidates('parse::part_01', ['crates/u/src'])).toEqual({
       exact: ['crates/u/src/parse.rs', 'crates/u/src/parse/mod.rs'],
       dirs: ['crates/u/src/parse'],
     });
-    expect(resolveModuleCandidatesForPack(rustPack, 'lib', ['crates/u/src'])).toBeUndefined();
+    expect(rustPack.resolveModuleCandidates('lib', ['crates/u/src'])).toBeUndefined();
     expect(resolveGenericModuleCandidates('.py', '   ', ['pkg'])).toBeUndefined();
   });
 
@@ -119,7 +118,7 @@ describe('Language Pack capability conformance', () => {
       },
     };
 
-    const toyPack = resolveTargetLanguagePack('toy', customPacks);
+    const toyPack = resolveLanguagePack('toy', customPacks);
     expect(toyPack.id).toBe('toy-lang');
     expect(toyPack.requiresExplicitBarrelIntegration).toBe(false);
     expect(toyPack.dropLeafWiringModules).toBe(false);
@@ -172,7 +171,7 @@ describe('Language Pack capability conformance', () => {
         dropLeafWiringModules: true,
       },
     };
-    const globToyPack = resolveTargetLanguagePack('toy-lang', globToyOverrides);
+    const globToyPack = resolveLanguagePack('toy-lang', globToyOverrides);
     expect(
       migrationPolicy.unit.skipWideIntegration({
         zeroSpine: true,
@@ -241,7 +240,7 @@ describe('Language Pack capability conformance', () => {
       source: { path: sourceDir, language: 'toy' },
       target: { outputPath: join(root, 'target'), language: 'toy-lang' },
       agents: { runtime: 'replay', replayDir },
-      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+      pipeline: { stateDir: join(root, 'state') },
       languages: customPacks,
     });
     const lookedUpBins: string[] = [];

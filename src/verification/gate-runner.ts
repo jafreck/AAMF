@@ -29,16 +29,6 @@ export function withVerificationTree(result: GateResult, verificationTreeOid: st
   return { ...result, evidence: { ...result.evidence, verificationTreeOid } };
 }
 
-function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string): boolean {
-  if (!waivers || waivers.length === 0) return false;
-  const accepted = new Set<string>(['*', 'zero-tests:*', `zero-tests:${gateName}`]);
-  if (scope) {
-    accepted.add(scope);
-    accepted.add(`zero-tests:${scope}`);
-  }
-  return waivers.some((w) => accepted.has(w.scope));
-}
-
 const isNonEmptyStrings = (v: unknown): boolean =>
   Array.isArray(v) && v.some((item) => typeof item === 'string' && item.trim().length > 0);
 
@@ -56,7 +46,8 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
     const [discovered, passed, failed, skipped] = counts.map((key) => ev[key]);
     const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
     const reportStatus = ev['testEvidenceStatus'] ?? 'missing';
-    const waived = hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope);
+    const waiverScope = `zero-tests:${policy.waiverScope ?? result.gateName}`;
+    const waived = discovered === 0 && policy.waivers?.some(waiver => waiver.scope === waiverScope);
     if (failed !== undefined && (!isCount(failed) || failed > 0)) {
       added.push({ id: `positive-evidence:tests-failed:${result.gateName}`, severity: 'critical', category: 'test-failure', message: `Executable test gate '${result.gateName}' claimed pass with testsFailed=${JSON.stringify(failed)}` });
     }

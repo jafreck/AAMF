@@ -267,7 +267,6 @@ export class MigrationVisualizerServer {
       && marker.runId === this.currentSnapshot.runId && marker.revision === this.currentSnapshot.revision) return;
     this.refreshInFlight = (async () => {
       const result = await projectRunStateWithAvailability(dir, {
-        fallbackProjectName: this.projectName,
         maxConvergenceRounds: this.maxConvergenceRounds,
         wideUnitThresholds: this.wideUnitThresholds,
       });

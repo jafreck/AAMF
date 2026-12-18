@@ -52,11 +52,10 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, files);
@@ -380,11 +379,10 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     let depAV2Commit = '';

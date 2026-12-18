@@ -36,17 +36,16 @@ describe.concurrent('Stage 4 partial shard convergence', () => {
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBoundaryCheck: 'mock-boundary-check {unit}' },
       },
       oracle: { verifyCommand: 'verify-oracle' },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxConvergenceRounds: 4,
         stage4ParallelWidth: 2,
       },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

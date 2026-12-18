@@ -471,9 +471,7 @@ export const Stage5FlowStateSchema = z.object({
   openFindings: z.array(GateFindingSchema).default([]),
   invalidFindings: z.array(Stage5InvalidFindingSchema).default([]),
   discoveryPass: z.number().int().nonnegative().default(0),
-  discoveryDone: z.boolean().default(false),
-  pass1StartTree: z.string().min(1).optional(),
-  pass1PromotedEdits: z.boolean().default(false),
+  lastDiscoveryTree: z.string().min(1).optional(),
   preRoundTree: z.string().min(1).optional(),
   needsConfirmation: z.boolean().default(false),
   confirmationCheckedFiles: z.array(z.string()).default([]),
@@ -617,7 +615,10 @@ export const PromotionReceiptSchema = z.object({
   wiringPaths: z.array(z.string().min(1)),
   gateEvidence: z.array(GateResultSchema),
   /** Per-package edits staged before a repair wave's combined verification. */
-  repairPackageFiles: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
+  remediation: z.object({
+    batchId: z.string().min(1),
+    packageFiles: z.record(z.string().min(1), z.array(z.string().min(1))),
+  }).strict().optional(),
   /** Crash-recovery metadata embedded on `unit-publish` and `api-evolution` receipts. */
   unitMeta: ReceiptUnitMetadataSchema.optional(),
   timestamp: z.string().min(1),

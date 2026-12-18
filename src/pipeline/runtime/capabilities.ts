@@ -162,7 +162,7 @@ export interface PlanReadContext {
 }
 
 export interface PolicyContext {
-  readonly migrationPolicy?: MigrationPolicy;
+  readonly migrationPolicy: MigrationPolicy;
 }
 
 export interface MergeQueueContext {

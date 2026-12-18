@@ -113,7 +113,6 @@ export interface RunShardedCrossUnitAuditInput {
   readonly attempt: number;
   readonly discoveryPass?: number;
   readonly invalidFindings?: readonly Stage5InvalidFinding[];
-  readonly onlyInvalidatedSinceTree?: string;
   readonly auditSpanId?: string;
 }
 
@@ -511,7 +510,7 @@ function aggregateShardOutcomes(
 }
 
 export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditInput): Promise<GateResult> {
-  const { ctx, commitOid, treeOid, scopeLabel, auditState, attempt, onlyInvalidatedSinceTree, auditSpanId } = input;
+  const { ctx, commitOid, treeOid, scopeLabel, auditState, attempt, auditSpanId } = input;
   const overallStart = Date.now();
   const effectivePass = input.discoveryPass ?? 1;
   const changedFilesCache = new Map<string, ReadonlySet<string>>();
@@ -533,25 +532,12 @@ export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditIn
     effectivePass,
   };
 
-  const pass2ChangedFiles = onlyInvalidatedSinceTree
-    ? await getChangedFilesSince(onlyInvalidatedSinceTree)
-    : undefined;
-
   const planned: PlannedShard[] = await Promise.all(
     auditState.shards.map(async (shard) => {
       const state = auditState.shardStates.get(shard.id)!;
-      if (pass2ChangedFiles !== undefined) {
-        const invalidated = didChangesInvalidateShard(
-          shard,
-          pass2ChangedFiles,
-          auditState.allUnitTargetPaths,
-          state.lastCheckedFiles,
-        );
-        return { shard, state, active: !state.lastPassed || invalidated };
-      }
       const changedFiles = await getChangedFilesSince(state.lastAuditedTree);
       const active =
-        state.discoveryPassesRun === 0
+        !state.lastAuditedTree
         || !state.lastPassed
         || didChangesInvalidateShard(shard, changedFiles, auditState.allUnitTargetPaths, state.lastCheckedFiles);
       return { shard, state, active };

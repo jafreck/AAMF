@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { FlowRunner, PriorityWorkerPool } from '@cadre-dev/framework/flow';
-import type { WorkPriorityKey } from '../../../src/analysis/migration-scheduling.js';
+import { computeStage3SchedulePriorities, type WorkPriorityKey } from '../../../src/analysis/migration-scheduling.js';
 import { createStage3WorkerPool, runReadyUnits } from '../../../src/pipeline/stages/stage3/ready-units.js';
 import { makePlan, makeTask } from '../../helpers/migration-scheduling.js';
 import { awaitSignal } from '../../helpers/test-signals.js';
@@ -41,7 +41,7 @@ describe('pipeline/stage3 ready units', () => {
         order.push(unit.id);
         return `certified:${unit.id}`;
       },
-      { concurrency: 2 },
+      { concurrency: 2, schedulePriorities: computeStage3SchedulePriorities(plan) },
     );
 
     expect(maxConcurrentRoots).toBe(2);
@@ -71,7 +71,7 @@ describe('pipeline/stage3 ready units', () => {
       const results = await runReadyUnits(plan, async (unit) => {
         order.push(unit.id);
         return unit.id;
-      }, { concurrency: 1, preCompletedUnitIds: new Set(['already-done']) });
+      }, { concurrency: 1, preCompletedUnitIds: new Set(['already-done']), schedulePriorities: computeStage3SchedulePriorities(plan) });
       expect(order).toEqual(['root', 'newly-ready', 'sink', 'low']);
       expect([...results.keys()]).toEqual(order);
       expect(runner).toHaveBeenCalledOnce();
@@ -92,7 +92,8 @@ describe('pipeline/stage3 ready units', () => {
       [],
     );
     const failed = new Error('migration unit failed');
-    await expect(runReadyUnits(plan, async () => { throw failed; }, { concurrency: 1 })).rejects.toBe(failed);
+    const options = { concurrency: 1, schedulePriorities: computeStage3SchedulePriorities(plan) };
+    await expect(runReadyUnits(plan, async () => { throw failed; }, options)).rejects.toBe(failed);
 
     const controller = new AbortController();
     const entered = Promise.withResolvers<void>();
@@ -101,7 +102,7 @@ describe('pipeline/stage3 ready units', () => {
       entered.resolve();
       await release.promise;
       return 'late';
-    }, { concurrency: 1, signal: controller.signal });
+    }, { ...options, signal: controller.signal });
     try {
       await awaitSignal(entered.promise, 'the running unit before abort');
       controller.abort();

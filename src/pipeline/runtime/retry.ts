@@ -6,7 +6,6 @@
  */
 
 import type { Logger } from '../../logging/logger.js';
-import { getMigrationPolicy } from '../../policy/index.js';
 import type { MigrationSpec, UnitCertificate } from '../../spec/index.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
 import type { ObligationRecord } from '../../spec/contracts.js';
@@ -79,7 +78,7 @@ function cleanupRetryObligations(
   recoveryId?: string,
 ): void {
   if (!ctx.frozenPlan) throw new Error('Cannot clean retry obligations without a frozen plan');
-  const policy = getMigrationPolicy(ctx);
+  const policy = ctx.migrationPolicy;
   const sourceFiles = policy.retry.sourceFiles(ctx.frozenPlan, invalidatedUnits);
   const existing = ctx.obligationLedger.list();
   const pending = new ObligationLedger({ initialRecords: existing });
@@ -131,7 +130,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
 
       const taskById = new Map(plan.tasks.map((t) => [t.id, t]));
       const { receipts } = resources.ledger.listActiveLineReceipts();
-      const policy = getMigrationPolicy(resources.ctx);
+      const policy = resources.ctx.migrationPolicy;
       const invalidation = policy.retry.invalidation(plan, targetId, receipts);
       const invalidatedTasks = invalidation.tasks;
       const invalidatedUnits = invalidation.units;

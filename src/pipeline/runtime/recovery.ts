@@ -195,7 +195,6 @@ function restoreRecoveredWork(ctx: PipelineContext): void {
     registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
       charterMd: ctx.charterMd,
       patternsMd: ctx.patternsMd,
-      fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
     });
   }
 

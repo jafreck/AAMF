@@ -13,9 +13,10 @@
 import { posix } from 'node:path';
 import type {
   LanguageBuildMarker,
-  LanguageCacheSeed,
   LanguageDefaultCommands,
   LanguageManifestFormat,
+  LanguagePack,
+  LanguagePackDefinition,
   LanguagePackMetadata,
   LanguagePackOverride,
   LanguagePackOverrides,
@@ -24,6 +25,8 @@ import type {
 import { SYSTEMS_LANGUAGE_PACKS } from './packs/systems.js';
 import { MANAGED_LANGUAGE_PACKS } from './packs/managed.js';
 import { SCRIPTING_LANGUAGE_PACKS } from './packs/scripting.js';
+import { scaffoldGeneric } from './scaffolders.js';
+import { mergeGenericBarrelWiring, resolveGenericModuleCandidates } from './wiring/generic-barrel.js';
 
 /** Shared OS / editor / environment `.gitignore` block appended to every template. */
 export const COMMON_GITIGNORE = `
@@ -87,7 +90,7 @@ export const GENERIC_MANIFEST_NAMES: readonly string[] = [
 ];
 
 /** Built-in declarative language pack definitions. */
-export const BUILT_IN_LANGUAGE_METADATA: readonly LanguagePackMetadata[] = [
+export const BUILT_IN_LANGUAGE_METADATA: readonly LanguagePackDefinition[] = [
   ...SYSTEMS_LANGUAGE_PACKS,
   ...MANAGED_LANGUAGE_PACKS,
   ...SCRIPTING_LANGUAGE_PACKS,
@@ -107,7 +110,7 @@ export function generatedLockfileNames(pack?: Pick<LanguagePackMetadata, 'manife
   return [...new Set([...builtInManifestFormats, ...(pack?.manifestFormats ?? [])].flatMap((format) => format.generatedLockfiles ?? []))];
 }
 
-const BUILT_IN_BY_KEY = new Map<string, LanguagePackMetadata>();
+const BUILT_IN_BY_KEY = new Map<string, LanguagePackDefinition>();
 for (const pack of BUILT_IN_LANGUAGE_METADATA) {
   BUILT_IN_BY_KEY.set(pack.id, pack);
   for (const alias of pack.aliases) {
@@ -168,13 +171,6 @@ function mergeDefaultCommands(
 }
 
 
-function mergeCacheSeed(
-  base: LanguageCacheSeed | undefined,
-  override: LanguageCacheSeed | undefined,
-): LanguageCacheSeed | undefined {
-  return override ?? base;
-}
-
 function normalizeExtension(ext: string): string {
   const trimmed = ext.trim();
   if (!trimmed) return '.txt';
@@ -201,17 +197,17 @@ export function normalizeLanguageId(
  * `languages.<id>` override on top of the built-in pack (or synthesizing a
  * sensible generic pack for brand-new languages).
  */
-export function resolveLanguageMetadata(
+export function resolveLanguagePack(
   language: string,
   customPacks?: LanguagePackOverrides,
-): LanguagePackMetadata {
+): LanguagePack {
   const trimmed = language.trim();
   const key = trimmed.toLowerCase();
   const builtIn = BUILT_IN_BY_KEY.get(key);
   const customMatch = findCustomOverride(language, builtIn, customPacks);
   const override = customMatch?.override;
 
-  const base: LanguagePackMetadata = builtIn ?? {
+  const base: LanguagePackDefinition = builtIn ?? {
     id: customMatch?.key ?? key,
     aliases: [],
     sourceExtension: `.${trimmed}`,
@@ -225,8 +221,19 @@ export function resolveLanguageMetadata(
     targetIndexExcludeGlobs: [],
   };
 
-  if (!override) return base;
+  const pack = override ? mergePackMetadata(base, override) : base;
+  const { sourceExtension } = pack;
+  return {
+    ...pack,
+    scaffold: pack.scaffold ?? scaffoldGeneric,
+    mergeBarrelWiring: pack.mergeBarrelWiring ?? mergeGenericBarrelWiring,
+    resolveModuleCandidates: pack.resolveModuleCandidates
+      ?? ((module, prefixes) => resolveGenericModuleCandidates(sourceExtension, module, prefixes)),
+    applyOfflineVerifyFlag: pack.applyOfflineVerifyFlag ?? ((command) => command),
+  };
+}
 
+function mergePackMetadata(base: LanguagePackDefinition, override: LanguagePackOverride): LanguagePackDefinition {
   const mergeUnique = (a: readonly string[], b?: readonly string[]): readonly string[] => (
     b ? [...new Set([...a, ...b])] : a
   );
@@ -259,7 +266,7 @@ export function resolveLanguageMetadata(
     scaffoldCommand: override.scaffoldCommand ?? base.scaffoldCommand,
     promptHints: mergePromptHints(base.promptHints, override.promptHints),
     defaultCommands: mergeDefaultCommands(base.defaultCommands, override.defaultCommands),
-    cacheSeed: mergeCacheSeed(base.cacheSeed, override.cacheSeed),
+    cacheSeed: override.cacheSeed ?? base.cacheSeed,
   };
 }
 
@@ -271,7 +278,7 @@ export function renderGitignoreForLanguage(
   language: string,
   customPacks?: LanguagePackOverrides,
 ): string {
-  const pack = resolveLanguageMetadata(language, customPacks);
+  const pack = resolveLanguagePack(language, customPacks);
   if (!pack.gitignoreSection) return COMMON_GITIGNORE;
   return `${pack.gitignoreSection}\n${COMMON_GITIGNORE}`;
 }
@@ -282,7 +289,7 @@ function collectAllPacks(customPacks?: LanguagePackOverrides): LanguagePackMetad
   const packs: LanguagePackMetadata[] = [...BUILT_IN_LANGUAGE_METADATA];
   if (customPacks) {
     for (const key of Object.keys(customPacks)) {
-      packs.push(resolveLanguageMetadata(key, customPacks));
+      packs.push(resolveLanguagePack(key, customPacks));
     }
   }
   return packs;
@@ -421,11 +428,11 @@ export function getTargetIndexExcludeGlobs(
     'obj/**',
   ]);
   if (targetLanguage) {
-    const pack = resolveLanguageMetadata(targetLanguage, customPacks);
+    const pack = resolveLanguagePack(targetLanguage, customPacks);
     for (const glob of pack.targetIndexExcludeGlobs) globs.add(glob);
   } else if (customPacks) {
     for (const key of Object.keys(customPacks)) {
-      const pack = resolveLanguageMetadata(key, customPacks);
+      const pack = resolveLanguagePack(key, customPacks);
       for (const glob of pack.targetIndexExcludeGlobs) globs.add(glob);
     }
   }

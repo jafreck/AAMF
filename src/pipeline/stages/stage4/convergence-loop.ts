@@ -7,7 +7,6 @@
 
 import { join } from 'node:path';
 import { loop, step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/framework/flow';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import type {
   GateResult,
   Stage4FlowState,
@@ -73,7 +72,7 @@ export interface Stage4ConvergenceLoopDeps {
 export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): FlowNode<PipelineContext> {
   const { ctx, scopeLabel, generation, rounds, hasCacheSeed, stage4DiagRoot, integration, currentTip, holder, checkpointState, writeRoundDiagnostics } = deps;
   const { maxAttempts, priorRounds } = rounds;
-  const { repair } = getMigrationPolicy(ctx);
+  const { repair } = ctx.migrationPolicy;
 
   return loop<PipelineContext>({
     id: 'stage4-convergence-loop',

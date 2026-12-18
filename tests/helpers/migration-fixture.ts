@@ -20,7 +20,7 @@ export async function writeFixture(root: string, file: string, content: string):
 
 export async function createMigrationFixture(
   root: string, language: 'typescript' | 'javascript' = 'typescript', seedSource = true,
-  auditMode: 'every-task' | 'risk-gated' = 'risk-gated',
+  sampleRate = 0,
 ) {
   const sourcePath = join(root, 'source');
   const targetPath = join(root, 'target');
@@ -36,13 +36,17 @@ export async function createMigrationFixture(
     target: {
       outputPath: targetPath,
       language,
-      commands: { build: 'fixture-build', unitBuild: 'fixture-build {unit}', test: 'fixture-test', unitTest: 'fixture-test {unit}', testRunner: 'vitest', lint: 'fixture-lint' },
+      commands: {
+        build: 'fixture-build', unitBuild: 'fixture-build {unit}',
+        test: 'fixture-test', unitTest: 'fixture-test {unit}', testRunner: 'vitest', lint: 'fixture-lint',
+        unitBoundaryCheck: 'fixture-boundary {unit}',
+      },
     },
     policy: { sourcePolicyCommand: replaySourcePolicyCommand },
     oracle: { captureCommand: 'fixture-capture', verifyCommand: 'fixture-verify' },
     agents: { runtime: 'claude-code', concurrency: 2 },
-    verification: { auditMode, sampleRate: 0, maxTaskRetries: 0, maxUnitRetries: 0, maxConvergenceRounds: 2 },
-    pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+    verification: { sampleRate, maxTaskRetries: 0, maxUnitRetries: 0, maxConvergenceRounds: 2 },
+    pipeline: { stateDir, coalesceSmallTasks: false },
   });
   if (seedSource) await writeFixture(sourcePath, sourceFile, 'def increment(x):\n    return x + 1\n');
 
@@ -65,6 +69,14 @@ export async function createMigrationFixture(
   script.command('fixture-build', matchCommand('fixture-build'), async request =>
     Number.isNaN(await addend(request)) ? processResult('', 1, `${targetFile}: invalid increment`) : processResult('build passed'));
   script.command('fixture-lint', matchCommand('fixture-lint'), () => processResult('lint passed'));
+  script.command('fixture-boundary', matchCommand('fixture-boundary'), async request => {
+    const path = request.env?.['AAMF_UNIT_PATH'];
+    const packageName = request.env?.['AAMF_UNIT_PACKAGE'];
+    if (!path || !packageName) return processResult('', 1, 'Missing fixture boundary identity');
+    const manifest: unknown = JSON.parse(await readFile(join(request.cwd, path, 'package.json'), 'utf8'));
+    return manifest && typeof manifest === 'object' && 'name' in manifest && manifest.name === packageName
+      ? processResult('boundary package verified') : processResult('', 1, 'Boundary package mismatch');
+  });
   script.command(replaySourcePolicyCommand, request => request.command === replaySourcePolicyCommand, request => replaySourcePolicy(request)!);
   script.command('fixture-test', matchCommand('fixture-test'), async request => {
     const observed = await addend(request);

@@ -210,8 +210,9 @@ it('38: resumes a SIGKILLed atomic Stage 5 repair wave without replaying either 
     expect(batch?.lastPromotedCommit).not.toBe(cut.commitOid);
     expect(batch?.packages.map(pkg => pkg.status)).toEqual(['pending', 'pending']);
     const receipt = before.receipts[0]!.receipt;
-    expect(Object.values(receipt.repairPackageFiles ?? {}).map(files => [...files]).flat().sort()).toEqual(cut.workers);
-    expect(Object.keys(receipt.repairPackageFiles ?? {})).toHaveLength(2);
+    expect(receipt.remediation?.batchId).toBe(batch?.batchId);
+    expect(Object.values(receipt.remediation?.packageFiles ?? {}).flat().sort()).toEqual(cut.workers);
+    expect(Object.keys(receipt.remediation?.packageFiles ?? {})).toHaveLength(2);
     expect(receipt.gateEvidence).toContainEqual(expect.objectContaining({
       treeOid: receipt.resultTreeOid, passed: true, evidence: expect.objectContaining({ gateKind: 'oracle' }),
     }));

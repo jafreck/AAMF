@@ -289,9 +289,9 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 6, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 6, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -388,9 +388,9 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 3 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 3 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -490,14 +490,13 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxAuditRounds: 1,
         maxConvergenceRounds: 4,
         stage4ParallelWidth: 3,
       },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

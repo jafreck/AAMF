@@ -4,7 +4,7 @@ import { lostImplementerRequest } from '../../../agents/role-schemas.js';
 import { asTaskId, asTreeOid } from '../../../spec/index.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
-import { getMigrationPolicy, type TaskRetryKind } from '../../../policy/index.js';
+import { type TaskRetryKind } from '../../../policy/index.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
 import { prepareVerificationTree } from '../../../verification/workspace/prepare.js';
@@ -89,7 +89,7 @@ function createInitialTaskAttemptState(input: RunTaskOnBranchInput): TaskAttempt
 async function runTaskOnUnitBranchImpl(input: RunTaskOnBranchInput): Promise<RunTaskOnBranchResult> {
   const { ctx, plan, unit, task, worktreePath } = input;
   const generation = ctx.getGeneration();
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
 
   ctx.logger.info(
@@ -143,7 +143,7 @@ async function executeTaskAttempt(
   wiringOptions: DeclarativeWiringOptions,
 ): Promise<RunTaskOnBranchResult | 'retry' | 'baseline-repaired'> {
     const { ctx, task, unit, worktreePath, env, cacheDir } = input;
-    const policyEngine = getMigrationPolicy(ctx);
+    const policyEngine = ctx.migrationPolicy;
     const prompt = await assembleImplementerPrompt(input, sourceCtx, state);
     const wiringHandle = await setupPreLaunchLeafWiring(input, sourceCtx, state, wiringOptions);
     const semanticAttempt = Math.max(1, attempt - state.nonSemanticRetriesUsed);
@@ -279,7 +279,7 @@ async function handleImplementerLaunchFailure(params: {
 }): Promise<void> {
   const { input, state, wiringHandle, launched, attempt, retryKind } = params;
   const { ctx, task, worktreePath, allowedWritePaths } = input;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const checkZeroProgress =
     (launched.errorKind === 'schema' || launched.errorKind === 'transport')
     && state.nonSemanticRetriesUsed < policyEngine.task.maxNonSemanticSchemaRetries;

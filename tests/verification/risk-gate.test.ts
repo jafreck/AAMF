@@ -4,7 +4,6 @@ import { createRiskGate, evaluateTaskRisk, type RiskEvaluationInput } from '../.
 const noEdits: RiskEvaluationInput = {
   planHash: 'plan',
   task: { id: 'a', difficulty: 'low', estimatedLines: 60 },
-  auditMode: 'risk-gated',
   sampleRate: 0,
   authoredDelta: { added: [], modified: [], deleted: [] },
 };
@@ -32,9 +31,8 @@ describe('task audit policy', () => {
 
   it('audits on demand or by deterministic sampling', async () => {
     expect(await createRiskGate().run({ ...noEdits, treeOid: 'tree' })).toMatchObject({ treeOid: 'tree', deferred: true });
-    expect(evaluateTaskRisk({ ...noEdits, auditMode: 'every-task' }).requiresImmediateAudit).toBe(true);
     expect(evaluateTaskRisk({ ...noEdits, sampleRate: 1 })).toMatchObject({
-      requiresImmediateAudit: true, sampledForBenchmark: true, reasons: ['benchmark-sample'],
+      requiresImmediateAudit: true, sampledForBenchmark: true, reasons: ['low-risk-sample'],
     });
   });
 });

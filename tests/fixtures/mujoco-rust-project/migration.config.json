@@ -2,8 +2,7 @@
   "projectName": "mujoco-to-rust",
   "source": {
     "path": "./mujoco-src/mujoco-4.1.0",
-    "language": "c",
-    "languages": ["c", "cpp"],
+    "language": ["c", "cpp"],
     "branch": "4.1.0",
     "include": [
       "include/mujoco/*.h",
@@ -120,14 +119,10 @@
       "unitTest": "cargo test -p {unit}",
       "lint": "cargo clippy --workspace --all-targets -- -D warnings",
       "format": "cargo fmt --all"
-    },
-    "git": {
-      "autoInit": true
     }
   },
   "policy": {
     "style": "native-rewrite",
-    "ffi": "forbid",
     "apiCompatibility": "idiomatic",
     "prohibitedDependencies": [
       "mujoco-rs",
@@ -178,7 +173,6 @@
     "strictDeadCodeLint": true
   },
   "verification": {
-    "auditMode": "risk-gated",
     "sampleRate": 0.2,
     "maxTaskRetries": 4,
     "maxUnitRetries": 3,
@@ -249,9 +243,6 @@
     "wideUnit": {
       "minParallelWidth": 3,
       "minEstimatedLines": 8000
-    },
-    "confinement": {
-      "enabled": true
     }
   },
   "guidance": [

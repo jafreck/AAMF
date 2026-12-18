@@ -1,7 +1,7 @@
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { usableAuditOutput } from '../../../agents/launcher.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
-import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
+import { isBlockingFinding } from '../../../policy/index.js';
 import { asTaskId, asTreeOid, resolvePolicySpec, type GateResult } from '../../../spec/index.js';
 import {
   GateRunner,
@@ -112,7 +112,7 @@ export async function handleImplementerApiChangeRequest(
   attempt: number,
 ): Promise<void> {
   const { ctx, unit, task, worktreePath, allowedWritePaths, apiBudget } = input;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const selfRefError =
     !sourceCtx.ownsFullUnit && req.targetUnit === unit.id
       ? isUnmergedLeafSelfReference(req, allowedWritePaths)
@@ -217,7 +217,7 @@ export async function evaluateAndRunTaskAudit(params: {
   const { ctx, plan, unit, task, worktreePath, allowedWritePaths, apiBudget } = input;
   const { candidateTreeOid, diffs, authoredDelta, unifiedDiff } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const recordedScope = taskVerificationScope(ctx, unit.id, task.id);
   const placeholders = ctx.obligationLedger.list({
     kind: 'skeleton-placeholder', ownerTaskId: task.id, unitId: unit.id, status: 'open',
@@ -228,7 +228,6 @@ export async function evaluateAndRunTaskAudit(params: {
     planHash: plan.planHash,
     treeOid: candidateTreeOid,
     task,
-    auditMode: ctx.spec.verification.auditMode,
     sampleRate: ctx.spec.verification.sampleRate,
     authoredDelta,
     unifiedDiff,

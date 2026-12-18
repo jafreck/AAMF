@@ -50,10 +50,10 @@ describe('Native adoption and retry', () => {
           dependencyGraph: replayDependencyGraphCommand,
         },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       policy: { allowExternalDependencies: false, sourcePolicyCommand: replaySourcePolicyCommand },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

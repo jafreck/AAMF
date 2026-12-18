@@ -10,7 +10,6 @@ import type { AssembledPrompt } from '../../agents/index.js';
 import type { CompilationUnitSpec, DeclarativeWiringDelta, GateFinding } from '../../spec/index.js';
 import { buildDiagnosticPack, formatDiagnosticExcerpt } from '../../verification/index.js';
 import { runPreparedUnitChecks } from '../../verification/workspace/prepare.js';
-import { getMigrationPolicy } from '../../policy/index.js';
 import { isPathInsideRoot } from '../../util/fs.js';
 import { requireWorkspaceRestore } from '../../util/error-policy.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
@@ -132,7 +131,7 @@ export async function launchUnitResolver(input: {
  * + `unitTest`, overlays ONLY the resolver's diffs onto `pureTreeOid` (zero
  * temp-wiring leakage), and fails closed by restoring `pureTreeOid` on error.
  */
-export async function runBoundedUnitResolver(input: {
+async function runBoundedUnitResolver(input: {
   readonly ctx: UnitRepairContext;
   readonly unit: CompilationUnitSpec;
   readonly label: string;
@@ -183,7 +182,7 @@ export async function runBoundedUnitResolver(input: {
       label: `${label}: ${unit.id} (round ${round}/${maxRounds})`,
       meta: { round, phase: gatePrefix },
     });
-    const disposition = getMigrationPolicy(ctx).repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
+    const disposition = ctx.migrationPolicy.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
     if (disposition === 'cancelled') {
       const cancelError = new Error(
         `${label} for unit "${unit.id}" cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`,

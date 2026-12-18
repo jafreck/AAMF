@@ -6,7 +6,7 @@
 
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import type { GateFinding, GateResult, RemediationBatch, Stage5InvalidFinding } from '../../../spec/contracts.js';
-import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
+import { isBlockingFinding } from '../../../policy/index.js';
 import { hasBehavioralOracleOnTree, hasColdCertificationOnTree, runFullVerification, type ConvergenceRounds } from '../../convergence/helpers.js';
 import { repairFailedColdVerification } from '../../convergence/repair-batch.js';
 import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
@@ -24,7 +24,6 @@ export async function runStage5ColdCertification(input: {
   readonly onPersist: (batch?: RemediationBatch) => void;
   readonly auditState: Stage5CrossUnitAuditState;
   readonly discoveryPass: number;
-  readonly maxDiscoveryPasses: number;
   readonly invalidFindings: readonly Stage5InvalidFinding[];
   readonly confirmationCheckedFiles: ReadonlySet<string>;
   readonly confirmationCheckedSymbols: ReadonlySet<string>;
@@ -49,7 +48,6 @@ export async function runStage5ColdCertification(input: {
     scopeLabel,
     rounds,
     discoveryPass,
-    maxDiscoveryPasses,
     invalidFindings,
     confirmationCheckedFiles,
     confirmationCheckedSymbols,
@@ -71,13 +69,12 @@ export async function runStage5ColdCertification(input: {
       if (!activeBatch && rounds.sessionAttempt >= rounds.maxAttempts) {
         throw new Error(`${verifyFailurePrefix} after ${rounds.maxAttempts} attempt(s) (${rounds.label}): ${coldPack.summary}`);
       }
-      const preRepairTree = activeBatch?.preBatchTree ?? activeTree;
       const repairRes = await repairFailedColdVerification({
         ctx, stage: 5, commitOid: activeCommit, treeOid: activeTree, scopeLabel,
         globalRound: Math.max(1, rounds.globalRound),
         initialResults: coldVerify?.results ?? [],
         activeBatch,
-        maxAttempts: getMigrationPolicy(ctx).repair.convergence.coldAttempts,
+        maxAttempts: ctx.migrationPolicy.repair.convergence.coldAttempts,
         findingHistory: {}, onPersist: input.onPersist, parentSpanId,
         promptSections: {
           'Stage 5 Cold-Cache Certification Repair': 'Fix the cold-verification failure while preserving all cross-unit audit fixes and behavioral parity.',
@@ -98,9 +95,8 @@ export async function runStage5ColdCertification(input: {
         auditState,
         operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
         attempt: Math.max(1, rounds.globalRound + 1),
-        discoveryPass: Math.min(maxDiscoveryPasses, Math.max(1, discoveryPass)),
+        discoveryPass: Math.max(1, discoveryPass + 1),
         ...(invalidFindings.length > 0 ? { invalidFindings } : {}),
-        onlyInvalidatedSinceTree: preRepairTree,
         ...(parentSpanId ? { auditSpanId: parentSpanId } : {}),
       });
       if (!postRepairAudit.passed) {

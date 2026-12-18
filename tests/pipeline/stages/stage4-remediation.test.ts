@@ -309,7 +309,8 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedCommit: 'missing-commit' }, baseCommit, baseTree)).toBeUndefined();
     ledger.startSession({ sessionId: 'fixture-batch-fence', generation: ledger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
     const promoted = await repo.promote(ledger, {
-      generation: 0, planHash, kind: 'repair', opId: 'remediation:stage5-batch-verified-r1:package:wp-1:attempt:00000000-0000-4000-8000-000000000001',
+      generation: 0, planHash, kind: 'repair', opId: 'durable-remediation-receipt',
+      remediation: { batchId: batch.batchId, packageFiles: { 'wp-1': [] } },
       expectedParentCommit: baseCommit, resultTreeOid: baseTree, subject: 'repair',
     });
     expect(await recoverRemediationBatchFence(ctx, { ...batch, lastPromotedTree: 'wrong-tree' }, promoted.commitOid, baseTree)).toBeUndefined();

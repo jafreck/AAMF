@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import type { CompilationUnitSpec, GateResult } from '../../spec/contracts.js';
-import { computeFindingId } from '../diagnostic-pack.js';
+import { computeFindingId, failedGateFindings } from '../diagnostic-pack.js';
 import type { DiagnosticPack } from '../diagnostic-pack.js';
 import { effectiveRepairPaths, matchPathToCompilationUnit, normalizeRepoRelativePath } from '../../workspace/paths.js';
 
@@ -76,13 +76,8 @@ export function extractStage4FailureItems(
   results: readonly GateResult[],
   units?: readonly CompilationUnitSpec[],
 ): readonly Stage4FailureItem[] {
-  const failedGates = results.filter((r) => !r.passed);
-  return failedGates.flatMap((gate) => {
-    const findings = gate.findings.length > 0 ? gate.findings : [{
-      id: `${gate.gateName}:fallback`, category: 'unscoped-gate-failure',
-      severity: 'critical' as const, message: `Gate '${gate.gateName}' failed without a structured finding`,
-    }];
-    return findings.map((finding) => {
+  return results.flatMap((gate) =>
+    failedGateFindings(gate).map((finding) => {
       const repairPaths = effectiveRepairPaths(finding);
       const targetUnits = [...new Set(repairPaths.flatMap((path) => {
         const unit = matchPathToCompilationUnit(path, units);
@@ -100,8 +95,7 @@ export function extractStage4FailureItems(
         ...(repairPaths.length ? { repairPaths } : {}),
         reason: finding.message, rawLine: boundLine(finding.message),
       };
-    });
-  });
+    }));
 }
 
 /**

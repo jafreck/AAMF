@@ -17,10 +17,10 @@ import {
   uniqueFindingId,
   verifyPlaceholderWitnesses,
 } from '../../src/verification/index.js';
-import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
+import { resolveLanguagePack } from '../../src/languages/index.js';
 import {
   classifyUnitExecutionMode,
-  computeUnitPriorities,
+  computeStage3SchedulePriorities, computeUnitPriorities,
 } from '../../src/analysis/index.js';
 import { runReadyUnits } from '../../src/pipeline/stages/stage3/ready-units.js';
 import { resolveSourceAssetRole, type FrozenPlan, type GateFinding, type TaskSpec } from '../../src/spec/index.js';
@@ -596,26 +596,25 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     ]);
 
     // Issue 14: Offline flag helper for Rust (env-prefixed, chained, -- args) vs non-Rust
-    expect(applyOfflineVerifyFlag('rust', 'cargo test -p core', true)).toBe('cargo test -p core --offline');
-    expect(applyOfflineVerifyFlag('rust', 'cargo clippy --workspace -- -D warnings', true)).toBe(
+    const { applyOfflineVerifyFlag } = resolveLanguagePack('rust');
+    expect(applyOfflineVerifyFlag('cargo test -p core')).toBe('cargo test -p core --offline');
+    expect(applyOfflineVerifyFlag('cargo clippy --workspace -- -D warnings')).toBe(
       'cargo clippy --workspace --offline -- -D warnings',
     );
     expect(
       applyOfflineVerifyFlag(
-        'rust',
         'RUSTFLAGS="-D warnings" cargo build --workspace && RUST_LOG=info cargo test -- --nocapture',
-        true,
       ),
     ).toBe(
       'RUSTFLAGS="-D warnings" cargo build --workspace --offline && RUST_LOG=info cargo test --offline -- --nocapture',
     );
-    expect(applyOfflineVerifyFlag('rust', 'cargo test --offline', true)).toBe('cargo test --offline');
-    expect(applyOfflineVerifyFlag('rust', 'cargo +stable -q --color always test -p core', true))
+    expect(applyOfflineVerifyFlag('cargo test --offline')).toBe('cargo test --offline');
+    expect(applyOfflineVerifyFlag('cargo +stable -q --color always test -p core'))
       .toBe('cargo +stable -q --color always test -p core --offline');
-    expect(applyOfflineVerifyFlag('rust', 'cargo --locked -Z unstable-options build', true))
+    expect(applyOfflineVerifyFlag('cargo --locked -Z unstable-options build'))
       .toBe('cargo --locked -Z unstable-options build --offline');
-    expect(applyOfflineVerifyFlag('rust', 'cargo run -- test', true)).toBe('cargo run -- test');
-    expect(applyOfflineVerifyFlag('go', 'go test ./...', true)).toBe('go test ./...');
+    expect(applyOfflineVerifyFlag('cargo run -- test')).toBe('cargo run -- test');
+    expect(resolveLanguagePack('go').applyOfflineVerifyFlag('go test ./...')).toBe('go test ./...');
   });
 
   it('schedules hub units ahead of independent leaf units (zero priority inversion) and classifies wide-unit mode', async () => {
@@ -651,7 +650,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
         startOrder.push(unit.id);
         return unit.id;
       },
-      { concurrency: 1 },
+      { concurrency: 1, schedulePriorities: computeStage3SchedulePriorities(plan) },
     );
     expect(startOrder[0]).toBe('hub-core');
     expect(startOrder.indexOf('top-app')).toBeGreaterThan(startOrder.indexOf('mid-a'));

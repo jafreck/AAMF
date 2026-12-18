@@ -200,17 +200,19 @@ export class GitWorkspaceRepo {
   async ensureRepository(): Promise<string> {
     if (this.resolvedGitDir) return this.resolvedGitDir;
 
-    await ensureDir(this.targetRoot);
-    await ensureDir(join(this.stateDir, 'git-tmp'));
-
     const dotGit = join(this.targetRoot, '.git');
-    const dotGitStat = await lstat(dotGit).catch(() => undefined);
+    const dotGitStat = await lstat(dotGit).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
     if (!dotGitStat) {
       if (!this.autoInit) {
-        throw new Error(`Target path is not a Git repository and autoInit is false: ${this.targetRoot}`);
+        throw new Error(`Target path is not a Git repository: ${this.targetRoot}`);
       }
+      await ensureDir(this.targetRoot);
       await this.runGitRaw(['init', '--quiet', '--initial-branch=main', '--', this.targetRoot]);
     }
+    await ensureDir(join(this.stateDir, 'git-tmp'));
 
     const commonDir = (
       await this.runGitRaw([

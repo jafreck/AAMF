@@ -79,18 +79,13 @@ describe('observability/graph-layout', () => {
     expect(states.get('t-blocked-2')).toBe('blocked');
   });
 
-  it('handles defensive cycles without throwing or infinite recursion', async () => {
+  it('rejects a cyclic plan preview rather than guessing its execution mode', async () => {
     const tasks: TaskProgressEntry[] = [
       { taskId: 'a', unitId: 'u1', name: 'A', dependsOn: ['b'], status: 'pending' },
       { taskId: 'b', unitId: 'u1', name: 'B', dependsOn: ['a'], status: 'pending' },
     ];
-    const states = resolveEffectiveTaskStates(tasks);
-    expect(states.get('a')).toBe('pending');
-    expect(states.get('b')).toBe('pending');
-
-    const layout = await computeTaskGraphLayout(makeSnapshot({ tasks, tasksTotal: 2 }));
-    expect(layout.nodes).toHaveLength(2);
-    expect(layout.edges).toHaveLength(2);
+    expect(() => resolveEffectiveTaskStates(tasks)).toThrow(/dependency cycle/);
+    await expect(computeTaskGraphLayout(makeSnapshot({ tasks, tasksTotal: 2 }))).rejects.toThrow(/dependency cycle/);
   });
 
   it('places every dependency strictly to the left of its dependent and routes unit edges cleanly outside boxes', async () => {

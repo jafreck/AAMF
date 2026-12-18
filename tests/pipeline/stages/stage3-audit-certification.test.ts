@@ -57,9 +57,9 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         outputPath: targetRoot, language: 'rust',
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 2 },
+      verification: { sampleRate: 0, maxAuditRounds: 2 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const has = async (cwd: string, file: string, text: string) => {
       try {
@@ -238,7 +238,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
       verification: { sampleRate: 0, maxAuditRounds: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const request = { targetUnit: 'core', kind: 'additive', reason: 'needs a shared helper', proposedApi: 'pub fn helper() -> i32' } as const;
     const appFile = 'crates/app/src/app.rs';
@@ -352,7 +352,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         commands: { unitBuild: 'mock-build', unitTest: 'mock-test', build: 'mock-build', test: 'mock-test' } },
       verification: { sampleRate: 0, maxAuditRounds: 1 },
       agents: { runtime: 'replay', concurrency },
-      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+      pipeline: { stateDir: join(root, 'state') },
     });
     const files = ['crates/core/src/a.rs', 'crates/core/src/b.rs'];
     const repairs: string[] = [];
@@ -435,8 +435,8 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               },
             }),
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+        pipeline: { stateDir },
+        verification: { sampleRate: 0, maxAuditRounds: 1 },
       });
 
       let reviewedDebt = 0;
@@ -532,8 +532,8 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0 },
     });
 
     let activeAuditors = 0;
@@ -675,8 +675,8 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let resolverPromptSeen = '';

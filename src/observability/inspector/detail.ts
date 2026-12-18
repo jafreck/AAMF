@@ -65,9 +65,10 @@ function describeEntity(data: NonNullable<ReturnType<typeof readInspector>>, kin
     case 'unit': {
       const { unit } = data;
       const binding = (plan?.units ?? data.proposedUnits)?.find(unit => unit.id === id);
+      const executions = new Map(data.taskExecutions.map(span => [span.taskId, span]));
       const tasks = data.tasks.map(task => ({
         taskId: task.taskId, name: plan?.tasks.find(binding => binding.id === task.taskId)?.name ?? task.taskId,
-        status: taskStatus(task), wipCompleted: task.wipCompleted,
+        status: taskStatus(task, executions.get(task.taskId)), wipCompleted: task.wipCompleted,
       }));
       return {
         title: binding?.name ?? `Unit ${id}`, status: unit?.status,
@@ -89,7 +90,7 @@ function describeEntity(data: NonNullable<ReturnType<typeof readInspector>>, kin
       const { session } = data;
       return {
         title: `Session ${id}`, session, status: session?.exitStatus === 'running' ? 'liveness unknown' : session?.exitStatus,
-        summary: { durationMs: session?.endedAt ? Math.max(0, Date.parse(session.endedAt) - Date.parse(session.startedAt)) : undefined },
+        summary: { durationMs: session?.durationMs },
       };
     }
     case 'safe-point': {

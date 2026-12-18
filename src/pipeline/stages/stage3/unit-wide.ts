@@ -1,7 +1,6 @@
 import { join } from 'node:path';
 import { buildScipSharedTypeInventory } from '../../../analysis/index.js';
 import { applyDeclarativeWiring } from '../../../languages/wiring.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import type { DeclarativeWiringDelta, TaskSpec } from '../../../spec/index.js';
 import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
@@ -12,7 +11,6 @@ import {
   runTaskOnUnitBranch,
 } from './task.js';
 import {
-  backfillDependencyVersions,
   readUnitDependencyVersions,
   verifyAndRepairWipUnit,
   type UnitExecutionHandle,
@@ -107,12 +105,12 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
 
 export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promise<void> {
   const {
-    ctx, plan, unit, generation, effectiveMode, unitTasks, unitTaskIdSet, branch, state,
+    ctx, plan, unit, generation, effectiveMode, unitTasks, branch, state,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames, workerPool,
     schedulePriorities, ensureBaseInitialized, releaseUnitLease, releaseUnitSlot,
     withTempUnitLease, persistWipCheckpoint, refreshUpstreamTargetContext,
   } = handle;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const completedTaskSet = branch.completedTaskIds;
 
   await releaseUnitLease();
@@ -144,7 +142,7 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
   const rebaseUnitStepB = (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
     const run = async (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
       const localQueue = await ensureStepBQueue();
-      const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
+      const preRebaseDeps = await readUnitDependencyVersions(ctx, unit);
       const liveTip = ctx.ledger.getHead();
       const liveTipTree = await ctx.gitRepo.getCommitTree(liveTip);
       const res = await localQueue.rebaseOntoFreshTip({
@@ -174,7 +172,7 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
           );
           branch.setForkCommit(newBaseCommit);
           branch.setForkTree(newBaseTreeOid);
-          state.pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, branch.forkCommit);
+          state.pinnedDependencyVersions = preRebaseDeps;
           await refreshUpstreamTargetContext(health.treeOid);
           return { treeOid: health.treeOid, commitOid: savedCommit };
         },
@@ -186,20 +184,20 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     return chained;
   };
 
-  const intraRemainingDeps = new Map<string, Set<string>>();
-  const intraDependents = new Map<string, TaskSpec[]>(unitTasks.map((t) => [t.id, []]));
+  const taskIds = new Set(unitTasks.map(task => task.id));
+  const pendingDeps = new Map<string, Set<string>>();
+  const dependents = new Map<string, TaskSpec[]>();
   for (const task of unitTasks) {
     if (completedTaskSet.has(task.id)) continue;
-    const pending = new Set<string>();
-    for (const dep of new Set(task.dependsOn)) {
-      if (!unitTaskIdSet.has(dep)) continue;
-      intraDependents.get(dep)!.push(task);
-      if (!completedTaskSet.has(dep)) pending.add(dep);
+    const pending = new Set(task.dependsOn.filter(dep => taskIds.has(dep) && !completedTaskSet.has(dep)));
+    pendingDeps.set(task.id, pending);
+    for (const dep of pending) {
+      const downstream = dependents.get(dep) ?? [];
+      downstream.push(task);
+      dependents.set(dep, downstream);
     }
-    intraRemainingDeps.set(task.id, pending);
   }
-
-  const activeLeafPromises = new Set<Promise<void>>();
+  const active = new Set<Promise<void>>();
   let stepBFatalError: unknown;
   const stepBQueueAbort = new AbortController();
   const stepBQueueSignal = ctx.signal
@@ -231,13 +229,13 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     shouldStop: shouldStopStepB,
   });
 
-  const submitStepBLeaf = (task: TaskSpec): void => {
+  const submitLeaf = (task: TaskSpec): void => {
     if (shouldStopStepB()) return;
     const leafPriority = schedulePriorities.getWideLeafPriority(unit.id, task.id);
     ctx.logger.debug(
       `Stage 3 scheduling wide-unit leaf "${task.id}" in unit "${unit.id}" (cpTail=${leafPriority.criticalPathTail}, serialSteps=${leafPriority.remainingSerialSteps})`,
     );
-    const wrapped = workerPool
+    const running = workerPool
       .run(
         leafPriority,
         async () => {
@@ -259,85 +257,33 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
               evolveLocalSpine,
               shouldStop: shouldStopStepB,
               onPersistBaselineRepair: (treeOid) => persistWipCheckpoint(treeOid, `aamf: unit ${unit.id} shared baseline repair`),
-              onPersistLeafMerge: async (leafRes, nextTreeOid) => {
-                const candidateCompleted = completedTaskSet.has(task.id)
-                  ? [...completedTaskSet]
-                  : [...completedTaskSet, task.id];
-                const candidateWiring = leafRes.wiringDelta
-                  ? [...branch.wiringEntries, { taskId: task.id, delta: leafRes.wiringDelta }]
-                  : [...branch.wiringEntries];
-                const candidateDischarged = new Set(branch.dischargedObligations);
-                for (const obId of leafRes.dischargedObligationIds) candidateDischarged.add(obId);
-                const candidateAuditedBlobs = leafRes.auditedFileBlobs
-                  ? { ...branch.auditedFileBlobs, ...leafRes.auditedFileBlobs }
-                  : { ...branch.auditedFileBlobs };
-                const newRaceNote =
-                  leafRes.deferredParallelTestRaceNote
-                  && !branch.parallelTestRaceNotes.includes(leafRes.deferredParallelTestRaceNote)
-                    ? leafRes.deferredParallelTestRaceNote
-                    : undefined;
-
-                const commitOid = await persistWipCheckpoint(
-                  nextTreeOid,
-                  `aamf: unit ${unit.id} leaf ${task.id}`,
-                  {
-                    completedTaskIds: candidateCompleted,
-                    wiringDeltas: candidateWiring,
-                    dischargedObligationIds: [...candidateDischarged],
-                    auditedFileBlobs: candidateAuditedBlobs,
-                    parallelTestRaceNotes: newRaceNote
-                      ? [...branch.parallelTestRaceNotes, newRaceNote]
-                      : branch.parallelTestRaceNotes,
-                  },
-                );
-
-                branch.completeTask(task.id);
-                if (leafRes.wiringDelta) branch.addWiring({ taskId: task.id, delta: leafRes.wiringDelta });
-                for (const obId of leafRes.dischargedObligationIds) branch.discharge(obId);
-                if (leafRes.auditedFileBlobs) branch.recordAuditedBlobs(leafRes.auditedFileBlobs);
-                if (newRaceNote) branch.recordRaceNote(newRaceNote);
-                return commitOid;
-              },
+              onPersistLeafMerge: (leafRes, nextTreeOid) =>
+                branch.saveVerifiedTask(nextTreeOid, `aamf: unit ${unit.id} leaf ${task.id}`, task.id, leafRes),
             });
           } catch (err) {
             recordStepBFatalError(err);
             throw err;
           }
-          if (!shouldStopStepB()) {
-            for (const depTask of intraDependents.get(task.id) ?? []) {
-              const pending = intraRemainingDeps.get(depTask.id);
-              if (!pending) continue;
-              pending.delete(task.id);
-              if (pending.size === 0) submitStepBLeaf(depTask);
-            }
+          // Submit newly ready work before the shared slot is released.
+          for (const dependent of dependents.get(task.id) ?? []) {
+            const pending = pendingDeps.get(dependent.id)!;
+            pending.delete(task.id);
+            if (pending.size === 0) submitLeaf(dependent);
           }
         },
         stepBQueueSignal,
       )
       .catch((err) => {
-        if (
-          err instanceof StepBDrainStopError
-          || (stepBQueueAbort.signal.aborted && stepBFatalError !== undefined)
-        ) {
-          return;
-        }
-        recordStepBFatalError(err);
+        if (!(err instanceof StepBDrainStopError) && stepBFatalError === undefined) recordStepBFatalError(err);
       })
-      .finally(() => {
-        activeLeafPromises.delete(wrapped);
-      });
-    activeLeafPromises.add(wrapped);
+      .finally(() => { active.delete(running); });
+    active.add(running);
   };
 
   for (const task of unitTasks) {
-    if (completedTaskSet.has(task.id)) continue;
-    if ((intraRemainingDeps.get(task.id)?.size ?? 0) === 0) {
-      submitStepBLeaf(task);
-    }
+    if (pendingDeps.get(task.id)?.size === 0) submitLeaf(task);
   }
-  while (activeLeafPromises.size > 0) {
-    await Promise.all([...activeLeafPromises]);
-  }
+  while (active.size > 0) await Promise.all([...active]);
   if (stepBFatalError !== undefined) throw stepBFatalError;
   if (ctx.signal?.aborted) throw new Error(`Unit "${unit.id}" aborted during Step B`);
 
@@ -357,7 +303,7 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease, ensureUnitLease,
     persistWipCheckpoint, onUnitRebased,
   } = handle;
-  const policy = getMigrationPolicy(ctx);
+  const policy = ctx.migrationPolicy;
   const integratePriority = schedulePriorities.getWideIntegratePriority(unit.id);
   ctx.logger.debug(
     `Stage 3 scheduling wide-unit integration for "${unit.id}" (cpTail=${integratePriority.criticalPathTail}, serialSteps=${integratePriority.remainingSerialSteps})`,

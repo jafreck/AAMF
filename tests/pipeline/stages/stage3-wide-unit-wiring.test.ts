@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec, type GateFinding, type GateResult } from '../../../src/spec/index.js';
 import { matchesBaselineFailure } from '../../../src/pipeline/stages/stage3/task-wiring.js';
 import { RunLedger } from '../../../src/workspace/index.js';
-import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
+import { resolveLanguagePack } from '../../../src/languages/index.js';
 import { AamfRuntime, sanitizeStepBLeafWiringDelta } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
 import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from '../../helpers/dependency-graphs.js';
@@ -50,9 +50,8 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     let leafDSawSiblingModulesInBuild = false;
@@ -229,9 +228,9 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
   });
 
   it.concurrent('sanitizeStepBLeafWiringDelta strips exports, scopes modules to owned existing files, skips TS/JS modules, and preserves manifestDeps', () => {
-    const rustPack = resolveTargetLanguagePack('rust');
-    const tsPack = resolveTargetLanguagePack('typescript');
-    const pyPack = resolveTargetLanguagePack('python');
+    const rustPack = resolveLanguagePack('rust');
+    const tsPack = resolveLanguagePack('typescript');
+    const pyPack = resolveLanguagePack('python');
 
     expect(
       sanitizeStepBLeafWiringDelta({
@@ -316,9 +315,8 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     let leafAAttempts = 0;
@@ -446,9 +444,8 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -631,9 +628,8 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
         stateDir: stateDirA,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+      verification: { sampleRate: 0, maxTaskRetries: 3 },
     });
 
     let poisonedLeafDAttempts = 0;
@@ -734,9 +730,8 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
         stateDir: stateDirB,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     let cleanProbeLeafDAttempts = 0;

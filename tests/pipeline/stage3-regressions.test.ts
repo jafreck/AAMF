@@ -31,8 +31,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let auditCalls = 0;
@@ -123,8 +123,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0 },
     });
 
     let stage4AuditSawRouted = false;
@@ -215,8 +215,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let appResolverCalls = 0;
@@ -324,8 +324,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 0 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 0 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn' }]);
@@ -417,9 +417,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let m1Attempts = 0;
@@ -557,8 +556,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 2 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 1, maxTaskRetries: 2 },
     });
 
     let implAttempt = 0;
@@ -693,8 +692,8 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 4, maxAuditRounds: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 1, maxTaskRetries: 4, maxAuditRounds: 1 },
     });
 
     let implCalls = 0;

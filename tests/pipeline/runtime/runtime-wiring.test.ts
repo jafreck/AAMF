@@ -44,7 +44,7 @@ describe('Runtime seam and retry context', () => {
         maxLinesPerTask: 250,
         coalesceSmallTasks: false,
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
     });
 
     const sourceIndexService: Pick<SourceIndexService, 'index'> = {
@@ -224,7 +224,7 @@ describe('Runtime seam and retry context', () => {
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test', unitBoundaryCheck: 'mock-boundary-check {unit}' },
       },
       agents: {
         runtime: 'replay',
@@ -236,8 +236,8 @@ describe('Runtime seam and retry context', () => {
         },
         retryEscalation: { onAttempt: 2, tier: 'frontier', effort: 'max' },
       },
-      pipeline: { stateDir, maxLinesPerTask: 300, confinement: { enabled: false } },
-      verification: { maxTaskRetries: 2, auditMode: 'every-task', sampleRate: 0 },
+      pipeline: { stateDir, maxLinesPerTask: 300 },
+      verification: { maxTaskRetries: 2, sampleRate: 1 },
     });
 
     // Source index with cross-unit call edge heavy_fn -> base_fn and high complexity on heavy_fn so difficulty === 'high'

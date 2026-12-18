@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { MergeQueue, RunLedger } from '../../../src/workspace/index.js';
-import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
-import { AamfRuntime } from '../../../src/pipeline/index.js';
+import { resolveLanguagePack } from '../../../src/languages/index.js';
+import { AamfRuntime, migrationPolicy } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-api-evolution');
@@ -34,8 +34,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 3 },
     });
 
     let depBImplCalls = 0;
@@ -253,8 +253,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 4 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 3 },
     });
 
     const implCount = new Map<string, number>();
@@ -365,8 +365,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -511,8 +511,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 3 },
     });
 
     // Helper to build an isolated ApiEvolutionCoordinator harness with core certified and fts5 in wide-unit Step B WIP
@@ -536,7 +536,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         target: { ...spec.target, outputPath: sTarget },
         pipeline: { ...spec.pipeline, stateDir: sState },
       });
-      const pack = resolveTargetLanguagePack('rust');
+      const pack = resolveLanguagePack('rust');
       const excludeMatcher = createLanguageExcludeMatcher(pack);
       const gitRepo = fakeWs.createGitRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
       const ledger = new RunLedger(join(sState, 'run.db'));
@@ -698,6 +698,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         });
         const ctx = {
           spec: sSpec,
+          migrationPolicy,
           runId: `run-${opts.label}`,
           stateDir: sState,
           gitRepo,

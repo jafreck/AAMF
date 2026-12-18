@@ -90,6 +90,14 @@ function extractFallbackMessage(gate: GateResult, maxLines: number): string {
   return combined ? combined.split(/\r?\n/).slice(0, maxLines).join('\n') : `Gate '${gate.gateName}' failed with no diagnostic output`;
 }
 
+export function failedGateFindings(gate: GateResult, maxLines = 15): readonly GateFinding[] {
+  if (gate.passed) return [];
+  return gate.findings.length > 0 ? gate.findings : [{
+    id: `${gate.gateName}:fallback`, severity: 'critical', category: 'gate-failure',
+    message: extractFallbackMessage(gate, maxLines),
+  }];
+}
+
 /** Normalize failed `GateResult`s into a compact, bounded, deduplicated `DiagnosticPack`. */
 export function buildDiagnosticPack(failedGateResults: readonly GateResult[], opts?: DiagnosticPackOptions): DiagnosticPack {
   const maxFindings = opts?.maxFindings ?? 25;
@@ -105,10 +113,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
   let totalRawFindings = 0;
 
   for (const gate of onlyFailed) {
-    const rawList = gate.findings.length > 0
-      ? gate.findings
-      : [{ id: `${gate.gateName}:fallback`, severity: 'critical' as const, category: 'gate-failure', message: extractFallbackMessage(gate, maxFallbackLines) }];
-    for (const finding of rawList) {
+    for (const finding of failedGateFindings(gate, maxFallbackLines)) {
       totalRawFindings++;
       const normMsg = normalizeDiagnosticMessage(finding.message);
       const id = computeFindingId(gate.gateName, finding);

@@ -16,7 +16,6 @@ import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import type {
   CompilationUnitSpec,
   FrozenPlan,
@@ -56,7 +55,6 @@ export interface UnitExecutionHandle {
   readonly effectiveMode: UnitWipState['mode'];
   readonly effectiveZeroSpine: boolean;
   readonly unitTasks: readonly TaskSpec[];
-  readonly unitTaskIdSet: ReadonlySet<string>;
   readonly branch: UnitBranch;
   readonly state: UnitMutableState;
   readonly wiringOptions: DeclarativeWiringOptions;
@@ -105,27 +103,14 @@ export function computeProfileFingerprint(ctx: SpecContext): string {
 }
 
 export async function readUnitDependencyVersions(
-  ctx: GitRepoContext & LedgerContext,
+  ctx: LedgerContext,
   unit: CompilationUnitSpec,
-  fallbackCommit: string,
 ): Promise<Record<string, string>> {
-  const versions: Record<string, string> = {};
-  for (const depId of unit.dependsOn) {
-    const ledgerRow = ctx.ledger.getUnit(depId);
-    versions[depId] = ledgerRow?.unitCommit ?? ledgerRow?.certCommit ?? fallbackCommit;
-  }
-  return versions;
-}
-
-export function backfillDependencyVersions(
-  versions: Readonly<Record<string, string>>,
-  fallbackCommit: string,
-): Record<string, string> {
-  const filled: Record<string, string> = {};
-  for (const [depId, ver] of Object.entries(versions)) {
-    filled[depId] = ver || fallbackCommit;
-  }
-  return filled;
+  return Object.fromEntries(unit.dependsOn.map((depId) => {
+    const commit = ctx.ledger.getUnit(depId)?.unitCommit;
+    if (!commit) throw new Error(`Unit "${unit.id}" requires a published commit for prerequisite "${depId}"`);
+    return [depId, commit];
+  }));
 }
 
 export async function rebaseUnitWorktreeOntoFreshTip(
@@ -184,7 +169,6 @@ export async function refreshUnitUpstreamTargetContext(
     {
       charterMd: ctx.charterMd,
       patternsMd: ctx.patternsMd,
-      fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
       ...(upstreamContext ? { upstreamTargetContextByUnit: new Map([[unit.id, upstreamContext]]) } : {}),
     },
   );
@@ -303,7 +287,7 @@ export async function recoverLoadedUnitWip(
     schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease, ensureUnitLease,
     persistWipCheckpoint, refreshUpstreamTargetContext,
   } = handle;
-  const policy = getMigrationPolicy(ctx);
+  const policy = ctx.migrationPolicy;
   const completedTaskSet = branch.completedTaskIds;
 
   ctx.obligationLedger.edit(generation, draft => {
@@ -328,7 +312,7 @@ export async function recoverLoadedUnitWip(
     );
   }
 
-  state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, branch.forkCommit);
+  state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit);
   const initialLiveTip = ctx.ledger.getHead();
   const resumeAction = policy.unit.resume({
     liveTip: initialLiveTip,
@@ -372,65 +356,30 @@ export async function recoverLoadedUnitWip(
     integrateDone: branch.integrateDone,
   });
 
-  if (currentResumeAction === 'rebase-and-health') {
-    ctx.logger.info(
-      `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)) — rebasing onto latest integration tip`,
-    );
-    const oldForkTreeOid = branch.forkTreeOid;
-    const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
-    const rebased = await rebaseUnitWorktreeOntoFreshTip(
-      ctx, unit, branch.forkTreeOid, state.currentUnitTreeOid, lease.path,
-    );
-    const upstreamChangelogDiff = await ctx.gitRepo.diffTreesPatch(oldForkTreeOid, rebased.newBaseTreeOid);
-    const health = await verifyAndRepairWipUnit({
-      ctx,
-      unit,
-      mode: effectiveMode,
-      integrateDone: branch.integrateDone,
-      worktreePath: lease.path,
-      env: lease.env,
-      cacheDir: lease.cacheDir,
-      pureTreeOid: rebased.rebasedTreeOid,
-      wiringEntries: branch.wiringEntries,
-      wiringOptions,
-      upstreamChangelogDiff,
-    });
+  if (currentResumeAction === 'skip') return;
+  const deps = await readUnitDependencyVersions(ctx, unit);
+  const rebased = currentResumeAction === 'rebase-and-health'
+    ? await rebaseUnitWorktreeOntoFreshTip(ctx, unit, branch.forkTreeOid, state.currentUnitTreeOid, lease.path)
+    : undefined;
+  ctx.logger.info(`Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)): ${currentResumeAction}`);
+  const health = await verifyAndRepairWipUnit({
+    ctx, unit, mode: effectiveMode, integrateDone: branch.integrateDone,
+    worktreePath: lease.path, env: lease.env, cacheDir: lease.cacheDir,
+    pureTreeOid: rebased?.rebasedTreeOid ?? state.currentUnitTreeOid,
+    wiringEntries: branch.wiringEntries, wiringOptions,
+    upstreamChangelogDiff: rebased && await ctx.gitRepo.diffTreesPatch(branch.forkTreeOid, rebased.newBaseTreeOid),
+  });
+  if (rebased) {
     branch.setForkCommit(rebased.newBaseCommit);
     branch.setForkTree(rebased.newBaseTreeOid);
+    state.pinnedDependencyVersions = deps;
+  }
+  if (rebased || health.repaired) {
     state.currentUnitTreeOid = health.treeOid;
-    state.pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, branch.forkCommit);
     state.currentUnitCommit = await persistWipCheckpoint(
       state.currentUnitTreeOid,
-      health.repaired ? `aamf: unit-wip ${unit.id} rebase and repair on resume` : `aamf: unit-wip ${unit.id} rebase on resume`,
+      `aamf: unit-wip ${unit.id} ${[rebased && 'rebase', health.repaired && 'repair'].filter(Boolean).join(' and ')} on resume`,
     );
     await refreshUpstreamTargetContext(state.currentUnitTreeOid);
-    return;
-  }
-
-  ctx.logger.info(
-    `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}) — skipping ${completedTaskSet.size} verified task(s)`
-    + (branch.spineDone ? ', spine done' : '')
-    + (branch.integrateDone ? ', integration done' : ''),
-  );
-  if (currentResumeAction === 'health') {
-    const health = await verifyAndRepairWipUnit({
-      ctx,
-      unit,
-      mode: effectiveMode,
-      integrateDone: branch.integrateDone,
-      worktreePath: lease.path,
-      env: lease.env,
-      cacheDir: lease.cacheDir,
-      pureTreeOid: state.currentUnitTreeOid,
-      wiringEntries: branch.wiringEntries,
-      wiringOptions,
-    });
-    if (health.repaired) {
-      state.currentUnitTreeOid = health.treeOid;
-      state.currentUnitCommit = await persistWipCheckpoint(
-        state.currentUnitTreeOid,
-        `aamf: unit-wip ${unit.id} repair on resume`,
-      );
-    }
   }
 }

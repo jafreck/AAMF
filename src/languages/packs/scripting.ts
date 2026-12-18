@@ -1,20 +1,27 @@
-import type { LanguagePackMetadata } from '../types.js';
+import type { LanguagePackDefinition } from '../types.js';
 import { goTestOutput, jestOutput, pytestOutput, vitestOutput } from '../test-reporters.js';
 import { goManifest, packageJsonManifest, pythonManifest } from '../manifest-formats.js';
 import { nodeTestOutput } from '../node-test-reporter.js';
 import { javascriptSourceDirectives } from './javascript-source-policy.js';
+import { scaffoldGo, scaffoldJavaScript, scaffoldPython, scaffoldTypeScript } from '../scaffolders.js';
+import { mergeTypeScriptBarrelWiring } from '../wiring/ts-barrel.js';
+import { mergePythonBarrelWiring } from '../wiring/python-barrel.js';
+import { mergeJsManifestWiring } from '../wiring/manifest-hooks.js';
 
 const jsSyntax = {
   sourceDirectiveAnalyzer: javascriptSourceDirectives,
   testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
   defaultSourceExcludes: ['node_modules'],
-} satisfies Partial<LanguagePackMetadata>;
+  mergeBarrelWiring: mergeTypeScriptBarrelWiring,
+  mergeManifestWiring: mergeJsManifestWiring,
+};
 
 /** Scripting, web, and application built-in Language Pack metadata (Go, TypeScript, JavaScript, Python, Swift, Ruby, PHP, Lua, R). */
-export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
+export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'go',
+    scaffold: scaffoldGo,
     testOutputs: [goTestOutput],
     defaultTestRunner: 'go',
     buildProfileDirective: /^\s*\/\/\s*(?:go:build|\+build)\b/,
@@ -71,6 +78,7 @@ coverage.html`,
   },
   {
     id: 'typescript',
+    scaffold: scaffoldTypeScript,
     defaultTestRunner: 'vitest',
     ...jsSyntax,
     sourceExtensions: ['.tsx', '.js', '.jsx', '.mjs'],
@@ -132,6 +140,7 @@ coverage/
   },
   {
     id: 'javascript',
+    scaffold: scaffoldJavaScript,
     defaultTestRunner: 'node',
     ...jsSyntax,
     sourceExtensions: ['.jsx', '.mjs'],
@@ -186,6 +195,8 @@ coverage/
   },
   {
     id: 'python',
+    scaffold: scaffoldPython,
+    mergeBarrelWiring: mergePythonBarrelWiring,
     testOutputs: [pytestOutput],
     defaultTestRunner: 'pytest',
     defaultSourceExcludes: ['__pycache__'],
