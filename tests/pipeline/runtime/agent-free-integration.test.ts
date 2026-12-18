@@ -1,7 +1,7 @@
 import { createMemoryMigrationHarness, takeBlockedNativeCalls } from '../../helpers/memory-migration-harness.js';
 import { execFileSync } from 'node:child_process';
 import { Socket } from 'node:net';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMigrationFixture, sourceMcp, writeFixture } from '../../helpers/migration-fixture.js';
@@ -106,6 +106,23 @@ describe('agent-free production migration', () => {
     expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).not.toContainEqual(
       expect.objectContaining({ category: 'audit-error' }),
     );
+    h.assertComplete();
+  });
+
+  it.each(['task-audit', 'unit-audit:core'])('rejects a changed tree on the first %s read even without deferral', async scope => {
+    const h = await setup('typescript', 'every-task');
+    h.architect();
+    h.implement();
+    if (scope !== 'task-audit') h.audit(3, 1, { scope: 'task-audit' });
+    h.script.agent('auditor', { stage: 3, scope }, async ({ exec }) => {
+      await writeFile(join(exec.cwd, h.targetFile), h.output(2));
+      return { output: {
+        status: 'completed', summary: 'Parity reviewed', outputFiles: [],
+        coverage: { checkedFiles: [h.targetFile, h.testFile], checkedSymbols: ['increment'] }, findings: [],
+      } };
+    });
+    await expect(h.runtime().run({ until: 'unit:core' })).rejects.toThrow(/workspace differs from candidate.*after gate/);
+    expect(h.read(ledger => ledger.getUnit('core')?.cert)).toBeUndefined();
     h.assertComplete();
   });
 

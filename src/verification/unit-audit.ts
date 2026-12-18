@@ -1,7 +1,7 @@
 /**
  * Sharded, Bounded, Causal Unit Gate Auditing & Three-State Certification (Pillar 4).
  *
- * - Deterministically shards large units (> 5,000 LOC or > 6 files) into
+ * - Deterministically shards large units (> 5,000 LOC or > 16 files) into
  *   bounded ~4k–6k LOC logical submodule shards so large units are audited
  *   thoroughly with positive `checkedFiles`/`checkedSymbols` coverage per shard.
  * - Host mechanically routes out-of-unit findings to their owning unit or
@@ -33,17 +33,12 @@ import {
   findMatchingObligationWaiver,
   type ObligationWaiverTarget,
 } from './obligation-ledger.js';
-import { FindingIndex } from './finding-index.js';
 import { computeDeterministicSampleValue } from './risk-gate.js';
+import type { TreeEntry } from '../workspace/git-repo.js';
 import {
   buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit,
   normalizeGitPath, normalizeRelPath, normalizeUnitTargetPath, pathsOverlapHierarchy,
 } from '../workspace/paths.js';
-
-export const DEFAULT_SHARD_LOC_TRIGGER = 5_000;
-export const DEFAULT_SHARD_FILE_TRIGGER = 16;
-export const DEFAULT_TARGET_LOC_PER_SHARD = 5_000;
-export const DEFAULT_MAX_FILES_PER_SHARD = 16;
 
 /**
  * Audit finding categories representing structural completeness or wiring gaps
@@ -67,29 +62,12 @@ export interface UnitAuditShard {
   readonly estimatedLines: number;
 }
 
-export interface BuildUnitAuditShardsOptions {
-  readonly locTrigger?: number;
-  readonly fileTrigger?: number;
-  readonly targetLocPerShard?: number;
-  readonly maxFilesPerShard?: number;
-}
-
 export type RoutedOutOfUnitFinding = {
   readonly finding: GateFinding;
 } & (
   | { readonly target: 'owning-unit'; readonly owningUnitId: string }
   | { readonly target: 'workspace'; readonly owningUnitId?: never }
 );
-
-export interface AuditFindingRoutingResult {
-  readonly inUnitFindings: readonly GateFinding[];
-  readonly outOfUnitFindings: readonly RoutedOutOfUnitFinding[];
-}
-
-export interface CausalReauditFilterResult {
-  readonly retainedFindings: readonly GateFinding[];
-  readonly droppedUnlinkedFindings: readonly GateFinding[];
-}
 
 export function verifyPlaceholderWitnesses(
   placeholders: readonly Pick<ObligationRecord, 'id'>[],
@@ -128,45 +106,56 @@ export function citesCheckedPath(evidence: string, file: string): boolean {
   return new RegExp(`(?<![\\w./-])${escaped}(?![\\w/-]|\\.\\w)`).test(evidence);
 }
 
-export function auditAssignmentError(
+function indexAnswers(
   audit: Pick<AuditorOutput, 'findings' | 'verdicts'>,
   assigned: readonly Pick<GateFinding, 'id'>[],
-): string | undefined {
+) {
   const ids = new Set(assigned.map(({ id }) => id));
   const findings = new Set<string>();
   for (const { id } of audit.findings) {
     if (findings.has(id)) return `Duplicate finding ID: ${id}`;
     findings.add(id);
   }
-  for (const { findingId } of audit.verdicts ?? []) {
-    if (!ids.delete(findingId)) return `Duplicate or unassigned verdict ID: ${findingId}`;
+  const verdicts = new Map<string, NonNullable<AuditorOutput['verdicts']>[number]>();
+  for (const verdict of audit.verdicts ?? []) {
+    if (!ids.delete(verdict.findingId)) return `Duplicate or unassigned verdict ID: ${verdict.findingId}`;
+    verdicts.set(verdict.findingId, verdict);
   }
-  return undefined;
+  return verdicts;
+}
+
+export function auditAssignmentError(
+  audit: Pick<AuditorOutput, 'findings' | 'verdicts'>,
+  assigned: readonly Pick<GateFinding, 'id'>[],
+): string | undefined {
+  const answers = indexAnswers(audit, assigned);
+  return typeof answers === 'string' ? answers : undefined;
 }
 
 export function reconcileAuditVerdicts(
   prior: readonly GateFinding[],
   reported: readonly GateFinding[],
   audit: Pick<AuditorOutput, 'status' | 'findings' | 'coverage' | 'verdicts'>,
-): GateFinding[] {
-  const byId = new FindingIndex<GateFinding>();
-  for (const finding of reported) byId.add({ id: finding.id, value: finding });
+  files: readonly string[],
+) {
+  const answers = indexAnswers(audit, prior);
+  const checked = new Set(audit.coverage.checkedFiles);
+  const canClose = typeof answers !== 'string' && auditorReportsNoBlockers(audit);
+  const byId = new Map(reported.map(f => [f.id, f]));
   const remaining = new Map<string, GateFinding>();
   for (const finding of prior) {
-    const verdicts = audit.verdicts?.filter((v) => v.findingId === finding.id) ?? [];
-    const verdict = verdicts.length === 1 ? verdicts[0] : undefined;
+    const verdict = canClose && answers.get(finding.id);
     const paths = effectiveRepairPaths(finding);
-    if (auditorReportsNoBlockers(audit) && verdict && verdict.status !== 'incomplete'
-      && !byId.get(finding.id) && audit.coverage.checkedFiles.some((file) =>
-        citesCheckedPath(verdict.evidence, file)
+    if (verdict && !byId.has(finding.id) && files.some((file) =>
+        checked.has(file) && citesCheckedPath(verdict.evidence, file)
         && (!paths.length || paths.some((path) => isPathInsidePrefix(file, path))),
       )) continue;
-    const repeated = byId.get(finding.id)?.value;
+    const repeated = byId.get(finding.id);
     remaining.set(finding.id, repeated && isBlockingFinding(repeated) ? repeated : finding);
   }
 
   for (const finding of reported) if (!remaining.has(finding.id)) remaining.set(finding.id, finding);
-  return [...remaining.values()];
+  return { findings: [...remaining.values()], error: typeof answers === 'string' ? answers : undefined };
 }
 
 export function partitionUnitAuditRepairs(
@@ -289,91 +278,42 @@ function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
 /**
  * Deterministically partition a unit's files into bounded audit shards.
  *
- * Units within `<= 5,000` LOC and `<= 6` files audit in a single shard.
+ * Units within `<= 5,000` LOC and `<= 16` files audit in a single shard.
  * Larger units are grouped by logical subdirectory/submodule prefix first,
- * then bin-packed into deterministic shards (~4k–6k LOC / `<= 6` files).
+ * then bin-packed into deterministic shards (~4k–6k LOC / `<= 16` files).
  */
 export function buildUnitAuditShards(
   files: readonly AuditFileInfo[],
-  options: BuildUnitAuditShardsOptions = {},
+  { locTrigger = 5_000, targetLocPerShard = 5_000 } = {},
 ): UnitAuditShard[] {
-  const locTrigger = options.locTrigger ?? DEFAULT_SHARD_LOC_TRIGGER;
-  const fileTrigger = options.fileTrigger ?? DEFAULT_SHARD_FILE_TRIGGER;
-  const targetLocPerShard = options.targetLocPerShard ?? DEFAULT_TARGET_LOC_PER_SHARD;
-  const maxFilesPerShard = options.maxFilesPerShard ?? DEFAULT_MAX_FILES_PER_SHARD;
-
+  const maxFiles = 16;
   const sorted = [...files]
     .map((f) => ({ path: f.path, estimatedLines: Math.max(1, Math.round(f.estimatedLines)) }))
     .sort((a, b) => a.path.localeCompare(b.path));
 
-  if (sorted.length === 0) {
-    return [
-      {
-        shardIndex: 0,
-        totalShards: 1,
-        label: 'shard-1',
-        files: [],
-        estimatedLines: 0,
-      },
-    ];
-  }
-
   const totalLoc = sorted.reduce((sum, f) => sum + f.estimatedLines, 0);
-  if (totalLoc <= locTrigger && sorted.length <= fileTrigger) {
-    return [
-      {
-        shardIndex: 0,
-        totalShards: 1,
-        label: 'shard-1',
-        files: sorted.map((f) => f.path),
-        estimatedLines: totalLoc,
-      },
-    ];
+  if (totalLoc <= locTrigger && sorted.length <= maxFiles) {
+    return [{
+      shardIndex: 0, totalShards: 1, label: 'shard-1',
+      files: sorted.map(f => f.path), estimatedLines: totalLoc,
+    }];
   }
 
   // Group files by their parent directory (logical submodule) for locality
-  const byDir = new Map<string, AuditFileInfo[]>();
-  for (const f of sorted) {
-    const dir = dirname(f.path);
-    const list = byDir.get(dir);
-    if (list) list.push(f);
-    else byDir.set(dir, [f]);
-  }
-
-  const orderedDirs = [...byDir.keys()].sort((a, b) => a.localeCompare(b));
+  const byDir = Map.groupBy(sorted, file => dirname(file.path));
   const rawShards: Array<{ label: string; files: string[]; estimatedLines: number }> = [];
-  let currentFiles: string[] = [];
-  let currentLoc = 0;
-  let currentLabel = '';
-
-  const flush = (): void => {
-    if (currentFiles.length === 0) return;
-    rawShards.push({
-      label: currentLabel || `shard-${rawShards.length + 1}`,
-      files: currentFiles,
-      estimatedLines: currentLoc,
-    });
-    currentFiles = [];
-    currentLoc = 0;
-    currentLabel = '';
-  };
-
-  for (const dir of orderedDirs) {
-    const group = byDir.get(dir)!;
+  for (const [dir, group] of [...byDir].sort(([a], [b]) => a.localeCompare(b))) {
     for (const file of group) {
-      const wouldExceedLoc = currentFiles.length > 0 && currentLoc + file.estimatedLines > targetLocPerShard;
-      const wouldExceedFiles = currentFiles.length >= maxFilesPerShard;
-      if (wouldExceedLoc || wouldExceedFiles) {
-        flush();
+      let shard = rawShards.at(-1);
+      if (!shard || shard.files.length >= maxFiles || shard.estimatedLines + file.estimatedLines > targetLocPerShard) {
+        const label = dir === '.' ? `shard-${rawShards.length + 1}` : dir;
+        shard = { label, files: [], estimatedLines: 0 };
+        rawShards.push(shard);
       }
-      if (currentFiles.length === 0) {
-        currentLabel = dir && dir !== '.' ? dir : `shard-${rawShards.length + 1}`;
-      }
-      currentFiles.push(file.path);
-      currentLoc += file.estimatedLines;
+      shard.files.push(file.path);
+      shard.estimatedLines += file.estimatedLines;
     }
   }
-  flush();
 
   const totalShards = rawShards.length;
   return rawShards.map((s, idx) => ({
@@ -394,7 +334,7 @@ export function routeAuditFindings(
   findings: readonly GateFinding[],
   unitTargetPath: string,
   allUnits: readonly Pick<CompilationUnitSpec, 'id' | 'targetPath'>[],
-): AuditFindingRoutingResult {
+) {
   const inUnitFindings: GateFinding[] = [];
   const outOfUnitFindings: RoutedOutOfUnitFinding[] = [];
 
@@ -441,7 +381,7 @@ export function filterCausalReauditFindings(
   frozenQueueIds: ReadonlySet<string>,
   resolverChangedFiles: ReadonlySet<string>,
   diffInfo?: Pick<ChangedDiffInfo, 'changedLinesByFile'>,
-): CausalReauditFilterResult {
+) {
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
 
@@ -532,31 +472,6 @@ export function determineUnitCertificationStatus(input: {
   return input.auditRoundsExhausted ? 'provisional' : 'blocked';
 }
 
-/** Deterministically partition a large finding queue into file-local chunks of `<= chunkSize`. */
-export function chunkAuditFindings(
-  findings: readonly GateFinding[],
-  chunkSize = 8,
-): GateFinding[][] {
-  if (findings.length <= chunkSize) {
-    return findings.length > 0 ? [[...findings]] : [];
-  }
-  const sorted = [...findings].sort((a, b) => {
-    const fa = a.filePath ? normalizeRelPath(a.filePath) : '\uffff';
-    const fb = b.filePath ? normalizeRelPath(b.filePath) : '\uffff';
-    return fa.localeCompare(fb) || a.id.localeCompare(b.id);
-  });
-  const chunks: GateFinding[][] = [];
-  for (let i = 0; i < sorted.length; i += chunkSize) {
-    chunks.push(sorted.slice(i, i + chunkSize));
-  }
-  return chunks;
-}
-
-export interface SinglePassAuditPartition {
-  readonly fullAuditFiles: readonly AuditFileInfo[];
-  readonly skippedCleanAuditedFiles: readonly string[];
-}
-
 /**
  * Partition Unit-Gate Sweep 1 files for non-L0, non-public-boundary units so
  * unchanged clean task-audited files skip redundant single-file line-by-line
@@ -567,20 +482,14 @@ export function partitionSinglePassUnitAuditFiles(input: {
   readonly planHash: string;
   readonly unit: Pick<CompilationUnitSpec, 'id' | 'targetPath' | 'dependsOn' | 'isPublicBoundary'>;
   readonly auditFiles: readonly AuditFileInfo[];
-  readonly currentBlobOids: ReadonlyMap<string, string>;
+  readonly entries: ReadonlyMap<string, TreeEntry>;
+  readonly deferred: ReadonlySet<string>;
   readonly auditedFileBlobs?: Readonly<Record<string, string>>;
   readonly unitRootBarrels: readonly string[];
   readonly openUnitObligations: readonly ObligationRecord[];
-  readonly recallSampleRate?: number;
-}): SinglePassAuditPartition {
-  const { planHash, unit, auditFiles, currentBlobOids, auditedFileBlobs, unitRootBarrels, openUnitObligations } = input;
-  const recallSampleRate = input.recallSampleRate ?? 0.15;
-  if (
-    unit.isPublicBoundary
-    || unit.dependsOn.length === 0
-    || !auditedFileBlobs
-    || Object.keys(auditedFileBlobs).length === 0
-  ) {
+}) {
+  const { planHash, unit, auditFiles, entries, auditedFileBlobs, unitRootBarrels, openUnitObligations } = input;
+  if (unit.isPublicBoundary || !unit.dependsOn.length || !auditedFileBlobs) {
     return { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
   }
 
@@ -595,23 +504,22 @@ export function partitionSinglePassUnitAuditFiles(input: {
 
   for (const file of auditFiles) {
     const nf = normalizeRelPath(file.path);
-    const currentBlob = currentBlobOids.get(file.path) ?? currentBlobOids.get(nf);
+    const currentBlob = entries.get(file.path)?.oid;
     const auditedBlob = auditedFileBlobs[nf];
     const relInUnit = nf.startsWith(`${normTarget}/`) ? nf.slice(normTarget.length + 1) : nf;
     const base = basename(nf);
     const isRootOrSpine = rootBarrels.has(relInUnit) || base.startsWith('spine.');
     const hasOpenDebt = debtSubjects.some((s) => s.includes(nf) || s.includes(base));
     const sampledForRecall =
-      computeDeterministicSampleValue(planHash, `unit-recall:${unit.id}:${nf}`) < recallSampleRate;
+      computeDeterministicSampleValue(planHash, `unit-recall:${unit.id}:${nf}`) < 0.15;
 
-    if (currentBlob && auditedBlob && currentBlob === auditedBlob && !isRootOrSpine && !hasOpenDebt && !sampledForRecall) {
+    if (currentBlob && currentBlob === auditedBlob && !input.deferred.has(file.path)
+      && !isRootOrSpine && !hasOpenDebt && !sampledForRecall) {
       skippedCleanAuditedFiles.push(nf);
     } else {
       fullAuditFiles.push(file);
     }
   }
 
-  return skippedCleanAuditedFiles.length > 0
-    ? { fullAuditFiles, skippedCleanAuditedFiles }
-    : { fullAuditFiles: auditFiles, skippedCleanAuditedFiles: [] };
+  return { fullAuditFiles, skippedCleanAuditedFiles };
 }
