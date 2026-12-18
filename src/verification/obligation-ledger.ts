@@ -54,6 +54,12 @@ export interface ObligationLedgerOptions {
   readonly initialRecords?: readonly ObligationRecord[];
 }
 
+export interface ObligationStore {
+  get(id: string): ObligationRecord | undefined;
+  list(filter?: ObligationFilter): ObligationRecord[];
+  edit<T>(generation: number, mutate: (draft: ObligationLedger) => T): T;
+}
+
 export type UnitEvidenceTrees = ReadonlyMap<string, string> | readonly UnitCertificate[];
 
 function unitEvidenceMap(value: UnitEvidenceTrees | undefined): ReadonlyMap<string, string> | undefined {
@@ -295,8 +301,12 @@ export class ObligationLedger {
     return rec ? { ...rec } : undefined;
   }
 
-  synchronizeCommitted(record: ObligationRecord): void {
-    this.records.set(record.id, { ...record });
+  edit<T>(_generation: number, mutate: (draft: ObligationLedger) => T): T {
+    const draft = new ObligationLedger({ initialRecords: this.list(), waivers: this.policyWaivers });
+    const result = mutate(draft);
+    this.records.clear();
+    for (const record of draft.records.values()) this.records.set(record.id, record);
+    return result;
   }
 
   list(filter?: ObligationFilter): ObligationRecord[] {

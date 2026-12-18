@@ -29,6 +29,7 @@ import {
 } from '../../../verification/workspace/diagnostics.js';
 import { materializeDeclaredAssets } from '../../../workspace/assets.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { publish } from '../../../workspace/publication-gateway.js';
 import {
   ConvergenceRounds,
   flushStageCheckpointMetadata,
@@ -179,14 +180,16 @@ async function runStage4Impl(
               const nextTree = await ctx.gitRepo.writeTreeFromDir(assetLease.path, ctx.excludeMatcher);
               if (nextTree !== activeTree) {
                 const diffs = await ctx.gitRepo.diffTrees(activeTree, nextTree);
-                const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-                  generation,
-                  planHash: runPlanHash,
-                  kind: 'stage',
-                  expectedParentCommit: activeCommit,
-                  resultTreeOid: nextTree,
-                  authoredDelta: authoredDeltaFromDiffs(diffs),
-                  subject: 'aamf: materialize declared source assets',
+                const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+                  type: 'administrative', purpose: 'stage-input', request: {
+                    generation,
+                    planHash: runPlanHash,
+                    kind: 'stage',
+                    expectedParentCommit: activeCommit,
+                    resultTreeOid: nextTree,
+                    authoredDelta: authoredDeltaFromDiffs(diffs),
+                    subject: 'aamf: materialize declared source assets',
+                  },
                 });
                 integration.advance(promoted.commitOid, promoted.treeOid);
                 ctx.logger.info(

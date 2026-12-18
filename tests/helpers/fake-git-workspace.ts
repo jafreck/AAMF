@@ -10,9 +10,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
+import pLimit from 'p-limit';
 import {
   PromotionReceiptSchema,
-  UnitWipStateSchema,
   type PromotionReceipt,
   type SafePointKind,
   type SafePointRecord,
@@ -46,7 +46,7 @@ import {
 import { clearAllAttemptRefsOp, promoteOp, recordSafePointOp, type GitPromoteHost } from '../../src/workspace/git/promote.js';
 import { encodeRefSegment, refPath } from '../../src/workspace/git/receipts.js';
 import {
-  beginRecoveryOp, clearAllUnitWipRefsOp, finishRecoveryOp, reconcileOp, rewindToSafePointOp, saveUnitWipOp, type GitReconcileHost,
+  beginRecoveryOp, pruneRetiredUnitWipRefsOp, finishRecoveryOp, loadUnitWipOp, reconcileOp, rewindToSafePointOp, saveUnitWipOp, type GitReconcileHost,
 } from '../../src/workspace/git/reconcile.js';
 import type { RecoveryIntent } from '../../src/workspace/run-ledger.js';
 import { newMemoryWorkspaceRoot, workspaceFs } from './memory-workspace-fs.js';
@@ -58,8 +58,6 @@ const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const ZERO_OID_SHA1 = '0'.repeat(40);
 const RECEIPT_BEGIN = '---AAMF-RECEIPT-BEGIN---';
 const RECEIPT_END = '---AAMF-RECEIPT-END---';
-const UNIT_WIP_BEGIN = '---AAMF-UNIT-WIP-BEGIN---';
-const UNIT_WIP_END = '---AAMF-UNIT-WIP-END---';
 
 interface FakeCommit {
   readonly treeOid: string;
@@ -191,30 +189,6 @@ function extractReceiptFromMessage(commitOid: string, message: string): Promotio
     throw new ReceiptValidationError(commitOid, `malformed JSON: ${(err as Error).message}`);
   }
   const checked = PromotionReceiptSchema.safeParse(parsed);
-  if (!checked.success) {
-    throw new ReceiptValidationError(commitOid, checked.error.message);
-  }
-  return checked.data;
-}
-
-function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipState {
-  const startIdx = message.indexOf(UNIT_WIP_BEGIN);
-  if (startIdx === -1) {
-    throw new ReceiptValidationError(commitOid, 'missing AAMF unit WIP begin marker');
-  }
-  const afterBegin = startIdx + UNIT_WIP_BEGIN.length;
-  const endIdx = message.indexOf(UNIT_WIP_END, afterBegin);
-  if (endIdx === -1) {
-    throw new ReceiptValidationError(commitOid, 'missing AAMF unit WIP end marker');
-  }
-  const jsonText = message.slice(afterBegin, endIdx).trim();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch (err) {
-    throw new ReceiptValidationError(commitOid, `malformed unit WIP JSON: ${(err as Error).message}`);
-  }
-  const checked = UnitWipStateSchema.safeParse(parsed);
   if (!checked.success) {
     throw new ReceiptValidationError(commitOid, checked.error.message);
   }
@@ -385,10 +359,6 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
 
   safePointRef(name: string): string {
     return refPath(`${this.runRefPrefix}/safe`, name);
-  }
-
-  unitCertRef(unitId: string): string {
-    return refPath(`${this.runRefPrefix}/certs`, unitId);
   }
 
   unitRef(unitId: string): string {
@@ -608,7 +578,6 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     input: { readonly generation: number; readonly cert: UnitCertificate },
   ): Promise<void> {
     await this.ensureRepository();
-    this.store.refs.set(this.unitCertRef(input.cert.unitId), input.cert.commitOid);
     this.store.refs.set(this.unitRef(input.cert.unitId), input.cert.commitOid);
     this.store.refs.set(
       this.unitVersionRef(input.cert.unitId, input.cert.unitVersion),
@@ -655,9 +624,10 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   }
 
   async saveUnitWip(input: {
+    readonly ledger: RunLedger;
     readonly state: UnitWipState;
     readonly treeOid: string;
-    readonly expectedOldCommit?: string;
+    readonly expectedOldCommit: string;
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
@@ -667,55 +637,18 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   async loadUnitWip(
     unitId: string,
     expected: { readonly generation: number; readonly planHash: string },
+    ledger: RunLedger,
   ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
-    await this.ensureRepository();
-    const ref = this.unitWipRef(unitId, expected.generation);
-    const commitOid = this.store.refs.get(ref);
-    if (!commitOid) return undefined;
-    const commit = this.store.commits.get(commitOid);
-    if (!commit) {
-      throw new ReceiptValidationError(commitOid, `missing unit WIP commit ${commitOid}`);
-    }
-    const state = extractUnitWipFromMessage(commitOid, commit.message);
-    if (
-      state.runId !== this.runId
-      || state.generation !== expected.generation
-      || state.planHash !== expected.planHash
-      || state.unitId !== unitId
-    ) {
-      return undefined;
-    }
-    let forkTree: string;
-    try {
-      forkTree = await this.getCommitTree(state.forkCommit);
-    } catch {
-      return undefined;
-    }
-    if (forkTree !== state.forkTreeOid) {
-      return undefined;
-    }
-    const integrationTip = this.store.refs.get(this.integrationRef);
-    if (integrationTip && !(await this.isAncestor(state.forkCommit, integrationTip))) {
-      return undefined;
-    }
-    return { commitOid, treeOid: commit.treeOid, state };
+    return loadUnitWipOp(this.protocolHost(), unitId, expected, ledger);
   }
 
-  async clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): Promise<void> {
-    await this.ensureRepository();
-    const ref = this.unitWipRef(unitId, generation);
-    if (expectedOldCommit !== undefined) {
-      if (expectedOldCommit.length === 0) return;
-      if (this.store.refs.get(ref) === expectedOldCommit) {
-        this.store.refs.delete(ref);
-      }
-      return;
-    }
-    this.store.refs.delete(ref);
+  clearUnitWip(unitId: string, generation: number, ledger: RunLedger, expectedOldCommit?: string): Promise<void> {
+    ledger.clearUnitWip(unitId, generation, expectedOldCommit);
+    return Promise.resolve();
   }
 
-  async clearAllUnitWipRefs(): Promise<void> {
-    return clearAllUnitWipRefsOp(this.protocolHost());
+  async pruneRetiredUnitWipRefs(activeGeneration: number): Promise<void> {
+    return pruneRetiredUnitWipRefsOp(this.protocolHost(), activeGeneration);
   }
 
   async rewindToSafePoint(
@@ -1012,7 +945,6 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
       integrationRef: this.integrationRef,
       faultInjector: this.faultInjector,
       safePointRef: this.safePointRef.bind(this),
-      unitCertRef: this.unitCertRef.bind(this),
       unitRef: this.unitRef.bind(this),
       baselineRef: this.baselineRef.bind(this),
       attemptRef: this.attemptRef.bind(this),
@@ -1026,11 +958,6 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
       isAncestor: this.isAncestor.bind(this),
       readReceipt: this.readReceipt.bind(this),
       listReceiptsSince: this.listReceiptsSince.bind(this),
-      readCommitMessage: async oid => {
-        const commit = this.store.commits.get(oid);
-        if (!commit) throw new Error(`Unknown fake commit ${oid}`);
-        return commit.message;
-      },
       commitTree: async (treeOid, parents, message, timestamp) => this.store.putCommit({
         treeOid, parents, message, timestamp, authorName: this.authorName, authorEmail: this.authorEmail,
       }),
@@ -1121,7 +1048,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
   private readonly store: FakeGitStore;
   private readonly activeLeases = new Set<string>();
   private readonly cacheSeedsDir: string;
-  private readonly promoteLocks = new Map<string, Promise<void>>();
+  private readonly seedLocks = new Map<string, ReturnType<typeof pLimit>>();
 
   constructor(options: WorktreePoolOptions, store: FakeGitStore) {
     this.gitDir = resolve(options.gitDir);
@@ -1130,6 +1057,15 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     this.runWorktreesDir = join(store.workspaceRoot, 'worktrees', this.runId);
     this.cacheSeedsDir = join(store.workspaceRoot, 'cache-seeds');
     this.store = store;
+  }
+
+  private seedLock(key: string) {
+    let lock = this.seedLocks.get(key);
+    if (!lock) {
+      lock = pLimit(1);
+      this.seedLocks.set(key, lock);
+    }
+    return lock;
   }
 
   async acquire(baseCommit: string, options?: AcquireWorktreeOptions): Promise<WorktreeLease> {
@@ -1160,13 +1096,17 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
         await mem.mkdir(cacheDir, { recursive: true, mode: 0o700 });
         if (options.cacheKey) {
           const seedKey = `${options.cacheSeed.seedSubdir}:${options.cacheKey}`;
-          const seedDir = this.store.cacheSeeds.get(seedKey);
-          if (seedDir) {
-            await mem.cp(seedDir, cacheDir, { recursive: true, force: true });
-            for (const strip of options.cacheSeed.stripPaths ?? []) {
-              await mem.rm(join(cacheDir, strip), { recursive: true, force: true });
+          const dest = cacheDir;
+          const stripPaths = options.cacheSeed.stripPaths ?? [];
+          await this.seedLock(seedKey)(async () => {
+            const seedDir = this.store.cacheSeeds.get(seedKey);
+            if (seedDir) {
+              await mem.cp(seedDir, dest, { recursive: true, force: true });
+              for (const strip of stripPaths) {
+                await mem.rm(join(dest, strip), { recursive: true, force: true });
+              }
             }
-          }
+          });
         }
         env[options.cacheSeed.envVar] = cacheDir;
       }
@@ -1205,15 +1145,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     cacheSeed: WorkspaceCacheSeedSpec,
   ): Promise<boolean> {
     const seedKey = `${cacheSeed.seedSubdir}:${cacheKey}`;
-    const prev = this.promoteLocks.get(seedKey) ?? Promise.resolve();
-    let releaseLock!: () => void;
-    const next = new Promise<void>((resolveLock) => {
-      releaseLock = resolveLock;
-    });
-    const chained = prev.then(() => next);
-    this.promoteLocks.set(seedKey, chained);
-    await prev;
-    try {
+    return this.seedLock(seedKey)(async () => {
       const dest = join(this.cacheSeedsDir, cacheSeed.seedSubdir, cacheKey);
       const parent = dirname(dest);
       await mem.mkdir(parent, { recursive: true, mode: 0o700 });
@@ -1226,12 +1158,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
       await mem.rename(staging, dest);
       this.store.cacheSeeds.set(seedKey, dest);
       return true;
-    } finally {
-      releaseLock();
-      if (this.promoteLocks.get(seedKey) === chained) {
-        this.promoteLocks.delete(seedKey);
-      }
-    }
+    });
   }
 
   async cleanupOrphans(): Promise<number> {

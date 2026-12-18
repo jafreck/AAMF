@@ -7,7 +7,7 @@ import type { SourceIndexResult } from '../../../src/analysis/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import { runStage3 } from '../../../src/pipeline/stages/stage3/index.js';
-import { STAGE_NODE_IDS } from '../../../src/pipeline/stages/ids.js';
+import { STAGE_NODE_IDS } from '../../../src/spec/stage-ids.js';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { GitWorkspaceRepo, RunLedger } from '../../../src/workspace/index.js';
 
@@ -38,7 +38,7 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
     await mkdir(wipDir);
     await writeFile(join(wipDir, 'file'), 'published WIP');
     const wipTree = await repo.writeTreeFromDir(wipDir);
-    const wip = await repo.saveUnitWip({ treeOid: wipTree, expectedOldCommit: '', state: {
+    const wip = await repo.saveUnitWip({ ledger, treeOid: wipTree, expectedOldCommit: '', state: {
       version: 1, runId, generation: 0, planHash: 'plan', unitId: 'u', mode: 'stateful-unit-branch',
       forkCommit: init.commitOid, forkTreeOid: init.treeOid, completedTaskIds: ['t'], spineDone: false, integrateDone: true,
       wiringDeltas: [], dischargedObligationIds: [], updatedAt: new Date().toISOString(),
@@ -49,7 +49,7 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
       expectedParentCommit: init.commitOid, candidateTreeOid: wipTree, resultTreeOid: init.treeOid,
       unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
     })).rejects.toThrow('crash');
-    expect(await repo.loadUnitWip('u', { generation: 0, planHash: 'plan' })).toBeDefined();
+    expect(await repo.loadUnitWip('u', { generation: 0, planHash: 'plan' }, ledger)).toBeDefined();
     ledger.close();
 
     const spec = parseMigrationSpec({ projectName: 'wip-resume', source: { path: source, language: 'c' },
@@ -67,20 +67,25 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
 
     const resumed = await runtime.resume();
     expect(resumed.stage3?.certifiedUnits.map((cert) => cert.unitId)).toContain('u');
-    expect(await repo.loadUnitWip('u', { generation: 0, planHash: 'plan' })).toBeUndefined();
+    const observer = new RunLedger(join(state, 'run.db'), { readOnly: true });
+    expect(observer.getUnitWip('u', 0)).toBeUndefined();
     expect(wip.commitOid).not.toBe(await repo.getTipCommit());
 
     await writeFile(join(wipDir, 'file'), 'new unpublished WIP');
     const nextTree = await repo.writeTreeFromDir(wipDir);
-    const nextWip = await repo.saveUnitWip({ treeOid: nextTree, expectedOldCommit: '', state: {
+    const nextWriter = new RunLedger(join(state, 'run.db'));
+    nextWriter.startSession({ sessionId: 'wip-fixture', generation: 0, pid: process.pid, hostname: 'fixture', command: 'retry' });
+    const nextWip = await repo.saveUnitWip({ ledger: nextWriter, treeOid: nextTree, expectedOldCommit: '', state: {
       ...wip.state, updatedAt: new Date().toISOString(),
     } });
+    nextWriter.close();
     const second = new AamfRuntime(spec, { runId, enableTargetIndex: false, sourceIndexService, recipe: {
       id: 'wip-resume-2', description: 'Stage 3 resume again', buildFlow: () => defineFlow<PipelineContext>('wip-resume-2', [
         step<PipelineContext>({ id: STAGE_NODE_IDS.stage3, run: async ({ context }) => runStage3(context) }),
       ]),
     } });
     await second.resume();
-    expect((await repo.loadUnitWip('u', { generation: 0, planHash: 'plan' }))?.commitOid).toBe(nextWip.commitOid);
+    expect(observer.getUnitWip('u', 0)?.commitOid).toBe(nextWip.commitOid);
+    observer.close();
   });
 });

@@ -590,6 +590,7 @@ export function bumpGenerationOp(
 
   db.prepare(`UPDATE intents SET state = 'aborted' WHERE state = 'pending'`).run();
   db.prepare('DELETE FROM flow_snapshots').run();
+  db.prepare('DELETE FROM unit_wip').run();
   db.prepare('DELETE FROM stage4_pending_handoffs').run();
   const stages = ['stage0', 'stage1', 'stage2', 'stage3', 'stage4', 'stage5'];
   const lastPreservedStage = stages.findLastIndex(stage => options?.preservedStages?.includes(stage));

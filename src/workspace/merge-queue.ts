@@ -12,7 +12,7 @@
 
 import { basename, extname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import pLimit from 'p-limit';
+import { withPublicationWriter } from './publication-gateway.js';
 import type { GateResult, PromotionReceipt, UnitCertificate } from '../spec/contracts.js';
 import { asCommitOid, asTreeOid, asUnitId, type TreeOid } from '../spec/ids.js';
 import type { LanguagePack } from '../languages/types.js';
@@ -126,7 +126,6 @@ export class MergeQueue {
   private readonly languagePack?: LanguagePack;
   private readonly maxRebaseAttempts: number;
   private readonly onPublished?: (receipt: PromotionReceipt) => Promise<void> | void;
-  private readonly writerLock = pLimit(1);
 
   private mergeQueueWaitMs = 0;
   private rebaseRetries = 0;
@@ -194,7 +193,7 @@ export class MergeQueue {
       this.validateUnitBranchDiffs(unitId, diffs, candidate.ownedUnitPaths);
       let authoredDelta = authoredDeltaFromDiffs(diffs);
 
-      const snapshot = await this.writerLock(async () => {
+      const snapshot = await withPublicationWriter(this.gitRepo, this.ledger, async () => {
         const tipCommit = await this.gitRepo.getTipCommit();
         const upstreamTips = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
         if (!upstreamTips || (await this.gitRepo.getTipCommit()) !== tipCommit) return undefined;
@@ -217,8 +216,8 @@ export class MergeQueue {
 
       // If any upstream unit evolved while this unit was in flight, re-verify on the
       // rebased tree OUTSIDE writerLock (passing compact upstream API changelog diff).
-      if (staleUpstreams.length > 0) {
-        rebasedOnUpstreamEvolution = true;
+      if (staleUpstreams.length > 0 || resultTreeOid !== verifiedCandidate.pureTreeOid) {
+        rebasedOnUpstreamEvolution ||= staleUpstreams.length > 0;
         const changelogDiff = await this.gitRepo.diffTreesPatch(baseTreeOid, tipTreeOid);
         const freshDeps: Record<string, string> = { ...verifiedDeps, ...currentUpstreamTips };
 
@@ -293,9 +292,18 @@ export class MergeQueue {
         publicationVerification = certifyCandidate(authoredCandidate(asTreeOid(resultTreeOid), asTreeOid(tipTreeOid)), prepared.gateResults);
         authoredDelta = authoredDeltaFromDiffs(await this.gitRepo.diffTrees(tipTreeOid, resultTreeOid));
       }
+      if (publicationVerification.pureTreeOid !== resultTreeOid) {
+        this.discardedCandidates += 1;
+        return {
+          status: 'rejected',
+          reason: `Unit "${unitId}" has no verification on composed tree ${resultTreeOid}`,
+          gateResults: allGateResults,
+          rebaseAttempts: attempt - 1,
+        };
+      }
 
       if (candidate.validateBeforePublication) {
-        const ready = await this.writerLock(async () => {
+        const ready = await withPublicationWriter(this.gitRepo, this.ledger, async () => {
           if (await this.gitRepo.getTipCommit() !== tipCommit) return false;
           const liveUpstreams = await readCurrentUpstreams(this.gitRepo, candidate.getCurrentUpstreamTips, verifiedDeps);
           return liveUpstreams !== undefined && findStaleUpstreams(verifiedDeps, liveUpstreams).length === 0;
@@ -328,7 +336,7 @@ export class MergeQueue {
 
       // Fast tip + dependency-vector check + Git CAS + SQLite projection ONLY inside writerLock.
       const waitStart = Date.now();
-      const publishOutcome = await this.writerLock(async () => {
+      const publishOutcome = await withPublicationWriter(this.gitRepo, this.ledger, async publish => {
         this.mergeQueueWaitMs += Date.now() - waitStart;
 
         const currentTip = await this.gitRepo.getTipCommit();
@@ -371,6 +379,7 @@ export class MergeQueue {
           const unitMetaInput = candidate.buildUnitMeta?.({
             dependencyVersions: verifiedDeps,
             resultTreeOid,
+            unitVersion: versionByUnit.get(candidate.unitId)!,
           });
           const unitMeta = unitMetaInput
             ? {
@@ -392,46 +401,27 @@ export class MergeQueue {
               || this.ledger.getSafePoint(cutName)) cutName = candidate.recordSafeCut.nextCutName();
             this.ledger.reservePromotionCut(candidate.generation, opId, cutName, this.ledger.listUnits().flatMap((unit) => unit.cert ? [unit.cert] : []));
           }
-          const promoted = await this.gitRepo.promote(this.ledger, {
-            opId,
-            generation: candidate.generation,
-            planHash: candidate.planHash,
-            kind,
-            unitId: candidate.unitId,
-            expectedParentCommit: tipCommit,
-            candidateTreeOid: resolvedCandidate.pureTreeOid,
-            resultTreeOid,
-            prerequisiteReceipts: candidate.prerequisiteReceipts,
-            authoredDelta,
-            wiringPaths: [],
-            gateEvidence: allGateResults,
-            ...(unitMeta !== undefined ? { unitMeta } : {}),
-            unitVersionRefs,
-            subject: candidate.subject ?? `aamf: ${kind} ${candidate.unitId}@v${versionByUnit.get(candidate.unitId)!}`,
-          });
-
-          await this.gitRepo.updateUnitRef(
-            candidate.unitId,
-            promoted.commitOid,
-            versionByUnit.get(candidate.unitId)!,
-          );
-          const updatedTargetCert = this.ledger.getUnit(candidate.unitId)?.cert;
-          if (updatedTargetCert) {
-            await this.gitRepo.recordUnitCertificate(this.ledger, {
+          const promoted = await publish({
+            type: 'verified-unit',
+            candidate: publicationVerification,
+            request: {
+              opId,
               generation: candidate.generation,
-              cert: updatedTargetCert,
-            });
-          }
-          for (const extra of candidate.additionalUnitRefUpdates ?? []) {
-            await this.gitRepo.updateUnitRef(extra.unitId, promoted.commitOid, versionByUnit.get(extra.unitId)!);
-            const extraCert = this.ledger.getUnit(extra.unitId)?.cert;
-            if (extraCert) {
-              await this.gitRepo.recordUnitCertificate(this.ledger, {
-                generation: candidate.generation,
-                cert: extraCert,
-              });
-            }
-          }
+              planHash: candidate.planHash,
+              kind,
+              unitId: candidate.unitId,
+              expectedParentCommit: tipCommit,
+              candidateTreeOid: resolvedCandidate.pureTreeOid,
+              resultTreeOid,
+              prerequisiteReceipts: candidate.prerequisiteReceipts,
+              authoredDelta,
+              wiringPaths: [],
+              gateEvidence: allGateResults,
+              ...(unitMeta !== undefined ? { unitMeta } : {}),
+              unitVersionRefs,
+              subject: `aamf: ${kind} ${candidate.unitId}@v${versionByUnit.get(candidate.unitId)!}${candidate.subject ? ` (${candidate.subject})` : ''}`,
+            },
+          });
 
           if (candidate.recordSafeCut && cutName) {
             const allCerts: UnitCertificate[] = this.ledger

@@ -17,6 +17,7 @@ import {
 } from '../../src/workspace/index.js';
 import type { PromotionReceipt, UnitCertificate } from '../../src/spec/contracts.js';
 import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
+import { STAGE_NODE_IDS } from '../../src/spec/stage-ids.js';
 
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'run-ledger');
 const createdDirs: string[] = [];
@@ -1089,7 +1090,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ledger.clearStage4PendingHandoff(2, 'verified');
       expect(ledger.loadStage4PendingHandoff(2, 'verified')).toBeUndefined();
 
-      // Malformed JSON or schema-invalid handoff rows return undefined instead of throwing
+      // Corruption is not equivalent to the absence of a handoff.
       const rawDb = new DatabaseSync(ledger.dbPath);
       try {
         rawDb
@@ -1107,8 +1108,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       } finally {
         rawDb.close();
       }
-      expect(ledger.loadStage4PendingHandoff(2, 'corrupt-json')).toBeUndefined();
-      expect(ledger.loadStage4PendingHandoff(2, 'bad-schema')).toBeUndefined();
+      expect(() => ledger.loadStage4PendingHandoff(2, 'corrupt-json')).toThrow(LedgerValidationError);
+      expect(() => ledger.loadStage4PendingHandoff(2, 'bad-schema')).toThrow(LedgerValidationError);
     } finally {
       ledger.close();
     }
@@ -1314,11 +1315,51 @@ describe('RunLock & RunLockSet', () => {
 });
 
 describe('RunLedger schema validation on durable JSON columns', () => {
+  it('stores one stage output and refuses to resume a cursor if its output disappears', async () => {
+    const root = await makeTempDir('cursor');
+    const ledger = new RunLedger(join(root, 'run.db'));
+    const db = new DatabaseSync(ledger.dbPath);
+    try {
+      ledger.initRun({ runId: 'cursor', planHash: 'p', activeCommit: '1'.repeat(40) });
+      const flowId = 'flow';
+      const stageId = STAGE_NODE_IDS.stage0;
+      const executionId = `${flowId}/${stageId}`;
+      const now = new Date().toISOString();
+      const output = { fingerprint: 'pinned-source' };
+      ledger.saveFlowSnapshot(0, flowId, { flowId, status: 'running', startedAt: now, updatedAt: now,
+        completedExecutionIds: [executionId], outputs: { [stageId]: output }, executionOutputs: { [executionId]: output } });
+      expect(db.prepare('SELECT snapshot_json FROM flow_snapshots').get()?.['snapshot_json']).not.toContain('pinned-source');
+      expect(ledger.getFlowSnapshot(flowId)?.snapshot).toMatchObject({
+        outputs: { [stageId]: output }, executionOutputs: { [executionId]: output },
+      });
+      db.prepare('DELETE FROM stage_outputs').run();
+      expect(() => ledger.getFlowSnapshot(flowId)).toThrow(/Missing durable output/);
+    } finally { db.close(); ledger.close(); }
+  });
+
+  it('rolls back a failed obligation batch and fences a stale generation without changing visible records', async () => {
+    const root = await makeTempDir('obligation-batch');
+    const ledger = new RunLedger(join(root, 'run.db'));
+    try {
+      const commit = '1'.repeat(40);
+      ledger.initRun({ runId: 'batch', planHash: 'p', activeCommit: commit });
+      const store = ledger.obligationStore();
+      const original = ledger.getRevision();
+      expect(() => store.edit(0, draft => {
+        draft.seed([{ id: 'a', kind: 'source-file', subject: 'a.c' }]);
+        draft.markUnverified('a', '');
+      })).toThrow(/concrete reason/);
+      expect(store.list()).toEqual([]);
+      expect(ledger.getRevision()).toEqual(original);
+      ledger.bumpGeneration(commit, 'test fence');
+      expect(() => store.edit(0, draft => draft.seed([{ id: 'a', kind: 'source-file', subject: 'a.c' }]))).toThrow(StaleGenerationError);
+      expect(store.list()).toEqual([]);
+    } finally { ledger.close(); }
+  });
   it('rejects corrupt or schema-invalid JSON payloads with LedgerValidationError', async () => {
     const dir = await makeTempDir('ledger-validation');
     const dbPath = join(dir, 'run.db');
-    const warnings: string[] = [];
-    const ledger = new RunLedger(dbPath, { onWarn: (msg) => warnings.push(msg) });
+    const ledger = new RunLedger(dbPath);
     const c0 = '1'.repeat(40);
     const t0 = '2'.repeat(40);
     const now = new Date().toISOString();
@@ -1413,12 +1454,11 @@ describe('RunLedger schema validation on durable JSON columns', () => {
         expect(() => ledger.getStageOutputs('flow-1', 0)).toThrow(LedgerValidationError);
         rawDb.prepare('DELETE FROM stage_outputs').run();
 
-        // 11. flow_snapshots.snapshot_json: listFlowSnapshots throws, getFlowSnapshot warns & returns undefined
+        // 11. Both checkpoint access paths reject corrupt payloads.
         rawDb.prepare('INSERT INTO flow_snapshots (flow_id, generation, snapshot_json, updated_at) VALUES (?, ?, ?, ?)')
           .run('snap-bad', 0, JSON.stringify(['not-an-object']), now);
         expect(() => ledger.listFlowSnapshots()).toThrow(LedgerValidationError);
-        expect(ledger.getFlowSnapshot('snap-bad')).toBeUndefined();
-        expect(warnings.some((w) => w.includes('snap-bad'))).toBe(true);
+        expect(() => ledger.getFlowSnapshot('snap-bad')).toThrow(LedgerValidationError);
       } finally {
         rawDb.close();
       }

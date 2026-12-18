@@ -5,6 +5,8 @@
  * @module pipeline/stages/stage5/obligations
  */
 
+import { isDeepStrictEqual } from 'node:util';
+import type { ObligationLedger } from '../../../verification/obligation-ledger.js';
 import type {
   ObligationRecord,
   ObligationWitness,
@@ -105,24 +107,22 @@ export async function settleRemainingObligations(
   const candidates = ctx.obligationLedger
     .list()
     .filter((ob) => ob.status === 'open' || (reverifyIds?.has(ob.id) === true && ob.status === 'discharged'));
+  const changes: Array<(draft: ObligationLedger) => void> = [];
 
   const dischargeWithWitness = (ob: ObligationRecord, witness: ObligationWitness): void => {
-    const updated = ctx.obligationLedger.discharge(ob.id, witness);
-    ctx.ledger.upsertObligation(generation, updated);
+    changes.push(draft => { draft.discharge(ob.id, witness); });
   };
 
   const failReverifyIfNeeded = (ob: ObligationRecord): void => {
     if (ob.status === 'discharged' && reverifyIds?.has(ob.id)) {
-      const reopened = ctx.obligationLedger.reopen(ob.id);
-      ctx.ledger.upsertObligation(generation, reopened);
+      changes.push(draft => { draft.reopen(ob.id); });
     }
   };
 
   for (const ob of candidates) {
     const matchingWaiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
     if (matchingWaiver) {
-      const updated = ctx.obligationLedger.waive(ob.id, matchingWaiver);
-      ctx.ledger.upsertObligation(generation, updated);
+      changes.push(draft => { draft.waive(ob.id, matchingWaiver); });
       continue;
     }
 
@@ -163,11 +163,10 @@ export async function settleRemainingObligations(
     if (ob.kind === 'build-profile') {
       const profile = profileByName.get(ob.subject);
       if (profile?.platform && profile.platform !== process.platform) {
-        const updated = ctx.obligationLedger.markUnverified(
+        changes.push(draft => { draft.markUnverified(
           ob.id,
           `Build profile "${ob.subject}" targets platform "${profile.platform}", unavailable on host "${process.platform}"`,
-        );
-        ctx.ledger.upsertObligation(generation, updated);
+        ); });
         continue;
       }
       const profileBuildGate = findProfileBuildGate(ob.subject);
@@ -202,11 +201,10 @@ export async function settleRemainingObligations(
           summary: debtEntry.evidence,
         });
       } else if (!ctx.spec.target.commands.build) {
-        const updated = ctx.obligationLedger.markUnverified(
+        changes.push(draft => { draft.markUnverified(
           ob.id,
           `Build profile "${ob.subject}" has no profile build witness because target.commands.build is not configured`,
-        );
-        ctx.ledger.upsertObligation(generation, updated);
+        ); });
       } else {
         failReverifyIfNeeded(ob);
       }
@@ -352,6 +350,14 @@ export async function settleRemainingObligations(
       failReverifyIfNeeded(ob);
     }
   }
+  ctx.obligationLedger.edit(generation, draft => {
+    for (const before of candidates) {
+      if (!isDeepStrictEqual(draft.get(before.id), before)) {
+        throw new Error(`Obligation ${before.id} changed during settlement`);
+      }
+    }
+    for (const change of changes) change(draft);
+  });
 }
 
 export function restoreObligationSnapshot(
@@ -359,21 +365,19 @@ export function restoreObligationSnapshot(
   generation: number,
   snapshot: readonly ObligationRecord[],
 ): void {
-  for (const orig of snapshot) {
-    if (orig.status === 'open') {
-      ctx.ledger.upsertObligation(generation, ctx.obligationLedger.reopen(orig.id));
-    } else if (orig.status === 'discharged' && orig.evidenceTreeOid) {
-      const restored = orig.witness
-        ? ctx.obligationLedger.discharge(orig.id, orig.witness)
-        : ctx.obligationLedger.discharge(orig.id, orig.evidenceTreeOid, orig.evidence);
-      ctx.ledger.upsertObligation(generation, restored);
-    } else if (orig.status === 'unverified' && orig.evidence) {
-      ctx.ledger.upsertObligation(generation, ctx.obligationLedger.markUnverified(orig.id, orig.evidence));
-    } else if (orig.status === 'waived') {
-      const waiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, orig);
-      if (waiver) {
-        ctx.ledger.upsertObligation(generation, ctx.obligationLedger.waive(orig.id, waiver));
+  ctx.obligationLedger.edit(generation, draft => {
+    for (const orig of snapshot) {
+      if (orig.status === 'open') {
+        draft.reopen(orig.id);
+      } else if (orig.status === 'discharged' && orig.evidenceTreeOid) {
+        if (orig.witness) draft.discharge(orig.id, orig.witness);
+        else draft.discharge(orig.id, orig.evidenceTreeOid, orig.evidence);
+      } else if (orig.status === 'unverified' && orig.evidence) {
+        draft.markUnverified(orig.id, orig.evidence);
+      } else if (orig.status === 'waived') {
+        const waiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, orig);
+        if (waiver) draft.waive(orig.id, waiver);
       }
     }
-  }
+  });
 }

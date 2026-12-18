@@ -25,6 +25,7 @@ import { runFullVerification, runVerificationInLease } from './helpers.js';
 import { getMigrationPolicy } from '../../policy/index.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
+import { publish } from '../../workspace/publication-gateway.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, type RemediationKind, type RemediationStage } from './repair-planning.js';
 
@@ -32,6 +33,7 @@ const MAX_INLINE_MERGE_PATCH_CHARS = 12_000;
 const MAX_FULL_MERGE_PATCH_CHARS = 256 * 1024;
 
 export interface CandidateVerificationResult {
+  readonly coverage: 'manifest-only' | 'candidate';
   readonly treeOid: string;
   readonly passed: boolean;
   readonly results: readonly GateResult[];
@@ -63,13 +65,13 @@ export async function verifyRepairCandidate(
       changedManifestPaths,
       promoteCacheSeed: true,
     });
-    return { ...result, treeOid };
+    return { ...result, treeOid, coverage: 'candidate' };
   }
   const waiver = convergenceWaiverOptions(stage);
   const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
     { stage, kind: 'stage', id: scopeLabel, treeOid },
     () => runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, true));
-  return { ...result, treeOid };
+  return { ...result, treeOid, coverage: 'candidate' };
 }
 
 export async function verifyWorkspaceRepair(
@@ -85,7 +87,7 @@ export async function verifyWorkspaceRepair(
   if (mode === 'cold') {
     const checkpoint = await ctx.gitRepo.createLocalCheckpointCommit(baseCommit, treeOid, 'aamf: cold repair candidate');
     const result = await runFullVerification(ctx, checkpoint, treeOid, scopeLabel, { stage, warmCache: false, parentSpanId });
-    return { ...result, treeOid };
+    return { ...result, treeOid, coverage: 'candidate' };
   }
   const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
     { stage, kind: 'stage', id: scopeLabel, treeOid },
@@ -95,7 +97,7 @@ export async function verifyWorkspaceRepair(
       });
       return { passed, results: executionResults ?? results };
     });
-  return { treeOid, passed: result.passed, results: result.results };
+  return { treeOid, passed: result.passed, results: result.results, coverage: 'manifest-only' };
 }
 
 export interface RepairPromotionInput {
@@ -114,7 +116,7 @@ export function repairPromotionKey(opId: string): string | undefined {
   return suffix && suffix.index > 0 ? opId.slice(0, suffix.index) : undefined;
 }
 
-/** Sole integration authority for verified repair candidates; workers and merge reconciliation never promote. */
+/** Publish admitted repair candidates after workers and merge reconciliation finish. */
 export class RepairPromotionCoordinator {
   constructor(private readonly ctx: LedgerContext & RunPlanContext & SessionContext & {
     readonly gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'promote'>;
@@ -126,19 +128,22 @@ export class RepairPromotionCoordinator {
       throw new Error(`Cannot promote repair ${input.operationKey}: verification did not pass on tree ${input.resultTree}`);
     }
     const diffs = input.diffs ?? await this.ctx.gitRepo.diffTrees(input.baseTree, input.resultTree);
-    const promoted = await this.ctx.gitRepo.promote(this.ctx.ledger, {
+    const request = {
       // Aborted SQLite intents retain their IDs; a retry shares the logical key, not the intent ID.
       opId: `${input.operationKey}:attempt:${randomUUID()}`,
       generation: this.ctx.getGeneration(),
       planHash: this.ctx.getRunPlanHash(),
-      kind: 'repair',
+      kind: 'repair' as const,
       expectedParentCommit: input.baseCommit,
       resultTreeOid: input.resultTree,
       authoredDelta: authoredDeltaFromDiffs(diffs),
       ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
-      gateEvidence: [...input.verification.results],
       subject: input.subject,
-    });
+    };
+    const promoted = await publish(this.ctx.gitRepo, this.ctx.ledger,
+      input.verification.coverage === 'candidate' && input.verification.results.length > 0
+        ? { type: 'verified', verification: input.verification, request }
+        : { type: 'administrative', purpose: 'repair-input', request });
     return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
   }
 }

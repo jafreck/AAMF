@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import { RecoveryValidationError } from '../../../src/pipeline/runtime/recovery.js';
-import { STAGE_NODE_IDS } from '../../../src/pipeline/stages/ids.js';
+import { STAGE_NODE_IDS } from '../../../src/spec/stage-ids.js';
 import { parseMigrationSpec, type FrozenPlan } from '../../../src/spec/index.js';
 import { migrationPolicy } from '../../../src/policy/index.js';
 import type { SourceIndexResult } from '../../../src/analysis/index.js';
@@ -86,7 +86,6 @@ describe('runtime state recovery', () => {
     const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
     expect(repo.integrationRef).toBe(integration);
     expect(repo.unitRef(unitId)).toBe(unitRef);
-    expect(repo.unitCertRef(unitId)).toBe(certRef);
     expect(repo.unitVersionRef(unitId, 1)).toBe(versionRef);
     expect(repo.unitWipRef(unitId, 0)).toContain(`refs/aamf/runs/${runId}/gen-0/unit-wip/`);
     expect(await repo.getTipCommit()).toBe(commit);
@@ -256,14 +255,13 @@ describe('runtime state recovery', () => {
         [`${flowId}/${STAGE_NODE_IDS.stage2}`]: stage2Output,
       },
     });
-    ledger.close();
-
-    // Persist a valid unit WIP ref completing task-core-1 WITHOUT any plan/frozen-plan.json on disk.
+    // Persist valid unit WIP completing task-core-1 WITHOUT any plan/frozen-plan.json on disk.
     const wipDir = join(h.root, 'wip-dir');
     await mkdir(wipDir, { recursive: true });
     await writeFile(join(wipDir, 'lib.rs'), 'pub fn core_init() {}\n');
     const wipTree = await repo.writeTreeFromDir(wipDir);
     await repo.saveUnitWip({
+      ledger,
       treeOid: wipTree,
       expectedOldCommit: '',
       state: {
@@ -283,6 +281,7 @@ describe('runtime state recovery', () => {
         updatedAt: now,
       },
     });
+    ledger.close();
 
     const sourceIndexService = {
       index: async () => ({
@@ -367,7 +366,7 @@ describe('runtime state recovery', () => {
     expect(progressJson.tasksCompleted).toBe(1);
   });
 
-  it('rejects corrupt planning artifacts and a checkpoint plan that differs from the ledger binding', async () => {
+  it('ignores malformed exports and rejects durable plans that differ from the ledger binding', async () => {
     const stubSourceIndex = (sourceRoot: string) => ({
       index: async () => ({
         dbPath: '',
@@ -416,7 +415,7 @@ describe('runtime state recovery', () => {
       await mkdir(join(h.state, 'plan'), { recursive: true });
       await writeFile(join(h.state, 'plan', 'architecture-proposal.json'), JSON.stringify({ units: [] }));
       const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe('c2') });
-      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
+      await expect(rt.resume()).resolves.toMatchObject({ status: 'completed', stage1: undefined });
     }
 
     // 3. A checkpointed Stage 2 plan that differs from the active ledger binding; a disk sidecar is ignored

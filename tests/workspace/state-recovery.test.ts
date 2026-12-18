@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GitWorkspaceRepo, ImmutableRefConflictError, MergeQueue, resolveCanonicalTargetLockPath, RunLedger, RunLockSet, WorktreePool } from '../../src/workspace/index.js';
 import type { GateResult, UnitCertificate } from '../../src/spec/contracts.js';
+import { publish } from '../../src/workspace/publication-gateway.js';
 
 function okGate(treeOid: string): GateResult {
   return { gateName: 'unit-build', tier: 1, passed: true, treeOid, durationMs: 1, findings: [] };
@@ -37,6 +38,22 @@ afterEach(async () => {
 });
 
 describe('durable state recovery', () => {
+  it('refuses workspace evidence from a different execution tree before preparing an intent', async () => {
+    const h = await stack('exact-publication');
+    try {
+      const request = { generation: 0, planHash: 'plan', kind: 'repair' as const, opId: 'exact-proof',
+        expectedParentCommit: h.init.commitOid, resultTreeOid: h.init.treeOid };
+      const gate = okGate(h.init.treeOid);
+      const verification = { treeOid: h.init.treeOid, passed: true,
+        results: [{ ...gate, evidence: { verificationTreeOid: '2'.repeat(40) } }] };
+      await expect(publish(h.repo, h.ledger, { type: 'verified', request, verification })).rejects.toThrow(/exact tree/);
+      expect(h.ledger.getIntent('exact-proof')).toBeUndefined();
+      expect(await h.repo.getTipCommit()).toBe(h.init.commitOid);
+      const result = await publish(h.repo, h.ledger, { type: 'verified', request,
+        verification: { ...verification, results: [gate] } });
+      expect((await h.repo.readReceipt(result.commitOid)).gateEvidence).toEqual([gate]);
+    } finally { h.ledger.close(); }
+  });
   it('does not assign targets with uninitialized Git directories the enclosing checkout lock', async () => {
     const h = await stack('nested-locks');
     try {
@@ -72,7 +89,6 @@ describe('durable state recovery', () => {
     try {
       const ids = ['a/b', 'a_b', 'a', 'id-thing', 'bad name', 'a.lock', 'a..b', '@'];
       expect(new Set(ids.map((id) => h.repo.unitRef(id))).size).toBe(ids.length);
-      expect(new Set(ids.map((id) => h.repo.unitCertRef(id))).size).toBe(ids.length);
       expect(h.repo.unitRef('sample.unit')).toBe('refs/aamf/runs/state-run/units/sample.unit');
       expect(h.repo.unitRef('id-foo')).toBe('refs/aamf/runs/state-run/units/id-foo');
       expect(h.repo.unitRef('id-enc-foo')).toBe('refs/aamf/runs/state-run/units/id-enc-foo');
@@ -199,7 +215,7 @@ describe('durable state recovery', () => {
       const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
       const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
       h.repo.setFaultInjector({ afterProjection: () => { throw new Error('crash'); } });
-      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u',
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {}, getCurrentUpstreamTips: async () => ({}),
         initialGateResults: [okGate(h.init.treeOid)],
         buildUnitMeta: () => ({ status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} }),
@@ -209,19 +225,17 @@ describe('durable state recovery', () => {
       h.repo.setFaultInjector();
       expect((await h.repo.reconcile(h.ledger)).status).toBe('clean');
       expect(h.ledger.getSafePoint('cut-1')).toBeDefined();
-      for (const ref of [h.repo.unitRef('u'), h.repo.unitCertRef('u'), h.repo.safePointRef('cut-1')]) {
+      for (const ref of [h.repo.unitRef('u'), h.repo.safePointRef('cut-1')]) {
         await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', '-d', ref]);
       }
       await h.repo.reconcile(h.ledger);
       expect(await h.repo.getUnitTip('u')).toBe(await h.repo.getTipCommit());
-      expect(await h.repo.getRef(h.repo.unitCertRef('u'))).toBe(await h.repo.getTipCommit());
+      expect(h.ledger.getUnit('u')?.cert?.commitOid).toBe(await h.repo.getTipCommit());
       expect(await h.repo.getRef(h.repo.safePointRef('cut-1'))).toBe(await h.repo.getTipCommit());
-      for (const ref of [h.repo.unitRef('u'), h.repo.unitCertRef('u')]) {
-        await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', ref, h.init.commitOid]);
-      }
+      await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', h.repo.unitRef('u'), h.init.commitOid]);
       await h.repo.reconcile(h.ledger);
       expect(await h.repo.getUnitTip('u')).toBe(await h.repo.getTipCommit());
-      expect(await h.repo.getRef(h.repo.unitCertRef('u'))).toBe(await h.repo.getTipCommit());
+      expect(h.ledger.getUnit('u')?.cert?.commitOid).toBe(await h.repo.getTipCommit());
       await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', h.repo.unitVersionRef('u', 1), h.init.commitOid]);
       await expect(h.repo.reconcile(h.ledger)).rejects.toBeInstanceOf(ImmutableRefConflictError);
       expect(await h.repo.getRef(h.repo.unitVersionRef('u', 1))).toBe(h.init.commitOid);
@@ -255,13 +269,13 @@ describe('durable state recovery', () => {
       const pool = new WorktreePool({ gitDir: await h.repo.getGitDir(), stateDir: h.state, runId: 'state-run' });
       const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
       await exec('git', [`--git-dir=${await h.repo.getGitDir()}`, 'update-ref', '-d', h.repo.unitRef('dep')]);
-      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u',
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'],
         pinnedDependencyVersions: { dep: h.init.commitOid },
         initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async (): Promise<Record<string, string>> => { const tip = await h.repo.getUnitTip('dep'); return tip ? { dep: tip } : {}; },
       })).rejects.toThrow(/missing \[dep\]/);
-      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+      await expect(queue.submitUnitBranch({ generation: 0, planHash: 'plan', unitId: 'u',
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'],
         pinnedDependencyVersions: { dep: h.init.commitOid }, getCurrentUpstreamTips: async () => ({ dep: h.init.commitOid }),
         initialGateResults: [okGate(h.init.treeOid)],
@@ -279,7 +293,7 @@ describe('durable state recovery', () => {
       let before = 0;
       const events: string[] = [];
       const result = await queue.submitUnitBranch({
-        opId: 'stable-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        opId: 'stable-publication', generation: 0, planHash: 'plan', unitId: 'u',
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
         initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async () => {
@@ -332,7 +346,7 @@ describe('durable state recovery', () => {
       const queue = new MergeQueue({ gitRepo: h.repo, ledger: h.ledger, worktreePool: pool });
       let guards = 0;
       const result = await queue.submitUnitBranch({
-        opId: 'wip-publication', generation: 0, planHash: 'plan', unitId: 'u', unitVersion: 1,
+        opId: 'wip-publication', generation: 0, planHash: 'plan', unitId: 'u',
         baseCommit: h.init.commitOid, authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['u'], pinnedDependencyVersions: {},
         initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async () => ({}),
@@ -343,7 +357,7 @@ describe('durable state recovery', () => {
       expect(h.ledger.getCommittedReceipts().filter((entry) => entry.receipt.opId === 'wip-publication')).toHaveLength(1);
       guards = 0;
       const thrown = await queue.submitUnitBranch({
-        opId: 'wip-thrown', generation: 0, planHash: 'plan', unitId: 'v', unitVersion: 1,
+        opId: 'wip-thrown', generation: 0, planHash: 'plan', unitId: 'v',
         baseCommit: await h.repo.getTipCommit(), authoredTreeOid: h.init.treeOid, ownedUnitPaths: ['v'], pinnedDependencyVersions: {},
         initialGateResults: [okGate(h.init.treeOid)],
         getCurrentUpstreamTips: async () => ({}),

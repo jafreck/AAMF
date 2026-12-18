@@ -109,6 +109,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
       const planHash = ledger.getRunMeta()!.planHash;
+      ledger.startSession({ sessionId: 'wip-rebase-seed', generation: 0, pid: process.pid, hostname: 'fixture', command: 'retry' });
       const resumedTask = ledger.listTasks().find((t) => t.unitId === 'resumed')!;
       const forkCommit = await gitRepo.getTipCommit();
       const forkTreeOid = await gitRepo.getCommitTree(forkCommit);
@@ -121,6 +122,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       );
       const wipTreeOid = await gitRepo.writeTreeFromDir(seedDir);
       await gitRepo.saveUnitWip({
+        ledger,
         state: {
           version: 1,
           runId: 'run-wip-queued-evo-pin',
@@ -150,7 +152,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
     // `high` occupies BOTH worker slots with 2 Step B leaves (`h1`, `h2`):
     //   - `h1` waits until `resumed` has queued `gate-init` behind both active slots, then triggers
     //     upstream API evolution of `core` -> v2.
-    //   - `h2` holds slot 2 until `updateUnitRef('core', ..., 2)` completes so `resumed` cannot acquire
+    //   - `h2` holds slot 2 until publication completes so `resumed` cannot acquire
     //     its `gate-init` slot (or call `ensureBaseInitialized`) until AFTER `core@v2` is published.
     // Because `resumed` pinned `core@v1` BEFORE queuing, `submitUnitBranch` MUST detect stale `core`
     // and run `reverifyAfterRebase` (adapting `resumed` for `core@v2`).
@@ -193,18 +195,16 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       return origPoolAcquire.call(this, priority, signal);
     });
 
-    const origUpdateUnitRef = Object.getOwnPropertyDescriptor(
-      FakeGitWorkspaceRepo.prototype,
-      'updateUnitRef',
-    )!.value as FakeGitWorkspaceRepo['updateUnitRef'];
+    const { promote: originalPromote } = FakeGitWorkspaceRepo.prototype;
     const updateRefSpy = vi
-      .spyOn(FakeGitWorkspaceRepo.prototype, 'updateUnitRef')
-      .mockImplementation(async function (this: FakeGitWorkspaceRepo, unitId, commitOid, version) {
-        await origUpdateUnitRef.call(this, unitId, commitOid, version);
-        if (unitId === 'core' && version >= 2) {
+      .spyOn(FakeGitWorkspaceRepo.prototype, 'promote')
+      .mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+        const result = await originalPromote.call(this, ledger, request);
+        if (request.unitId === 'core' && request.kind === 'api-evolution') {
           coreV2Published = true;
           notifyCoreV2Published();
         }
+        return result;
       });
 
     const origSubmitUnitBranch = Object.getOwnPropertyDescriptor(
@@ -411,16 +411,14 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       notifyW2EvolveDone = r;
     });
 
-    const origUpdateUnitRef = Object.getOwnPropertyDescriptor(
-      FakeGitWorkspaceRepo.prototype,
-      'updateUnitRef',
-    )!.value as FakeGitWorkspaceRepo['updateUnitRef'];
+    const { promote: originalPromote } = FakeGitWorkspaceRepo.prototype;
     const updateRefSpy = vi
-      .spyOn(FakeGitWorkspaceRepo.prototype, 'updateUnitRef')
-      .mockImplementation(async function (this: FakeGitWorkspaceRepo, unitId, commitOid, version) {
-        await origUpdateUnitRef.call(this, unitId, commitOid, version);
-        if (unitId === 'dep_a' && version >= 2) depAV2Commit = commitOid;
-        if (unitId === 'dep_b' && version >= 2) depBV2Commit = commitOid;
+      .spyOn(FakeGitWorkspaceRepo.prototype, 'promote')
+      .mockImplementation(async function (this: FakeGitWorkspaceRepo, ledger, request) {
+        const result = await originalPromote.call(this, ledger, request);
+        if (request.kind === 'api-evolution' && request.unitId === 'dep_a') depAV2Commit = result.commitOid;
+        if (request.kind === 'api-evolution' && request.unitId === 'dep_b') depBV2Commit = result.commitOid;
+        return result;
       });
 
     const origGetCommitTree = Object.getOwnPropertyDescriptor(

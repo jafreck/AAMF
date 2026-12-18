@@ -14,11 +14,10 @@ import {
   type UnitWipState,
 } from '../../spec/contracts.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
-import type { RecoveryIntent, RunLedger } from '../run-ledger.js';
+import type { RecoveryIntent, RunLedger, UnitWipCheckpoint } from '../run-ledger.js';
+import { publish } from '../publication-gateway.js';
 import {
   LedgerDivergenceError,
-  extractUnitWipFromMessage,
-  formatUnitWipCommitMessage,
   unitCertificateFromPublication,
   type FaultInjector,
   type PromoteRequest,
@@ -32,7 +31,6 @@ export interface GitReconcileHost {
   readonly integrationRef: string;
   readonly faultInjector?: FaultInjector;
   safePointRef(name: string): string;
-  unitCertRef(unitId: string): string;
   unitRef(unitId: string): string;
   unitWipRef(unitId: string, generation: number): string;
   ensureRepository(): Promise<string>;
@@ -46,7 +44,6 @@ export interface GitReconcileHost {
     fromCommit: string,
     toCommit: string,
   ): Promise<Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }>>;
-  readCommitMessage(commitOid: string): Promise<string>;
   commitTree(treeOid: string, parents: readonly string[], message: string, isoTimestamp: string): Promise<string>;
   updateRefCas(ref: string, newOid: string, expectedOldOid: string): Promise<void>;
   updateRefsBatch(commands: readonly string[]): Promise<void>;
@@ -91,7 +88,7 @@ export async function reconcileOp(host: GitReconcileHost, ledger: RunLedger): Pr
         abortedIntents.push(intent.opId);
       }
     }
-    await repairPublicationRefsOp(host, ledger);
+    await reconcileRetentionAndUnitTips(host, ledger);
     await finishPromotionCutsOp(host, ledger);
     return { status: 'clean', tipCommit: gitTip, replayedCommits: [], abortedIntents };
   }
@@ -166,7 +163,6 @@ export async function reconcileOp(host: GitReconcileHost, ledger: RunLedger): Pr
       refUpdates.push(
         `update ${host.unitRef(receipt.unitId)} ${commitOid}`,
         ...(await host.versionRefCommands(receipt.unitId, ver, commitOid)),
-        `update ${host.unitCertRef(receipt.unitId)} ${commitOid}`,
       );
       for (const dep of receipt.unitMeta?.upgradedDependents ?? []) {
         if (dep.coEvolved) {
@@ -174,7 +170,6 @@ export async function reconcileOp(host: GitReconcileHost, ledger: RunLedger): Pr
           refUpdates.push(
             `update ${host.unitRef(dep.unitId)} ${commitOid}`,
             ...(await host.versionRefCommands(dep.unitId, depVer, commitOid)),
-            `update ${host.unitCertRef(dep.unitId)} ${commitOid}`,
           );
         }
       }
@@ -191,13 +186,13 @@ export async function reconcileOp(host: GitReconcileHost, ledger: RunLedger): Pr
     ledger.abortIntent(refreshed.generation, intent.opId);
     abortedIntents.push(intent.opId);
   }
-  await repairPublicationRefsOp(host, ledger);
+  await reconcileRetentionAndUnitTips(host, ledger);
   await finishPromotionCutsOp(host, ledger);
 
   return { status: 'replayed', tipCommit: gitTip, replayedCommits, abortedIntents };
 }
 
-export async function repairPublicationRefsOp(host: GitReconcileHost, ledger: RunLedger): Promise<void> {
+async function reconcileRetentionAndUnitTips(host: GitReconcileHost, ledger: RunLedger): Promise<void> {
   const commands: string[] = [];
   for (const unit of ledger.listUnits()) {
     const unitCommit = unit.unitCommit ?? unit.cert?.commitOid ?? unit.certCommit;
@@ -205,11 +200,6 @@ export async function repairPublicationRefsOp(host: GitReconcileHost, ledger: Ru
     const currentUnit = await host.getRef(unitRef);
     if (unitCommit && currentUnit !== unitCommit) commands.push(`update ${unitRef} ${unitCommit}`);
     else if (!unitCommit && currentUnit) commands.push(`delete ${unitRef}`);
-    const certCommit = unit.cert?.commitOid ?? unit.certCommit;
-    const certRef = host.unitCertRef(unit.unitId);
-    const currentCert = await host.getRef(certRef);
-    if (certCommit && currentCert !== certCommit) commands.push(`update ${certRef} ${certCommit}`);
-    else if (!certCommit && currentCert) commands.push(`delete ${certRef}`);
     if (unit.cert) {
       commands.push(...(await host.versionRefCommands(unit.unitId, unit.cert.unitVersion, unit.cert.commitOid)));
     } else if (unitCommit && unit.unitVersion > 0) {
@@ -264,35 +254,38 @@ export async function finishPromotionCutsOp(host: GitReconcileHost, ledger: RunL
 export async function saveUnitWipOp(
   host: GitReconcileHost,
   input: {
+    readonly ledger: RunLedger;
     readonly state: UnitWipState;
     readonly treeOid: string;
-    readonly expectedOldCommit?: string;
+    readonly expectedOldCommit: string;
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   },
-): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
+): Promise<UnitWipCheckpoint> {
   await host.ensureRepository();
   const validated = UnitWipStateSchema.parse(input.state);
   if (validated.runId !== host.runId) {
     throw new Error(`Unit WIP runId mismatch: expected ${host.runId}, got ${validated.runId}`);
   }
   const ref = host.unitWipRef(validated.unitId, validated.generation);
-  const parents = input.parentCommits !== undefined
-    ? [...input.parentCommits]
-    : input.expectedOldCommit && input.expectedOldCommit.length > 0
-      ? [input.expectedOldCommit]
-      : [validated.forkCommit];
-  const message = formatUnitWipCommitMessage(
-    input.subject ?? `aamf: unit-wip ${validated.unitId} (${validated.completedTaskIds.length} verified)`,
-    validated,
-  );
-  const commitOid = await host.commitTree(input.treeOid, parents, message, validated.updatedAt);
-  if (input.expectedOldCommit !== undefined) {
-    await host.updateRefCas(ref, commitOid, input.expectedOldCommit);
-  } else {
-    await host.updateRefsBatch([`update ${ref} ${commitOid}`]);
+  // The ref is a retention chain, not a cursor. Advancing it before the
+  // transaction cannot replace the last committed checkpoint or lose its objects.
+  const anchor = await host.getRef(ref);
+  const parents = new Set([...(anchor ? [anchor] : []), validated.forkCommit, ...(input.parentCommits ?? [])]);
+  if (validated.auditWip) {
+    const audit = validated.auditWip;
+    const trees = new Set([audit.checkpointTree, audit.waveBaseTree, ...audit.groups.flatMap(group => group.candidateTree ? [group.candidateTree] : [])]);
+    trees.delete(input.treeOid);
+    for (const tree of trees) {
+      parents.add(await host.commitTree(tree, [], 'aamf: retain unit audit tree', validated.updatedAt));
+    }
   }
+  const message = input.subject ?? `aamf: retain unit-wip ${validated.unitId}`;
+  const commitOid = await host.commitTree(input.treeOid, [...parents], message, validated.updatedAt);
+  await host.updateRefCas(ref, commitOid, anchor ?? '');
+  await host.faultInjector?.afterUnitWipPin?.({ commitOid, generation: validated.generation });
   const saved = { commitOid, treeOid: input.treeOid, state: validated };
+  input.ledger.saveUnitWip(saved, input.expectedOldCommit);
   await host.faultInjector?.afterUnitWip?.(saved);
   return saved;
 }
@@ -301,70 +294,39 @@ export async function loadUnitWipOp(
   host: GitReconcileHost,
   unitId: string,
   expected: { readonly generation: number; readonly planHash: string },
-): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
-  await host.ensureRepository();
-  const ref = host.unitWipRef(unitId, expected.generation);
-  const commitOid = await host.getRef(ref);
-  if (!commitOid) return undefined;
-
-  const message = await host.readCommitMessage(commitOid);
-  const state = extractUnitWipFromMessage(commitOid, message);
+  ledger: RunLedger,
+): Promise<UnitWipCheckpoint | undefined> {
+  const saved = ledger.getUnitWip(unitId, expected.generation);
+  if (!saved) return undefined;
+  const { state, commitOid, treeOid } = saved;
   if (
     state.runId !== host.runId
     || state.generation !== expected.generation
     || state.planHash !== expected.planHash
     || state.unitId !== unitId
   ) {
-    return undefined;
+    throw new Error(`Unit WIP binding mismatch for ${unitId}`);
   }
-  let forkTree: string;
-  try {
-    forkTree = await host.getCommitTree(state.forkCommit);
-  } catch {
-    return undefined;
+  const anchor = await host.getRef(host.unitWipRef(unitId, expected.generation));
+  if (!anchor || !(await host.isAncestor(commitOid, anchor))
+    || treeOid !== await host.getCommitTree(commitOid)
+    || state.forkTreeOid !== await host.getCommitTree(state.forkCommit)
+    || !(await host.isAncestor(state.forkCommit, await host.getTipCommit()))) {
+    throw new Error(`Unit WIP ${unitId} is not backed by its pinned Git history`);
   }
-  if (forkTree !== state.forkTreeOid) {
-    return undefined;
-  }
-  const integrationTip = await host.getRef(host.integrationRef);
-  if (integrationTip && !(await host.isAncestor(state.forkCommit, integrationTip))) {
-    return undefined;
-  }
-  const treeOid = await host.getCommitTree(commitOid);
-  return { commitOid, treeOid, state };
+  return saved;
 }
 
-export async function clearUnitWipOp(
-  host: GitReconcileHost,
-  unitId: string,
-  generation: number,
-  expectedOldCommit?: string,
-): Promise<void> {
-  await host.ensureRepository();
-  const ref = host.unitWipRef(unitId, generation);
-  if (expectedOldCommit !== undefined) {
-    if (expectedOldCommit.length === 0) return;
-    await bestEffortCleanup(
-      `delete CAS-fenced WIP ref ${ref}`,
-      () => host.updateRefsBatch([`delete ${ref} ${expectedOldCommit}`]),
-    );
-    return;
-  }
-  const existing = await host.getRef(ref);
-  if (!existing) return;
-  await bestEffortCleanup(
-    `delete WIP ref ${ref}`,
-    () => host.updateRefsBatch([`delete ${ref} ${existing}`]),
-  );
-}
-
-export async function clearAllUnitWipRefsOp(host: GitReconcileHost): Promise<void> {
+export async function pruneRetiredUnitWipRefsOp(host: GitReconcileHost, activeGeneration: number): Promise<void> {
   await host.ensureRepository();
   const prefix = host.runRefPrefix;
   const deletes = (await host.listRefs([prefix]))
-    .filter((r) => /\/gen-\d+\/unit-wip\//.test(r))
+    .filter(ref => {
+      const generation = /^\/gen-(\d+)\/unit-wip\//.exec(ref.slice(prefix.length))?.[1];
+      return generation !== undefined && Number(generation) < activeGeneration;
+    })
     .map((r) => `delete ${r}`);
-  await bestEffortCleanup('clear all unit WIP refs', () => host.updateRefsBatch(deletes));
+  await bestEffortCleanup('prune retired unit WIP refs', () => host.updateRefsBatch(deletes));
 }
 
 export async function beginRecoveryOp(
@@ -399,23 +361,25 @@ export async function finishRecoveryOp(
   if (!meta) throw new Error('Cannot recover uninitialized RunLedger');
   const tip = await host.getTipCommit();
   if (recovery.state === 'fenced' && tip === recovery.oldTip) {
-    const promoted = await host.promote(ledger, {
-      opId: recovery.id,
-      generation: recovery.generation!,
-      planHash: meta.planHash,
-      kind: 'rewind',
-      expectedParentCommit: recovery.oldTip,
-      resultTreeOid: recovery.treeOid,
-      prerequisiteReceipts: [recovery.targetCommit],
-      unitVersionRefs: recovery.preservedUnitCerts.map((cert) => ({
-        unitId: cert.unitId,
-        version: cert.unitVersion,
-        commitOid: cert.commitOid,
-      })),
-      subject:
-        recovery.kind === 'rewind'
-          ? `aamf: rewind to ${recovery.target}`
-          : `aamf: surgical retry baseline for ${recovery.target}`,
+    const promoted = await publish(host, ledger, {
+      type: 'administrative', purpose: 'rewind', request: {
+        opId: recovery.id,
+        generation: recovery.generation!,
+        planHash: meta.planHash,
+        kind: 'rewind',
+        expectedParentCommit: recovery.oldTip,
+        resultTreeOid: recovery.treeOid,
+        prerequisiteReceipts: [recovery.targetCommit],
+        unitVersionRefs: recovery.preservedUnitCerts.map((cert) => ({
+          unitId: cert.unitId,
+          version: cert.unitVersion,
+          commitOid: cert.commitOid,
+        })),
+        subject:
+          recovery.kind === 'rewind'
+            ? `aamf: rewind to ${recovery.target}`
+            : `aamf: surgical retry baseline for ${recovery.target}`,
+      },
     });
     recovery = ledger.updateRecovery(recovery.id, { state: 'promoted', commitOid: promoted.commitOid });
   } else if (recovery.state === 'fenced') {
@@ -450,19 +414,21 @@ export async function finishRecoveryOp(
         current = existing.commitOid;
         continue;
       }
-      const promoted = await host.promote(ledger, {
-        opId: `${recovery.id}:task:${task.taskId}`,
-        generation: recovery.generation!,
-        planHash: meta.planHash,
-        kind: 'task',
-        taskId: task.taskId,
-        unitId: task.unitId,
-        expectedParentCommit: current,
-        candidateTreeOid: recovery.treeOid,
-        resultTreeOid: recovery.treeOid,
-        prerequisiteReceipts: [recovery.commitOid!],
-        subject: `aamf: preserve reusable task ${task.taskId}`,
-        taskBinding: { ownedPaths: [...task.ownedPaths], dependsOn: [...task.dependsOn] },
+      const promoted = await publish(host, ledger, {
+        type: 'administrative', purpose: 'retained-task', request: {
+          opId: `${recovery.id}:task:${task.taskId}`,
+          generation: recovery.generation!,
+          planHash: meta.planHash,
+          kind: 'task',
+          taskId: task.taskId,
+          unitId: task.unitId,
+          expectedParentCommit: current,
+          candidateTreeOid: recovery.treeOid,
+          resultTreeOid: recovery.treeOid,
+          prerequisiteReceipts: [recovery.commitOid!],
+          subject: `aamf: preserve reusable task ${task.taskId}`,
+          taskBinding: { ownedPaths: [...task.ownedPaths], dependsOn: [...task.dependsOn] },
+        },
       });
       current = promoted.commitOid;
     }
@@ -471,8 +437,8 @@ export async function finishRecoveryOp(
     }
   }
   await host.clearAllAttemptRefs();
-  await clearAllUnitWipRefsOp(host);
-  await resetUnitAndCertRefsForSafePointOp(host, recovery.preservedUnitCerts);
+  await pruneRetiredUnitWipRefsOp(host, recovery.generation!);
+  await resetUnitTipsForSafePoint(host, recovery.preservedUnitCerts);
   return ledger.updateRecovery(recovery.id, { state: 'done' });
 }
 
@@ -565,21 +531,18 @@ async function validatePreservedCertificates(
   }
 }
 
-export async function resetUnitAndCertRefsForSafePointOp(
+async function resetUnitTipsForSafePoint(
   host: GitReconcileHost,
   preservedUnitCerts: readonly UnitCertificate[],
 ): Promise<void> {
   const prefixes = [
     `${host.runRefPrefix}/units`,
     `${host.runRefPrefix}/units-encoded`,
-    `${host.runRefPrefix}/certs`,
-    `${host.runRefPrefix}/certs-encoded`,
   ];
   const refs = await host.listRefs(prefixes);
   const commands: string[] = [];
   const preserved = new Map<string, string>();
   for (const cert of preservedUnitCerts) {
-    preserved.set(host.unitCertRef(cert.unitId), cert.commitOid);
     preserved.set(host.unitRef(cert.unitId), cert.commitOid);
     commands.push(...await host.versionRefCommands(cert.unitId, cert.unitVersion, cert.commitOid));
   }

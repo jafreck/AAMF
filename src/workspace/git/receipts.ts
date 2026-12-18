@@ -10,7 +10,6 @@ import type { RunId } from '../../spec/ids.js';
 import {
   PromotionReceiptSchema,
   UnitCertificateSchema,
-  UnitWipStateSchema,
   type AuthoredDelta,
   type GateResult,
   type PromotionKind,
@@ -23,8 +22,6 @@ import {
 
 export const RECEIPT_BEGIN = '---AAMF-RECEIPT-BEGIN---';
 export const RECEIPT_END = '---AAMF-RECEIPT-END---';
-export const UNIT_WIP_BEGIN = '---AAMF-UNIT-WIP-BEGIN---';
-export const UNIT_WIP_END = '---AAMF-UNIT-WIP-END---';
 export const ZERO_OID_SHA1 = '0'.repeat(40);
 
 export function unitCertificateFromPublication(receipt: PromotionReceipt, commitOid: string): UnitCertificate | undefined {
@@ -94,6 +91,7 @@ export class ImmutableRefConflictError extends Error {
 }
 
 export interface FaultInjector {
+  afterUnitWipPin?: (point: { readonly commitOid: string; readonly generation: number }) => Promise<void> | void;
   afterSafePoint?: (point: SafePointRecord) => Promise<void> | void;
   afterUnitWip?: (point: { readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }) => Promise<void> | void;
   afterRecoveryIntent?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry' }) => Promise<void> | void;
@@ -277,22 +275,6 @@ export function extractReceiptFromMessage(commitOid: string, message: string): P
     RECEIPT_END,
     'receipt',
     PromotionReceiptSchema,
-  );
-}
-
-export function formatUnitWipCommitMessage(subject: string, state: UnitWipState): string {
-  const firstLine = subject.replace(/[\r\n]+/g, ' ').trim() || `aamf: unit-wip ${state.unitId}`;
-  return `${firstLine}\n\n${UNIT_WIP_BEGIN}\n${canonicalJson(state)}\n${UNIT_WIP_END}\n`;
-}
-
-export function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipState {
-  return extractEmbeddedMarkerJson(
-    commitOid,
-    message,
-    UNIT_WIP_BEGIN,
-    UNIT_WIP_END,
-    'unit WIP',
-    UnitWipStateSchema,
   );
 }
 

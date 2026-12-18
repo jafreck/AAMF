@@ -96,17 +96,41 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
         operationKey: 'repair:test', baseCommit: 'commit', baseTree: 'base',
         resultTree: 'candidate', subject: 'repair',
       };
-      await expect(coordinator.promote({ ...input, verification: { treeOid: 'other', passed: true, results: [] } }))
+      await expect(coordinator.promote({ ...input, verification: { coverage: 'candidate', treeOid: 'other', passed: true, results: [] } }))
         .rejects.toThrow('verification did not pass on tree candidate');
-      await expect(coordinator.promote({ ...input, verification: { treeOid: 'candidate', passed: false, results: [] } }))
+      await expect(coordinator.promote({ ...input, verification: { coverage: 'candidate', treeOid: 'candidate', passed: false, results: [] } }))
         .rejects.toThrow('verification did not pass on tree candidate');
-      await expect(coordinator.promote({ ...input, verification: { treeOid: 'candidate', passed: true, results: [
+      await expect(coordinator.promote({ ...input, verification: { coverage: 'candidate', treeOid: 'candidate', passed: true, results: [
         { gateName: 'build', passed: true, tier: 3, treeOid: 'other', findings: [], durationMs: 1 },
       ] } })).rejects.toThrow('verification did not pass on tree candidate');
       expect(promote).not.toHaveBeenCalled();
     } finally {
       ledger.close();
     }
+  });
+
+  it('publishes manifest admission as an input and attaches evidence only to verified repairs', async () => {
+    const ledger = new RunLedger(':memory:');
+    const promote = vi.fn().mockResolvedValue({ commitOid: 'new-tip', treeOid: 'candidate' });
+    try {
+      const coordinator = new RepairPromotionCoordinator({
+        ledger, gitRepo: { diffTrees: vi.fn(), promote },
+        getGeneration: () => 0, getRunPlanHash: () => 'plan',
+      });
+      const input = {
+        operationKey: 'repair:test', baseCommit: 'commit', baseTree: 'base',
+        resultTree: 'candidate', subject: 'repair', diffs: [],
+      };
+      const gate = { gateName: 'build', passed: true, tier: 3 as const, treeOid: 'candidate', findings: [], durationMs: 1 };
+      const check = { treeOid: 'candidate', passed: true, results: [gate] };
+      await coordinator.promote({ ...input, verification: { ...check, coverage: 'manifest-only' } });
+      expect(promote.mock.calls[0]?.[1]).not.toHaveProperty('gateEvidence');
+      await coordinator.promote({ ...input, verification: { ...check, coverage: 'candidate' } });
+      expect(promote.mock.calls[1]?.[1]).toHaveProperty('gateEvidence', [gate]);
+      await expect(coordinator.promote({ ...input, verification: { ...check, coverage: 'candidate',
+        results: [{ ...gate, evidence: { verificationTreeOid: 'other' } }] } })).rejects.toThrow(/exact tree/);
+      expect(promote).toHaveBeenCalledTimes(2);
+    } finally { ledger.close(); }
   });
 
   it('unions findings strictly by shared repairPath without hub-unit collapse, routes pathless findings to <workspace>, and bin-packs overflow evenly by locality', () => {

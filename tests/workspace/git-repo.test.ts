@@ -311,7 +311,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       // Verify run-scoped refs exist
       expect(await repo.getRef(repo.integrationRef)).toBe(res1.commitOid);
       expect(await repo.getRef(repo.safePointRef('cut-u1'))).toBe(res1.commitOid);
-      expect(await repo.getRef(repo.unitCertRef('U1'))).toBe(res1.commitOid);
+      expect(ledger.getUnit('U1')?.cert?.commitOid).toBe(res1.commitOid);
       expect(await repo.getRef(repo.baselineRef('oracle-v1'))).toBeDefined();
 
       // Verify receipt round-trip
@@ -644,6 +644,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       const wipTree1 = await repo.writeTreeFromDir(workDir);
 
       const saved1 = await repo.saveUnitWip({
+        ledger,
         treeOid: wipTree1,
         expectedOldCommit: '',
         state: {
@@ -664,29 +665,61 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         },
       });
 
-      const loaded1 = await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' });
+      const loaded1 = await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' }, ledger);
       expect(loaded1?.commitOid).toBe(saved1.commitOid);
       expect(loaded1?.treeOid).toBe(wipTree1);
       expect(loaded1?.state.completedTaskIds).toEqual(['t01']);
 
-      // Wrong generation or planHash fails safe to undefined
-      expect(await repo.loadUnitWip('a/b', { generation: 1, planHash: 'plan-wip' })).toBeUndefined();
-      expect(await repo.loadUnitWip('a/b', { generation: 0, planHash: 'other-plan' })).toBeUndefined();
+      await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 42 }\n');
+      const detachedAuditTree = await repo.writeTreeFromDir(workDir);
+      await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 2 }\n');
+      const newTree = await repo.writeTreeFromDir(workDir);
+      const nextState = {
+        ...saved1.state, completedTaskIds: ['t01', 't02'],
+        auditWip: { checkpointTree: newTree, waveBaseTree: wipTree1, round: 1, frozenFindings: [], remainingFindings: [],
+          shardReceipts: [], groups: [{ id: 'group', findingIds: [], repairPaths: ['mod1.rs'], status: 'pending' as const,
+            candidateTree: detachedAuditTree }] },
+      };
+      repo.setFaultInjector({ afterUnitWipPin: () => { throw new Error('interrupted after Git retention'); } });
+      await expect(repo.saveUnitWip({
+        ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
+        state: nextState,
+      })).rejects.toThrow('interrupted after Git retention');
+      const anchor = await repo.getRef(repo.unitWipRef('a/b', 0));
+      expect(anchor).not.toBe(saved1.commitOid);
+      expect(await repo.isAncestor(saved1.commitOid, anchor!)).toBe(true);
+      await gitIn(targetRoot, [`--git-dir=${await repo.getGitDir()}`, 'gc', '--prune=now']);
+      expect((await gitIn(targetRoot, [`--git-dir=${await repo.getGitDir()}`, 'cat-file', '-t', detachedAuditTree])).trim()).toBe('tree');
+      expect(await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' }, ledger)).toEqual(saved1);
+      repo.setFaultInjector();
+      const resumed = await repo.saveUnitWip({
+        ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
+        state: nextState,
+      });
+      expect(ledger.getUnitWip('a/b', 0)).toEqual(resumed);
 
-      // Stale CAS expectedOldCommit is rejected with CasConflictError
+      expect(await repo.loadUnitWip('a/b', { generation: 1, planHash: 'plan-wip' }, ledger)).toBeUndefined();
+      await expect(repo.loadUnitWip('a/b', { generation: 0, planHash: 'other-plan' }, ledger)).rejects.toThrow(/binding mismatch/);
+
+      // Stale expected checkpoint cannot replace committed WIP.
       await expect(
         repo.saveUnitWip({
+          ledger,
           treeOid: wipTree1,
           expectedOldCommit: '',
           state: { ...saved1.state, completedTaskIds: ['t01', 't02'] },
         }),
-      ).rejects.toThrow(CasConflictError);
+      ).rejects.toThrow(/Stale unit WIP writer/);
 
-      // clearUnitWip removes single ref; rewindToSafePoint cleans all remaining WIP refs
-      await repo.clearUnitWip('a/b', 0, saved1.commitOid);
-      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeUndefined();
+      // Ledger cursor retirement leaves objects retained until generation retirement.
+      await repo.clearUnitWip('a/b', 0, ledger, saved1.commitOid);
+      expect(ledger.getUnitWip('a/b', 0)).toEqual(resumed);
+      await repo.clearUnitWip('a/b', 0, ledger, resumed.commitOid);
+      expect(ledger.getUnitWip('a/b', 0)).toBeUndefined();
+      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeDefined();
 
       await repo.saveUnitWip({
+        ledger,
         treeOid: wipTree1,
         expectedOldCommit: '',
         state: { ...saved1.state, unitId: 'a_b' },

@@ -23,6 +23,7 @@ import {
   openAuditDebtUnits,
 } from '../../../verification/index.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { publish } from '../../../workspace/publication-gateway.js';
 import {
   flushStageCheckpointMetadata,
   hasBehavioralOracleOnTree,
@@ -151,14 +152,16 @@ async function runFinalizationRoleImpl(
           continue;
         }
         const diffs = await ctx.gitRepo.diffTrees(baseTree, nextTree);
-        const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-          generation,
-          planHash: runPlanHash,
-          kind: 'stage',
-          expectedParentCommit: baseCommit,
-          resultTreeOid: nextTree,
-          authoredDelta: authoredDeltaFromDiffs(diffs),
-          subject: `aamf: stage5 ${role}`,
+        const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+          type: 'administrative', purpose: 'stage-input', request: {
+            generation,
+            planHash: runPlanHash,
+            kind: 'stage',
+            expectedParentCommit: baseCommit,
+            resultTreeOid: nextTree,
+            authoredDelta: authoredDeltaFromDiffs(diffs),
+            subject: `aamf: stage5 ${role}`,
+          },
         });
         activeCommit = promoted.commitOid;
         activeTree = promoted.treeOid;

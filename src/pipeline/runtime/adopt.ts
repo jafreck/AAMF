@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { publish } from '../../workspace/publication-gateway.js';
 import { readFile, stat } from 'node:fs/promises';
 import type { Logger } from '../../logging/logger.js';
 import type {
@@ -154,16 +155,17 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         const opId = randomUUID();
         const existingCerts = resources.ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []);
         resources.ledger.reservePromotionCut(generation, opId, safePointName, existingCerts);
-        const promoted = await resources.gitRepo.promote(resources.ledger, {
-          opId,
-          generation,
-          planHash: resources.ctx.getRunPlanHash(),
-          kind: 'adopt',
-          expectedParentCommit: tipCommit,
-          resultTreeOid: adoptedTree,
-          authoredDelta,
-          gateEvidence: summary.results,
-          subject: options.message ?? `aamf: adopt ${refOrPatch.slice(0, 60)}`,
+        const promoted = await publish(resources.gitRepo, resources.ledger, {
+          type: 'verified', verification: summary, request: {
+            opId,
+            generation,
+            planHash: resources.ctx.getRunPlanHash(),
+            kind: 'adopt',
+            expectedParentCommit: tipCommit,
+            resultTreeOid: adoptedTree,
+            authoredDelta,
+            subject: options.message ?? `aamf: adopt ${refOrPatch.slice(0, 60)}`,
+          },
         });
 
         const safePoint = await resources.gitRepo.recordSafePoint(resources.ledger, {

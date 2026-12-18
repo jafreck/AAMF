@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { z } from 'zod';
+import type { ObligationLedger, ObligationStore } from '../verification/obligation-ledger.js';
 import { CompilationUnitSpecSchema, FrozenPlanSchema, type CompilationUnitSpec, type FrozenPlan } from '../spec/contracts.js';
 import type {
   ObligationRecord,
@@ -64,9 +65,9 @@ import {
   saveStage4PendingHandoffOp,
 } from './ledger/gates-and-flows.js';
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
-import { readConvergenceRoundCount, readConvergenceRows, readConvergenceSummary, readCostRollup, readGraphActivity,
-  readHistoryCounts, readHistoryFailures, readObligationCounts, readOpenObligations, readSessionRollup, readStageRollup,
-  readTimelineUnitMetrics, readUnitBreakdown } from './ledger/view-queries.js';
+import { readCostRollup } from './ledger/view-queries.js';
+import { createObligationStore } from './ledger/obligation-store.js';
+import { clearUnitWipOp, getUnitWipRow, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
 import {
   abortIntentOp,
   beginRecoveryOp,
@@ -221,6 +222,7 @@ export type {
 
 /** A durable frozen-plan binding and the source fingerprint it was planned against. */
 export interface ActivePlanBinding { readonly plan: FrozenPlan; readonly sourceFingerprint: string }
+export type { UnitWipCheckpoint };
 
 export class RunLedger {
   readonly dbPath: string;
@@ -228,7 +230,6 @@ export class RunLedger {
   private readonly db: LedgerStatements;
   private readonly ownerStatement: StatementSync;
   private readonly advanceRevisionStatement: StatementSync;
-  private readonly onWarn?: (message: string) => void;
   private readonly onWrite?: RunLedgerOptions['onWrite'];
   private closed = false;
   private sessionId?: string;
@@ -239,7 +240,6 @@ export class RunLedger {
     options?: RunLedgerOptions,
   ) {
     this.dbPath = dbPath;
-    this.onWarn = options?.onWarn;
     this.onWrite = options?.onWrite;
     this.connection = openLedgerDatabase(dbPath, options?.readOnly ?? false, options?.openConnection);
     this.db = new LedgerStatements(this.connection);
@@ -460,6 +460,18 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => markTaskWipCompletedOp(this.db, taskId, unitId, completed));
   }
 
+  getUnitWip(unitId: string, generation: number): UnitWipCheckpoint | undefined {
+    return getUnitWipRow(this.db, unitId, generation);
+  }
+
+  saveUnitWip(checkpoint: UnitWipCheckpoint, expectedOldCommit: string): void {
+    this.withImmediateTx(checkpoint.state.generation, meta => saveUnitWipOp(this.db, meta, checkpoint, expectedOldCommit));
+  }
+
+  clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): void {
+    this.withImmediateTx(generation, () => clearUnitWipOp(this.db, unitId, generation, expectedOldCommit));
+  }
+
   recordAttempt(expectedGeneration: number, input: RecordAttemptInput): void {
     this.withImmediateTx(expectedGeneration, () => recordAttemptOp(this.db, expectedGeneration, input, this.sessionId));
   }
@@ -495,6 +507,10 @@ export class RunLedger {
 
   upsertObligation(expectedGeneration: number, obligation: ObligationRecord): void {
     this.withImmediateTx(expectedGeneration, () => upsertObligationOp(this.db, expectedGeneration, obligation));
+  }
+
+  obligationStore(waivers: ConstructorParameters<typeof ObligationLedger>[0] = {}): ObligationStore {
+    return createObligationStore(this.db, (generation, edit) => this.withImmediateTx(generation, edit), waivers);
   }
 
   deleteObligation(expectedGeneration: number, obligationId: string): void {
@@ -632,11 +648,11 @@ export class RunLedger {
   }
 
   getFlowSnapshot(flowId: string): FlowSnapshotRow | undefined {
-    return getFlowSnapshotRow(this.db, flowId, this.onWarn);
+    return getFlowSnapshotRow(this.db, flowId);
   }
 
   loadStage4PendingHandoff(generation: number, scopeLabel: string): Stage4PendingSerialHandoff | undefined {
-    return loadStage4PendingHandoffRow(this.db, generation, scopeLabel, this.onWarn);
+    return loadStage4PendingHandoffRow(this.db, generation, scopeLabel);
   }
 
   getLatestFlowStatus(generation?: number): FlowStatusSummary | undefined {
@@ -697,23 +713,6 @@ export class RunLedger {
     return readCostRollup(this.connection, breakdowns);
   }
 
-  getStageRollup(generation: number) { return readStageRollup(this.connection, generation); }
-  getSessionRollup(page?: LedgerPage, newest = false) { return readSessionRollup(this.connection, page, newest); }
-  getGraphActivity(generation: number) { return readGraphActivity(this.connection, generation); }
-  getConvergenceSummary(stage: 4 | 5, generation: number, full = false) {
-    return readConvergenceSummary(this.connection, stage, generation, full);
-  }
-  getConvergenceRounds(stage: 4 | 5, page?: LedgerPage) {
-    return readConvergenceRows(this.connection, stage, page);
-  }
-  countConvergenceRounds(stage: 4 | 5): number { return readConvergenceRoundCount(this.connection, stage); }
-  getOpenObligationCounts() { return readOpenObligations(this.connection); }
-  getHistoryCounts() { return readHistoryCounts(this.connection); }
-  getObligationCounts() { return readObligationCounts(this.connection); }
-  listHistoryFailures(page?: LedgerPage) { return readHistoryFailures(this.connection, page); }
-  getTimelineUnitMetrics(unitId: string, generation: number) { return readTimelineUnitMetrics(this.connection, unitId, generation); }
-  getUnitBreakdown(unitId: string, generation?: number) { return readUnitBreakdown(this.connection, unitId, generation); }
-  countUnits() { return Number(this.db.prepare('SELECT COUNT(*) AS count FROM units').get()!['count']); }
   getActiveLineSafePoint(name: string) {
     const row = this.db.prepare('SELECT * FROM safe_points WHERE name = ? AND active_line = 1 ORDER BY rowid LIMIT 1').get(name);
     return row && mapSafePoint(row);
