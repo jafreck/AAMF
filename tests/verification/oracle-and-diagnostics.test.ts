@@ -261,7 +261,7 @@ describe('computeAssuranceLevel', () => {
     treeOid: FINAL_TREE,
     durationMs: 100,
     findings: [],
-    evidence: { gateKind: 'test', testsDiscovered: 20, testsPassed: 20 },
+    evidence: { gateKind: 'test', testsDiscovered: 20, testsPassed: 20, verificationProfileId: 'v1' },
   };
   const auditGate: GateResult = {
     gateName: 'final-audit',
@@ -279,11 +279,12 @@ describe('computeAssuranceLevel', () => {
     treeOid: FINAL_TREE,
     durationMs: 200,
     findings: [],
-    evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'] },
+    evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'], verificationProfileId: 'v1' },
   };
 
   it('supersedes only prior invalid controls for a matching successful verification profile', () => {
-    const oracle = { ...operatorOracleGate, evidence: { ...operatorOracleGate.evidence, verificationProfileId: 'v1' } };
+    const oracle = operatorOracleGate;
+    const otherProfileOracle = { ...operatorOracleGate, evidence: { ...operatorOracleGate.evidence, verificationProfileId: 'v0' } };
     const invalid = { ...oracle, passed: false, findings: [
       { id: 'control', category: 'oracle-mutation-invalid', message: 'timeout', severity: 'critical' as const },
     ] };
@@ -293,26 +294,63 @@ describe('computeAssuranceLevel', () => {
     });
     expect(check(invalid, oracle)).toBe('differentially-verified');
     expect(check(oracle, invalid)).toBe('unverified');
-    expect(check(invalid, operatorOracleGate)).toBe('unverified');
-    expect(check(operatorOracleGate)).toBe('built-and-audited');
+    expect(check(invalid, otherProfileOracle)).toBe('unverified');
+    expect(check(otherProfileOracle)).toBe('built-and-audited');
+  });
+
+  it('clears audit failures only by a later pass for the same shard and requires current-profile tests', () => {
+    const shardGate = (shardId: string, passed: boolean): GateResult => ({
+      ...auditGate, gateName: `final-audit:${shardId}`, passed,
+      findings: passed ? [] : [{ id: `${shardId}-defect`, category: 'semantic', message: 'defect', severity: 'critical' }],
+      evidence: { ...auditGate.evidence, shardId },
+    });
+    const aggregate = (shards: readonly { id: string; passed: boolean }[]): GateResult => ({
+      ...auditGate, passed: shards.every((s) => s.passed),
+      findings: shards.every((s) => s.passed) ? [] : [{ id: 'a-defect', category: 'semantic', message: 'defect', severity: 'critical' }],
+      evidence: { ...auditGate.evidence, shards },
+    });
+    const level = (...results: GateResult[]) => computeAssuranceLevel({
+      finalTreeOid: FINAL_TREE, obligationClosure: CLOSED_LEDGER, verificationProfileId: 'v1', gateResults: [testGate, ...results],
+    });
+    expect(level(shardGate('A', false), shardGate('B', true), auditGate)).toBe('unverified');
+    expect(level(shardGate('A', false), shardGate('A', true))).toBe('built-and-audited');
+    expect(level(aggregate([{ id: 'A', passed: false }, { id: 'B', passed: true }]), aggregate([{ id: 'B', passed: true }]))).toBe('unverified');
+    expect(level(aggregate([{ id: 'A', passed: false }, { id: 'B', passed: true }]), aggregate([{ id: 'A', passed: true }, { id: 'B', passed: true }]))).toBe('built-and-audited');
+
+    const taskAudit: GateResult = {
+      ...auditGate, gateName: 'task-audit:core-t01', passed: false,
+      findings: [{ id: 'f1', category: 'semantic', message: 'defect', severity: 'major' }],
+    };
+    const withDebt = (settledAuditDebtIds: string[]) => computeAssuranceLevel({
+      finalTreeOid: FINAL_TREE, obligationClosure: CLOSED_LEDGER, verificationProfileId: 'v1',
+      gateResults: [testGate, taskAudit, auditGate], settledAuditDebtIds,
+    });
+    expect(withDebt(['audit-debt:core:task:core-t01:f1'])).toBe('built-and-audited');
+    expect(withDebt(['audit-debt:core:task:core-t02:f1'])).toBe('unverified');
+    expect(withDebt([])).toBe('unverified');
+
+    const oldProfileTest = { ...testGate, evidence: { ...testGate.evidence, verificationProfileId: 'v0' } };
+    expect(computeAssuranceLevel({
+      finalTreeOid: FINAL_TREE, obligationClosure: CLOSED_LEDGER, verificationProfileId: 'v1', gateResults: [oldProfileTest, auditGate],
+    })).toBe('unverified');
   });
 
   it('classifies differentially-verified, built-and-audited, and unverified accurately', () => {
     expect(computeAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, auditGate, operatorOracleGate],
       obligationClosure: CLOSED_LEDGER,
     })).toBe('differentially-verified');
 
     expect(computeAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, operatorOracleGate, auditGate, { ...auditGate, passed: false }],
       obligationClosure: CLOSED_LEDGER,
     })).toBe('unverified');
 
     for (const commandsRun of [['policy'], ['slice'], ['unit']]) {
       expect(computeAssuranceLevel({
-        finalTreeOid: FINAL_TREE,
+        finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
         gateResults: [testGate, auditGate, {
           ...operatorOracleGate,
           evidence: { ...operatorOracleGate.evidence, commandsRun },
@@ -323,28 +361,28 @@ describe('computeAssuranceLevel', () => {
     }
 
     expect(computeAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, auditGate],
       obligationClosure: CLOSED_LEDGER,
     })).toBe('built-and-audited');
 
     // Missing audit on exact finalTreeOid (stale tree) -> unverified
     expect(computeAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, { ...auditGate, treeOid: STALE_TREE }],
       obligationClosure: CLOSED_LEDGER,
     })).toBe('unverified');
 
     // Unverified build profile in obligation ledger -> unverified
     expect(computeAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, auditGate, operatorOracleGate],
       obligationClosure: { ...CLOSED_LEDGER, unverified: 1, unverifiedIds: ['ob-win'] },
     })).toBe('unverified');
 
     // Mismatched-tree closure failures accurately report stale/mismatched evidence IDs (not just "0 open")
     const mismatchExplanation = explainAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, auditGate, operatorOracleGate],
       obligationClosure: {
         ...CLOSED_LEDGER,
@@ -359,7 +397,7 @@ describe('computeAssuranceLevel', () => {
 
     // Truncates cleanly past 5 mismatched IDs
     const manyMismatch = explainAssuranceLevel({
-      finalTreeOid: FINAL_TREE,
+      finalTreeOid: FINAL_TREE, verificationProfileId: 'v1',
       gateResults: [testGate, auditGate],
       obligationClosure: {
         ...CLOSED_LEDGER,

@@ -206,23 +206,33 @@ export function findMatchingObligationWaiver(
   return waivers?.find((w) => matchesObligationWaiverScope(w, target));
 }
 
+/** Audit-debt obligations waived or discharged on the expected tree (or retired at their unit certificate). */
+export function settledAuditDebtIds(
+  certificates: readonly UnitCertificate[],
+  records: readonly ObligationRecord[],
+  expectedTreeOid?: string,
+): string[] {
+  const unitTrees = new Map(certificates.map((cert) => [cert.unitId, cert.treeOid]));
+  return records.filter((ob) => {
+    if (ob.kind !== 'audit-debt') return false;
+    const retiredUnit = taskDeferredAuditUnit(ob);
+    const retiredAtUnitCertificate = retiredUnit !== undefined && ob.evidenceTreeOid !== undefined
+      && unitTrees.get(retiredUnit) === ob.evidenceTreeOid;
+    return ob.status === 'waived' || (ob.status === 'discharged'
+      && (expectedTreeOid === undefined || (ob.evidenceTreeOid !== undefined && ob.evidenceTreeOid === expectedTreeOid) || retiredAtUnitCertificate));
+  }).map((ob) => ob.id);
+}
+
 /** A retired task-level obligation cannot stand in for a missing unit-level verdict. */
 export function openAuditDebtUnits(
   certificates: readonly UnitCertificate[],
   records: readonly ObligationRecord[],
   expectedTreeOid?: string,
 ): string[] {
-  const settled = new Set<string>();
+  const settled = new Set(settledAuditDebtIds(certificates, records, expectedTreeOid));
   const pending = new Set<string>();
-  const unitTrees = new Map(certificates.map((cert) => [cert.unitId, cert.treeOid]));
   for (const ob of records) {
-    if (ob.kind !== 'audit-debt') continue;
-    const retiredUnit = taskDeferredAuditUnit(ob);
-    const retiredAtUnitCertificate = retiredUnit !== undefined && ob.evidenceTreeOid !== undefined
-      && unitTrees.get(retiredUnit) === ob.evidenceTreeOid;
-    if (ob.status === 'waived' || (ob.status === 'discharged'
-      && (expectedTreeOid === undefined || (ob.evidenceTreeOid && ob.evidenceTreeOid === expectedTreeOid) || retiredAtUnitCertificate))) settled.add(ob.id);
-    else if (ob.unitId) pending.add(ob.unitId);
+    if (ob.kind === 'audit-debt' && !settled.has(ob.id) && ob.unitId) pending.add(ob.unitId);
   }
   for (const cert of certificates) {
     if (cert.status === 'provisional'

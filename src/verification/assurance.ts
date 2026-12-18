@@ -16,6 +16,7 @@ import type {
 import {
   computeObligationClosure,
   openAuditDebtUnits,
+  settledAuditDebtIds,
   type ClosureReport,
   type UnitEvidenceTrees,
 } from './obligation-ledger.js';
@@ -31,7 +32,7 @@ export interface EvaluateObligationClosureInput {
 }
 
 export interface EvaluateRunAssuranceInput extends EvaluateObligationClosureInput {
-  readonly verificationProfileId?: string;
+  readonly verificationProfileId: string;
   readonly finalTreeOid: string;
   readonly gateResults: readonly GateResult[];
   readonly operatorOraclePassed?: boolean;
@@ -100,12 +101,13 @@ export function evaluateRunAssurance(input: EvaluateRunAssuranceInput): RunAssur
     expectedTreeOid,
   );
   const explanation = explainAssuranceLevel({
-    ...(input.verificationProfileId !== undefined ? { verificationProfileId: input.verificationProfileId } : {}),
+    verificationProfileId: input.verificationProfileId,
     finalTreeOid: input.finalTreeOid,
     gateResults: input.gateResults,
     obligationClosure: closure,
     ...(input.operatorOraclePassed !== undefined ? { operatorOraclePassed: input.operatorOraclePassed } : {}),
     openAuditDebtUnits: debtUnits,
+    settledAuditDebtIds: settledAuditDebtIds(input.unitCertificates ?? [], input.obligations, expectedTreeOid),
   });
   return {
     level: explanation.level,

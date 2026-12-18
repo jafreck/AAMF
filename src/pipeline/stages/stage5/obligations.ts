@@ -66,17 +66,18 @@ export async function settleRemainingObligations(
     }
     return undefined;
   };
-  const passingBuildGate = findLastGate((g) => g.evidence?.['gateKind'] === 'build');
-  const passingTestGate = findLastGate((g) => g.evidence?.['gateKind'] === 'test');
-  const passingBoundaryGate = findLastGate(
-    (g) => g.evidence?.['gateKind'] === 'boundary-check' || g.gateName.includes('boundary'),
+  const currentProfile = (row: (typeof passingGates)[number]): boolean =>
+    row.evidence?.['verificationProfileId'] === profileId;
+  const passingOracleGate = findLastGate((g) => isPassingBehavioralOracle(g) && currentProfile(g));
+  const executableGate = findLastGate(
+    (g) => (g.evidence?.['gateKind'] === 'build' || g.evidence?.['gateKind'] === 'test') && currentProfile(g),
   );
-  const passingOracleGate = findLastGate(
-    (g) =>
-      isPassingBehavioralOracle(g)
-      && (!g.evidence?.['verificationProfileId'] || g.evidence['verificationProfileId'] === profileId),
+  const findProfileBuildGate = (profileName: string) => findLastGate(
+    (g) => g.evidence?.['gateKind'] === 'build' && g.evidence['buildProfile'] === profileName && currentProfile(g),
   );
-  const executableGate = passingBuildGate ?? passingTestGate;
+  const findBoundaryWitnessGate = (boundaryId: string | undefined) => boundaryId === undefined ? undefined : findLastGate(
+    (g) => g.evidence?.['gateKind'] === 'contract-witness' && g.evidence['boundaryId'] === boundaryId && currentProfile(g),
+  );
 
   const passingShards = auditShards.filter((s) => s.lastPassed);
   const coveredByShard = new Map<string, Stage5AuditShardSnapshot>();
@@ -169,42 +170,45 @@ export async function settleRemainingObligations(
         ctx.ledger.upsertObligation(generation, updated);
         continue;
       }
-      if (executableGate) {
+      const profileBuildGate = findProfileBuildGate(ob.subject);
+      if (profileBuildGate) {
         const coveringShard = coveredByShard.get(ob.id);
         const effectiveCommand =
-          typeof executableGate.evidence?.['effectiveCommand'] === 'string'
-            ? executableGate.evidence['effectiveCommand']
+          typeof profileBuildGate.evidence?.['effectiveCommand'] === 'string'
+            ? profileBuildGate.evidence['effectiveCommand']
             : undefined;
-        const gateProfile =
-          typeof executableGate.evidence?.['verificationProfileId'] === 'string'
-            ? executableGate.evidence['verificationProfileId']
-            : profileId;
         dischargeWithWitness(ob, {
           kind: 'command',
           treeOid: targetTreeOid,
-          gateName: executableGate.gateName,
+          gateName: profileBuildGate.gateName,
           ...(effectiveCommand ? { command: effectiveCommand } : {}),
           exitCode: 0,
           passed: true,
-          verificationProfileId: gateProfile,
-          provenance: coveringShard ? `auditor-shard:${coveringShard.shardId}` : `host-platform:${process.platform}`,
-          summary: `Build profile "${ob.subject}" verified on host "${process.platform}" via passing gate "${executableGate.gateName}"`,
+          verificationProfileId: profileId,
+          provenance: coveringShard ? `auditor-shard:${coveringShard.shardId}` : `build-profile:${ob.subject}`,
+          summary: `Build profile "${ob.subject}" verified on host "${process.platform}" via passing profile build "${profileBuildGate.gateName}"`,
         });
+        continue;
+      }
+      const debtEntry = debtEvidenceByObId.get(ob.id);
+      if (debtEntry) {
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict',
+          treeOid: targetTreeOid,
+          shardId: debtEntry.shardId,
+          verdict: 'verified',
+          evidenceText: debtEntry.evidence,
+          verificationProfileId: profileId,
+          summary: debtEntry.evidence,
+        });
+      } else if (!ctx.spec.target.commands.build) {
+        const updated = ctx.obligationLedger.markUnverified(
+          ob.id,
+          `Build profile "${ob.subject}" has no profile build witness because target.commands.build is not configured`,
+        );
+        ctx.ledger.upsertObligation(generation, updated);
       } else {
-        const debtEntry = debtEvidenceByObId.get(ob.id);
-        if (debtEntry) {
-          dischargeWithWitness(ob, {
-            kind: 'auditor-verdict',
-            treeOid: targetTreeOid,
-            shardId: debtEntry.shardId,
-            verdict: 'verified',
-            evidenceText: debtEntry.evidence,
-            verificationProfileId: profileId,
-            summary: debtEntry.evidence,
-          });
-        } else {
-          failReverifyIfNeeded(ob);
-        }
+        failReverifyIfNeeded(ob);
       }
       continue;
     }
@@ -263,20 +267,22 @@ export async function settleRemainingObligations(
     }
 
     if (ob.kind === 'boundary-contract') {
-      if (passingBoundaryGate) {
-        const effectiveCommand =
-          typeof passingBoundaryGate.evidence?.['effectiveCommand'] === 'string'
-            ? passingBoundaryGate.evidence['effectiveCommand']
+      const boundaryGate = findBoundaryWitnessGate(ob.unitId);
+      if (boundaryGate) {
+        const witnessCommand =
+          typeof boundaryGate.evidence?.['witnessCommand'] === 'string'
+            ? boundaryGate.evidence['witnessCommand']
             : undefined;
         dischargeWithWitness(ob, {
           kind: 'command',
           treeOid: targetTreeOid,
-          gateName: passingBoundaryGate.gateName,
-          ...(effectiveCommand ? { command: effectiveCommand } : {}),
+          gateName: boundaryGate.gateName,
+          ...(witnessCommand ? { command: witnessCommand } : {}),
           exitCode: 0,
           passed: true,
           verificationProfileId: profileId,
-          summary: `Boundary contract "${ob.subject}" verified by passing gate "${passingBoundaryGate.gateName}"`,
+          provenance: `boundary:${ob.unitId}`,
+          summary: `Boundary contract "${ob.subject}" verified by passing witness "${boundaryGate.gateName}" for boundary "${ob.unitId}"`,
         });
         continue;
       }

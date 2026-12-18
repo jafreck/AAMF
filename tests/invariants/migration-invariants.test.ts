@@ -21,6 +21,8 @@ import {
   projectRunState,
 } from '../../src/observability/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
+import { verificationProfileId } from '../../src/pipeline/convergence/helpers.js';
+import { replaySourcePolicyCommand } from '../helpers/source-policy.js';
 import { MAX_SHARD_OBLIGATIONS_IN_PROMPT } from '../../src/pipeline/stages/stage5/audit-shards.js';
 import { asCommitOid, asTreeOid, type GateResult } from '../../src/spec/index.js';
 import { ObligationLedger, evaluateObligationClosure } from '../../src/verification/index.js';
@@ -732,6 +734,9 @@ describe('8 core migration invariants', () => {
         projectName: fix.spec.projectName,
         ledger,
         finalTreeOid: tipTree,
+        verificationProfileId: verificationProfileId({
+          ...fix.spec, policy: { ...fix.spec.policy, sourcePolicyCommand: replaySourcePolicyCommand },
+        }),
       });
       expect(report.status).toBe(expectedStatus);
       if (expectedStatus === 'completed') {
