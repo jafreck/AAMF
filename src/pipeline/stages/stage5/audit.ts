@@ -26,9 +26,8 @@ import {
 import { isBlockingFinding } from '../../../policy/repair.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { recordGateDispositionToLedger, runRecordedGate } from '../../../verification/workspace/ledger.js';
-import { runCadreFlowUnwrapped } from '../../convergence/helpers.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
-import { runWithSpan } from '../../runtime/context.js';
+import { runCadreFlowUnwrapped, runWithSpan } from '../../runtime/context.js';
 import {
   applyStage5DiffConfirmationGuardrails,
   buildStage5AuditShardPromptSections,

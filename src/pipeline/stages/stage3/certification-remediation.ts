@@ -6,8 +6,8 @@ import {
   partitionUnitAuditRepairs,
 } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
-import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
-import { normPath } from './shared.js';
+import { buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, normalizeUnitTargetPath, overlayScopedDelta } from '../../../workspace/paths.js';
+import { runStage3FanOut } from './ready-units.js';
 import {
   dispatchUnitGateApiEvolution,
   verifyRetainedTree,
@@ -39,24 +39,26 @@ export async function runAuditRemediationRound(params: {
     remainingFindings, latestAuditResults, landedFindingIds,
   } = params;
   const {
-    ctx, unit, ensureLease, releaseLease, acquireOrYieldSlot,
-    workerPool, schedulePriorities, runDeterministicGates,
+    ctx, unit, ensureLease, releaseLease, acquireOrYieldSlot, releaseSlot,
+    workerPool, schedulePriorities, runDeterministicGates, withIsolatedLease,
   } = runtime;
 
-  const findingChunks = partitionUnitAuditRepairs(activeBatch, unit.targetPath, ctx.languagePack);
   let triggeredApiEvoRebase = false;
   let landedAnyChunk = landedFindingIds.size > 0;
   const waveBase = runtime.activeTreeOid;
   const groupId = (group: readonly GateFinding[]): string => group.map((f) => f.id).sort().join('+');
-  const groups = findingChunks.map((group) => ({
-    id: groupId(group),
-    findingIds: group.map((f) => f.id),
-    repairPaths: [...new Set(group.flatMap((f) => f.repairPaths?.length ? f.repairPaths : f.filePath ? [f.filePath] : []))],
-    status: 'pending' as const,
-  }));
 
-  let auditWip = params.initialAuditWip;
-  if (auditWip?.round === round && auditWip.groups.length > 0) {
+  const priorWip = params.initialAuditWip;
+  let auditWip: UnitAuditWip;
+  let findingChunks: GateFinding[][];
+  if (priorWip?.round === round && priorWip.groups.length > 0) {
+    auditWip = priorWip;
+    const byId = new Map(remainingFindings.map(finding => [finding.id, finding]));
+    findingChunks = auditWip.groups.map(group => group.findingIds.map(id => {
+      const finding = byId.get(id);
+      if (!finding) throw new Error(`Unit "${unit.id}" audit group "${group.id}" has no recorded finding "${id}"`);
+      return finding;
+    }));
     for (const group of auditWip.groups) {
       if (group.status === 'landed') {
         for (const id of group.findingIds) landedFindingIds.add(id);
@@ -64,21 +66,28 @@ export async function runAuditRemediationRound(params: {
     }
     landedAnyChunk = landedAnyChunk || landedFindingIds.size > 0;
   } else {
-    const priorGroups = auditWip?.groups ?? [];
+    findingChunks = partitionUnitAuditRepairs(activeBatch, unit.targetPath, ctx.languagePack);
     auditWip = {
       round,
       checkpointTree: waveBase,
       frozenFindings: [...frozenQueue],
       remainingFindings: [...remainingFindings],
       waveBaseTree: waveBase,
-      groups: groups.map((group) => {
-        const failed = priorGroups.find((prior) => prior.id === group.id && prior.status === 'failed');
+      groups: findingChunks.map((chunk) => {
+        const id = groupId(chunk);
+        const group = {
+          id,
+          findingIds: chunk.map(finding => finding.id),
+          repairPaths: [...new Set(chunk.flatMap(effectiveRepairPaths))],
+          status: 'pending' as const,
+        };
+        const failed = priorWip?.groups.find((prior) => prior.id === id && prior.status === 'failed');
         return failed
           ? { ...group, ...(failed.candidateTree ? { candidateTree: failed.candidateTree } : {}), ...(failed.failure ? { failure: failed.failure } : {}) }
           : group;
       }),
       shardReceipts: [...latestAuditResults],
-      shardAssignments: auditWip?.shardAssignments,
+      shardAssignments: priorWip?.shardAssignments,
       pendingApiChangeRequests: [],
     };
     await runtime.saveAuditWip?.(auditWip);
@@ -90,75 +99,65 @@ export async function runAuditRemediationRound(params: {
     );
   }
 
-  const runGroup = async (chunkIdx: number, isolated: boolean, lease?: WorktreeLease, base = waveBase) => {
+  const runGroup = async (chunkIdx: number, base: string, lease?: WorktreeLease, signal?: AbortSignal) => {
     const chunkLabel =
       findingChunks.length > 1
         ? ` (round ${round}/${maxAuditRounds}, chunk ${chunkIdx + 1}/${findingChunks.length})`
         : ` (round ${round}/${maxAuditRounds})`;
-    return resolveAuditFindingChunk(runtime, findingChunks[chunkIdx]!, round, chunkLabel, true, isolated, base, lease);
+    const execution = signal ? { ...runtime, ctx: { ...ctx, signal } } : runtime;
+    return resolveAuditFindingChunk(execution, findingChunks[chunkIdx]!, round, chunkLabel, base, lease);
   };
 
-  const pendingIndexes = findingChunks.map((_, idx) => idx).filter((idx) =>
-    !auditWip?.groups.some((group) => group.id === groupId(findingChunks[idx]!) && group.status === 'landed'),
-  );
-  const unscoped = pendingIndexes.filter((idx) =>
-    findingChunks[idx]!.some((f) => !(f.repairPaths?.length ? f.repairPaths : f.filePath ? [f.filePath] : []).length),
-  );
-  const scoped = pendingIndexes.filter((idx) => !unscoped.includes(idx));
-  await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit-repair:${round}`), releaseLease);
+  const updateGroup = (index: number, update: Partial<UnitAuditWip['groups'][number]>) =>
+    auditWip.groups.map((group, i) => i === index ? { ...group, ...update } : group);
+  const recordFailure = async (index: number, failure: string, candidateTree?: string): Promise<void> => {
+    auditWip = {
+      ...auditWip,
+      groups: updateGroup(index, { status: 'failed', failure, ...(candidateTree ? { candidateTree } : {}) }),
+    };
+    await runtime.saveAuditWip?.(auditWip);
+  };
 
-  const conflicts = (left: readonly GateFinding[], right: readonly GateFinding[]): boolean =>
-    left.some((a) => right.some((b) => {
-      const ap = a.repairPaths?.length ? a.repairPaths : a.filePath ? [a.filePath] : [];
-      const bp = b.repairPaths?.length ? b.repairPaths : b.filePath ? [b.filePath] : [];
-      return ap.some((p) => bp.some((q) => normPath(p) === normPath(q) || isPathInsidePrefix(p, q) || isPathInsidePrefix(q, p)));
-    }));
-
-  const results = new Map<number, ChunkResolutionOutcome>();
-  const baseByIdx = new Map<number, string>();
-  const scheduled = new Set<number>();
-  while (scheduled.size < scoped.length) {
-    const spare = ctx.spec.agents.concurrency - workerPool.activeCount + 1;
-    const parallel = workerPool.pendingCount === 0 ? Math.min(4, spare, scoped.length) : 1;
-    const first = scoped.find((idx) => !scheduled.has(idx))!;
-    const batch = [first];
-    const remaining = scoped.filter((idx) => !scheduled.has(idx) && idx !== first);
-    for (const idx of remaining) {
-      if (batch.some((other) => conflicts(findingChunks[other]!, findingChunks[idx]!))) continue;
-      if (batch.length >= Math.max(1, parallel)) break;
-      batch.push(idx);
-    }
-    for (const idx of batch) scheduled.add(idx);
-    for (const idx of scoped.filter((idx) => !scheduled.has(idx) && batch.some((other) => conflicts(findingChunks[other]!, findingChunks[idx]!)))) {
-      scheduled.add(idx);
-    }
-    const settled = await Promise.allSettled(batch.map(async (idx, position) => {
-      baseByIdx.set(idx, waveBase);
-      if (batch.length === 1 || !runtime.withIsolatedLease) {
-        results.set(idx, await runGroup(idx, false));
-        return;
-      }
-      const run = async () => runtime.withIsolatedLease!(waveBase, async (lease) => runGroup(idx, true, lease));
-      if (position === 0) results.set(idx, await run());
-      else {
-        const slot = await workerPool.acquire(schedulePriorities.getUnitGatePriority(unit.id, `audit-group:${round}:${idx}`), ctx.signal);
-        try { results.set(idx, await run()); } finally { slot.release(); }
-      }
-    }));
-    const failed = settled.find((entry) => entry.status === 'rejected');
-    if (failed) throw failed.reason;
+  const unitPath = normalizeUnitTargetPath(unit.targetPath);
+  const pending = auditWip.groups.flatMap((group, index) => {
+    if (group.status === 'landed') return [];
+    const writePaths = findingChunks[index]!.flatMap(finding =>
+      ctx.migrationPolicy.unit.repairPaths(unit, effectiveRepairPaths(finding)));
+    const scoped = unitPath !== undefined && writePaths.every(path =>
+      path !== unitPath && isPathInsidePrefix(path, unitPath));
+    return [{ index, writePaths, scoped }];
+  });
+  const scoped = pending.filter(group => group.scoped);
+  // A bounded chunk can be part of a larger conflicting repair. Those chunks
+  // must run on the evolving unit tree, not independently on the wave base.
+  const independent = buildConflictComponents(scoped, { paths: group => group.writePaths })
+    .flatMap(component => component.length === 1 ? component : []);
+  let results: ReadonlyMap<number, ChunkResolutionOutcome> = new Map();
+  if (independent.length > 1) {
+    await releaseLease();
+    releaseSlot();
+    results = await runStage3FanOut(independent.map(({ index }) => ({ key: `repair-${index}`, payload: index })),
+      (idx, signal) => withIsolatedLease(waveBase, lease => runGroup(idx, waveBase, lease, signal)), {
+      flowName: `Unit "${unit.id}" audit repairs`,
+      signal: ctx.signal,
+      admission: {
+        workerPool,
+        getPriority: idx => schedulePriorities.getUnitGatePriority(unit.id, `audit-group:${round}:${idx}`),
+      },
+    });
+  }
+  if (pending.length > 0) {
+    await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit-repair:${round}`), releaseLease);
   }
 
-  const ordered = [...scoped, ...unscoped].sort(
+  const ordered = [...scoped, ...pending.filter(group => !group.scoped)].map(({ index }) => index).sort(
     (a, b) => Number(results.get(a)?.status === 'api-pending') - Number(results.get(b)?.status === 'api-pending'),
   );
   for (const idx of ordered) {
     const chunkLabel = ` (round ${round}/${maxAuditRounds}, chunk ${idx + 1}/${findingChunks.length})`;
-    if (!results.has(idx)) {
-      baseByIdx.set(idx, runtime.activeTreeOid);
-      results.set(idx, await runGroup(idx, false, undefined, runtime.activeTreeOid));
-    }
-    let outcome = results.get(idx)!;
+    const isolatedOutcome = results.get(idx);
+    let base = isolatedOutcome ? waveBase : runtime.activeTreeOid;
+    let outcome = isolatedOutcome ?? await runGroup(idx, base);
     if (outcome.status === 'api-pending') {
       const evo = await dispatchUnitGateApiEvolution(runtime, outcome.request, round, `audit group ${idx + 1}`);
       if (evo.merged && evo.rebasedTreeOid) {
@@ -166,7 +165,7 @@ export async function runAuditRemediationRound(params: {
         let overlayPassed = false;
         if (outcome.candidateTree) {
           const candidate = await overlayScopedDelta(
-            ctx.gitRepo, baseByIdx.get(idx) ?? waveBase, outcome.candidateTree, runtime.activeTreeOid, outcome.paths,
+            ctx.gitRepo, base, outcome.candidateTree, runtime.activeTreeOid, outcome.paths,
           );
           const lease = await ensureLease(candidate);
           await ctx.gitRepo.materializeTreeToDir(candidate, lease.path);
@@ -177,13 +176,7 @@ export async function runAuditRemediationRound(params: {
             runtime.detResults = det.results;
             runtime.evidenceClass = det.evidenceClass;
           } else {
-            auditWip = {
-              ...auditWip,
-              groups: auditWip.groups.map((g) =>
-                g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: candidate, failure: buildDiagnosticPack(det.failedResults).summary } : g,
-              ),
-            };
-            await runtime.saveAuditWip?.(auditWip);
+            await recordFailure(idx, buildDiagnosticPack(det.failedResults).summary, candidate);
           }
         }
         if (!overlayPassed) await verifyRetainedTree(runtime, runtime.activeTreeOid);
@@ -191,7 +184,8 @@ export async function runAuditRemediationRound(params: {
         triggeredApiEvoRebase = true;
         break;
       }
-      outcome = await runGroup(idx, false, undefined, runtime.activeTreeOid);
+      base = runtime.activeTreeOid;
+      outcome = await runGroup(idx, base);
     }
 
     if (outcome.status === 'rebased') {
@@ -208,27 +202,15 @@ export async function runAuditRemediationRound(params: {
     }
 
     if (outcome.status === 'skipped') {
-      auditWip = {
-        ...auditWip,
-        groups: auditWip.groups.map((g) =>
-          g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', failure: 'Resolver produced no verified candidate' } : g,
-        ),
-      };
-      await runtime.saveAuditWip?.(auditWip);
+      await recordFailure(idx, 'Resolver produced no verified candidate');
       continue;
     }
 
     if (outcome.status === 'landed') {
-      const combined = await ctx.gitRepo.mergeTrees(baseByIdx.get(idx) ?? waveBase, runtime.activeTreeOid, outcome.treeOid);
+      const combined = await ctx.gitRepo.mergeTrees(base, runtime.activeTreeOid, outcome.treeOid);
       if (!combined.clean || !combined.treeOid) {
         ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} conflicts; preserving candidate ${outcome.treeOid}`);
-        auditWip = {
-          ...auditWip,
-          groups: auditWip.groups.map((g) =>
-            g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: outcome.treeOid, failure: combined.conflictedPaths.join(', ') } : g,
-          ),
-        };
-        await runtime.saveAuditWip?.(auditWip);
+        await recordFailure(idx, combined.conflictedPaths.join(', '), outcome.treeOid);
         continue;
       }
       const mergedTree = combined.treeOid;
@@ -238,13 +220,7 @@ export async function runAuditRemediationRound(params: {
         const mergedDet = await runDeterministicGates(lease.path, mergedTree, lease.env, lease.cacheDir);
         if (!mergedDet.passed) {
           ctx.logger.warn(`Unit "${unit.id}" audit candidate ${chunkLabel} regressed combined verification; preserving candidate ${outcome.treeOid}`);
-          auditWip = {
-            ...auditWip,
-            groups: auditWip.groups.map((g) =>
-              g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'failed', candidateTree: outcome.treeOid, failure: buildDiagnosticPack(mergedDet.failedResults).summary } : g,
-            ),
-          };
-          await runtime.saveAuditWip?.(auditWip);
+          await recordFailure(idx, buildDiagnosticPack(mergedDet.failedResults).summary, outcome.treeOid);
           await ctx.gitRepo.materializeTreeToDir(runtime.activeTreeOid, lease.path);
           continue;
         }
@@ -257,9 +233,7 @@ export async function runAuditRemediationRound(params: {
       auditWip = {
         ...auditWip,
         checkpointTree: runtime.activeTreeOid,
-        groups: auditWip.groups.map((g) =>
-          g.id === groupId(findingChunks[idx]!) ? { ...g, status: 'landed', candidateTree: outcome.treeOid } : g,
-        ),
+        groups: updateGroup(idx, { status: 'landed', candidateTree: outcome.treeOid }),
       };
       await runtime.onUnitTreeUpdated?.(runtime.activeTreeOid, 'unit-gate-audit-resolver', auditWip);
       ctx.logger.info(

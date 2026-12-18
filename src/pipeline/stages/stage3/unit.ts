@@ -8,7 +8,6 @@ import {
 import { UnitBranch } from '../../units/branch.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import { buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
-import { type UnitPhase } from '../../../policy/index.js';
 import type { CompilationUnitSpec, FrozenPlan, UnitCertificate } from '../../../spec/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { ensureDir } from '../../../util/fs.js';
@@ -55,21 +54,13 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       await recoverLoadedUnitWip(handle, input.loadedWip);
     }
 
-    const phases: readonly UnitPhase[] = [
-      ...policy.unit.transitions({
-        mode: handle.effectiveMode,
-        tasks: handle.unitTasks,
-        completedTasks: handle.branch.completedTaskIds,
-        spineDone: handle.branch.spineDone,
-        integrateDone: handle.branch.integrateDone,
-      }),
-      'publish',
-    ];
-
-    let gateOutcome: PublishableUnitGateOutcome | undefined;
-    let certificate: UnitCertificate | undefined;
-
-    for (const phase of phases) {
+    for (const phase of policy.unit.transitions({
+      mode: handle.effectiveMode,
+      tasks: handle.unitTasks,
+      completedTasks: handle.branch.completedTaskIds,
+      spineDone: handle.branch.spineDone,
+      integrateDone: handle.branch.integrateDone,
+    })) {
       switch (phase) {
         case 'spine':
           await runWideUnitSpinePhase(handle);
@@ -84,20 +75,18 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
         case 'integrate':
           await runWideUnitIntegratePhase(handle);
           break;
-        case 'certify':
-          gateOutcome = await runUnitCertifyPhase(handle);
-          break;
-        case 'publish':
+        case 'certify': {
+          const gateOutcome = await runUnitCertifyPhase(handle);
           await handle.acquireOrYieldUnitSlot(
             handle.schedulePriorities.getUnitGatePriority(handle.unit.id, 'publish'),
             handle.releaseUnitLease,
           );
-          certificate = await publishCertifiedUnit(handle, gateOutcome!);
-          break;
+          return await publishCertifiedUnit(handle, gateOutcome);
+        }
       }
     }
 
-    return certificate!;
+    throw new Error(`Unit "${handle.unit.id}" has no certification phase`);
   } finally {
     try {
       await handle.releaseUnitLease();
@@ -122,12 +111,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
   const unitTasks = unitScheduleInfo.orderedTasks;
   const modeDecision = unitScheduleInfo.modeDecision;
 
-  const policy = ctx.migrationPolicy;
-  const effectiveMode = policy.unit.resolveMode(modeDecision.mode, loadedWip?.state.mode);
-  const effectiveZeroSpine =
-    effectiveMode === 'wide-unit'
-    && modeDecision.mode === 'wide-unit'
-    && modeDecision.zeroSpine === true;
+  const { mode: effectiveMode, zeroSpine: effectiveZeroSpine = false } = modeDecision;
 
   const state = {
     pinnedDependencyVersions: {} as Record<string, string>,
@@ -349,7 +333,7 @@ async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<
       res: taskRes,
       checkpointTreeOid: state.currentUnitTreeOid,
     });
-  }, { flowName: `Unit "${unit.id}" task DAG`, concurrency: 1, signal: ctx.signal, completed: completedTaskSet });
+  }, { unitId: unit.id, signal: ctx.signal, completed: completedTaskSet });
 }
 
 async function runUnitCertifyPhase(handle: UnitExecutionHandle): Promise<PublishableUnitGateOutcome> {

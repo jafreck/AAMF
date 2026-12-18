@@ -195,7 +195,7 @@ export interface RunUnitGateOnBranchInput {
   readonly schedulePriorities: Stage3SchedulePriorities;
   readonly auditWip?: UnitAuditWip;
   readonly saveAuditWip?: (state: UnitAuditWip) => Promise<void>;
-  readonly withIsolatedLease?: <T>(baseTreeOid: string, fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
+  readonly withIsolatedLease: <T>(baseTreeOid: string, fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
 }
 
 function createUnitGateRuntime(input: RunUnitGateOnBranchInput): UnitGateRuntime {

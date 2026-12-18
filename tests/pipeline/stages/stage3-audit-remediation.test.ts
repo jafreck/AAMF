@@ -12,6 +12,7 @@ import { fixtureSourceIndex } from '../../helpers/fixture-source-index.js';
 import { commandResult, createScriptedSandbox, fixedCommand, type ScriptedAgentRequest } from '../../helpers/scripted-sandbox.js';
 import { createTestResources, writeWorkspaceFile } from '../../helpers/test-resources.js';
 import { cargoTestReport } from '../../helpers/test-reports.js';
+import { awaitSignal } from '../../helpers/test-signals.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-remediation');
 
@@ -278,10 +279,11 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
   });
 
   it.for([
+    { fault: 'five independent findings share the scheduler', at: 'none' },
     { fault: 'independently passing edits fail together', at: 'gates' },
     { fault: 'a scoped resolver produces no verified candidate', at: 'resolver' },
     { fault: 'Git rejects the combination with a merge conflict', at: 'merge' },
-  ] as const)('retains the first verified repair when $fault', async ({ at: faultAt }, { onTestFinished }) => {
+  ] as const)('certifies or retains verified audit repairs when $fault', async ({ at: faultAt }, { onTestFinished }) => {
     const resources = createTestResources();
     onTestFinished(() => resources.cleanup());
     const root = await resources.directory('memory', 'combined-audit');
@@ -291,7 +293,10 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     const runId = 'combined-audit';
-    const edits = ['alpha', 'beta'].map(name => ({
+    const names = faultAt === 'none' ? ['alpha', 'beta', 'gamma', 'delta', 'epsilon'] : ['alpha', 'beta'];
+    const allAdmitted = Promise.withResolvers<void>();
+    const admitted = new Set<string>();
+    const edits = names.map(name => ({
       file: `crates/core/src/${name}.rs`,
       initial: `pub fn ${name}() -> i32 { 0 }\n`,
       repaired: `pub fn ${name}() -> i32 { 1 }\n`,
@@ -322,7 +327,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         commands: { build: 'mock-build', test: 'mock-test', lint: 'mock-lint', unitBuild: 'mock-build', unitTest: 'mock-unit-test' },
       },
       verification: { sampleRate: 0, maxAuditRounds: 1 },
-      agents: { runtime: 'replay', concurrency: 3 },
+      agents: { runtime: 'replay', concurrency: faultAt === 'none' ? edits.length : 3 },
       pipeline: { stateDir },
     });
     const script = createScriptedSandbox('combined unit audit', {
@@ -344,6 +349,11 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             return { status: 'completed', summary: 'implemented', taskId: req.taskId };
           },
         },
+        ...(faultAt === 'none' ? [{
+          label: 'audit implementer changes',
+          when: (req: ScriptedAgentRequest) => req.role === 'auditor' && !!req.taskId,
+          respond: () => audit,
+        }] : []),
         {
           label: 'audit initial or retained tree',
           when: req => req.role === 'auditor' && req.unitId === 'core' && !req.taskId,
@@ -370,6 +380,11 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             && req.prompt.resolverProfile === 'scoped' && req.prompt.dynamicSuffix.includes(edit.finding.id),
           respond: async (req: ScriptedAgentRequest) => {
             expect(await repairedFiles(req.cwd)).toEqual([]);
+            if (faultAt === 'none') {
+              admitted.add(edit.finding.id);
+              if (admitted.size === edits.length) allAdmitted.resolve();
+              await awaitSignal(allAdmitted.promise, 'all disjoint audit repair jobs to enter');
+            }
             if (faultAt === 'resolver' && edit === edits[1]) {
               return { status: 'failed', summary: 'no candidate', resolvedFindingIds: [], unresolvedFindingIds: [edit.finding.id] };
             }
@@ -410,10 +425,21 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         return repo;
       },
     });
-    await expect(runtime.run({ until: 'unit:core' })).rejects.toThrow(/blocked on structural completeness/);
+    const run = runtime.run({ until: 'unit:core' });
+    if (faultAt === 'none') await expect(run).resolves.toMatchObject({ status: 'stopped' });
+    else await expect(run).rejects.toThrow(/blocked on structural completeness/);
 
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     resources.defer(() => ledger.close());
+    const repo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId });
+    if (faultAt === 'none') {
+      expect(admitted).toEqual(new Set(findings.map(({ id }) => id)));
+      const cert = ledger.getUnit('core')?.cert;
+      expect(cert?.status).toBe('certified');
+      for (const edit of edits) expect(await fileAt(repo, cert!.treeOid, edit.file)).toBe(edit.repaired);
+      return;
+    }
+
     const wip = ledger.getUnitWip('core', 0);
     const retained = repairCheckpoint?.state.auditWip?.groups.find(group => group.status === 'landed');
     const rejected = repairCheckpoint?.state.auditWip?.groups.find(group => group.status === 'failed');
@@ -423,7 +449,6 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
       .toEqual(expect.arrayContaining(rejected!.findingIds));
     expect(ledger.getUnit('core')).toMatchObject({ status: 'blocked' });
     expect(ledger.getUnit('core')?.cert).toBeUndefined();
-    const repo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId });
     const tests = ledger.listGateResults({ scopeId: 'core' }).filter(gate => gate.gateName === 'unit-test:core');
     expect(tests).toContainEqual(expect.objectContaining({ passed: true, treeOid: retained?.candidateTree }));
     for (const edit of edits) {
