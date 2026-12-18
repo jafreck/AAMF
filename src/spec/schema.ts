@@ -402,7 +402,6 @@ export const LanguagePackOverrideSchema = z.object({
   moduleEntryNames: z.array(z.string().min(1).regex(/^[^/\\]+$/)).optional(),
   excludedDirs: z.array(z.string().min(1)).optional(),
   buildOutputMarkers: z.array(LanguageBuildMarkerSchema).optional(),
-  targetIndexExcludeGlobs: z.array(z.string().min(1)).optional(),
   requiresExplicitBarrelIntegration: z.boolean().optional(),
   dropLeafWiringModules: z.boolean().optional(),
   scipIndexers: z.array(z.string().min(1)).optional(),

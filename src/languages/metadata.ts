@@ -2,7 +2,7 @@
  * Declarative built-in Language Pack metadata registry.
  *
  * Pure data and lookup helpers with zero imports from `src/core/` or `src/flow/`
- * so every subsystem (`target-change-set`, `target-indexer`, `task-projector`,
+ * so every subsystem (`target-change-set`, `task-projector`,
  * `scc-splitter`, `final-parity-inventory`, `gitignore-templates`, `prompt-catalog`)
  * can share one authoritative source of language conventions without circular
  * dependencies.
@@ -218,7 +218,6 @@ export function resolveLanguagePack(
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: [],
   };
 
   const pack = override ? mergePackMetadata(base, override) : base;
@@ -256,7 +255,6 @@ function mergePackMetadata(base: LanguagePackDefinition, override: LanguagePackO
     buildOutputMarkers: override.buildOutputMarkers
       ? [...base.buildOutputMarkers, ...override.buildOutputMarkers]
       : base.buildOutputMarkers,
-    targetIndexExcludeGlobs: mergeUnique(base.targetIndexExcludeGlobs, override.targetIndexExcludeGlobs),
     requiresExplicitBarrelIntegration:
       override.requiresExplicitBarrelIntegration ?? base.requiresExplicitBarrelIntegration,
     dropLeafWiringModules:
@@ -409,32 +407,4 @@ export function isExcludedManagedDir(
     }
   }
   return false;
-}
-
-/** Default globs excluded from incremental target KB indexing. */
-export function getTargetIndexExcludeGlobs(
-  targetLanguage?: string,
-  customPacks?: LanguagePackOverrides,
-): readonly string[] {
-  const globs = new Set<string>([
-    'node_modules/**',
-    'target/**',
-    'dist/**',
-    'build/**',
-    '.git/**',
-    '__pycache__/**',
-    '.venv/**',
-    'bin/**',
-    'obj/**',
-  ]);
-  if (targetLanguage) {
-    const pack = resolveLanguagePack(targetLanguage, customPacks);
-    for (const glob of pack.targetIndexExcludeGlobs) globs.add(glob);
-  } else if (customPacks) {
-    for (const key of Object.keys(customPacks)) {
-      const pack = resolveLanguagePack(key, customPacks);
-      for (const glob of pack.targetIndexExcludeGlobs) globs.add(glob);
-    }
-  }
-  return [...globs];
 }

@@ -1,4 +1,4 @@
-import { createMemoryMigrationHarness, takeBlockedNativeCalls, targetMcp } from '../../helpers/memory-migration-harness.js';
+import { createMemoryMigrationHarness, takeBlockedNativeCalls } from '../../helpers/memory-migration-harness.js';
 import { execFileSync } from 'node:child_process';
 import { Socket } from 'node:net';
 import { readFile } from 'node:fs/promises';
@@ -66,10 +66,11 @@ describe('agent-free production migration', () => {
     expect(h.script.agentCalls.map(call => call.dispatch?.stage)).not.toContain(2);
     const implementer = h.script.agentCalls.find(call => call.role === 'implementer');
     expect(implementer).toMatchObject({ taskId: expect.any(String), mcpServers: {
-      'aamf-kb': { url: sourceMcp }, 'aamf-kb-target': { url: targetMcp },
+      'aamf-kb': { url: sourceMcp },
     } });
     const trace = h.script.trace.events.map(event => event.kind);
-    expect(trace).toEqual(expect.arrayContaining(['agent.edit', 'process.result', 'target.index.update', 'target.index.close', 'worktree.release']));
+    expect(Object.keys(implementer!.mcpServers!)).toEqual(['aamf-kb']);
+    expect(trace).toEqual(expect.arrayContaining(['agent.edit', 'process.result', 'source.close', 'worktree.release']));
     h.assertComplete();
   });
 

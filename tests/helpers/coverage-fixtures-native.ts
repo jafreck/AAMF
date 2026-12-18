@@ -76,7 +76,7 @@ export async function nativeCoverageFixture(
             return result;
           },
         },
-        targetLockDir: join(root, 'locks'), enableTargetIndex: false,
+        targetLockDir: join(root, 'locks'),
       });
     },
     propose(units: ArchitectOutput['units'], extras: Pick<ArchitectOutput, 'submoduleSplits'> = {}) {

@@ -10,8 +10,6 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   SourceIndexService,
-  TargetIndexService,
-  type TargetIndexServiceOptions,
 } from '../../analysis/index.js';
 import {
   AgentLauncher,
@@ -53,7 +51,7 @@ import type { RunLockSetOptions } from '../../workspace/run-lock.js';
 import type { RunLedgerOptions } from '../../workspace/ledger/connection-options.js';
 import { verificationProfileId } from '../convergence/helpers.js';
 import type { ActivityContext, SpanResultSetter } from './capabilities.js';
-import type { PipelineContext, RunTargetIndex } from './context.js';
+import type { PipelineContext } from './context.js';
 import type { StopBoundary } from './contracts.js';
 import type { PreflightOptions } from './preflight.js';
 
@@ -68,9 +66,6 @@ export interface RuntimeResourceOptions {
   readonly preflight?: PreflightOptions;
   readonly agentTiming?: Pick<AgentLauncherOptions, 'now' | 'sleep' | 'idGenerator'>;
   readonly ledger?: Pick<RunLedgerOptions, 'openConnection' | 'onWrite'>;
-  readonly enableTargetIndex?: boolean;
-  readonly targetIndexOptions?: Partial<TargetIndexServiceOptions>;
-  readonly createTargetIndex?: (options: TargetIndexServiceOptions) => RunTargetIndex;
   readonly maxTransportRetries?: number;
   readonly faultInjector?: FaultInjector;
   readonly createGitRepo?: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
@@ -81,7 +76,6 @@ export interface OpenedRuntimeResources {
   readonly gitRepo: WorkspaceGitRepo;
   readonly ledger: RunLedger;
   readonly worktreePool: WorkspaceWorktreePool;
-  readonly targetIndex?: RunTargetIndex;
   readonly ctx: PipelineContext;
   readonly closeDiagnostics: () => Promise<void>;
 }
@@ -148,7 +142,6 @@ export async function openRuntimeResources(
   const ledger = new RunLedger(dbPath, {
     ...runtimeOptions.ledger,
   });
-  let targetIndex: RunTargetIndex | undefined;
   let owned = false;
   let closeDiagnostics: (() => Promise<void>) | undefined;
   const active = new AsyncLocalStorage<ActivityContext>();
@@ -248,39 +241,6 @@ export async function openRuntimeResources(
 
     const obligationLedger = ledger.obligationStore({ waivers: spec.policy.waivers });
 
-    const registerLoopbackPort = (url: string | null | undefined): void => {
-      if (!url || !(sandbox instanceof SandboxService)) return;
-      try {
-        const parsed = new URL(url);
-        if (parsed.port) {
-          sandbox.addAllowedLoopbackPort(Number(parsed.port));
-        }
-      } catch {
-        // Ignore non-URL MCP strings
-      }
-    };
-
-    const enableTargetIndex =
-      runtimeOptions.enableTargetIndex ?? (spec.agents.runtime !== 'replay');
-    if (enableTargetIndex) {
-      const userOnServerStarted = runtimeOptions.targetIndexOptions?.onServerStarted;
-      const createTargetIndex = runtimeOptions.createTargetIndex ?? (options => new TargetIndexService(options));
-      targetIndex = createTargetIndex({
-        dbPath: join(stateDir, 'kb-target.db'),
-        targetRoot: spec.target.outputPath,
-        gitRepo,
-        getCurrentGeneration: () => ledger.getRunMeta()?.generation ?? 0,
-        targetLanguage: spec.target.language,
-        customPacks: spec.languages,
-        logger,
-        ...runtimeOptions.targetIndexOptions,
-        onServerStarted: (url) => {
-          registerLoopbackPort(url);
-          userOnServerStarted?.(url);
-        },
-      });
-    }
-
     const startSpan: NonNullable<PipelineContext['startSpan']> = spanInput => {
       const parent = active.getStore();
       const generation = spanInput.generation ?? parent?.generation ?? (ledger.getRunMeta()?.generation ?? 0);
@@ -338,7 +298,6 @@ export async function openRuntimeResources(
       oracleRunner,
       obligationLedger,
       logger,
-      targetIndex,
       sourceIndexService: runtimeOptions.sourceIndexService,
       excludeMatcher,
       until: input.until,
@@ -358,18 +317,12 @@ export async function openRuntimeResources(
         if (ctx.sourceIndex?.mcpUrl) {
           servers['aamf-kb'] = { type: 'http', url: ctx.sourceIndex.mcpUrl };
         }
-        if (targetIndex?.mcpUrl) {
-          servers['aamf-kb-target'] = { type: 'http', url: targetIndex.mcpUrl };
-        }
         return Object.keys(servers).length > 0 ? servers : undefined;
       },
     };
 
-    return { gitRepo, ledger, worktreePool, targetIndex, ctx, closeDiagnostics };
+    return { gitRepo, ledger, worktreePool, ctx, closeDiagnostics };
   } catch (error) {
-    if (targetIndex) {
-      await bestEffortCleanup('close target index after open failure', () => targetIndex!.close(), logger);
-    }
     try {
       if (owned) ledger.endSession(input.sessionId, {
         status: 'failed', reason: formatErrorMessage(error),
@@ -392,8 +345,5 @@ export async function drainRuntimeResources(
 ): Promise<void> {
   if (resources.ctx.sourceIndex) {
     await bestEffortCleanup('close source index', () => resources.ctx.sourceIndex!.close(), logger);
-  }
-  if (resources.targetIndex) {
-    await bestEffortCleanup('close target index', () => resources.targetIndex!.close(), logger);
   }
 }

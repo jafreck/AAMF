@@ -109,7 +109,6 @@ const runtime = new AamfRuntime(fixture.spec, {
     },
   },
   sourceIndexService: fixture.sourceIndexService,
-  enableTargetIndex: false,
   targetLockDir: join(root, 'locks'),
   faultInjector: action === 'interrupt' ? faults : undefined,
 });

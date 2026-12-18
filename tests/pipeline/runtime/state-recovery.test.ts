@@ -33,7 +33,7 @@ afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recurs
 describe('runtime state recovery', () => {
   it('releases locks and closes SQLite when resource initialization fails', async () => {
     const h = await harness();
-    const runtime = new AamfRuntime(h.spec, { runId: 'startup', enableTargetIndex: false,
+    const runtime = new AamfRuntime(h.spec, { runId: 'startup',
       createWorktreePool: () => { throw new Error('worktree startup failed'); } });
     await expect(runtime.run()).rejects.toThrow('worktree startup failed');
     const locks = await RunLockSet.acquire({ stateDir: h.state, targetPath: h.target, projectName: 'state-recovery', runId: 'startup' });
@@ -46,7 +46,7 @@ describe('runtime state recovery', () => {
   it('journals exports without changing migration state, even if confirmation fails', async () => {
     const h = await harness();
     let exportWritesBeforeFailure = Infinity;
-    const runtime = new AamfRuntime(h.spec, { runId: 'export-head', enableTargetIndex: false, ledger: {
+    const runtime = new AamfRuntime(h.spec, { runId: 'export-head', ledger: {
       onWrite: ({ phase, authority }) => {
         if (phase === 'beforeCommit' && authority === 'export' && --exportWritesBeforeFailure === 0) {
           throw new Error('injected export journal failure');
@@ -118,7 +118,7 @@ describe('runtime state recovery', () => {
         symbolMetricsById: new Map(), fileCallAdjacency: new Map(), fileSccs: [] },
       fileSccs: [], obligations: [], moduleDocsDir: '', mcpUrl: '', close: async () => undefined,
     }) };
-    const runtime = new AamfRuntime(h.spec, { runId: 'outputs', enableTargetIndex: false, sourceIndexService, recipe: {
+    const runtime = new AamfRuntime(h.spec, { runId: 'outputs', sourceIndexService, recipe: {
       id: 'state-outputs', description: 'output recovery', buildFlow: (ctx) => {
         if (ctx.cacheKey) observed.push(ctx.cacheKey);
         return defineFlow<PipelineContext>('state-outputs', [step<PipelineContext>({ id: STAGE_NODE_IDS.stage2, run: async ({ context }) => {
@@ -145,7 +145,7 @@ describe('runtime state recovery', () => {
   it('cleans invalidated obligations after fencing and on explicit retry, but keeps fresh evidence on ordinary resume', async () => {
     const h = await harness();
     const runtime = new AamfRuntime(h.spec, {
-      runId: 'retry-cleanup', enableTargetIndex: false,
+      runId: 'retry-cleanup',
       sourceIndexService: { index: async () => ({
         dbPath: '', fingerprint: 'fake', summary: {} as SourceIndexResult['summary'],
         graph: { branch: 'main', rootDir: h.source, files: [], symbols: [], callEdges: [], typeRefs: [], relationships: [],
@@ -332,7 +332,6 @@ describe('runtime state recovery', () => {
 
     const runtime = new AamfRuntime(h.spec, {
       runId,
-      enableTargetIndex: false,
       sourceIndexService,
       recipe: {
         id: flowId,
@@ -426,7 +425,7 @@ describe('runtime state recovery', () => {
 
       await mkdir(join(h.state, 'plan'), { recursive: true });
       await writeFile(join(h.state, 'plan', 'architecture-proposal.json'), JSON.stringify({ units: [] }));
-      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe('c2') });
+      const rt = new AamfRuntime(h.spec, { runId, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe('c2') });
       await expect(rt.resume()).resolves.toMatchObject({ status: 'completed', stage1: undefined });
     }
 
@@ -474,7 +473,7 @@ describe('runtime state recovery', () => {
         createdAt: now,
       }));
 
-      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
+      const rt = new AamfRuntime(h.spec, { runId, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
       await expect(rt.resume()).rejects.toThrow(/carries plan hash-durable, but the ledger's active plan binding is hash-bound/);
     }
 
@@ -493,7 +492,7 @@ describe('runtime state recovery', () => {
         .run(flowId, STAGE_NODE_IDS.stage2, 0, JSON.stringify({ plan: { bad: true } }));
       rawDb.close();
 
-      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
+      const rt = new AamfRuntime(h.spec, { runId, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
       await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
     }
   });
@@ -514,7 +513,7 @@ describe('runtime state recovery', () => {
       }
       ledger.close();
       let ran = false;
-      const runtime = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: { index: async () => ({
+      const runtime = new AamfRuntime(h.spec, { runId, sourceIndexService: { index: async () => ({
         dbPath: '', fingerprint: 'fp-current', summary: {} as SourceIndexResult['summary'],
         graph: { branch: 'main', rootDir: h.source, files: [], symbols: [], callEdges: [], typeRefs: [], relationships: [],
           fileByPath: new Map(), pathByFileId: new Map(), symbolsByFile: new Map(), symbolById: new Map(),

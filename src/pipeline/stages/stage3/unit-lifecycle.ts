@@ -152,7 +152,6 @@ export async function refreshUnitUpstreamTargetContext(
   try {
     upstreamContext = await readTargetContextForPrefixes(ctx, treeOid, upstreamPaths, {
       maxBytes: 16 * 1024,
-      includePackageInternal: false,
     });
   } catch (err) {
     ctx.logger.debug(

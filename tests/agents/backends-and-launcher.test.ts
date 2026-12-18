@@ -114,9 +114,9 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(excludedFlag).toContain('bash');
     expect(excludedFlag).toContain('task');
 
-    // Auditor has both source-kb and target-kb
     const mcpArgs = roCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
-    expect(mcpArgs).toHaveLength(2);
+    expect(mcpArgs).toHaveLength(1);
+    expect(mcpArgs[0]).toContain('"aamf-kb"');
 
     // Architect has source-kb only (Stage 1) while remaining strictly read-only
     const archCmd = adapter.buildCommand({
@@ -305,7 +305,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(allowed).toContain('Glob');
     expect(allowed).toContain('Grep');
     expect(allowed).toContain('mcp__aamf-kb__*');
-    expect(allowed).toContain('mcp__aamf-kb-target__*');
+    expect(allowed).not.toContain('mcp__aamf-kb-target__*');
     expect(allowed).not.toContain('Edit');
     expect(allowed).not.toContain('Bash');
     expect(disallowed).toContain('Edit');

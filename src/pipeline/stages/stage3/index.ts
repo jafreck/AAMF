@@ -24,7 +24,7 @@ import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
 import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, type UnitExecutionMode, } from '../../../analysis/index.js';
 import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
-import { SandboxService, UnrecordedPublicationError } from '../../../workspace/index.js';
+import { UnrecordedPublicationError } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
@@ -112,30 +112,6 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     charterMd: ctx.charterMd,
     patternsMd: ctx.patternsMd,
   });
-
-  const baselineCommit = ctx.ledger.getHead();
-
-  // Start advisory target index (non-blocking if unavailable)
-  if (ctx.targetIndex) {
-    try {
-      const targetMcpUrl = await ctx.targetIndex.start({
-        generation: ctx.getGeneration(),
-        commitOid: baselineCommit,
-      });
-      if (targetMcpUrl && ctx.sandbox instanceof SandboxService) {
-        try {
-          const parsed = new URL(targetMcpUrl);
-          if (parsed.port) ctx.sandbox.addAllowedLoopbackPort(Number(parsed.port));
-        } catch {
-          // Ignore non-URL MCP strings
-        }
-      }
-    } catch (err) {
-      ctx.logger.warn(
-        `Advisory target index (aamf-kb-target) failed to start; continuing Stage 3 without target KB: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
 
   // Hydrate already-certified/provisional units & existing safe cuts on resume
   const preCompletedUnitIds = new Set<string>();

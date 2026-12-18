@@ -355,7 +355,6 @@ export async function assembleImplementerPrompt(
       [unit.targetPath],
       {
         maxBytes: 12 * 1024,
-        includePackageInternal: true,
         ...(!sourceCtx.ownsFullUnit ? { excludePrefixes: allowedWritePaths } : {}),
       },
     );

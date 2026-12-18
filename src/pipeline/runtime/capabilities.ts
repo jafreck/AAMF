@@ -13,7 +13,6 @@ import type {
   ArchitectureProposal,
   SourceIndexResult,
 } from '../../analysis/index.js';
-import type { TargetIndexService } from '../../analysis/target-index.js';
 import type {
   AgentLauncher,
   McpServerConfig,
@@ -171,9 +170,7 @@ export interface MergeQueueContext {
 
 // ─── Composed helper capability contracts ────────────────────────────────────
 
-export interface UnitTargetContext extends GitTreeContext, LanguagePackContext {
-  readonly targetIndex?: Partial<Pick<TargetIndexService, 'readIndexedSignatures'>>;
-}
+export interface UnitTargetContext extends GitTreeContext, LanguagePackContext {}
 
 export interface UnitEditFinalizeContext extends GitTreeContext, LanguagePackContext, LoggerContext {}
 

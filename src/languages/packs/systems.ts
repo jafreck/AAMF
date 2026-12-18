@@ -45,7 +45,6 @@ export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
     toolchainBinDirs: ['.cargo/bin'],
     excludedDirs: [],
     buildOutputMarkers: [{ dir: 'target', markerFiles: ['Cargo.toml'] }],
-    targetIndexExcludeGlobs: ['target/**'],
     scipIndexers: ['rust-analyzer'],
     gitignoreSection: `# Rust build output
 target/
@@ -106,7 +105,6 @@ target/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['build/**'],
     scipIndexers: ['scip-clang'],
     gitignoreSection: `# Compiled objects / libraries
 *.o
@@ -152,7 +150,6 @@ core`,
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['build/**'],
     scipIndexers: ['scip-clang'],
     gitignoreSection: `# Compiled objects / libraries
 *.o
@@ -196,7 +193,6 @@ core`,
     unitRootBarrels: ['src/root.zig', 'src/main.zig'],
     excludedDirs: ['.zig-cache', 'zig-cache'],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['.zig-cache/**', 'zig-cache/**', 'zig-out/**'],
     gitignoreSection: `# Zig build
 zig-out/
 zig-cache/
@@ -238,7 +234,6 @@ zig-cache/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['build/**'],
     gitignoreSection: `# Xcode
 DerivedData/
 xcuserdata/

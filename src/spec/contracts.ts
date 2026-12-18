@@ -28,7 +28,6 @@ export const AgentCapabilitySchema = z.enum([
   'write',
   'execute',
   'source-kb',
-  'target-kb',
 ]);
 
 export type AgentCapability = z.infer<typeof AgentCapabilitySchema>;

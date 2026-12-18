@@ -4,7 +4,6 @@ import type {
   ProposalBoundaryReview,
   SourceIndexResult,
   SourceIndexService,
-  TargetIndexService,
 } from '../../analysis/index.js';
 import type {
   AgentLauncher,
@@ -69,9 +68,6 @@ export class IntegrationCursor {
   }
 }
 
-export type RunTargetIndex = Pick<TargetIndexService, 'start' | 'close' | 'mcpUrl' | 'scheduleUpdate'>
-  & Partial<Pick<TargetIndexService, 'readIndexedSignatures'>>;
-
 export interface RunServices {
   readonly spec: MigrationSpec;
   readonly gitRepo: WorkspaceGitRepo;
@@ -87,7 +83,6 @@ export interface RunServices {
   readonly logger: Logger;
   readonly verification?: VerificationService;
   readonly migrationPolicy: MigrationPolicy;
-  readonly targetIndex?: RunTargetIndex;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
   readonly excludeMatcher: ExcludeMatcher;
   readonly until?: StopBoundary;

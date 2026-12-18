@@ -36,7 +36,6 @@ describe('roles, templates, and schemas', () => {
       sandboxProfile: 'online-agent',
     });
     expect(roleHasCapability('architect', 'source-kb')).toBe(true);
-    expect(roleHasCapability('architect', 'target-kb')).toBe(false);
     expect(ROLE_REGISTRY.implementer).toMatchObject({
       stage: 3,
       defaultTier: 'balanced',

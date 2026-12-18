@@ -5,11 +5,10 @@
  * matching production migrations.
  */
 
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { cargoTestReport } from '../helpers/test-reports.js';
-import { TargetIndexService } from '../../src/analysis/index.js';
 import {
   parseMigrationSpec,
   type CompilationUnitSpec,
@@ -185,7 +184,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     expect(await readFile(join(targetDir, 'untracked.txt'), 'utf-8')).toBe('precious\n');
   });
 
-  it('2. Stage 3 rewind from cut-1 fences delayed gen-0 worker & async TargetIndexService job, preserves spend history, converges to safe/final', async () => {
+  it('2. Stage 3 rewind from cut-1 fences delayed gen-0 worker, preserves spend history, converges to safe/final', async () => {
     const root = await makeTempDir('rewind-fence');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -252,51 +251,13 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     expect(costGen0.invocations).toBeGreaterThan(0);
     expect(costGen0.costUsd).toBeGreaterThan(0);
 
-    // Step 2: Start an async gen-0 TargetIndexService job that pauses mid-flight before swap,
-    //         and capture a gen-0 parent commit for a delayed gen-0 worker promotion attempt.
     const repoSnap = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-chaos-rewind' });
     const gen0Reader = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     const gen0Tip = gen0Reader.getHead();
     gen0Reader.close();
     const gen0Tree = await repoSnap.getCommitTree(gen0Tip);
 
-    const idxBuildStarted = Promise.withResolvers<void>();
-    const idxBuildRelease = Promise.withResolvers<void>();
-    const kbTargetPath = join(stateDir, 'kb-target-stale-test.db');
-    const staleTargetIndex = new TargetIndexService({
-      dbPath: kbTargetPath,
-      targetRoot: targetDir,
-      targetLanguage: 'rust',
-      startMcpServer: false,
-      getCurrentGeneration: () => {
-        const l = new RunLedger(join(stateDir, 'run.db'));
-        try {
-          return l.getRunMeta()?.generation ?? 0;
-        } finally {
-          l.close();
-        }
-      },
-      builderFactory: async (stagingPath) => ({
-        async build() {
-          await writeFile(stagingPath, 'stale-gen-0-index', 'utf-8');
-          idxBuildStarted.resolve();
-          await idxBuildRelease.promise;
-        },
-        async update() {},
-      }),
-    });
-
-    const staleIndexPromise = staleTargetIndex.scheduleUpdate({
-      generation: 0,
-      commitOid: gen0Tip,
-      changedFiles: ['crates/u2/src/app.rs'],
-    });
-    await idxBuildStarted.promise;
-
-    // Step 3: Rewind to cut-1 (bumps generation 0 -> 1); during u2's gen-1 implementer,
-    //         release the stale gen-0 TargetIndexService job AND attempt a stale gen-0 promote!
     let staleWorkerError: unknown;
-    let staleIndexResult: Awaited<typeof staleIndexPromise> | undefined;
     let u1Gen1Calls = 0;
     let u2Gen1Calls = 0;
 
@@ -305,11 +266,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         if (req.unitId === 'u1') u1Gen1Calls += 1;
         if (req.unitId === 'u2') {
           u2Gen1Calls += 1;
-          // 1. Release delayed gen-0 TargetIndexService job -> must silently discard as stale
-          idxBuildRelease.resolve();
-          staleIndexResult = await staleIndexPromise;
-
-          // 2. Attempt delayed gen-0 worker promotion -> must fail with StaleGenerationError
           const staleLedger = new RunLedger(join(stateDir, 'run.db'));
           try {
             await repoSnap.promote(staleLedger, {
@@ -352,7 +308,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       sourceIndexService,
     });
     const res1 = await runtime1.resume({ fromSafePoint: 'cut-1' });
-    await staleTargetIndex.close();
 
     expect(res1.status).toBe('completed');
     expect(res1.generation).toBe(1);
@@ -370,11 +325,6 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     } finally {
       fenceReader.close();
     }
-
-    // Delayed gen-0 TargetIndexService job was discarded as stale and never wrote live DB
-    expect(staleIndexResult?.status).toBe('discarded-stale');
-    expect(staleIndexResult?.advisoryOnly).toBe(true);
-    expect(await access(kbTargetPath).then(() => true, () => false)).toBe(false);
 
     // Spend history in invocations is strictly preserved across rewind (gen-0 + gen-1)
     const costAfter = (await runtime1.inspect('cost')) as CostSummary;

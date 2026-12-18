@@ -16,7 +16,7 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
-  it('starts the advisory target index from the integration tip on resume', async () => {
+  it('reads upstream implementation context from the integration tree on resume', async () => {
     const root = await makeTempDir('target-index-resume-tip');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -40,7 +40,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     });
 
     let targetGitRepo: ReturnType<typeof fakeWs.createGitRepo> | undefined;
-    const indexedCommitOids: string[] = [];
+    let appPrompt = '';
     const rt = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       createGitRepo: (options) => (targetGitRepo = fakeWs.createGitRepo(options)),
@@ -66,6 +66,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
           };
         }
         if (req.role === 'implementer') {
+          if (req.unitId === 'app') appPrompt = req.prompt;
           const file = `crates/${req.unitId}/src/lib.rs`;
           await writeTargetFile(req.cwd, file, 'pub fn migrated() {}\n#[test] fn works() {}\n');
           return implDone(req.taskId, [file]);
@@ -73,32 +74,6 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         if (req.role === 'auditor') return passingTaskAudit;
         return { status: 'completed', summary: 'ok', outputFiles: [] };
       }, async (request) => replaySourcePolicy(request)),
-      enableTargetIndex: true,
-      targetIndexOptions: {
-        gitRepo: {
-          getCommitTree: async (commitOid) => {
-            indexedCommitOids.push(commitOid);
-            return targetGitRepo!.getCommitTree(commitOid);
-          },
-          diffTrees: (baseTree, targetTree) => targetGitRepo!.diffTrees(baseTree, targetTree),
-          materializeTreeToDir: (treeOid, dir) => targetGitRepo!.materializeTreeToDir(treeOid, dir),
-          isAncestor: (ancestorCommit, descendantCommit) =>
-            targetGitRepo!.isAncestor(ancestorCommit, descendantCommit),
-        },
-        builderFactory: async (stagingPath) => ({
-          async build() {
-            await writeFile(stagingPath, 'db', 'utf-8');
-          },
-          async update() {
-            await writeFile(stagingPath, 'db-updated', 'utf-8');
-          },
-        }),
-        serverFactory: () => ({
-          url: 'http://127.0.0.1:41236/mcp',
-          async start() {},
-          async stop() {},
-        }),
-      },
     });
 
     const firstRun = await rt.run({ until: 'unit:base' });
@@ -117,10 +92,10 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     expect(integrationTip).not.toBe(skeletonCommit);
     expect(await targetGitRepo!.isAncestor(skeletonCommit, integrationTip)).toBe(true);
 
-    indexedCommitOids.length = 0;
     const resumed = await rt.resume({ until: 'unit:app' });
     expect(resumed.status).toBe('stopped');
-    expect(indexedCommitOids[0]).toBe(integrationTip);
+    expect(appPrompt).toContain(`Target tree ${await targetGitRepo!.getCommitTree(integrationTip)}`);
+    expect(appPrompt).toContain('pub fn migrated()');
   });
 
   it.concurrent('blocks a unit on deterministic build/test failure (status=blocked) and refuses Stage 3 certification', async () => {

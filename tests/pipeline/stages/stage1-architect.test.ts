@@ -369,7 +369,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
-      enableTargetIndex: false,
       sourceIndexService: createInMemorySourceIndex(spec.source.path, fx.files, fx.edges),
       sandbox: createMockSandbox(async (req) => {
         architectPrompts.push(req.prompt);
@@ -427,7 +426,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
-      enableTargetIndex: false,
       sourceIndexService: createInMemorySourceIndex(spec.source.path, allFiles, fx.edges),
       sandbox: createMockSandbox(async (req) => {
         capturedPrompts.push(req.prompt);
@@ -561,7 +559,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
     const runtime1 = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
-      enableTargetIndex: false,
       sourceIndexService: srcIdx,
       sandbox: makeSandbox(),
     });
@@ -595,7 +592,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
     const runtime2 = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       backend: new MockAdapter(),
-      enableTargetIndex: false,
       sourceIndexService: srcIdx,
       sandbox: makeSandbox(),
     });

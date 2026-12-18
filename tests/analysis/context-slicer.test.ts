@@ -50,7 +50,7 @@ function contextGraph(): SourceGraphSnapshot {
 describe('analysis/context-slicer', () => {
   it('renders literal target excerpts with exact line numbers and a UTF-8 byte budget', () => {
     const result = renderTargetContext('tree-123', [
-      { path: 'api.toy', firstLine: 3, kind: 'source', lines: ['def divide(n=10 // 2): # retain the default', 'é'.repeat(100)] },
+      { path: 'api.toy', firstLine: 3, lines: ['def divide(n=10 // 2): # retain the default', 'é'.repeat(100)] },
     ], 200);
     expect(result).toContain('Target tree tree-123');
     expect(result).toContain('"api.toy":3 (source)\n    3: def divide(n=10 // 2): # retain the default');

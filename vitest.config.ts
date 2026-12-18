@@ -4,7 +4,7 @@ import { defineConfig } from 'vitest/config';
 
 const native = [
   'tests/agents/{backends-and-launcher,provider-usage,timeouts-and-422}.test.ts',
-  'tests/analysis/{source-index,target-index}.test.ts',
+  'tests/analysis/source-index.test.ts',
   'tests/languages/{language-packs,scaffold-toolchains}.test.ts',
   'tests/observability/{recorded-projections,revision-invalidation,visualizer,visualizer-browser}.test.ts',
   'tests/pipeline/chaos-pipeline.test.ts',

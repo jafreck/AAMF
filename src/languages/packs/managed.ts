@@ -20,7 +20,6 @@ export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['bin/**', 'obj/**'],
     scipIndexers: ['scip-dotnet'],
     gitignoreSection: `# .NET build output
 bin/
@@ -85,7 +84,6 @@ publish/`,
     unitRootBarrels: [],
     excludedDirs: ['.gradle', '.mvn'],
     buildOutputMarkers: [{ dir: 'target', markerFiles: ['pom.xml'] }],
-    targetIndexExcludeGlobs: ['target/**', 'build/**'],
     scipIndexers: ['scip-java'],
     gitignoreSection: `# Compiled class files
 *.class
@@ -149,7 +147,6 @@ release.properties
     unitRootBarrels: [],
     excludedDirs: ['.gradle'],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['build/**'],
     scipIndexers: ['scip-java'],
     gitignoreSection: `# Compiled class files
 *.class
@@ -195,7 +192,6 @@ out/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['target/**'],
     gitignoreSection: `# sbt
 target/
 project/target/
@@ -226,7 +222,6 @@ out/`,
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['_build/**', 'deps/**'],
     gitignoreSection: `# Build / deps
 _build/
 deps/
@@ -254,7 +249,6 @@ cover/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['.stack-work/**', 'dist-newstyle/**'],
     gitignoreSection: `# Stack / Cabal
 .stack-work/
 dist/
@@ -280,7 +274,6 @@ cabal-dev/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['.dart_tool/**', 'build/**'],
     gitignoreSection: `# Dart / Flutter
 .dart_tool/
 .packages

@@ -9,7 +9,7 @@ AAMF analyzes the source code and helps agents create a migration plan. Agents t
 ## Ownership Boundaries
 
 - **[Cadre](https://github.com/jafreck/CADRE) (`@cadre-dev/framework`)** runs the flow: Ready-DAG scheduling, loops and gates, subprocess lifecycle, OS confinement, worktree pooling, cancellation and checkpoint contracts.
-- **Lore (`@jafreck/lore`)** owns SCIP structural indexing, symbol/call/type graph queries, structural clustering and the in-process MCP servers agents query. The [advisory target index](../src/analysis/target-index.ts) materializes the published Git tree, not the live checkout; tree diffs account for deleted files during incremental updates.
+- **Lore (`@jafreck/lore`)** owns source SCIP structural indexing, symbol/call/type graph queries, structural clustering and the source MCP server agents query. Target reads use Git and the invocation's own lease, never a shared index of a different published tree.
 - **AAMF** owns migration policy: the `MigrationSpec`, Language Packs, decomposition and context slicing, role prompts and model routing, the run ledger and Git object store, the verification pyramid and obligation ledger, and reports.
 
 AAMF performs no LLM reasoning itself. Stages use `launchStageAgent` to bind the source, worktree, cache, MCP servers and cancellation signal. AAMF selects the model and enforces concurrency and token budgets. Every physical attempt, including retries and replay, goes through Cadre's `AgentLauncher.launchAgent` and shared rate-limit gate. The AAMF backend uses the host sandbox supplied by Cadre, preserving the lease environment and recording one usage receipt per attempt.
@@ -58,7 +58,7 @@ The import-boundary tests parse TypeScript so type imports, re-exports, import a
 
 To add a language, declare its conventions in a pack and implement any missing [capabilities](../src/languages/types.ts) in `src/languages/`, not in pipeline stages. Task difficulty uses indexed complexity, size, coupling, and explicit boundary metadata, not keywords in symbol names. Causal re-audits validate exact Git paths and, when cited, changed new-side lines. A new blocking finding without verified causal evidence remains open rather than being dismissed. Test verification selects a reporter before execution, and only its structured evidence counts. The manifest guard checks declarations before builds; the [resolved dependency gate](../src/verification/resolved-dependencies.ts) checks direct and transitive package identities on the locked verification tree. The [source policy gate](../src/verification/source-policy.ts) requires explicit rule coverage for each requested profile and path, and tracked placeholders require a separate tree-bound audit witness. Neither gate accepts build success as a substitute. Lockfile repair scope requires an explicit path.
 
-Prompt context uses [indexed signatures](../src/analysis/target-index.ts) only when the index matches the exact requested target tree and generation. Otherwise it includes [bounded literal excerpts](../src/analysis/target-context.ts) labeled with the tree, path, and line. Neither is exhaustive or counted as verification evidence.
+Target prompt context uses [bounded literal excerpts](../src/analysis/target-context.ts) labeled with the requested Git tree, path, and line. These excerpts are not exhaustive or counted as verification evidence.
 
 ## Run State
 

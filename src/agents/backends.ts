@@ -187,15 +187,8 @@ export function filterAuthorizedMcpServers(
   capabilities: readonly AgentCapability[],
   servers?: Readonly<Record<string, McpServerConfig>>,
 ): Record<string, McpServerConfig> | undefined {
-  if (!servers) return undefined;
-  const authorized: Record<string, McpServerConfig> = {};
-  if (capabilities.includes('source-kb') && servers['aamf-kb']) {
-    authorized['aamf-kb'] = servers['aamf-kb'];
-  }
-  if (capabilities.includes('target-kb') && servers['aamf-kb-target']) {
-    authorized['aamf-kb-target'] = servers['aamf-kb-target'];
-  }
-  return Object.keys(authorized).length > 0 ? authorized : undefined;
+  const source = servers?.['aamf-kb'];
+  return source && capabilities.includes('source-kb') ? { 'aamf-kb': source } : undefined;
 }
 
 // ─── Transient Failure, HTTP 422 & Retry-After Parsing ───────────────────────
