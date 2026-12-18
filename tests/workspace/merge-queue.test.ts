@@ -148,9 +148,6 @@ describe('MergeQueue & WorktreePool', () => {
       await leaseA.release();
       await leaseB.release();
 
-      let cutSeq = 0;
-      const recordedCuts: string[] = [];
-
       const [resA, resB] = await Promise.all([
         queue.submitUnitBranch({
           generation: 0,
@@ -163,10 +160,7 @@ describe('MergeQueue & WorktreePool', () => {
           getCurrentUpstreamTips: async () => ({}),
           initialGateResults: [passingGate(treeA, 'unit-a-gate')],
           reverifyAfterRebase: async ({ treeOid }) => ({ passed: true, gateResults: [passingGate(treeOid, 'unit-a-rebased')] }),
-          recordSafeCut: {
-            nextCutName: () => `cut-${++cutSeq}`,
-            onRecorded: (sp) => recordedCuts.push(sp.name),
-          },
+          recordSafeCut: true,
         }),
         queue.submitUnitBranch({
           generation: 0,
@@ -179,17 +173,14 @@ describe('MergeQueue & WorktreePool', () => {
           getCurrentUpstreamTips: async () => ({}),
           initialGateResults: [passingGate(treeB, 'unit-b-gate')],
           reverifyAfterRebase: async ({ treeOid }) => ({ passed: true, gateResults: [passingGate(treeOid, 'unit-b-rebased')] }),
-          recordSafeCut: {
-            nextCutName: () => `cut-${++cutSeq}`,
-            onRecorded: (sp) => recordedCuts.push(sp.name),
-          },
+          recordSafeCut: true,
         }),
       ]);
 
       expect(resA.status).toBe('merged');
       expect(resB.status).toBe('merged');
       expect(published).toHaveLength(2);
-      expect(recordedCuts).toEqual(['cut-1', 'cut-2']);
+      expect(ledger.listSafeCutNames()).toEqual(['cut-1', 'cut-2']);
 
       const finalTip = ledger.getHead();
       const finalReceipt = ledger.getReceipt(finalTip)!;

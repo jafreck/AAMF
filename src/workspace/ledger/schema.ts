@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 17;
+export const RUN_LEDGER_SCHEMA_VERSION = 18;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS plan_bindings (
   source_fingerprint TEXT NOT NULL CHECK(length(source_fingerprint) > 0)
 );
 CREATE TABLE IF NOT EXISTS recovery_intents (
-  id TEXT PRIMARY KEY, data_json TEXT NOT NULL
+  id TEXT PRIMARY KEY, data_json TEXT NOT NULL,
+  certificate_set_id INTEGER NOT NULL REFERENCES certificate_sets(id)
 );
 CREATE TABLE IF NOT EXISTS generation_changes (
   generation INTEGER PRIMARY KEY,
@@ -99,6 +100,21 @@ CREATE TABLE IF NOT EXISTS exports (
   CHECK(confirmed_at IS NOT NULL OR previous_oid IS NULL)
 );
 
+CREATE TABLE IF NOT EXISTS certificate_revisions (
+  id INTEGER PRIMARY KEY,
+  digest TEXT NOT NULL UNIQUE,
+  cert_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS certificate_sets (
+  id INTEGER PRIMARY KEY,
+  member_count INTEGER NOT NULL CHECK(member_count >= 0)
+);
+CREATE TABLE IF NOT EXISTS certificate_members (
+  set_id INTEGER NOT NULL REFERENCES certificate_sets(id),
+  ordinal INTEGER NOT NULL,
+  certificate_id INTEGER NOT NULL REFERENCES certificate_revisions(id),
+  PRIMARY KEY(set_id, ordinal)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS units (
   unit_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
@@ -107,15 +123,16 @@ CREATE TABLE IF NOT EXISTS units (
   status TEXT NOT NULL,
   unit_version INTEGER NOT NULL DEFAULT 0,
   unit_commit TEXT,
-  cert_commit TEXT,
-  cert_tree TEXT,
-  cert_json TEXT,
+  certificate_id INTEGER REFERENCES certificate_revisions(id),
   execution_mode TEXT CHECK(execution_mode IN ('stateful-unit-branch', 'wide-unit')),
   execution_max_parallel_width INTEGER,
   execution_zero_spine INTEGER NOT NULL DEFAULT 0,
   CHECK((execution_mode IS NULL) = (execution_max_parallel_width IS NULL)),
   CHECK(execution_zero_spine = 0 OR execution_mode = 'wide-unit')
 );
+
+CREATE VIEW IF NOT EXISTS current_units AS
+  SELECT u.*, c.cert_json FROM units u LEFT JOIN certificate_revisions c ON c.id = u.certificate_id;
 
 CREATE TABLE IF NOT EXISTS tasks (
   task_id TEXT PRIMARY KEY,
@@ -156,7 +173,7 @@ CREATE TABLE IF NOT EXISTS safe_points (
   kind TEXT NOT NULL CHECK(kind IN ('stage','cut','adopted')),
   commit_oid TEXT NOT NULL,
   tree_oid TEXT NOT NULL,
-  unit_certs_json TEXT NOT NULL,
+  certificate_set_id INTEGER NOT NULL REFERENCES certificate_sets(id),
   created_at TEXT NOT NULL,
   active_line INTEGER NOT NULL CHECK(active_line IN (0, 1)),
   current_record INTEGER NOT NULL CHECK(current_record IN (0, 1))

@@ -12,7 +12,6 @@ import {
   AssuranceLevelSchema,
   GateFindingSchema,
   ObligationWitnessSchema,
-  UnitCertificateSchema,
 } from '../spec/contracts.js';
 
 export class LedgerValidationError extends Error {
@@ -69,7 +68,6 @@ export const Stage5AssuranceReceiptSchema = z.object({
 }).strict();
 export type Stage5AssuranceReceipt = z.infer<typeof Stage5AssuranceReceiptSchema>;
 export const JsonRecordSchema = z.record(z.string(), z.unknown());
-export const UnitCertificateListSchema = z.array(UnitCertificateSchema);
 export const GateFindingListSchema = z.array(GateFindingSchema);
 
 export const RecoveryIntentKindSchema = z.enum(['rewind', 'retry']);
@@ -93,7 +91,6 @@ export const RecoveryIntentSchema = z.object({
   treeOid: z.string().min(1),
   targetSafePointId: z.string().optional(),
   retainedSafePointIds: z.array(z.string()).optional(),
-  preservedUnitCerts: UnitCertificateListSchema,
   preservedTasks: z.array(PreservedTaskSpecSchema),
   invalidatedUnits: z.array(z.string().min(1)).optional(),
   retryObligationsCleaned: z.literal(true).optional(),

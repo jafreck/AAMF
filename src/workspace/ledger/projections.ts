@@ -7,22 +7,21 @@ import { stringifyStructuredFacts } from './structured-json.js';
  */
 
 import { isDeepStrictEqual } from 'node:util';
-import { getSafePointRow, getTaskRow, getUnitRow, listUnitRows, readRunMetaRow, recordSafePointOp, recordUnitCertificateOp, upsertTaskOp, upsertUnitOp } from './entities.js';
+import { getSafePointRow, getTaskRow, getUnitRow, readRunMetaRow, recordSafePointOp, recordUnitCertificateOp, retainCertificateSet, upsertTaskOp, upsertUnitOp } from './entities.js';
 import { HEAD_PIN_HOLDER, isObjectPinnedRow, recordUnitVersionOp, releaseGenerationObjectsOp, retainObjectsOp } from './objects.js';
 import type { LedgerSql } from './sql.js';
 import {
   PromotionReceiptSchema,
-  UnitCertificateSchema,
   type ObligationWitness,
   type PromotionReceipt,
   type SafePointRecord,
   type UnitCertificate,
 } from '../../spec/contracts.js';
-import { RecoveryIntentSchema, parseJsonWithSchema } from '../ledger-schemas.js';
+import { parseJsonWithSchema } from '../ledger-schemas.js';
 import { unitCertificateFromPublication } from '../git/receipts.js';
 import {
   mapIntent,
-  mapUnit,
+  mapRecovery,
   optStr,
   num,
   serializeObligationEvidence,
@@ -134,17 +133,16 @@ export function commitPublicationOp(
   for (const binding of input.unitVersions ?? []) recordUnitVersionOp(db, binding);
   applyPublication(db, meta, receipt, input.commitOid);
   if (!input.safePoint) return {};
-  const safePoint: SafePointRecord = {
+  recordSafePointOp(db, meta.generation, {
     name: input.safePoint.name,
     generation: meta.generation,
     kind: input.safePoint.kind,
     commitOid: input.commitOid,
     treeOid: receipt.resultTreeOid,
-    unitCerts: listUnitRows(db).flatMap(unit => unit.cert ? [unit.cert] : []),
+    unitCerts: 'current',
     createdAt: receipt.timestamp,
-  };
-  recordSafePointOp(db, meta.generation, safePoint);
-  return { safePoint };
+  });
+  return { safePoint: getSafePointRow(db, input.safePoint.name) };
 }
 
 export function setHeadPinOp(db: LedgerSql, commitOid: string): void {
@@ -153,18 +151,15 @@ export function setHeadPinOp(db: LedgerSql, commitOid: string): void {
 
 export function getRecoveryRow(db: LedgerSql): RecoveryIntent | undefined {
   const row = db
-    .prepare(`SELECT r.data_json FROM run_control c JOIN recovery_intents r ON r.id = c.active_recovery_id
+    .prepare(`SELECT r.* FROM run_control c JOIN recovery_intents r ON r.id = c.active_recovery_id
       WHERE c.singleton = 1`)
     .get() as RawRow | undefined;
-  return row
-    ? parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json')
-    : undefined;
+  return row && mapRecovery(db, row);
 }
 
 export function listRecoveryRows(db: LedgerSql, page?: import('./types.js').LedgerPage): RecoveryIntent[] {
-  return db.prepare(`SELECT data_json FROM recovery_intents ORDER BY rowid ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
-    .all(...(page ? [page.limit, page.offset] : [])).map(row =>
-    parseJsonWithSchema(str(row['data_json']), RecoveryIntentSchema, 'recovery_intents.data_json'));
+  return db.prepare(`SELECT * FROM recovery_intents ORDER BY rowid ${page ? 'DESC LIMIT ? OFFSET ?' : 'ASC'}`)
+    .all(...(page ? [page.limit, page.offset] : [])).map(row => mapRecovery(db, row));
 }
 
 export function listGenerationChangesOp(db: LedgerSql, page?: import('./types.js').LedgerPage): GenerationChange[] {
@@ -209,10 +204,9 @@ export function beginRecoveryOp(
   }
   if (existing?.id === input.id && existing.state === 'done') return existing;
   const value: RecoveryIntent = { ...input, state: 'pending' };
-  db.prepare('INSERT INTO recovery_intents (id, data_json) VALUES (?, ?)').run(
-    input.id,
-    stringifyStructuredFacts(value),
-  );
+  const { preservedUnitCerts, ...metadata } = value;
+  db.prepare('INSERT INTO recovery_intents (id, data_json, certificate_set_id) VALUES (?, ?, ?)')
+    .run(input.id, stringifyStructuredFacts(metadata), retainCertificateSet(db, preservedUnitCerts));
   db.prepare('UPDATE run_control SET active_recovery_id = ? WHERE singleton = 1').run(input.id);
   return value;
 }
@@ -240,9 +234,7 @@ export function fenceRecoveryOp(db: LedgerSql, meta: RunMetaRow, id: string): Re
     preservedStages,
     retainedSafePointIds: existing.retainedSafePointIds,
   }, { recoveryId: existing.id, targetCommit: existing.targetCommit });
-  const value: RecoveryIntent = { ...existing, state: 'fenced', generation };
-  db.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run(stringifyStructuredFacts(value), id);
-  return value;
+  return writeRecoveryState(db, { ...existing, state: 'fenced', generation });
 }
 
 export function updateRecoveryOp(
@@ -252,8 +244,12 @@ export function updateRecoveryOp(
 ): RecoveryIntent {
   const existing = getRecoveryRow(db);
   if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
-  const value = { ...existing, ...patch };
-  db.prepare('UPDATE recovery_intents SET data_json = ?1 WHERE id = ?2 AND data_json IS NOT ?1').run(stringifyStructuredFacts(value), id);
+  return writeRecoveryState(db, { ...existing, ...patch });
+}
+
+function writeRecoveryState(db: LedgerSql, value: RecoveryIntent): RecoveryIntent {
+  const { preservedUnitCerts: _, ...metadata } = value;
+  db.prepare('UPDATE recovery_intents SET data_json = ?1 WHERE id = ?2 AND data_json IS NOT ?1').run(stringifyStructuredFacts(metadata), value.id);
   return value;
 }
 
@@ -335,16 +331,11 @@ function replayApiEvolutionReceipt(
 ): void {
   const unitId = parsed.unitId!;
   const metaInfo = parsed.unitMeta;
-  const existingTargetRow = db
-    .prepare(
-      'SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?',
-    )
-    .get(unitId) as RawRow | undefined;
-  if (existingTargetRow) {
-    const existingTarget = mapUnit(existingTargetRow);
+  const existingTarget = getUnitRow(db, unitId);
+  if (existingTarget) {
     const nextVer = metaInfo?.unitVersion ?? Math.max(1, existingTarget.unitVersion + 1);
     if (existingTarget.cert) {
-      const nextCert = UnitCertificateSchema.parse({
+      recordUnitCertificateOp(db, parsed.generation, {
         ...existingTarget.cert,
         generation: parsed.generation,
         unitVersion: nextVer,
@@ -354,20 +345,6 @@ function replayApiEvolutionReceipt(
         checks: [...existingTarget.cert.checks, ...parsed.gateEvidence.slice(0, metaInfo?.certificationGateCount)],
         certifiedAt: parsed.timestamp,
       });
-      db.prepare(
-        `UPDATE units
-         SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
-         WHERE unit_id = ?`,
-      ).run(
-        parsed.generation,
-        nextCert.status,
-        nextCert.unitVersion,
-        commitOid,
-        commitOid,
-        parsed.resultTreeOid,
-        stringifyStructuredFacts(nextCert),
-        unitId,
-      );
     } else {
       db.prepare(`UPDATE units SET generation = ?, unit_version = ?, unit_commit = ? WHERE unit_id = ?`).run(
         parsed.generation,
@@ -384,15 +361,9 @@ function replayApiEvolutionReceipt(
   }
 
   for (const dep of metaInfo?.upgradedDependents ?? []) {
-    const depRow = db
-      .prepare(
-        'SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?',
-      )
-      .get(dep.unitId) as RawRow | undefined;
-    if (!depRow) continue;
-    const mapped = mapUnit(depRow);
-    if (!mapped.cert) continue;
-    const nextDepCert = UnitCertificateSchema.parse({
+    const mapped = getUnitRow(db, dep.unitId);
+    if (!mapped?.cert) continue;
+    recordUnitCertificateOp(db, parsed.generation, {
       ...mapped.cert,
       generation: parsed.generation,
       ...(dep.coEvolved
@@ -412,20 +383,6 @@ function replayApiEvolutionReceipt(
       },
       certifiedAt: parsed.timestamp,
     });
-    db.prepare(
-      `UPDATE units
-       SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
-       WHERE unit_id = ?`,
-    ).run(
-      parsed.generation,
-      nextDepCert.status,
-      nextDepCert.unitVersion,
-      nextDepCert.commitOid,
-      nextDepCert.commitOid,
-      nextDepCert.treeOid,
-      stringifyStructuredFacts(nextDepCert),
-      dep.unitId,
-    );
   }
 }
 
@@ -562,30 +519,15 @@ export function bumpGenerationOp(
   const allUnits = db.prepare('SELECT unit_id FROM units').all() as RawRow[];
   const resetUnitStmt = db.prepare(
     `UPDATE units
-     SET generation = ?, status = 'pending', unit_version = 0, unit_commit = NULL, cert_commit = NULL, cert_tree = NULL, cert_json = NULL,
+     SET generation = ?, status = 'pending', unit_version = 0, unit_commit = NULL, certificate_id = NULL,
        execution_mode = NULL, execution_max_parallel_width = NULL, execution_zero_spine = 0
-     WHERE unit_id = ?`,
-  );
-  const restoreUnitStmt = db.prepare(
-    `UPDATE units
-     SET generation = ?, status = ?, unit_version = ?, unit_commit = ?, cert_commit = ?, cert_tree = ?, cert_json = ?
      WHERE unit_id = ?`,
   );
   for (const row of allUnits) {
     const unitId = str(row['unit_id']);
     const cert = preservedUnits.get(unitId);
     if (cert) {
-      recordUnitVersionOp(db, { unitId, version: cert.unitVersion, commitOid: cert.commitOid });
-      restoreUnitStmt.run(
-        nextGeneration,
-        cert.status,
-        cert.unitVersion,
-        cert.commitOid,
-        cert.commitOid,
-        cert.treeOid,
-        stringifyStructuredFacts(cert),
-        unitId,
-      );
+      recordUnitCertificateOp(db, nextGeneration, cert);
     } else {
       resetUnitStmt.run(nextGeneration, unitId);
     }

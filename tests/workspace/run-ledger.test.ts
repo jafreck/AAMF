@@ -76,7 +76,7 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
-  it.each([6, 8, 12, 14])('rejects ledger version %i even with the current tables', async version => {
+  it.each([6, 8, 12, 14, 17])('rejects ledger version %i even with the current tables', async version => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();
     const db = new DatabaseSync(path);
@@ -296,6 +296,39 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       ).toThrow(StaleGenerationError);
     } finally {
       ledger.close();
+    }
+  });
+
+  it('shares immutable certificates across cuts but preserves different dependency vectors at one unit version', async () => {
+    const path = join(await makeTempDir('certificate-history'), 'run.db');
+    const ledger = new RunLedger(path);
+    const cert = makeCert('consumer', 0, 'a'.repeat(40), 'b'.repeat(40));
+    const rechecked = { ...cert, dependencyVersions: { upstream: 'c'.repeat(40) } };
+    const point = {
+      name: 'verified', generation: 0, kind: 'stage' as const, commitOid: cert.commitOid,
+      treeOid: cert.treeOid, unitCerts: [cert], createdAt: cert.certifiedAt,
+    };
+    try {
+      ledger.initRun({ runId: 'history', planHash: cert.planHash, activeCommit: cert.commitOid });
+      ledger.recordUnitCertificate(0, cert);
+      ledger.recordSafePoint(0, point);
+      ledger.recordSafePoint(0, { ...point, name: 'another' });
+      ledger.recordUnitCertificate(0, rechecked);
+      ledger.recordSafePoint(0, { ...point, unitCerts: [rechecked] });
+    } finally {
+      ledger.close();
+    }
+    const reader = new RunLedger(path, { readOnly: true });
+    const db = new DatabaseSync(path);
+    try {
+      expect(reader.getUnit(cert.unitId)?.cert).toEqual(rechecked);
+      expect(reader.listSafePointHistory().map(entry => entry.point.unitCerts)).toEqual([[cert], [cert], [rechecked]]);
+      expect(db.prepare('SELECT count(*) AS n FROM certificate_revisions').get()?.['n']).toBe(2);
+      db.prepare('DELETE FROM certificate_members WHERE set_id = (SELECT certificate_set_id FROM safe_points WHERE name = ?)').run('another');
+      expect(() => reader.getSafePoint('another')).toThrow(/missing certificate revisions/);
+    } finally {
+      db.close();
+      reader.close();
     }
   });
 
@@ -1300,7 +1333,8 @@ describe('RunLedger schema validation on durable JSON columns', () => {
       const rawDb = new DatabaseSync(dbPath);
       try {
         // 1. recovery_intents.data_json
-        rawDb.prepare('INSERT INTO recovery_intents (id, data_json) VALUES (?, ?)').run('active', JSON.stringify({ id: 'bad' }));
+        const empty = rawDb.prepare('INSERT INTO certificate_sets(member_count) VALUES (0)').run();
+        rawDb.prepare('INSERT INTO recovery_intents (id, data_json, certificate_set_id) VALUES (?, ?, ?)').run('active', JSON.stringify({ id: 'bad' }), empty.lastInsertRowid);
         rawDb.exec("UPDATE run_control SET active_recovery_id = 'active' WHERE singleton = 1");
         expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
         rawDb.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run('{broken', 'active');
@@ -1337,12 +1371,16 @@ describe('RunLedger schema validation on durable JSON columns', () => {
         expect(() => ledger.listInvocations()).toThrow(LedgerValidationError);
         rawDb.prepare('DELETE FROM invocations').run();
 
-        // 6. safe_points.unit_certs_json
+        // 6. Malformed certificate referenced by a safe point.
+        const set = rawDb.prepare('INSERT INTO certificate_sets(member_count) VALUES (1)').run();
         rawDb.prepare(
-          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, unit_certs_json, created_at, active_line, current_record)
+          `INSERT INTO safe_points (name, generation, kind, commit_oid, tree_oid, certificate_set_id, created_at, active_line, current_record)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
-        ).run('sp-bad', 0, 'stage', c0, t0, JSON.stringify(['invalid']), now);
+        ).run('sp-bad', 0, 'stage', c0, t0, set.lastInsertRowid, now);
+        const cert = rawDb.prepare('INSERT INTO certificate_revisions (digest, cert_json) VALUES (?, ?)').run('bad', '"invalid"');
+        rawDb.prepare('INSERT INTO certificate_members VALUES (?, 0, ?)').run(set.lastInsertRowid, cert.lastInsertRowid);
         expect(() => ledger.getSafePoint('sp-bad')).toThrow(LedgerValidationError);
+        rawDb.prepare('DELETE FROM certificate_members').run();
         rawDb.prepare('DELETE FROM safe_points').run();
 
         // 7. attempts.diagnostic_json

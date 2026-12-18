@@ -511,9 +511,6 @@ export interface UpsertUnitInput {
   readonly status: string;
   readonly unitVersion?: number;
   readonly unitCommit?: string;
-  readonly certCommit?: string;
-  readonly certTree?: string;
-  readonly cert?: UnitCertificate;
   /** Records the selected Stage 3 execution; omitted upserts keep the recorded selection. */
   readonly execution?: UnitExecutionRecord;
 }

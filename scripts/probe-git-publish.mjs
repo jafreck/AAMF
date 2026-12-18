@@ -68,7 +68,7 @@ try {
     buildUnitMeta: ({ dependencyVersions }) => ({
       status: 'certified', unitVersion: 1, dependencyVersions, evidenceClass: 'unit-tests-only', prerequisiteContracts: {},
     }),
-    recordSafeCut: { nextCutName: () => 'cut-1' },
+    recordSafeCut: true,
   }));
   assert.equal(result.status, 'merged');
 

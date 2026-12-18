@@ -560,17 +560,28 @@ export class RunLedger {
     return listSafePointRows(this.db, filter);
   }
 
+  listSafeCutNames(): string[] {
+    return this.db.prepare(`SELECT name FROM safe_points WHERE current_record = 1 AND kind = 'cut'
+      AND name GLOB 'cut-*' ORDER BY id`).all().map(row => String(row['name']));
+  }
+
+  nextSafeCutName(): string {
+    const row = this.db.prepare(`SELECT COALESCE(MAX(CAST(substr(name, 5) AS INTEGER)), 0) + 1 AS next
+      FROM safe_points WHERE name GLOB 'cut-[0-9]*' AND substr(name, 5) NOT GLOB '*[^0-9]*'`).get();
+    return `cut-${Number(row!['next'])}`;
+  }
+
   listSafePointHistory(options?: { page?: LedgerPage; newest?: boolean; activeLine?: boolean }): { readonly id: string; readonly activeLine: boolean; readonly point: SafePointRecord }[] {
     const { page, newest, activeLine } = options ?? {};
     return this.db.prepare(`SELECT rowid AS id, * FROM safe_points ${activeLine ? 'WHERE active_line = 1' : ''}
       ORDER BY rowid ${newest ? 'DESC' : 'ASC'} ${page ? 'LIMIT ? OFFSET ?' : ''}`).all(...(page ? [page.limit, page.offset] : [])).map(row => ({
-      id: String(row['id']), activeLine: row['active_line'] === 1, point: mapSafePoint(row),
+      id: String(row['id']), activeLine: row['active_line'] === 1, point: mapSafePoint(this.db, row),
     }));
   }
 
   getHistoricalSafePoint(id: string): SafePointRecord | undefined {
     const row = this.db.prepare('SELECT * FROM safe_points WHERE rowid = ?').get(id);
-    return row && mapSafePoint(row);
+    return row && mapSafePoint(this.db, row);
   }
 
   reuseVerifiedSafePoint(expectedGeneration: number, treeOid: string): void {
@@ -698,7 +709,7 @@ export class RunLedger {
 
   getActiveLineSafePoint(name: string) {
     const row = this.db.prepare('SELECT * FROM safe_points WHERE name = ? AND active_line = 1 ORDER BY rowid LIMIT 1').get(name);
-    return row && mapSafePoint(row);
+    return row && mapSafePoint(this.db, row);
   }
 
   readReportFacts(requestedTreeOid?: string) {

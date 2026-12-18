@@ -32,8 +32,6 @@ interface UnitExecutionInput {
   readonly plan: FrozenPlan;
   readonly unit: CompilationUnitSpec;
   readonly apiEvolution: ApiEvolutionCoordinator;
-  readonly safeCuts: string[];
-  readonly cutCounter: { value: number };
   readonly workspacePackageNames: readonly string[];
   readonly workerPool: Stage3WorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
@@ -80,7 +78,7 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
 
 function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHandle {
   const {
-    ctx, plan, unit, apiEvolution, safeCuts, cutCounter,
+    ctx, plan, unit, apiEvolution,
     workspacePackageNames, workerPool, schedulePriorities, loadedWip,
   } = input;
   const generation = ctx.getGeneration();
@@ -251,7 +249,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
   return {
     ctx, plan, unit, generation, runPlanHash, effectiveMode, effectiveZeroSpine,
     unitTasks, branch, state, wiringOptions, apiEvolution, unitApiBudget,
-    workspacePackageNames, workerPool, schedulePriorities, safeCuts, cutCounter,
+    workspacePackageNames, workerPool, schedulePriorities,
     getUnitLease: () => unitLease,
     ensureBaseInitialized,
     ensureUnitLease,

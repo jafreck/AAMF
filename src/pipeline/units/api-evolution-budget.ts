@@ -120,65 +120,14 @@ export interface ApiEvolutionResult {
   readonly error?: string;
 }
 
-export function getTransitiveAncestors(plan: FrozenPlan, unitId: string): Set<string> {
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  const ancestors = new Set<string>();
-  const visit = (id: string): void => {
-    for (const dep of unitById.get(id)?.dependsOn ?? []) {
-      if (!ancestors.has(dep)) {
-        ancestors.add(dep);
-        visit(dep);
-      }
-    }
-  };
-  visit(unitId);
-  return ancestors;
-}
-
-export function findActiveTransitiveDependents(
-  plan: FrozenPlan,
-  upstreamUnitId: string,
-  isUnitActive: (unitId: string) => boolean,
-): CompilationUnitSpec[] {
-  const dependentsByUnit = new Map<string, string[]>(plan.units.map((u) => [u.id, []]));
-  for (const unit of plan.units) {
-    for (const dep of unit.dependsOn) {
-      dependentsByUnit.get(dep)?.push(unit.id);
-    }
-  }
-
-  const visited = new Set<string>();
-  const queue: string[] = [...(dependentsByUnit.get(upstreamUnitId) ?? [])].sort();
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    if (visited.has(cur)) continue;
-    visited.add(cur);
-    for (const next of dependentsByUnit.get(cur) ?? []) {
-      if (!visited.has(next)) queue.push(next);
-    }
-  }
-
-  const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  return [...visited]
-    .filter((id) => isUnitActive(id))
-    .map((id) => unitById.get(id))
-    .filter((u): u is CompilationUnitSpec => u !== undefined)
-    .sort((a, b) => a.id.localeCompare(b.id));
-}
-
 export async function loadActiveWipDependents(
   ctx: ApiEvolutionContext,
-  plan: FrozenPlan,
-  targetUnitId: string,
+  dependents: readonly CompilationUnitSpec[],
   generation: number,
   planHash: string,
 ): Promise<LoadedWipDependent[]> {
-  const nonActiveDependents = findActiveTransitiveDependents(plan, targetUnitId, (uid) => {
-    const row = ctx.ledger.getUnit(uid);
-    return row?.status !== 'certified' && row?.status !== 'provisional';
-  });
   const loaded: LoadedWipDependent[] = [];
-  for (const depUnit of nonActiveDependents) {
+  for (const depUnit of dependents) {
     const wip = await ctx.gitRepo.loadUnitWip(depUnit.id, { generation, planHash }, ctx.ledger);
     if (!wip) continue;
     if (wip.state.completedTaskIds.length === 0 && !wip.state.spineDone) continue;

@@ -35,7 +35,7 @@ export async function publishCertifiedUnit(
 ): Promise<UnitCertificate> {
   const {
     ctx, plan, unit, generation, runPlanHash, branch, state,
-    workspacePackageNames, safeCuts, cutCounter, getUnitLease,
+    workspacePackageNames, getUnitLease,
   } = handle;
   const profileFingerprint = computeProfileFingerprint(ctx);
   const prereqContracts: Record<string, string> = {};
@@ -103,15 +103,7 @@ export async function publishCertifiedUnit(
           certificatePlanHash: plan.planHash,
           obligationEffects: publicationObligations(resultTreeOid),
         }),
-        recordSafeCut: {
-          nextCutName: () => {
-            cutCounter.value += 1;
-            return `cut-${cutCounter.value}`;
-          },
-          onRecorded: (sp) => {
-            safeCuts.push(sp.name);
-          },
-        },
+        recordSafeCut: true,
         prepareComposedTree: verificationLockfileCommand(ctx) && (async ({ treeOid, worktreePath, env, cacheDir }) => {
           const prepared = await prepareVerificationTree(ctx, { path: worktreePath, env, cacheDir }, treeOid);
           if (prepared === treeOid) return;

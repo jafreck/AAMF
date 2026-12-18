@@ -753,7 +753,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           getMcpServers: () => undefined,
         };
 
-        const coordinator = new ApiEvolutionCoordinator(ctx, plan, 2);
+        const coordinator = new ApiEvolutionCoordinator(ctx, plan);
         const result = await coordinator.evolve('vtab', {
           targetUnit: 'core',
           kind: 'breaking',

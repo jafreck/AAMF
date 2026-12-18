@@ -182,7 +182,6 @@ export class MergeQueue {
     let rebasedOnUpstreamEvolution = false;
     let allGateResults: GateResult[] = [...resolvedCandidate.initialGateResults];
     const opId = candidate.opId ?? randomUUID();
-    let cutName: string | undefined;
     let wipRevisionReason: string | undefined;
 
     for (let attempt = 1; attempt <= this.maxRebaseAttempts; attempt++) {
@@ -392,10 +391,6 @@ export class MergeQueue {
                   : {}),
               }
             : undefined;
-          if (candidate.recordSafeCut) {
-            cutName ??= candidate.recordSafeCut.nextCutName();
-            while (this.ledger.getSafePoint(cutName)) cutName = candidate.recordSafeCut.nextCutName();
-          }
           const promoted = await publish({
             type: 'verified-unit',
             candidate: publicationVerification,
@@ -415,12 +410,10 @@ export class MergeQueue {
               ...(unitMeta !== undefined ? { unitMeta } : {}),
               unitVersionRefs,
               expectedUnitTips: verifiedDeps,
-              ...(cutName ? { safePoint: { name: cutName, kind: 'cut' as const } } : {}),
+              ...(candidate.recordSafeCut ? { safePoint: { name: this.ledger.nextSafeCutName(), kind: 'cut' as const } } : {}),
               subject: `aamf: ${kind} ${candidate.unitId}@v${versionByUnit.get(candidate.unitId)!}${candidate.subject ? ` (${candidate.subject})` : ''}`,
             },
           });
-
-          if (candidate.recordSafeCut && promoted.safePoint) candidate.recordSafeCut.onRecorded?.(promoted.safePoint);
 
           this.mergedCount += 1;
           return { retry: false as const, promoted };

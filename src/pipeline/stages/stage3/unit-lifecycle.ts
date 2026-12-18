@@ -56,8 +56,6 @@ export interface UnitExecutionHandle {
   readonly workspacePackageNames: readonly string[];
   readonly workerPool: Stage3WorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
-  readonly safeCuts: string[];
-  readonly cutCounter: { value: number };
   readonly getUnitLease: () => WorktreeLease | undefined;
   readonly ensureBaseInitialized: () => Promise<void>;
   readonly ensureUnitLease: (overrideTreeOid?: string) => Promise<WorktreeLease>;
