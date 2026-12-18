@@ -46,7 +46,6 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       let workerGen = 0;
       const adapter = new LedgerCheckpointAdapter({
         ledger,
-        gitRepo,
         getExpectedGeneration: () => workerGen,
       });
 

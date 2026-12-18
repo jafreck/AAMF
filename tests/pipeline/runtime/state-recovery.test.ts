@@ -43,9 +43,16 @@ describe('runtime state recovery', () => {
     ledger.close();
   });
 
-  it('exports the run head to an operator branch idempotently without changing run state', async () => {
+  it('journals exports without changing migration state, even if confirmation fails', async () => {
     const h = await harness();
-    const runtime = new AamfRuntime(h.spec, { runId: 'export-head', enableTargetIndex: false, recipe: {
+    let exportWritesBeforeFailure = Infinity;
+    const runtime = new AamfRuntime(h.spec, { runId: 'export-head', enableTargetIndex: false, ledger: {
+      onWrite: ({ phase, authority }) => {
+        if (phase === 'beforeCommit' && authority === 'export' && --exportWritesBeforeFailure === 0) {
+          throw new Error('injected export journal failure');
+        }
+      },
+    }, recipe: {
       id: 'export-head', description: 'export', buildFlow: () => defineFlow<PipelineContext>('export-head', [
         step<PipelineContext>({ id: 'noop', run: async () => undefined }),
       ]),
@@ -54,24 +61,50 @@ describe('runtime state recovery', () => {
     const snapshot = () => {
       const reader = new RunLedger(join(h.state, 'run.db'), { readOnly: true });
       try {
-        return { meta: reader.getRunMeta(), pins: reader.listObjectPins(), receipts: reader.getCommittedReceipts() };
+        return {
+          state: { meta: reader.getRunMeta(), owner: reader.getOwnerSessionId(),
+            pins: reader.listObjectPins(), receipts: reader.getCommittedReceipts(), sessions: reader.listSessions() },
+          exports: reader.listExports(),
+        };
       } finally {
         reader.close();
       }
     };
     const before = snapshot();
-    const head = before.meta!.activeCommit;
+    const head = before.state.meta!.activeCommit;
+    const branch = 'refs/heads/x';
 
-    const first = await runtime.export('head', { ref: 'refs/heads/x' });
-    expect(first).toMatchObject({ source: 'head', ref: 'refs/heads/x', commitOid: head, changed: true });
+    const first = await runtime.export('head', { ref: branch });
+    expect(first).toMatchObject({ source: 'head', ref: branch, commitOid: head, changed: true });
     const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId: 'export-head', autoInit: false });
     expect(await repo.getRef('refs/heads/x')).toBe(head);
 
-    const again = await runtime.export('head', { ref: 'refs/heads/x' });
+    const again = await runtime.export('head', { ref: branch, expectedOld: head });
     expect(again).toMatchObject({ commitOid: head, changed: false });
-    expect(await repo.getRef('refs/heads/x')).toBe(head);
-    await expect(runtime.export('head', { ref: 'refs/aamf/x' })).rejects.toThrow(/AAMF namespace/);
-    expect(snapshot()).toEqual(before);
+    expect(await repo.getRef(branch)).toBe(head);
+    const absentBranch = 'refs/heads/absent';
+    await expect(runtime.export('head', { ref: absentBranch, expectedOld: head })).rejects.toThrow(/Export conflict/);
+    exportWritesBeforeFailure = 1;
+    await expect(runtime.export('head', { ref: absentBranch })).rejects.toThrow(/injected export journal failure/);
+    expect(await repo.getRef(absentBranch)).toBeUndefined();
+
+    const interruptedBranch = 'refs/heads/unconfirmed';
+    exportWritesBeforeFailure = 2;
+    await expect(runtime.export('head', { ref: interruptedBranch })).rejects.toThrow(/Git export.*succeeded.*could not confirm/);
+    expect(await repo.getRef(interruptedBranch)).toBe(head);
+    expect(snapshot().exports.at(-1)?.confirmation).toBeUndefined();
+    await expect(runtime.export('head', { ref: interruptedBranch })).resolves.toMatchObject({ changed: false });
+
+    const after = snapshot();
+    expect(after.state).toEqual(before.state);
+    expect(after.exports).toMatchObject([
+      { source: 'head', ref: branch, generation: 0, commitOid: head, confirmation: { changed: true } },
+      { ref: branch, expectedOld: head, confirmation: { changed: false, previous: head } },
+      { ref: absentBranch, expectedOld: head },
+      { ref: interruptedBranch },
+      { ref: interruptedBranch, confirmation: { changed: false, previous: head } },
+    ]);
+    expect(after.exports.slice(2, 4).map(record => record.confirmation)).toEqual([undefined, undefined]);
   });
 
   it('restores completed stage outputs and cache key from durable checkpoints', async () => {

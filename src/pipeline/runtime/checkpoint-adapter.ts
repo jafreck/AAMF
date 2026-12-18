@@ -12,7 +12,6 @@ import type {
   FlowCheckpointAdapter,
   FlowCheckpointSnapshot,
 } from '@cadre-dev/framework/flow';
-import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import type { FlowSnapshotRow } from '../../workspace/run-ledger.js';
 import { z } from 'zod';
 
@@ -35,7 +34,6 @@ interface FlowCheckpointStorage {
 
 export interface LedgerCheckpointAdapterOptions {
   readonly ledger: FlowCheckpointStorage;
-  readonly gitRepo: WorkspaceGitRepo;
   readonly getExpectedGeneration: () => number;
 }
 

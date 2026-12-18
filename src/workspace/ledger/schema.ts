@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 11;
+export const RUN_LEDGER_SCHEMA_VERSION = 12;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -84,6 +84,20 @@ CREATE TABLE IF NOT EXISTS object_pins (
   PRIMARY KEY(holder, oid)
 );
 CREATE INDEX IF NOT EXISTS idx_object_pins_oid ON object_pins(oid);
+CREATE TABLE IF NOT EXISTS exports (
+  id INTEGER PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  commit_oid TEXT NOT NULL,
+  expected_old TEXT,
+  requested_at TEXT NOT NULL,
+  confirmed_at TEXT,
+  previous_oid TEXT,
+  changed INTEGER CHECK(changed IN (0, 1)),
+  CHECK((confirmed_at IS NULL) = (changed IS NULL)),
+  CHECK(confirmed_at IS NOT NULL OR previous_oid IS NULL)
+);
 
 CREATE TABLE IF NOT EXISTS units (
   unit_id TEXT PRIMARY KEY,

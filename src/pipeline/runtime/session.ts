@@ -156,7 +156,6 @@ export async function executeFlowSession(
       const flow = recipe.buildFlow(resources.ctx);
       const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
         ledger: resources.ledger,
-        gitRepo: resources.gitRepo,
         getExpectedGeneration: () => resources.ctx.getGeneration(),
       });
 

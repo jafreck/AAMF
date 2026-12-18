@@ -187,7 +187,7 @@ export class ConvergenceRounds {
     const { ctx } = this;
     const runtimeCtx = (flowCtx ?? ctx) as TCtx;
     const checkpoint = new LedgerCheckpointAdapter<TCtx>({
-      ledger: ctx.ledger, gitRepo: ctx.gitRepo, getExpectedGeneration: () => ctx.getGeneration(),
+      ledger: ctx.ledger, getExpectedGeneration: () => ctx.getGeneration(),
     });
     try {
       const execute = () => runCadreFlowUnwrapped(flow, runtimeCtx, { checkpoint, cancelMessage });

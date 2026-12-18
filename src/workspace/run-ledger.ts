@@ -67,6 +67,7 @@ import {
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readCostRollup } from './ledger/view-queries.js';
 import { createObligationStore } from './ledger/obligation-store.js';
+import { confirmExport, listExports, recordExportRequest, type ExportConfirmation, type ExportRequestFact } from './ledger/exports.js';
 import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
 import {
   beginRecoveryOp,
@@ -85,20 +86,8 @@ import {
   reuseVerifiedSafePointOp,
   updateRecoveryOp,
 } from './ledger/projections.js';
-import {
-  getUnitVersionRow,
-  listObjectPinRows,
-  listUnitVersionRows,
-  nextUnitVersionRow,
-  releaseObjectsOp,
-  retainObjectsOp,
-} from './ledger/objects.js';
-import {
-  RUN_LEDGER_SCHEMA_VERSION,
-  UninitializedLedgerSchemaError,
-  UnsupportedLedgerSchemaError,
-  openLedgerDatabase,
-} from './ledger/schema.js';
+import { getUnitVersionRow, listObjectPinRows, listUnitVersionRows, nextUnitVersionRow, releaseObjectsOp, retainObjectsOp } from './ledger/objects.js';
+import { RUN_LEDGER_SCHEMA_VERSION, UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError, openLedgerDatabase } from './ledger/schema.js';
 import { assertSynchronousLedgerOperation, LedgerStatements } from './ledger/sql.js';
 import { flowCheckpointTarget, type LedgerWritePoint, type RunLedgerOptions } from './ledger/connection-options.js';
 import {
@@ -384,6 +373,18 @@ export class RunLedger {
 
   listObjectPins(): ObjectPin[] {
     return listObjectPinRows(this.db);
+  }
+
+  recordExportRequest(input: ExportRequestFact): number {
+    return this.writeCommand('export', 'facts', () => recordExportRequest(this.db, input));
+  }
+
+  confirmExport(id: number, input: ExportConfirmation): void {
+    this.writeCommand('export', 'facts', () => confirmExport(this.db, id, input));
+  }
+
+  listExports(): ReturnType<typeof listExports> {
+    return listExports(this.db);
   }
 
   // ─── Recovery ────────────────────────────────────────────────────────────
@@ -843,7 +844,7 @@ export class RunLedger {
     }, options.target);
   }
 
-  private writeCommand<T>(authority: 'claim' | 'owner', visibility: 'facts' | 'checkpoint', perform: () => T, target?: LedgerWritePoint['target']): T {
+  private writeCommand<T>(authority: LedgerWritePoint['authority'], visibility: 'facts' | 'checkpoint', perform: () => T, target?: LedgerWritePoint['target']): T {
     if (this.writeFailure) throw this.writeFailure;
     if (this.connection.isTransaction) throw new Error('Ledger commands require an independent write transaction');
     this.db.beginCommand();
