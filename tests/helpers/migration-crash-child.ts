@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { RESOLVER_PROFILES } from '../../src/agents/role-schemas.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import type { FaultInjector } from '../../src/workspace/index.js';
 import { createMigrationFixture } from './migration-fixture.js';
@@ -39,10 +40,18 @@ if (action === 'resume') {
     fixture.audit(3);
   }
   if (cut === 'stage5.after-verified' || cut === 'stage5.before-doc-writer' || repairStage === 5) fixture.audit(5);
-  if (repairStage) fixture.script.agent('resolver', { stage: repairStage }, () => ({
-    output: { status: 'completed', summary: 'Restore workspace build', resolvedFindingIds: [], unresolvedFindingIds: [] },
-    edits: [{ path: fixture.targetFile, content: `${fixture.output(1)}// REPAIR_READY\n` }],
-  }));
+  if (repairStage) {
+    const profile = repairStage === 4 ? 'workspace' : 'local';
+    fixture.script.agent('resolver', { stage: repairStage, attempt: 1 }, ({ request }) => {
+      if (request.prompt.resolverProfile !== profile) {
+        throw new Error(`Expected ${profile} resolver for ${cut}, got ${request.prompt.resolverProfile}`);
+      }
+      return {
+        output: RESOLVER_PROFILES[profile].schema.parse({ status: 'completed', summary: 'Restore workspace build' }),
+        edits: [{ path: fixture.targetFile, content: `${fixture.output(1)}// REPAIR_READY\n` }],
+      };
+    });
+  }
   if (cut === 'stage5.before-doc-writer') fixture.finalize({ artifacts: true, beforeDocs: () => pause({}) });
   if (finalRoleRepair) fixture.finalize({ artifacts: true });
 }
