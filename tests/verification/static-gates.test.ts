@@ -4,6 +4,7 @@ import {
   externalDepsGuardGate,
   ownedPathGuardGate,
   prohibitedDepsGate,
+  deferUnverifiedSymbolCoverage,
   symbolCoverageGate,
 } from '../../src/verification/static-gates.js';
 
@@ -290,5 +291,14 @@ describe('symbolCoverageGate', () => {
     expect(failing.findings).toHaveLength(1);
     expect(failing.findings[0]?.category).toBe('uncovered-symbol');
     expect(failing.findings[0]?.message).toContain('missing_fn');
+  });
+
+  it('reports coverage as unverified, not passed, when no target symbol observation exists', async () => {
+    const unobserved = await symbolCoverageGate.run({ treeOid: TREE_OID, assignedSymbols: ['parse_header', 'legacy_debug_dump'], waivers: [{ id: 'W-SYM', scope: 'symbol:legacy_debug_dump', reason: 'removed' }] });
+    expect(unobserved.evidence).toMatchObject({ coverageStatus: 'unverified', unverifiedSymbols: ['parse_header'], waivedCount: 1 });
+    expect(deferUnverifiedSymbolCoverage(unobserved)).toMatchObject({ passed: true, deferred: true });
+
+    const allWaived = await symbolCoverageGate.run({ treeOid: TREE_OID, assignedSymbols: ['legacy_debug_dump'], waivers: [{ id: 'W-SYM', scope: 'symbol:legacy_debug_dump', reason: 'removed' }] });
+    expect(deferUnverifiedSymbolCoverage(allWaived).deferred).toBeUndefined();
   });
 });
