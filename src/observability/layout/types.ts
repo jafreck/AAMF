@@ -21,7 +21,14 @@ export type TaskVisualState =
 
 export type UnitVisualState = UnitProgressStatus;
 
-export type UnitExecutionModeVisual = 'stateful-unit-branch' | 'wide-unit';
+/** `unrecorded` marks a recorded run whose scheduler has not selected a Stage 3 mode for the unit. */
+export type UnitExecutionModeVisual = 'stateful-unit-branch' | 'wide-unit' | 'unrecorded';
+
+export interface UnitExecutionView {
+  readonly mode: UnitExecutionModeVisual;
+  readonly maxParallelWidth?: number;
+  readonly zeroSpine?: boolean;
+}
 
 export type TaskNodeKind = 'task' | 'spine' | 'integrate';
 
