@@ -82,7 +82,6 @@ function createInitialTaskAttemptState(input: RunTaskOnBranchInput): TaskAttempt
     taskAuditFailures: 0,
     totalTaskAudits: 0,
     effectiveMaxAttempts: 1 + input.ctx.spec.verification.maxTaskRetries,
-    priorAttemptFiles: [...(input.initialMaterialized?.files ?? [])],
   };
 }
 
@@ -144,9 +143,11 @@ async function executeTaskAttempt(
 ): Promise<RunTaskOnBranchResult | 'retry' | 'baseline-repaired'> {
     const { ctx, task, unit, worktreePath, env, cacheDir } = input;
     const policyEngine = getMigrationPolicy(ctx);
-    const prompt = await assembleImplementerPrompt(input, sourceCtx, state);
+    const prompt = await assembleImplementerPrompt(input, sourceCtx, state, attempt);
+    state.baselineRepairDiagnostics = undefined;
     const wiringHandle = await setupPreLaunchLeafWiring(input, sourceCtx, state, wiringOptions);
     const semanticAttempt = Math.max(1, attempt - state.nonSemanticRetriesUsed);
+    // Localization still affects model routing and retry policy, not prompt context.
     const retryKind = policyEngine.task.selectRetryKind(semanticAttempt, state.lastFailureWasLocalized);
     let launched = await launchStageAgent(ctx, {
       role: 'implementer',
@@ -178,7 +179,6 @@ async function executeTaskAttempt(
       state.pendingWiringDelta = validated.prepared.effectiveWiringDelta;
       if (validated.prepared.diffs.length > 0) {
         state.lastValidAttemptTreeOid = validated.prepared.candidateTreeOid;
-        state.priorAttemptFiles.splice(0, state.priorAttemptFiles.length, ...validated.prepared.diffs.map(diff => diff.path));
       }
       await handleImplementerApiChangeRequest(input, sourceCtx, state, launched.output.apiChangeRequest, attempt);
       return 'retry';
