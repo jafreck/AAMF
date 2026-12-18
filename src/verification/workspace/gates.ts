@@ -302,11 +302,11 @@ export function manifestPolicyGates(
   return [
     bindGate(prohibitedDepsGate, {
       treeOid, manifests, prohibitedDependencies: policy.prohibitedDependencies, languagePack: ctx.languagePack, waivers: policy.waivers,
-    }, { gateKind: 'static' }),
+    }, { gateKind: 'static', snapshotOnly: true }),
     bindGate(externalDepsGuardGate, {
       treeOid, manifests, allowExternalDependencies: policy.allowExternalDependencies,
       allowedDependencies: policy.allowedDependencies, workspacePackageNames, languagePack: ctx.languagePack, waivers: policy.waivers,
-    }, { gateKind: 'static' }),
+    }, { gateKind: 'static', snapshotOnly: true }),
   ];
 }
 

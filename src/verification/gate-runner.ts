@@ -105,16 +105,15 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
 
 // ─── Composable Gate Runner ──────────────────────────────────────────────────
 
-export interface BoundGateStep {
+export interface BoundGateStep extends BindGateOptions {
   readonly name: string;
   readonly tier: GateTier;
-  readonly gateKind?: VerificationGateKind;
-  readonly waiverScope?: string;
-  readonly expectedCheckedFiles?: readonly string[];
   run(): Promise<GateResult>;
 }
 
 export interface BindGateOptions {
+  /** Reads only supplied immutable data. Even a static analyzer can otherwise access the checkout. */
+  readonly snapshotOnly?: true;
   readonly gateKind?: VerificationGateKind;
   readonly waiverScope?: string;
   readonly expectedCheckedFiles?: readonly string[];
@@ -122,11 +121,9 @@ export interface BindGateOptions {
 
 export function bindGate<TInput>(gate: VerificationGate<TInput>, input: TInput, options?: BindGateOptions): BoundGateStep {
   return {
+    ...options,
     name: gate.name,
     tier: gate.tier,
-    ...(options?.gateKind ? { gateKind: options.gateKind } : {}),
-    ...(options?.waiverScope ? { waiverScope: options.waiverScope } : {}),
-    ...(options?.expectedCheckedFiles ? { expectedCheckedFiles: options.expectedCheckedFiles } : {}),
     run: () => gate.run(input),
   };
 }
@@ -161,7 +158,7 @@ export class GateRunner {
     const failedResults: GateResult[] = [];
 
     await this.options.assertTreeUnchanged?.();
-    for (const { step } of ordered) {
+    for (const [index, { step }] of ordered.entries()) {
       const stepStart = Date.now();
       let raw: GateResult;
       try {
@@ -177,7 +174,6 @@ export class GateRunner {
           ...(step.gateKind ? { evidence: { gateKind: step.gateKind } } : {}),
         };
       }
-      await this.options.assertTreeUnchanged?.(step.name);
       const enforced = enforcePositiveEvidence(raw, {
         expectedTreeOid,
         gateKind: step.gateKind,
@@ -185,6 +181,10 @@ export class GateRunner {
         waiverScope: step.waiverScope,
         ...(step.expectedCheckedFiles ? { expectedCheckedFiles: step.expectedCheckedFiles } : {}),
       });
+      // Share a guard only between adjacent, successful, checkout-independent checks.
+      if (!step.snapshotOnly || !ordered[index + 1]?.step.snapshotOnly || !enforced.passed || this.options.onGateResult) {
+        await this.options.assertTreeUnchanged?.(step.name);
+      }
       results.push(enforced);
       if (this.options.onGateResult) await this.options.onGateResult(enforced);
       if (!enforced.passed) {
