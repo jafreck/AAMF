@@ -181,7 +181,7 @@ describe('Stage 5 cold certification and resume', () => {
         }] : []);
       },
       resolver: async (req) => {
-        if (req.prompt.includes('Stage 5 Cold-Cache Certification Repair')) {
+        if (req.prompt.includes('### Cold Verification Repair')) {
           await writeTargetFile(req.cwd, file, 'pub fn run_core() -> i32 { /* COLD_REGRESSION */ 0 }\n');
           await writeTargetFile(req.cwd, 'target/resolver-only', 'dirty cache');
         } else {
@@ -285,7 +285,7 @@ describe('Stage 5 cold certification and resume', () => {
     expect(noOracleRes.stage5?.assuranceLevel).toBe('built-and-audited');
   });
 
-  it('verifies Stage 5 audit WPs (including oracle) inside the lease BEFORE promotion: repairs in-lease and discards unrepairable oracle regressions without mutating integration', async () => {
+  it('repartitions an opaque Stage 5 oracle regression with all open findings before trying promotion again', async () => {
     const ws = await harness.setupWorkspace({ label: 'verify-before-promote', concurrency: 1, maxConvergenceRounds: 4 });
     const seenOraclePayloads: string[] = [];
     let architectCalls = 0;
@@ -371,8 +371,17 @@ describe('Stage 5 cold certification and resume', () => {
             return makePassingAudit();
           },
           resolver: async (req) => {
-            if (req.prompt.includes('outcome: `gate-failed`')) sawGateFailedHistory = true;
-            if (req.prompt.includes('`parity:core:1`') && wpCoreAttempts < 3) {
+            const core = req.prompt.includes('`parity:core:1`');
+            const app = req.prompt.includes('`parity:app:1`');
+            if (core && app) {
+              sawGateFailedHistory = req.prompt.includes('`gate-failed`');
+              expect(req.prompt).toContain('oracle regression detected in lease');
+              expect(req.prompt).toContain('Write scope: workspace-wide');
+              await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* CORE_FIXED_CLEAN */ 1 }\n');
+              await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* APP_FIXED_CLEAN */ 1 }\n');
+              return makeResolverOk('Repaired both oracle regressions together');
+            }
+            if (core) {
               wpCoreAttempts += 1;
               await writeTargetFile(
                 req.cwd,
@@ -381,36 +390,16 @@ describe('Stage 5 cold certification and resume', () => {
               );
               return makeResolverOk('Attempted core edit', { modifiedFiles: ['crates/core/src/impl_core.rs'] });
             }
-            if (req.prompt.includes('`parity:app:1`')) {
+            if (app) {
               wpAppAttempts += 1;
-              if (wpAppAttempts === 1) {
-                await writeTargetFile(
-                  req.cwd,
-                  'crates/app/src/impl_app.rs',
-                  'pub fn run_app() -> i32 { /* ORACLE_BROKEN */ 0 }\n',
-                );
-                return makeResolverOk('First app attempt');
-              }
-              // Retry prompt must carry full WP design brief + oracle diagnostics!
-              expect(req.prompt).toContain('App parity defect');
-              expect(req.prompt).toContain('oracle regression detected in lease');
               await writeTargetFile(
                 req.cwd,
                 'crates/app/src/impl_app.rs',
-                'pub fn run_app() -> i32 { /* APP_FIXED_CLEAN */ 1 }\n',
+                'pub fn run_app() -> i32 { /* ORACLE_BROKEN */ 0 }\n',
               );
-              return makeResolverOk('Repaired app oracle regression in-lease', {
-                resolvedFindingIds: ['parity:app:1'],
-              });
+              return makeResolverOk('First app attempt');
             }
-            await writeTargetFile(
-              req.cwd,
-              'crates/core/src/impl_core.rs',
-              'pub fn run_core() -> i32 { /* CORE_FIXED_CLEAN */ 1 }\n',
-            );
-            return makeResolverOk('Applied clean core fix', {
-              resolvedFindingIds: ['parity:core:1'],
-            });
+            throw new Error('No assigned finding');
           },
         },
         async (req) => {
@@ -436,11 +425,9 @@ describe('Stage 5 cold certification and resume', () => {
     expect(result.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(architectCalls).toBe(1);
     expect(auditRound).toBeGreaterThanOrEqual(2);
-    // core WP retried 1 + MAX_WP_GATE_RETRIES (2) = 3 times and was discarded WITHOUT promoting
-    expect(wpCoreAttempts).toBe(3);
-    // app WP failed attempt 1, succeeded in-lease on retry 1, and promoted cleanly!
-    expect(wpAppAttempts).toBe(2);
-    expect(seenOraclePayloads.length).toBeGreaterThanOrEqual(4);
+    expect(wpCoreAttempts).toBe(1);
+    expect(wpAppAttempts).toBe(1);
+    expect(seenOraclePayloads).toEqual(['broken']);
     expect(sawGateFailedHistory).toBe(true);
 
     // Verify no promoted commit on integration ever contained ORACLE_BROKEN!
@@ -759,8 +746,7 @@ describe('Stage 5 cold certification and resume', () => {
     expect(churnRound).toBe(3);
   });
 
-  it('handles cold certification failures via bounded in-lease cold repair (never promoting unverified edits) and fails cleanly when unrepairable', async () => {
-    // Part A: Cold verify fails after warm pass -> repaired in-lease cold before promotion -> converges
+  it('recertifies bounded cold repair batches before promotion and discards unverified edits', async () => {
     const wsRepair = await harness.setupWorkspace({ label: 'cold-cert-repair', maxConvergenceRounds: 4 });
     let coldRepairCalls = 0;
 
@@ -785,9 +771,8 @@ describe('Stage 5 cold certification and resume', () => {
             return makeStage5AuditResponse(req, remaining);
           },
           resolver: async (req) => {
-            if (req.prompt.includes('Stage 5 Cold-Cache Certification Repair')) {
+            if (req.prompt.includes('### Cold Verification Repair')) {
               coldRepairCalls += 1;
-              expect(req.prompt).toContain('Stage 5 Cold-Cache Certification Repair');
               await writeTargetFile(
                 req.cwd,
                 'crates/core/src/impl_core.rs',
@@ -845,7 +830,7 @@ describe('Stage 5 cold certification and resume', () => {
               return makeStage5AuditResponse(req, remaining);
             },
             resolver: async (req) => {
-              if (req.prompt.includes('Stage 5 Cold-Cache Certification Repair')) {
+              if (req.prompt.includes('### Cold Verification Repair')) {
                 failedColdRepairCalls += 1;
                 await writeTargetFile(
                   req.cwd,
@@ -902,7 +887,7 @@ describe('Stage 5 cold certification and resume', () => {
     const ac = new AbortController();
     let wpCalls = 0;
 
-    // Run 1: WP1 (core, critical) promotes, WP2 (app, major) aborts mid-batch -> flow_snapshots retains WP1 promoted + WP2 pending
+    // Completing a worker does not publish an incomplete Stage 5 batch.
     await expect(
       ws
         .makeRuntime({
@@ -938,9 +923,9 @@ describe('Stage 5 cold certification and resume', () => {
           },
           resolver: async (req) => {
             wpCalls += 1;
-            if (req.prompt.includes('`parity:core:m1`')) {
-              await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* M1_DONE */ 1 }\n');
-              return makeResolverOk('Fixed m1', { resolvedFindingIds: ['parity:core:m1'] });
+            if (req.prompt.includes('`parity:app:m2`')) {
+              await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* M2_DONE */ 1 }\n');
+              return makeResolverOk('Fixed m2', { resolvedFindingIds: ['parity:app:m2'] });
             }
             ac.abort();
             throw new Error('simulated crash during wp-2');
@@ -949,17 +934,17 @@ describe('Stage 5 cold certification and resume', () => {
         .run({ signal: ac.signal }),
     ).rejects.toThrow();
 
-    // Verify durable Cadre snapshot holds WP1 promoted and WP2 pending
+    // Both authored snapshots are pending until the combined candidate is verified.
     const ledgerCheck = new RunLedger(join(ws.stateDir, 'run.db'));
     const snapRow = ledgerCheck.getFlowSnapshot(stage5ScopeFlowId('verified'));
     const persisted = Stage5FlowStateSchema.parse(
       (snapRow?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE5_STATE_METADATA_KEY],
     );
-    expect(persisted.activeBatch?.packages.find((p) => p.id === 'wp-1')?.status).toBe('promoted');
+    expect(persisted.activeBatch?.packages.find((p) => p.id === 'wp-1')?.status).toBe('pending');
     expect(persisted.activeBatch?.packages.find((p) => p.id === 'wp-2')?.status).toBe('pending');
     ledgerCheck.close();
 
-    // Run 2: Resume drains ONLY wp-2 (never re-runs wp-1) and completes cleanly!
+    // Resume re-runs both unpromoted packages and verifies their combination.
     const resumedPrompts: string[] = [];
     const resumed = await ws
       .makeRuntime({
@@ -978,15 +963,20 @@ describe('Stage 5 cold certification and resume', () => {
         resolver: async (req) => {
           expect(req.taskId).toBeUndefined();
           resumedPrompts.push(req.prompt);
-          await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* M2_DONE */ 1 }\n');
-          return makeResolverOk('Fixed m2 on resume', { resolvedFindingIds: ['parity:app:m2'] });
+          if (req.prompt.includes('`parity:app:m2`')) {
+            await writeTargetFile(req.cwd, 'crates/app/src/impl_app.rs', 'pub fn run_app() -> i32 { /* M2_DONE */ 1 }\n');
+            return makeResolverOk('Fixed m2 on resume', { resolvedFindingIds: ['parity:app:m2'] });
+          }
+          expect(req.prompt).toContain('`parity:core:m1`');
+          await writeTargetFile(req.cwd, 'crates/core/src/impl_core.rs', 'pub fn run_core() -> i32 { /* M1_DONE */ 1 }\n');
+          return makeResolverOk('Fixed m1 on resume', { resolvedFindingIds: ['parity:core:m1'] });
         },
       })
       .resume();
 
     expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(wpCalls).toBe(2);
-    expect(resumedPrompts).toHaveLength(1);
+    expect(resumedPrompts).toHaveLength(2);
     expect(resumedPrompts[0]).toContain('`parity:app:m2`');
 
     // A corrupt scope cursor is not treated as an unstarted stage.

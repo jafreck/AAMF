@@ -79,9 +79,6 @@ export async function runStage5ColdCertification(input: {
         activeBatch,
         maxAttempts: getMigrationPolicy(ctx).repair.convergence.coldAttempts,
         findingHistory: {}, onPersist: input.onPersist, parentSpanId,
-        promptSections: {
-          'Stage 5 Cold-Cache Certification Repair': 'Fix the cold-verification failure while preserving all cross-unit audit fixes and behavioral parity.',
-        },
       });
       if (repairRes.promotedCount === 0) {
         input.onPersist();

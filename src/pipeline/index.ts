@@ -28,8 +28,7 @@ export { isEditableManifestPath, snapshotWithManifestAwareLockfiles } from '../w
 export * from './units/index.js';
 export * from './flow.js';
 export {
-  boundLine, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics,
-  isPureTimeoutOracleFailure, type GateRawStream, type Stage4FailureItem,
+  boundLine, extractGateRawStreams, isPureTimeoutOracleFailure, type GateRawStream,
 } from '../verification/workspace/diagnostics.js';
 export { buildStage4DeterministicGateSteps } from '../verification/workspace/gates.js';
 export { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../workspace/paths.js';

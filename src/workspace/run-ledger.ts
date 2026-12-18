@@ -18,7 +18,6 @@ import type {
   ObligationStatus,
   PromotionReceipt,
   SafePointRecord,
-  Stage4PendingSerialHandoff,
   UnitCertificate,
 } from '../spec/contracts.js';
 import { asTaskId, asTreeOid, type RunId } from '../spec/ids.js';
@@ -49,7 +48,6 @@ import {
 } from './ledger/entities.js';
 import {
   beginVerificationOp,
-  clearStage4PendingHandoffOp,
   deleteFlowSnapshotOp,
   endVerificationOp,
   getGateResultRow,
@@ -59,10 +57,8 @@ import {
   listFlowSnapshotRows,
   listGateResultRows,
   listGateResultSummaryRows,
-  loadStage4PendingHandoffRow,
   recordGateDispositionOp,
   saveFlowSnapshotOp,
-  saveStage4PendingHandoffOp,
 } from './ledger/gates-and-flows.js';
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readCostRollup } from './ledger/view-queries.js';
@@ -550,21 +546,6 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => deleteFlowSnapshotOp(this.db, flowId), { projected: false });
   }
 
-  saveStage4PendingHandoff(
-    expectedGeneration: number,
-    handoff: Omit<Stage4PendingSerialHandoff, 'generation' | 'updatedAt' | 'blockedFindings'> & {
-      readonly blockedFindings: readonly Stage4PendingSerialHandoff['blockedFindings'][number][];
-      readonly updatedAt?: string;
-    },
-  ): Stage4PendingSerialHandoff {
-    return this.withImmediateTx(expectedGeneration, () =>
-      saveStage4PendingHandoffOp(this.db, expectedGeneration, handoff), { target: { kind: 'stage4-handoff', scope: handoff.scopeLabel } });
-  }
-
-  clearStage4PendingHandoff(expectedGeneration: number, scopeLabel: string): void {
-    this.withImmediateTx(expectedGeneration, () => clearStage4PendingHandoffOp(this.db, scopeLabel));
-  }
-
   getStageOutputs(flowId: string, generation: number): Record<string, unknown> {
     return getStageOutputsMap(this.db, flowId, generation);
   }
@@ -649,10 +630,6 @@ export class RunLedger {
 
   getFlowSnapshot(flowId: string): FlowSnapshotRow | undefined {
     return getFlowSnapshotRow(this.db, flowId);
-  }
-
-  loadStage4PendingHandoff(generation: number, scopeLabel: string): Stage4PendingSerialHandoff | undefined {
-    return loadStage4PendingHandoffRow(this.db, generation, scopeLabel);
   }
 
   getLatestFlowStatus(generation?: number): FlowStatusSummary | undefined {

@@ -8,13 +8,12 @@ import {
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   hydrateStage5AuditState,
-  partitionStage4FailureClusters,
   partitionStage5AuditShardObligations,
   selectStage5AuditShardObligations,
   serializeStage5AuditState,
   type PipelineContext,
 } from '../../../src/pipeline/index.js';
-import { type CompilationUnitSpec, type FrozenPlan, type GateResult, type ObligationRecord } from '../../../src/spec/index.js';
+import { type CompilationUnitSpec, type FrozenPlan, type ObligationRecord } from '../../../src/spec/index.js';
 import type { AuditFileInfo } from '../../../src/verification/index.js';
 import * as workspacePaths from '../../../src/workspace/paths.js';
 import { makePlan, makeMinimalSpec } from '../../helpers/shard-audit-fixtures.js';
@@ -412,29 +411,6 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
     expect(pass2WithInvalid['External Oracle Status']).toBeUndefined();
     expect(pass2WithInvalid['Previously Closed as Invalid']).toContain('parity:api:false-pos');
     expect(pass2WithInvalid['Previously Closed as Invalid']).toContain('crates/api/src/lib.rs::public_entry');
-
-    // Aggregated audit GateResult findings naturally partition 1-to-1 into disjoint wave clusters
-    const aggregatedAuditGate: GateResult = {
-      gateName: 'verified-cross-unit-audit',
-      tier: 3,
-      passed: false,
-      treeOid,
-      durationMs: 100,
-      findings: [
-        { id: 'api-1', severity: 'major', category: 'missing-export', filePath: 'crates/api/src/lib.rs', message: 'Missing export A' },
-        { id: 'api-2', severity: 'major', category: 'missing-export', filePath: 'crates/api/src/ffi.rs', message: 'Missing export B' },
-        { id: 'eng-1', severity: 'major', category: 'unwired-integration', filePath: 'crates/engine/src/wire.rs', message: 'Unwired callback A' },
-        { id: 'eng-2', severity: 'major', category: 'unwired-integration', filePath: 'crates/engine/src/host.rs', message: 'Unwired callback B' },
-      ],
-      evidence: { gateKind: 'semantic-audit' },
-    };
-    const partition = partitionStage4FailureClusters({
-      results: [aggregatedAuditGate],
-      maxClusters: 2,
-      units,
-    });
-    expect(partition.clusters).toHaveLength(2);
-    expect(partition.clusters.map((c) => c.targetUnits)).toEqual([['api'], ['engine']]);
   });
 
   it('normalizes root unit watches and persisted shard assignment paths without changing snapshot shape', () => {

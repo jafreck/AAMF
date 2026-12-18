@@ -176,7 +176,8 @@ async function runFinalizationRoleImpl(
     return { commitOid: activeCommit, treeOid: activeTree };
   }
   if (activeBatch && activeBatch.lastPromotedCommit !== activeCommit
-    && activeBatch.packages.every((pkg) => pkg.status === 'promoted')
+    && activeBatch.packages.some((pkg) => pkg.status === 'promoted')
+    && activeBatch.packages.every((pkg) => pkg.status !== 'pending')
     && await ctx.gitRepo.isAncestor(activeBatch.lastPromotedCommit, activeCommit)) {
     // A later finalization step already advanced past this completed repair.
     return { commitOid: activeCommit, treeOid: activeTree };
@@ -192,9 +193,6 @@ async function runFinalizationRoleImpl(
     ctx, stage: 5, scopeLabel, commitOid: activeCommit, treeOid: activeTree, activeBatch,
     globalRound: 1, maxAttempts: Math.max(1, maxRoleAttempts - 1), initialResults: verify?.results ?? [],
     findingHistory: {}, onPersist: persistBatch, parentSpanId: roleSpanId,
-    promptSections: {
-      'Stage 5 Post-Finalization Repair Contract': `The Stage 5 \`${role}\` pass introduced a verification regression. Fix it while preserving finalization changes and all existing tests and oracles.`,
-    },
   });
   if (repaired.promotedCount === 0) {
     throw new Error(`Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s): ${repaired.batch.packages.map((pkg) => pkg.failureReason).join('; ')}`);

@@ -66,11 +66,11 @@ if (stage4Wave) {
     const { request, exec } = call;
     const scope = request.dispatch?.scope;
     if (request.prompt.resolverProfile !== 'wave') throw new Error('Expected scoped Stage 4 wave');
-    if (action === 'stage4-wave' && scope?.endsWith(':cluster-1')) {
+    if (action === 'stage4-wave' && scope?.endsWith(':wp-1')) {
       await unfinished.reached;
       return { output: resolverComplete, edits: [{ path: api, content: apiBytes('api') + repairMarker }] };
     }
-    if (!scope?.endsWith(':cluster-2')) throw new Error(`Unexpected Stage 4 worker dispatch: ${scope}`);
+    if (!scope?.endsWith(':wp-2')) throw new Error(`Unexpected Stage 4 worker dispatch: ${scope}`);
     if (action === 'stage4-wave') {
       await call.edit({ path: core, content: fixture.output(1) + draft });
       await unfinished.pause(exec.signal);

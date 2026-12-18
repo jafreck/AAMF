@@ -27,7 +27,7 @@ describe('Stage 5 final verification and rollback', () => {
     const fixes: string[] = [];
     const result = await ws.makeRuntime({
       resolver: async (req) => {
-        const version = req.prompt.includes('Stage 5 Cold-Cache Certification Repair') ? 'cold' : 'docs';
+        const version = req.prompt.includes('Scope: `verified`') ? 'cold' : 'docs';
         fixes.push(version);
         await writeTargetFile(req.cwd, 'Cargo.lock', version);
         return makeResolverOk('Reconciled Cargo.lock');

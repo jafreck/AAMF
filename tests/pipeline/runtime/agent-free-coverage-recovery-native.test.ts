@@ -131,10 +131,10 @@ it('38: resumes a partial Stage 4 parallel wave, replaying only the unfinished p
     const resolvers = () => read(ledger => ledger.listInvocations().filter(item => item.stage === 4 && item.role === 'resolver'));
     const before = batch()!;
     expect(before.packages).toMatchObject([
-      { id: 'cluster-1', status: 'pending', targetUnits: ['api'] },
-      { id: 'cluster-2', status: 'pending', targetUnits: ['core'] },
+      { id: 'wp-1', status: 'pending', targetUnits: ['api'] },
+      { id: 'wp-2', status: 'pending', targetUnits: ['core'] },
     ]);
-    expect(cut.opId).toEqual(expect.stringContaining(`remediation:${before.batchId}:package:cluster-1:attempt:`));
+    expect(cut.opId).toEqual(expect.stringContaining(`remediation:${before.batchId}:package:wp-1:attempt:`));
     expect(read(ledger => ledger.getHead())).toBe(cut.commitOid);
     expect(read(ledger => ledger.getSafePoint('oracle'))).toBeUndefined();
     const committed = repairs();
@@ -152,12 +152,12 @@ it('38: resumes a partial Stage 4 parallel wave, replaying only the unfinished p
     await first.killed();
 
     const resumed = start('resume-stage4-wave');
-    expect(await resumed.next()).toMatchObject({ type: 'held', scope: 'oracle:round-1:cluster-2' });
+    expect(await resumed.next()).toMatchObject({ type: 'held', scope: 'oracle:round-1:wp-2' });
     expect(batch()).toMatchObject({
       batchId: before.batchId, lastPromotedCommit: cut.commitOid, lastPromotedTree: firstTree,
       packages: [
-        { id: 'cluster-1', status: 'promoted', commitOid: cut.commitOid, modifiedFiles: [firstPath] },
-        { id: 'cluster-2', status: 'pending' },
+        { id: 'wp-1', status: 'promoted', commitOid: cut.commitOid, modifiedFiles: [firstPath] },
+        { id: 'wp-2', status: 'pending' },
       ],
     });
     expect(repairs()).toEqual(committed);
@@ -170,7 +170,7 @@ it('38: resumes a partial Stage 4 parallel wave, replaying only the unfinished p
     expect(after.find(item => item.commitOid === cut.commitOid)).toEqual(committed[0]);
     const second = after.find(item => item.commitOid !== cut.commitOid)!;
     expect(second.receipt).toMatchObject({
-      opId: expect.stringContaining(`remediation:${before.batchId}:package:cluster-2:attempt:`),
+      opId: expect.stringContaining(`remediation:${before.batchId}:package:wp-2:attempt:`),
       expectedParentCommit: cut.commitOid,
       authoredDelta: { added: [], modified: [secondPath], deleted: [] },
     });
