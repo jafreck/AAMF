@@ -268,27 +268,87 @@ export async function materializeTreeToDirOp(
   host: GitTreeHost,
   treeOid: string,
   dir: string,
+  previousTreeOid?: string,
 ): Promise<void> {
   await host.ensureRepository();
   const absDir = resolve(dir);
   await mkdir(absDir, { recursive: true });
-
-  for (const entry of await readdir(absDir)) {
-    if (entry === '.git') continue;
-    await rm(join(absDir, entry), { recursive: true, force: true });
-  }
-
-  const emptyOid = await host.getEmptyTreeOid();
-  if (treeOid === emptyOid) return;
+  if (!(await lstat(absDir)).isDirectory()) throw new Error(`Not a private checkout directory: ${absDir}`);
 
   const tmpIndex = join(host.stateDir, 'git-tmp', `index-${randomUUID()}`);
   await ensureDir(dirname(tmpIndex));
   try {
     const env = { GIT_INDEX_FILE: tmpIndex };
+    if (previousTreeOid !== undefined) {
+      if (await tryIncrementalMaterialization(host, absDir, previousTreeOid, treeOid, env)) return;
+      await rm(tmpIndex, { force: true });
+    }
+
+    for (const entry of await readdir(absDir)) {
+      if (entry === '.git') continue;
+      await rm(join(absDir, entry), { recursive: true, force: true });
+    }
+
+    if (treeOid === await host.getEmptyTreeOid()) return;
     await host.runGit(['read-tree', treeOid], { env });
     await host.runGit(['checkout-index', '-a', '-f', `--prefix=${absDir}${sep}`], { env });
   } finally {
     await bestEffortCleanup(`remove temporary git index ${tmpIndex}`, () => rm(tmpIndex, { force: true }));
+    await bestEffortCleanup(`remove temporary git index lock ${tmpIndex}`, () => rm(`${tmpIndex}.lock`, { force: true }));
+  }
+}
+
+async function tryIncrementalMaterialization(
+  host: GitTreeHost,
+  dir: string,
+  previous: string,
+  target: string,
+  env: Record<string, string>,
+): Promise<boolean> {
+  try {
+    const oldEntries = await readTreeEntriesOp(host, previous);
+    const nextEntries = previous === target ? oldEntries : await readTreeEntriesOp(host, target);
+    const paths = new Set([...oldEntries.keys(), ...nextEntries.keys()]);
+    // Do not preserve files with checkout conversions or submodule directories. Git's
+    // stat refresh compares normalized files and clean does not enter tracked gitlinks.
+    for (const entries of [oldEntries, nextEntries]) {
+      for (const [path, entry] of entries) {
+        if ((entry.mode !== '100644' && entry.mode !== '100755')
+          || path.split('/').at(-1)?.toLowerCase() === '.gitattributes') return false;
+      }
+    }
+    const casePaths = new Map<string, string>();
+    for (const path of paths) {
+      let prefix = '';
+      for (const segment of path.split('/')) {
+        prefix += `/${segment}`;
+        const key = prefix.normalize('NFC').toLowerCase();
+        const existing = casePaths.get(key);
+        if (existing !== undefined && existing !== prefix) return false;
+        casePaths.set(key, prefix);
+      }
+    }
+    const config = ['-c', 'core.bare=false', '-c', 'core.sparseCheckout=false', '-c', 'core.fsmonitor=false',
+      '-c', 'core.fileMode=true', '-c', 'core.ignoreStat=false', '-c', 'core.splitIndex=false',
+      '-c', 'core.untrackedCache=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default',
+      '-c', 'submodule.recurse=false'];
+    const run = (args: readonly string[], stdin?: string) =>
+      host.runGit(['-C', dir, `--work-tree=${dir}`, ...config, ...args], { env, ...(stdin === undefined ? {} : { stdin }) });
+    if ((await run(['config', '--type=bool', '--default=false', '--get', 'core.autocrlf'])).trim() !== 'false') {
+      return false;
+    }
+    // Seed a new index instead of trusting HEAD, the lease's index/stat flags, or an absent index.
+    await run(['read-tree', previous]);
+    if (paths.size && await run(['check-attr', '--cached', '--all', '-z', '--stdin'], `${[...paths].join('\0')}\0`)) {
+      return false;
+    }
+    await run(['clean', '-ffdx']);
+    await run(['update-index', '--refresh']);
+    if (previous !== target) await run(['read-tree', '-m', '-u', previous, target]);
+    return true;
+  } catch {
+    // A dirty baseline or any Git/checkout surprise requires the full clean path.
+    return false;
   }
 }
 

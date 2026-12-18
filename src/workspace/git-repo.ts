@@ -21,6 +21,7 @@ import type {
 } from '../spec/contracts.js';
 import { asRunId, type RunId } from '../spec/ids.js';
 import { ensureDir } from '../util/fs.js';
+import { readRefs } from './git/ref-reads.js';
 import {
   clearAllAttemptRefsOp,
   initIntegrationOp,
@@ -61,6 +62,7 @@ import {
   type GitReconcileHost,
 } from './git/reconcile.js';
 import {
+  MAX_TREE_CACHE,
   buildTreeFromEntriesOp,
   compareGitTreePaths,
   diffTreeEntriesInMemory,
@@ -131,6 +133,7 @@ export type WorkspaceGitRepo = Pick<
   | 'reconcile'
   | 'recordSafePoint'
   | 'getUnitTip'
+  | 'getUnitTips'
   | 'updateUnitRef'
   | 'createLocalCheckpointCommit'
   | 'recordUnitCertificate'
@@ -179,6 +182,7 @@ export class GitWorkspaceRepo {
   private readonly treeEntriesCache = new Map<string, ReadonlyMap<string, TreeEntry>>();
   private readonly entriesToTreeCache = new Map<string, string>();
   private readonly blobCache = new Map<string, Buffer>();
+  private readonly materializedTrees = new Map<string, string>();
 
   constructor(options: GitWorkspaceRepoOptions) {
     this.targetRoot = resolve(options.targetRoot);
@@ -286,18 +290,7 @@ export class GitWorkspaceRepo {
   }
 
   async getRef(ref: string): Promise<string | undefined> {
-    await this.ensureRepository();
-    await this.runGit(['check-ref-format', ref]);
-    try {
-      await this.runGit(['show-ref', '--verify', '--quiet', ref]);
-    } catch (err) {
-      const exec = err as { code?: number | string; stderr?: string };
-      if (exec.code === 1 && !(exec.stderr ?? '').trim()) return undefined;
-      throw err;
-    }
-    const oid = (await this.runGit(['rev-parse', '--verify', ref])).trim();
-    if (!oid) throw new Error(`Git returned an empty OID for existing ref ${ref}`);
-    return oid;
+    return (await this.readRefs([ref])).get(ref);
   }
 
   async getTipCommit(): Promise<string> {
@@ -370,6 +363,12 @@ export class GitWorkspaceRepo {
 
   async getUnitTip(unitId: string): Promise<string | undefined> {
     return this.getRef(this.unitRef(unitId));
+  }
+
+  async getUnitTips(unitIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    const refs = new Map(unitIds.map(unitId => [this.unitRef(unitId), unitId]));
+    const tips = await this.readRefs([...refs.keys()]);
+    return new Map([...tips].map(([ref, oid]) => [refs.get(ref)!, oid]));
   }
 
   async updateUnitRef(
@@ -497,8 +496,12 @@ export class GitWorkspaceRepo {
     return buildTreeFromEntriesOp(this.treeHost(), entries);
   }
 
-  async materializeTreeToDir(treeOid: string, dir: string): Promise<void> {
-    return materializeTreeToDirOp(this.treeHost(), treeOid, dir);
+  async materializeTreeToDir(treeOid: string, dir: string, baseTreeHint?: string): Promise<void> {
+    const path = resolve(dir);
+    const previousTree = baseTreeHint ?? this.materializedTrees.get(path);
+    this.materializedTrees.delete(path);
+    await materializeTreeToDirOp(this.treeHost(), treeOid, path, previousTree);
+    setBounded(this.materializedTrees, path, treeOid, MAX_TREE_CACHE);
   }
 
   async diffTrees(baseTree: string, targetTree: string): Promise<TreeDiffEntry[]> {
@@ -667,9 +670,13 @@ export class GitWorkspaceRepo {
     }
   }
 
+  private readRefs(refs: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    return readRefs((args) => this.runGit(args, { rejectStderr: true }), refs);
+  }
+
   private async runGit(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
   ): Promise<string> {
     const gitDir = await this.ensureRepository();
     return this.runGitRaw([`--git-dir=${gitDir}`, ...args], options);
@@ -677,12 +684,12 @@ export class GitWorkspaceRepo {
 
   private runGitRaw(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
   ): Promise<string>;
   private runGitRaw(args: readonly string[], options: undefined, encoding: 'buffer'): Promise<Buffer>;
   private async runGitRaw(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
     encoding: 'utf-8' | 'buffer' = 'utf-8',
   ): Promise<string | Buffer> {
     const env: NodeJS.ProcessEnv = {
@@ -695,7 +702,10 @@ export class GitWorkspaceRepo {
     };
     const child = execFileAsync('git', [...args], { env, maxBuffer: MAX_GIT_BUFFER, encoding });
     if (options?.stdin !== undefined) child.child.stdin?.end(options.stdin, 'utf-8');
-    const { stdout } = await child;
+    const { stdout, stderr } = await child;
+    if (options?.rejectStderr && stderr.toString().trim()) {
+      throw new Error(`Git ${args[1]}: ${stderr.toString().trim()}`);
+    }
     return stdout;
   }
 }
