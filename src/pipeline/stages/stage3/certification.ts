@@ -18,7 +18,6 @@ import {
   type BoundGateStep,
   withVerificationTree,
 } from '../../../verification/index.js';
-import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { bindResolvedDependencyGate } from '../../../verification/resolved-dependencies.js';
 import { bindSourcePolicyGate } from '../../../verification/source-policy.js';
 import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
@@ -27,11 +26,8 @@ import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import { verificationProfileId } from '../../convergence/helpers.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
-import {
-  NON_CODE_AUDIT_CATEGORIES,
-  runShardedUnitAuditSweep,
-  type AuditSweepResult,
-} from './certification-audit.js';
+import { NON_CODE_AUDIT_CATEGORIES } from './audit.js';
+import { runShardedUnitAuditSweep, type AuditSweepResult } from './certification-audit.js';
 import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from './deferred-audit.js';
 import {
   dispatchPendingAuditRequests,
@@ -244,7 +240,6 @@ async function runPostRepairUnitReaudit(params: {
     .map((d) => d.path)
     .filter((path) => isPathInsidePrefix(path, unit.targetPath));
   const patch = await ctx.gitRepo.diffTreesPatch(base, runtime.activeTreeOid, [unit.targetPath], Number.MAX_SAFE_INTEGER);
-  const resolverDiffInfo = extractChangedDiffInfo(patch);
 
   await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit-prepare:${round + 1}`), releaseLease);
   const reauditLease = await ensureLease(runtime.activeTreeOid);
@@ -252,15 +247,12 @@ async function runPostRepairUnitReaudit(params: {
   const reaudit = await runShardedUnitAuditSweep(
     ctx, plan, unit, reauditLease.path, runtime.activeTreeOid, round + 1,
     {
-      frozenQueue,
-      ...(sweep1Shards.length > 0 ? { stableShards: sweep1Shards } : {}),
+      stableShards: sweep1Shards,
       activeFindings: remainingFindings,
-      resolverChangedFiles: new Set(changedFiles),
-      resolverDiffInfo,
+      changes: frozenQueue.length ? { ...extractChangedDiffInfo(patch), changedFiles: new Set(changedFiles) } : undefined,
       workerPool,
       schedulePriorities,
       releaseSlot,
-      formatAuditResult: auditorOutputToGateResult,
     },
   );
   if (params.apiRecheck && reaudit.apiChangeRequests.length) {
@@ -321,11 +313,9 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
         ctx, plan, unit, (await ensureLease(runtime.activeTreeOid)).path, runtime.activeTreeOid, 1,
         {
           ...(auditedFileBlobs ? { auditedFileBlobs } : {}),
-          retryFailedShardsOnce: true,
           workerPool,
           schedulePriorities,
           releaseSlot,
-          formatAuditResult: auditorOutputToGateResult,
         },
       );
   let latestAuditResults = sweep1.gateResults;
