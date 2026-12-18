@@ -2,8 +2,8 @@ import { parse } from '@babel/parser';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, extname, join, posix, relative, resolve } from 'node:path';
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import type { GateRawStream, Stage4FailureItem } from '../../src/pipeline/index.js';
-import type { GateRawStream as VerificationGateRawStream, Stage4FailureItem as VerificationStage4FailureItem } from '../../src/verification/workspace/diagnostics.js';
+import type { GateRawStream } from '../../src/pipeline/index.js';
+import type { GateRawStream as VerificationGateRawStream } from '../../src/verification/workspace/diagnostics.js';
 
 const src = resolve(import.meta.dirname, '../../src');
 
@@ -134,8 +134,7 @@ describe('capability import boundaries', () => {
     const runtime = await import('../../src/pipeline/runtime/context.js');
     expect(pipeline).toMatchObject({
       boundLine: diagnostics.boundLine,
-      extractGateRawStreams: diagnostics.extractGateRawStreams, extractStage4FailureItems: diagnostics.extractStage4FailureItems,
-      formatFullStage4Diagnostics: diagnostics.formatFullStage4Diagnostics, isPureTimeoutOracleFailure: diagnostics.isPureTimeoutOracleFailure,
+      extractGateRawStreams: diagnostics.extractGateRawStreams, isPureTimeoutOracleFailure: diagnostics.isPureTimeoutOracleFailure,
       buildStage4DeterministicGateSteps: gates.buildStage4DeterministicGateSteps,
       normalizeRepoRelativePath: paths.normalizeRepoRelativePath, matchPathToCompilationUnit: paths.matchPathToCompilationUnit,
       runWarmDeterministicGates: gates.runWarmDeterministicGates,
@@ -145,7 +144,6 @@ describe('capability import boundaries', () => {
       launchStageAgent: runtime.launchStageAgent, runWithSpan: runtime.runWithSpan,
     });
     expectTypeOf<GateRawStream>().toEqualTypeOf<VerificationGateRawStream>();
-    expectTypeOf<Stage4FailureItem>().toEqualTypeOf<VerificationStage4FailureItem>();
   });
 
   it('keeps shared verification and workspace independent of stages and pipeline facades', async () => {
@@ -162,17 +160,11 @@ describe('capability import boundaries', () => {
     expect(violations).toEqual([]);
   });
 
-  it('lets stages use capabilities directly without re-exporting diagnostics through Stage 4 waves', async () => {
-    const stage4 = join(src, 'pipeline/stages/stage4');
+  it('lets stages use verification capabilities directly', async () => {
     const stage3 = join(src, 'pipeline/stages/stage3');
     const stage5 = join(src, 'pipeline/stages/stage5');
     const read = async (path: string): Promise<ModuleReference[]> => references(path, await readFile(path, 'utf8'));
-    const stage4Refs = await read(join(stage4, 'index.ts'));
-    const waveRefs = await read(join(stage4, 'waves.ts'));
     const diagnostics = 'verification/workspace/diagnostics.ts';
-    expect(stage4Refs).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['formatFullStage4Diagnostics']) }));
-    expect(waveRefs).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['boundLine', 'extractStage4FailureItems']) }));
-    expect(waveRefs.filter((ref) => ref.kind === 'export' && (ref.target === diagnostics || ref.target === 'workspace/paths.ts' || ref.target === 'verification/workspace/gates.ts'))).toEqual([]);
     for (const path of [join(stage3, 'task.ts'), join(stage3, 'certification.ts'), join(stage5, 'audit.ts')]) {
       expect(await read(path)).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['auditorOutputToGateResult']) }));
     }
@@ -190,7 +182,6 @@ describe('capability import boundaries', () => {
       'pipeline/stages/stage3/shared.ts',
       'pipeline/stages/stage3/task-wiring.ts',
       'pipeline/stages/stage3/certification-audit.ts',
-      'pipeline/stages/stage4/waves.ts',
       'pipeline/stages/stage5/audit.ts',
     ];
     const violations: string[] = [];

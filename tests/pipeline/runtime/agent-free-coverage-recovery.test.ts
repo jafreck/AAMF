@@ -117,11 +117,9 @@ it('32: scopes structured repair paths exactly and rejects an edit to the siblin
       expect(request.prompt.resolverProfile).toBe('wave');
       const prompt = request.prompt.combinedPrompt;
       if (prompt.includes('fix-core behavior differs')) {
-        expect(prompt).toContain(`- Families: \`unit:core\``);
-        expect(prompt).toContain(`repair: ${core}`);
-        expect(prompt).toContain(`**Sibling-cluster owned path(s) — DO NOT EDIT:** \`packages/api\``);
-        const log = await readFile(join(h.stateDir, 'stage4-diagnostics/g0/oracle/round-1/verification-output.log'), 'utf8');
-        expect(log).toContain(`debug: previously inspected ${api}`);
+        expect(prompt).toContain(`Write scope: \`${core}\``);
+        expect(prompt).not.toContain('fix-api behavior differs');
+        expect(prompt).not.toContain(`debug: previously inspected ${api}`);
         return {
           output: resolverComplete,
           edits: [{ path: api, content: apiBytes('api') + '// UNAUTHORIZED SIBLING\n' }],
@@ -141,7 +139,7 @@ it('32: scopes structured repair paths exactly and rejects an edit to the siblin
     expect(await tipBytes(h, core)).toBe(h.output(1));
     expect(repairReceipts(h)).toHaveLength(1);
     expect(h.read(ledger => ledger.listSpans({ stage: 4 })).some(
-      span => JSON.stringify(span).includes('Out-of-scope sibling path(s)'),
+      span => JSON.stringify(span).includes('Out-of-scope write(s)'),
     )).toBe(true);
     h.assertComplete();
   } finally { await h.close(); }
@@ -149,7 +147,10 @@ it('32: scopes structured repair paths exactly and rejects an edit to the siblin
 
 it.each(['unchanged tree', 'unrelated changed line'] as const)('33: a purported fix with %s does not close the live finding', async mode => {
   const h = await setup({ rounds: 2 });
-  const issue = pathFinding('fixture:negative-branch', h.targetFile);
+  const issue = {
+    ...pathFinding('fixture:negative-branch', h.targetFile),
+    repairPaths: mode === 'unrelated changed line' ? [h.targetFile, h.testFile] : [h.targetFile],
+  };
   const confirmScopes: string[] = [];
   try {
     await h.runtime().run({ until: 'oracle' });

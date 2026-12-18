@@ -104,23 +104,20 @@ export function registerUnitPrefixesForPlan(
 }
 
 /**
- * Build a deterministic, run-invariant Layer 2 workspace prefix for Stage 4
- * full-workspace / multi-unit invocations (wave workers, lint-rescue, serial
- * resolvers, `workspace-seam` auditor, and finalization roles).
- *
- * Intentionally omits per-unit `sourceFiles` so large repositories stay compact
- * and every Stage 4 invocation shares an identical Layer 1 + Layer 2 prefix for
- * KV-cache reuse across concurrent workers and rounds.
+ * Build a Layer 2 workspace prefix, optionally limited to a repair package's units.
+ * Per-unit source files are supplied separately, where needed.
  */
 export function buildStage4WorkspaceUnitPrefix(
   ctx: WorkspacePrefixContext,
+  unitIds?: readonly string[],
 ): UnitPrefixInput | undefined {
   const plan = ctx.frozenPlan;
+  const selectedIds = unitIds && new Set(unitIds);
   let architecture: string | undefined;
   let crossUnitContracts: string | undefined;
 
   if (plan && plan.units.length > 0) {
-    const sortedUnits = [...plan.units].sort((a, b) => a.id.localeCompare(b.id));
+    const sortedUnits = plan.units.filter((unit) => !selectedIds || selectedIds.has(unit.id)).sort((a, b) => a.id.localeCompare(b.id));
     architecture = sortedUnits
       .map((u) => {
         const deps = u.dependsOn.length > 0 ? u.dependsOn.join(', ') : 'none';
@@ -134,7 +131,7 @@ export function buildStage4WorkspaceUnitPrefix(
         ? plan.cycleBreaks
         : (ctx.proposal?.cycleBreaks ?? [])
     )
-      .slice()
+      .filter((cb) => !selectedIds || [cb.fromUnit, cb.toUnit, ...(cb.units ?? [])].some((id) => selectedIds.has(id)))
       .sort(
         (a, b) =>
           a.fromUnit.localeCompare(b.fromUnit)
@@ -145,6 +142,7 @@ export function buildStage4WorkspaceUnitPrefix(
     const boundaries: BoundaryContract[] = [];
     const seenBoundary = new Set<string>();
     for (const bc of plan.boundaryContracts ?? []) {
+      if (selectedIds && !selectedIds.has(bc.unitId)) continue;
       const key = `${bc.unitId}\0${bc.contract}`;
       if (seenBoundary.has(key)) continue;
       seenBoundary.add(key);

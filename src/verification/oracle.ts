@@ -284,7 +284,7 @@ export class OracleRunner {
 
     const findings: GateFinding[] = [];
     let opaqueFailure = false;
-    const outputs: Record<string, { exitCode: number; stdout: string; stderr: string }> = {};
+    const outputs: Record<string, { effectiveCommand: string; exitCode: number; stdout: string; stderr: string }> = {};
     const execute = async (command: string, cwd: string): Promise<SandboxExecResult> => {
       const candidate = cwd === resolvedTarget;
       const cmdEnv = {
@@ -310,7 +310,7 @@ export class OracleRunner {
 
     for (const item of commands) {
       const res = await execute(item.command, resolvedTarget);
-      outputs[item.label] = { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+      outputs[item.label] = { effectiveCommand: item.command, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
       try {
         await opts.onCommandComplete?.(item.label);
       } catch (cause) {

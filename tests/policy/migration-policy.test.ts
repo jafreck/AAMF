@@ -23,17 +23,9 @@ const receipt = (id: string, overrides: Partial<PromotionReceipt> = {}): Promoti
 });
 
 describe('migration policy', () => {
-  it('selects workspace and audit repair without stage orchestration', () => {
-    const base = { deterministicGatesPassing: true, forceSerial: false, ownershipHandoff: false, waveWidth: 3, clusterCount: 2, hasUnscopedFailure: false };
-    expect(migrationPolicy.repair.selectWorkspace({ ...base, deterministicGatesPassing: false })).toEqual({ strategy: 'serial', forceSerial: true });
-    expect(migrationPolicy.repair.selectWorkspace(base)).toEqual({ strategy: 'wave', forceSerial: false });
-    expect(migrationPolicy.repair.selectWorkspace({ ...base, ownershipHandoff: true })).toEqual({ strategy: 'batch', forceSerial: true });
-    expect(migrationPolicy.repair.selectWorkspace({ ...base, clusterCount: 1 })).toEqual({ strategy: 'batch', forceSerial: false });
+  it('selects audit repair without stage orchestration', () => {
     expect(migrationPolicy.repair.selectAudit({ openBlockingFindings: true, needsConfirmation: true })).toBe('confirm');
     expect(migrationPolicy.repair.selectAudit({ openBlockingFindings: false, needsConfirmation: true })).toBe('skip');
-    expect(migrationPolicy.repair.mergeHandoff([
-      { id: 'oracle:x', severity: 'critical', category: 'oracle', message: 'x', repairPaths: ['a'] },
-    ], [{ findingId: 'x', subject: 'x', requiredPaths: ['b', 'a'] }])[0]?.repairPaths).toEqual(['a', 'b']);
     expect(migrationPolicy.repair.disposition({ ok: false, errorKind: 'semantic', output: { apiChangeRequest: {} }, mode: 'audit', isolated: true })).toBe('defer-api');
     expect(migrationPolicy.repair.disposition({ ok: false, errorKind: 'semantic', output: {}, mode: 'bounded' })).toBe('candidate');
     expect(migrationPolicy.repair.auditBurndown({ openFindings: [{ id: 'x', severity: 'critical', category: 'audit', message: 'x' }], previousOpenBlockingCount: 1, previousOpenCriticalCount: 1, consecutiveZeroBurndownRounds: 2 }).stalled).toBe(true);

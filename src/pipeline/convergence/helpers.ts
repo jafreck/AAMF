@@ -724,7 +724,6 @@ export async function rollbackIntegrationToTree(
     if (clearScopeState) {
       const gen = ctx.getGeneration();
       if (stage === 4) {
-        ctx.ledger.clearStage4PendingHandoff(gen, scopeLabel);
         ctx.ledger.deleteFlowSnapshot(gen, 'aamf-migration/stage4');
       } else {
         ctx.ledger.deleteFlowSnapshot(gen, `aamf-migration/stage5/${scopeLabel}`);
