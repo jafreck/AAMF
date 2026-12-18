@@ -234,15 +234,43 @@ export class VerificationService {
     const steps: BoundVerificationCommand[] = [];
     const operation = options?.operation ?? (label === 'adopt' ? 'adopt' : 'convergence');
     for (const kind of ['build', 'lint', 'test'] as const) {
-      const step = this.command({
+      const input: VerificationCommand = {
         scope: { kind: 'workspace', operation }, kind, name: `${label}-${kind}`, tier: options?.tiers?.[kind] ?? 3,
         treeOid, worktreePath: lease.path, env, cacheDir: lease.cacheDir,
         waiverScope: options?.waiverScope ?? (operation === 'adopt' ? 'adopt' : options?.operation === 'convergence' ? 'convergence' : ''),
         waiverScopes: options?.waiverScopes,
-      });
+      };
+      if (kind === 'build') {
+        steps.push(...this.profileBuilds(input));
+        continue;
+      }
+      const step = this.command(input);
       if (step) steps.push(step);
     }
     return steps;
+  }
+
+  /** One workspace build per host-available source build profile, each recording the profile it selected. */
+  private profileBuilds(input: VerificationCommand): BoundVerificationCommand[] {
+    const profiles = this.ctx.spec.source.buildProfiles.filter((p) => !p.platform || p.platform === process.platform);
+    if (profiles.length === 0) {
+      const step = this.command(input);
+      return step ? [step] : [];
+    }
+    return profiles.flatMap((profile) => {
+      const step = this.command({
+        ...input, name: `${input.name}:${profile.name}`,
+        env: { ...input.env, AAMF_BUILD_PROFILE: profile.name, AAMF_BUILD_PROFILE_DEFINES: profile.defines.join('\n') },
+      });
+      if (!step) return [];
+      return [{
+        ...step,
+        run: async (): Promise<GateResult> => {
+          const result = await step.run();
+          return { ...result, evidence: { ...result.evidence, buildProfile: profile.name } };
+        },
+      }];
+    });
   }
 
   unit(input: UnitCommandInput): ReturnType<typeof runUnitCommandGates> {
