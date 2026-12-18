@@ -88,7 +88,7 @@ export function audit(h: CoverageHarness, selector: AgentSelector, count = 1) {
     const plan = h.read(ledger => ledger.getActivePlan());
     const paths = [
       ...plan!.tasks.filter(task => task.unitId === request.unitId).flatMap(task => task.ownedPaths),
-      ...(request.unitId ? [port(request.unitId, 'spine'), port(request.unitId, 'integrated')] : []),
+      ...(request.unitId ? [port(request.unitId, 'index'), port(request.unitId, 'spine'), port(request.unitId, 'integrated')] : []),
     ];
     const present = (await Promise.all(paths.map(async path => (await text(exec.cwd, path)) ? path : ''))).filter(Boolean);
     return {

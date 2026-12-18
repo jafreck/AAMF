@@ -7,6 +7,7 @@
  */
 
 import { basename, join, posix, relative } from 'node:path';
+import { renderCSharpSolution } from './csharp-solution.js';
 import { NODE_TEST_REPORTER, NODE_TEST_REPORTER_PATH } from './node-test-reporter.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
@@ -158,24 +159,12 @@ export async function scaffoldCSharp(
     compilationUnits.length === 1 && firstUnit !== undefined && isRootTargetPath(firstUnit.targetPath);
 
   if (!isSingleRootUnit) {
-    const slnProjects = compilationUnits
-      .map(u => {
-        const normalizedPath = normalizeTargetPath(u.targetPath);
-        const projName = resolveUnitName(u.targetPath, projectName);
-        const csprojRelPath = normalizedPath === '.'
-          ? `${projName}.csproj`
-          : `${normalizedPath}/${projName}.csproj`;
-        return `Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "${projName}", "${csprojRelPath}", "{${pseudoGuid(u.id)}}"
-EndProject`;
-      })
-      .join('\n');
-
-    const sln = `Microsoft Visual Studio Solution File, Format Version 12.00
-${slnProjects}
-Global
-EndGlobal
-`;
-    await writeFileSafe(join(outputPath, `${projectName}.sln`), sln, result);
+    const projects = compilationUnits.map(u => {
+      const path = normalizeTargetPath(u.targetPath);
+      const name = resolveUnitName(u.targetPath, projectName);
+      return { id: u.id, name, path: path === '.' ? `${name}.csproj` : `${path}/${name}.csproj` };
+    });
+    await writeFileSafe(join(outputPath, `${projectName}.sln`), renderCSharpSolution(projects), result);
   }
 
   for (const unit of compilationUnits) {
@@ -248,11 +237,15 @@ export async function scaffoldTypeScript(
 
   const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
   const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+  const writeEntry = async (dir: string) => {
+    await mkdirSafe(join(dir, 'src'), result);
+    await writeFileSafe(join(dir, 'src', 'index.ts'), 'export {};\n', result);
+  };
 
   if (subUnits.length === 0) {
     const rootUnit = rootUnits[0];
     if (!rootUnit) return;
-    await mkdirSafe(join(outputPath, 'src'), result);
+    await writeEntry(outputPath);
 
     const rootPkg = JSON.stringify({
       name: packageNames.get(rootUnit.id) ?? rootPkgName,
@@ -298,7 +291,7 @@ export async function scaffoldTypeScript(
 
   const hasRootUnit = rootUnits.length > 0;
   if (hasRootUnit) {
-    await mkdirSafe(join(outputPath, 'src'), result);
+    await writeEntry(outputPath);
   }
 
   const rootTsConfig = JSON.stringify(
@@ -329,7 +322,7 @@ export async function scaffoldTypeScript(
     const normalizedPath = normalizeTargetPath(unit.targetPath);
     const pkgPath = join(outputPath, normalizedPath);
     await mkdirSafe(pkgPath, result);
-    await mkdirSafe(join(pkgPath, 'src'), result);
+    await writeEntry(pkgPath);
 
     const pkgName = packageNames.get(unit.id) ?? resolveNpmPackageName(unit, projectName);
     const resolvedDeps = unit.dependsOn
@@ -341,7 +334,7 @@ export async function scaffoldTypeScript(
     const dependencies = Object.fromEntries(
       resolvedDeps.map(dep => [
         packageNames.get(dep.id) ?? resolveNpmPackageName(dep, projectName),
-        'workspace:*',
+        '*',
       ]),
     );
 
@@ -442,6 +435,12 @@ export async function scaffoldPython(
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
+  const paths = compilationUnits.map(unit => normalizeTargetPath(unit.targetPath));
+  const topLevelDirs = new Set(paths.map(path => path.split('/')[0]));
+  const packages = [...new Set(paths.map(path => path.replaceAll('/', '.')))];
+  const discovery = !paths.includes('.') && topLevelDirs.size > 1
+    ? `\n[tool.setuptools.packages.find]\ninclude = ${JSON.stringify(packages.flatMap(name => [name, `${name}.*`]))}\n`
+    : '';
 
   const pyproject = `[build-system]
 requires = ["setuptools>=68"]
@@ -455,7 +454,7 @@ dependencies = []
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-`;
+${discovery}`;
   await writeFileSafe(join(outputPath, 'pyproject.toml'), pyproject, result);
   await mkdirSafe(join(outputPath, 'tests'), result);
 
@@ -635,14 +634,4 @@ async function mkdirSafe(dirPath: string, result: ScaffoldResult): Promise<void>
   if (await fileExists(dirPath)) return;
   await mkdir(dirPath, { recursive: true });
   result.dirsCreated++;
-}
-
-/** Produce a deterministic pseudo-GUID from a string (for .sln files). */
-function pseudoGuid(input: string): string {
-  let hash = 0;
-  for (let i = 0; i < input.length; i++) {
-    hash = ((hash << 5) - hash + input.charCodeAt(i)) | 0;
-  }
-  const hex = Math.abs(hash).toString(16).padStart(8, '0');
-  return `${hex.slice(0, 8)}-0000-0000-0000-${hex.padEnd(12, '0').slice(0, 12)}`.toUpperCase();
 }

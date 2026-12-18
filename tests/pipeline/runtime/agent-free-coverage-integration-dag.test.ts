@@ -23,7 +23,7 @@ it('13: overlaps diamond siblings but waits for both publications before pinning
       expect(await text(exec.cwd, port('left'))).toBe(content('left'));
       expect(await text(exec.cwd, port('right'))).toBe(content('right'));
     });
-    for (const unitId of ['base', 'left', 'right', 'join']) audit(h, { unitId }, 2);
+    for (const unitId of ['base', 'left', 'right', 'join']) audit(h, { unitId }, unitId === 'left' || unitId === 'join' ? 3 : 2);
     h.fault.git = { afterSafePoint: () => { if (cert(h, 'left')) leftPublished.resolve(); } };
     const run = h.runtime().run({ until: 'unit:join', signal: controller.signal });
     running = run;
@@ -134,7 +134,7 @@ it('15: stateful retry preserves predecessor bytes and rolls back a scope-reject
       expect(await text(exec.cwd, manifest)).toBe(await originalManifest.promise);
       expect(await text(exec.cwd, 'package.json')).not.toContain('scope-violation');
     });
-    audit(h, { unitId: 'app' }, 3);
+    audit(h, { unitId: 'app' }, 4);
     await expect(h.runtime().resume({ until: 'unit:app' })).resolves.toMatchObject({ status: 'stopped' });
     const published = cert(h, 'app')!;
     expect(published.status).toBe('certified');

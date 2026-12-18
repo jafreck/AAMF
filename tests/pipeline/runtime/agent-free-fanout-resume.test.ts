@@ -70,10 +70,16 @@ function installUnitScripts(h: Harness) {
   });
   const pass = () => ({
     output: {
-      ...reply, outputFiles: [], coverage: { checkedFiles: touched, checkedSymbols: ['fixture'] }, findings: [],
+      ...reply, outputFiles: [], coverage: {
+        checkedFiles: [
+          ...touched, ...units.map(unit => `${unit.targetPath}/src/index.ts`),
+          'packages/core/src/spine.ts', 'packages/core/src/integrated.ts',
+        ],
+        checkedSymbols: ['fixture'],
+      }, findings: [],
     },
   });
-  h.script.agent('auditor', { stage: 3 }, pass, plan.tasks.length + units.length + 2);
+  h.script.agent('auditor', { stage: 3 }, pass, plan.tasks.length + units.length + 3);
   return pass;
 }
 

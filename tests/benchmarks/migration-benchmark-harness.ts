@@ -359,12 +359,13 @@ function buildScenarioHandler(
       const scopedUnits = ctx.unitId
         ? scenario.units.filter((u) => u.id === ctx.unitId)
         : scenario.units;
-      const checkedFiles = scopedUnits.flatMap((u) =>
-        u.sourceFiles.map((sf) => {
+      const checkedFiles = scopedUnits.flatMap((u) => [
+        `${u.targetPath}/src/index.ts`,
+        ...u.sourceFiles.map((sf) => {
           const stem = sf.split('/').pop()!.replace(/\.[^.]+$/, '');
           return `${u.targetPath}/src/${stem}.ts`;
         }),
-      );
+      ]);
       const checkedSymbols = scenario.files
         .filter((f) => scopedUnits.some((u) => u.sourceFiles.includes(f.path)))
         .map((f) => f.symbolName);
