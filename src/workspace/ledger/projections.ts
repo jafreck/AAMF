@@ -183,6 +183,14 @@ export function getVerificationSourceGenerationsOp(db: LedgerSql, generation: nu
     ) SELECT generation FROM sources ORDER BY generation`)
     .all(generation, treeOid).map(row => num(row['generation']));
 }
+
+export function coldProofs(db: LedgerSql, generation: number, treeOid: string, profileId: string) {
+  const query = db.prepare(`SELECT id FROM verification_runs WHERE generation = ? AND tree_oid = ? AND profile_id = ?
+    AND cold = 1 AND status = 'passed' AND verification_tree_oid = tree_oid ORDER BY rowid`);
+  return getVerificationSourceGenerationsOp(db, generation, treeOid).flatMap(source =>
+    query.all(source, treeOid, profileId).map(row => ({ generation: source, verificationId: str(row['id']) })));
+}
+
 export function beginRecoveryOp(
   db: LedgerSql,
   input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>,

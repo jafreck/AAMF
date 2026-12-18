@@ -309,6 +309,8 @@ CREATE TABLE IF NOT EXISTS verification_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_verification_runs_span ON verification_runs(span_id);
 CREATE INDEX IF NOT EXISTS idx_verification_runs_round ON verification_runs(round_span_id);
+CREATE INDEX IF NOT EXISTS idx_cold_proofs ON verification_runs(generation, tree_oid, profile_id)
+  WHERE cold = 1 AND status = 'passed' AND verification_tree_oid = tree_oid;
 
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY,

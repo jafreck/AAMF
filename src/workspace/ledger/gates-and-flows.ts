@@ -193,6 +193,7 @@ export function listGateResultRows(
   const params: SQLInputValue[] = [];
   for (const [column, value] of [
     ['scope_kind', filter.scopeKind], ['scope_id', filter.scopeId], ['generation', filter.generation],
+    ['verification_id', filter.verificationId],
     ['tree_oid', filter.treeOid], ['stage', filter.stage], ['session_id', filter.sessionId],
     [gateSpanSql, filter.spanId], ['unit_id', filter.unitId], ['passed', filter.passed === undefined ? undefined : Number(filter.passed)],
   ] as const) {

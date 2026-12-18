@@ -109,7 +109,18 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
         expect(mid.intent).toBeUndefined();
         expect(mid.privateTip).toBeDefined();
         expect(await git.listPinRefs()).toContain(mid.privateTip!.commitOid);
-        if (boundary === 'stage5.final-role-repair.after-commit') expect(mid.privateTip!.commitOid).toBe(cut.commitOid);
+        if (boundary === 'stage5.final-role-repair.after-commit') {
+          expect(mid.privateTip!.commitOid).toBe(cut.commitOid);
+          readLedger(stateDir, ledger => {
+            const revision = mid.privateTip!;
+            const repair = ledger.listFinalizationReceipts(revision.id).find(row => row.commitOid === cut.commitOid)!;
+            const batch = ledger.getRemediationBatch(revision.generation, repair.receipt.remediation!.batchId);
+            expect(batch?.finalizationId).toBe(revision.id);
+            expect(batch?.decisions).toEqual(repair.receipt.remediation!.packages);
+            expect(batch?.batch.lastPromotedCommit).toBe(cut.commitOid);
+            expect(ledger.getCommittedReceipts().some(row => row.commitOid === cut.commitOid)).toBe(false);
+          });
+        }
         break;
       case 'stage5.after-acceptance':
         expect(tip).toBe(mid.final?.commitOid);

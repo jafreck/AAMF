@@ -123,13 +123,12 @@ export function acceptStageOutput(ctx: PipelineContext, stages: StageOutputs, no
 export async function hydratePersistedState(ctx: PipelineContext, flowId: string): Promise<StageOutputs> {
   const stages = readStages(ctx, flowId);
   projectInputs(ctx, stages);
-  const oracleDir = join(ctx.stateDir, 'oracle-baseline');
-  if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
-    ctx.oracleBaselineDir = oracleDir;
-    if (ctx.sandbox instanceof SandboxService) ctx.sandbox.freezeOracleBaseline(oracleDir);
-  }
-
   if (ctx.ledger.getSafePoint('init') || ctx.stage0 || ctx.stage1 || ctx.frozenPlan) {
+    const oracleDir = join(ctx.stateDir, 'oracle-baseline');
+    if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
+      ctx.oracleBaselineDir = oracleDir;
+      if (ctx.sandbox instanceof SandboxService) ctx.sandbox.freezeOracleBaseline(oracleDir);
+    }
     const sourceIndex = await loadPinnedSource(ctx, ctx.stage0?.fingerprint, ctx.planBinding);
     if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
       const integrity = await verifyBaselineIntegrity(oracleDir, {

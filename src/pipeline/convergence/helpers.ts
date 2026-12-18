@@ -657,13 +657,8 @@ export function coldCertificationId(
   }
 
   const profileId = verificationProfileId(ctx.spec);
-  const executions = ctx.ledger.getVerificationSourceGenerations(generation, treeOid)
-    .flatMap(source => ctx.ledger.listVerifications(source, treeOid)).filter(row =>
-    row.cold && row.status === 'passed' && row.profileId === profileId && row.verificationTreeOid === treeOid,
-  );
-  const gates = ctx.ledger.listEffectiveGateResults(generation, treeOid);
-  return executions.find(execution => {
-    const executionGates = gates.filter(gate => gate.verificationId === execution.id && gate.passed && !gate.deferred);
+  return ctx.ledger.coldProofs(generation, treeOid, profileId).find(proof => {
+    const executionGates = ctx.ledger.listGateResults({ ...proof, treeOid, passed: true }).filter(gate => !gate.deferred);
     return executionGates.some(gate => gate.gateName === SOURCE_POLICY_GATE
       && gate.evidence?.['sourcePolicyVersion'] === SOURCE_POLICY_PROTOCOL && gate.evidence['sourcePolicyScope'] === 'workspace')
       && requiredKinds.every(kind => executionGates.some(({ gateName, evidence }) => {
@@ -672,5 +667,5 @@ export function coldCertificationId(
         return gateName === dependencyGraphGateKind && evidence['verificationProfileId'] === profileId
           && (evidence['dependencyGraphStatus'] === 'verified' || evidence['dependencyGraphStatus'] === 'waived');
       }));
-  })?.id;
+  })?.verificationId;
 }

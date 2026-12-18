@@ -4,10 +4,10 @@ import {
   PromotionReceiptSchema, type PromotionReceipt, type SafePointRecord,
 } from '../../spec/contracts.js';
 import { FinalizationRevisionSchema, parseJsonWithSchema, type FinalizationRevision } from '../ledger-schemas.js';
-import { getSafePointRow, listObligationRows, listUnitRows, recordSafePointOp, upsertObligationOp } from './entities.js';
+import { getSafePointRow, listObligationRows, recordSafePointOp, upsertObligationOp } from './entities.js';
 import { deleteFlowSnapshotOp } from './gates-and-flows.js';
 import { releaseObjectsOp, retainObjectsOp } from './objects.js';
-import { commitPublicationOp, getVerificationSourceGenerationsOp, recordPublicationReceipt } from './projections.js';
+import { coldProofs, commitPublicationOp, recordPublicationReceipt } from './projections.js';
 import type { LedgerSql } from './sql.js';
 import { stringifyStructuredFacts } from './structured-json.js';
 import type { CommitPublicationInput, FinalizationAcceptance, RunMetaRow } from './types.js';
@@ -19,23 +19,28 @@ export function getFinalizationRow(db: LedgerSql, generation: number): Finalizat
   return row && parseJsonWithSchema(String(row['revision_json']), FinalizationRevisionSchema, 'finalization_revisions.revision_json');
 }
 
-function save(db: LedgerSql, revision: FinalizationRevision): FinalizationRevision {
+function save(db: LedgerSql, revision: FinalizationRevision, prior?: FinalizationRevision): FinalizationRevision {
   const next = FinalizationRevisionSchema.parse(revision);
   db.prepare('INSERT OR REPLACE INTO finalization_revisions (generation, revision_json) VALUES (?, ?)')
     .run(next.generation, stringifyStructuredFacts(next));
-  retainObjectsOp(db, 'finalization', [next.commitOid, ...(next.failingTest ? [next.failingTest.commitOid] : [])], next.generation);
+  if (prior?.commitOid !== next.commitOid || prior.failingTest?.commitOid !== next.failingTest?.commitOid) {
+    retainObjectsOp(db, 'finalization', [next.commitOid, ...(next.failingTest ? [next.failingTest.commitOid] : [])], next.generation);
+  }
   return next;
 }
 
 function baseDigest(db: LedgerSql, meta: RunMetaRow, base: FinalizationBase): string {
-  const verified = getSafePointRow(db, 'verified');
-  if (!verified || verified.generation !== meta.generation || verified.commitOid !== base.verifiedCommit
-    || meta.activeCommit !== base.verifiedCommit || verified.treeOid !== base.verifiedTree
-    || getSafePointRow(db, 'final')?.generation === meta.generation) {
+  const verified = db.prepare(`SELECT id, certificate_set_id FROM safe_points
+    WHERE name = 'verified' AND current_record = 1 AND active_line = 1 AND generation = ?1 AND commit_oid = ?2 AND tree_oid = ?3
+    AND NOT EXISTS (SELECT 1 FROM safe_points WHERE name = 'final' AND current_record = 1 AND generation = ?1)`)
+    .get(meta.generation, base.verifiedCommit, base.verifiedTree);
+  if (!verified || meta.activeCommit !== base.verifiedCommit) {
     throw new Error('Stage 5 finalization no longer owns safe/verified');
   }
   return createHash('sha256').update(JSON.stringify([
-    meta.planHash, base.profileId, verified, listObligationRows(db), listUnitRows(db).map(unit => unit.cert),
+    meta.planHash, base.profileId, verified,
+    db.prepare('SELECT * FROM obligations ORDER BY obligation_id').all(),
+    db.prepare('SELECT unit_id, unit_commit, certificate_id FROM units ORDER BY unit_id').all(),
   ])).digest('hex');
 }
 
@@ -75,7 +80,7 @@ export function advanceFinalizationOp(
     throw new Error('Invalid private Stage 5 publication');
   }
   recordPublicationReceipt(db, meta, PromotionReceiptSchema.parse(receipt), commitOid, revision);
-  save(db, { ...revision, commitOid, treeOid: receipt.resultTreeOid, awaitingVerification: revision.phase !== 'audit' });
+  save(db, { ...revision, commitOid, treeOid: receipt.resultTreeOid, awaitingVerification: revision.phase !== 'audit' }, revision);
 }
 
 export function checkpointFinalizationRoleOp(
@@ -85,9 +90,9 @@ export function checkpointFinalizationRoleOp(
   if (!isDeepStrictEqual(revision, expected) || revision.phase === 'audit') throw new Error('Stale finalization role');
   if (failingTest) {
     if (revision.phase !== 'e2e-tester' || revision.awaitingVerification) throw new Error('Unexpected E2E reproducer');
-    save(db, { ...revision, failingTest, awaitingVerification: true });
+    save(db, { ...revision, failingTest, awaitingVerification: true }, revision);
   } else {
-    save(db, { ...revision, phase: revision.phase === 'e2e-tester' ? 'doc-writer' : 'audit', awaitingVerification: false });
+    save(db, { ...revision, phase: revision.phase === 'e2e-tester' ? 'doc-writer' : 'audit', awaitingVerification: false }, revision);
   }
 }
 
@@ -115,7 +120,7 @@ export function prepareFinalizationOp(
   const audit = prepared.audit && {
     ...prepared.audit, evidence: { ...prepared.audit.evidence, coldVerificationId: prepared.verificationId },
   };
-  save(db, { ...revision, prepared: { ...prepared, audit, decisions } });
+  save(db, { ...revision, prepared: { ...prepared, audit, decisions } }, revision);
 }
 
 /** Only the certified result enters the public line, never its intermediate commits. */
@@ -131,10 +136,8 @@ export function acceptFinalizationOp(
       : revision.treeOid !== revision.verifiedTree)) {
     throw new Error('Stale or incomplete Stage 5 finalization');
   }
-  const proof = db.prepare(`SELECT generation FROM verification_runs WHERE id = ? AND tree_oid = ? AND verification_tree_oid = ?
-    AND profile_id = ? AND cold = 1 AND status = 'passed'`)
-    .get(prepared.verificationId, revision.treeOid, revision.treeOid, revision.profileId);
-  if (!proof || !getVerificationSourceGenerationsOp(db, meta.generation, revision.treeOid).includes(Number(proof['generation']))) {
+  const proofs = coldProofs(db, meta.generation, revision.treeOid, revision.profileId);
+  if (!proofs.some(proof => proof.verificationId === prepared.verificationId)) {
     throw new Error('Missing exact-tree cold verification for Stage 5 finalization');
   }
   for (const ob of prepared.decisions) upsertObligationOp(db, meta.generation, ob);

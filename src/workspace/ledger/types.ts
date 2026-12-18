@@ -245,6 +245,7 @@ export interface AttemptRow {
 }
 
 export interface ListGateResultsFilter {
+  readonly verificationId?: string;
   readonly scopeKind?: string;
   readonly scopeId?: string;
   readonly generation?: number;
