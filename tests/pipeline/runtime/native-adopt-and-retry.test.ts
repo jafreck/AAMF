@@ -9,6 +9,7 @@ import { GitWorkspaceRepo, RunLedger } from '../../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { createTestResources, writeWorkspaceFile as writeTargetFile } from '../../helpers/test-resources.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox } from '../../helpers/runtime-regression-fixtures.js';
+import { extractStage5ObligationIds, makeStage5ObligationVerdictResponse } from '../../helpers/stage4-5-harness.js';
 
 const resources = createTestResources();
 const fakeWs = createKeyedFakeWorkspace();
@@ -91,6 +92,8 @@ describe('Native adoption and retry', () => {
         };
       }
       if (req.role === 'auditor') {
+        const ids = extractStage5ObligationIds(req.prompt);
+        if (ids.length > 0) return makeStage5ObligationVerdictResponse(ids, 'crates/u1/src/a.rs');
         return {
           json: {
             status: 'completed',

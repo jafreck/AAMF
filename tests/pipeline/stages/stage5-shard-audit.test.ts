@@ -3,13 +3,16 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { awaitSignal } from '../../helpers/test-signals.js';
 import { AgentLauncher } from '../../../src/agents/index.js';
+import { PromptAssembler } from '../../../src/agents/prompt-assembler.js';
 import { AamfRuntime, createStage5CrossUnitAuditState, runShardedCrossUnitAudit, type PipelineContext } from '../../../src/pipeline/index.js';
-import { parseMigrationSpec, type CompilationUnitSpec, type MigrationSpec } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type CompilationUnitSpec, type MigrationSpec, type ObligationRecord } from '../../../src/spec/index.js';
+import { hydrateStage5AuditState, runStage5ObligationVerdicts, serializeStage5AuditState } from '../../../src/pipeline/stages/stage5/audit.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { ScriptedMigrationIO } from '../../helpers/scripted-migration-io.js';
 import { createTestResources, writeWorkspaceFile as writeTargetFile } from '../../helpers/test-resources.js';
 import { createMockSandbox, MockBackendAdapter, makePlan, makeMinimalSpec } from '../../helpers/shard-audit-fixtures.js';
+import { extractStage5ObligationIds } from '../../helpers/stage4-5-harness.js';
 import { waveSourceIndex } from '../../helpers/stage4-waves-harness.js';
 
 const resources = createTestResources();
@@ -516,6 +519,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
   function makeDirectAuditContext(options: {
     readonly spec: MigrationSpec;
     readonly signal?: AbortSignal;
+    readonly obligations?: () => readonly ObligationRecord[];
     readonly onLaunch: (req: {
       readonly unitId?: string;
       readonly attempt: number;
@@ -547,7 +551,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
         debug: () => undefined,
       },
       progress: { notify: () => undefined },
-      obligationLedger: { list: () => [] },
+      obligationLedger: { list: () => options.obligations?.() ?? [] },
       getMcpServers: () => ({}),
       gitRepo: {
         diffTrees: options.diffTrees ?? (async () => []),
@@ -579,8 +583,13 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
         }),
       },
       promptAssembler: {
-        assemble: async (req: { taskContext?: { extraSections?: Record<string, string> } }) => ({
-          combinedPrompt: JSON.stringify(req.taskContext?.extraSections ?? {}),
+        assemble: async (req: {
+          jobDirectives?: Record<string, string>;
+          taskContext?: { extraSections?: Record<string, string>; requiredSections?: Record<string, string> };
+        }) => ({
+          combinedPrompt: JSON.stringify({
+            ...req.jobDirectives, ...req.taskContext?.requiredSections, ...req.taskContext?.extraSections,
+          }),
         }),
       },
       launcher: {
@@ -593,6 +602,142 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       },
     } as unknown as PipelineContext;
   }
+
+  it('only reruns the focused job for a new or failed verdict on a clean discovery tree', async () => {
+    const spec = makeMinimalSpec();
+    const createState = () => createStage5CrossUnitAuditState({ spec, routedAuditObs: [] });
+    const obligation: ObligationRecord = {
+      id: 'entry-point:src/main.c', kind: 'entry-point', status: 'open', subject: 'src/main.c',
+    };
+    const obligations: ObligationRecord[] = [];
+    const treeOid = 'b'.repeat(40);
+    const auditState = createState();
+    const calls: string[] = [];
+    let duplicate = true;
+    const ctx = makeDirectAuditContext({
+      spec,
+      obligations: () => obligations,
+      onLaunch: async ({ prompt }) => {
+        const discovery = prompt.includes('Cross-Unit Final Audit Scope');
+        calls.push(discovery ? 'discovery' : 'verdict');
+        if (discovery) expect(prompt).not.toContain(obligation.id);
+        else {
+          expect(prompt).toContain(obligation.id);
+          expect(prompt).toContain(treeOid);
+          expect(prompt).toContain('Mapped upstream references: src/main.c');
+        }
+        const verdict = { findingId: obligation.id, status: 'confirmed-fixed', evidence: 'Entry point wired in src/main.rs' };
+        return { ok: true, output: {
+          status: 'completed', summary: 'Test audit',
+          coverage: { checkedFiles: [discovery ? 'Cargo.toml' : 'src/main.rs'], checkedSymbols: [] }, findings: [],
+          ...(discovery ? {} : { verdicts: duplicate ? [verdict, verdict] : [verdict] }),
+        } };
+      },
+    });
+    const inputs = { ctx, auditState, commitOid: 'a'.repeat(40), treeOid, scopeLabel: 'verified', operatorOraclePassed: true };
+    await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 1 })).resolves.toMatchObject({ passed: true });
+    expect(calls).toEqual(['discovery']);
+
+    obligations.push(obligation);
+    await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 2 })).resolves.toMatchObject({
+      passed: false, evidence: { auditorInvocationFailed: true },
+      findings: [{ message: expect.stringContaining(`Missing or inconsistent obligation verdict for ${obligation.id}`) }],
+    });
+    duplicate = false;
+    await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 3 })).resolves.toMatchObject({
+      passed: true, evidence: { checkedFiles: ['Cargo.toml', 'src/main.rs'] },
+    });
+
+    const restored = createState();
+    const snapshot = serializeStage5AuditState(auditState);
+    expect(snapshot[0]?.obligationVerdicts?.[obligation.id]).toMatchObject({ treeOid, status: 'confirmed-fixed' });
+    hydrateStage5AuditState(restored, snapshot);
+    await expect(runShardedCrossUnitAudit({ ...inputs, auditState: restored, attempt: 4 })).resolves.toMatchObject({
+      passed: true, evidence: { checkedFiles: ['Cargo.toml', 'src/main.rs'], activeShardCount: 0 },
+    });
+    expect(calls).toEqual(['discovery', 'verdict', 'verdict', 'verdict']);
+  });
+
+  it('keeps actionable discovery findings when a routed verdict is missing, and routes exact-ID incomplete verdicts to repair', async () => {
+    const spec = makeMinimalSpec();
+    const routed: ObligationRecord = {
+      id: 'routed-audit:workspace:missing-wire', kind: 'audit-debt', status: 'open', subject: 'src/wire.rs: Missing wiring',
+    };
+    const seamFinding = {
+      id: 'missing-export:src/api.rs:api', severity: 'major', category: 'missing-export', message: 'New seam defect',
+      filePath: 'src/api.rs', repairPaths: ['src/api.rs'],
+    };
+    const routedFinding = {
+      id: routed.id, severity: 'major', category: 'unwired-integration', message: 'Missing wiring',
+      filePath: 'src/wire.rs', repairPaths: ['src/wire.rs'],
+    };
+    let omitVerdict = true;
+    const ctx = makeDirectAuditContext({
+      spec,
+      obligations: () => [routed],
+      onLaunch: async ({ prompt }) => {
+        const discovery = prompt.includes('Cross-Unit Final Audit Scope');
+        return { ok: true, output: {
+          status: 'completed', summary: 'Audit found defects',
+          coverage: { checkedFiles: [discovery ? 'src/api.rs' : 'src/wire.rs'], checkedSymbols: [] },
+          findings: discovery ? [seamFinding] : [routedFinding],
+          ...(!discovery && !omitVerdict
+            ? { verdicts: [{ findingId: routed.id, status: 'incomplete', evidence: 'Wire missing in src/wire.rs' }] }
+            : {}),
+        } };
+      },
+    });
+    const run = () => runShardedCrossUnitAudit({
+      ctx, auditState: createStage5CrossUnitAuditState({ spec, routedAuditObs: [routed] }),
+      commitOid: 'a'.repeat(40), treeOid: 'b'.repeat(40), scopeLabel: 'verified', operatorOraclePassed: true, attempt: 1,
+    });
+    const rejected = await run();
+    expect(rejected.evidence?.auditorInvocationFailed).toBe(true);
+    expect(rejected.findings.map((f) => f.id)).toEqual([seamFinding.id, 'verified-cross-unit-audit:error']);
+    omitVerdict = false;
+    const actionable = await run();
+    expect(actionable.passed).toBe(false);
+    expect(actionable.evidence?.auditorInvocationFailed).toBeUndefined();
+    expect(actionable.findings).toEqual([routedFinding, seamFinding]);
+  });
+
+  it('splits focused work at the prompt byte limit without dropping assigned context', async () => {
+    const spec = makeMinimalSpec();
+    const treeOid = 'b'.repeat(40);
+    const ids = ['one', 'two'].map((name) => `entry-point:src/${name}.c`);
+    const calls: string[][] = [];
+    const ctx = makeDirectAuditContext({
+      spec,
+      onLaunch: async ({ prompt }) => {
+        const assigned = extractStage5ObligationIds(prompt);
+        calls.push(assigned);
+        const name = assigned[0]?.split('/')[1]?.split('.')[0];
+        const checked = `src/${name}.rs`;
+        expect(prompt).toContain(`src/${name}.c:3-7`);
+        expect(prompt).toContain(`end of context for ${name}`);
+        return { ok: true, output: {
+          status: 'completed', summary: 'Focused review complete', findings: [],
+          coverage: { checkedFiles: [checked], checkedSymbols: [] },
+          verdicts: assigned.map((findingId) => ({ findingId, status: 'confirmed-fixed', evidence: `Verified ${checked}` })),
+        } };
+      },
+    });
+    const outcome = await runStage5ObligationVerdicts({
+      ctx: { ...ctx, promptAssembler: new PromptAssembler(spec, { maxDynamicBytes: 1_900 }) },
+      treeOid, leasePath: '/mock/worktree', attempt: 1, generation: 0, scope: 'verified:obligation-verdict',
+      items: ids.map((id, i) => {
+        const name = i === 0 ? 'one' : 'two';
+        return {
+          obligation: { id, kind: 'entry-point', subject: `src/${name}.c`, status: 'open' },
+          targetPaths: [`src/${name}.rs`], requiredCheckedFiles: [`src/${name}.rs`], sourceRefs: [`src/${name}.c:3-7`],
+          context: `${'Scoped evidence. '.repeat(43)}end of context for ${name}`,
+        };
+      }),
+    });
+    expect(outcome.errors).toEqual([]);
+    expect(calls).toEqual([[ids[0]], [ids[1]]]);
+    expect([...outcome.verdicts.keys()]).toEqual(ids);
+  });
 
   it('retries and then rejects manifest-only coverage of explicitly assigned production files', async () => {
     const spec = makeMinimalSpec();

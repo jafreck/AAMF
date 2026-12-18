@@ -1,9 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { cargoTestReport } from '../../helpers/test-reports.js';
+import { extractSourceParityAssignments } from '../../helpers/source-parity-fixtures.js';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
+import { DEFAULT_MAX_DYNAMIC_BYTES } from '../../../src/agents/prompt-assembler.js';
 import {
   STAGE5_STATE_METADATA_KEY,
   hasColdCertificationOnTree,
@@ -18,8 +20,10 @@ import { Stage5FlowStateSchema, type GateFinding } from '../../../src/spec/index
 import { RunLedger } from '../../../src/workspace/index.js';
 import {
   PUBLIC_BOUNDARY_TWO_UNITS,
+  SIMPLE_TWO_UNITS,
   createStage45Harness,
   extractConfirmOpenFindingIds,
+  extractStage5ObligationIds,
   isStage5AuditRequest,
   isStage5ConfirmationRequest,
   makeConfirmAudit,
@@ -27,6 +31,7 @@ import {
   makePassingAudit,
   makeResolverOk,
   makeStage5AuditResponse,
+  makeStage5ObligationVerdictResponse,
   writeTargetFile,
 } from '../../helpers/stage4-5-harness.js';
 
@@ -118,6 +123,138 @@ describe('Stage 5 certification contracts', () => {
 });
 
 describe('Stage 5 cold certification and resume', () => {
+  it('reviews complete over-budget Stage 4 patches for certified leaves and rechecks only affected verdicts', async () => {
+    const ws = await harness.setupWorkspace({ label: 'stage4-source-parity', units: SIMPLE_TWO_UNITS });
+    const leaf = 'crates/u1/src/impl_u1.rs';
+    const deleted = 'crates/u1/src/lib.rs';
+    const otherUnit = 'crates/u2/src/impl_u2.rs';
+    const root = 'Cargo.toml';
+    const largeRewrite = [
+      'pub fn run_u1() -> i32 { /* FIXED; BEGIN_GENERATED_REWRITE */ 2 }',
+      ...Array.from({ length: 1_500 }, (_, i) => `// generated record ${i}: ${'fixture-data-'.repeat(7)}`),
+      '// END_GENERATED_REWRITE',
+      '',
+    ].join('\n');
+    const oracle = async (req: { command: string; cwd: string }) => {
+      if (req.command === 'verify-oracle' && !(await readFile(join(req.cwd, leaf), 'utf8')).includes('FIXED')) {
+        return { exitCode: 1, stdout: '', stderr: `[ORACLE FAIL] ${leaf}:1: changed behavior`, durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    };
+    const staged = await ws.makeRuntime({
+      resolver: async (req) => {
+        await writeTargetFile(req.cwd, leaf, largeRewrite);
+        await rm(join(req.cwd, deleted));
+        await writeTargetFile(req.cwd, otherUnit, 'pub fn run_u2() -> i32 { /* FIXED */ 3 }\n');
+        await writeTargetFile(req.cwd, root, `${await readFile(join(req.cwd, root), 'utf8')}\n# FIXED wiring\n`);
+        return makeResolverOk('Repair the exercised behavior');
+      },
+    }, oracle).run({ until: 'oracle' });
+    expect(staged.stage4?.operatorOraclePassed).toBe(true);
+
+    const calls: Array<{ paths: string[]; prompt: string; artifactPaths: string[]; patches: string[] }> = [];
+    let parityRepairs = 0;
+    let leafBlocked = false;
+    const readParity = () => {
+      const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+      try {
+        return {
+          obligations: ledger.listObligations().filter((ob) => ob.kind === 'stage4-source-parity'),
+          verified: ledger.getSafePoint('verified'),
+          confirmation: ledger.listGateResults({ stage: 5, passed: true }).find((gate) => gate.gateName === 'verified-diff-confirmation'),
+          leafCut: ledger.listSafePoints().find((point) => point.kind === 'cut'
+            && ledger.getReceipt(point.commitOid)?.unitId === 'u1'),
+        };
+      } finally {
+        ledger.close();
+      }
+    };
+    const runtime = (mode: 'missing' | 'verified' | 'final') => ws.makeRuntime({
+      auditor: async (req) => {
+        const records = extractSourceParityAssignments(req.prompt);
+        if (records.length === 0) return makePassingAudit([root]);
+        const paths = records.map(({ path }) => path);
+        const artifactPaths = [...req.prompt.matchAll(/Patch artifact: `([^`]+)`/g)].map((match) => match[1]!);
+        expect(artifactPaths.length).toBeGreaterThanOrEqual(paths.length);
+        expect(req.writableRoots).toEqual([]);
+        for (const artifact of artifactPaths) expect(req.readableRoots).toContain(dirname(artifact));
+        const patches = await Promise.all(artifactPaths.map((file) => readFile(file, 'utf8')));
+        calls.push({ paths, prompt: req.prompt, artifactPaths, patches });
+        const findings: GateFinding[] = [];
+        const verdicts = records.map(({ id: findingId, path, sourceRef }) => {
+          if (mode === 'verified' && path === leaf && !leafBlocked) {
+            leafBlocked = true;
+            findings.push({
+              id: findingId, category: 'parity', severity: 'critical', filePath: leaf, repairPaths: [leaf],
+              sourceRef, message: 'Stage 4 repair diverges on an unexercised input.',
+            });
+            return { findingId, status: 'incomplete' as const, evidence: 'The original behavior differs on another input.' };
+          }
+          return {
+            findingId, status: 'confirmed-fixed' as const,
+            evidence: mode === 'missing' && path === leaf
+              ? `Verified ${path} on passing oracle`
+              : `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: The changed behavior matches the mapped implementation; the redundant shim has no independent behavior.`,
+          };
+        });
+        return makeConfirmAudit(verdicts, { files: paths, findings });
+      },
+      resolver: async (req) => {
+        expect(req.prompt).toContain('diverges on an unexercised input');
+        parityRepairs++;
+        await writeTargetFile(req.cwd, leaf, 'pub fn run_u1() -> i32 { /* FIXED CONFIRMED */ 2 }\n');
+        return makeResolverOk('Restore behavior outside the oracle cases');
+      },
+      'e2e-tester': async () => ({ json: { status: 'completed', summary: 'No additional tests', outputFiles: [] } }),
+      'doc-writer': async (req) => {
+        await writeTargetFile(req.cwd, leaf, 'pub fn run_u1() -> i32 { /* FIXED LATER */ 2 }\n');
+        return { json: { status: 'completed', summary: 'Add explanatory comment', outputFiles: [leaf] } };
+      },
+    }, oracle);
+
+    await expect(runtime('missing').resume({ until: 'verified' })).rejects.toThrow('Missing scoped source-parity evidence');
+    const failed = readParity();
+    expect(failed.verified).toBeUndefined();
+    expect(failed.leafCut?.unitCerts.find((cert) => cert.unitId === 'u1')?.status).toBe('certified');
+    expect(failed.obligations.map((ob) => ob.subject).sort()).toEqual([root, leaf, deleted, otherUnit].sort());
+    expect(failed.obligations.every((ob) => ob.status === 'open')).toBe(true);
+    expect(calls[0]?.prompt).toContain(`Owning publication: ${failed.leafCut?.name} (${failed.leafCut?.commitOid}`);
+    const first = calls[0]!;
+    expect(first.patches.some((patch) => patch.includes(`--- a/${deleted}\n+++ /dev/null`))).toBe(true);
+    const largePatch = first.patches.find((patch) => patch.includes('BEGIN_GENERATED_REWRITE'))!;
+    expect(Buffer.byteLength(largePatch)).toBeGreaterThan(DEFAULT_MAX_DYNAMIC_BYTES);
+    expect(largePatch.endsWith('+// END_GENERATED_REWRITE\n')).toBe(true);
+    expect(largePatch.split('\n').filter((line) => line.startsWith('+// generated record '))).toHaveLength(1_500);
+    expect(first.prompt).not.toContain('BEGIN_GENERATED_REWRITE');
+    expect(first.prompt).not.toContain('END_GENERATED_REWRITE');
+    for (const file of first.artifactPaths) await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(calls[0]?.prompt).toContain('The recorded oracle passed on that tree');
+
+    const accepted = await runtime('verified').resume({ until: 'verified' });
+    expect(parityRepairs).toBe(1);
+    expect(calls.filter(({ patches }) => patches.some((patch) => patch.includes('+pub fn run_u1() -> i32 { /* FIXED CONFIRMED */ 2 }')))
+      .map(({ paths }) => paths)).toEqual([[leaf]]);
+    const verified = readParity();
+    expect(verified.obligations.map((ob) => ob.id).sort()).toEqual(failed.obligations.map((ob) => ob.id).sort());
+    expect(verified.obligations.every((ob) => ob.status === 'discharged' && ob.witness?.kind === 'auditor-verdict')).toBe(true);
+    expect(verified.confirmation?.evidence?.['sourceParityVerdicts']).toMatchObject({
+      [verified.obligations.find((ob) => ob.subject === leaf)!.id]: { treeOid: accepted.stage5?.verifiedTree },
+    });
+
+    calls.length = 0;
+    const final = await runtime('final').resume({ fromSafePoint: 'verified' });
+    expect(calls.flatMap(({ paths }) => paths)).toEqual([leaf]);
+    expect(calls[0]?.patches.some((patch) => patch.includes('+pub fn run_u1() -> i32 { /* FIXED LATER */ 2 }'))).toBe(true);
+    expect(final.stage5?.finalTree).not.toBe(accepted.stage5?.verifiedTree);
+    for (const ob of readParity().obligations) {
+      expect(ob.evidenceTreeOid).toBe(final.stage5?.finalTree);
+      expect(ob.witness).toMatchObject({
+        kind: 'auditor-verdict',
+        sourceParity: { reviewedTreeOid: ob.subject === leaf ? final.stage5?.finalTree : staged.stage4?.oracleTree },
+      });
+    }
+  });
+
   it('cannot certify a failed confirmation, even with a fixed verdict on a contested ID', async () => {
     const ws = await harness.setupWorkspace({ label: 'failed-confirmation' });
     const finding: GateFinding = {
@@ -1021,24 +1158,34 @@ describe('Stage 5 cold certification and resume', () => {
       },
     });
 
-    const workspaceSeamPrompts: string[] = [];
+    const workspaceDiscovery: string[] = [];
+    const workspaceVerdicts: string[][] = [];
     const res = await ws
       .makeRuntime({
         auditor: async (req) => {
+          const ids = extractStage5ObligationIds(req.prompt);
+          if (ids.length > 0) {
+            if (!req.unitId) workspaceVerdicts.push(ids);
+            expect(req.prompt).not.toContain('Cross-Unit Final Audit Scope');
+            return makeStage5ObligationVerdictResponse(ids, 'Cargo.toml');
+          }
           if (isStage5AuditRequest(req) && !req.unitId) {
-            workspaceSeamPrompts.push(req.prompt);
+            workspaceDiscovery.push(req.prompt);
           }
           return makePassingAudit();
         },
       })
-      .run();
+      .run({ until: 'verified' });
 
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     // 65 non-code-assets + 1 entry-point + 1 build-profile = 67 obligations -> 2 auditor prompt batches (60 + 7)
-    expect(workspaceSeamPrompts.length).toBeGreaterThanOrEqual(2);
-    expect(workspaceSeamPrompts.some((p) => p.includes('Obligation batch 1/2'))).toBe(true);
-    expect(workspaceSeamPrompts.some((p) => p.includes('Obligation batch 2/2'))).toBe(true);
-    expect(workspaceSeamPrompts.some((p) => p.includes('refs/doc-064.txt'))).toBe(true);
+    expect(workspaceDiscovery).toHaveLength(1);
+    expect(workspaceDiscovery[0]).not.toContain('refs/doc-064.txt');
+    expect(workspaceVerdicts.map((batch) => batch.length)).toEqual([60, 7]);
+    expect(new Set(workspaceVerdicts.flat())).toEqual(new Set([
+      ...manyAssets.map((asset) => `non-code-asset:${asset.path}`),
+      'entry-point:src/app.c', 'build-profile:host-default',
+    ]));
 
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
     try {
@@ -1077,6 +1224,8 @@ describe('Stage 5 cold certification and resume', () => {
           { id: 'entry-point:src/app.c', kind: 'entry-point', subject: 'src/app.c', status: 'open' },
           { id: 'boundary-contract:core', kind: 'boundary-contract', subject: 'core ABI', status: 'open' },
           { id: 'build-profile:host-default', kind: 'build-profile', subject: 'host-default', status: 'open' },
+          { id: 'routed-audit:workspace:old', kind: 'audit-debt', subject: 'Old proof', status: 'open' },
+          { id: 'routed-audit:workspace:current', kind: 'audit-debt', subject: 'Current proof', status: 'open' },
         ],
       });
       await settleRemainingObligations(
@@ -1089,12 +1238,24 @@ describe('Stage 5 cold certification and resume', () => {
         } as unknown as PipelineContext,
         fakeTree,
         false,
-        [{ shardId: 'workspace-seam', discoveryPassesRun: 1, lastPassed: true, coveredObligationIds: [], lastCheckedFiles: [], lastCheckedSymbols: [] }],
+        [{
+          shardId: 'workspace-seam', discoveryPassesRun: 1, lastPassed: true, lastCheckedFiles: ['Cargo.toml'], lastCheckedSymbols: [],
+          obligationVerdicts: Object.fromEntries(obLedger.list().map((o) => [
+            o.id, {
+              treeOid: o.id === 'routed-audit:workspace:current' ? fakeTree : 'e'.repeat(40),
+              status: 'confirmed-fixed', evidence: 'Checked Cargo.toml',
+            },
+          ])),
+        }],
       );
       expect(obLedger.get('non-code-asset:assets/missing.bin')?.status).toBe('open');
       expect(obLedger.get('entry-point:src/app.c')?.status).toBe('open');
       expect(obLedger.get('boundary-contract:core')?.status).toBe('open');
       expect(obLedger.get('build-profile:host-default')?.status).toBe('open');
+      expect(obLedger.get('routed-audit:workspace:old')?.status).toBe('open');
+      expect(obLedger.get('routed-audit:workspace:current')?.witness).toMatchObject({
+        kind: 'auditor-verdict', treeOid: fakeTree, shardId: 'workspace-seam', evidenceText: 'Checked Cargo.toml',
+      });
     } finally {
       ledger2.close();
     }

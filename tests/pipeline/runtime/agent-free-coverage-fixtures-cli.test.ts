@@ -164,7 +164,18 @@ import { readFileSync } from 'node:fs';
 process.stdout.write(readFileSync(new URL('../assets/banner.txt', import.meta.url)));
 ` }]);
     h.audits([entry, path], 3);
-    h.audits([entry, path], 5);
+    h.audits([entry, path], 5, 1, { scope: 'verified:discovery:p1:r1:workspace:0' });
+    h.script.agent('auditor', { stage: 5, scope: 'verified:obligation-verdict:p1:r1:workspace:0' }, () => ({
+      output: {
+        status: 'completed', summary: 'Runtime asset and source-only inputs checked', outputFiles: [],
+        coverage: { checkedFiles: [entry, path], checkedSymbols: [] }, findings: [],
+        verdicts: [
+          { findingId: 'non-code-asset:data/banner.txt', status: 'confirmed-fixed', evidence: `Runtime entry reads ${path}` },
+          { findingId: 'non-code-asset:data/cases.txt', status: 'confirmed-fixed', evidence: `Fixture not required by ${entry}` },
+          { findingId: 'non-code-asset:data/design.txt', status: 'confirmed-fixed', evidence: `Reference not required by ${entry}` },
+        ],
+      },
+    }));
     h.finalize();
     const runtime = h.runtime(spec, command => command === build || command === test);
     const result = await runtime.run();

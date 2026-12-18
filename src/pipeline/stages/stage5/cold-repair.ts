@@ -12,6 +12,7 @@ import { repairFailedColdVerification } from '../../convergence/repair-batch.js'
 import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
 import type { PipelineContext } from '../../runtime/context.js';
 import { runShardedCrossUnitAudit, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState } from './audit.js';
+import { createSourceParityEvidenceCheck } from './source-parity.js';
 
 export async function runStage5ColdCertification(input: {
   readonly ctx: PipelineContext;
@@ -113,6 +114,18 @@ export async function runStage5ColdCertification(input: {
     }
   }
 
+  if (auditState.sourceParityScopes.size > 0) {
+    const check = createSourceParityEvidenceCheck(ctx, activeTree);
+    const parityShard = auditState.shards.find((shard) => shard.kind === 'workspace' || shard.kind === 'workspace-seam');
+    const verdicts = parityShard && auditState.shardStates.get(parityShard.id)?.obligationVerdicts;
+    for (const [id, scope] of auditState.sourceParityScopes) {
+      const ob = ctx.obligationLedger.get(id);
+      const verdict = verdicts?.[id];
+      if (!ob || verdict?.treeOid !== activeTree || !await check(ob, verdict, scope)) {
+        throw new Error(`${auditFailurePrefix}: missing current Stage 4 source-parity verdict for ${scope.path}`);
+      }
+    }
+  }
   const synthesizedAuditGate = synthesizeStage5PassingAuditGateResult({
     scopeLabel,
     treeOid: activeTree,

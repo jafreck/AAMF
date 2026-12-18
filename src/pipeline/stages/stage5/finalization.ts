@@ -43,6 +43,7 @@ import {
   stage5ScopeFlowId,
 } from './convergence-loop.js';
 import { restoreObligationSnapshot, settleRemainingObligations } from './obligations.js';
+import type { Stage4SourceParityScopes } from './source-parity.js';
 
 export type FinalizationRole = 'e2e-tester' | 'doc-writer';
 
@@ -206,6 +207,7 @@ export async function runGuardedStage5Finalization(input: {
   readonly verifiedCommit: string;
   readonly verifiedTree: string;
   readonly verifiedAuditShards: readonly Stage5AuditShardSnapshot[];
+  readonly sourceParityScopes: Stage4SourceParityScopes;
   readonly unitCerts: UnitCertificate[];
   readonly stageSpanId: string;
 }): Promise<{
@@ -253,6 +255,7 @@ export async function runGuardedStage5Finalization(input: {
             scopeLabel: 'final',
             initialCommit: finalCommit,
             initialTree: finalTree,
+            sourceParityScopes: input.sourceParityScopes,
             parentSpanId: stageSpanId,
             ...(verifiedAuditShards.length > 0 ? { initialAuditShards: verifiedAuditShards } : {}),
             resetInvalidatedShardsFromTree: verifiedTree,

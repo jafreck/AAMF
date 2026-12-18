@@ -3,7 +3,6 @@ import {
   buildStage5AuditShardPromptSections,
   buildStage5CrossUnitAuditShards,
   buildStage4WorkspaceUnitPrefix,
-  collectStage4DiffHotspotFiles,
   collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
@@ -177,11 +176,8 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
         ],
       ],
     ]);
-    const stage4Hotspots = new Set(['crates/big-engine/src/vm/part2.rs']);
-
     const shards = buildStage5CrossUnitAuditShards(plan, spec, [], {
       unitAuditFiles,
-      stage4HotspotFiles: stage4Hotspots,
     });
 
     // Small unit stays a single clean shard without :s<N> suffix
@@ -206,12 +202,8 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
     expect(execSub.scopeInstructions).toContain('src/exec.c:100-2800');
     expect(execSub.scopeInstructions).toContain('Host VFS contract (shared types: VfsHost)');
     expect(execSub.scopeInstructions).toContain('Callback bridge');
-    expect(execSub.stage4HotspotFiles).toBeUndefined();
 
-    // VM sub-shard sees its mapped sourceRanges AND Stage 4 diff hotspot!
     expect(vmSub.scopeInstructions).toContain('src/vm.c:1-3000');
-    expect(vmSub.stage4HotspotFiles).toEqual(['crates/big-engine/src/vm/part2.rs']);
-    expect(vmSub.scopeInstructions).toContain('Stage 4 diff hotspots');
     expect(vmSub.scopeInstructions).toContain('crates/big-engine/src/vm/part2.rs');
     const unitPaths = units.map((u) => u.targetPath);
     for (const path of ['crates/big-engine/Cargo.toml', 'crates/big-engine/src/new.rs']) {
@@ -222,7 +214,7 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
     expect(didChangesInvalidateShard(vmSub, new Set([dep]), unitPaths, [dep])).toBe(true);
   });
 
-  it('collects live audit files including tests and highlights Stage 4 changes', async () => {
+  it('collects live audit files including tests without manifests or binary files', async () => {
     const units: CompilationUnitSpec[] = [
       { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: ['leaf.c'], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf'], isPublicBoundary: true },
@@ -246,22 +238,6 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
             ['crates/leaf/src/lib.rs', { oid: 'b-prod', mode: '100644' }],
           ]),
         readBlob: async (oid: string) => blobs.get(oid) ?? '',
-        diffTrees: async (from: string, to: string) =>
-          from === 'cut2-tree' && to === 'oracle-tree'
-            ? [
-                { path: 'crates/api/src/lib.rs', status: 'M' as const },
-                { path: 'crates/api/tests/it.rs', status: 'M' as const },
-                { path: 'crates/api/src/deleted.rs', status: 'D' as const },
-              ]
-            : [],
-      },
-      ledger: {
-        getSafePoint: (name: string) =>
-          name === 'oracle' ? { name: 'oracle', kind: 'stage', generation: 0, treeOid: 'oracle-tree', commitOid: 'c', unitCerts: [], createdAt: '' } : undefined,
-        listSafePoints: () => [
-          { name: 'cut-1', kind: 'cut', generation: 0, treeOid: 'cut1-tree', commitOid: 'c1', unitCerts: [], createdAt: '' },
-          { name: 'cut-2', kind: 'cut', generation: 0, treeOid: 'cut2-tree', commitOid: 'c2', unitCerts: [], createdAt: '' },
-        ],
       },
     } as unknown as PipelineContext;
 
@@ -271,9 +247,6 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
       { path: 'crates/api/src/lib.rs', estimatedLines: 4 },
       { path: 'crates/api/tests/it.rs', estimatedLines: 2 },
     ]);
-
-    const hotspots = await collectStage4DiffHotspotFiles(fakeCtx);
-    expect([...hotspots]).toEqual(['crates/api/src/lib.rs', 'crates/api/tests/it.rs']);
   });
 
   it('matches each literal file once and keeps deepest ownership and lexical ties', { concurrent: false }, async () => {

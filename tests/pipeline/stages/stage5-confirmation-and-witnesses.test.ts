@@ -146,6 +146,23 @@ describe('Stage 5 confirmation contracts', () => {
     ]);
   });
 
+  it('requires both causal edits and one checked-code verdict to confirm a tracked obligation', () => {
+    const filePath = 'src/wire.rs';
+    const id = 'routed-audit:workspace:missing-wire';
+    const finding: GateFinding = {
+      id, filePath, repairPaths: [filePath], category: 'unwired-integration', severity: 'major', message: 'Missing wire',
+    };
+    const verdict = { findingId: id, status: 'confirmed-fixed' as const, evidence: 'Connected in src/wire.rs' };
+    const confirm = (changed: string[], verdicts: typeof verdict[]) => applyStage5DiffConfirmationGuardrails({
+      openFindings: [finding], changedFiles: new Set(changed), obligationIds: new Set([id]),
+      auditorOutput: { findings: [], verdicts, coverage: { checkedFiles: [filePath], checkedSymbols: [] } },
+    });
+    expect(confirm(['src/unrelated.rs'], [verdict]).remainingOpenFindings).toEqual([finding]);
+    expect(confirm([filePath], [{ ...verdict, evidence: 'It is fixed' }]).remainingOpenFindings).toEqual([finding]);
+    expect(confirm([filePath], [verdict, verdict]).remainingOpenFindings).toEqual([finding]);
+    expect(confirm([filePath], [verdict])).toMatchObject({ remainingOpenFindings: [], confirmedFixedIds: [id] });
+  });
+
   it('parses soft sourceRef variants and caps resolved upstream snippets to 80 lines/finding and 300 lines total with clean fallback', async () => {
     expect(parseSourceRef('src/core.c')).toEqual({ relPath: 'src/core.c' });
     expect(parseSourceRef('src/core.c::decode_frame')).toEqual({ relPath: 'src/core.c', symbolName: 'decode_frame' });

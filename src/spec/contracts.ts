@@ -147,6 +147,7 @@ export const ObligationKindSchema = z.enum([
   'non-code-asset',
   'entry-point',
   'audit-debt',
+  'stage4-source-parity',
 ]);
 
 export type ObligationKind = z.infer<typeof ObligationKindSchema>;
@@ -188,12 +189,19 @@ export const CommandObligationWitnessSchema = z.object({
   passed: z.literal(true),
 }).strict();
 
+const Stage4SourceParityEvidenceSchema = z.object({
+  obligationId: z.string().min(1),
+  reviewedTreeOid: z.string().min(1),
+  checkedPaths: z.array(z.string().min(1)).min(1),
+}).strict();
+
 export const AuditorVerdictObligationWitnessSchema = z.object({
   ...ObligationWitnessBaseFields,
   kind: z.literal('auditor-verdict'),
   shardId: z.string().min(1),
   verdict: z.enum(['confirmed-fixed', 'invalid', 'verified']),
   evidenceText: z.string().min(1),
+  sourceParity: Stage4SourceParityEvidenceSchema.optional(),
 }).strict();
 
 export const VerifiedArtifactObligationWitnessSchema = z.object({
@@ -404,15 +412,24 @@ export const Stage4FlowStateSchema = z.object({
 
 export type Stage4FlowState = z.infer<typeof Stage4FlowStateSchema>;
 
+export const Stage5ObligationVerdictEvidenceSchema = z.object({
+  treeOid: z.string().min(1),
+  status: z.enum(['confirmed-fixed', 'invalid']),
+  evidence: z.string().min(1),
+  sourceParity: Stage4SourceParityEvidenceSchema.optional(),
+}).strict();
+
+export type Stage5ObligationVerdictEvidence = z.infer<typeof Stage5ObligationVerdictEvidenceSchema>;
+
 export const Stage5AuditShardSnapshotSchema = z.object({
   shardId: z.string().min(1),
   assignedFiles: z.array(z.string()).optional(),
   discoveryPassesRun: z.number().int().nonnegative().default(0),
   lastAuditedTree: z.string().min(1).optional(),
   lastPassed: z.boolean(),
+  discoveryPassed: z.boolean().optional(),
   pendingConfirmation: z.boolean().optional(),
-  debtEvidence: z.record(z.string(), z.string().min(1)).optional(),
-  coveredObligationIds: z.array(z.string().min(1)).optional(),
+  obligationVerdicts: z.record(z.string(), Stage5ObligationVerdictEvidenceSchema).optional(),
   lastCheckedFiles: z.array(z.string()),
   lastCheckedSymbols: z.array(z.string()),
 }).strict();

@@ -14,7 +14,8 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { chmod, lstat, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -147,6 +148,7 @@ export type WorkspaceGitRepo = Pick<
   | 'materializeTreeToDir'
   | 'diffTrees'
   | 'diffTreesPatch'
+  | 'writeTextTreePatch'
   | 'readCommitPatch'
   | 'applyPatch'
   | 'readBlob'
@@ -422,6 +424,36 @@ export class GitWorkspaceRepo {
     maxChars = 16_000,
   ): Promise<string> {
     return diffTreesPatchOp(this.treeHost(), baseTree, targetTree, paths, maxChars);
+  }
+
+  /** Write a complete patch for one literal path. Return false when that path is unchanged. */
+  async writeTextTreePatch(baseTree: string, targetTree: string, path: string, outputPath: string): Promise<boolean> {
+    if (baseTree === targetTree) return false;
+    const scope = [baseTree, targetTree, '--', `:(top,literal)${path}`, `:(top,literal,exclude)${path}/`];
+    const diff = ['diff-tree', '-r', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color'];
+    const stats = await this.runGit([...diff, '--raw', '--numstat', '-z', ...scope]);
+    if (!stats) return false;
+    if (/(?:^|\0)-\t-\t/.test(stats)) throw new Error('binary diff has no inspectable text patch');
+    if (/^:(?:160000 \d+|\d+ 160000) /.test(stats)) throw new Error('Git link diff has no inspectable source patch');
+    await writeFile(outputPath, '', { flag: 'wx', mode: 0o600 });
+    try {
+      // Let Git stream the bytes directly to disk, avoiding both prompt and child stdout buffering limits.
+      await this.runGit([...diff, '-p', '-U3', `--output=${outputPath}`, ...scope]);
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let hasContent = false;
+      for await (const chunk of createReadStream(outputPath)) {
+        hasContent = true;
+        if (chunk.includes(0)) throw new Error('patch contains opaque bytes');
+        decoder.decode(chunk, { stream: true });
+      }
+      decoder.decode();
+      if (!hasContent) throw new Error('Git produced an empty patch for a changed path');
+      await chmod(outputPath, 0o400);
+      return true;
+    } catch (error) {
+      await rm(outputPath, { force: true });
+      throw error;
+    }
   }
 
   async readCommitPatch(ref: string): Promise<string | undefined> {
